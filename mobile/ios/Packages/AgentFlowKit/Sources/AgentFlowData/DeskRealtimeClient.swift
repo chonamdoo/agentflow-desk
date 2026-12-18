@@ -339,6 +339,17 @@ public enum DeskRealtimeFrameParser {
         }
     }
 
+    static func parsePersonalAssistNotices(from data: Data) -> [PersonalAssistNotice] {
+        guard let frame = try? JSONDecoder().decode(WsEventsFrame.self, from: data) else { return [] }
+        return (frame.events ?? []).compactMap { envelope in
+            switch envelope.type {
+            case "personal_assist.style_changed": return .styleChanged
+            case "personal_assist.access_revoked": return .accessRevoked
+            default: return nil
+            }
+        }
+    }
+
     private static func decodeAgUiEnvelope(
         _ envelope: WsEventEnvelope,
         decoder: JSONDecoder
@@ -457,6 +468,12 @@ public enum DeskRealtimeFrameParser {
         }
         return try? decoder.decode(T.self, from: data)
     }
+}
+
+package enum PersonalAssistNotice: Sendable, Equatable {
+    case styleChanged
+    case accessRevoked
+    case reconnected
 }
 
 public struct DeskRealtimeReconnectState: Sendable, Equatable {
@@ -611,6 +628,12 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     public func streamAccountFailoverEvents() -> AsyncStream<DeskFailoverRealtimeEvent> {
         streamWebSocketFrames { data, _ in
             DeskRealtimeFrameParser.parseAccountFailoverEvents(from: data)
+        }
+    }
+
+    package func streamPersonalAssistNotices() -> AsyncStream<PersonalAssistNotice> {
+        streamWebSocketFrames(onResync: { .reconnected }) { data, _ in
+            DeskRealtimeFrameParser.parsePersonalAssistNotices(from: data)
         }
     }
 

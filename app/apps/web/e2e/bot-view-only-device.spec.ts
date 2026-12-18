@@ -148,6 +148,7 @@ async function expectLocked(page: Page) {
     page.getByTestId("bot-run-submit-btn"),
     page.getByTestId("bot-attach-btn"),
     cards.getByRole("button", { name: /OptX/ }),
+    cards.locator('[data-slot="genui-choice-confirm"]'),
     cards.locator('[data-slot="genui-form"] input'),
     cards.locator('[data-slot="genui-form"] button[type="submit"]'),
     page.getByTestId("inspector-toggle-bot-state"),
@@ -227,6 +228,18 @@ test("every refused bot action locks the page with a Korean reason", async ({
           await form.locator("input").fill("v");
           await form.locator('button[type="submit"]').click();
         },
+      ],
+      [
+        "POST /api/bots/idle/genui/pick/submit",
+        async () => {
+          const card = page.getByTestId("bot-genui-mount");
+          await card.getByRole("button", { name: /OptX/ }).click();
+          await card.locator('[data-slot="genui-choice-confirm"]').click();
+        },
+        () =>
+          expect(
+            page.getByTestId("bot-genui-mount").getByRole("button", { name: /OptX/ }),
+          ).toHaveAttribute("aria-pressed", "true"),
       ],
       ["DELETE /api/bots/idle", () => page.getByTestId("inspector-archive-bot").click()],
       [

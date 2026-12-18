@@ -283,7 +283,7 @@ impl DeskDb {
         at: i64,
         running: Option<&str>,
     ) -> Result<StyleResult, DbError> {
-        self.draft_transaction(|tx| apply(tx, scope, id, at, Action::Reserve(running)))
+        self.released_transaction(|tx| apply(tx, scope, id, at, Action::Reserve(running)))
     }
     pub fn read_personal_style(
         &self,
@@ -291,7 +291,7 @@ impl DeskDb {
         id: &str,
         at: i64,
     ) -> Result<StyleResult, DbError> {
-        self.draft_transaction(|tx| apply(tx, scope, id, at, Action::Read))
+        self.released_transaction(|tx| apply(tx, scope, id, at, Action::Read))
     }
     pub fn personal_style_pending(
         &self,
@@ -299,7 +299,7 @@ impl DeskDb {
         generation: &str,
         at: i64,
     ) -> Result<bool, DbError> {
-        self.draft_transaction(|tx| {
+        self.released_transaction(|tx| {
             Ok(matches!(
                 apply(
                     tx,
@@ -320,9 +320,20 @@ impl DeskDb {
         at: i64,
         mut valid: impl FnMut() -> bool,
     ) -> Result<StyleResult, DbError> {
-        let result = self.draft_transaction(|tx| {
+        let result = self.released_transaction(|tx| {
             if !valid() {
                 return Err(store_error());
+            }
+            if completion.has_text()
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM personal_styled_drafts
+                     WHERE account_id=?1 AND request_id=?2 AND generation=?3
+                       AND status='succeeded')",
+                    params![job.scope.account_id, job.request_id, generation],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(crate::personal_safety::duplicate_execution());
             }
             let result = apply(
                 tx,
@@ -336,7 +347,10 @@ impl DeskDb {
             }
             Ok(result)
         });
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|error| !crate::personal_safety::is_safety_error(error))
+        {
             self.draft_transaction(|tx| {
                 tx.execute(
                     "UPDATE personal_styled_drafts SET status='store_failed',generation=NULL

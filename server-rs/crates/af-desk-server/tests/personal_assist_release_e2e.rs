@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use af_desk_db::DeskDb;
 use af_desk_db::personal_assist::{FeedbackAction, SuggestionDecision};
 use af_desk_db::personal_drafts::{DraftCompletion, DraftResult, DraftScope};
+use af_desk_db::personal_safety::PersonalViolation;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http_body_util::{BodyExt, Full};
@@ -484,6 +485,56 @@ async fn owner_disable_and_restart_close_open_cards_for_every_account() {
     }
     drop(db);
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn safety_stop_survives_disable_and_restart_without_counting_refused_requests() {
+    let root = TempRoot::new();
+    fs::write(
+        root.settings(),
+        json!({"personalAssist": {"replyStyleEnabled": true}}).to_string(),
+    )
+    .expect("write settings");
+    let db = root.db();
+    let example = db
+        .add_personal_style_example(ACCOUNT, "좋아요, 목요일에 뵐게요!", 1)
+        .expect("seed example");
+    let card = seed_open_card(&db, "stopped", true);
+    drop(db);
+
+    let server = start(&root.0).await;
+    let port = server.local_addr.port();
+    assert_off(port, &root.settings()).await;
+    let db = root.db();
+    assert!(db.personal_safety_stops().expect("no stops").is_empty());
+    db.record_personal_safety_stop("deploy-a", PersonalViolation::DuplicateExecution)
+        .expect("record stop");
+    let stops = db.personal_safety_stops().expect("stops");
+    assert_eq!(stops.len(), 1);
+    assert_off(port, &root.settings()).await;
+    let (status, resp) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": false}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_off(port, &root.settings()).await;
+    drop(db);
+    server.shutdown().await;
+
+    let restarted = start(&root.0).await;
+    assert_off(restarted.local_addr.port(), &root.settings()).await;
+    restarted.shutdown().await;
+    let db = root.db();
+    assert_eq!(db.personal_safety_stops().expect("kept stops"), stops);
+    assert_eq!(
+        db.list_personal_style_examples(ACCOUNT).expect("examples"),
+        [example]
+    );
+    assert_eq!(card_state(&db, &card).0, "invalidated");
+    assert!(draft_rows(&db).iter().all(|(_, _, has_body)| !has_body));
 }
 
 #[tokio::test]

@@ -1031,6 +1031,17 @@ impl AfState {
     }
 }
 
+fn deserialize_event_ts<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::String(text) => Ok(text),
+        Value::Number(millis) => Ok(millis.to_string()),
+        _ => Err(serde::de::Error::custom("invalid event timestamp")),
+    }
+}
+
 /// Raw persisted event envelope from `/ws` `events` batches.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1042,7 +1053,7 @@ pub struct RawEventEnvelope {
     pub event_type: String,
     #[serde(default)]
     pub payload: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_event_ts")]
     pub ts: String,
 }
 

@@ -575,7 +575,8 @@ internal fun SessionChoiceBlock(block: GenUiGateResult, onSubmit: ((String) -> U
     val allowed = block as? GenUiGateResult.Allowed
     val selectable = allowed != null && allowed.kind == GenUiAllowedKind.SELECT_LIST
     var selectedId by remember(allowed?.id) { mutableStateOf<String?>(null) }
-    val enabled = selectable && onSubmit != null
+    val isFinished = allowed != null && (allowed.isSubmitted || allowed.isTerminal)
+    val enabled = selectable && onSubmit != null && !isFinished
     val selected = allowed?.payload?.options?.firstOrNull { it.id == selectedId }
     GenUiFrame(
         result = block,

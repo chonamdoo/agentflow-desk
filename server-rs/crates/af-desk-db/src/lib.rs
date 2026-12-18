@@ -36,6 +36,7 @@ pub mod models;
 mod personal_access;
 pub mod personal_assist;
 pub mod personal_drafts;
+pub mod personal_safety;
 pub mod pm_swarm;
 pub mod project_brief_read;
 pub mod project_config;

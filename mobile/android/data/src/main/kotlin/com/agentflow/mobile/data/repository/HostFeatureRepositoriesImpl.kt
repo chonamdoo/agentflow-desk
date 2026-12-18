@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotChatSendResult
@@ -40,8 +41,7 @@ import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonPrimitive
 import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import java.security.MessageDigest
 import java.util.UUID
@@ -70,8 +70,8 @@ class GenUiRepositoryImpl @Inject constructor(
                 throw IllegalStateException("봇 양식 조회 실패 (HTTP ${response.code()})")
             }
             val blocks = response.body()?.blocks.orEmpty().filter { block ->
-                val blockBotId = block["botId"]?.jsonPrimitive?.contentOrNull?.trim()
-                blockBotId.isNullOrEmpty() || blockBotId == botId
+                val blockBotId = block["botId"]
+                blockBotId == null || (A2UiRawJson.hasValidBotId(block) && (blockBotId as? JsonPrimitive)?.content == botId)
             }
             Result.success(blocks)
         } catch (e: CancellationException) {

@@ -1031,6 +1031,7 @@ impl ServerState {
             remove_owned_server_json(dir);
         }
         if let Some(db) = &self.db {
+            self.batch2_state.personal.finish(&self.batch2_state, db);
             let _ = db.close();
         }
         if let Ok(mut guard) = self.lock.lock()

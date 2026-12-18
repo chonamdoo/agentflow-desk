@@ -1,18 +1,24 @@
 import AgentFlowDomain
 import Foundation
 
-struct ReplyStyleContext: Decodable, Sendable, Equatable {
+package struct ReplyStyleContext: Decodable, Sendable, Equatable {
     let accountId: String
     let deviceId: String
 
     var valid: Bool {
-        [accountId, deviceId].allSatisfy { value in
-            (1...128).contains(value.utf8.count)
-                && value.utf8.allSatisfy { byte in
-                    (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
-                        || [45, 46, 58, 95].contains(byte)
-                }
-        }
+        [accountId, deviceId].allSatisfy(Self.validId)
+    }
+
+    static func validId(_ value: String) -> Bool {
+        (1...128).contains(value.utf8.count)
+            && value.utf8.allSatisfy { byte in
+                (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+                    || [45, 46, 58, 95].contains(byte)
+            }
+    }
+
+    static func validPathId(_ value: String) -> Bool {
+        validId(value) && value != "." && value != ".."
     }
 }
 
@@ -27,6 +33,7 @@ private struct ReplyStyleSnapshot: Decodable {
 struct ReplyStyleResponse: Decodable, Sendable {
     struct Example: Decodable, Sendable {
         let accountId: String
+        let exampleId: String?
     }
 
     let accountId: String
@@ -40,12 +47,16 @@ struct ReplyStyleResponse: Decodable, Sendable {
 }
 
 package struct ReplyStyleSettings: Sendable {
-    fileprivate let identity: ReplyStyleContext
+    package let identity: ReplyStyleContext
     package let count: Int
 
     package func canSave(_ draft: String) -> Bool {
+        count < 10 && canRequestDraft(draft)
+    }
+
+    package func canRequestDraft(_ draft: String) -> Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        return count < 10 && (1...1000).contains(text.unicodeScalars.count)
+        return (1...1000).contains(text.unicodeScalars.count)
             && draft.unicodeScalars.allSatisfy { scalar in
                 let code = scalar.value
                 return [9, 10, 13].contains(code) || (code >= 32 && !(127...159).contains(code))
@@ -69,8 +80,8 @@ package enum ReplyStyleFailure: Error, Equatable {
 
 package enum ReplyStyleAction: Sendable {
     case load
-    case save(ReplyStyleSettings, String)
-    case revoke(ReplyStyleSettings)
+    case save(ReplyStyleSettings, String, PersonalSendPermit)
+    case revoke(ReplyStyleSettings, PersonalSendPermit)
 }
 
 extension WorkspaceClient {
@@ -109,11 +120,12 @@ extension WorkspaceClient {
             switch action {
             case .load:
                 break
-            case let .save(settings, text):
+            case let .save(settings, text, permit):
                 guard settings.identity == identity else { throw DomainError.noActiveProfile }
                 guard settings.canSave(text) else { throw ReplyStyleFailure.rejected }
                 struct Saved: Decodable { let example: ReplyStyleResponse.Example }
                 let saved: Saved
+                try permit.claim()
                 do {
                     saved = try await api.post(
                         baseURL: url, path: path + "/examples",
@@ -129,9 +141,10 @@ extension WorkspaceClient {
                     throw ReplyStyleFailure.rejected
                 }
                 guard saved.example.accountId == identity.accountId else { throw DomainError.noActiveProfile }
-            case let .revoke(settings):
+            case let .revoke(settings, permit):
                 guard settings.identity == identity else { throw DomainError.noActiveProfile }
                 struct Revoked: Decodable { let revoked: Bool }
+                try permit.claim()
                 let result: Revoked = try await api.post(
                     baseURL: url, path: path + "/revoke", body: ["accountId": identity.accountId], bearerToken: session.token, classifyReplyStyle: true
                 )
