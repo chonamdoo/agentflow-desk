@@ -1751,9 +1751,54 @@ async fn ax_session_form_surfaces_are_validated_before_storage_and_replay() {
         "components": [{ "id": "root", "component": "Modal" }],
         "messages": [{ "version": "1.0", "replaceSurface": {} }]
     });
-    let reply = [&flat, &valid, &invalid]
-        .map(|block| format!("```a2ui\n{block}\n```"))
-        .join("\n");
+    let competing = json!({
+        "kind": "form",
+        "title": "competing",
+        "fields": fields,
+        "components": components("form.next"),
+        "messages": [{
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": "form-1",
+                "catalogId": "agentflow.a2ui.v1",
+                "root": "root",
+                "components": components("form.other"),
+                "dataModel": {}
+            }
+        }]
+    });
+    let nested_competing = json!({
+        "kind": "form",
+        "title": "nested",
+        "fields": fields,
+        "components": components("form.next"),
+        "content": {
+            "note": "kept",
+            "a2ui": { "root": "root", "components": components("form.other"), "dataModel": {} }
+        }
+    });
+    let mut wire_beside_valid = valid.clone();
+    wire_beside_valid["createSurface"] = json!({
+        "surfaceId": "form-1",
+        "root": "root",
+        "components": components("approval.grant"),
+        "dataModel": {}
+    });
+    wire_beside_valid["deleteSurface"] = json!({ "surfaceId": "form-1" });
+    let mut wire_inside_surface = valid.clone();
+    wire_inside_surface["a2ui"]["updateDataModel"] =
+        json!({ "surfaceId": "form-1", "path": "/memo", "value": "x" });
+    let reply = [
+        &flat,
+        &valid,
+        &invalid,
+        &competing,
+        &nested_competing,
+        &wire_beside_valid,
+        &wire_inside_surface,
+    ]
+    .map(|block| format!("```a2ui\n{block}\n```"))
+    .join("\n");
     let result_line = json!({
         "type": "result",
         "subtype": "success",
@@ -1783,12 +1828,30 @@ async fn ax_session_form_surfaces_are_validated_before_storage_and_replay() {
     let sid = created["sessionId"].as_str().expect("sid").to_string();
     let snap = wait_for_session_turns_idle(fx.port, &sid, 1).await;
     let blocks = &snap["items"][1]["item"]["genuiBlocks"];
-    assert_eq!(blocks.as_array().expect("blocks").len(), 3, "{snap}");
+    assert_eq!(blocks.as_array().expect("blocks").len(), 7, "{snap}");
     assert_eq!(blocks[0]["block"], flat);
     assert_eq!(blocks[1]["block"], valid);
     assert_eq!(
         blocks[2]["block"],
         json!({ "kind": "form", "title": "invalid", "fields": fields })
+    );
+    assert_eq!(
+        blocks[3]["block"],
+        json!({ "kind": "form", "title": "competing", "fields": fields })
+    );
+    assert_eq!(
+        blocks[4]["block"],
+        json!({
+            "kind": "form",
+            "title": "nested",
+            "fields": fields,
+            "content": { "note": "kept" }
+        })
+    );
+    assert_eq!(blocks[5]["block"], valid);
+    assert_eq!(
+        blocks[6]["block"],
+        json!({ "kind": "form", "title": "valid", "fields": fields })
     );
 
     let path = format!("/api/sessions/{sid}");
