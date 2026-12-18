@@ -28,10 +28,15 @@ async function check(device, theme) {
         await frame.locator("body").evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
         const names = await tabs.locator(":scope > button:visible").allInnerTexts();
         assert.deepEqual(names.map(t=>t.trim()),["홈","확인","프로젝트"],key);
-        if (await tabs.evaluate(nav => nav.classList.contains("appTabs"))) {
-          const widths = await tabs.evaluate(nav => getComputedStyle(nav).gridTemplateColumns.split(" ").map(parseFloat));
-          assert.equal(widths.length,3,key+" tab columns");
-          assert(Math.min(...widths)>0 && Math.max(...widths)-Math.min(...widths)<1,key+" equal tabs");
+        if (device === "Web") {
+          const equal = await tabs.locator(":scope > button:visible").evaluateAll(buttons => {
+            const nav = buttons[0].parentElement;
+            const style = getComputedStyle(nav);
+            const gap = parseFloat(style.columnGap) || 0;
+            const space = nav.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - gap * 2;
+            return buttons.every(button => Math.abs(button.getBoundingClientRect().width - space / 3) < 1);
+          });
+          assert(equal,key+" equal tabs");
         }
         const bounds = await tabs.boundingBox();
         assert(bounds.x>=0 && bounds.y+bounds.height<=height && bounds.x+bounds.width<=width,key);
