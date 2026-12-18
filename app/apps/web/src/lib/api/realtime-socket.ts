@@ -28,6 +28,7 @@ function normalizeServerMessage(raw: unknown): unknown {
 
 export interface RealtimeSocketOptions {
   readonly onAuthRevoked?: (reason: string) => void;
+  readonly onRefused?: () => void;
 }
 
 interface Subscription {
@@ -85,7 +86,9 @@ export class RealtimeSocket {
     this.setState("connecting");
     const ws = new WebSocket(this.url);
     this.ws = ws;
+    let opened = false;
     ws.onopen = () => {
+      opened = true;
       this.delay = 500;
       this.sendSubscribe();
     };
@@ -99,6 +102,7 @@ export class RealtimeSocket {
         return;
       }
       if (!this.subscription) return;
+      if (!opened) this.options.onRefused?.();
       this.timer = setTimeout(() => this.connect(), this.delay);
       this.delay = Math.min(this.delay * 2, 10_000);
     };

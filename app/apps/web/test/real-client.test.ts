@@ -160,6 +160,21 @@ describe("RealtimeSocket", () => {
     expect(onAuthRevoked).toHaveBeenCalledWith("session_revoked");
     expect(states.at(-1)).toBe("closed");
   });
+
+  it("reports a refused handshake but not the loss of an open socket", () => {
+    const onRefused = vi.fn();
+    const socket = new RealtimeSocket("ws://127.0.0.1:1/ws", { onRefused });
+    const stop = socket.subscribe(0, () => {});
+    FakeSocket.instances[0]?.open();
+    FakeSocket.instances[0]?.drop();
+    expect(onRefused).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(600);
+    FakeSocket.instances[1]?.drop();
+    expect(onRefused).toHaveBeenCalledTimes(1);
+    stop();
+    vi.advanceTimersByTime(30_000);
+    expect(onRefused).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("terminal channel", () => {

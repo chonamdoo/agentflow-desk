@@ -169,6 +169,10 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
   const socket = new RealtimeSocket(`${wsBase}/ws`, {
     onAuthRevoked:
       opts.onUnauthorized ?? (() => useConnectionStore.getState().setAuth("unauthorized")),
+    onRefused: () => {
+      if (useConnectionStore.getState().auth === "unauthorized") return;
+      void get("/host/status", HostStatusResponse.parse).catch(() => undefined);
+    },
   });
   const enc = encodeURIComponent;
   const parseFileList = (raw: unknown): SessionFileList => {
