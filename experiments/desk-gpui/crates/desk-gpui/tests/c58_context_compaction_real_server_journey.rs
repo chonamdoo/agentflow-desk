@@ -788,6 +788,7 @@ pub fn run() {
                 )
                 .await;
 
+                let fetches_before_zero = usage_requests.times(&sid).len();
                 let (st_z, _) = http_json(
                     &base_url_for_app,
                     "POST",
@@ -797,11 +798,11 @@ pub fn run() {
                 );
                 assert_eq!(st_z, 200);
                 wait_server_session_idle(&base_url_for_app, host_token, &sid, 2);
-                backend.refresh_status_bar_session_usage(sid.clone());
+                let zero_idle_at = Instant::now();
                 wait_for(
                     cx,
-                    "observed zero contextUsage in ThreadPane",
-                    Duration::from_secs(15),
+                    "observed zero contextUsage in ThreadPane without a manual fetch",
+                    USAGE_THROTTLE * 3,
                     |cx| {
                         app_entity
                             .read_with(cx, |app, cx| {
@@ -830,7 +831,15 @@ pub fn run() {
                 assert!(d_zero.is_observed);
                 assert_eq!(d_zero.usage_summary, "0 / 200K · 잔량 200K · 0%");
                 assert_eq!(d_zero.used_percent_clamped, Some(0.0));
-                eprintln!("C58_STEP2_OBSERVED_ZERO_VERIFIED");
+                let zero_fetches = usage_requests.times(&sid).len() - fetches_before_zero;
+                assert!(
+                    (1..=2).contains(&zero_fetches),
+                    "expected 1..=2 automatic usage fetches after turn 2, got {zero_fetches}"
+                );
+                eprintln!(
+                    "C58_STEP2_OBSERVED_ZERO_VERIFIED refreshed_after={:?} fetches={zero_fetches}",
+                    zero_idle_at.elapsed()
+                );
 
                 let [bot_a, bot_b] = ["c58-usage-a", "c58-usage-b"].map(|slug| {
                     let (status, body) = http_json(
@@ -1344,6 +1353,7 @@ pub fn run() {
                 })
                 .await;
 
+                let fetches_before_turn = usage_requests.times(&sid).len();
                 let (st_hi, _) = http_json(
                     &base_url_for_app,
                     "POST",
@@ -1353,11 +1363,11 @@ pub fn run() {
                 );
                 assert_eq!(st_hi, 200);
                 wait_server_session_idle(&base_url_for_app, host_token, &sid, 3);
-                backend.refresh_status_bar_session_usage(sid.clone());
+                let idle_at = Instant::now();
                 wait_for(
                     cx,
-                    "wouldTrigger true while counts remain 0",
-                    Duration::from_secs(15),
+                    "session usage refreshed after the turn without a manual fetch",
+                    USAGE_THROTTLE * 3,
                     |cx| {
                         app_entity
                             .read_with(cx, |app, cx| {
@@ -1386,6 +1396,15 @@ pub fn run() {
                             .expect("pre_compact_ctx")
                     })
                     .expect("read pre_compact_ctx");
+                let high_fetches = usage_requests.times(&sid).len() - fetches_before_turn;
+                assert!(
+                    (1..=2).contains(&high_fetches),
+                    "expected 1..=2 automatic usage fetches after turn 3, got {high_fetches}"
+                );
+                eprintln!(
+                    "C58_STEP5A_SESSION_USAGE_REFRESHED_AFTER_TURN refreshed_after={:?} fetches={high_fetches}",
+                    idle_at.elapsed()
+                );
                 assert!(should_show_compact_suggestion_for_context(
                     false,
                     Some(&pre_compact_ctx),
@@ -1402,11 +1421,10 @@ pub fn run() {
                 );
                 assert_eq!(st_cf, 200);
                 wait_server_session_idle(&base_url_for_app, host_token, &sid, 4);
-                backend.refresh_status_bar_session_usage(sid.clone());
                 wait_for(
                     cx,
-                    "actual autoCompactCount incremented to 1",
-                    Duration::from_secs(15),
+                    "actual autoCompactCount incremented to 1 without a manual fetch",
+                    USAGE_THROTTLE * 3,
                     |cx| {
                         app_entity
                             .read_with(cx, |app, cx| {
