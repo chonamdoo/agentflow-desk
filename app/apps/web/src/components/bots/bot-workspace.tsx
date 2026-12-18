@@ -262,8 +262,8 @@ export interface BotRosterItem {
   memoryNotes: Array<{
     noteId: string;
     title: string;
-    provenance: "owner" | "bot_proposed" | "external";
-    status: "active" | "pending" | "quarantined";
+    provenance: "owner" | "verified" | "bot_proposed" | "external";
+    status: "active" | "pending" | "quarantined" | "expired" | "unknown";
     expiresAt?: string;
   }>;
   guards: Array<{ actionClass: string; mode: string }>;
@@ -6208,7 +6208,9 @@ export function BotWorkspace({
                             ? "taint"
                             : note.status === "pending"
                               ? "needs"
-                              : "done";
+                              : note.status === "active"
+                                ? "done"
+                                : "idle";
                         return (
                           <li key={note.noteId} className="flex flex-col gap-1 p-3">
                             <div className="flex items-center justify-between gap-2">
