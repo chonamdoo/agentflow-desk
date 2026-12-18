@@ -1,8 +1,9 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Page, type TestInfo, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
+import { captureLayout, layoutSizes } from "./support/web-layout";
 
 async function measureBannerLayout(page: Page, testId: string) {
   return page.evaluate((id) => {
@@ -10,7 +11,7 @@ async function measureBannerLayout(page: Page, testId: string) {
     if (!el) return null;
     const rect = el.getBoundingClientRect();
     const cs = getComputedStyle(el);
-    const btn = el.querySelector('[data-testid="close-page-viewer-btn"]');
+    const btn = el.querySelector("button");
     const btnRect = btn ? btn.getBoundingClientRect() : null;
     const textEl = el.querySelector("span");
     const textRect = textEl ? textEl.getBoundingClientRect() : null;
@@ -64,6 +65,140 @@ async function measureBannerLayout(page: Page, testId: string) {
   }, testId);
 }
 
+async function setupViewer(page: Page, server: Awaited<ReturnType<typeof startE2eServer>>) {
+  const api = async <T>(path: string, data: object, method = "POST"): Promise<T> => {
+    const res = await page.request.fetch(`${server.url}/api/${path}`, {
+      method,
+      data,
+      headers: { authorization: `Bearer ${server.token}` },
+    });
+    expect(res.ok(), `${path}: ${res.status()}`).toBe(true);
+    return (await res.json()) as T;
+  };
+
+  await api("setup/complete", {});
+  await api(
+    "settings",
+    {
+      providers: {
+        allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
+      },
+    },
+    "PATCH",
+  );
+
+  const botId = "loading-preview-bot";
+  await api("bots", {
+    botId,
+    slug: botId,
+    displayName: botId,
+    role: "writer",
+    agentHarness: "claude",
+    model: discoveredModel,
+    instructionsMd: "Brief replies.",
+  });
+
+  return { api, botId };
+}
+
+async function checkNotice(page: Page, info: TestInfo, state: "expired" | "error") {
+  const testId = `stored-page-${state}`;
+  const card = page.getByTestId(testId);
+  for (const theme of ["dark", "light"]) {
+    await page.evaluate((mode) => {
+      document.documentElement.classList.toggle("dark", mode === "dark");
+      document.documentElement.style.colorScheme = mode;
+    }, theme);
+    for (const [width, height] of [
+      ...layoutSizes(1440),
+      ...layoutSizes(390),
+      ...layoutSizes(320),
+    ]) {
+      await page.setViewportSize({ width, height });
+      await card.scrollIntoViewIfNeeded();
+      await captureLayout(card, info, `${state}-${theme}-${width}`);
+      const bounds = await measureBannerLayout(page, testId);
+      expect(bounds?.symmetricPaddingDiffPx).toBeLessThanOrEqual(1.5);
+      expect(bounds).toMatchObject({
+        overflowX: 0,
+        overlap: false,
+        btnClipped: false,
+        textClipped: false,
+        outsideViewport: false,
+      });
+    }
+  }
+}
+
+test("Expired previews stop displaying content until a fresh version is explicitly requested", async ({
+  page,
+}, info) => {
+  const server = await startE2eServer({ env: withClaudeDiscovery });
+  try {
+    const { api, botId } = await setupViewer(page, server);
+    const pages = `bots/${botId}/pages`;
+    const title = "Temporary report";
+    const report = (body: string) => ({
+      sourceKind: "page_blocks_v1",
+      title,
+      blocks: [{ kind: "Callout", tone: "info", title: "Delivery", body }],
+    });
+    await page.goto(server.launchUrl);
+    const { pageId, expiresAt } = await api<{ pageId: string; expiresAt: number }>(pages, {
+      ...report("Temporary body"),
+      ttlSeconds: 6,
+    });
+    const url = `${server.url}/api/${pages}/${pageId}/bundle`;
+    const statuses: number[] = [];
+    page.on("response", (res) => {
+      if (res.url() === url) statuses.push(res.status());
+    });
+    await page.goto(`${server.url}/bots`);
+    await page.getByTestId(`library-row-${pageId}`).getByText(title).click();
+    const viewer = page.getByTestId("bot-pages-viewer");
+    const expired = page.getByTestId("stored-page-expired");
+    const error = page.getByTestId("stored-page-error");
+    await expect(viewer).toContainText("Temporary body");
+    await expect(viewer).toHaveCount(0);
+    await expect(page.getByText("Temporary body")).toHaveCount(0);
+    await expect(expired).toContainText("표시 유효 시간이 지났습니다", { timeout: 2000 });
+    await expect(error).toHaveCount(0);
+    await checkNotice(page, info, "expired");
+    expect(statuses).toEqual([200]);
+    await expect.poll(() => Date.now()).toBeGreaterThan(expiresAt);
+    const denied = page.waitForResponse((res) => res.url() === url);
+    await expired.getByRole("button", { name: "다시 열기" }).click();
+    expect(await (await denied).json()).toMatchObject({ error: { code: "page_expired" } });
+    await expect(error).toContainText("410");
+    await expect(viewer).toHaveCount(0);
+    await expect(expired).toHaveCount(0);
+    await checkNotice(page, info, "error");
+    const refreshed = await api<{ expiresAt: number }>(pages, {
+      ...report("New version"),
+      pageId,
+      ttlSeconds: 6,
+    });
+    await error.getByRole("button", { name: "다시 시도" }).click();
+    await expect(viewer).toContainText("New version");
+    await expect(page.getByText("Temporary body")).toHaveCount(0);
+    await expect(error).toHaveCount(0);
+    const cdp = await page.context().newCDPSession(page);
+    try {
+      await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
+      await expect.poll(() => Date.now()).toBeGreaterThan(refreshed.expiresAt);
+    } finally {
+      await cdp.send("Page.setWebLifecycleState", { state: "active" });
+      await cdp.detach();
+    }
+    await expect(expired).toBeVisible({ timeout: 2000 });
+    await expect(viewer).toHaveCount(0);
+    await expect(page.getByText("New version")).toHaveCount(0);
+    expect(statuses).toEqual([200, 410, 200]);
+  } finally {
+    await server.stop();
+  }
+});
+
 test("Stored page viewer renders loading status with cancel control while real server bundle fetch is in flight, handles error/empty states, and passes dark/light layout bounds", async ({
   page,
 }) => {
@@ -73,38 +208,7 @@ test("Stored page viewer renders loading status with cancel control while real s
   page.on("pageerror", (err) => errors.push(err.message));
 
   try {
-    const api = async <T>(path: string, data: object, method = "POST"): Promise<T> => {
-      const res = await page.request.fetch(`${server.url}/api/${path}`, {
-        method,
-        data,
-        headers: { authorization: `Bearer ${server.token}` },
-      });
-      expect(res.ok(), `${path}: ${res.status()}`).toBe(true);
-      return (await res.json()) as T;
-    };
-
-    await api("setup/complete", {});
-    await api(
-      "settings",
-      {
-        providers: {
-          allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
-        },
-      },
-      "PATCH",
-    );
-
-    const botId = "loading-preview-bot";
-    await api("bots", {
-      botId,
-      slug: botId,
-      displayName: botId,
-      role: "writer",
-      agentHarness: "claude",
-      model: discoveredModel,
-      instructionsMd: "Brief replies.",
-    });
-
+    const { api, botId } = await setupViewer(page, server);
     const created = await api<{ pageId: string }>(`bots/${botId}/pages`, {
       sourceKind: "page_blocks_v1",
       title: "Loading check report",
@@ -153,7 +257,7 @@ test("Stored page viewer renders loading status with cancel control while real s
     await expect(emptyRow).toBeVisible();
     await expect(revokedRow).toBeVisible();
 
-    await setLatency(4_000);
+    await setLatency(10_000);
     await row.getByText("Loading check report").click();
     await expect(loadingCard).toBeVisible();
     await expect(loadingCard).toHaveAttribute("role", "status");
@@ -170,10 +274,12 @@ test("Stored page viewer renders loading status with cancel control while real s
         document.documentElement.classList.toggle("dark", mode === "dark");
         document.documentElement.style.colorScheme = mode;
       }, theme);
-      for (const vp of [
-        { name: "1280x800", width: 1280, height: 800 },
-        { name: "390x844", width: 390, height: 844 },
+      for (const [width, height] of [
+        ...layoutSizes(1440),
+        ...layoutSizes(390),
+        ...layoutSizes(320),
       ]) {
+        const vp = { name: `${width}x${height}`, width, height };
         await page.setViewportSize({ width: vp.width, height: vp.height });
         await loadingCard.scrollIntoViewIfNeeded();
         const m = await measureBannerLayout(page, "stored-page-loading");
@@ -235,7 +341,11 @@ test("Stored page viewer renders loading status with cancel control while real s
     await expect(viewer).toHaveCount(0);
 
     await api(`bots/${botId}/pages/${revokedPageId}/revoke`, {});
+    const revoked = page.waitForResponse((res) =>
+      res.url().endsWith(`/pages/${revokedPageId}/bundle`),
+    );
     await revokedRow.getByText("Revoked error report").click();
+    expect(await (await revoked).json()).toMatchObject({ error: { code: "page_revoked" } });
     await expect(errorCard).toBeVisible();
     await expect(errorCard).toHaveAttribute("role", "alert");
     await expect(viewer).toHaveCount(0);

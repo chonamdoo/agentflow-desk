@@ -850,7 +850,7 @@ export async function fetchBotPageBundle(
   botId: string,
   pageId: string,
   signal?: AbortSignal,
-): Promise<{ ok: true; bundle: PagePreview } | { ok: false; error: string }> {
+): Promise<{ ok: true; bundle: PagePreview } | { ok: false; error: string; gone?: boolean }> {
   try {
     const requestedAt = { monotonic: performance.now(), wall: Date.now() };
     const res = await fetch(
@@ -858,7 +858,11 @@ export async function fetchBotPageBundle(
       { credentials: "include", signal, cache: "no-store" },
     );
     if (!res.ok) {
-      return { ok: false, error: await readApiErrorMessage(res, "Failed to load page bundle") };
+      return {
+        ok: false,
+        gone: res.status === 410,
+        error: await readApiErrorMessage(res, "Failed to load page bundle"),
+      };
     }
     const bundle = readPagePreview(
       await res.json(),

@@ -412,6 +412,8 @@ describe("page preview dual-clock expiry monitor and hook", () => {
       await vi.advanceTimersByTimeAsync(15_000);
     });
     expect(performance.now() - monoBeforeSleep).toBe(15_000);
+    expect(result.current.blocked).toBe("expired");
+    act(() => result.current.changed({ botId: "bot-chief", pageId: "page-exp-1" }, false));
     expect(result.current.bundle).toBeNull();
     expect(fetchCount).toBe(1);
     await act(async () => {
@@ -442,6 +444,7 @@ describe("page preview dual-clock expiry monitor and hook", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     expect(result.current.bundle).toBeNull();
+    expect(result.current.blocked).toBe("expired");
     expect(fetchCount).toBe(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
@@ -450,7 +453,7 @@ describe("page preview dual-clock expiry monitor and hook", () => {
 
     expiresAt = null;
     act(() => {
-      result.current.open("bot-chief", "page-exp-1");
+      result.current.retry();
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10);
