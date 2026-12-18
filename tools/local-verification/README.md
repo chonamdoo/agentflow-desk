@@ -47,16 +47,49 @@ node tools/local-verification/qa-shadow.mjs replay /absolute/folder/shadow-ID.js
 
 - `compare`는 두 커밋의 공통 조상부터 대상 커밋까지 읽는다. 커밋하지 않은 변경은 포함하지 않는다. 기본은 구현 중 확인용 `local-feedback`이며 무거운 검사를 최종 단계로 미룬다. `--final`은 검증기와 같은 기준으로 비교한다.
 - `--explicit-qa`는 사용자가 QA를 요청한 경우다. `--dev-check-log FILE`은 `tools/dev-check.py`의 표준 오류 로그에서 계획한 작업과 실제 `wait_s`, `run_s`를 읽는다. 측정값이 없으면 `null`이다.
-- 파일은 `--evidence`로 지정한 기존 폴더에만 남긴다. 패치 원문은 기록하지 않고 해시만 남긴다. 경로 이름은 남는다.
-- `id`는 커밋, 변경 내용, 기존 검사, 규칙 파일 해시와 선택 결과로 만든다. 같은 값이면 Claude, Codex, AGY에서 같은 `id`가 나온다. `replay`는 다시 계산해 다르면 종료 코드 1과 바뀐 항목을 낸다.
+- 파일은 `--evidence`로 지정한 기존 폴더에만 남긴다. 패치 원문은 기록하지 않는다. 경로 이름은 남는다.
+- `id`는 커밋, 변경 경로·상태·Git 모드, 기존 검사, 규칙표 해시(`rules`), 기준 커밋 fixture 목록의 해시(`fixtures`), 코드 파일 해시(`policy`)와 선택 결과로 만든다. 같은 값이면 Claude, Codex, AGY에서 같은 `id`가 나온다. `replay`는 다시 계산해 다르면 종료 코드 1과 바뀐 항목을 낸다. 파서가 없으므로 파서 버전 때문에 결과가 달라지지 않는다.
 - `blocked`는 선택 규칙이 범위를 확정하지 못했다는 관찰값이다. 병합을 막지 않는다.
+
+### 경로 규칙표
+
+`qa-scope.mjs`는 변경 경로, 상태(`A`, `M`, `D`, `R`), Git 모드만 읽는다. 파일 내용과 패치를 읽지 않고, 파서와 캐시도 없다. 규칙표 `table`은 코드와 같은 파일에 있어 같은 서명으로 고정된다. 여러 파일은 검사의 합집합이고, 하나라도 보류면 전체가 보류다.
+
+| 분류 | 예 | 추가 검사 |
+|---|---|---|
+| `doc` | `README.md`, `docs/**/*.md`(정책 단어 없음) | 없음 |
+| `copy` | `*.css`, 이미지, `strings.xml`, `i18n/*.json`, `*.xcstrings` | `focused` |
+| `code` | 위험 단어가 없는 제품 소스 | `focused`, `pair` |
+| `guard` | 시험, `fixtures/`, `mock/`, 스냅숏, fixture 목록의 파일, 새로 추가한 제품 소스 | `focused`, `pair`, `mutation` |
+| `access`, `data` | 경로 단어 `auth`·`policy`·`approval`·`parse`·`storage`·`json` 등, `af-policy`·`af-desk-db` | `focused`, `pair`, `property`, `mutation` |
+| `ordering` | 경로 단어 `lease`·`sync`·`retry`·`worker`·`stream` 등, `design/model/` | 다섯 검사 모두 |
+| `policy` | `tools/**`, `skills/**`, `.github/**`, `AGENTS.md`, `REVIEW.md`, `CLAUDE.md`, `design/SPEC/**`, `docs/adr/**`, `docs/qa/**`, `*-policy.md`, 패키지·잠금·빌드 설정 | 다섯 검사 모두 |
+
+- 다음은 보류한다: 규칙표에 없는 경로, 심볼릭 링크(`120000`), 하위 모듈(`160000`), 모드 변경, 실행 권한이 있는 새 파일, 형식 변경(`T`), 2,000개를 넘는 파일, 기준 커밋의 fixture 목록을 읽지 못한 제품 소스 변경.
+- 이름 변경은 옛 경로와 새 경로의 분류를 합친다. 정책 파일을 문서로 옮겨도 최대 검사다.
+- 위험 판정은 경로 단어로만 한다. 파일 이름에 위험 단어가 없는 권한 비교 변경은 `focused`, `pair`만 고른다. `pair`가 허용·거부 쌍을 확인한다.
+- 문서 안의 명령이나 표시 문구만 바꾼 `.tsx`를 따로 구별하지 않는다. 문구 catalog 경로만 `copy`다.
+
+### fixture 목록
+
+`fixture-sensitive-paths.txt`는 fixture 경로 밖에 있으면서 fixture를 쓰는 제품 파일 목록이다. 분류기는 대상 커밋이 아니라 기준 커밋의 목록만 읽는다. 목록이나 규칙표를 바꾸는 변경은 `policy`라서 자기 검사를 면제하지 못한다.
+
+```sh
+node tools/local-verification/check-fixture-list.mjs --check
+node tools/local-verification/check-fixture-list.mjs --write
+```
+
+- 목록에는 세 가지가 들어간다. `app/**` JS·TS에서 fixture를 거꾸로 따라간 import(시험·mock 파일은 통과하고 제품 파일에서 멈춤), fixture를 언급하는 Rust·Kotlin·Swift·Java 제품 파일, `tools/verify-property-mutations.sh`에 등록된 변이 대상이다.
+- 해석하지 못한 상대 경로 import, 문자열이 아닌 `import()`, `import.meta.glob`, fixture 경로 문자열이 있는 파일은 목록에 넣는다.
+- `tools/check-adr-ci.sh` Stage 10이 `--check`를 실행한다. 차이가 있으면 CI가 실패한다.
 
 ### 검증 실행에서 함께 기록하기 (기본 꺼짐)
 
-**기본 적용은 보류 상태다.** 이슈 #1928의 보류 기준은 추가 지연 p95 100ms 초과 또는 근거 부족이다. 지금은 둘 다 해당한다.
+**기본 적용은 보류 상태다.** 지연 기준은 충족했지만 무거운 검사 절감이 아래 삭제 조건 2에 걸린다.
 
-- 별도 프로세스의 중앙값은 사례별로 225ms와 416ms였다(각 7회, 부하가 있던 Mac 한 대). p95를 확정할 표본은 아니지만 중앙값부터 100ms를 넘는다.
-- 실제 모델 비교에서는 일부 실행이 차단 판정을 받았다. 시간, 비용, 토큰이 줄었다는 근거는 없다.
+- 이 저장소 첫 부모 이력 200커밋을 다시 재생했다. Node 시작과 Git을 포함한 `qa-shadow.mjs record` 한 번의 p50은 51.3ms, p95는 54.3ms, 최악은 62.3ms다(Mac 한 대, 현재 fixture 목록 기준).
+- 같은 재생에서 `mutation`이나 `model`을 고르지 않은 커밋은 8개(4%)다. 150개 커밋이 시험 파일을 바꿨고, 61개는 시험 변경만으로 `mutation`이 선택됐다. 정책 파일만으로 선택된 커밋은 24개다.
+- 실제 모델 비교에서 시간, 비용, 토큰이 줄었다는 근거는 아직 없다.
 
 기록이 필요한 로컬 실행에서만 직접 켠다.
 
@@ -66,11 +99,34 @@ AF_QA_SHADOW=1 git af-verify 123
 
 - 값이 정확히 `1`일 때만 켠다. 값이 없거나 `0`, `true`처럼 다르면 프로세스를 시작하지 않고 안내도 내지 않는다. `check`, `complete`, `merge`, `metrics`, `install`에서는 `1`이어도 실행하지 않는다.
 - 필수 검사는 켜든 끄든 같다. 검증기는 이 변수를 지운 뒤 필수 검사를 시작한다. 결과는 통과 판정, 종료 코드, 표준 출력, 서명된 이력에 들어가지 않는다.
-- 검증 계획을 확인한 실행만 대상이다. 필수 검사 결과를 정하고 잠금을 푼 뒤 별도 프로세스로 시작한다. 검증이 실패해도 기록한다. 요약 한 줄은 표준 오류에, 상세 기록은 설치 폴더의 `shadow/`에 남긴다.
+- 검증 계획을 확인한 실행만 대상이다. 필수 검사 결과를 정하고 잠금을 푼 뒤 시작한다. 검증이 실패해도 기록한다. 요약 한 줄은 표준 오류에, 상세 기록은 설치 폴더의 `shadow/`에 남긴다.
+- 검증 계획의 경로가 모두 `doc`이나 `copy`이면 서명을 확인한 설치본을 같은 프로세스에서 불러와 기록한다. Git 한도는 2.5초다. 실제 변경이 일반 파일의 추가·수정·삭제가 아니거나 다른 분류가 섞이면 아래 별도 프로세스로 넘긴다.
 - 별도 프로세스의 한도는 실행 5초, V8 힙 256MB, 표준 출력 16KiB다. 환경 변수는 `PATH`와 `HOME`만 넘긴다. 시간이나 출력 한도를 넘거나 중단 신호를 받으면 자식까지 종료하고 `Shadow QA unavailable`을 표시한다. 켠 실행의 종료는 최대 약 5초 늦어질 수 있다.
 - 힙 한도는 힙 밖의 버퍼를 제한하지 않는다. 검증기 자체가 `SIGKILL`로 종료되면 5초 한도도 적용되지 않는다.
 
 설치는 `qa-scope.mjs`와 `qa-shadow.mjs`의 해시를 필수 파일과 같은 서명에 별도 항목으로 고정한다. 두 파일은 선택 항목이다. 읽거나 놓을 수 없으면 `Shadow QA not installed`를 표시하고 나머지를 설치한다. 켠 실행에서 해시가 다르거나 이전 설치본이면 시작하지 않고 `Shadow QA unavailable: shadow_integrity_mismatch`를 표시한다. 검토한 커밋에서 재설치하면 복구된다. 위의 `compare`와 `replay`는 이 설정과 관계없이 쓸 수 있다.
+
+### 지연과 절감 측정
+
+```sh
+node tools/local-verification/qa-bench.mjs latency BASE HEAD --pairs 30
+node tools/local-verification/qa-bench.mjs history --commits 200
+node tools/local-verification/qa-bench.mjs history --commits 200 --list tools/local-verification/fixture-sensitive-paths.txt
+```
+
+- `latency`는 검증기와 같은 순서로 같은 프로세스 기록을 먼저 시도하고, 거절되면 별도 프로세스로 잰다. `measurementKind`가 실제로 쓴 경로다.
+- `history`는 커밋마다 `qa-shadow.mjs record`를 새 프로세스로 실행해 Node 시작과 Git을 포함한 시간을 잰다. `heavySaving`은 `mutation`·`model`을 고르지 않고 보류도 아닌 커밋의 비율이다. `--list`는 과거 기준 커밋에 목록이 없을 때 쓰는 측정용 대체 목록이며 분류기 동작은 바꾸지 않는다.
+- `triviaOnlyFixtureTouches`는 fixture 민감 파일의 변경이 공백뿐인 커밋 수다. `git diff -w`는 측정에만 쓰고 선택 규칙에는 쓰지 않는다.
+
+### 삭제 조건 (ADR-0002)
+
+1. 놓친 결함이 1건 확인되면 `AF_QA_SHADOW`를 쓰지 않고 기존 전체 검사로 돌아간다.
+2. 200커밋 재생에서 무거운 검사 절감이 20% 미만이면 삭제한다. 위 측정은 4%라서 현재 이 조건에 해당한다.
+3. 분류 로직이 150줄을 넘거나 파일 내용 분석을 추가하자는 제안이 나오면 고치지 말고 다시 결정한다.
+4. 호스트 CLI나 CI가 같은 선택 기능을 제공하면 삭제한다.
+5. ADR-0023 주기(3~6개월)마다 다시 검토한다.
+
+200커밋 창에서 `triviaOnlyFixtureTouches`가 5 이상이면 공백·주석만 제거하는 구문 비교(B0)를 다시 논의한다. 그때도 주석은 변경으로 보고 이름 바꾸기 동등성은 쓰지 않는다.
 
 ### 선택한 검사와 실제 결과 대조
 

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { gitChanges, planQa } from './qa-scope.mjs'
+import { classify, fixtureList, gitChanges, needsList, planQa, ruleTableHash } from './qa-scope.mjs'
 
 const here = fileURLToPath(import.meta.url)
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -21,14 +21,11 @@ const git = (cwd, ...args) => execFileSync('git',['--no-replace-objects','--no-o
 const policy = () => Object.fromEntries(['qa-scope.mjs','qa-shadow.mjs']
   .map(file => [file,digest(readFileSync(new URL(file,import.meta.url)))]))
 
-export function select({base,head,required=[],explicitQa=false,phase='final'}, cwd) {
-  check(commit.test(base) && commit.test(head) && list(required) && typeof explicitQa==='boolean' &&
-    ['fast','final'].includes(phase),'invalid_shadow_request')
-  const changes = gitChanges(base,head,cwd)
-  const plan = planQa({changes,required,explicitQa,phase})
+export function buildRecord({base,head,required,explicitQa,phase}, changes, fixtures, cwd, plan=planQa({changes,required,explicitQa,phase,fixtures})) {
   const identity = {
     version:1,base,head,phase,explicitQa,existing:required,
     inputs:{changes:changes.length,sha256:digest(JSON.stringify(changes))},
+    rules:ruleTableHash,fixtures:fixtures?.sha256 ?? null,
     policy:policy(),
     selection:{
       extra:plan.extra,blocked:plan.blocked,dropped:required.filter(id => !plan.required.includes(id)),
@@ -41,6 +38,34 @@ export function select({base,head,required=[],explicitQa=false,phase='final'}, c
     id:digest(JSON.stringify(identity)),...identity,
     environment:{node:process.version,platform:process.platform,arch:process.arch,git:git(cwd,'--version')}
   }
+}
+
+const valid = ({base,head,required,explicitQa,phase}) => commit.test(base) && commit.test(head) && list(required) &&
+  typeof explicitQa==='boolean' && ['fast','final'].includes(phase)
+
+export function select({base,head,required=[],explicitQa=false,phase='final'}, cwd, options={}) {
+  const request = {base,head,required,explicitQa,phase}
+  check(valid(request),'invalid_shadow_request')
+  const changes = gitChanges(base,head,cwd,options)
+  const fixtures = changes.some(needsList) ? fixtureList(base,cwd,options) : null
+  return buildRecord(request,changes,fixtures,cwd)
+}
+
+export const fastChange = ({path,oldPath,status,oldMode,newMode}) => /^[AMD]$/.test(status) && !oldPath &&
+  [oldMode,newMode].every(mode => mode==='000000' || mode==='100644') && classify(path).every(name => name==='doc' || name==='copy')
+
+export function recordFast({base,head,plan,timing}, folder, cwd, {timeoutMs=2500,signal}={}) {
+  const request = {base,head,required:existingChecks,explicitQa:false,phase:'final'}
+  check(valid(request),'invalid_shadow_request')
+  let changes
+  try { changes = gitChanges(base,head,cwd,{timeoutMs,signal}) }
+  catch {
+    if (signal?.aborted) throw new Error('shadow_interrupted')
+    return null
+  }
+  if (!changes.length || !changes.every(fastChange)) return null
+  const entry = {...buildRecord(request,changes,null,cwd),plan,timing}
+  return summary(entry,publish(entry,folder))
 }
 
 export function replay(record, cwd) {

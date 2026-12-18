@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -227,6 +227,55 @@ test('a checkout that changes during the run cannot pass',async t=>{
     return {checks:{accept:1},failures:[]}
   }})})
   assert.deepEqual([report.verdict,report.reasons],['blocked',['checkout_changed']])
+})
+
+test('removing an empty untracked start subdirectory records checkout_changed without losing the report',async t=>{
+  const {cwd,evidence,base,head,handlers,run}=setup(t)
+  const subdir=join(cwd,'scratch-empty')
+  mkdirSync(subdir)
+  const report=await run(select({base,head},cwd),{cwd:subdir,handlers:probe(handlers,'focused',{run:()=>{
+    rmSync(subdir,{recursive:true,force:true})
+    return {checks:{accept:1},failures:[]}
+  }})})
+  assert.deepEqual([report.verdict,report.reasons,report.counts.passed],['blocked',['checkout_changed'],5])
+  assert.equal(existsSync(report.evidence.path),true)
+  assert.equal(digest(readFileSync(report.evidence.path)),report.evidence.sha256)
+})
+
+test('a working tree file altered under Git ident conversion is rejected as dirty_checkout',async t=>{
+  const {cwd,base,head:_,git,commit,calls,run}=setup(t)
+  writeFileSync(join(cwd,'.gitattributes'),'*.mjs ident\n')
+  git('add','.gitattributes')
+  const head=commit(product,source(guard)+'export const tag = "$Id$"\n')
+  rmSync(join(cwd,product))
+  git('checkout','--',product)
+  writeFileSync(join(cwd,product),readFileSync(join(cwd,product),'utf8').replace(/\$Id[^$]*\$/,`$Id: ${'a'.repeat(40)} $`))
+  assert.equal(git('status','--porcelain'),'')
+  const report=await run(select({base,head},cwd))
+  assert.deepEqual([report.verdict,report.reasons[0],ran(report),calls],['blocked','dirty_checkout',0,{}])
+})
+
+test('clean checkout with Git ident attribute and tracked symlink does not crash',async t=>{
+  const {cwd,git,commit,run}=setup(t)
+  writeFileSync(join(cwd,'.gitattributes'),'*.mjs ident\n')
+  writeFileSync(join(cwd,'other.txt'),'plain\n')
+  symlinkSync('other.txt',join(cwd,'alias.mjs'))
+  git('add','.gitattributes','other.txt','alias.mjs')
+  const base=commit(product,source(guard)+'export const tag = "$Id$"\nexport const n = 1\n')
+  const head=commit(product,source(guard)+'export const tag = "$Id$"\nexport const n = 2\n')
+  rmSync(join(cwd,product))
+  git('checkout','--',product)
+  const report=await run(select({base,head},cwd))
+  assert.deepEqual([report.verdict,report.reasons],['green',[]])
+})
+
+test('a non-JSON-serializable probe failure detail is blocked without losing the report',async t=>{
+  const {cwd,base,head,handlers,run}=setup(t)
+  const report=await run(select({base,head},cwd),{handlers:probe(handlers,'focused',{run:()=>({
+    checks:{accept:1},failures:[{rule:'accept',kind:'lost_write',detail:1n}]
+  })})})
+  assert.deepEqual([report.verdict,report.reasons],['blocked',['unavailable:focused']])
+  assert.equal(existsSync(report.evidence.path),true)
 })
 
 const disguised={

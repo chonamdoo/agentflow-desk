@@ -305,7 +305,7 @@ test('mutation shortcuts and infrastructure faults have distinct reasons', async
   await assert.rejects(verifyMutation({ ...leaky.options, intended: [] }), /intended_failure_required/)
 })
 
-test('an alias of the source is refused even when every later step puts the source back', async t => {
+test('an alias of the source is refused before mutation or disposal', async t => {
   const aliases = {
     symlink: from => { symlinkSync(from, `${from}.alias.mjs`); return `${from}.alias.mjs` },
     hardlink: from => { linkSync(from, `${from}.alias.mjs`); return `${from}.alias.mjs` },
@@ -313,13 +313,17 @@ test('an alias of the source is refused even when every later step puts the sour
   }
   for (const [name, create] of Object.entries(aliases)) {
     const phases = []
+    let mutated = 0, disposed = 0
     const run = path => { phases.push(path); return guardRun(path) }
-    const { options, source, text } = mutationCase(t, { create, run, dispose: path => { if (path.endsWith('.alias.mjs')) rmSync(path) } })
+    const { options, source, text } = mutationCase(t, {
+      create,
+      run,
+      mutate: path => { mutated++; writeFileSync(path, 'corrupted') },
+      dispose: path => { disposed++; rmSync(path, { force: true }) }
+    })
     const result = await verifyMutation(options)
-    assert.deepEqual([name, result.verdict, result.reason, phases.length, result.problems], [name, 'blocked', 'source_changed', 1, []])
-    assert.equal(readFileSync(source, 'utf8'), text)
-    const broken = path => { options.mutate(path); throw new Error('half applied') }
-    assert.equal((await verifyMutation({ ...options, mutate: broken })).reason, 'callback_failed')
+    assert.deepEqual([name, result.verdict, result.reason, phases.length, mutated, disposed, result.problems],
+      [name, 'blocked', 'not_isolated', 0, 0, 0, []])
     assert.equal(readFileSync(source, 'utf8'), text)
   }
 })

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, sep } from 'node:path'
 import { replayQa } from '../skill-eval-loop/qa-behavior-replay.mjs'
 import { fileStore, observePair, shrinkFailure, signature, verifyModel, verifyMutation } from './qa-probes.mjs'
@@ -21,10 +21,11 @@ const pending = new WeakMap()
 
 const inside = (path, root) => (path+sep).startsWith(root+sep)
 
-const git = (cwd, args, settings={}) => execFileSync('git',['--no-replace-objects','--no-optional-locks',...args],{cwd,
-  encoding:'utf8',timeout:90000,maxBuffer:64*1024*1024,stdio:['ignore','pipe','pipe'],
+const gitRaw = (cwd, args, settings={}, input=undefined) => execFileSync('git',['--no-replace-objects','--no-optional-locks',...args],{cwd,
+  encoding:'utf8',timeout:90000,maxBuffer:64*1024*1024,input,stdio:[input===undefined ? 'ignore' : 'pipe','pipe','pipe'],
   env:{...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
-    GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_NO_LAZY_FETCH:'1',LC_ALL:'C',...settings}}).trim()
+    GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_NO_LAZY_FETCH:'1',LC_ALL:'C',...settings}})
+const git = (cwd, args, settings={}) => gitRaw(cwd,args,settings).trim()
 
 function checkoutOf(cwd) {
   const from = realpathSync(cwd), root = realpathSync(git(from,['rev-parse','--show-toplevel']))
@@ -32,6 +33,36 @@ function checkoutOf(cwd) {
   let nearest = from
   while (!existsSync(join(nearest,'.git')) && nearest!==dirname(nearest)) nearest = dirname(nearest)
   return nearest===root && store(from)===store(root) ? {root,store:store(root)} : null
+}
+
+function convertedMismatch(cwd, fresh, scratch) {
+  const entries = gitRaw(cwd,['ls-files','-s','-z'],fresh).split('\0').filter(Boolean)
+  const tracked = []
+  for (const entry of entries) {
+    const tab = entry.indexOf('\t')
+    if (tab<0) continue
+    const mode = entry.slice(0,entry.indexOf(' '))
+    if (mode==='100644' || mode==='100755') tracked.push(entry.slice(tab+1))
+  }
+  if (!tracked.length) return false
+  const attrs = gitRaw(cwd,['check-attr','--stdin','-z','ident','filter','working-tree-encoding'],fresh,tracked.join('\0')+'\0').split('\0')
+  const converted = new Set()
+  for (let i=0;i+2<attrs.length;i+=3) {
+    const [path,,value] = [attrs[i],attrs[i+1],attrs[i+2]]
+    if (path && value!=='unspecified' && value!=='unset') converted.add(path)
+  }
+  if (!converted.size) return false
+  const cleanDir = join(scratch,'clean')
+  mkdirSync(cleanDir)
+  gitRaw(cwd,['checkout-index','--prefix='+cleanDir+sep,'-f','--stdin','-z'],fresh,[...converted].join('\0')+'\0')
+  for (const path of converted) {
+    const actualPath = join(cwd,path)
+    if (!existsSync(actualPath) || !lstatSync(actualPath).isFile()) return true
+    const actual = readFileSync(actualPath)
+    const expected = readFileSync(join(cleanDir,path))
+    if (Buffer.compare(actual,expected)!==0) return true
+  }
+  return false
 }
 
 function checkoutProblem(cwd, {base,head}, scratch) {
@@ -43,7 +74,8 @@ function checkoutProblem(cwd, {base,head}, scratch) {
   try {
     const fresh = {GIT_INDEX_FILE:join(folder,'index')}
     git(cwd,['read-tree',head],fresh)
-    return dirty(fresh) ? 'dirty_checkout' : null
+    if (dirty(fresh)) return 'dirty_checkout'
+    return convertedMismatch(cwd,fresh,folder) ? 'dirty_checkout' : null
   } finally {
     rmSync(folder,{recursive:true,force:true})
   }
@@ -57,7 +89,10 @@ async function verifyRules({rules,run,timeoutMs=600_000}) {
     timer = setTimeout(() => { controller.abort(); reject(new Error('timeout')) },timeoutMs)
   })
   try {
-    const report = structuredClone(await Promise.race([Promise.resolve().then(() => run(controller.signal)),expiry]))
+    const raw = await Promise.race([Promise.resolve().then(() => run(controller.signal)),expiry])
+    let report
+    try { report = JSON.parse(JSON.stringify(structuredClone(raw))) }
+    catch { throw new Error('malformed_report') }
     check(performance.now()-started<=timeoutMs,'timeout')
     check(record(report) && record(report.checks) &&
       Object.values(report.checks).every(count => Number.isSafeInteger(count) && count>=0),'malformed_report')
@@ -108,10 +143,10 @@ async function execute(id, handler, fingerprint, binding, evidence) {
   const worst = ['request-changes','blocked'].map(verdict => results.find(result => result.verdict===verdict)).find(Boolean)
   const outcome = {verdict:worst?.verdict ?? 'green',reason:worst && clip(worst.reason ?? worst.gaps?.[0]?.reason ?? 'failed'),
     executed:results.reduce((sum,result) => sum+executedBy(result),0),runMs:Math.round(performance.now()-started)}
-  const body = JSON.stringify({check:id,fingerprint,...binding,command:handler.command,tools:handler.tools,...outcome,
-    results:results.map(storable)},null,2)+'\n'
   let artifact = null
   try {
+    const body = JSON.stringify({check:id,fingerprint,...binding,command:handler.command,tools:handler.tools,...outcome,
+      results:results.map(storable)},null,2)+'\n'
     writeFileSync(join(folder,'result.json'),body,{flag:'wx',mode:0o600,flush:true})
     artifact = {path:join(basename(folder),'result.json'),sha256:digest(body)}
   } catch {
@@ -163,6 +198,15 @@ function judge(plan, ids, outcomes, session) {
   return runs[slot]
 }
 
+function checkoutChanged(cwd, root, store, plan, folder) {
+  try {
+    const after = checkoutOf(cwd)
+    return after?.root!==root || after.store!==store || Boolean(checkoutProblem(root,plan,folder))
+  } catch {
+    return true
+  }
+}
+
 export async function runQa({record:shadow,cwd,handlers,evidence,session=null}) {
   const plan = structuredClone(shadow), delivery = structuredClone(session)
   const checkout = checkoutOf(cwd), folder = realpathSync(evidence)
@@ -184,11 +228,17 @@ export async function runQa({record:shadow,cwd,handlers,evidence,session=null}) 
       outcomes.push({id,verdict:'blocked',reason:'not_executed_here',executed:0,artifact:null})
   }
   if (runnable) {
-    const after = checkoutOf(cwd)
-    if (after?.root!==root || after.store!==store || checkoutProblem(root,plan,folder)) holds.push('checkout_changed')
+    const changed = checkoutChanged(cwd,root,store,plan,folder)
+    if (changed) holds.push('checkout_changed')
     if (selection.blocked) holds.push('selection_blocked')
-    if (phase==='fast') holds.push(...select({base,head,required:existing,explicitQa},root).selection.extra
-      .filter(id => !ids.includes(id)).map(id => 'deferred_to_final:'+id))
+    if (phase==='fast') {
+      try {
+        holds.push(...select({base,head,required:existing,explicitQa},root).selection.extra
+          .filter(id => !ids.includes(id)).map(id => 'deferred_to_final:'+id))
+      } catch {
+        if (!changed) holds.push('checkout_changed')
+      }
+    }
   }
   const conflicts = turnConflicts(delivery,head)
   holds.push(...conflicts)

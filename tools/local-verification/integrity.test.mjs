@@ -363,3 +363,53 @@ test('an update missing shadow files installs the rest, and a failed update keep
   assert.deepEqual(payload().shadow,digests())
   usable(true)
 })
+
+test('plain documents and copy are recorded in-process while code and policy changes use the bounded worker',t=>{
+  const {home,cwd,store,run,verify,line,stub,script,git}=fixture(t)
+  const prefix='Shadow QA, not a required check: '
+  const shown=result=>JSON.parse(line(result)[0].slice(prefix.length))
+  const pr=(file,before,after)=>{
+    const save=content=>{
+      mkdirSync(dirname(join(cwd,file)),{recursive:true})
+      writeFileSync(join(cwd,file),content)
+      git('add','-A')
+      git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','edit')
+      return git('rev-parse','HEAD')
+    }
+    const base=save(before), head=save(after)
+    const repo={full_name:'example/project'}
+    const pull=JSON.stringify({number:7,state:'open',head:{repo,sha:head},base:{repo,ref:'main',sha:base}})
+    script('gh',['case "$*" in','"repo view"*) printf example/project ;;',"*/pulls/7) printf '%s' '"+pull+"' ;;",
+      "*/branches/main) printf '%s' '"+JSON.stringify({commit:{sha:base}})+"' ;;",'*/statuses/*) exit 0 ;;',
+      "*) printf '{\"default_branch\":\"main\"}' ;;",'esac'].join('\n'))
+    writeFileSync(join(home,'stand-in.cjs'),standIn.replace("paths:['source']",'paths:['+JSON.stringify(file)+']'))
+    rmSync(join(store,'pr-7.json'),{force:true})
+    return {BASE:base,HEAD:head}
+  }
+  for (const [file,before,after,extra] of [['README.md','a\n','b\n',[]],['app/apps/web/src/index.css','.a {}\n','.b {}\n',['focused']]]) {
+    const range=pr(file,before,after)
+    const result=verify(range)
+    assert.equal(result.status,0,result.stderr)
+    const summary=shown(result)
+    assert.deepEqual([summary.mode,summary.authoritative,summary.extra,summary.blocked],['shadow',false,extra,false],file)
+    const replayed=run(join(store,'qa-shadow.mjs'),['replay',summary.evidence.path])
+    assert.deepEqual([replayed.status,JSON.parse(replayed.stdout).same],[0,true],replayed.stderr)
+    rmSync(join(store,'pr-7.json'),{force:true})
+    assert.deepEqual(line(verify({...range,AF_QA_SHADOW:'0'})),[],file)
+  }
+  const worker='\nif (process.argv[2]==="record") console.log(JSON.stringify({worker:true,parent:process.ppid}))'
+  const doc=pr('docs/guide.md','a\n','b\n')
+  stub('export function recordFast(){ return {pid:process.pid} }'+worker)
+  const inside=verify(doc)
+  assert.equal(shown(inside).pid,inside.pid)
+  stub('export function recordFast(){ return null }'+worker)
+  rmSync(join(store,'pr-7.json'),{force:true})
+  const declined=verify(doc)
+  assert.deepEqual(shown(declined),{worker:true,parent:declined.pid})
+  for (const [file,before,after] of [['AGENTS.md','a\n','b\n'],['app/apps/web/src/components/a.tsx','a\n','b\n']]) {
+    const range=pr(file,before,after)
+    stub('export function recordFast(){ return {pid:process.pid} }'+worker)
+    const result=verify(range)
+    assert.deepEqual(shown(result),{worker:true,parent:result.pid},file)
+  }
+})

@@ -541,6 +541,11 @@ run_stage_10() {
     exit 1
   fi
 
+  if ! node "$REPO_ROOT/tools/local-verification/check-fixture-list.mjs" --check; then
+    echo "check-adr-ci.sh: Stage 10 failed (fixture-sensitive list drifted; run node tools/local-verification/check-fixture-list.mjs --write)" >&2
+    exit 1
+  fi
+
   cargo run --locked --manifest-path "$SERVER_MANIFEST" \
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- contract-parity-gate --repo-root "$REPO_ROOT" --base "$BASE_REF"
 

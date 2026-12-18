@@ -6,7 +6,8 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { devCheck, existingChecks, publish, record as keep, replay, select, summary } from './qa-shadow.mjs'
+import { devCheck, existingChecks, publish, record as keep, recordFast, replay, select, summary } from './qa-shadow.mjs'
+import { listPath, ruleTableHash } from './qa-scope.mjs'
 
 const command=fileURLToPath(new URL('qa-shadow.mjs',import.meta.url))
 const digest=value=>createHash('sha256').update(value).digest('hex')
@@ -170,16 +171,76 @@ test('only runs after the last plan are measured',()=>{
   assert.deepEqual(seconds(ran(1),ran(2)),[1,2])
 })
 
-test('a change too large to read is recorded as unsettled',t=>{
+test('too many changed files are recorded as unsettled',t=>{
   const {cwd,evidence,head,git}=setup(t)
-  writeFileSync(join(cwd,'docs/note.md'),'a\n'.repeat(30000))
+  for (let i=0;i<2001;i++) writeFileSync(join(cwd,'docs','n'+i+'.md'),'a\n')
   git('add','-A')
   git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','change')
   const shown=keep({base:head,head:git('rev-parse','HEAD'),plan:null,timing:null},evidence,cwd)
   assert.deepEqual([shown.blocked,shown.dropped,shown.authoritative],[true,[],false])
   const record=JSON.parse(readFileSync(shown.evidence.path,'utf8'))
-  assert.deepEqual([record.existing,record.selection.reasons.includes('oversized-patch:docs/note.md')],[existingChecks,true])
+  assert.deepEqual([record.existing,record.selection.reasons],[existingChecks,['oversized-changes']])
   assert.equal(replay(record,cwd).same,true)
+})
+
+test('replay pins the changed paths, statuses, modes, rule table and trusted fixture list',t=>{
+  const {cwd,evidence,docs,run}=setup(t)
+  const screen='app/apps/web/src/components/table.tsx'
+  const write=(path,content)=>{
+    mkdirSync(join(cwd,path,'..'),{recursive:true})
+    writeFileSync(join(cwd,path),content)
+  }
+  const git=(...args)=>execFileSync('git',args,{cwd,encoding:'utf8'}).trim()
+  const commit=()=>{
+    git('add','-A')
+    git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','change')
+    return git('rev-parse','HEAD')
+  }
+  write(listPath,screen+'\n')
+  write(screen,'export const a = 1\n')
+  const base=commit()
+  write(screen,'export const a = 2\n')
+  const head=commit()
+  const record=select({base,head,required:existingChecks},cwd)
+  assert.equal(record.rules,ruleTableHash)
+  assert.equal(record.fixtures,digest(screen+'\n'))
+  assert.equal(record.selection.extra.includes('mutation'),true)
+  assert.equal(select({base:docs,head:base},cwd).fixtures,null)
+  assert.equal(replay(record,cwd).same,true)
+  for (const [field,value] of [['rules','0'.repeat(64)],['fixtures',null],['inputs',{...record.inputs,changes:2}]]) {
+    const path=join(evidence,'altered.json')
+    writeFileSync(path,JSON.stringify({...record,[field]:value}))
+    const result=run(['replay',path])
+    assert.deepEqual([result.status,JSON.parse(result.stdout).same,JSON.parse(result.stdout).changed.includes(field)],[1,false,true],field)
+  }
+})
+
+test('the in-process fast path records only plain documents and copy and leaves the rest to the worker',t=>{
+  const {cwd,evidence,base,head,docs,git}=setup(t)
+  const commit=(path,content,mode)=>{
+    mkdirSync(join(cwd,path,'..'),{recursive:true})
+    writeFileSync(join(cwd,path),content,mode ? {mode} : undefined)
+    git('add','-A')
+    git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','change')
+    return git('rev-parse','HEAD')
+  }
+  const fast=recordFast({base:head,head:docs,plan:{task:'doc'},timing:null},evidence,cwd)
+  const stored=JSON.parse(readFileSync(fast.evidence.path,'utf8'))
+  assert.deepEqual([fast.mode,fast.authoritative,fast.extra,fast.blocked,stored.plan],['shadow',false,[],false,{task:'doc'}])
+  assert.equal(fast.id,keep({base:head,head:docs,plan:{task:'doc'},timing:null},evidence,cwd).id)
+  const css=commit('app/apps/web/src/index.css','.a { width: 4px }\n')
+  const wider=commit('app/apps/web/src/index.css','.a { width: 8px }\n')
+  assert.deepEqual(recordFast({base:css,head:wider,plan:null,timing:null},evidence,cwd).extra,['focused'])
+  const screen=commit('app/apps/web/src/components/a.tsx','export const a = 1\n')
+  const policy=commit('AGENTS.md','규칙 1\n')
+  const executable=commit('docs/run.md','a\n',0o755)
+  for (const [from,to] of [[base,head],[wider,screen],[screen,policy],[policy,executable]])
+    assert.equal(recordFast({base:from,head:to,plan:null,timing:null},evidence,cwd),null)
+  assert.equal(recordFast({base:'f'.repeat(40),head:docs,plan:null,timing:null},evidence,cwd),null)
+  const stopped=new AbortController()
+  stopped.abort()
+  assert.throws(()=>recordFast({base:head,head:docs,plan:null,timing:null},evidence,cwd,{signal:stopped.signal}),/^Error: shadow_interrupted$/)
+  assert.throws(()=>recordFast({base:'HEAD',head:docs,plan:null,timing:null},evidence,cwd),/^Error: invalid_shadow_request$/)
 })
 
 test('bad targets and forged records are refused instead of reported',t=>{

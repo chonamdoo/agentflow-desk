@@ -4,7 +4,7 @@ import { createPublicKey, createHash, generateKeyPairSync, randomUUID, sign, ver
 import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 
 const here = fileURLToPath(import.meta.url)
@@ -40,7 +40,7 @@ function evidence(project) {
 }
 const pinned = ['verify.mjs','isolation.mjs','metrics.mjs','af-desk-tools']
 const shadowed = ['qa-scope.mjs','qa-shadow.mjs']
-const advice = {ms:5000,heapMb:256,bytes:16*1024}
+const advice = {ms:5000,fastMs:2500,heapMb:256,bytes:16*1024}
 const interrupts = ['SIGHUP','SIGINT','SIGTERM']
 const ambient = /^(GIT_|AF_VERIFY_|AF_QA_SHADOW$|AF_DESK_DEV_HOOKS$|CODEX_(?!HOME$|API_KEY$)|CLAUDE(CODE|_EFFORT|_PID|_PROJECT_DIR|_ENV_FILE)$|CLAUDE_CODE_(CHILD|ENTRYPOINT|EXECPATH|MESSAGING|SESSION|STARTER))/
 export function detach(env) {
@@ -346,6 +346,18 @@ function advise(folder, request, signal) {
   })
 }
 
+async function adviseFast(folder, request, paths, signal) {
+  if (signal.aborted) throw new Error('shadow_interrupted')
+  const scope = await import(pathToFileURL(join(binDir,'qa-scope.mjs')).href)
+  const plain = path => scope.classify(path).every(name => name==='doc' || name==='copy')
+  if (typeof scope.classify!=='function' || !Array.isArray(paths) || !paths.length || !paths.every(plain)) return null
+  const shadow = await import(pathToFileURL(join(binDir,'qa-shadow.mjs')).href)
+  if (typeof shadow.recordFast!=='function') return null
+  const summary = shadow.recordFast(request,folder,process.cwd(),{timeoutMs:advice.fastMs,signal})
+  if (signal.aborted) throw new Error('shadow_interrupted')
+  return summary===null || summary===undefined ? null : Buffer.from(JSON.stringify(summary)+'\n')
+}
+
 async function observe(pins, number, plan, run_ms) {
   const cancel = new AbortController()
   const skip = () => cancel.abort()
@@ -355,8 +367,9 @@ async function observe(pins, number, plan, run_ms) {
     check(shadowed.every(name => intact(shadow,name)),'shadow_integrity_mismatch')
     const folder = join(binDir,'shadow')
     privateDir(folder)
-    const output = await advise(folder,{base:plan.base_sha,head:plan.head_sha,timing:{wait_ms:null,run_ms},
-      plan:{pr:number,round:plan.round,manifest_sha256:plan.manifest_sha256,reviewable:plan.paths.length}},cancel.signal)
+    const request = {base:plan.base_sha,head:plan.head_sha,timing:{wait_ms:null,run_ms},
+      plan:{pr:number,round:plan.round,manifest_sha256:plan.manifest_sha256,reviewable:plan.paths.length}}
+    const output = await adviseFast(folder,request,plan.paths,cancel.signal) ?? await advise(folder,request,cancel.signal)
     check(isUtf8(output) && /^\{.*\}\n$/.test(output),'invalid_shadow_summary')
     const shown = JSON.stringify(JSON.parse(output))
     check(Buffer.byteLength(shown)<=advice.bytes,'invalid_shadow_summary')

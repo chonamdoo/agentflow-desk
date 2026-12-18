@@ -1,5 +1,5 @@
-import { writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, realpathSync, statSync, writeFileSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 const TOKENS = /"(?:\\.|[^"\\])*"?|[{}[\],:]|[^{}[\],:"]+/gs
@@ -279,6 +279,29 @@ const intendedRules = intended => {
   return [...new Set(intended.map(failure => failure.rule))]
 }
 
+function canonicalTarget(target) {
+  if (typeof target !== 'string' || !target) return null
+  const resolved = resolve(target)
+  try {
+    return existsSync(resolved) ? realpathSync(resolved) : resolved
+  } catch {
+    return resolved
+  }
+}
+
+function sameFilesystemTarget(copy, source) {
+  if (copy === source) return true
+  const ca = canonicalTarget(copy), cb = canonicalTarget(source)
+  if (!ca || !cb) return false
+  if (ca === cb || (ca + sep).startsWith(cb + sep) || (cb + sep).startsWith(ca + sep)) return true
+  try {
+    const sa = statSync(ca), sb = statSync(cb)
+    return sa.dev === sb.dev && sa.ino === sb.ino
+  } catch {
+    return false
+  }
+}
+
 export async function verifyMutation({ intended, source, create, digest, mutate, restore, run, dispose, timeoutMs = 600_000 }) {
   const rules = intendedRules(intended)
   const invoke = (callback, ...args) => bounded(signal => callback(...args, signal), timeoutMs)
@@ -296,7 +319,7 @@ export async function verifyMutation({ intended, source, create, digest, mutate,
   const result = await settle(intended, async reports => {
     origin = await digestOf(source)
     const copy = await invoke(create, source)
-    if (copy === undefined || copy === source) throw blocked('not_isolated')
+    if (copy === undefined || sameFilesystemTarget(copy, source)) throw blocked('not_isolated')
     workspace = { copy, mutated: false }
     await requireDigest(copy, origin, 'copy_mismatch')
     await controlCycle(intended, reports, async phase => {
