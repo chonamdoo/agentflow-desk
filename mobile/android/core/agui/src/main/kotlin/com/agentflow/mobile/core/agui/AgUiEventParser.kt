@@ -40,6 +40,8 @@ object AgUiEventParser {
         if (frame.botId != null && streamBotId != null && frame.botId != streamBotId) {
             throw AgUiParseException(UNTRUSTED_FRAME_MESSAGE)
         }
+        val owner = frame.resolveOwner(streamBotId)
+        if (streamBotId != null && owner == A2UiRawJson.GenUiOwner.Unreadable) throw AgUiAmbiguousGenUiException()
         val botId = frame.botId ?: streamBotId
         val timestamp = frame.timestamp ?: System.currentTimeMillis()
         val event = when (frame.envelope) {
@@ -52,7 +54,7 @@ object AgUiEventParser {
             else -> AgUiEvent.GenUiRejected(
                 messageId = frame.messageId,
                 activityType = frame.activityType,
-                owner = frame.resolveOwner(streamBotId),
+                owner = owner,
                 isTrustedSnapshot = frame.isFullSnapshot && frame.envelope != GenUiEnvelope.MALFORMED,
                 timestamp = timestamp,
             )

@@ -154,6 +154,8 @@ class BotGenUiRecoveryTest {
     private val ambiguous =
         """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"botId""""
     private val noTarget = """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","content":{},"timestamp":1}"""
+    private val mixedOwner =
+        """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"botId":"bot-a","botId":null},"timestamp":1}"""
     private val definite =
         """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"meta":{"messageId":"genui:other"}}"""
 
@@ -257,6 +259,71 @@ class BotGenUiRecoveryTest {
             tap(form("saved"))
             assertEquals(listOf("bot-a/saved"), desk.posts)
         }
+    }
+
+    @Test
+    fun aMixedOwnerKeepsTheOpenCardAndLocksTheWholeThreadUntilANewRead() = withThread {
+        receive(snapshot("saved"))
+        for (frame in listOf(mixedOwner, mixedOwner.replace("\"timestamp\":1", "\"timestamp\":null"))) {
+            val before = vm.state.value
+            receive(frame)
+            assertEquals(before.genUiBlocks, vm.state.value.genUiBlocks)
+            assertEquals(before.streamState, vm.state.value.streamState)
+            assertTrue(isLocked("saved") && isLocked("other"))
+            assertFalse(genUi.currentHold(genUi.threadFor("bot-b")).isActive)
+            tap(form("saved"))
+            tap(form("other"))
+            assertEquals(emptyList<String>(), desk.posts)
+            pass(250)
+            assertFalse(isLocked("saved") || isLocked("other"))
+        }
+        tap(form("saved"))
+        tap(form("other"))
+        assertEquals(listOf("bot-a/saved", "bot-a/other"), desk.posts)
+    }
+
+    @Test
+    fun aMixedOwnerCreatesNoCardAndACleanFrameStaysLockedUntilTheListConfirmsIt() = runTest(mainDispatcher) {
+        desk.canList = false
+        desk.cards = listOf(card("saved"), card("other"))
+        vm.attach(bot("bot-a"))
+        runCurrent()
+        receive(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
+        receive(snapshot("other"))
+        val before = vm.state.value
+        assertEquals(listOf("other"), shown().map { it.blockId })
+
+        receive(mixedOwner)
+        assertEquals(before.genUiBlocks, vm.state.value.genUiBlocks)
+        assertEquals(before.streamState, vm.state.value.streamState)
+        assertTrue(isLocked("saved") && isLocked("other"))
+
+        receive(snapshot("saved"))
+        assertTrue(form("saved").isOpen)
+        pass(60_000)
+        assertTrue(isLocked("saved") && isLocked("other"))
+        tap(form("saved"))
+        tap(form("other"))
+        assertEquals(emptyList<String>(), desk.posts)
+
+        desk.canList = true
+        pass(30_000)
+        assertFalse(isLocked("saved") || isLocked("other"))
+        tap(form("saved"))
+        assertEquals(listOf("bot-a/saved"), desk.posts)
+        vm.resetConnection()
+        runCurrent()
+    }
+
+    @Test
+    fun ownerNamesInNestedDataLockOnlyTheNamedCard() = withThread {
+        receive(definite.replace("\"messageId\":\"genui:other\"", "\"botId\":\"bot-a\",\"botId\":null"))
+        assertTrue(isLocked("saved"))
+        assertFalse(isLocked("other"))
+        tap(form("saved"))
+        assertEquals(emptyList<String>(), desk.posts)
+        tap(form("other"))
+        assertEquals(listOf("bot-a/other"), desk.posts)
     }
 
     @Test

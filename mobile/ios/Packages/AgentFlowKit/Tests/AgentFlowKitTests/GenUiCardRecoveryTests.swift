@@ -200,6 +200,79 @@ final class GenUiCardRecoveryTests: XCTestCase {
         }
     }
 
+    private func decode(_ raw: String) throws -> AgUiEvent {
+        try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw))
+    }
+
+    private func savedSnapshot(_ rest: String, owner: String? = nil) -> String {
+        let route = owner.map { #""botId":"\#($0)","# } ?? ""
+        return #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui",\#(route)"messageId":"genui:saved","content":\#(rest)"#
+    }
+
+    private func savedChoice(owner: String?) throws -> AgUiEvent {
+        let choice = #"{"kind":"choice_list","title":"t","options":[{"id":"a","title":"A"}]},"timestamp":3}"#
+        return try decode(savedSnapshot(choice, owner: owner))
+    }
+
+    @MainActor
+    func testAMixedOwnerCreatesNoCardAndHoldsItsBotUntilAFullRead() throws {
+        for time in ["1", "null"] {
+            let raw = savedSnapshot(#"{"botId":"bot-a","botId":null},"timestamp":\#(time)}"#)
+            let direct = try decode(raw)
+            let restored = try decode(String(decoding: try JSONEncoder().encode(direct), as: UTF8.self))
+            for (path, damage) in [("direct", direct), ("restored", restored)] {
+                for owner in ["bot-a", "bot-b", nil] {
+                    let name = "\(time) \(path) \(owner ?? "none")"
+                    let authority = GenUiSubmissionAuthority()
+                    let before = play([try card("second")], on: authority)
+                    XCTAssertFalse(authority.isHeld(thread, blockId: "second"), name)
+
+                    let damaged = authority.receive(damage, in: thread, state: before)
+                    XCTAssertEqual(damaged, before, name)
+                    XCTAssertFalse(authority.beginSubmission(thread, blockId: "saved"), name)
+                    XCTAssertFalse(authority.beginSubmission(thread, blockId: "second"), name)
+                    let other = GenUiThread(hostId: thread.hostId, botId: "bot-b")
+                    XCTAssertTrue(authority.beginSubmission(other, blockId: "saved"), name)
+
+                    let reopened = authority.receive(try savedChoice(owner: owner), in: thread, state: damaged)
+                    let shown = try XCTUnwrap(reopened.activities.first { $0.id == "genui:saved" }, name)
+                    let block = try XCTUnwrap(GenUiActivityMapper.block(from: shown, agentName: ""), name)
+                    XCTAssertEqual(block.rawKind, "choice_list", name)
+                    XCTAssertEqual(block.options.map(\.id), ["a"], name)
+                    XCTAssertEqual(shown.boundBotId, owner, name)
+                    XCTAssertTrue(authority.isHeld(shown, in: thread), name)
+                    XCTAssertFalse(authority.beginSubmission(thread, blockId: "saved"), name)
+                    XCTAssertFalse(authority.beginSubmission(thread, blockId: "second"), name)
+
+                    XCTAssertTrue(try recover(authority, with: list(content("second"))), name)
+                    XCTAssertFalse(authority.isHeld(thread, blockId: "second"), name)
+                    XCTAssertTrue(authority.isHeld(shown, in: thread), name)
+                    XCTAssertTrue(try recover(authority, with: list(content("saved"), content("second"))), name)
+                    XCTAssertEqual(authority.isHeld(shown, in: thread), owner == "bot-b", name)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testADamagedFrameWithOneReadableTargetHoldsOnlyThatCard() throws {
+        let definite = [
+            #"{"meta":{"messageId":"genui:other"}}"#, #"{"meta":{"note":"genui:other"}}"#,
+            #"{"meta":{"messageId":"genui:other"}},"timestamp":2"#, #"{"botId":"bot-a"},"timestamp":null}"#
+        ].map { savedSnapshot($0) }
+        for raw in definite {
+            for owner in ["bot-a", nil] {
+                let authority = GenUiSubmissionAuthority()
+                let before = play([try savedChoice(owner: owner), try card("second")], on: authority)
+                let after = authority.receive(try decode(raw), in: thread, state: before)
+                XCTAssertEqual(after.activities, before.activities, raw)
+                XCTAssertFalse(authority.beginSubmission(thread, blockId: "saved"), raw)
+                XCTAssertTrue(authority.beginSubmission(thread, blockId: "second"), raw)
+            }
+            XCTAssertTrue(play([try decode(raw)], on: GenUiSubmissionAuthority()).activities.isEmpty, raw)
+        }
+    }
+
     @MainActor
     func testAnotherBotsFrameNeitherHoldsNorReleasesThisThread() throws {
         let authority = GenUiSubmissionAuthority()

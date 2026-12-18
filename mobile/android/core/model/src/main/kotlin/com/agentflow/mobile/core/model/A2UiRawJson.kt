@@ -72,7 +72,11 @@ object A2UiRawJson {
     fun resolveOwner(outerBotId: String?, contentBotIds: Collection<String?>): GenUiOwner {
         val distinct = contentBotIds.filterNotNull().toSet()
         if (outerBotId != null) {
-            return if (distinct.any { it != outerBotId }) GenUiOwner.Conflict else GenUiOwner.Valid(outerBotId)
+            return when {
+                distinct.any { it != outerBotId } -> GenUiOwner.Conflict
+                distinct.isNotEmpty() && null in contentBotIds -> GenUiOwner.Unreadable
+                else -> GenUiOwner.Valid(outerBotId)
+            }
         }
         if (distinct.size > 1) return GenUiOwner.Conflict
         if (contentBotIds.any { it == null }) return GenUiOwner.Unreadable

@@ -39,6 +39,41 @@ class GenUiFrameRecoveryTest {
         assertFalse(refused is AgUiAmbiguousGenUiException)
     }
 
+    private fun owned(content: String, timestamp: String = "1") =
+        """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":$content,"timestamp":$timestamp}"""
+
+    @Test
+    fun aValidAndAnUnreadableContentOwnerAreAmbiguousOnABotStream() {
+        val mixed = listOf(
+            """{"botId":"bot-a","botId":null}""",
+            """{"botId":null,"botId":"bot-a"}""",
+            """{"botId":"bot-a","bot\u0049d":null}""",
+        )
+        for (content in mixed) {
+            for (timestamp in listOf("1", "null")) {
+                val frame = owned(content, timestamp)
+                for (raw in listOf(frame, frame.replace("\"messageId\"", "\"botId\":\"bot-a\",\"messageId\""))) {
+                    assertThrows(raw, AgUiAmbiguousGenUiException::class.java) { AgUiEventParser.parse(raw, "bot-a") }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun oneReadableOwnerOrNamesInNestedDataKeepTheTargetDefinite() {
+        val definite = listOf(
+            owned("""{"botId":"bot-a"}""", timestamp = "null"),
+            owned("""{"botId":"bot-a","botId":"bot-a"}"""),
+            owned("""{"meta":{"botId":"bot-a","botId":null}}"""),
+            cutAfterNested.replace("\"messageId\":\"genui:other\"", "\"botId\":\"bot-a\",\"botId\":null"),
+        )
+        for (frame in definite) {
+            val rejected = AgUiEventParser.parse(frame, "bot-a") as AgUiEvent.GenUiRejected
+            assertEquals(frame, "genui:saved", rejected.messageId)
+            assertEquals(frame, A2UiRawJson.GenUiOwner.Valid("bot-a"), rejected.owner)
+        }
+    }
+
     @Test
     fun theStreamReportsAmbiguityApartFromConnectionErrors() = runTest {
         MockWebServer().use { server ->
