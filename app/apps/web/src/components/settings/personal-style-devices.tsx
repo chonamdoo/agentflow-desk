@@ -9,7 +9,8 @@ import {
   StyleUnavailable,
 } from "@/lib/api/personal-reply-style";
 import { useI18n } from "@/lib/i18n";
-import { StyleRetry, usePersonalStyleScope } from "./personal-reply-style";
+import { usePersonalStyleScope } from "./personal-assist-scope";
+import { StyleRetry } from "./personal-reply-style";
 import { SettingRow, SettingsSection } from "./settings-ui";
 
 export function PersonalStyleDevices({ status }: { status: NetworkStatus }) {

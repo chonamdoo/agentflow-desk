@@ -33,7 +33,16 @@ async function expectReplyStyleDisabled(page: Page, server: E2eServer) {
 
 async function expectNoDraftControls(page: Page) {
   for (const copy of [koSettings, enSettings]) {
-    for (const key of ["apply", "cancel", "undo", "retryOpen"] as const) {
+    for (const key of [
+      "start",
+      "create",
+      "closeRequest",
+      "another",
+      "apply",
+      "cancel",
+      "undo",
+      "retryOpen",
+    ] as const) {
       await expect(
         page.getByRole("button", {
           name: copy[`settings.personalDraft.${key}`],
@@ -42,10 +51,18 @@ async function expectNoDraftControls(page: Page) {
         }),
       ).toHaveCount(0);
     }
-    for (const key of ["settings.personalDraft.input", "settings.personalStyle.input"] as const) {
+    for (const key of [
+      "settings.personalDraft.request",
+      "settings.personalDraft.input",
+      "settings.personalStyle.input",
+    ] as const) {
       await expect(page.getByLabel(copy[key], { exact: true })).toHaveCount(0);
     }
-    for (const key of ["settings.personalDraft.help", "settings.personalDraft.ended"] as const) {
+    for (const key of [
+      "settings.personalDraft.title",
+      "settings.personalDraft.help",
+      "settings.personalDraft.ended",
+    ] as const) {
       await expect(page.getByText(copy[key], { exact: true })).toHaveCount(0);
     }
   }

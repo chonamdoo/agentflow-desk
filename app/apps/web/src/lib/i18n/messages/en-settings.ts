@@ -168,6 +168,20 @@ export const enSettings = {
   "settings.personalStyle.retryAccess": "Check access again",
   "settings.personalStyle.rejected":
     "Could not save the example. Check for sensitive information and the example limit.",
+  "settings.personalDraft.title": "Write a personal reply",
+  "settings.personalDraft.requestHelp":
+    "Create draft sends only the text you enter here to the AI model, up to {max} characters. It does not send the reply.",
+  "settings.personalDraft.start": "Start a reply draft",
+  "settings.personalDraft.request": "Describe the reply you need",
+  "settings.personalDraft.create": "Create draft",
+  "settings.personalDraft.closeRequest": "Close draft request",
+  "settings.personalDraft.creating": "Creating your draft.",
+  "settings.personalDraft.another": "Discard and start a new draft",
+  "settings.personalDraft.requestRejected":
+    "Could not use this text. Check for sensitive information and the length limit.",
+  "settings.personalDraft.requestFailed": "Could not create the draft. Try again.",
+  "settings.personalDraft.requestUnconfirmed":
+    "Could not confirm the draft. Select Create draft to check the same request again.",
   "settings.personalDraft.input": "Personal reply draft",
   "settings.personalDraft.help":
     "Apply once sends your saved examples and this draft to the AI model. It does not send the reply. You can't apply a style after editing the draft.",

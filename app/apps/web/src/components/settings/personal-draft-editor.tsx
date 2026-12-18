@@ -9,7 +9,7 @@ import {
 } from "@/lib/api/personal-draft-style";
 import { useI18n } from "@/lib/i18n";
 import type { DraftNotice } from "@/lib/personal-draft-state";
-import { usePersonalAssistScope } from "./personal-reply-style";
+import { usePersonalAssistScope } from "./personal-assist-scope";
 
 interface PersonalDraftEditorProps {
   draft: PersonalDraft;

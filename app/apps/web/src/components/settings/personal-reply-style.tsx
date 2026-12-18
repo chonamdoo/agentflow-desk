@@ -1,55 +1,49 @@
 import {
   PERSONAL_STYLE_LIMIT,
   PERSONAL_TEXT_LIMIT,
+  type PersonalAssistContext,
   type PersonalReplyStyle,
   PersonalStyleText,
 } from "@codeden/contracts";
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { isPersonalAccessLost } from "@/lib/api/personal-draft-style";
 import {
   openPersonalStyle,
   type PersonalStyleChange,
   StyleChangeRejected,
   StyleSessionEnded,
 } from "@/lib/api/personal-reply-style";
-import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useI18n } from "@/lib/i18n";
-import { useClientDisconnected } from "@/lib/offline-guard";
-import { useOptionalSnapshotData } from "@/lib/queries";
-import { useConnectionStore } from "@/stores/connection";
+import { usePersonalAssistScope, usePersonalStyleScope } from "./personal-assist-scope";
+import { PersonalDraftEntry } from "./personal-draft-entry";
 import { SettingRow } from "./settings-ui";
 
-function watchVisibility(notify: () => void) {
-  document.addEventListener("visibilitychange", notify);
-  return () => document.removeEventListener("visibilitychange", notify);
-}
-
-export function usePersonalStyleScope() {
-  const scope = usePersonalAssistScope();
-  const hidden = useSyncExternalStore(
-    watchVisibility,
-    () => document.hidden,
-    () => true,
-  );
-  return hidden ? null : scope;
-}
-
-export function usePersonalAssistScope() {
-  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
-  const connected = useConnectionStore((s) => s.auth === "ok" && !s.checkingDrafts);
-  const instance = useConnectionStore((s) => s.hostInstanceId);
-  const scope = useConnectionStore((s) => s.draftScope);
-  const account = useConnectionStore((s) => s.accountScope);
-  const offline = useClientDisconnected();
-  if (!connected || offline || !isCapabilityAvailable(capabilities, "personal_assist.reply_style"))
-    return null;
-  return JSON.stringify([instance, scope, account]);
-}
-
 export function PersonalReplyStyleSettings() {
-  const scope = usePersonalStyleScope();
-  return scope ? <PersonalStyleEditor key={scope} /> : null;
+  const scope = usePersonalAssistScope();
+  return scope ? <PersonalReplySettings key={scope} /> : null;
+}
+
+function PersonalReplySettings() {
+  const visible = usePersonalStyleScope() !== null;
+  const [owner, setOwner] = useState<PersonalAssistContext | null>(null);
+  const [accessCheck, setAccessCheck] = useState(0);
+  return (
+    <>
+      {visible && <PersonalStyleEditor key={accessCheck} setOwner={setOwner} />}
+      {owner && (
+        <PersonalDraftEntry
+          key={JSON.stringify([owner.accountId, owner.deviceId])}
+          owner={owner}
+          onAccessLost={() => {
+            setOwner(null);
+            setAccessCheck((n) => n + 1);
+          }}
+        />
+      )}
+    </>
+  );
 }
 
 export function StyleRetry({
@@ -77,7 +71,11 @@ export function StyleRetry({
 }
 
 type Session = Awaited<ReturnType<typeof openPersonalStyle>>;
-function PersonalStyleEditor() {
+function PersonalStyleEditor({
+  setOwner,
+}: {
+  setOwner: (owner: PersonalAssistContext | null) => void;
+}) {
   const { t } = useI18n();
   const [style, setStyle] = useState<PersonalReplyStyle | null>(null);
   const [draft, setDraft] = useState("");
@@ -95,12 +93,14 @@ function PersonalStyleEditor() {
         if (!controller.signal.aborted) {
           session.current = current;
           setStyle(current.style);
+          setOwner(current.context);
           setFailure(null);
           setPending(false);
         }
       })
       .catch((error) => {
         if (controller.signal.aborted) return;
+        if (isPersonalAccessLost(error)) setOwner(null);
         if (reload > 0 && error instanceof StyleSessionEnded) setFailure(null);
         setPending(false);
       });
@@ -108,7 +108,7 @@ function PersonalStyleEditor() {
       session.current = null;
       controller.abort();
     };
-  }, [reload]);
+  }, [reload, setOwner]);
 
   async function submit(change: PersonalStyleChange) {
     const current = session.current;
@@ -127,6 +127,7 @@ function PersonalStyleEditor() {
         session.current = current;
         setRejected(true);
       } else {
+        if (isPersonalAccessLost(error)) setOwner(null);
         if (!(error instanceof StyleSessionEnded))
           setFailure(change.kind === "revoke" ? "revokeFailed" : "unconfirmed");
         setStyle(null);

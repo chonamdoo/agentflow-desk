@@ -7,6 +7,7 @@ import {
 import {
   openPersonalContext,
   StyleApplyRefused,
+  StyleChangeRejected,
   StyleSessionEnded,
   StyleUnavailable,
 } from "@/lib/api/personal-reply-style";
@@ -29,6 +30,26 @@ const MAX_RECONFIRMATIONS = 2;
 
 export function isPersonalAccessLost(error: unknown) {
   return error instanceof StyleSessionEnded || error instanceof StyleUnavailable;
+}
+
+export function isDraftRequestSettled(error: unknown) {
+  return (
+    error instanceof StyleChangeRejected ||
+    (error instanceof StyleApplyRefused && error.code !== "draft_pending")
+  );
+}
+
+export async function createPersonalDraft(
+  body: { clientRequestId: string; input: string },
+  owner: PersonalAssistContext,
+  signal: AbortSignal,
+): Promise<PersonalDraft> {
+  const session = await openPersonalContext(signal);
+  if (session.context.accountId !== owner.accountId || session.context.deviceId !== owner.deviceId)
+    throw new StyleSessionEnded("Draft request belongs to another session");
+  const reply = await session.request("drafts", "POST", body);
+  await session.verify();
+  return PersonalDraft.parse(reply);
 }
 
 export type PersonalDraftSession = Awaited<ReturnType<typeof openPersonalDraft>>;
