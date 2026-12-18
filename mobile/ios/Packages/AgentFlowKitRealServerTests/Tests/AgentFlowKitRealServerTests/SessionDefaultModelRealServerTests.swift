@@ -180,7 +180,11 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(100))
         }
-        XCTFail("Timed out waiting for: \(description)")
+        throw NSError(
+            domain: "SessionDefaultModelRealServerTests",
+            code: 408,
+            userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for: \(description)"]
+        )
     }
 
     private static func readLogLines(at url: URL) -> [String] {
@@ -212,6 +216,13 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             migrationsDir: migrationsDir,
             logFile: logFile
         )
+        defer {
+            if server.process.isRunning {
+                server.process.terminate()
+                server.process.waitUntilExit()
+            }
+            try? FileManager.default.removeItem(at: server.rootDir)
+        }
         let profileStore = RemoteProfileStore(tokenStore: RealServerTokenStore())
         let profile = RemoteHostProfile(
             id: server.baseURL.absoluteString,
@@ -282,7 +293,7 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             state = reducer.reduce(state: state, intent: .updateComposer("first turn explicit model")).state
             let turn1 = reducer.reduce(state: state, intent: .sendMessage)
             guard case let .postMessage(_, text1, token1, model1, _)? = turn1.effects.first else {
-                return XCTFail("Expected postMessage for turn 1, got \(turn1.effects)")
+                throw NSError(domain: "SessionDefaultModelRealServerTests", code: 10, userInfo: [NSLocalizedDescriptionKey: "Expected postMessage for turn 1, got \(turn1.effects)"])
             }
             _ = try await repo.sendSessionMessage(sessionId: sessionId, text: text1, model: model1)
             state = reducer.reduce(
@@ -296,7 +307,8 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             }
             let afterTurn1 = try await repo.fetchSessionDetail(sessionId: sessionId)
             XCTAssertEqual(afterTurn1.session.model, chosenModel.model)
-            let turn1Args = try XCTUnwrap(Self.readLogLines(at: logFile).first)
+            let log1 = Self.readLogLines(at: logFile)
+            let turn1Args = try XCTUnwrap(log1.first)
             XCTAssertEqual(
                 turn1Args,
                 "model=\(chosenModel.model)",
@@ -319,7 +331,7 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             let untouchedDrafted = reducer.reduce(state: untouchedLoaded, intent: .updateComposer("untouched keeps previous")).state
             let untouchedTurn = reducer.reduce(state: untouchedDrafted, intent: .sendMessage)
             guard case let .postMessage(_, untouchedText, _, untouchedModel, _)? = untouchedTurn.effects.first else {
-                return XCTFail("Expected postMessage for untouched turn")
+                throw NSError(domain: "SessionDefaultModelRealServerTests", code: 11, userInfo: [NSLocalizedDescriptionKey: "Expected postMessage for untouched turn"])
             }
             XCTAssertNil(untouchedModel)
             _ = try await repo.sendSessionMessage(sessionId: sessionId, text: untouchedText, model: untouchedModel)
@@ -329,7 +341,9 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             }
             let afterUntouched = try await repo.fetchSessionDetail(sessionId: sessionId)
             XCTAssertEqual(afterUntouched.session.model, chosenModel.model)
-            let untouchedArgs = Self.readLogLines(at: logFile)[1]
+            let log2 = Self.readLogLines(at: logFile)
+            XCTAssertGreaterThanOrEqual(log2.count, 2)
+            let untouchedArgs = try XCTUnwrap(log2.dropFirst().first)
             XCTAssertEqual(
                 untouchedArgs,
                 "model=\(chosenModel.model)",
@@ -346,7 +360,7 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             state = reducer.reduce(state: state, intent: .updateComposer("second turn default reset")).state
             let turn2 = reducer.reduce(state: state, intent: .sendMessage)
             guard case let .postMessage(_, text2, token2, model2, _)? = turn2.effects.first else {
-                return XCTFail("Expected postMessage for turn 2")
+                throw NSError(domain: "SessionDefaultModelRealServerTests", code: 12, userInfo: [NSLocalizedDescriptionKey: "Expected postMessage for turn 2"])
             }
             XCTAssertEqual(model2, defaultReset)
             _ = try await repo.sendSessionMessage(sessionId: sessionId, text: text2, model: model2)
@@ -362,7 +376,9 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             }
             let afterReset = try await repo.fetchSessionDetail(sessionId: sessionId)
             XCTAssertEqual(afterReset.session.model, "default")
-            let resetArgs = Self.readLogLines(at: logFile)[2]
+            let log3 = Self.readLogLines(at: logFile)
+            XCTAssertGreaterThanOrEqual(log3.count, 3)
+            let resetArgs = try XCTUnwrap(log3.dropFirst(2).first)
             XCTAssertEqual(
                 resetArgs,
                 "model=NONE",
@@ -376,7 +392,7 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             state = reducer.reduce(state: state, intent: .updateComposer("third turn untouched after reset")).state
             let turn3 = reducer.reduce(state: state, intent: .sendMessage)
             guard case let .postMessage(_, text3, _, model3, _)? = turn3.effects.first else {
-                return XCTFail("Expected postMessage for turn 3")
+                throw NSError(domain: "SessionDefaultModelRealServerTests", code: 13, userInfo: [NSLocalizedDescriptionKey: "Expected postMessage for turn 3"])
             }
             XCTAssertNil(model3)
             _ = try await repo.sendSessionMessage(sessionId: sessionId, text: text3, model: model3)
@@ -386,7 +402,9 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             }
             let afterFollowup = try await repo.fetchSessionDetail(sessionId: sessionId)
             XCTAssertEqual(afterFollowup.session.model, "default")
-            let followupArgs = Self.readLogLines(at: logFile)[3]
+            let log4 = Self.readLogLines(at: logFile)
+            XCTAssertGreaterThanOrEqual(log4.count, 4)
+            let followupArgs = try XCTUnwrap(log4.dropFirst(3).first)
             XCTAssertEqual(
                 followupArgs,
                 "model=NONE",
@@ -396,11 +414,6 @@ final class SessionDefaultModelRealServerTests: XCTestCase {
             caughtError = error
         }
 
-        if server.process.isRunning {
-            server.process.terminate()
-            server.process.waitUntilExit()
-        }
-        try? FileManager.default.removeItem(at: server.rootDir)
         try? await profileStore.deleteProfile(id: profile.id)
         if let caughtError { throw caughtError }
     }

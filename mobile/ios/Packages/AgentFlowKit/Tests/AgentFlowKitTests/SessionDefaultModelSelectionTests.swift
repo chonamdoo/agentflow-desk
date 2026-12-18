@@ -242,4 +242,126 @@ final class SessionDefaultModelSelectionTests: XCTestCase {
             [.sendPrompt(text: "다음 질문", attachments: [], model: nil, sendToken: 3, materialRef: nil)]
         )
     }
+
+    func testMidSendReturnUntouchedCompletionDoesNotWipeNewlySelectedDefaultReset() throws {
+        let reducer = ProjectSessionReducer()
+        let sessionA = ProjectSessionSummary(
+            id: "s-a",
+            projectId: "p1",
+            title: "세션 A",
+            status: "idle",
+            provider: "claude",
+            model: "claude-opus-4-6"
+        )
+        let sessionB = ProjectSessionSummary(
+            id: "s-b",
+            projectId: "p1",
+            title: "세션 B",
+            status: "idle",
+            provider: "codex",
+            model: "gpt-5.4"
+        )
+        var state = reducer.reduce(
+            state: ProjectSessionState(),
+            intent: .open(sessionId: "s-a", projectName: "P1", cachedSession: sessionA)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .loaded(ProjectSessionDetail(session: sessionA, messages: []), generation: state.loadGeneration)
+        ).state
+
+        state = reducer.reduce(state: state, intent: .updateComposer("in-flight untouched")).state
+        let firstSend = reducer.reduce(state: state, intent: .sendMessage)
+        XCTAssertEqual(
+            firstSend.effects,
+            [.postMessage(sessionId: "s-a", text: "in-flight untouched", sendToken: 1, model: nil, attachments: [])]
+        )
+
+        state = reducer.reduce(
+            state: firstSend.state,
+            intent: .open(sessionId: "s-b", projectName: "P1", cachedSession: sessionB)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .open(sessionId: "s-a", projectName: "P1", cachedSession: sessionA)
+        ).state
+        state = reducer.reduce(
+            state: state,
+            intent: .loaded(ProjectSessionDetail(session: sessionA, messages: []), generation: state.loadGeneration)
+        ).state
+
+        let explicitReset = try XCTUnwrap(
+            ComposerModelFormatters.defaultOptionSelection(target: .session("s-a"), currentProvider: state.session?.provider)
+        )
+        state = reducer.reduce(state: state, intent: .selectModel(explicitReset)).state
+
+        state = reducer.reduce(
+            state: state,
+            intent: .messageSent(sessionId: "s-a", sentText: "in-flight untouched", sendToken: 1)
+        ).state
+        XCTAssertEqual(state.selectedModel, explicitReset)
+        XCTAssertEqual(state.session?.model, "claude-opus-4-6")
+
+        state = reducer.reduce(state: state, intent: .updateComposer("now send default reset")).state
+        let secondSend = reducer.reduce(state: state, intent: .sendMessage)
+        XCTAssertEqual(
+            secondSend.effects,
+            [.postMessage(sessionId: "s-a", text: "now send default reset", sendToken: 2, model: explicitReset, attachments: [])]
+        )
+        state = reducer.reduce(
+            state: secondSend.state,
+            intent: .messageSent(sessionId: "s-a", sentText: "now send default reset", sendToken: 2)
+        ).state
+        XCTAssertNil(state.selectedModel)
+        XCTAssertEqual(state.session?.model, "default")
+    }
+
+    func testOrchestratorSessionLoadedClearsOrRebindsStaleDefaultReset() throws {
+        let reducer = OrchestratorReducer()
+        let initial = reducer.reduce(state: OrchestratorState(), intent: .load)
+        let claudeSession = ProjectSessionSummary(
+            id: "orch-1",
+            projectId: "",
+            title: "홈",
+            status: "idle",
+            provider: "claude",
+            model: "claude-opus-4-6"
+        )
+        var state = reducer.reduce(
+            state: initial.state,
+            intent: .sessionLoaded(ProjectSessionDetail(session: claudeSession, messages: []), generation: 1)
+        ).state
+        let claudeReset = try XCTUnwrap(ComposerModel.defaultReset(provider: "claude"))
+        state = reducer.reduce(state: state, intent: .selectModel(claudeReset)).state
+
+        let refreshedCodex = ProjectSessionSummary(
+            id: "orch-1",
+            projectId: "",
+            title: "홈",
+            status: "idle",
+            provider: "codex",
+            model: "gpt-5.4"
+        )
+        state = reducer.reduce(state: state, intent: .refresh).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sessionLoaded(ProjectSessionDetail(session: refreshedCodex, messages: []), generation: state.loadGeneration)
+        ).state
+        XCTAssertEqual(state.selectedModel, ComposerModel.defaultReset(provider: "codex"))
+
+        let differentSession = ProjectSessionSummary(
+            id: "orch-2",
+            projectId: "",
+            title: "새 홈",
+            status: "idle",
+            provider: "claude",
+            model: "claude-opus-4-6"
+        )
+        state = reducer.reduce(state: state, intent: .refresh).state
+        state = reducer.reduce(
+            state: state,
+            intent: .sessionLoaded(ProjectSessionDetail(session: differentSession, messages: []), generation: state.loadGeneration)
+        ).state
+        XCTAssertNil(state.selectedModel)
+    }
 }
