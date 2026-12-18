@@ -4,7 +4,7 @@ import Foundation
 
 package struct PersonalDraftSource: Sendable, Equatable {
     let id: UUID
-    let identity: ReplyStyleContext
+    package let identity: ReplyStyleContext
     package let requestId: String
     package let body: String
 }
@@ -70,7 +70,7 @@ extension WorkspaceClient: PersonalDraftAccess {
                 body: ["clientRequestId": key, "input": input]
             )
             try await verifyDraftOwner(settings.identity, session)
-            guard ReplyStyleContext.validId(reply.requestId), !Self.blank(reply.draft) else {
+            guard ReplyStyleContext.validPathId(reply.requestId),!Self.blank(reply.draft) else {
                 throw PersonalDraftFailure.invalidReply
             }
             return PersonalDraftSource(id: UUID(), identity: settings.identity, requestId: reply.requestId, body: reply.draft)
@@ -81,6 +81,7 @@ extension WorkspaceClient: PersonalDraftAccess {
         _ settings: ReplyStyleSettings, to draft: PersonalDraftSource
     ) async throws -> StyledPersonalDraft {
         guard settings.identity == draft.identity else { throw PersonalDraftFailure.denied }
+        guard ReplyStyleContext.validPathId(draft.requestId) else { throw PersonalDraftFailure.invalidReply }
         struct Styled: Decodable, Sendable {
             let requestId: String
             let styledDraft: String
@@ -119,16 +120,21 @@ extension WorkspaceClient: PersonalDraftAccess {
         do {
             let context = try await profiles.boundRequestContext(for: host, requireWrite: true)
             return try await profiles.executeIsolated(context: context, operation: operation)
-        } catch let failure as PersonalDraftFailure {
-            throw failure
-        } catch let cancellation as CancellationError {
-            throw cancellation
-        } catch DomainError.noActiveProfile, DomainError.unauthorized, DomainError.serverRefused {
-            throw PersonalDraftFailure.denied
-        } catch DomainError.networkFailure {
-            throw PersonalDraftFailure.invalidReply
         } catch {
-            throw PersonalDraftFailure.unconfirmed
+            throw Self.draftCause(error)
+        }
+    }
+
+    private static func draftCause(_ error: any Error) -> any Error {
+        switch error {
+        case is PersonalDraftFailure, is CancellationError:
+            return error
+        case DomainError.noActiveProfile, DomainError.unauthorized, DomainError.serverRefused:
+            return PersonalDraftFailure.denied
+        case DomainError.networkFailure:
+            return PersonalDraftFailure.invalidReply
+        default:
+            return PersonalDraftFailure.unconfirmed
         }
     }
 
@@ -162,13 +168,21 @@ extension WorkspaceClient: PersonalDraftAccess {
     private func postDraft<Response: Decodable & Sendable>(
         _ identity: ReplyStyleContext, _ session: HostRequestContext, path: String, body: [String: String]
     ) async throws -> Response {
+        try Task.checkCancellation()
         do {
             return try await api.post(
                 baseURL: session.profile.baseURL, path: path, body: body,
                 bearerToken: session.token, classifyPersonalDraft: true
             )
         } catch let failure as PersonalDraftFailure where failure != .denied {
-            try await verifyDraftOwner(identity, session)
+            do {
+                try await verifyDraftOwner(identity, session)
+            } catch {
+                let cause = Self.draftCause(error)
+                if cause is CancellationError || (cause as? PersonalDraftFailure) == PersonalDraftFailure.denied {
+                    throw cause
+                }
+            }
             throw failure
         }
     }

@@ -53,6 +53,8 @@ private class ReplyStyleFailure(val result: ReplyStyleResult) : Exception()
 
 private class PersonalDraftFailure(val outcome: PersonalDraftOutcome<Nothing>) : Exception()
 
+private data class DraftOwner(val binding: HostBinding, val identity: ReplyStyleIdentity)
+
 class ReplyStyleRepositoryImpl @Inject constructor(
     private val profiles: HostConnectionRepository,
     private val registry: ActiveHostRegistry,
@@ -81,6 +83,8 @@ class ReplyStyleRepositoryImpl @Inject constructor(
         private val binding: HostBinding,
         private val identity: ReplyStyleIdentity,
     ) {
+        val owner = DraftOwner(binding, identity)
+
         private suspend fun <T> call(request: suspend () -> Response<T>): T {
             ensureHost(host, binding)
             val response = request()
@@ -96,10 +100,22 @@ class ReplyStyleRepositoryImpl @Inject constructor(
             if (call { api.context(binding) } != identity) throw PersonalDraftFailure(PersonalDraftOutcome.Denied)
         }
 
+        private suspend fun denyChangedOwner() {
+            try {
+                verifyOwner()
+            } catch (failure: PersonalDraftFailure) {
+                if (failure.outcome == PersonalDraftOutcome.Denied) throw failure
+            } catch (_: IOException) {
+                ensureHost(host, binding)
+            } catch (_: SerializationException) {
+                ensureHost(host, binding)
+            }
+        }
+
         private suspend fun <T> post(request: suspend () -> Response<T>): T = try {
             call(request)
         } catch (failure: PersonalDraftFailure) {
-            if (failure.outcome != PersonalDraftOutcome.Denied) verifyOwner()
+            if (failure.outcome != PersonalDraftOutcome.Denied) denyChangedOwner()
             throw failure
         }
 
@@ -130,14 +146,20 @@ class ReplyStyleRepositoryImpl @Inject constructor(
             if (!ReplyStyleIdentity.validRequestId(reply.requestId) || reply.draft.isBlank()) {
                 throw PersonalDraftFailure(PersonalDraftOutcome.InvalidReply)
             }
-            PersonalDraftSource(reply.requestId, reply.draft, identity)
+            PersonalDraftSource(reply.requestId, reply.draft, owner)
         }
 
-        suspend fun apply(draft: PersonalDraftSource): PersonalDraftOutcome<StyledPersonalDraft> = outcome {
-            if (draft.access != identity) throw PersonalDraftFailure(PersonalDraftOutcome.Denied)
+        suspend fun apply(
+            draft: PersonalDraftSource,
+            isCurrent: () -> Boolean,
+        ): PersonalDraftOutcome<StyledPersonalDraft> = outcome {
+            if (draft.access != owner) throw PersonalDraftFailure(PersonalDraftOutcome.Denied)
             val before = examples()
             verifyOwner()
-            val reply = post { api.applyStyle(binding, draft.requestId, ApplyPersonalStyle()) }
+            val reply = post {
+                if (!isCurrent()) throw PersonalDraftFailure(PersonalDraftOutcome.Refused("style_changed"))
+                api.applyStyle(binding, draft.requestId, ApplyPersonalStyle())
+            }
             val after = examples()
             verifyOwner()
             if (reply.requestId != draft.requestId || reply.styledDraft.isBlank() || reply.styledDraft == draft.body) {
@@ -190,9 +212,11 @@ class ReplyStyleRepositoryImpl @Inject constructor(
             val drafts = DraftAccess(host, binding, identity)
             return ReplyStyleResult.Ready(object : ReplyStyleSession {
                 override val count = style.examples.size
+                override val access: Any = drafts.owner
                 override suspend fun createDraft(key: String, input: String) =
                     if (canRequestDraft(input)) drafts.create(key, input) else PersonalDraftOutcome.Rejected
-                override suspend fun applyStyle(draft: PersonalDraftSource) = drafts.apply(draft)
+                override suspend fun applyStyle(draft: PersonalDraftSource, isCurrent: () -> Boolean) =
+                    drafts.apply(draft, isCurrent)
                 override suspend fun checkExamples() = drafts.check()
                 override suspend fun save(text: String) = access(host, binding, identity) { account ->
                     if (!canSave(text)) throw ReplyStyleFailure(ReplyStyleResult.Rejected)

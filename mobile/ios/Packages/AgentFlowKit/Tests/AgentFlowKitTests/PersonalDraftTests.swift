@@ -9,10 +9,34 @@ private final class DraftServer: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var replies: [String: [(Int, String)]] = [:]
     nonisolated(unsafe) private static var posts: [(path: String, body: String)] = []
 
-    static func reset(_ next: [String: [(Int, String)]]) {
+    nonisolated(unsafe) private static var heldPath: String?
+    nonisolated(unsafe) private static var held: DraftServer?
+
+    static func reset(_ next: [String: [(Int, String)]], holding path: String? = nil) {
         lock.withLock {
             replies = next
             posts = []
+            heldPath = path
+            held = nil
+        }
+    }
+
+    static var holding: Bool { lock.withLock { held != nil } }
+
+    static func release() {
+        let waiting = lock.withLock {
+            defer { held = nil }
+            return held
+        }
+        waiting?.respond()
+    }
+
+    private static func hold(_ server: DraftServer) -> Bool {
+        lock.withLock {
+            guard let heldPath, server.request.url?.path == heldPath else { return false }
+            self.heldPath = nil
+            held = server
+            return true
         }
     }
 
@@ -46,9 +70,17 @@ private final class DraftServer: URLProtocol, @unchecked Sendable {
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
+    override func stopLoading() {
+        Self.lock.withLock {
+            if Self.held === self { Self.held = nil }
+        }
+    }
 
     override func startLoading() {
+        if !Self.hold(self) { respond() }
+    }
+
+    private func respond() {
         let (status, text) = Self.reply(request, body: Self.body(of: request))
         guard let url = request.url,
               let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else {
@@ -89,7 +121,21 @@ private actor FakeAccess: PersonalDraftAccess {
     var requestKeys: [String] { keys }
     var applying: Bool { waiting != nil }
 
+    private var holdsExamples = false
+    private var reading: CheckedContinuation<Void, Never>?
+    private(set) var reads = 0
+
+    var readingExamples: Bool { reading != nil }
+
     func setExamples(_ next: Result<[String], PersonalDraftFailure>) { examples = next }
+
+    func holdExamples() { holdsExamples = true }
+
+    func releaseExamples() {
+        holdsExamples = false
+        reading?.resume()
+        reading = nil
+    }
 
     func finishApply() {
         waiting?.resume(returning: StyledPersonalDraft(body: "고맙습니다", examples: ["e1"]))
@@ -105,7 +151,11 @@ private actor FakeAccess: PersonalDraftAccess {
         try await withCheckedThrowingContinuation { waiting = $0 }
     }
 
-    func personalExamples(_ settings: ReplyStyleSettings) async throws -> [String] { try examples.get() }
+    func personalExamples(_ settings: ReplyStyleSettings) async throws -> [String] {
+        reads += 1
+        if holdsExamples { await withCheckedContinuation { reading = $0 } }
+        return try examples.get()
+    }
 }
 
 final class PersonalDraftTests: XCTestCase {
@@ -119,7 +169,7 @@ final class PersonalDraftTests: XCTestCase {
         (200, #"{"accountId":"user:1","styleActive":true,"examples":[{"accountId":"user:1","exampleId":"\#(id)"}]}"#)
     }
 
-    private func makeClient() async throws -> WorkspaceClient {
+    private static func makeClient() async throws -> WorkspaceClient {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [DraftServer.self]
         let api = AgentFlowAPIClient(session: URLSession(configuration: config))
@@ -144,7 +194,7 @@ final class PersonalDraftTests: XCTestCase {
     }
 
     func testClientSendsOnlyContractBodiesAndDiscardsChangedExamples() async throws {
-        let client = try await makeClient()
+        let client = try await Self.makeClient()
         DraftServer.reset([
             Self.contextPath: [(200, Self.context)],
             Self.stylePath: [Self.style("e1"), Self.style("e1"), Self.style("e1"), Self.style("e2")],
@@ -166,7 +216,7 @@ final class PersonalDraftTests: XCTestCase {
     }
 
     func testClientDeniesAChangedDeviceBeforeSendingAndKeepsRefusalCodes() async throws {
-        let client = try await makeClient()
+        let client = try await Self.makeClient()
         DraftServer.reset([
             Self.contextPath: [(200, #"{"accountId":"user:1","deviceId":"ios.3"}"#)],
             Self.stylePath: [Self.style("e1")],
@@ -218,7 +268,7 @@ final class PersonalDraftTests: XCTestCase {
         XCTAssertTrue(state.start(at: state.version))
         state.finish(at: state.version, .success(styled))
         let beforeEdit = state.version
-        state.edit("직접 고친 글")
+        state.edit(at: beforeEdit, "직접 고친 글")
         state.undo(at: beforeEdit)
         state.undo(at: state.version)
         XCTAssertEqual(state.body, "직접 고친 글")
@@ -266,7 +316,7 @@ final class PersonalDraftTests: XCTestCase {
         let at = try XCTUnwrap(editor.state).version
         editor.apply(access, settings, at: at)
         try await wait { await access.applying }
-        editor.edit(at.source, "직접 고친 글")
+        editor.edit(at: at, "직접 고친 글")
         await access.finishApply()
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(editor.state?.body, "직접 고친 글")
@@ -295,6 +345,274 @@ final class PersonalDraftTests: XCTestCase {
         try await wait { editor.denials == 1 }
         XCTAssertNil(editor.state)
         XCTAssertFalse(editor.opened)
+    }
+
+    func testTerminalRefusalSurvivesAFailedOwnerCheckButNotAnOwnerChange() async throws {
+        let client = try await Self.makeClient()
+        let refusal = [(422, #"{"error":{"code":"style_facts_unverified"}}"#)]
+        DraftServer.reset([
+            Self.contextPath: [(200, Self.context), (500, "{}")],
+            Self.stylePath: [Self.style("e1")],
+            Self.applyPath: refusal,
+        ])
+        let kept = await failure { try await client.applyPersonalStyle(settings, to: source()) }
+        XCTAssertEqual(kept, .refused("style_facts_unverified"))
+        XCTAssertEqual(DraftServer.received.count, 1)
+
+        DraftServer.reset([
+            Self.contextPath: [(200, Self.context), (200, #"{"accountId":"user:1","deviceId":"ios.3"}"#)],
+            Self.stylePath: [Self.style("e1")],
+            Self.applyPath: refusal,
+        ])
+        let denied = await failure { try await client.applyPersonalStyle(settings, to: source()) }
+        XCTAssertEqual(denied, .denied)
+    }
+
+    func testDotPathIdsAreRejectedBeforeAnyApplyRequest() async throws {
+        let client = try await Self.makeClient()
+        for id in [".", ".."] {
+            DraftServer.reset([
+                Self.contextPath: [(200, Self.context)],
+                Self.stylePath: [Self.style("e1")],
+                Self.createPath: [(200, #"{"requestId":"\#(id)","draft":"감사합니다"}"#)],
+            ])
+            let applied = await failure { try await client.applyPersonalStyle(settings, to: source(id)) }
+            XCTAssertEqual(applied, .invalidReply)
+            XCTAssertTrue(DraftServer.received.isEmpty)
+            let created = await failure { try await client.createPersonalDraft(settings, key: "key", input: "감사 인사") }
+            XCTAssertEqual(created, .invalidReply)
+        }
+        XCTAssertTrue(ReplyStyleContext.validPathId("r.1"))
+    }
+
+    @MainActor
+    func testCancellationDuringTheAccessCheckNeverSendsApply() async throws {
+        let client = try await Self.makeClient()
+        let interruptions: [@MainActor (PersonalDraftEditor, PersonalDraftVersion) -> Void] = [
+            { $0.edit(at: $1, "직접 고친 글") },
+            { editor, _ in editor.examplesChanged() },
+            { editor, _ in editor.beginExamplesChange() },
+            { editor, _ in editor.cancelApply() },
+            { editor, _ in editor.suspend() },
+            { editor, _ in editor.clear() },
+        ]
+        for interrupt in interruptions {
+            let editor = try await opened(FakeAccess())
+            let at = try XCTUnwrap(editor.state).version
+            DraftServer.reset([
+                Self.contextPath: [(200, Self.context)],
+                Self.stylePath: [Self.style("e1")],
+                Self.applyPath: [(200, #"{"requestId":"r:1","styledDraft":"고맙습니다"}"#)],
+            ], holding: Self.contextPath)
+            editor.apply(client, settings, at: at)
+            try await wait { DraftServer.holding }
+            interrupt(editor, at)
+            DraftServer.release()
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertTrue(DraftServer.received.isEmpty)
+            XCTAssertNotEqual(editor.state?.phase, .pending)
+            XCTAssertNotEqual(editor.state?.body, "고맙습니다")
+        }
+    }
+
+    @MainActor
+    func testApplyWaitsUntilAnExampleChangeEnds() async throws {
+        let access = FakeAccess()
+        let editor = try await opened(access)
+        let at = try XCTUnwrap(editor.state).version
+        editor.beginExamplesChange()
+        editor.apply(access, settings, at: at)
+        XCTAssertEqual(editor.state?.phase, .ready)
+        editor.endExamplesChange()
+        editor.apply(access, settings, at: at)
+        XCTAssertEqual(editor.state?.phase, .pending)
+        try await wait { await access.applying }
+        await access.finishApply()
+        try await wait { editor.state?.phase == .applied }
+    }
+
+    @MainActor
+    func testDelayedEditsCannotOverwriteUndoOrRevocation() async throws {
+        for revoked in [false, true] {
+            let access = FakeAccess()
+            let editor = try await opened(access)
+            let first = try XCTUnwrap(editor.state).version
+            editor.apply(access, settings, at: first)
+            try await wait { await access.applying }
+            await access.finishApply()
+            try await wait { editor.state?.phase == .applied }
+            let applied = try XCTUnwrap(editor.state).version
+            editor.edit(at: first, "늦은 입력")
+            XCTAssertEqual(editor.state?.body, "고맙습니다")
+            if revoked { editor.examplesChanged() } else { editor.undo(at: applied) }
+            editor.edit(at: applied, "늦은 입력")
+            XCTAssertEqual(editor.state?.body, "감사합니다")
+            editor.clear()
+            editor.edit(at: applied, "늦은 입력")
+            XCTAssertNil(editor.state)
+        }
+    }
+
+    @MainActor
+    func testRapidTypingFromOneRenderedVersionKeepsEveryEdit() async throws {
+        let access = FakeAccess()
+        let editor = try await opened(access)
+        let rendered = try XCTUnwrap(editor.state).version
+        for text in ["감", "감사", "감사해", "감사해요"] {
+            editor.edit(at: rendered, text)
+            XCTAssertEqual(editor.state?.body, text)
+        }
+        let next = try XCTUnwrap(editor.state).version
+        editor.edit(at: next, "감사해요!")
+        editor.edit(at: next, "감사해요!!")
+        XCTAssertEqual(editor.state?.body, "감사해요!!")
+        XCTAssertEqual(editor.state?.phase, .closed)
+    }
+
+    @MainActor
+    func testHiddenDraftStaysHiddenUntilARecheckSucceeds() async throws {
+        let access = FakeAccess()
+        let editor = try await opened(access)
+        editor.hide()
+        await access.setExamples(.failure(.unconfirmed))
+        editor.recheck(access, settings)
+        try await wait { editor.recheckFailed }
+        XCTAssertFalse(editor.confirmed)
+        XCTAssertEqual(editor.state?.body, "감사합니다")
+        await access.setExamples(.success(["e1"]))
+        editor.recheck(access, settings)
+        try await wait { editor.confirmed }
+        XCTAssertFalse(editor.recheckFailed)
+    }
+
+    @MainActor
+    func testRefreshLoadsWithoutASessionOrAnOpenEditor() async throws {
+        let access = FakeAccess()
+        let editor = PersonalDraftEditor()
+        var loads = 0
+        XCTAssertFalse(editor.resume())
+        editor.refresh(access, nil) { loads += 1 }
+        editor.refresh(access, settings) { loads += 1 }
+        XCTAssertEqual(loads, 2)
+        editor.reopen(true)
+        editor.refresh(access, nil) { loads += 1 }
+        XCTAssertEqual(loads, 3)
+        editor.suspend()
+        editor.refresh(access, nil) { loads += 1 }
+        XCTAssertEqual(loads, 3)
+        XCTAssertTrue(editor.resume())
+        XCTAssertFalse(editor.resume())
+        editor.refresh(access, nil) { loads += 1 }
+        XCTAssertEqual(loads, 4)
+        XCTAssertFalse(editor.confirmed)
+        let reads = await access.reads
+        XCTAssertEqual(reads, 0)
+    }
+
+    @MainActor
+    func testOpenEditorWithoutADraftStaysHiddenUntilAccessIsConfirmed() async throws {
+        let access = FakeAccess()
+        let editor = PersonalDraftEditor()
+        var loads = 0
+        editor.reopen(true)
+        editor.type("감사 인사")
+        editor.suspend()
+        XCTAssertFalse(editor.confirmed)
+        editor.resume()
+        await access.setExamples(.failure(.unconfirmed))
+        editor.refresh(access, settings) { loads += 1 }
+        try await wait { editor.recheckFailed }
+        XCTAssertFalse(editor.confirmed)
+        editor.create(access, settings)
+        XCTAssertFalse(editor.creating)
+        await access.setExamples(.success([]))
+        editor.refresh(access, settings) { loads += 1 }
+        try await wait { editor.confirmed }
+        XCTAssertNil(editor.state)
+        XCTAssertEqual(editor.input, "감사 인사")
+        await access.setExamples(.failure(.denied))
+        editor.refresh(access, settings) { loads += 1 }
+        try await wait { editor.denials == 1 }
+        XCTAssertFalse(editor.opened)
+        XCTAssertEqual(editor.input, "")
+        XCTAssertEqual(loads, 0)
+        let keys = await access.requestKeys
+        XCTAssertTrue(keys.isEmpty)
+    }
+
+    @MainActor
+    func testReconnectRefreshNeverPostsOrInterruptsAnApply() async throws {
+        let client = try await Self.makeClient()
+        DraftServer.reset([
+            Self.contextPath: [(200, Self.context)],
+            Self.stylePath: [Self.style("e1")],
+        ])
+        let editor = PersonalDraftEditor()
+        editor.reopen(true)
+        editor.hide()
+        editor.refresh(client, settings) { XCTFail("an open editor must recheck") }
+        try await wait { editor.confirmed }
+        XCTAssertTrue(DraftServer.received.isEmpty)
+
+        let access = FakeAccess()
+        let applying = try await opened(access)
+        applying.apply(access, settings, at: try XCTUnwrap(applying.state).version)
+        try await wait { await access.applying }
+        applying.refresh(access, settings) { XCTFail("an open editor must recheck") }
+        await access.finishApply()
+        try await wait { applying.state?.phase == .applied }
+        let reads = await access.reads
+        XCTAssertEqual(reads, 0)
+    }
+
+    @MainActor
+    func testBackgroundInvalidatesARunningRecheckAndBlocksNewOnes() async throws {
+        let access = FakeAccess()
+        let editor = try await opened(access)
+        editor.hide()
+        await access.holdExamples()
+        editor.recheck(access, settings)
+        try await wait { await access.readingExamples }
+        editor.suspend()
+        await access.releaseExamples()
+        editor.recheck(access, settings)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(editor.confirmed)
+        let reads = await access.reads
+        XCTAssertEqual(reads, 1)
+        editor.resume()
+        editor.recheck(access, settings)
+        try await wait { editor.confirmed }
+    }
+
+    @MainActor
+    func testAnotherAccountOrDeviceClearsTheDraftBeforeAnyOperation() async throws {
+        for changed in [
+            ReplyStyleContext(accountId: "user:2", deviceId: "ios.2"),
+            ReplyStyleContext(accountId: "user:1", deviceId: "ios.3"),
+        ] {
+            let other = ReplyStyleSettings(identity: changed, count: 1)
+            let operations: [@MainActor (PersonalDraftEditor, FakeAccess, PersonalDraftVersion) -> Void] = [
+                { editor, _, _ in editor.bind(other) },
+                { editor, access, at in editor.apply(access, other, at: at) },
+                { editor, access, _ in editor.recheck(access, other) },
+                { editor, access, _ in editor.create(access, other) },
+            ]
+            for operation in operations {
+                let access = FakeAccess()
+                let editor = try await opened(access)
+                operation(editor, access, try XCTUnwrap(editor.state).version)
+                XCTAssertNil(editor.state)
+                XCTAssertFalse(editor.opened)
+                try await Task.sleep(for: .milliseconds(20))
+                let applying = await access.applying
+                let reads = await access.reads
+                let keys = await access.requestKeys
+                XCTAssertFalse(applying)
+                XCTAssertEqual(reads, 0)
+                XCTAssertEqual(keys.count, 1)
+            }
+        }
     }
 
     @MainActor

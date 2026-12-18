@@ -32,6 +32,7 @@ struct PersonalDraftState {
     private(set) var notice: Notice?
     private var original: String?
     private var examples: [String]?
+    private var typingStart = 0
 
     init(_ source: PersonalDraftSource) {
         version = PersonalDraftVersion(source: source)
@@ -40,6 +41,7 @@ struct PersonalDraftState {
 
     private mutating func write(_ text: String, _ next: Phase, _ message: Notice? = nil) {
         version.revision += 1
+        typingStart = version.revision
         body = text
         phase = next
         notice = message
@@ -52,9 +54,14 @@ struct PersonalDraftState {
         write(original, .closed, message)
     }
 
-    mutating func edit(_ text: String) {
-        guard !text.utf8.elementsEqual(body.utf8) else { return }
+    @discardableResult
+    mutating func edit(at: PersonalDraftVersion, _ text: String) -> Bool {
+        guard at.source == version.source, (typingStart...version.revision).contains(at.revision),
+              !text.utf8.elementsEqual(body.utf8) else { return false }
+        let start = typingStart
         write(text, .closed)
+        typingStart = start
+        return true
     }
 
     mutating func start(at: PersonalDraftVersion) -> Bool {
@@ -145,12 +152,29 @@ final class PersonalDraftEditor {
     private(set) var state: PersonalDraftState?
     private(set) var confirmed = true
     private(set) var denials = 0
+    private(set) var recheckFailed = false
+    private(set) var examplesLocked = false
+    @ObservationIgnored private var suspended = false
+    @ObservationIgnored private var owner: ReplyStyleContext?
     @ObservationIgnored private var request = PersonalDraftRequest()
     @ObservationIgnored private var task: Task<Void, Never>?
 
-    func reopen(_ open: Bool) {
+    @discardableResult
+    func bind(_ settings: ReplyStyleSettings) -> Bool {
+        let changed = owner != nil && owner != settings.identity
+        owner = settings.identity
+        if changed { clear() }
+        return changed
+    }
+
+    private func stop() {
         task?.cancel()
         task = nil
+    }
+
+    func reopen(_ open: Bool) {
+        stop()
+        recheckFailed = false
         request = PersonalDraftRequest()
         opened = open
         input = ""
@@ -169,7 +193,8 @@ final class PersonalDraftEditor {
     }
 
     func create(_ access: any PersonalDraftAccess, _ settings: ReplyStyleSettings) {
-        guard opened, !creating, state == nil, settings.canRequestDraft(input) else { return }
+        guard !bind(settings), !suspended, confirmed, opened, !creating, state == nil,
+              settings.canRequestDraft(input) else { return }
         let text = input
         let key = request.key(for: text)
         creating = true
@@ -180,6 +205,10 @@ final class PersonalDraftEditor {
             editor.creating = false
             switch result {
             case let .success(source):
+                guard source.identity == settings.identity else {
+                    editor.clear()
+                    return
+                }
                 editor.request = PersonalDraftRequest()
                 editor.input = ""
                 editor.state = PersonalDraftState(source)
@@ -195,13 +224,14 @@ final class PersonalDraftEditor {
         }
     }
 
-    func edit(_ source: PersonalDraftSource, _ text: String) {
-        guard state?.version.source == source else { return }
-        state?.edit(text)
+    func edit(at: PersonalDraftVersion, _ text: String) {
+        let pending = state?.phase == .pending
+        guard state?.edit(at: at, text) == true else { return }
+        if pending { stop() }
     }
 
     func apply(_ access: any PersonalDraftAccess, _ settings: ReplyStyleSettings, at: PersonalDraftVersion) {
-        guard state?.start(at: at) == true else { return }
+        guard !bind(settings), !suspended, confirmed, !examplesLocked, state?.start(at: at) == true else { return }
         run {
             try await access.applyPersonalStyle(settings, to: at.source)
         } finish: { editor, result in
@@ -213,30 +243,67 @@ final class PersonalDraftEditor {
 
     func cancelApply() {
         guard state?.phase == .pending else { return }
-        task?.cancel()
+        stop()
         state?.cancel()
     }
 
-    func examplesChanged() { state?.examplesChanged() }
+    func beginExamplesChange() {
+        examplesLocked = true
+        cancelApply()
+    }
+
+    func endExamplesChange() { examplesLocked = false }
+
+    func examplesChanged() {
+        if state?.phase == .pending { stop() }
+        state?.examplesChanged()
+    }
 
     func hide() {
+        stop()
+        recheckFailed = false
         if creating {
-            task?.cancel()
             creating = false
             requestNotice = Self.unconfirmedRequest
         }
-        cancelApply()
-        if state != nil { confirmed = false }
+        state?.cancel()
+        if opened { confirmed = false }
+    }
+
+    func suspend() {
+        suspended = true
+        hide()
+    }
+
+    @discardableResult
+    func resume() -> Bool {
+        defer { suspended = false }
+        return suspended
+    }
+
+    func refresh(_ access: any PersonalDraftAccess, _ settings: ReplyStyleSettings?, load: () -> Void) {
+        guard !suspended else { return }
+        if opened, let settings { recheck(access, settings) } else { load() }
     }
 
     func recheck(_ access: any PersonalDraftAccess, _ settings: ReplyStyleSettings) {
-        guard let state, state.phase != .pending else { return }
-        let at = state.version
+        guard !bind(settings), !suspended, opened, !creating, state?.phase != .pending else { return }
+        let at = state?.version
+        recheckFailed = false
         run {
             try await access.personalExamples(settings)
         } finish: { editor, result in
-            editor.state?.rechecked(at: at, try? result.get())
-            editor.confirmed = true
+            switch result {
+            case let .success(examples):
+                if let at { editor.state?.rechecked(at: at, examples) }
+                editor.confirmed = true
+            case .failure:
+                if editor.confirmed {
+                    if let at { editor.state?.rechecked(at: at, nil) }
+                } else {
+                    editor.recheckFailed = true
+                }
+            }
         }
     }
 
@@ -248,6 +315,7 @@ final class PersonalDraftEditor {
         task = Task { [weak self] in
             let result: Result<T, PersonalDraftFailure>
             do {
+                try Task.checkCancellation()
                 result = .success(try await operation())
             } catch {
                 result = .failure(error as? PersonalDraftFailure ?? .unconfirmed)

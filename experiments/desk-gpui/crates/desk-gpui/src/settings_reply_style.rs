@@ -10,6 +10,7 @@ pub(super) struct Editor {
     pub(super) input: ComposerBuffer,
     draft: settings_personal_draft::Drafting,
     style: Option<PersonalStyle>,
+    owner: Option<PersonalStyle>,
     generation: Arc<()>,
     busy: bool,
     task: Option<tokio::task::AbortHandle>,
@@ -40,6 +41,10 @@ impl Editor {
                 .is_some_and(|s| s.count() < EXAMPLE_LIMIT)
     }
 
+    fn can_apply(&self) -> bool {
+        !self.busy && !self.failed && self.style.is_some()
+    }
+
     pub(super) fn draft_buffer(&self, field: SettingsTextField) -> &ComposerBuffer {
         if field == SettingsTextField::PersonalDraftBody {
             &self.draft.body
@@ -52,6 +57,7 @@ impl Editor {
         &mut self,
         field: SettingsTextField,
     ) -> Option<&mut ComposerBuffer> {
+        self.style.as_ref()?;
         if field == SettingsTextField::PersonalDraftBody {
             self.draft.body_editable().then_some(&mut self.draft.body)
         } else {
@@ -59,6 +65,10 @@ impl Editor {
                 .request_editable()
                 .then_some(&mut self.draft.request)
         }
+    }
+
+    pub(super) fn draft_edited(&mut self) {
+        self.draft.edited();
     }
 
     fn reset(&mut self) {
@@ -95,14 +105,22 @@ impl Editor {
         if mutation {
             draft.examples_changed();
         }
+        let mut owner = self.owner.take();
+        if let Some(style) = &result {
+            if owner.as_ref().is_some_and(|known| !known.same_owner(style)) {
+                draft.reopen(false);
+            }
+            owner = Some(style.clone());
+        }
         let input = std::mem::take(&mut self.input);
         self.reset();
         if !mutation && result.is_some() {
             self.input = input;
         }
+        self.failed = result.is_none() && (mutation || draft.opened);
         self.draft = draft;
+        self.owner = owner;
         self.connected = connected;
-        self.failed = mutation && result.is_none();
         self.style = result;
     }
 }
@@ -114,6 +132,11 @@ impl SettingsPane {
     }
 
     pub(super) fn reset_personal_style(&mut self) {
+        self.blur_personal_fields();
+        self.personal.reset();
+    }
+
+    fn blur_personal_fields(&mut self) {
         if matches!(
             self.active_field,
             Some(
@@ -124,7 +147,6 @@ impl SettingsPane {
         ) {
             self.active_field = None;
         }
-        self.personal.reset();
     }
 
     pub fn personal_access_changed(&mut self, revoked: bool, cx: &mut Context<Self>) {
@@ -171,7 +193,7 @@ impl SettingsPane {
             .backend_client_and_runtime()
             .filter(|(c, _)| !c.is_session_revoked())
         else {
-            self.personal.reset();
+            self.reset_personal_style();
             cx.notify();
             return;
         };
@@ -200,6 +222,7 @@ impl SettingsPane {
         };
         let generation = self.personal.begin();
         if mutation {
+            self.personal.draft.examples_changed();
             self.personal.input = ComposerBuffer::default();
         }
         if self.active_field == Some(SettingsTextField::PersonalExample) {
@@ -236,8 +259,11 @@ impl SettingsPane {
                         && cycle == client.gate().connection_cycle()
                     {
                         view.personal.complete(&generation, result.ok(), mutation);
+                        if view.personal.style.is_none() {
+                            view.blur_personal_fields();
+                        }
                     } else {
-                        view.personal.reset();
+                        view.reset_personal_style();
                         view.personal.connected = Some((client.gate().clone(), cycle));
                     }
                     cx.notify();
@@ -438,6 +464,92 @@ mod tests {
         editor.reset();
         assert!(!editor.confirming_revoke);
         assert!(!editor.matches_gate(&gate));
+    }
+
+    fn style_for(account: &str) -> PersonalStyle {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let context = json!({"accountId":account,"deviceId":"d"}).to_string();
+        let style = json!({"accountId":account,"styleActive":false,"examples":[]}).to_string();
+        let server = std::thread::spawn(move || {
+            for payload in [&context, &style, &context] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0_u8];
+                while !request.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .unwrap();
+            }
+        });
+        let client =
+            DeskClient::new(desk_protocol::DeskConfig::new(url, "test-personal-owner").unwrap())
+                .unwrap();
+        let style = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(client.personal_style())
+            .unwrap();
+        server.join().unwrap();
+        style
+    }
+
+    #[test]
+    fn uncertain_authority_hides_the_draft_until_the_same_owner_is_confirmed() {
+        for (next, kept) in [("a", true), ("b", false)] {
+            let field = SettingsTextField::PersonalDraftRequest;
+            let mut editor = Editor::default();
+            let load = editor.begin();
+            editor.complete(&load, Some(style_for("a")), false);
+            editor.draft.reopen(true);
+            editor
+                .draft_buffer_mut(field)
+                .unwrap()
+                .replace_text_in_range(None, "감사 인사");
+
+            let load = editor.begin();
+            editor.complete(&load, None, false);
+            assert!(editor.style.is_none());
+            assert!(editor.failed);
+            assert!(editor.draft_buffer_mut(field).is_none());
+
+            let load = editor.begin();
+            editor.complete(&load, Some(style_for(next)), false);
+            assert!(!editor.failed);
+            assert_eq!(editor.draft.opened, kept);
+            assert_eq!(
+                editor.draft_buffer(field).text(),
+                if kept { "감사 인사" } else { "" }
+            );
+        }
+    }
+
+    #[test]
+    fn one_time_apply_is_locked_until_the_style_is_confirmed() {
+        let mut editor = Editor::default();
+        assert!(!editor.can_apply());
+        let load = editor.begin();
+        editor.complete(&load, Some(style_for("a")), false);
+        assert!(editor.can_apply());
+        editor.draft.reopen(true);
+
+        let load = editor.begin();
+        assert!(!editor.can_apply());
+        editor.complete(&load, None, false);
+        assert!(editor.failed);
+        assert!(!editor.can_apply());
+
+        let load = editor.begin();
+        editor.complete(&load, Some(style_for("a")), false);
+        assert!(editor.can_apply());
     }
 
     #[test]

@@ -44,9 +44,12 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
         var confirming by remember { mutableStateOf(false) }
         var failure by remember { mutableStateOf<String?>(null) }
         var pending by remember { mutableStateOf<Job?>(null) }
+        var stopped by remember { mutableStateOf(false) }
+        var resolveQueued by remember { mutableStateOf(false) }
         fun resetExamples() {
             pending?.cancel()
             pending = null
+            resolveQueued = false
             session = null
             failure = null
             draft = ""
@@ -56,7 +59,7 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
         val editor = remember { PersonalDraftEditor(scope, ::resetExamples) }
         fun reset() {
             resetExamples()
-            editor.clear()
+            editor.revoke()
         }
         DisposableEffect(model) {
             val unsubscribe = model.onInvalidation { scope.launch { reset() } }
@@ -65,9 +68,11 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
         fun perform(message: String, mutation: Boolean = true, action: suspend () -> ReplyStyleResult) {
             if (busy) return
             busy = true
+            if (mutation) editor.beginExamplesChange()
             pending = scope.launch {
                 val result = action()
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (mutation) editor.endExamplesChange()
                 failure = null
                 if (result == ReplyStyleResult.Rejected && session != null) {
                     failure = "예문을 저장하지 못했어요. 입력 내용을 확인하세요."
@@ -76,7 +81,10 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
                     session = (result as? ReplyStyleResult.Ready)?.session
                     if (mutation || session == null) draft = ""
                     when (result) {
-                        is ReplyStyleResult.Ready -> if (!editor.confirmed) editor.recheck(result.session)
+                        is ReplyStyleResult.Ready -> {
+                            editor.bind(result.session)
+                            if (!editor.confirmed) editor.recheck(result.session)
+                        }
                         ReplyStyleResult.Retry -> {
                             failure = message
                             editor.hide()
@@ -85,12 +93,20 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
                     }
                 }
                 busy = false
+                val resolveAgain = resolveQueued && result == ReplyStyleResult.Retry
+                resolveQueued = false
+                if (resolveAgain) perform(message, mutation = false) { model.open(host) }
             }
         }
         fun refresh() = perform(failure ?: "예문 설정을 확인하지 못했어요.", mutation = false) { model.open(host) }
+        fun resolveAccess() {
+            if (stopped) return
+            if (busy) resolveQueued = true
+            val current = session
+            if (current != null && editor.state != null) editor.recheck(current) else refresh()
+        }
         LaunchedEffect(model) { refresh() }
-        LaunchedEffect(model, session != null || editor.opened) {
-            if (session == null && !editor.opened) return@LaunchedEffect
+        LaunchedEffect(model) {
             model.events().collect { event ->
                 when (event) {
                     is DeskRealtimeEvent.PersonalAccessRevoked -> reset()
@@ -98,7 +114,7 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
                         editor.examplesChanged()
                         refresh()
                     }
-                    is DeskRealtimeEvent.Reconnected -> session?.let(editor::recheck)
+                    is DeskRealtimeEvent.Reconnected -> resolveAccess()
                     else -> Unit
                 }
             }
@@ -107,9 +123,14 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
         DisposableEffect(lifecycle) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_STOP) {
-                    editor.hide()
-                } else if (event == Lifecycle.Event.ON_START && !editor.confirmed) {
-                    session?.let(editor::recheck) ?: refresh()
+                    stopped = true
+                    editor.enterBackground()
+                } else if (event == Lifecycle.Event.ON_START) {
+                    editor.enterForeground()
+                    if (stopped) {
+                        stopped = false
+                        resolveAccess()
+                    }
                 }
             }
             lifecycle.addObserver(observer)

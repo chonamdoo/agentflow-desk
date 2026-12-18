@@ -1696,6 +1696,7 @@ impl SettingsPane {
         let single_line = text.replace(['\r', '\n'], "");
         if let Some(buf) = self.active_composer_mut() {
             buf.replace_text_in_range(None, &single_line);
+            self.personal.draft_edited();
             self.notice = None;
             cx.notify();
         }
@@ -1845,6 +1846,7 @@ impl SettingsPane {
                 }
             }
         }
+        self.personal.draft_edited();
     }
 
     fn submit_response_style_custom(&mut self, cx: &mut Context<Self>) {
@@ -6235,6 +6237,7 @@ impl EntityInputHandler for SettingsPane {
         let single = new_text.replace(['\r', '\n'], "");
         if let Some(buf) = self.active_composer_mut() {
             buf.replace_text_in_range(range_utf16, &single);
+            self.personal.draft_edited();
             self.notice = None;
             cx.notify();
         }
@@ -6251,6 +6254,7 @@ impl EntityInputHandler for SettingsPane {
         let single = new_text.replace(['\r', '\n'], "");
         if let Some(buf) = self.active_composer_mut() {
             buf.replace_and_mark_text_in_range(range_utf16, &single, new_selected_range_utf16);
+            self.personal.draft_edited();
             self.notice = None;
             cx.notify();
         }

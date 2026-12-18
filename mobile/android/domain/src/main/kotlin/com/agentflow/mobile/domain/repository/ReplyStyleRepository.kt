@@ -22,11 +22,12 @@ private fun validPersonalText(text: String): Boolean {
 
 interface ReplyStyleSession {
     val count: Int
+    val access: Any
     fun canSave(text: String): Boolean = count < 10 && validPersonalText(text)
     suspend fun save(text: String): ReplyStyleResult
     suspend fun revoke(): ReplyStyleResult
     fun canRequestDraft(input: String): Boolean = validPersonalText(input)
     suspend fun createDraft(key: String, input: String): PersonalDraftOutcome<PersonalDraftSource>
-    suspend fun applyStyle(draft: PersonalDraftSource): PersonalDraftOutcome<StyledPersonalDraft>
+    suspend fun applyStyle(draft: PersonalDraftSource, isCurrent: () -> Boolean): PersonalDraftOutcome<StyledPersonalDraft>
     suspend fun checkExamples(): PersonalDraftOutcome<List<String>>
 }

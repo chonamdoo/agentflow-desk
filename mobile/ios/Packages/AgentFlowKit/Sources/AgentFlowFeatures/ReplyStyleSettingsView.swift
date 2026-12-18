@@ -9,6 +9,7 @@ struct ReplyStyleSettingsView: View {
     @State private var draft = ""
     @State private var failure: String?
     @State private var busy = false
+    @State private var reload = false
     @State private var confirming = false
     @State private var request: Task<Void, Never>?
     @State private var editor = PersonalDraftEditor()
@@ -44,13 +45,13 @@ struct ReplyStyleSettingsView: View {
         .onChange(of: editor.denials) { _, _ in resetExamples() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
-                editor.hide()
-            } else if phase == .active, !editor.confirmed {
-                if let settings { editor.recheck(client, settings) } else { perform(.load) }
+                editor.suspend()
+            } else if phase == .active {
+                guard editor.resume() else { return }
+                refresh()
             }
         }
-        .task(id: settings != nil || editor.opened) {
-            guard settings != nil || editor.opened else { return }
+        .task {
             for await notice in client.personalAssistNotices() {
                 guard !Task.isCancelled else { return }
                 switch notice {
@@ -60,10 +61,14 @@ struct ReplyStyleSettingsView: View {
                     editor.examplesChanged()
                     perform(.load)
                 case .reconnected:
-                    if let settings { editor.recheck(client, settings) }
+                    refresh()
                 }
             }
         }
+    }
+
+    private func refresh() {
+        editor.refresh(client, settings) { perform(.load) }
     }
 
     private func reset() {
@@ -79,16 +84,23 @@ struct ReplyStyleSettingsView: View {
         draft = ""
         confirming = false
         busy = false
+        reload = false
+        editor.endExamplesChange()
     }
 
     private func perform(_ action: ReplyStyleAction) {
-        guard !busy else { return }
+        guard !busy else {
+            if case .load = action { reload = true }
+            return
+        }
         busy = true
         let mutation = if case .load = action { false } else { true }
+        if mutation { editor.beginExamplesChange() }
         request = Task {
             do {
                 let refreshed = try await client.replyStyle(action)
                 guard !Task.isCancelled else { return }
+                if editor.bind(refreshed) { draft = "" }
                 settings = refreshed
                 failure = nil
                 if mutation {
@@ -121,6 +133,11 @@ struct ReplyStyleSettingsView: View {
             }
             busy = false
             request = nil
+            if mutation { editor.endExamplesChange() }
+            if reload {
+                reload = false
+                perform(.load)
+            }
         }
     }
 }

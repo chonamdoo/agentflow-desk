@@ -1,7 +1,10 @@
 use super::*;
 use desk_protocol::personal_assist::{PersonalDraft, PersonalDraftError};
 use ring::rand::{SecureRandom, SystemRandom};
-use std::future::Future;
+use std::{
+    future::Future,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 const REQUEST_REJECTED: &str =
     "이 내용으로 초안을 만들 수 없어요. 민감한 내용과 글자 수를 확인해 주세요.";
@@ -63,6 +66,7 @@ impl Notice {
     fn from_error(error: &PersonalDraftError) -> (Self, Phase) {
         match error {
             PersonalDraftError::Unconfirmed => (Self::Unconfirmed, Phase::Ready),
+            PersonalDraftError::Cancelled => (Self::Cancelled, Phase::Closed),
             PersonalDraftError::Refused(code) => match code.as_str() {
                 "style_pending" | "draft_pending" => (Self::Unconfirmed, Phase::Ready),
                 "style_unavailable" => (Self::NoExamples, Phase::Ready),
@@ -199,13 +203,13 @@ fn filled(text: &str) -> ComposerBuffer {
 pub(super) struct Drafting {
     pub(super) request: ComposerBuffer,
     pub(super) body: ComposerBuffer,
-    opened: bool,
+    pub(super) opened: bool,
     creating: bool,
     request_key: Option<(String, String)>,
     notice: Option<&'static str>,
     source: Option<PersonalDraft>,
     draft: Option<OpenDraft>,
-    run: Arc<()>,
+    run: Arc<AtomicBool>,
     task: Option<tokio::task::AbortHandle>,
 }
 
@@ -219,17 +223,31 @@ impl Drafting {
     }
 
     pub(super) fn stop(&mut self) {
-        self.run = Arc::new(());
+        self.run.store(true, Ordering::SeqCst);
+        self.run = Arc::default();
         if let Some(task) = self.task.take() {
             task.abort();
         }
+    }
+
+    fn begin_run(&mut self) -> Arc<AtomicBool> {
+        self.stop();
+        self.run.clone()
+    }
+
+    fn is_current(&self, run: &Arc<AtomicBool>) -> bool {
+        Arc::ptr_eq(&self.run, run)
+    }
+
+    pub(super) fn edited(&mut self) {
+        self.change(|_| ());
     }
 
     pub(super) fn examples_changed(&mut self) {
         self.change(OpenDraft::examples_changed);
     }
 
-    fn reopen(&mut self, opened: bool) {
+    pub(super) fn reopen(&mut self, opened: bool) {
         self.stop();
         *self = Self {
             opened,
@@ -239,10 +257,15 @@ impl Drafting {
 
     fn change<T>(&mut self, update: impl FnOnce(&mut OpenDraft) -> T) -> Option<T> {
         let draft = self.draft.as_mut()?;
+        let was_pending = draft.phase == Phase::Pending;
         draft.edit(self.body.text());
         let result = update(draft);
+        let ended = was_pending && draft.phase != Phase::Pending;
         if draft.body != self.body.text() {
             self.body = filled(&draft.body);
+        }
+        if ended {
+            self.stop();
         }
         Some(result)
     }
@@ -287,28 +310,74 @@ impl Drafting {
     }
 }
 
+impl Editor {
+    fn settle_draft<T>(
+        &mut self,
+        current: Option<&desk_protocol::SessionGate>,
+        origin: (desk_protocol::SessionGate, u64),
+        result: Result<T, PersonalDraftError>,
+        finish: impl FnOnce(&mut Drafting, Result<T, PersonalDraftError>),
+    ) {
+        self.draft.task = None;
+        let (gate, cycle) = &origin;
+        let owned = self
+            .connected
+            .as_ref()
+            .is_some_and(|(saved, at)| saved.same_connection(gate) && at == cycle);
+        let denied = matches!(result, Err(PersonalDraftError::AccessLost));
+        if !owned {
+            self.draft.reopen(false);
+        } else if !current.is_some_and(|current| current.same_connection(gate)) {
+            self.reset();
+        } else if denied || !self.matches_gate(gate) {
+            self.reset();
+            self.connected = Some(origin);
+        } else {
+            finish(&mut self.draft, result);
+        }
+    }
+}
+
 impl SettingsPane {
+    fn blur_locked_personal_field(&mut self) {
+        let Some(field) = self.active_field else {
+            return;
+        };
+        let locked = match field {
+            SettingsTextField::PersonalExample => !self.personal.editable(),
+            SettingsTextField::PersonalDraftRequest | SettingsTextField::PersonalDraftBody => {
+                self.personal.draft_buffer_mut(field).is_none()
+            }
+            _ => false,
+        };
+        if locked {
+            self.active_field = None;
+        }
+    }
+
     fn personal_connection(&self) -> Option<(DeskClient, Arc<Runtime>)> {
         self.backend_client_and_runtime().filter(|(client, _)| {
             self.personal_available() && self.personal.matches_gate(client.gate())
         })
     }
 
-    fn run_personal_draft<T: Send + 'static>(
+    fn run_personal_draft<T: Send + 'static, F>(
         &mut self,
         client: DeskClient,
         runtime: &Runtime,
-        work: impl Future<Output = Result<T, PersonalDraftError>> + Send + 'static,
+        work: impl FnOnce(Arc<AtomicBool>) -> F,
         finish: impl FnOnce(&mut Drafting, Result<T, PersonalDraftError>) + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) where
+        F: Future<Output = Result<T, PersonalDraftError>> + Send + 'static,
+    {
         let cycle = client.gate().connection_cycle();
-        let run = Arc::new(());
+        let run = self.personal.draft.begin_run();
+        let work = work(run.clone());
         let (tx, rx) = async_channel::bounded(1);
         let task = runtime.spawn(async move {
             let _ = tx.send(work.await).await;
         });
-        self.personal.draft.run = run.clone();
         self.personal.draft.task = Some(task.abort_handle());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -316,20 +385,22 @@ impl SettingsPane {
                 return;
             };
             let _ = this.update(cx, |view, cx| {
-                if !Arc::ptr_eq(&view.personal.draft.run, &run) {
+                if !view.personal.draft.is_current(&run) {
                     return;
                 }
-                view.personal.draft.task = None;
-                if matches!(result, Err(PersonalDraftError::AccessLost))
-                    || !view.personal_available()
-                    || client.is_session_revoked()
-                    || cycle != client.gate().connection_cycle()
-                {
-                    view.reset_personal_style();
-                    view.personal.connected = Some((client.gate().clone(), cycle));
+                let result = if view.personal_available() {
+                    result
                 } else {
-                    finish(&mut view.personal.draft, result);
-                }
+                    Err(PersonalDraftError::AccessLost)
+                };
+                let current = view.backend_client_and_runtime();
+                view.personal.settle_draft(
+                    current.as_ref().map(|(client, _)| client.gate()),
+                    (client.gate().clone(), cycle),
+                    result,
+                    finish,
+                );
+                view.blur_locked_personal_field();
                 cx.notify();
             });
         })
@@ -359,13 +430,16 @@ impl SettingsPane {
         self.run_personal_draft(
             client,
             &runtime,
-            async move { worker.create_personal_draft(&style, &key, &input).await },
+            move |_| async move { worker.create_personal_draft(&style, &key, &input).await },
             Drafting::created,
             cx,
         );
     }
 
     fn apply_personal_draft(&mut self, at: Version, cx: &mut Context<Self>) {
+        if !self.personal.can_apply() {
+            return;
+        }
         let Some((client, runtime)) = self.personal_connection() else {
             return;
         };
@@ -379,7 +453,7 @@ impl SettingsPane {
         self.run_personal_draft(
             client,
             &runtime,
-            async move { worker.apply_personal_style(&source).await },
+            move |cancelled| async move { worker.apply_personal_style(&source, &cancelled).await },
             move |drafting, result| {
                 drafting.change(|draft| draft.finish(&at, result));
             },
@@ -395,10 +469,8 @@ impl SettingsPane {
         cx: &mut Context<Self>,
     ) -> Option<gpui::Div> {
         self.personal_connection()?;
-        if self.personal.style.is_none() && !self.personal.draft.opened {
-            return None;
-        }
-        self.personal.draft.change(|_| ());
+        self.personal.style.as_ref()?;
+        self.personal.draft.edited();
         let drafting = &self.personal.draft;
         let line = |text: &'static str| {
             div()
@@ -439,7 +511,7 @@ impl SettingsPane {
                     caret_visible,
                     cx,
                 ));
-                if self.personal.style.is_some() && valid_example(drafting.request.text()) {
+                if valid_example(drafting.request.text()) {
                     row = row.child(Self::render_action_button(
                         "personal-draft-create",
                         "초안 만들기",
@@ -488,7 +560,7 @@ impl SettingsPane {
                 cx,
             ));
         match draft.phase {
-            Phase::Ready => {
+            Phase::Ready if self.personal.can_apply() => {
                 row = row.child(Self::render_action_button(
                     "personal-draft-apply",
                     "이번만 적용",
@@ -505,10 +577,7 @@ impl SettingsPane {
                     false,
                     palette,
                     move |this, _, cx| {
-                        let drafting = &mut this.personal.draft;
-                        if drafting.change(|draft| draft.cancel(&at)) == Some(true) {
-                            drafting.stop();
-                        }
+                        this.personal.draft.change(|draft| draft.cancel(&at));
                         cx.notify();
                     },
                     cx,
@@ -527,7 +596,7 @@ impl SettingsPane {
                     cx,
                 ));
             }
-            Phase::Closed => {}
+            Phase::Ready | Phase::Closed => {}
         }
         row = row.child(Self::render_action_button(
             "personal-draft-another",
@@ -680,6 +749,149 @@ mod tests {
         assert!(editor.draft.draft.is_none());
         assert!(editor.draft.body.text().is_empty());
         assert!(!editor.draft.opened);
+    }
+
+    #[test]
+    fn leaving_pending_cancels_the_worker_and_ignores_its_late_callback() {
+        let actions: [fn(&mut Drafting); 4] = [
+            |drafting| {
+                drafting.body = filled("직접 고친 글");
+                drafting.edited();
+            },
+            Drafting::examples_changed,
+            |drafting| {
+                let at = version(drafting);
+                drafting.change(|d| d.cancel(&at));
+            },
+            |drafting| drafting.reopen(false),
+        ];
+        for act in actions {
+            let mut drafting = opened();
+            let at = version(&drafting);
+            assert_eq!(drafting.change(|d| d.start(&at)), Some(true));
+            let run = drafting.begin_run();
+            drafting.edited();
+            assert!(!run.load(Ordering::SeqCst));
+            assert!(drafting.is_current(&run));
+            act(&mut drafting);
+            assert!(run.load(Ordering::SeqCst));
+            assert!(!drafting.is_current(&run));
+            assert_ne!(drafting.change(|d| d.start(&at)), Some(true));
+        }
+    }
+
+    #[test]
+    fn revoke_cancels_the_worker_and_discards_the_draft() {
+        let mut editor = Editor {
+            draft: opened(),
+            ..Default::default()
+        };
+        let at = version(&editor.draft);
+        editor.draft.change(|d| d.start(&at));
+        let run = editor.draft.begin_run();
+        editor.reset();
+        assert!(run.load(Ordering::SeqCst));
+        assert!(!editor.draft.is_current(&run));
+        assert!(editor.draft.draft.is_none());
+    }
+
+    fn pending_on(gate: &desk_protocol::SessionGate) -> (Editor, Version) {
+        let mut editor = Editor {
+            draft: opened(),
+            connected: Some((gate.clone(), gate.connection_cycle())),
+            ..Default::default()
+        };
+        let at = version(&editor.draft);
+        assert_eq!(editor.draft.change(|d| d.start(&at)), Some(true));
+        (editor, at)
+    }
+
+    fn settle(
+        editor: &mut Editor,
+        current: Option<&desk_protocol::SessionGate>,
+        origin: (desk_protocol::SessionGate, u64),
+        at: &Version,
+        result: Result<String, PersonalDraftError>,
+    ) {
+        editor.settle_draft(current, origin, result, |drafting, result| {
+            drafting.change(|d| d.finish(at, result));
+        });
+    }
+
+    #[test]
+    fn a_reply_on_the_current_gate_is_applied() {
+        let gate = desk_protocol::SessionGate::open();
+        let (mut editor, at) = pending_on(&gate);
+        let origin = (gate.clone(), gate.connection_cycle());
+        settle(&mut editor, Some(&gate), origin, &at, Ok(STYLED.into()));
+        assert_eq!(editor.draft.body.text(), STYLED);
+        assert_eq!(phase(&editor.draft), Phase::Applied);
+        assert!(editor.matches_gate(&gate));
+    }
+
+    #[test]
+    fn a_reply_after_the_client_gate_is_swapped_is_never_applied() {
+        let old = desk_protocol::SessionGate::open();
+        let new = desk_protocol::SessionGate::open();
+        for current in [Some(&new), None] {
+            for result in [Ok(STYLED.into()), Err(PersonalDraftError::AccessLost)] {
+                let (mut editor, at) = pending_on(&old);
+                let origin = (old.clone(), old.connection_cycle());
+                settle(&mut editor, current, origin, &at, result);
+                assert!(editor.draft.draft.is_none());
+                assert!(editor.draft.body.text().is_empty());
+                assert!(editor.connected.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_stale_reply_leaves_the_newer_session_untouched() {
+        let old = desk_protocol::SessionGate::open();
+        let new = desk_protocol::SessionGate::open();
+        for result in [Ok(STYLED.into()), Err(PersonalDraftError::AccessLost)] {
+            let (mut editor, at) = pending_on(&old);
+            editor.connected = Some((new.clone(), new.connection_cycle()));
+            editor.input = filled("새 예문");
+            let load = editor.begin();
+            let origin = (old.clone(), old.connection_cycle());
+            settle(&mut editor, Some(&new), origin, &at, result);
+            assert!(editor.matches_gate(&new));
+            assert!(editor.busy);
+            assert!(Arc::ptr_eq(&editor.generation, &load));
+            assert_eq!(editor.input.text(), "새 예문");
+            assert!(editor.draft.draft.is_none());
+        }
+    }
+
+    #[test]
+    fn a_reply_after_reconnecting_or_revoking_the_same_gate_is_discarded() {
+        let changes: [fn(&desk_protocol::SessionGate); 2] = [
+            desk_protocol::SessionGate::advance_connection_cycle,
+            desk_protocol::SessionGate::revoke,
+        ];
+        for change in changes {
+            let gate = desk_protocol::SessionGate::open();
+            let (mut editor, at) = pending_on(&gate);
+            let origin = (gate.clone(), gate.connection_cycle());
+            change(&gate);
+            settle(&mut editor, Some(&gate), origin, &at, Ok(STYLED.into()));
+            assert!(editor.draft.draft.is_none());
+            assert!(!editor.matches_gate(&gate));
+        }
+    }
+
+    #[test]
+    fn example_changes_do_not_cancel_a_draft_being_created() {
+        let mut drafting = Drafting {
+            opened: true,
+            creating: true,
+            ..Default::default()
+        };
+        let run = drafting.begin_run();
+        drafting.examples_changed();
+        assert!(!run.load(Ordering::SeqCst));
+        assert!(drafting.is_current(&run));
     }
 
     #[test]

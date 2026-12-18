@@ -1,15 +1,19 @@
-use super::{Binding, Identity, PersonalStyle, Style, valid_example};
+use super::{Binding, Identity, PersonalStyle, Style, access_lost, valid_example};
 use crate::{DeskClient, DeskError};
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 const MODEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PersonalDraftError {
     AccessLost,
+    Cancelled,
     Rejected,
     Refused(String),
     InvalidReply,
@@ -66,9 +70,6 @@ fn valid_request_id(id: &str) -> bool {
 }
 
 fn failure(status: u16, bytes: &[u8]) -> PersonalDraftError {
-    if matches!(status, 401 | 403 | 503) {
-        return PersonalDraftError::AccessLost;
-    }
     let code = serde_json::from_slice::<Value>(bytes)
         .ok()
         .and_then(|body| body["error"]["code"].as_str().map(str::to_owned));
@@ -94,6 +95,9 @@ async fn send<T: DeserializeOwned>(
             .await
             .map_err(|_| PersonalDraftError::Unconfirmed)?;
         let status = response.status();
+        if access_lost(status) {
+            return Err(PersonalDraftError::AccessLost);
+        }
         let bytes = response
             .bytes()
             .await
@@ -121,6 +125,22 @@ impl DeskClient {
             Ok(())
         } else {
             Err(PersonalDraftError::AccessLost)
+        }
+    }
+
+    async fn settle_draft_result<T>(
+        &self,
+        binding: &Binding,
+        identity: &Identity,
+        result: Result<T, PersonalDraftError>,
+    ) -> Result<T, PersonalDraftError> {
+        if matches!(result, Err(PersonalDraftError::AccessLost)) {
+            return result;
+        }
+        match self.verify_draft_owner(binding, identity).await {
+            Err(PersonalDraftError::AccessLost) => Err(PersonalDraftError::AccessLost),
+            Err(uncertain) => result.and(Err(uncertain)),
+            Ok(()) => result,
         }
     }
 
@@ -166,11 +186,9 @@ impl DeskClient {
                 .json(&json!({"clientRequestId":client_request_id, "input":input})),
         )
         .await;
-        if !matches!(reply, Err(PersonalDraftError::AccessLost)) {
-            self.verify_draft_owner(&style.binding, &style.identity)
-                .await?;
-        }
-        let reply = reply?;
+        let reply = self
+            .settle_draft_result(&style.binding, &style.identity, reply)
+            .await?;
         if !valid_request_id(&reply.request_id) || reply.draft.trim().is_empty() {
             return Err(PersonalDraftError::InvalidReply);
         }
@@ -185,6 +203,7 @@ impl DeskClient {
     pub async fn apply_personal_style(
         &self,
         draft: &PersonalDraft,
+        cancelled: &AtomicBool,
     ) -> Result<String, PersonalDraftError> {
         let before = self.draft_examples(&draft.binding, &draft.identity).await?;
         self.verify_draft_owner(&draft.binding, &draft.identity)
@@ -193,16 +212,15 @@ impl DeskClient {
             "api/personal-assist/drafts/{}/apply-style",
             draft.request_id
         ))?;
-        let reply: Result<StyledReply, _> = send(
-            self,
-            &draft.binding,
-            self.authorized_request(Method::POST, url)?
-                .timeout(MODEL_REQUEST_TIMEOUT)
-                .json(&json!({})),
-        )
-        .await;
+        let request = self
+            .authorized_request(Method::POST, url)?
+            .timeout(MODEL_REQUEST_TIMEOUT)
+            .json(&json!({}));
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(PersonalDraftError::Cancelled);
+        }
+        let reply: Result<StyledReply, _> = send(self, &draft.binding, request).await;
         let result = match reply {
-            Err(PersonalDraftError::AccessLost) => return Err(PersonalDraftError::AccessLost),
             Err(error) => Err(error),
             Ok(reply)
                 if reply.request_id != draft.request_id
@@ -214,13 +232,12 @@ impl DeskClient {
             Ok(reply) => match self.draft_examples(&draft.binding, &draft.identity).await {
                 Ok(after) if after == before => Ok(reply.styled_draft),
                 Ok(_) => Err(PersonalDraftError::Refused("style_changed".into())),
-                Err(PersonalDraftError::AccessLost) => return Err(PersonalDraftError::AccessLost),
+                Err(PersonalDraftError::AccessLost) => Err(PersonalDraftError::AccessLost),
                 Err(_) => Err(PersonalDraftError::Unconfirmed),
             },
         };
-        self.verify_draft_owner(&draft.binding, &draft.identity)
-            .await?;
-        result
+        self.settle_draft_result(&draft.binding, &draft.identity, result)
+            .await
     }
 }
 
@@ -232,12 +249,20 @@ mod tests {
     type Step = (&'static str, Value, u16, Value);
 
     async fn serve(steps: Vec<Step>) -> (DeskClient, tokio::task::JoinHandle<()>) {
+        serve_with(steps, |_, _| ()).await
+    }
+
+    async fn serve_with(
+        steps: Vec<Step>,
+        before_reply: impl Fn(usize, &crate::SessionGate) + Send + 'static,
+    ) -> (DeskClient, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let client =
             DeskClient::new(crate::DeskConfig::new(url, "test-personal-draft").unwrap()).unwrap();
+        let gate = client.gate().clone();
         let server = tokio::spawn(async move {
-            for (path, expected, status, reply) in steps {
+            for (index, (path, expected, status, reply)) in steps.into_iter().enumerate() {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
@@ -263,10 +288,11 @@ mod tests {
                     stream.read_exact(&mut body).await.unwrap();
                     assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
                 }
+                before_reply(index, &gate);
                 let payload = reply.to_string();
+                let declared = payload.len() + if reply.is_null() { 64 } else { 0 };
                 let response = format!(
-                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                    payload.len()
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n{payload}"
                 );
                 stream
                     .get_mut()
@@ -413,7 +439,140 @@ mod tests {
             ),
         ] {
             let (client, server) = serve(steps).await;
-            assert_eq!(client.apply_personal_style(&draft(&client)).await, expected);
+            assert_eq!(apply_once(&client).await, expected);
+            server.await.unwrap();
+        }
+    }
+
+    async fn apply_once(client: &DeskClient) -> Result<String, PersonalDraftError> {
+        client
+            .apply_personal_style(&draft(client), &AtomicBool::new(false))
+            .await
+    }
+
+    #[tokio::test]
+    async fn cancellation_while_checking_access_never_posts() {
+        for cancel_at in [0, 1] {
+            let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+            let flag = cancelled.clone();
+            let (client, server) =
+                serve_with(vec![examples("e1"), context("d")], move |index, _| {
+                    if index == cancel_at {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                })
+                .await;
+            assert_eq!(
+                client
+                    .apply_personal_style(&draft(&client), &cancelled)
+                    .await,
+                Err(PersonalDraftError::Cancelled)
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn revoke_while_checking_access_never_posts() {
+        let (client, server) = serve_with(vec![examples("e1"), context("d")], |index, gate| {
+            if index == 1 {
+                gate.revoke();
+            }
+        })
+        .await;
+        assert_eq!(
+            apply_once(&client).await,
+            Err(PersonalDraftError::AccessLost)
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_refusals_survive_an_uncertain_ownership_check() {
+        let refusal = || apply(422, json!({"error":{"code":"style_facts_unverified"}}));
+        let unreadable = || ("context", Value::Null, 200, Value::Null);
+        for (last, reply, expected) in [
+            (
+                unreadable(),
+                refusal(),
+                PersonalDraftError::Refused("style_facts_unverified".into()),
+            ),
+            (
+                ("context", Value::Null, 500, json!({})),
+                refusal(),
+                PersonalDraftError::Refused("style_facts_unverified".into()),
+            ),
+            (context("other"), refusal(), PersonalDraftError::AccessLost),
+            (
+                ("context", Value::Null, 403, Value::Null),
+                refusal(),
+                PersonalDraftError::AccessLost,
+            ),
+        ] {
+            let (client, server) = serve(vec![examples("e1"), context("d"), reply, last]).await;
+            assert_eq!(apply_once(&client).await, Err(expected));
+            server.await.unwrap();
+        }
+
+        let (client, server) = serve(vec![
+            examples("e1"),
+            context("d"),
+            styled(),
+            examples("e1"),
+            unreadable(),
+        ])
+        .await;
+        assert_eq!(
+            apply_once(&client).await,
+            Err(PersonalDraftError::Unconfirmed)
+        );
+        server.await.unwrap();
+
+        let (client, server) = serve(vec![
+            context("d"),
+            (
+                "drafts",
+                json!({"clientRequestId":"key","input":"감사 인사"}),
+                422,
+                json!({"error":{"code":"draft_failed"}}),
+            ),
+            unreadable(),
+        ])
+        .await;
+        let style = PersonalStyle {
+            binding: Binding::capture(client.gate()),
+            identity: identity(),
+            count: 0,
+        };
+        assert_eq!(
+            client
+                .create_personal_draft(&style, "key", "감사 인사")
+                .await
+                .err(),
+            Some(PersonalDraftError::Refused("draft_failed".into()))
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_access_loss_wins_over_a_truncated_body() {
+        for status in [401, 403, 503] {
+            for steps in [
+                vec![("style?accountId=a", Value::Null, status, Value::Null)],
+                vec![examples("e1"), context("d"), apply(status, Value::Null)],
+            ] {
+                let (client, server) = serve(steps).await;
+                assert_eq!(
+                    apply_once(&client).await,
+                    Err(PersonalDraftError::AccessLost)
+                );
+                server.await.unwrap();
+            }
+            let (client, server) = serve(vec![("context", Value::Null, status, Value::Null)]).await;
+            assert!(matches!(
+                client.personal_style().await,
+                Err(DeskError::SessionRevoked)
+            ));
             server.await.unwrap();
         }
     }
@@ -426,8 +585,9 @@ mod tests {
             DeskClient::new(crate::DeskConfig::new(url, "test-personal-draft").unwrap()).unwrap();
         let stale = draft(&client);
         client.gate().advance_connection_cycle();
+        let cancelled = AtomicBool::new(false);
         tokio::select! {
-            result = client.apply_personal_style(&stale) => {
+            result = client.apply_personal_style(&stale, &cancelled) => {
                 assert_eq!(result, Err(PersonalDraftError::AccessLost));
             }
             _ = listener.accept() => panic!("stale draft issued a request"),
@@ -435,14 +595,8 @@ mod tests {
     }
 
     #[test]
-    fn failures_separate_access_loss_refusal_and_unknown_results() {
+    fn failures_separate_rejection_refusal_and_unknown_results() {
         let body = |code: &str| json!({"error":{"code":code}}).to_string();
-        for status in [401, 403, 503] {
-            assert_eq!(
-                failure(status, body("draft_expired").as_bytes()),
-                PersonalDraftError::AccessLost
-            );
-        }
         assert_eq!(
             failure(400, body("secret_detected").as_bytes()),
             PersonalDraftError::Rejected

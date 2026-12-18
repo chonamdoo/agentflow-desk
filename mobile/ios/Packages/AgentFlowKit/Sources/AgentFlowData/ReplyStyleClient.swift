@@ -1,7 +1,7 @@
 import AgentFlowDomain
 import Foundation
 
-struct ReplyStyleContext: Decodable, Sendable, Equatable {
+package struct ReplyStyleContext: Decodable, Sendable, Equatable {
     let accountId: String
     let deviceId: String
 
@@ -15,6 +15,10 @@ struct ReplyStyleContext: Decodable, Sendable, Equatable {
                 (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
                     || [45, 46, 58, 95].contains(byte)
             }
+    }
+
+    static func validPathId(_ value: String) -> Bool {
+        validId(value) && value != "." && value != ".."
     }
 }
 
@@ -43,7 +47,7 @@ struct ReplyStyleResponse: Decodable, Sendable {
 }
 
 package struct ReplyStyleSettings: Sendable {
-    let identity: ReplyStyleContext
+    package let identity: ReplyStyleContext
     package let count: Int
 
     package func canSave(_ draft: String) -> Bool {

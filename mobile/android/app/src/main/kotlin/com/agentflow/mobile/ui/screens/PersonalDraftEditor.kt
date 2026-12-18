@@ -20,7 +20,6 @@ import com.agentflow.mobile.domain.repository.PersonalDraftNotice
 import com.agentflow.mobile.domain.repository.PersonalDraftOutcome
 import com.agentflow.mobile.domain.repository.PersonalDraftPhase
 import com.agentflow.mobile.domain.repository.PersonalDraftRequest
-import com.agentflow.mobile.domain.repository.PersonalDraftSource
 import com.agentflow.mobile.domain.repository.PersonalDraftState
 import com.agentflow.mobile.domain.repository.PersonalDraftVersion
 import com.agentflow.mobile.domain.repository.ReplyStyleSession
@@ -52,24 +51,53 @@ internal class PersonalDraftEditor(
         private set
     var confirmed by mutableStateOf(true)
         private set
+    var recheckFailed by mutableStateOf(false)
+        private set
+    var examplesChanging by mutableStateOf(false)
+        private set
     private var request = newRequest()
     private var job: Job? = null
+    private var owner: Any? = null
+    private var foreground = true
+    private var typing: IntRange? = null
 
     private fun newRequest() = PersonalDraftRequest { UUID.randomUUID().toString() }
 
-    private fun launchRequest(block: suspend () -> Unit) {
+    private fun stop() {
         job?.cancel()
+        job = null
+    }
+
+    private fun launchRequest(block: suspend () -> Unit) {
+        stop()
         job = scope.launch { block() }
     }
 
+    private fun owns(session: ReplyStyleSession): Boolean {
+        if (owner == null) owner = session.access
+        return owner == session.access
+    }
+
     private fun deny() {
-        clear()
+        revoke()
         onDenied()
     }
 
+    fun bind(session: ReplyStyleSession) {
+        if (owner == session.access) return
+        clear()
+        owner = session.access
+    }
+
+    fun revoke() {
+        examplesChanging = false
+        clear()
+    }
+
     fun reopen(open: Boolean) {
-        job?.cancel()
-        job = null
+        stop()
+        typing = null
+        recheckFailed = false
         request = newRequest()
         opened = open
         input = ""
@@ -82,13 +110,13 @@ internal class PersonalDraftEditor(
     fun clear() = reopen(false)
 
     fun type(text: String) {
-        if (creating) return
+        if (!opened || creating || state != null) return
         input = text
         requestNotice = null
     }
 
     fun create(session: ReplyStyleSession) {
-        if (!opened || creating || state != null || !session.canRequestDraft(input)) return
+        if (!opened || creating || state != null || !owns(session) || !session.canRequestDraft(input)) return
         val text = input
         val key = request.keyFor(text)
         creating = true
@@ -98,7 +126,9 @@ internal class PersonalDraftEditor(
             currentCoroutineContext().ensureActive()
             creating = false
             when (outcome) {
-                is PersonalDraftOutcome.Success -> {
+                is PersonalDraftOutcome.Success -> if (outcome.value.access != session.access) {
+                    deny()
+                } else {
                     request = newRequest()
                     input = ""
                     state = PersonalDraftState(outcome.value)
@@ -113,18 +143,26 @@ internal class PersonalDraftEditor(
         }
     }
 
-    fun edit(source: PersonalDraftSource, text: String) {
-        val current = state?.takeIf { it.version.source === source } ?: return
-        state = current.edit(current.version, text)
+    fun edit(at: PersonalDraftVersion, text: String) {
+        val current = state?.takeIf { it.version.source === at.source } ?: return
+        val revision = current.version.revision
+        val accepted = typing?.takeIf { it.last == revision } ?: revision..revision
+        if (at.revision !in accepted) return
+        val edited = current.edit(current.version, text)
+        if (edited === current) return
+        if (current.phase == PersonalDraftPhase.PENDING) stop()
+        typing = accepted.first..edited.version.revision
+        state = edited
     }
 
     fun apply(session: ReplyStyleSession, at: PersonalDraftVersion) {
         val current = state ?: return
+        if (!confirmed || examplesChanging || !owns(session) || at.source.access != session.access) return
         val started = current.start(at)
         if (started === current) return
         state = started
         launchRequest {
-            val outcome = session.applyStyle(at.source)
+            val outcome = session.applyStyle(at.source) { state === started }
             currentCoroutineContext().ensureActive()
             if (outcome == PersonalDraftOutcome.Denied) {
                 deny()
@@ -140,27 +178,48 @@ internal class PersonalDraftEditor(
 
     fun cancelApply() {
         if (state?.phase != PersonalDraftPhase.PENDING) return
-        job?.cancel()
+        stop()
         state = state?.cancel()
     }
 
+    fun beginExamplesChange() {
+        examplesChanging = true
+        if (state?.phase == PersonalDraftPhase.PENDING) examplesChanged()
+    }
+
+    fun endExamplesChange() {
+        examplesChanging = false
+    }
+
     fun examplesChanged() {
+        if (state?.phase == PersonalDraftPhase.PENDING) stop()
         state = state?.examplesChanged()
     }
 
+    fun enterBackground() {
+        foreground = false
+        hide()
+    }
+
+    fun enterForeground() {
+        foreground = true
+    }
+
     fun hide() {
+        stop()
+        recheckFailed = false
         if (creating) {
-            job?.cancel()
             creating = false
             requestNotice = REQUEST_UNCONFIRMED
         }
-        cancelApply()
+        state = state?.cancel()
         if (state != null) confirmed = false
     }
 
     fun recheck(session: ReplyStyleSession) {
         val current = state
-        if (current == null || current.phase == PersonalDraftPhase.PENDING) return
+        if (!foreground || current == null || current.phase == PersonalDraftPhase.PENDING || !owns(session)) return
+        recheckFailed = false
         launchRequest {
             val outcome = session.checkExamples()
             currentCoroutineContext().ensureActive()
@@ -168,7 +227,7 @@ internal class PersonalDraftEditor(
                 deny()
             } else {
                 state = state?.rechecked(current.version, outcome)
-                confirmed = true
+                if (outcome is PersonalDraftOutcome.Success) confirmed = true else recheckFailed = true
             }
         }
     }
@@ -191,7 +250,17 @@ private fun DraftStatus(text: String) {
 
 @Composable
 internal fun PersonalDraftSection(editor: PersonalDraftEditor, session: ReplyStyleSession?) {
-    if (!editor.confirmed || (session == null && !editor.opened)) return
+    if (!editor.confirmed) {
+        if (editor.recheckFailed && session != null) {
+            DsCard {
+                SectionLabel("개인 답장 초안")
+                DraftStatus("접근 권한을 확인하지 못해 초안을 숨겼어요.")
+                SecondaryActionButton("초안 다시 확인", { editor.recheck(session) })
+            }
+        }
+        return
+    }
+    if (session == null && !editor.opened) return
     val draft = editor.state
     DsCard {
         SectionLabel(if (draft == null) "개인 답장 작성" else "개인 답장 초안")
@@ -228,14 +297,14 @@ private fun DraftFields(editor: PersonalDraftEditor, session: ReplyStyleSession?
     Text("이번만 적용을 누르면 저장한 예문과 이 초안을 AI 모델에 보내요. 답장은 발송하지 않아요. 초안을 직접 고치면 말투를 적용할 수 없어요.")
     OutlinedTextField(
         value = draft.body,
-        onValueChange = { editor.edit(draft.version.source, it) },
+        onValueChange = { editor.edit(draft.version, it) },
         label = { Text("개인 답장 초안") },
         modifier = Modifier.fillMaxWidth(),
     )
     PrimaryActionButton(
         "이번만 적용",
         { session?.let { editor.apply(it, draft.version) } },
-        enabled = session != null && draft.phase == PersonalDraftPhase.READY,
+        enabled = session != null && !editor.examplesChanging && draft.phase == PersonalDraftPhase.READY,
     )
     when (draft.phase) {
         PersonalDraftPhase.PENDING -> {

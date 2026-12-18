@@ -27,6 +27,13 @@ struct PersonalDraftSection: View {
             .onChange(of: status) { _, text in
                 if let text { AccessibilityNotification.Announcement(text).post() }
             }
+        } else if editor.recheckFailed, let settings {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                Text("접근 권한을 확인하지 못해 초안을 숨겼어요.").font(.footnote)
+                action("다시 확인") { editor.recheck(client, settings) }.buttonStyle(.bordered)
+            }
+            .padding()
+            .agentFlowCard()
         }
     }
 
@@ -67,7 +74,7 @@ struct PersonalDraftSection: View {
             .font(.footnote)
         TextField(
             "개인 답장 초안",
-            text: Binding(get: { editor.state?.body ?? "" }, set: { editor.edit(version.source, $0) }),
+            text: Binding(get: { editor.state?.body ?? "" }, set: { editor.edit(at: version, $0) }),
             axis: .vertical
         )
         .textFieldStyle(.roundedBorder)
@@ -76,7 +83,7 @@ struct PersonalDraftSection: View {
             if let settings { editor.apply(client, settings, at: version) }
         }
         .buttonStyle(.borderedProminent)
-        .disabled(settings == nil || draft.phase != .ready)
+        .disabled(settings == nil || editor.examplesLocked || draft.phase != .ready)
         if draft.phase == .pending {
             action("적용 취소") { editor.cancelApply() }.buttonStyle(.bordered)
         }

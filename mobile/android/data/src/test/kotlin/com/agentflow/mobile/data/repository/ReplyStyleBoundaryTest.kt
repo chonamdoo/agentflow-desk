@@ -84,10 +84,10 @@ class ReplyStyleBoundaryTest {
             val draft = (session.createDraft("key", "감사 인사") as PersonalDraftOutcome.Success).value
             assertEquals(
                 PersonalDraftOutcome.Success(StyledPersonalDraft("고맙습니다", listOf("e1"))),
-                session.applyStyle(draft),
+                session.applyStyle(draft) { true },
             )
-            assertEquals(PersonalDraftOutcome.Refused("style_changed"), session.applyStyle(draft))
-            assertEquals(PersonalDraftOutcome.Denied, session.applyStyle(draft))
+            assertEquals(PersonalDraftOutcome.Refused("style_changed"), session.applyStyle(draft) { true })
+            assertEquals(PersonalDraftOutcome.Denied, session.applyStyle(draft) { true })
 
             val posts = List(server.requestCount) { server.takeRequest() }.filter { it.method == "POST" }
             assertEquals(
