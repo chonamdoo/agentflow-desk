@@ -108,7 +108,7 @@ use gpui::{
     Animation, AnimationExt, App, Application, Bounds, ClipboardItem, ContentMask, Context,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable,
     FontWeight, HighlightStyle, Hsla, KeyBinding, KeyDownEvent, MouseButton, ParentElement, Pixels,
-    Point, ScrollHandle, SharedString, Styled, StyledText, TextRun, TitlebarOptions,
+    Point, ScrollHandle, SharedString, Styled, StyledText, Task, TextRun, TitlebarOptions,
     UTF16Selection, UnderlineStyle, Window, WindowBounds, WindowOptions, actions, div, point,
     prelude::*, px, rgb, rgba, size,
 };
@@ -629,6 +629,7 @@ fn wrap_animated_right_drawer(
     right_drawer_container(center, drawer_slot, layout)
 }
 const MAX_SESSION_USAGE_CACHE_ENTRIES: usize = 64;
+const BOT_USAGE_REFETCH_INTERVAL: Duration = Duration::from_secs(3);
 const MAX_AF_COMPOSITIONS_CACHE_ENTRIES: usize = 24;
 const MAX_QA_VERDICTS_CACHE_ENTRIES: usize = 128;
 
@@ -2389,6 +2390,7 @@ pub struct DeskApp {
     status_bar_today_usage: Option<(String, TokenCountsSummary)>,
     status_bar_last_session_usage_fetch: Option<(String, Instant)>,
     bots_last_usage_fetch: Option<(String, Instant)>,
+    bots_usage_refetch: Option<Task<()>>,
     status_bar_last_today_usage_fetch: Option<Instant>,
     hydration: SecondaryHydrationTracker,
     failover_toast: Option<FailoverToastState>,
@@ -5209,6 +5211,7 @@ impl DeskApp {
             status_bar_today_usage: None,
             status_bar_last_session_usage_fetch: None,
             bots_last_usage_fetch: None,
+            bots_usage_refetch: None,
             status_bar_last_today_usage_fetch: None,
             hydration: SecondaryHydrationTracker::default(),
             failover_toast: None,
@@ -6395,13 +6398,22 @@ impl DeskApp {
             return;
         };
         let now = Instant::now();
-        if self
+        let wait = self
             .bots_last_usage_fetch
             .as_ref()
-            .is_some_and(|(last, ts)| {
-                last == &sid && now.duration_since(*ts) < Duration::from_secs(3)
-            })
-        {
+            .filter(|(last, _)| last == &sid)
+            .and_then(|(_, ts)| BOT_USAGE_REFETCH_INTERVAL.checked_sub(now.duration_since(*ts)))
+            .filter(|wait| !wait.is_zero());
+        if let Some(wait) = wait {
+            if self.bots_usage_refetch.is_none() {
+                self.bots_usage_refetch = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.bots_usage_refetch = None;
+                        app.sync_bot_usage(cx);
+                    });
+                }));
+            }
             return;
         }
         self.bots_last_usage_fetch = Some((sid.clone(), now));

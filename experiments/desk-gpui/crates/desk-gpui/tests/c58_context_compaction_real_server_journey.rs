@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{DeskClient, DeskConfig, HostMode, ProviderRegistry, UpdateSessionRequest};
-use gpui::{AppContext, AsyncApp, Bounds, Entity, Point, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    AnyWindowHandle, AppContext, AsyncApp, Bounds, Entity, EntityInputHandler, Keystroke, Point,
+    WindowBounds, WindowOptions, px, size,
+};
 use serde_json::{Value, json};
 
 use crate::backend::{BackendController, BackendMsg, ConnectionMode};
@@ -481,7 +484,7 @@ pub fn run() {
             ));
             let entity_slot: Arc<Mutex<Option<Entity<DeskApp>>>> = Arc::new(Mutex::new(None));
             let entity_slot_init = Arc::clone(&entity_slot);
-            let _app_handle = cx
+            let app_handle = cx
                 .open_window(
                     WindowOptions {
                         window_bounds: Some(window_bounds),
@@ -663,6 +666,102 @@ pub fn run() {
                 assert_eq!(d_zero.usage_summary, "0 / 200K · 잔량 200K · 0%");
                 assert_eq!(d_zero.used_percent_clamped, Some(0.0));
                 eprintln!("C58_STEP2_OBSERVED_ZERO_VERIFIED");
+
+                let (st_bot, bot_json) = http_json(
+                    &base_url_for_app,
+                    "POST",
+                    "/api/bots",
+                    Some(host_token),
+                    Some(&json!({
+                        "slug": "c58-usage-bot",
+                        "displayName": "C58 Usage Bot",
+                        "kind": "specialist",
+                        "role": "ops",
+                        "autonomyLevel": 2,
+                        "agentHarness": "claude",
+                        "model": "claude-sonnet-4-6",
+                    })),
+                );
+                assert!(
+                    st_bot == 200 || st_bot == 201,
+                    "create bot: {st_bot} {bot_json}"
+                );
+                let bot_id = bot_json["botId"]
+                    .as_str()
+                    .or_else(|| bot_json["bot"]["botId"].as_str())
+                    .expect("bot_id")
+                    .to_string();
+                backend.refresh_bots();
+                wait_for(cx, "usage bot listed", Duration::from_secs(15), |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.bots_pane
+                                .read(cx)
+                                .bots()
+                                .iter()
+                                .any(|b| b.bot_id == bot_id)
+                        })
+                        .unwrap_or(false)
+                })
+                .await;
+                let _ = ui_tx.try_send(BackendMsg::SelectBot(bot_id.clone()));
+                let bot_usage_observed = |cx: &mut AsyncApp| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.bots_pane
+                                .read(cx)
+                                .usage_display()
+                                .map(|d| d.is_observed)
+                        })
+                        .ok()
+                        .flatten()
+                };
+                wait_for(
+                    cx,
+                    "bot usage before the first turn",
+                    Duration::from_secs(15),
+                    |cx| bot_usage_observed(cx) == Some(false),
+                )
+                .await;
+                let window_handle: AnyWindowHandle = app_handle.into();
+                window_handle
+                    .update(cx, |_, window, cx| {
+                        app_entity.update(cx, |app, cx| {
+                            app.bots_pane.update(cx, |pane, cx| {
+                                pane.focus_handle.focus(window);
+                                pane.replace_text_in_range(None, "C58 bot turn", window, cx);
+                            });
+                        });
+                        window.draw(cx).clear();
+                        window.dispatch_keystroke(
+                            Keystroke::parse("enter").expect("enter keystroke"),
+                            cx,
+                        );
+                    })
+                    .expect("send bot message");
+                wait_for(cx, "bot reply rendered", Duration::from_secs(15), |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.bots_pane
+                                .read(cx)
+                                .messages_by_bot
+                                .get(&bot_id)
+                                .is_some_and(|list| {
+                                    list.iter()
+                                        .any(|m| m.content == "claude compact summary ok")
+                                })
+                        })
+                        .unwrap_or(false)
+                })
+                .await;
+                wait_for(
+                    cx,
+                    "bot usage refreshed after the completed turn",
+                    Duration::from_secs(15),
+                    |cx| bot_usage_observed(cx) == Some(true),
+                )
+                .await;
+                eprintln!("C58_STEP2A_BOT_USAGE_REFRESHED_VERIFIED");
 
                 let expected_conn = backend.connection_generation();
                 backend.refresh_settings_document();
