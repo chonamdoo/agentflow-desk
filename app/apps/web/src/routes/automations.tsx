@@ -22,11 +22,11 @@ export function AutomationsPage({ projectId, tab }: { projectId: string; tab: Au
   const isKo = language === "ko";
   const project = useProject(projectId);
   const navigate = useNavigate();
-  const { data } = useAutomations(projectId);
+  const { data, isSuccess } = useAutomations(projectId);
   const hostMode = useSnapshotData((s) => s.hostMode ?? "normal", "normal");
   const bootHold = hostMode === "boot-hold";
   if (!project) return null;
-  const on = data?.automations.filter((i) => i.states[0]?.enabled).length ?? 0;
+  const on = data?.automations.filter((i) => i.states[0]?.enabled).length;
   const tabs: { id: AutomationsTab; label: string }[] = [
     { id: "automations", label: isKo ? "자동화" : "Automations" },
     { id: "runs", label: isKo ? "실행 기록" : "Runs" },
@@ -51,9 +51,11 @@ export function AutomationsPage({ projectId, tab }: { projectId: string; tab: Au
           </span>
         }
         meta={
-          isKo
-            ? `${data?.automations.length ?? 0}개 중 ${on}개 켜짐`
-            : `${on} of ${data?.automations.length ?? 0} on`
+          !isSuccess
+            ? null
+            : isKo
+              ? `${data.automations.length}개 중 ${on}개 켜짐`
+              : `${on} of ${data.automations.length} on`
         }
         actions={
           <>
