@@ -162,9 +162,13 @@ struct IndexingState {
 
 impl IndexingState {
     fn is_indexing(&self) -> bool {
+        if let Some(quiescent) = self.server_quiescent {
+            return !quiescent;
+        }
+        if self.expects_quiescent_signal {
+            return true;
+        }
         !self.active_progress_tokens.is_empty()
-            || self.server_quiescent == Some(false)
-            || (self.expects_quiescent_signal && self.server_quiescent.is_none())
     }
 }
 
@@ -173,6 +177,7 @@ pub struct StoredDiagnostics {
     pub generation: u64,
     pub document_version: Option<i64>,
     pub items: Vec<NormalizedDiagnostic>,
+    pub provisional_indexing_empty: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -761,6 +766,7 @@ impl LspConnection {
                 state: DiagnosticsState::Complete,
             });
         }
+        let indexing_before_pull = self.is_indexing().await;
         let pull_result = self
             .send_request(
                 "textDocument/diagnostic",
@@ -779,25 +785,49 @@ impl LspConnection {
                             state: DiagnosticsState::Indexing,
                         });
                     }
-                    let rel_path = self
-                        .worktree_root
-                        .normalize_returned_uri(&uri)
-                        .unwrap_or_default();
-                    let gen_num = self.diagnostics_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                    let normalized = normalize_diagnostic_items(
-                        items,
-                        &rel_path,
-                        &text,
-                        self.position_encoding,
-                        gen_num,
-                        Some(version),
-                    );
-                    return Ok(DocumentDiagnostics {
-                        generation: Some(gen_num),
-                        document_version: Some(version),
-                        items: normalized,
-                        state: DiagnosticsState::Complete,
-                    });
+                    if items.is_empty() && indexing_before_pull {
+                        match self
+                            .send_request(
+                                "textDocument/diagnostic",
+                                json!({ "textDocument": { "uri": uri } }),
+                                remaining_from(deadline),
+                            )
+                            .await
+                        {
+                            Ok(repulled) => {
+                                if let Some(reitems) =
+                                    repulled.get("items").and_then(Value::as_array)
+                                {
+                                    if reitems.is_empty() && self.is_indexing().await {
+                                        return Ok(DocumentDiagnostics {
+                                            generation: None,
+                                            document_version: Some(version),
+                                            items: Vec::new(),
+                                            state: DiagnosticsState::Indexing,
+                                        });
+                                    }
+                                    return Ok(self.complete_pulled_diagnostics(
+                                        &uri, &text, version, reitems,
+                                    ));
+                                }
+                            }
+                            Err(err)
+                                if err.code == "lsp_connection_closed"
+                                    || self.unhealthy.load(Ordering::Acquire) =>
+                            {
+                                return Err(err);
+                            }
+                            Err(_) => {
+                                return Ok(DocumentDiagnostics {
+                                    generation: None,
+                                    document_version: Some(version),
+                                    items: Vec::new(),
+                                    state: DiagnosticsState::Indexing,
+                                });
+                            }
+                        }
+                    }
+                    return Ok(self.complete_pulled_diagnostics(&uri, &text, version, items));
                 }
             }
             Err(err) => {
@@ -844,12 +874,50 @@ impl LspConnection {
                 state: DiagnosticsState::Indexing,
             });
         }
+        if let Some((generation, document_version)) =
+            self.settle_provisional_empty(&uri, version).await
+        {
+            return Ok(DocumentDiagnostics {
+                generation: Some(generation),
+                document_version,
+                items: Vec::new(),
+                state: DiagnosticsState::Complete,
+            });
+        }
         Ok(DocumentDiagnostics {
-            generation: Some(self.diagnostics_generation.load(Ordering::Relaxed)),
+            generation: Some(0),
             document_version: Some(version),
             items: Vec::new(),
             state: DiagnosticsState::Pending,
         })
+    }
+
+    fn complete_pulled_diagnostics(
+        &self,
+        uri: &str,
+        text: &str,
+        version: i64,
+        items: &[Value],
+    ) -> DocumentDiagnostics {
+        let rel_path = self
+            .worktree_root
+            .normalize_returned_uri(uri)
+            .unwrap_or_default();
+        let gen_num = self.diagnostics_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let normalized = normalize_diagnostic_items(
+            items,
+            &rel_path,
+            text,
+            self.position_encoding,
+            gen_num,
+            Some(version),
+        );
+        DocumentDiagnostics {
+            generation: Some(gen_num),
+            document_version: Some(version),
+            items: normalized,
+            state: DiagnosticsState::Complete,
+        }
     }
 
     async fn is_indexing(&self) -> bool {
@@ -862,10 +930,26 @@ impl LspConnection {
         version: i64,
     ) -> Option<(u64, Option<i64>, Vec<NormalizedDiagnostic>)> {
         let stored = self.diagnostics.lock().await.get(uri).cloned()?;
-        stored
-            .document_version
-            .is_none_or(|v| v == version)
+        (!stored.provisional_indexing_empty && stored.document_version.is_none_or(|v| v == version))
             .then_some((stored.generation, stored.document_version, stored.items))
+    }
+
+    async fn settle_provisional_empty(
+        &self,
+        uri: &str,
+        version: i64,
+    ) -> Option<(u64, Option<i64>)> {
+        let mut guard = self.diagnostics.lock().await;
+        let stored = guard.get_mut(uri)?;
+        if !stored.provisional_indexing_empty
+            || stored.document_version.is_some_and(|v| v != version)
+        {
+            return None;
+        }
+        let gen_num = self.diagnostics_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        stored.generation = gen_num;
+        stored.provisional_indexing_empty = false;
+        Some((gen_num, stored.document_version))
     }
 
     pub async fn send_request(
@@ -1501,6 +1585,15 @@ async fn handle_publish_diagnostics(ctx: &ReaderLoopContext, params: &Value) {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     if items.is_empty() && ctx.indexing_state.lock().await.is_indexing() {
+        ctx.diagnostics.lock().await.insert(
+            uri.to_string(),
+            StoredDiagnostics {
+                generation: 0,
+                document_version: incoming_version.or(current_version),
+                items: Vec::new(),
+                provisional_indexing_empty: true,
+            },
+        );
         return;
     }
     let encoding = *ctx.encoding_slot.lock().await;
@@ -1519,6 +1612,7 @@ async fn handle_publish_diagnostics(ctx: &ReaderLoopContext, params: &Value) {
             generation: gen_num,
             document_version: incoming_version.or(current_version),
             items: normalized,
+            provisional_indexing_empty: false,
         },
     );
     ctx.diagnostics_notify.notify_waiters();
