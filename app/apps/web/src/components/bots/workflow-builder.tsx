@@ -1,6 +1,7 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useOptionalSnapshotData } from "@/lib/queries";
+import { onLiveEvent } from "@/lib/realtime";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -149,7 +150,11 @@ function createDefaultStep(kind: WorkflowStepWeb["kind"], index: number): Workfl
   }
 }
 
-export function WorkflowBuilder({
+export function WorkflowBuilder(props: WorkflowBuilderProps) {
+  return <SingleBotWorkflowBuilder key={props.botId} {...props} />;
+}
+
+function SingleBotWorkflowBuilder({
   botId,
   estopActive = false,
   bootHold = false,
@@ -193,28 +198,43 @@ export function WorkflowBuilder({
 
   const blockedByGuard = estopActive || bootHold;
 
+  const mounted = useRef(false);
   const latestLoad = useRef(0);
-  const reload = async (targetBotId = botId) => {
+  const reload = async ({ keepOnError = false } = {}) => {
+    if (!mounted.current) return;
     const load = ++latestLoad.current;
     try {
       const [defs, runList] = await Promise.all([
-        listBotWorkflowDefinitions(targetBotId),
-        listBotWorkflowRuns(targetBotId),
+        listBotWorkflowDefinitions(botId),
+        listBotWorkflowRuns(botId),
       ]);
-      if (load !== latestLoad.current) return;
+      if (!mounted.current || load !== latestLoad.current) return;
       const nextDefs = Array.isArray(defs) ? defs : [];
       const nextRuns = Array.isArray(runList) ? runList : [];
       setDefinitions(nextDefs);
       setRuns(nextRuns);
       onDefinitionsChanged?.(nextDefs);
     } catch {
-      if (load === latestLoad.current) setDefinitions([]);
+      if (load === latestLoad.current && !keepOnError) setDefinitions([]);
     }
   };
-  const loadBot = useEffectEvent(reload);
+  const loadFirst = useEffectEvent(() => {
+    onDefinitionsChanged?.([]);
+    void reload();
+  });
+  const refreshRuns = useEffectEvent(() => reload({ keepOnError: true }));
 
   useEffect(() => {
-    void loadBot(botId);
+    mounted.current = true;
+    loadFirst();
+    const stopListening = onLiveEvent((event) => {
+      if (event.type !== "schedule.updated") return;
+      if (event.payload.botId === botId && event.payload.runId) void refreshRuns();
+    });
+    return () => {
+      mounted.current = false;
+      stopListening();
+    };
   }, [botId]);
 
   const openCreator = () => {

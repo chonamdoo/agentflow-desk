@@ -547,14 +547,14 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     await answer("bot-1");
     rerender(ui("bot-1"));
     expect(paths.sort()).toEqual(["/api/bots/bot-1/workflows", "/api/bots/workflows"]);
-    expect(reports).toEqual(["Flow bot-1"]);
+    expect(reports).toEqual(["", "Flow bot-1"]);
 
     paths.length = 0;
     rerender(ui("bot-2"));
     rerender(ui("bot-3"));
     await answer("bot-3");
     await answer("bot-2");
-    expect(reports).toEqual(["Flow bot-1", "Flow bot-3"]);
+    expect(reports).toEqual(["", "Flow bot-1", "", "", "Flow bot-3"]);
     expect(screen.getByText("Flow bot-3")).toBeTruthy();
     expect(screen.queryByText("Flow bot-2")).toBeNull();
     expect(paths.filter((path) => path !== "/api/bots/workflows")).toEqual([
@@ -562,4 +562,62 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
       "/api/bots/bot-3/workflows",
     ]);
   });
+
+  it.each([200, 500])(
+    "keeps a save answered with %i after a bot change away from the new bot",
+    async (status) => {
+      let answerSave: (response: Response) => void = () => {};
+      const reads: string[] = [];
+      vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+        const { pathname } = new URL(String(input), "http://localhost");
+        if (init?.method === "PATCH") {
+          return new Promise((resolve) => {
+            answerSave = resolve;
+          });
+        }
+        reads.push(pathname);
+        const botId = pathname.split("/")[3];
+        const workflow = {
+          workflowId: `wf-${botId}`,
+          name: `Flow ${botId}`,
+          description: "",
+          enabled: false,
+          version: 1,
+          trigger: { type: "manual" },
+          skillIds: [],
+          definition: { steps: [{ kind: "check", stepName: "c", outputKey: "c" }] },
+        };
+        return Promise.resolve(
+          Response.json({ workflows: pathname === "/api/bots/workflows" ? [] : [workflow] }),
+        );
+      });
+      const reports: string[] = [];
+      const ui = (botId: string) => (
+        <WorkflowBuilder
+          botId={botId}
+          onDefinitionsChanged={(workflows) =>
+            reports.push(workflows.map((workflow) => workflow.name).join())
+          }
+        />
+      );
+      const { rerender } = render(ui("bot-1"));
+      await screen.findByText("Flow bot-1");
+      fireEvent.click(screen.getByRole("button", { name: "편집" }));
+      fireEvent.click(screen.getByTestId("workflow-save-btn"));
+      rerender(ui("bot-2"));
+      await screen.findByText("Flow bot-2");
+      expect(screen.queryByTestId("workflow-editor-panel")).toBeNull();
+      reads.length = 0;
+      reports.length = 0;
+      await act(async () => {
+        answerSave(Response.json({ error: { message: "save refused" } }, { status }));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(reads).toEqual([]);
+      expect(reports).toEqual([]);
+      expect(screen.getByText("Flow bot-2")).toBeTruthy();
+      expect(screen.queryByText("save refused")).toBeNull();
+      expect((screen.getByTestId("workflow-create-btn") as HTMLButtonElement).disabled).toBe(false);
+    },
+  );
 });

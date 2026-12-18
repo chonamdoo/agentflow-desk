@@ -1,3 +1,4 @@
+import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -146,6 +147,166 @@ test("a failed workflow load is not retried until the panel opens again", async 
     await toggle.click();
     await expect(page.getByTestId("inspector-disclosure-workflows")).toHaveCount(0);
     expect(await loadsDuring(() => toggle.click())).toEqual(once(ids[0]));
+  } finally {
+    await server.stop();
+  }
+});
+
+const readyCheck = {
+  kind: "check",
+  stepName: "ready",
+  predicate: { stateKey: "ready", op: "equals", expected: true },
+  outputKey: "ready",
+};
+
+test("a save that finishes after switching bots leaves the other bot alone", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const { api, headers, ids, loadsDuring, loadsWhile } = await openPage(page, server, [
+      "workflow-saving",
+      "workflow-other",
+    ]);
+    const [saving, other] = ids;
+    for (const [botId, name] of [
+      [saving, "Saved flow"],
+      [other, "Other flow one"],
+      [other, "Other flow two"],
+    ]) {
+      const created = await page.request.post(`${api}/bots/${botId}/workflows`, {
+        headers,
+        data: { name, steps: [readyCheck] },
+      });
+      expect(created.status()).toBe(201);
+    }
+    const cdp = await page.context().newCDPSession(page);
+    const held: string[] = [];
+    cdp.on("Fetch.requestPaused", ({ requestId, request }) => {
+      if (request.method === "PATCH") held.push(requestId);
+      else void cdp.send("Fetch.continueRequest", { requestId });
+    });
+    await cdp.send("Fetch.enable", {
+      patterns: [{ urlPattern: `${server.url}/api/bots/${saving}/workflows/*` }],
+    });
+    const toggle = page.getByTestId("toggle-inspector-btn");
+    const panel = page.getByTestId("inspector-disclosure-workflows");
+    const editor = page.getByTestId("workflow-editor-panel");
+    await toggle.click();
+    await panel.locator("summary").click();
+    await panel.getByRole("button", { name: "편집", exact: true }).click();
+    await page.getByTestId("workflow-name-input").fill("Saved late");
+    await page.getByTestId("workflow-save-btn").click();
+    await expect.poll(() => held.length).toBe(1);
+
+    await loadsDuring(async () => {
+      await page.locator(`a[href="/bots/${other}"]`).first().click();
+      await expect(page).toHaveURL(new RegExp(`/bots/${other}$`));
+      if (!(await panel.count())) await toggle.click();
+    });
+    await expect(panel.locator("summary")).toHaveText("워크플로우2");
+    await expect(editor).toHaveCount(0);
+    expect(
+      await loadsWhile(async () => {
+        await cdp.send("Fetch.continueRequest", { requestId: held[0] ?? "" });
+        await expect
+          .poll(async () => {
+            const response = await page.request.get(`${api}/bots/${saving}/workflows`, { headers });
+            return (await response.json()).workflows[0].name;
+          })
+          .toBe("Saved late");
+      }),
+    ).toEqual([]);
+    await expect(panel.locator("summary")).toHaveText("워크플로우2");
+    await expect(panel).toContainText("Other flow one");
+    await expect(panel).not.toContainText("Saved");
+    await expect(page.getByTestId("workflow-save-btn")).toHaveCount(0);
+  } finally {
+    await server.stop();
+  }
+});
+
+test("run status reaches its end on screen without polling or reopening", async ({ page }) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const server = await startE2eServer({
+    useAfStub: true,
+    env: (base, env) => {
+      const provider = join(base, "slow-provider");
+      const result = { type: "result", subtype: "success", session_id: "slow", result: "ok" };
+      writeFileSync(provider, `#!/bin/sh\nsleep 3\nprintf '%s\\n' '${JSON.stringify(result)}'\n`);
+      chmodSync(provider, 0o755);
+      return { ...env, AFDESK_TEST_PROVIDER_BIN: provider };
+    },
+  });
+  try {
+    const { api, headers, ids, loadsDuring, loadsWhile } = await openPage(page, server, [
+      "workflow-runs",
+    ]);
+    const bot = `${api}/bots/${ids[0]}`;
+    const send = async (path: string, data: unknown) => {
+      const response = await page.request.post(`${bot}${path}`, { headers, data });
+      expect(response.status()).toBe(201);
+      return response.json();
+    };
+    await send("/workflows", { workflowId: "flow_check", name: "Check", steps: [readyCheck] });
+    const ask = { kind: "ask_owner", stepName: "ask", question: "Go?", outputKey: "answer" };
+    await send("/workflows", {
+      workflowId: "flow_ask",
+      name: "Ask",
+      steps: [readyCheck, { ...ask, inputStateKeys: [] }],
+    });
+    await send("/workflows", { workflowId: "flow_linked", name: "Linked", steps: [readyCheck] });
+    const { routine } = await send("/routines", {
+      name: "Linked routine",
+      prompt: "go",
+      scheduleMode: "off",
+      workflowId: "flow_linked",
+    });
+    const linkedStates = async () => {
+      const response = await page.request.get(`${api}/bots/workflows?botId=${ids[0]}`, { headers });
+      const runs = (await response.json()).workflows as { workflowId: string; status: string }[];
+      return runs.filter((run) => run.workflowId === "flow_linked").map((run) => run.status);
+    };
+    const toggle = page.getByTestId("toggle-inspector-btn");
+    const panel = page.getByTestId("inspector-disclosure-workflows");
+    await toggle.click();
+    await panel.locator("summary").click();
+
+    await page.getByTestId("workflow-run-flow_check").click();
+    await expect(panel).toContainText(/flow_check \(1\/1\)SUCCEEDED/);
+
+    await page.getByTestId("workflow-run-flow_ask").click();
+    await expect(panel).toContainText(/flow_ask \(1\/2\)WAITING_HANDOFF/);
+    expect(await loadsWhile(() => page.waitForTimeout(5_000))).toEqual([]);
+    await panel.getByRole("button", { name: "승인", exact: true }).click();
+    await expect(panel).toContainText(/flow_ask \(2\/2\)SUCCEEDED/);
+
+    const perRun = [...once(ids[0]), ...once(ids[0])].sort();
+    const routineRun = `/routines/${encodeURIComponent(routine.routineId)}/run`;
+    expect(
+      await loadsDuring(async () => {
+        await send(routineRun, {});
+        await expect(panel).toContainText(/flow_linked \(0\/1\)RUNNING/);
+        await panel.screenshot(evidence("workflow-run-running.png"));
+        await expect(panel).toContainText(/flow_linked \(1\/1\)SUCCEEDED/);
+        await panel.screenshot(evidence("workflow-run-done.png"));
+      }),
+    ).toEqual(perRun);
+    expect(await loadsWhile(() => page.waitForTimeout(5_000))).toEqual([]);
+
+    const cdp = await page.context().newCDPSession(page);
+    cdp.on("Fetch.requestPaused", ({ requestId }) => {
+      void cdp.send("Fetch.fulfillRequest", { requestId, responseCode: 503, body: "" });
+    });
+    await cdp.send("Fetch.enable", { patterns: [{ urlPattern: `${server.url}/api/*workflows*` }] });
+    expect(
+      await loadsDuring(async () => {
+        await send(routineRun, {});
+        await expect.poll(linkedStates).toEqual(["SUCCEEDED", "SUCCEEDED"]);
+      }),
+    ).toEqual(perRun);
+    await expect(panel.locator("summary")).toHaveText("워크플로우3");
+    await expect(page.getByTestId("workflow-card-flow_linked")).toBeAttached();
   } finally {
     await server.stop();
   }
