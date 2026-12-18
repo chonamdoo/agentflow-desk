@@ -620,6 +620,29 @@ fn verify_personal_pane_stays_closed(
             "disabled settings pane spawned {alive_tasks} background task(s)"
         ));
     }
+    pane.update(cx, |p, cx| {
+        p.personal_access_changed(false, cx);
+    });
+    let mut second_pass = div()
+        .w(px(1280.0))
+        .h(px(800.0))
+        .child(pane.clone())
+        .into_any_element();
+    second_pass.prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(
+            AvailableSpace::Definite(px(1280.0)),
+            AvailableSpace::Definite(px(800.0)),
+        ),
+        window,
+        cx,
+    );
+    let alive_after_notice = pane_rt.metrics().num_alive_tasks();
+    if alive_after_notice != 0 {
+        return Err(format!(
+            "disabled settings pane spawned {alive_after_notice} task(s) after personal access notice"
+        ));
+    }
     pane.update(cx, |p, _| {
         p.set_backend_context(Arc::new(Mutex::new(None)), Arc::clone(rt));
     });

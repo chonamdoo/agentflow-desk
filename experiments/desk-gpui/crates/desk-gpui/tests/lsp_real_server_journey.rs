@@ -418,12 +418,19 @@ pub fn run() {
             view.open_file(FILE.into(), cx);
             view.apply_file_content(FILE, file);
             assert!(!view.analysis_enabled());
-            view.set_capabilities(capabilities, cx);
-            assert!(view.analysis_enabled());
-            view.select_analysis_line(0, 7);
-            view.start_analysis(Operation::Definition, cx);
         });
         cx.spawn(async move |cx| {
+            window
+                .update(cx, |_, window, cx| window.draw(cx).clear())
+                .unwrap();
+            assert!(!probe.lock().unwrap().contains_key("lsp-panel"));
+            pane.update(cx, |view, cx| {
+                view.set_capabilities(capabilities.clone(), cx);
+                assert!(view.analysis_enabled());
+                view.select_analysis_line(0, 7);
+                view.start_analysis(Operation::Definition, cx);
+            })
+            .unwrap();
             check_queries(cx, &pane, window, &probe).await;
             let bin = fixture.root.join("bin");
             check_abort_before_request(cx, &pane).await;
@@ -433,7 +440,7 @@ pub fn run() {
             check_linked_draft(cx, &pane, &linked, &bin).await;
             check_drafts_and_navigation(cx, &pane).await;
             check_editing_without_server(cx, &pane, window).await;
-            check_connection(cx, &pane, &client);
+            check_connection(cx, &pane, window, &probe, capabilities, &client);
             for (path, source) in FILES {
                 assert_eq!(fixture.source(path), source);
             }
@@ -929,8 +936,28 @@ async fn check_editing_without_server(
         .unwrap();
 }
 
-fn check_connection(cx: &mut AsyncApp, pane: &Entity<DiffPane>, client: &DeskClient) {
+fn check_connection(
+    cx: &mut AsyncApp,
+    pane: &Entity<DiffPane>,
+    window: AnyWindowHandle,
+    probe: &crate::bots_pane::LayoutProbe,
+    capabilities: Option<desk_protocol::Capabilities>,
+    client: &DeskClient,
+) {
+    probe.lock().unwrap().clear();
     pane.update(cx, |view, cx| {
+        view.set_capabilities(None, cx);
+        assert!(!view.analysis_enabled());
+    })
+    .unwrap();
+    window
+        .update(cx, |_, window, cx| window.draw(cx).clear())
+        .unwrap();
+    assert!(!probe.lock().unwrap().contains_key("lsp-panel"));
+    pane.update(cx, |view, cx| {
+        view.set_capabilities(capabilities, cx);
+        assert!(view.analysis_enabled());
+        view.select_analysis_line(0, 7);
         view.start_analysis(Operation::Definition, cx);
         assert!(view.analysis.pending);
         client.gate().advance_connection_cycle();

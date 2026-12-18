@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { RefreshCw } from "lucide-react";
 import { useCallback, useState } from "react";
@@ -51,6 +51,12 @@ interface ReproControllerData {
   readonly decisionError: string | null;
   readonly submitting: boolean;
   readonly decidingPlanId: string | null;
+  readonly onCreatePlan: (input: CreateReproPlanInput) => Promise<OncallReproPlan | null>;
+  readonly onDecidePlan: (
+    planId: string,
+    decision: "approve" | "reject",
+    reason?: string,
+  ) => Promise<boolean>;
 }
 
 const DISABLED_REPRO_UNAVAILABLE_TEXT = "현재 온콜 자동 재현 기능이 비활성화되어 있습니다.";
@@ -72,8 +78,7 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
 
   const reproQuery = useQuery({
     queryKey: REPRO_RUNS_KEY,
-    queryFn: () => fetchOncallReproRuns(),
-    enabled: reproAvailable,
+    queryFn: reproAvailable ? () => fetchOncallReproRuns() : skipToken,
     retry: false,
   });
   const { refetch: refetchRepro } = reproQuery;
@@ -137,6 +142,8 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
               decisionError: reproDecisionError,
               submitting: submittingPlan,
               decidingPlanId,
+              onCreatePlan: (input) => handleCreatePlan(input),
+              onDecidePlan: (planId, decision, reason) => handleDecidePlan(planId, decision, reason),
             }
           : null
       }
@@ -144,10 +151,16 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
         reproAvailable || !capabilities ? null : DISABLED_REPRO_UNAVAILABLE_TEXT
       }
       onRefreshRepro={handleRefresh}
-      onCreateReproPlan={handleCreatePlan}
-      onDecideReproPlan={handleDecidePlan}
     />
   );
+}
+
+async function unavailableCreateReproPlan(): Promise<OncallReproPlan | null> {
+  return null;
+}
+
+async function unavailableDecideReproPlan(): Promise<boolean> {
+  return false;
 }
 
 function HealthStudioPageView({
@@ -155,19 +168,11 @@ function HealthStudioPageView({
   repro,
   reproUnavailableReason,
   onRefreshRepro,
-  onCreateReproPlan,
-  onDecideReproPlan,
 }: {
   readonly initialTab: HealthStudioTab;
   readonly repro: ReproControllerData | null;
   readonly reproUnavailableReason: string | null;
   readonly onRefreshRepro: () => Promise<unknown>;
-  readonly onCreateReproPlan: (input: CreateReproPlanInput) => Promise<OncallReproPlan | null>;
-  readonly onDecideReproPlan: (
-    planId: string,
-    decision: "approve" | "reject",
-    reason?: string,
-  ) => Promise<boolean>;
 }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -321,8 +326,8 @@ function HealthStudioPageView({
               decisionError={repro?.decisionError ?? null}
               submitting={repro?.submitting ?? false}
               decidingPlanId={repro?.decidingPlanId ?? null}
-              onCreatePlan={onCreateReproPlan}
-              onDecidePlan={onDecideReproPlan}
+              onCreatePlan={repro ? repro.onCreatePlan : unavailableCreateReproPlan}
+              onDecidePlan={repro ? repro.onDecidePlan : unavailableDecideReproPlan}
             />
           )}
           {activeTab === "hill-climb" && (

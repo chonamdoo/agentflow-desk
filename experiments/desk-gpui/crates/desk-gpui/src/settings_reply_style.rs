@@ -14,6 +14,7 @@ pub(super) struct Editor {
     generation: Arc<()>,
     busy: bool,
     reload: bool,
+    pending_reload: bool,
     submitted: Option<String>,
     task: Option<tokio::task::AbortHandle>,
     failed: bool,
@@ -48,7 +49,7 @@ impl Editor {
     }
 
     fn can_apply(&self) -> bool {
-        !self.busy && !self.failed && self.style.is_some()
+        !self.busy && !self.pending_reload && !self.failed && self.style.is_some()
     }
 
     pub(super) fn draft_buffer(&self, field: SettingsTextField) -> &ComposerBuffer {
@@ -97,10 +98,18 @@ impl Editor {
     fn begin(&mut self) -> Arc<()> {
         self.generation = Arc::new(());
         self.busy = true;
+        self.pending_reload = false;
         self.confirming_revoke = false;
         self.failed = false;
         self.submitted = None;
         self.generation.clone()
+    }
+
+    fn request_reload(&mut self) {
+        self.examples_changed();
+        if !self.busy {
+            self.pending_reload = true;
+        }
     }
 
     fn needs_reset(&self, gate: &desk_protocol::SessionGate, mutation: bool) -> bool {
@@ -222,10 +231,9 @@ impl SettingsPane {
             return;
         }
         if revoked {
-            self.refresh_personal_style(cx);
+            self.reset_personal_style();
         } else {
-            self.personal.examples_changed();
-            self.run_personal_action(Action::Load, cx);
+            self.personal.request_reload();
         }
         cx.notify();
     }
@@ -250,11 +258,17 @@ impl SettingsPane {
         };
         if changed {
             self.refresh_personal_style(cx);
+        } else if self.personal.pending_reload {
+            self.run_personal_action(Action::Load, cx);
         }
     }
 
     fn run_personal_action(&mut self, action: Action, cx: &mut Context<Self>) {
-        if !self.personal_available() || self.personal.busy {
+        let mutation = !matches!(action, Action::Load);
+        if !self.personal_available()
+            || self.personal.busy
+            || (mutation && self.personal.pending_reload)
+        {
             return;
         }
         let Some((client, runtime)) = self
@@ -266,7 +280,6 @@ impl SettingsPane {
             return;
         };
         let style = self.personal.style.clone();
-        let mutation = !matches!(action, Action::Load);
         let cycle = client.gate().connection_cycle();
         if self.personal.needs_reset(client.gate(), mutation) {
             self.refresh_personal_style(cx);
@@ -381,7 +394,7 @@ impl SettingsPane {
                 "저장한 예문은 이 계정에 연결된 모든 기기에 적용돼요. 철회하면 예문을 모두 삭제해요.",
             ),
         );
-        if self.personal.busy {
+        if self.personal.busy || self.personal.pending_reload {
             card = card.child("처리 중…");
         }
         card = card.child(
@@ -401,7 +414,10 @@ impl SettingsPane {
                     false,
                     palette,
                     move |this, _, cx| {
-                        if Arc::ptr_eq(&cancel, &this.personal.generation) && !this.personal.busy {
+                        if Arc::ptr_eq(&cancel, &this.personal.generation)
+                            && !this.personal.busy
+                            && !this.personal.pending_reload
+                        {
                             this.personal.confirming_revoke = false;
                             cx.notify();
                         }
@@ -446,7 +462,7 @@ impl SettingsPane {
                     .text_color(rgb(palette.fg3))
                     .child(format!("{len} / {EXAMPLE_CHARS}자")),
             );
-            if !self.personal.busy && valid_example(text) {
+            if !self.personal.busy && !self.personal.pending_reload && valid_example(text) {
                 let current = self.personal.generation.clone();
                 row = row.child(Self::render_action_button(
                     "personal-save",
@@ -462,7 +478,7 @@ impl SettingsPane {
                 ));
             }
         }
-        if !self.personal.busy && count > 0 {
+        if !self.personal.busy && !self.personal.pending_reload && count > 0 {
             let current = self.personal.generation.clone();
             row = row.child(Self::render_action_button(
                 "personal-revoke",
@@ -470,7 +486,10 @@ impl SettingsPane {
                 false,
                 palette,
                 move |this, _, cx| {
-                    if Arc::ptr_eq(&current, &this.personal.generation) && !this.personal.busy {
+                    if Arc::ptr_eq(&current, &this.personal.generation)
+                        && !this.personal.busy
+                        && !this.personal.pending_reload
+                    {
                         this.personal.confirming_revoke = true;
                         if this.active_field == Some(SettingsTextField::PersonalExample) {
                             this.active_field = None;
@@ -882,6 +901,34 @@ mod tests {
 
         let load = editor.begin();
         editor.complete(&load, Some(style_for("a")), false);
+        assert!(editor.can_apply());
+    }
+
+    #[test]
+    fn pending_reload_locks_apply_until_reload_begins_and_completes() {
+        let mut editor = Editor::default();
+        let load = editor.begin();
+        editor.complete(&load, Some(style_for("a")), false);
+        assert!(editor.can_apply());
+        assert!(!editor.pending_reload);
+
+        editor.request_reload();
+        assert!(editor.pending_reload);
+        assert!(!editor.reload);
+        assert!(!editor.can_apply());
+
+        let reload = editor.begin();
+        assert!(!editor.pending_reload);
+        assert!(editor.busy);
+        assert!(!editor.can_apply());
+
+        editor.request_reload();
+        assert!(!editor.pending_reload);
+        assert!(editor.reload);
+
+        editor.complete(&reload, Some(style_for("a")), false);
+        assert!(!editor.pending_reload);
+        assert!(!editor.reload);
         assert!(editor.can_apply());
     }
 

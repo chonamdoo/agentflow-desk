@@ -222,6 +222,7 @@ pub struct DiffPane {
     known_changed_paths: HashSet<String>,
     highlighted_changed_paths: HashSet<String>,
     changed_baseline_initialized: bool,
+    capabilities: Option<desk_protocol::Capabilities>,
     analysis: code_analysis::Analysis,
     filter_composer: ComposerBuffer,
     changes_filter_composer: ComposerBuffer,
@@ -310,6 +311,7 @@ impl DiffPane {
             known_changed_paths: HashSet::new(),
             highlighted_changed_paths: HashSet::new(),
             changed_baseline_initialized: false,
+            capabilities: None,
             analysis: code_analysis::Analysis::default(),
             filter_composer: ComposerBuffer::new(),
             changes_filter_composer: ComposerBuffer::new(),
@@ -403,8 +405,9 @@ impl DiffPane {
         capabilities: Option<desk_protocol::Capabilities>,
         cx: &mut Context<Self>,
     ) {
+        self.capabilities = capabilities.clone();
         self.analysis.available = desk_protocol::is_capability_available(
-            capabilities.as_ref(),
+            self.capabilities.as_ref(),
             desk_protocol::CapabilityId::LspManager,
         );
         if !self.analysis.available {
@@ -413,6 +416,10 @@ impl DiffPane {
         self.browser.update(cx, |browser, cx| {
             browser.set_capabilities(capabilities, cx);
         });
+    }
+
+    fn is_capability_available(&self, id: desk_protocol::CapabilityId) -> bool {
+        desk_protocol::is_capability_available(self.capabilities.as_ref(), id)
     }
 
     pub fn clear_session(&mut self) {
@@ -3330,7 +3337,9 @@ impl DiffPane {
             ));
         }
 
-        let analysis_enabled = self.analysis_enabled();
+        let analysis_enabled =
+            self.is_capability_available(desk_protocol::CapabilityId::LspManager)
+                && self.analysis_enabled();
         if analysis_enabled {
             root = root.child(
                 div()
