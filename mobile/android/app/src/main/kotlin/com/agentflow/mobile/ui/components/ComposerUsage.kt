@@ -133,7 +133,17 @@ internal fun ComposerContextButton(
                 Text("사용한 토큰  " + (current.used?.let(format::format) ?: "—"), color = colors.fg2)
                 Text("남은 토큰  " + (current.remaining?.let(format::format) ?: "—"), color = colors.fg2)
                 Text("전체 토큰  " + (current.capacity?.let(format::format) ?: "—"), color = colors.fg2)
+                Text("모델  " + (current.model ?: "미확인"), color = colors.fg2)
+                Text("조기 압축 주체  " + compactionOwnerLabel(current.compactionOwner), color = colors.fg2)
             }
         }
     }
+}
+
+private fun compactionOwnerLabel(owner: String?): String = when (owner?.lowercase()) {
+    null -> "미확인"
+    "session" -> "이 세션"
+    "user", "global", "desk" -> "전역 사용자 설정"
+    "provider" -> "제공자 기본 정책"
+    else -> owner
 }

@@ -85,6 +85,30 @@ class HostFeatureRepositoriesTest {
     }
 
     @Test
+    fun contextUsageCarriesServerModelAndCompactionOwnerAndKeepsMissingValuesUnknown() = runTest {
+        MockWebServer().use { server ->
+            val hosts = FakeHostRepository()
+            val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = host
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
+            val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val repo = UsageRepositoryImpl(hosts, api, registry)
+            server.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"model":"model-a","usageStatus":"observed","usedTokens":41,"usedPercent":41,"compaction":{"owner":"user","source":"user_setting","autoCompactCount":0}}}"""))
+            server.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"model":" ","usageStatus":"unknown","compaction":{"owner":""}}}"""))
+            server.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"usageStatus":"unknown"}}"""))
+            val known = repo.sessionUsage(host, "bot:42").getOrThrow()
+            assertEquals("model-a", known.model)
+            assertEquals("user", known.compactionOwner)
+            repeat(2) {
+                val unknown = repo.sessionUsage(host, "bot:42").getOrThrow()
+                assertNull(unknown.model)
+                assertNull(unknown.compactionOwner)
+            }
+        }
+    }
+
+    @Test
     fun contextUsageRejectsChangedEndpointWithSameHostAndSessionIds() = runTest {
         MockWebServer().use { first ->
             MockWebServer().use { second ->
