@@ -201,8 +201,8 @@ export interface BotMemoryNoteApiRow {
 export type BotMemoryNoteProvenance = "owner" | "verified" | "bot_proposed" | "external";
 export type BotMemoryNoteStatus = "active" | "pending" | "quarantined" | "expired" | "unknown";
 
-function normalizeBotMemoryProvenance(provenance: string): BotMemoryNoteProvenance {
-  const normalized = provenance.trim().toLowerCase();
+function normalizeBotMemoryProvenance(provenance: unknown): BotMemoryNoteProvenance {
+  const normalized = (typeof provenance === "string" ? provenance : "").trim().toLowerCase();
   if (normalized === "owner") return "owner";
   if (normalized === "verified") return "verified";
   if (normalized === "bot_proposed" || normalized === "proposed") return "bot_proposed";
@@ -228,11 +228,11 @@ function isBotMemoryNoteExpired(
 }
 
 function normalizeBotMemoryStatus(
-  status: string,
+  status: unknown,
   expiresAt?: string | number | null,
   nowMs: number = Date.now(),
 ): BotMemoryNoteStatus {
-  const normalized = status.trim().toLowerCase();
+  const normalized = (typeof status === "string" ? status : "").trim().toLowerCase();
   if (normalized === "quarantined" || normalized === "rejected") return "quarantined";
   if (normalized === "pending" || normalized === "proposed") return "pending";
   if (normalized === "expired") return "expired";

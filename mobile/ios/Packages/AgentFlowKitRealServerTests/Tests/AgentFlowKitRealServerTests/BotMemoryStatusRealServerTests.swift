@@ -124,6 +124,14 @@ final class BotMemoryStatusRealServerTests: XCTestCase {
             )
 
             let client = LiveBotDashboardMemoryClient(api: AgentFlowAPIClient(), profileStore: profileStore)
+            let createdViaClient = try await client.createMemoryNote(
+                botId: botId,
+                input: BotMemoryCreateInput(title: "클라이언트 생성 기억", body: "봉투 언랩 검증")
+            )
+            XCTAssertEqual(createdViaClient.status, .active)
+            XCTAssertEqual(createdViaClient.provenance, .owner)
+            XCTAssertEqual(createdViaClient.title, "클라이언트 생성 기억")
+
             let notes = try await client.listMemoryNotes(botId: botId, includeInactive: true)
             let byId = Dictionary(uniqueKeysWithValues: notes.map { ($0.noteId, $0) })
 
@@ -137,6 +145,7 @@ final class BotMemoryStatusRealServerTests: XCTestCase {
             XCTAssertEqual(expiredActiveNote.status, .active)
             XCTAssertEqual(expiredActiveNote.effectiveStatus(), .expired)
             XCTAssertEqual(expiredActiveNote.effectiveStatus().labelKo, "만료됨")
+            XCTAssertTrue(expiredActiveNote.effectiveStatus().canForget)
 
             let pendingNote = try XCTUnwrap(byId["n-bot-pending"])
             XCTAssertEqual(pendingNote.status, .pending)
@@ -179,9 +188,28 @@ final class BotMemoryStatusRealServerTests: XCTestCase {
             XCTAssertFalse(viewModel.filteredMemoryNotes.contains { $0.noteId == "n-owner-expired" })
             XCTAssertTrue(viewModel.filteredMemoryNotes.contains { $0.noteId == "n-owner-active" })
             XCTAssertTrue(viewModel.filteredMemoryNotes.contains { $0.noteId == "n-bot-quarantined" })
-            XCTAssertEqual(viewModel.memoryGraphSummary.activeBotNoteCount, 2)
+            XCTAssertEqual(viewModel.memoryGraphSummary.activeBotNoteCount, 3)
             XCTAssertEqual(viewModel.memoryGraphSummary.quarantinedBotNoteCount, 1)
             XCTAssertEqual(viewModel.memoryGraphSummary.inactiveBotNoteCount, 1)
+
+            let approvedQuarantined = try await client.approveMemoryProposal(
+                botId: botId,
+                noteId: quarantinedNote.noteId,
+                input: BotMemoryApproveInput(
+                    expectedRev: quarantinedNote.rev,
+                    expectedBodySha256: quarantinedNote.bodySha256
+                )
+            )
+            XCTAssertEqual(approvedQuarantined.status, .active)
+            XCTAssertEqual(approvedQuarantined.provenance, .verified)
+
+            try await client.forgetMemoryNote(
+                botId: botId,
+                noteId: expiredActiveNote.noteId,
+                expectedRev: expiredActiveNote.rev
+            )
+            let afterForget = try await client.listMemoryNotes(botId: botId, includeInactive: true)
+            XCTAssertFalse(afterForget.contains { $0.noteId == expiredActiveNote.noteId })
         } catch {
             caughtError = error
         }

@@ -61,6 +61,14 @@ final class BotMemoryStatusAndProvenanceTests: XCTestCase {
         XCTAssertEqual(notes[5].status, .unknown)
         XCTAssertEqual(notes[5].status.labelKo, "알 수 없음")
         XCTAssertTrue(notes[5].status.isInactive)
+        XCTAssertTrue(notes[0].status.canForget)
+        XCTAssertTrue(notes[1].status.canForget)
+        XCTAssertTrue(notes[2].status.canForget)
+        XCTAssertTrue(notes[3].status.canForget)
+        XCTAssertTrue(notes[4].status.canForget)
+        XCTAssertTrue(notes[5].status.canForget)
+        XCTAssertFalse(BotMemoryNoteStatus.forgotten.canForget)
+        XCTAssertFalse(BotMemoryNoteStatus.revoked.canForget)
     }
 
     func testActiveNotePastExpiresAtResolvesToExpiredInEffectiveStatusGraphAndFilter() {

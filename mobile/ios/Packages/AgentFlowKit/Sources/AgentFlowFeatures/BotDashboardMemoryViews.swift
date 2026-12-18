@@ -2314,7 +2314,7 @@ public struct BotDetailWorkspaceSheet: View {
                     .font(AgentFlowFont.monoXxs)
                     .foregroundStyle(palette.fg3)
             }
-            if !effectiveStatus.isInactive {
+            if effectiveStatus.canApprove || effectiveStatus.canForget {
                 AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
                     if effectiveStatus.canApprove {
                         Button("소유자 승인") {
@@ -2324,12 +2324,14 @@ public struct BotDetailWorkspaceSheet: View {
                         .disabled(!canMutate || viewModel.isMutating)
                         .accessibilityIdentifier("bot-memory-approve-\(note.noteId)")
                     }
-                    Button("기억 철회") {
-                        pendingConfirmation = .forgetMemory(note)
+                    if effectiveStatus.canForget {
+                        Button("기억 철회") {
+                            pendingConfirmation = .forgetMemory(note)
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .disabled(!canMutate || viewModel.isMutating)
+                        .accessibilityIdentifier("bot-memory-forget-\(note.noteId)")
                     }
-                    .buttonStyle(SurfaceSecondaryButtonStyle())
-                    .disabled(!canMutate || viewModel.isMutating)
-                    .accessibilityIdentifier("bot-memory-forget-\(note.noteId)")
                 }
             }
         }

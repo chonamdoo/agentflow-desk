@@ -1310,6 +1310,10 @@ public enum BotMemoryNoteStatus: String, CaseIterable, Codable, Sendable, Equata
         self == .pending || self == .proposed || self == .quarantined
     }
 
+    public var canForget: Bool {
+        self != .forgotten && self != .revoked
+    }
+
     public var isInactive: Bool {
         self == .forgotten || self == .expired || self == .revoked || self == .unknown
     }

@@ -248,6 +248,12 @@ describe("bots-api archived bot handling", () => {
               provenance: "external_feed",
               status: "mystery_state",
             },
+            {
+              noteId: "n-null-fields",
+              title: "Missing Fields",
+              provenance: null,
+              status: undefined,
+            },
           ],
         });
       }
@@ -277,6 +283,7 @@ describe("bots-api archived bot handling", () => {
       { noteId: "n-pending", provenance: "bot_proposed", status: "pending" },
       { noteId: "n-quarantined", provenance: "bot_proposed", status: "quarantined" },
       { noteId: "n-unknown", provenance: "external", status: "unknown" },
+      { noteId: "n-null-fields", provenance: "external", status: "unknown" },
     ]);
   });
 });
