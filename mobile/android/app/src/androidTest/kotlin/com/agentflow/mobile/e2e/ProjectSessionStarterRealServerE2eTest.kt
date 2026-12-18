@@ -12,6 +12,7 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -24,6 +25,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextClearance
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.test.platform.app.InstrumentationRegistry
@@ -32,6 +35,7 @@ import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.domain.starter.StarterIssuesDraftPolicy
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.serialization.json.Json
@@ -61,6 +65,14 @@ class ProjectSessionStarterRealServerE2eTest {
     private data class SessionLedgerSnapshot(
         val itemCount: Int,
         val status: String,
+        val projectId: String,
+    )
+
+    private data class LinkedIssue(
+        val number: String,
+        val repo: String,
+        val title: String,
+        val linkedSessionCount: String,
     )
 
     @Test
@@ -78,8 +90,12 @@ class ProjectSessionStarterRealServerE2eTest {
         require(baseUrl.isNotEmpty() && sessionId.isNotEmpty()) {
             "Missing required instrumentation arguments 'afdesk_base_url' and 'afdesk_session_id' for server-side zero-side-effects verification"
         }
+        require(seededIssueNumber.isNotEmpty()) {
+            "Missing instrumentation argument 'afdesk_issue_number' for an eligible linked open issue"
+        }
 
         val initialLedger = readSessionLedgerSnapshot(baseUrl, adminToken, sessionId)
+        val linkedIssue = readEligibleLinkedIssue(baseUrl, adminToken, initialLedger.projectId, seededIssueNumber)
         assertFalse(
             "Seeded starter session must not have an active turn before user interaction",
             ProjectSessionSummary.isActiveTurnStatus(initialLedger.status),
@@ -98,7 +114,7 @@ class ProjectSessionStarterRealServerE2eTest {
                 )
             }
         }
-        deadlineMs = SystemClock.elapsedRealtime() + 45_000L
+        deadlineMs = SystemClock.elapsedRealtime() + 75_000L
         val teardown = AutoCloseable {
             try {
                 composeRule.waitUntil("MainActivity DESTROYED", 15_000L) {
@@ -133,13 +149,42 @@ class ProjectSessionStarterRealServerE2eTest {
             scrollToTag("starter_guide_toggle")
             composeRule.onNodeWithTag("starter_guide_toggle").performClick()
 
-            if (seededIssueNumber.isNotEmpty()) {
-                scrollToTag("starter_issue_view_$seededIssueNumber")
-                composeRule.onNodeWithTag("starter_issue_view_$seededIssueNumber").assertIsEnabled().performClick()
-                composeRule.waitUntil("Starter issue detail sheet visible", remainingMs()) {
-                    runCatching { composeRule.onNodeWithTag("starter_issue_detail_sheet").isDisplayed() }.getOrDefault(false)
-                }
+            openIssueDetailAndVerifyMetadata(linkedIssue)
+            if (mode == "readonly") {
+                composeRule.onNodeWithTag("starter_detail_fill_draft").performScrollTo().assertIsNotEnabled()
                 composeRule.onNodeWithTag("starter_detail_close").performScrollTo().performClick()
+                waitForTagAbsent("starter_issue_detail_sheet")
+                scrollToTag("starter_issue_draft_${linkedIssue.number}")
+                composeRule.onNodeWithTag("starter_issue_draft_${linkedIssue.number}").assertIsNotEnabled()
+            } else {
+                composeRule.onNodeWithTag("starter_detail_close").performScrollTo().performClick()
+                waitForTagAbsent("starter_issue_detail_sheet")
+                waitForTagAbsent("starter_selected_issue_banner")
+                assertEquals("Closing the detail must leave the draft empty", "", composerText())
+
+                openIssueDetailAndVerifyMetadata(linkedIssue)
+                composeRule.onNodeWithTag("starter_detail_fill_draft").performScrollTo().assertIsEnabled().performClick()
+                waitForTagAbsent("starter_issue_detail_sheet")
+                val issueDraft = "#${linkedIssue.number} "
+                waitForComposerText(issueDraft)
+                composeRule.onNodeWithTag("starter_selected_issue_banner").assertIsDisplayed()
+
+                val editedSuffix = "원인과 재현 조건을 정리해 줘"
+                composeRule.onNodeWithTag("composer-input").performTextInput(editedSuffix)
+                waitForComposerText(issueDraft + editedSuffix)
+                composeRule.onNodeWithTag("starter_selected_issue_banner").assertIsDisplayed()
+                waitForTagAbsent("starter_issue_draft_${linkedIssue.number}")
+                waitForTagAbsent("starter_example_run_project")
+                assertEquals(
+                    "Filling and editing an issue draft must not mutate the server session",
+                    initialLedger,
+                    readSessionLedgerSnapshot(baseUrl, adminToken, sessionId),
+                )
+                assertEquals(issueDraft + editedSuffix, composerText())
+
+                composeRule.onNodeWithTag("composer-input").performTextClearance()
+                waitForComposerText("")
+                waitForTagAbsent("starter_selected_issue_banner")
             }
 
             if (mode == "readonly") {
@@ -174,10 +219,48 @@ class ProjectSessionStarterRealServerE2eTest {
                 ProjectSessionSummary.isActiveTurnStatus(afterLedger.status),
             )
         }
-        assertTrue("Starter journey exceeded 45s", SystemClock.elapsedRealtime() <= deadlineMs)
+        assertTrue("Starter journey exceeded 75s", SystemClock.elapsedRealtime() <= deadlineMs)
     }
 
     private fun remainingMs() = (deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+
+    private fun openIssueDetailAndVerifyMetadata(issue: LinkedIssue) {
+        val viewTag = "starter_issue_view_${issue.number}"
+        composeRule.waitUntil("Linked issue card visible: ${issue.number}", remainingMs()) {
+            scrollToTag(viewTag)
+            runCatching { composeRule.onNodeWithTag(viewTag).isDisplayed() }.getOrDefault(false)
+        }
+        composeRule.onNodeWithTag(viewTag).assertIsEnabled().performClick()
+        composeRule.waitUntil("Starter issue detail sheet visible", remainingMs()) {
+            runCatching { composeRule.onNodeWithTag("starter_issue_detail_sheet").isDisplayed() }.getOrDefault(false)
+        }
+        val inSheet = hasAnyAncestor(hasTestTag("starter_issue_detail_sheet"))
+        listOf(
+            "#${issue.number}",
+            issue.repo,
+            StarterIssuesDraftPolicy.sanitizePlainTitle(issue.title),
+            "${issue.linkedSessionCount}건",
+        ).forEach { value ->
+            composeRule.onNode(hasText(value) and inSheet).performScrollTo().assertIsDisplayed()
+        }
+    }
+
+    private fun composerText(): String = composeRule.onNodeWithTag("composer-input")
+        .fetchSemanticsNode()
+        .config[SemanticsProperties.EditableText]
+        .text
+
+    private fun waitForComposerText(expected: String) {
+        composeRule.waitUntil("Composer text: $expected", remainingMs()) {
+            runCatching { composerText() == expected }.getOrDefault(false)
+        }
+    }
+
+    private fun waitForTagAbsent(tag: String) {
+        composeRule.waitUntil("Absent: $tag", remainingMs()) {
+            composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isEmpty()
+        }
+    }
 
     private fun disengageChatAutoFollow() {
         runCatching { screenList.performTouchInput { swipeDown() } }
@@ -264,8 +347,32 @@ class ProjectSessionStarterRealServerE2eTest {
         }
     }
 
-    private fun readSessionLedgerSnapshot(baseUrl: String, token: String, sessionId: String): SessionLedgerSnapshot {
-        val conn = (URL("$baseUrl/api/sessions/$sessionId").openConnection() as HttpURLConnection).apply {
+    private fun readEligibleLinkedIssue(
+        baseUrl: String,
+        token: String,
+        projectId: String,
+        number: String,
+    ): LinkedIssue {
+        val root = getJson(baseUrl, token, "/api/projects/$projectId/starter-issues?limit=3")
+        assertEquals("Starter issues must be fresh and linked", "ok", root.requiredText("status"))
+        val items = root["items"] as? JsonArray ?: error("Missing 'items' array in starter-issues response")
+        val item = items.map { it.jsonObject }.singleOrNull { it.requiredText("number") == number }
+            ?: error("Issue #$number is not an eligible linked issue on the isolated server")
+        assertEquals("Eligible issue must be open", "open", item.requiredText("state"))
+        return LinkedIssue(
+            number = number,
+            repo = item.requiredText("repo"),
+            title = item.requiredText("title"),
+            linkedSessionCount = item.requiredText("linkedSessionCount"),
+        )
+    }
+
+    private fun JsonObject.requiredText(key: String): String =
+        this[key]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: error("Missing '$key' in server response")
+
+    private fun getJson(baseUrl: String, token: String, path: String): JsonObject {
+        val conn = (URL("$baseUrl$path").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 5_000
             readTimeout = 5_000
@@ -277,15 +384,20 @@ class ProjectSessionStarterRealServerE2eTest {
         val stream = if (code in 200..299) conn.inputStream else conn.errorStream
         val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
         conn.disconnect()
-        assertEquals("GET /api/sessions/$sessionId failed", 200, code)
-        val root = json.parseToJsonElement(body).jsonObject
+        assertEquals("GET $path failed", 200, code)
+        return json.parseToJsonElement(body).jsonObject
+    }
+
+    private fun readSessionLedgerSnapshot(baseUrl: String, token: String, sessionId: String): SessionLedgerSnapshot {
+        val root = getJson(baseUrl, token, "/api/sessions/$sessionId")
         val items = root["items"] as? JsonArray
             ?: error("Missing 'items' array in GET /api/sessions/$sessionId response")
         val sessionObj = root["session"] as? JsonObject
             ?: error("Missing 'session' object in GET /api/sessions/$sessionId response")
-        val status = sessionObj["status"]?.jsonPrimitive?.contentOrNull?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: error("Missing 'session.status' in GET /api/sessions/$sessionId response")
-        return SessionLedgerSnapshot(itemCount = items.size, status = status)
+        return SessionLedgerSnapshot(
+            itemCount = items.size,
+            status = sessionObj.requiredText("status"),
+            projectId = sessionObj.requiredText("projectId"),
+        )
     }
 }
