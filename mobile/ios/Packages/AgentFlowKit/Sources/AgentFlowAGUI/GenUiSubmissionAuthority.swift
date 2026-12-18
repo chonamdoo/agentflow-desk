@@ -126,7 +126,7 @@ public final class GenUiSubmissionAuthority {
             holdThread(thread)
             return state
         case .valid(let botId) where botId != thread.botId:
-            return AgUiStateReducer.apply(event, to: state)
+            return state
         case .valid, .missing:
             break
         }

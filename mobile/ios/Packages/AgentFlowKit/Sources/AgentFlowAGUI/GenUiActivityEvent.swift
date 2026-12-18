@@ -30,7 +30,9 @@ enum GenUiOwner: Sendable, Equatable, Hashable {
             return .unreadable
         case .valid(let outerId):
             let distinct = Set(content.compactMap { $0 })
-            return distinct.contains { $0 != outerId } ? .conflict : .valid(outerId)
+            if distinct.contains(where: { $0 != outerId }) { return .conflict }
+            if !distinct.isEmpty && content.contains(where: { $0 == nil }) { return .unreadable }
+            return .valid(outerId)
         case .missing:
             let distinct = Set(content.compactMap { $0 })
             if distinct.count > 1 { return .conflict }

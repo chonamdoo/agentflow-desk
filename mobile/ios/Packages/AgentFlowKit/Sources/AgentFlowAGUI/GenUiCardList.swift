@@ -29,8 +29,9 @@ public struct GenUiCardList: Sendable, Equatable {
             guard let content = entry.objectValue,
                   let owner = content["botId"]?.stringValue, owner.utf8.elementsEqual(botId.utf8),
                   let blockId = A2UiIdentity(content["blockId"]).value, content["blockId"] == .string(blockId),
-                  blockIds.insert(blockId).inserted else { return nil }
-            if let card = Self.card(blockId: blockId, content: content) { cards.append(card) }
+                  blockIds.insert(blockId).inserted,
+                  let card = Self.card(blockId: blockId, content: content) else { return nil }
+            cards.append(card)
         }
         self.botId = botId
         self.cards = cards
