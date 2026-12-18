@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.agui
 
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
@@ -201,10 +202,9 @@ sealed interface AgUiEvent {
     data class GenUiRejected(
         val messageId: String,
         val activityType: String,
-        val botId: String?,
+        val owner: A2UiRawJson.GenUiOwner,
         val isTrustedSnapshot: Boolean,
         override val timestamp: Long,
-        val contentBotIds: Set<String?> = emptySet(),
     ) : AgUiEvent
 
     @Immutable

@@ -592,15 +592,19 @@ object AgUiStateReducer {
 
     private fun reduceGenUiRejected(state: AgUiStreamState, event: AgUiEvent.GenUiRejected): AgUiStreamState {
         val existing = state.activities[event.messageId]
-        val claimedBotIds = setOfNotNull(existing?.botId, event.botId) + event.contentBotIds.filterNotNull()
-        val hidesOwner = existing?.botId != null && event.botId == null && null in event.contentBotIds
-        val isIgnored = crossesGenUiBoundary(existing, event.activityType) ||
-            claimedBotIds.size > 1 ||
-            hidesOwner ||
-            existing?.rejection != null ||
-            (existing == null && !event.isTrustedSnapshot)
-        if (isIgnored) return state.copy(lastEventTimestamp = event.timestamp)
-        val closed = rejectedActivity(existing, event.messageId, event.activityType, claimedBotIds.singleOrNull(), event.timestamp, payload = null)
+        if (crossesGenUiBoundary(existing, event.activityType) || existing?.rejection != null) {
+            return state.copy(lastEventTimestamp = event.timestamp)
+        }
+        val matchesOwner = when (val owner = event.owner) {
+            A2UiRawJson.GenUiOwner.Conflict -> false
+            A2UiRawJson.GenUiOwner.Unreadable -> existing?.botId == null
+            A2UiRawJson.GenUiOwner.Missing -> true
+            is A2UiRawJson.GenUiOwner.Valid -> existing?.botId == null || existing.botId == owner.botId
+        }
+        if (!matchesOwner || (existing == null && !event.isTrustedSnapshot)) {
+            return state.copy(lastEventTimestamp = event.timestamp)
+        }
+        val closed = rejectedActivity(existing, event.messageId, event.activityType, event.owner.botIdOrNull(), event.timestamp, payload = null)
         return withGenUiActivity(state, closed)
     }
 

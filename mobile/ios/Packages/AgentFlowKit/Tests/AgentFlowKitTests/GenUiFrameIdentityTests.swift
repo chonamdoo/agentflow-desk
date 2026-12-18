@@ -220,19 +220,69 @@ final class GenUiFrameIdentityTests: XCTestCase {
     func testEncodedEventsKeepAnUnreadableOwner() throws {
         let complete = [
             frame(content: #""botId":null,"# + choice), frame(content: #""botId":17,"note":01"#),
-            frame(content: #""botId":null,"messages":[]"#)
+            frame(content: #""botId":null,"messages":[]"#),
+            frame(content: #""botId":"bot-a","botId":null"#),
+            frame(content: #""botId":null,"botId":"bot-a""#),
+            frame(content: #""botId":"bot-a","botId":null,"# + choice)
         ]
         let owned = try openCard(ownedByA)
+        let ownedB = try openCard(#""botId":"bot-b","#)
         let unowned = try openCard()
-        for raw in damaged("", #""botId":null"#) + damaged("", #""botId":17"#) + complete {
+        let mixedSamples = unreadableOwners.flatMap { damaged("", $0) } + complete
+        for raw in mixedSamples {
             let event = try decode(raw)
             let data = try JSONEncoder().encode(event)
             XCTAssertEqual(try JSONDecoder().decode(AgUiEvent.self, from: data), event, raw)
             let restored = String(decoding: data, as: UTF8.self)
             XCTAssertEqual(try decode(restored), event, raw)
-            for state in [AgUiSessionState(), owned, unowned] {
-                XCTAssertEqual(try play(restored, from: state).activities, try play(raw, from: state).activities, raw)
+            for state in [AgUiSessionState(), owned, ownedB, unowned] {
+                let direct = try play(raw, from: state)
+                let roundTripped = try play(restored, from: state)
+                XCTAssertEqual(roundTripped.activities, direct.activities, raw)
             }
+        }
+        let mixedSnapshot = #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"botId":"bot-a","botId":null},"timestamp":1}"#
+        let validBotB = frame(#""botId":"bot-b","#, content: choice, tail: #","timestamp":3"#)
+        let directEvent = try decode(mixedSnapshot)
+        let roundTrippedRaw = String(decoding: try JSONEncoder().encode(directEvent), as: UTF8.self)
+        for sample in [mixedSnapshot, roundTrippedRaw] {
+            let marker = try play(sample)
+            try assertClosed(marker, sample)
+            XCTAssertNil(try onlyCard(marker, sample).item.boundBotId, sample)
+            let openedB = try play(validBotB, from: marker)
+            try assertOpen(openedB, sample)
+            XCTAssertEqual(try onlyCard(openedB, sample).item.boundBotId, "bot-b", sample)
+        }
+        assertUntrusted(#"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","botId":"bot-a","messageId":"genui:saved","content":{"botId":"bot-b","botId":null},"timestamp":1}"#)
+    }
+
+    func testTruncatedKeysAndNestedObjectsPreserveStructureContext() throws {
+        let owned = try openCard(ownedByA)
+        let truncatedKeys = [
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"botId""#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"messageId""#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"bot\u0049d""#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":"abc,"botId""#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 "botId""#
+        ]
+        for raw in truncatedKeys {
+            assertUntrusted(raw)
+        }
+        let truncatedContentOwner = #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"title":"hi","botId""#
+        try assertIgnored(truncatedContentOwner, by: owned)
+        try assertClosed(play(truncatedContentOwner, from: openCard()), truncatedContentOwner)
+        let nestedTruncations = [
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"meta":{"messageId":"genui:other"}}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"meta":{"messageId":"genui:other"}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"meta":{"botId":"bot-b"}}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"title":"botId""#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":["botId""#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":{"a":1],"title":"say \"botId\": x"}"#
+        ]
+        for raw in nestedTruncations {
+            XCTAssertTrue(try play(raw).activities.isEmpty, raw)
+            try assertClosed(play(raw, from: owned), raw)
+            try assertClosed(play(raw, from: openCard()), raw)
         }
     }
 

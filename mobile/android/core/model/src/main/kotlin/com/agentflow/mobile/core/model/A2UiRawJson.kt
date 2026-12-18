@@ -38,6 +38,18 @@ object A2UiRawJson {
 
     enum class GenUiEnvelope { VALID, INVALID_PAYLOAD, MALFORMED }
 
+    sealed interface GenUiOwner {
+        data object Missing : GenUiOwner
+
+        data class Valid(val botId: String) : GenUiOwner
+
+        data object Unreadable : GenUiOwner
+
+        data object Conflict : GenUiOwner
+
+        fun botIdOrNull(): String? = (this as? Valid)?.botId
+    }
+
     sealed interface GenUiFrame {
         data object Ordinary : GenUiFrame
 
@@ -51,7 +63,20 @@ object A2UiRawJson {
             val isFullSnapshot: Boolean,
             val envelope: GenUiEnvelope,
             val contentBotIds: Set<String?>,
-        ) : GenUiFrame
+        ) : GenUiFrame {
+            fun resolveOwner(streamBotId: String? = null): GenUiOwner =
+                resolveOwner(botId ?: streamBotId, contentBotIds)
+        }
+    }
+
+    fun resolveOwner(outerBotId: String?, contentBotIds: Collection<String?>): GenUiOwner {
+        val distinct = contentBotIds.filterNotNull().toSet()
+        if (outerBotId != null) {
+            return if (distinct.any { it != outerBotId }) GenUiOwner.Conflict else GenUiOwner.Valid(outerBotId)
+        }
+        if (distinct.size > 1) return GenUiOwner.Conflict
+        if (contentBotIds.any { it == null }) return GenUiOwner.Unreadable
+        return distinct.singleOrNull()?.let(GenUiOwner::Valid) ?: GenUiOwner.Missing
     }
 
     private class Field(
@@ -201,8 +226,8 @@ object A2UiRawJson {
             timestamp = timestamp,
             isFullSnapshot = isSnapshot && replaces.all { it.text == "true" },
             envelope = when {
-                isTyped && passes { Scanner(raw).frame() } -> GenUiEnvelope.VALID
-                isTyped && passes { Scanner(raw).frame(payloadKey) } -> GenUiEnvelope.INVALID_PAYLOAD
+                scanner.isFinished() && isTyped && passes { Scanner(raw).frame() } -> GenUiEnvelope.VALID
+                scanner.isFinished() && isTyped && passes { Scanner(raw).frame(payloadKey) } -> GenUiEnvelope.INVALID_PAYLOAD
                 else -> GenUiEnvelope.MALFORMED
             },
             contentBotIds = fields.getValue("content").flatMapTo(linkedSetOf<String?>()) { contentBotIds(raw, it) },
@@ -273,7 +298,6 @@ object A2UiRawJson {
         private var nodes = 0
         private var hasEnvelope = false
         private var closed = false
-        private var mark = 0
         private val found = mutableListOf<BlockRange>()
 
         fun document() {
@@ -343,64 +367,406 @@ object A2UiRawJson {
             return kept
         }
 
+        private val slotFirst = 0
+        private val slotNext = 1
+        private val slotColon = 2
+        private val slotValue = 3
+        private val slotAfter = 4
+        private val arrayFlag = 0x10
+
+        private fun isSpaceChar(char: Char): Boolean = char in " \t\r\n"
+
+        private fun skipStringToken(): Int {
+            if (pos >= text.length || text[pos] != '"') return -1
+            pos += 1
+            while (pos < text.length) {
+                val char = text[pos]
+                pos += 1
+                if (char == '"') return pos - 1
+                if (char == '\\') {
+                    if (pos >= text.length) return -1
+                    pos += 1
+                }
+            }
+            return -1
+        }
+
+        private fun decodeKeyToken(start: Int, end: Int): String? {
+            val sub = Scanner(text.substring(start, end))
+            return try {
+                val decoded = sub.string(strict = false, keep = true)
+                decoded.takeIf { sub.pos == end - start }
+            } catch (malformed: Malformed) {
+                null
+            }
+        }
+
+        private fun hasColonOrEndAhead(from: Int): Boolean {
+            var cursor = from
+            while (cursor < text.length && isSpaceChar(text[cursor])) cursor += 1
+            return cursor >= text.length || text[cursor] == ':'
+        }
+
+        private fun isEscapedQuote(at: Int, bound: Int): Boolean {
+            var slashes = 0
+            var cursor = at - 1
+            while (cursor >= bound && text[cursor] == '\\') {
+                slashes += 1
+                cursor -= 1
+            }
+            return (slashes and 1) == 1
+        }
+
+        private fun recordField(
+            read: Map<String, MutableList<Field>>,
+            key: String?,
+            start: Int,
+            end: Int,
+            isStringToken: Boolean,
+            isReadableToken: Boolean,
+        ) {
+            val values = key?.let { read[it] } ?: return
+            if (start >= end) {
+                values.add(Field(start, end))
+                return
+            }
+            if (isStringToken) {
+                val decoded = try {
+                    val content = Scanner(text, start).string(strict = false, keep = true)
+                    val isStrict = isReadableToken && passes { Scanner(text, start).string(strict = true, keep = false) }
+                    Field(content, isString = isStrict, isReadable = isStrict, start = start, end = end)
+                } catch (malformed: Malformed) {
+                    Field(start, end)
+                }
+                values.add(decoded)
+            } else if (text[start] in "{[") {
+                values.add(Field(start, end))
+            } else {
+                values.add(Field(text.substring(start, end), isString = false, isReadable = isReadableToken, start = start, end = end))
+            }
+        }
+
         fun fields(
             keys: Set<String>,
             strayKeys: Set<String>,
             keepsStrayValues: Boolean = false,
         ): Map<String, List<Field>> {
             val read = keys.associateWith { mutableListOf<Field>() }
-            var lastKey = ""
-            var valueStart = 0
-            var valueEnd = -1
-            try {
-                space()
-                members(strict = false, skipsBadKeys = true) { key ->
-                    mark = pos
-                    lastKey = key
-                    valueStart = pos
-                    valueEnd = -1
-                    val values = read[key]
-                    if (values == null) {
-                        skipValue()
-                    } else {
-                        values.add(Field(pos, text.length))
-                        values[values.lastIndex] = field()
-                    }
-                    valueEnd = pos
-                    if (text[valueStart] in "{[") mark = pos
-                }
-                mark = pos
-                space()
-                closed = true
-            } catch (malformed: Malformed) {
-                closed = false
+            closed = false
+            space()
+            if (!take('{')) return read
+            var stack = ByteArray(16)
+            var depth = 1
+            stack[0] = slotFirst.toByte()
+            var isComplete = true
+            var hasDepth1Error = false
+            var hasPendingKey = false
+            var pendingKeyName: String? = null
+            var hasOpenValue = false
+            var openValueKey: String? = null
+            var openValueStart = 0
+            var lastQuotePos = -1
+            var lastStringEnd = -1
+            var tailStart = -1
+
+            fun push(state: Int) {
+                if (depth == stack.size) stack = stack.copyOf(stack.size * 2)
+                stack[depth] = state.toByte()
+                depth += 1
             }
-            if (!closed && pos == text.length && mark == valueEnd) mark = valueStart
-            if (valueEnd < 0) valueEnd = pos
-            var at = text.indexOf('"', mark)
-            while (at >= 0) {
-                val stray = strayField(at, strayKeys, keepsStrayValues)
-                val isInsideContent = !keepsStrayValues && lastKey == "content" && stray?.first == "botId" && at < valueEnd
-                if (stray != null && !isInsideContent) read[stray.first]?.add(stray.second)
-                at = text.indexOf('"', at + 1)
+
+            fun flushPending(at: Int) {
+                if (!hasPendingKey) return
+                recordField(read, pendingKeyName, at, at, isStringToken = false, isReadableToken = false)
+                hasPendingKey = false
+                pendingKeyName = null
+            }
+
+            fun flushOpen() {
+                if (!hasOpenValue) return
+                recordField(read, openValueKey, openValueStart, text.length, isStringToken = false, isReadableToken = false)
+                hasOpenValue = false
+                openValueKey = null
+            }
+
+            while (depth > 0) {
+                val top = stack[depth - 1].toInt()
+                val isArray = (top and arrayFlag) != 0
+                val slot = top and 0x0F
+                space()
+                if (pos >= text.length) {
+                    isComplete = false
+                    flushPending(text.length)
+                    flushOpen()
+                    break
+                }
+                val char = text[pos]
+
+                if (!isArray && (slot == slotFirst || slot == slotNext)) {
+                    if (slot == slotFirst && char == '}') {
+                        pos += 1
+                        lastStringEnd = -1
+                        depth -= 1
+                        if (depth == 1 && hasOpenValue) {
+                            recordField(read, openValueKey, openValueStart, pos, isStringToken = false, isReadableToken = true)
+                            hasOpenValue = false
+                            openValueKey = null
+                        }
+                        continue
+                    }
+                    if (char == '"') {
+                        val keyStart = pos
+                        val quotePos = skipStringToken()
+                        if (quotePos < 0) {
+                            isComplete = false
+                            flushOpen()
+                            break
+                        }
+                        val keyName = if (depth == 1) decodeKeyToken(keyStart, pos) else null
+                        lastQuotePos = quotePos
+                        lastStringEnd = pos
+                        stack[depth - 1] = slotColon.toByte()
+                        if (depth == 1) {
+                            hasPendingKey = true
+                            pendingKeyName = keyName
+                        }
+                        continue
+                    }
+                    if (depth == 1 && char == '}') {
+                        isComplete = false
+                        pos += 1
+                        depth -= 1
+                        continue
+                    }
+                    isComplete = false
+                    flushOpen()
+                    tailStart = pos
+                    break
+                }
+
+                if (!isArray && slot == slotColon) {
+                    if (char == ':') {
+                        pos += 1
+                        lastStringEnd = -1
+                        stack[depth - 1] = slotValue.toByte()
+                        continue
+                    }
+                    isComplete = false
+                    val errStart = if (lastStringEnd == pos) lastQuotePos else pos
+                    flushPending(pos)
+                    flushOpen()
+                    tailStart = errStart
+                    break
+                }
+
+                if ((isArray && (slot == slotFirst || slot == slotNext)) || (!isArray && slot == slotValue)) {
+                    if (isArray && slot == slotFirst && char == ']') {
+                        pos += 1
+                        lastStringEnd = -1
+                        depth -= 1
+                        if (depth == 1 && hasOpenValue) {
+                            recordField(read, openValueKey, openValueStart, pos, isStringToken = false, isReadableToken = true)
+                            hasOpenValue = false
+                            openValueKey = null
+                        }
+                        continue
+                    }
+                    val valStart = pos
+                    when (char) {
+                        '{' -> {
+                            pos += 1
+                            lastStringEnd = -1
+                            stack[depth - 1] = ((if (isArray) arrayFlag else 0) or slotAfter).toByte()
+                            if (depth == 1) {
+                                hasOpenValue = true
+                                openValueKey = pendingKeyName
+                                openValueStart = valStart
+                                hasPendingKey = false
+                                pendingKeyName = null
+                            }
+                            push(slotFirst)
+                        }
+                        '[' -> {
+                            pos += 1
+                            lastStringEnd = -1
+                            stack[depth - 1] = ((if (isArray) arrayFlag else 0) or slotAfter).toByte()
+                            if (depth == 1) {
+                                hasOpenValue = true
+                                openValueKey = pendingKeyName
+                                openValueStart = valStart
+                                hasPendingKey = false
+                                pendingKeyName = null
+                            }
+                            push(arrayFlag or slotFirst)
+                        }
+                        '"' -> {
+                            val quotePos = skipStringToken()
+                            if (quotePos < 0) {
+                                isComplete = false
+                                if (depth == 1 && hasPendingKey) {
+                                    recordField(read, pendingKeyName, valStart, text.length, isStringToken = false, isReadableToken = false)
+                                    hasPendingKey = false
+                                    pendingKeyName = null
+                                }
+                                flushOpen()
+                                tailStart = text.length
+                            } else {
+                                lastQuotePos = quotePos
+                                lastStringEnd = pos
+                                if (depth == 1) {
+                                    recordField(read, pendingKeyName, valStart, pos, isStringToken = true, isReadableToken = keepsStrayValues || !hasDepth1Error)
+                                    hasPendingKey = false
+                                    pendingKeyName = null
+                                }
+                                stack[depth - 1] = ((if (isArray) arrayFlag else 0) or slotAfter).toByte()
+                            }
+                        }
+                        ',', '}', ']', ':' -> {
+                            isComplete = false
+                            if (depth == 1 && (char == ',' || char == '}')) {
+                                hasDepth1Error = true
+                                flushPending(valStart)
+                                stack[0] = slotAfter.toByte()
+                            } else if (isArray && slot == slotNext && (char == ',' || char == ']')) {
+                                stack[depth - 1] = (arrayFlag or slotAfter).toByte()
+                            } else {
+                                flushPending(valStart)
+                                flushOpen()
+                                tailStart = pos
+                            }
+                        }
+                        else -> {
+                            lastStringEnd = -1
+                            while (pos < text.length && text[pos] > ' ' && text[pos] !in ",:{}[]\"\\") pos += 1
+                            if (pos == valStart) {
+                                if (depth == 1) {
+                                    isComplete = false
+                                    hasDepth1Error = true
+                                    flushPending(valStart)
+                                    while (pos < text.length && !isSpaceChar(text[pos]) && text[pos] !in ",{}[]\"") pos += 1
+                                    stack[0] = slotAfter.toByte()
+                                } else {
+                                    isComplete = false
+                                    flushOpen()
+                                    tailStart = pos
+                                }
+                            } else {
+                                if (depth == 1) {
+                                    recordField(read, pendingKeyName, valStart, pos, isStringToken = false, isReadableToken = keepsStrayValues || !hasDepth1Error)
+                                    hasPendingKey = false
+                                    pendingKeyName = null
+                                }
+                                stack[depth - 1] = ((if (isArray) arrayFlag else 0) or slotAfter).toByte()
+                            }
+                        }
+                    }
+                    if (tailStart >= 0) break
+                    continue
+                }
+
+                if (char == ',') {
+                    pos += 1
+                    lastStringEnd = -1
+                    stack[depth - 1] = ((if (isArray) arrayFlag else 0) or slotNext).toByte()
+                    continue
+                }
+                if ((!isArray && char == '}') || (isArray && char == ']')) {
+                    pos += 1
+                    lastStringEnd = -1
+                    depth -= 1
+                    if (depth == 1 && hasOpenValue) {
+                        recordField(read, openValueKey, openValueStart, pos, isStringToken = false, isReadableToken = true)
+                        hasOpenValue = false
+                        openValueKey = null
+                    }
+                    continue
+                }
+                if (lastStringEnd == pos) {
+                    isComplete = false
+                    flushOpen()
+                    tailStart = lastQuotePos
+                    break
+                }
+                if (char in "{}[]") {
+                    isComplete = false
+                    flushOpen()
+                    tailStart = pos
+                    break
+                }
+                if (depth == 1) {
+                    isComplete = false
+                    hasDepth1Error = true
+                }
+                if (char == '"') {
+                    val probe = Scanner(text, pos)
+                    if (!isArray && probe.skipStringToken() >= 0 && hasColonOrEndAhead(probe.pos)) {
+                        stack[depth - 1] = slotNext.toByte()
+                        continue
+                    }
+                    val quotePos = skipStringToken()
+                    if (quotePos < 0) {
+                        isComplete = false
+                        flushOpen()
+                        break
+                    }
+                    lastQuotePos = quotePos
+                    lastStringEnd = pos
+                    continue
+                }
+                lastStringEnd = -1
+                while (pos < text.length && !isSpaceChar(text[pos]) && text[pos] !in ",{}[]\"") pos += 1
+            }
+
+            if (tailStart < 0 && depth == 0) {
+                space()
+                if (pos < text.length) {
+                    isComplete = false
+                    tailStart = pos
+                }
+            }
+            closed = isComplete && depth == 0 && pos == text.length
+            if (tailStart >= 0 && tailStart < text.length) {
+                scanCorruptedTail(tailStart, strayKeys, keepsStrayValues, read)
             }
             return read
         }
 
-        private fun strayField(at: Int, keys: Set<String>, keepsValue: Boolean): Pair<String, Field>? {
-            val head = Scanner(text.substring(at, minOf(text.length, at + MAX_KEY_CHARS)))
-            val key = try {
-                head.string(strict = false, keep = true)
-            } catch (malformed: Malformed) {
-                return null
+        private fun scanCorruptedTail(
+            tailStart: Int,
+            keys: Set<String>,
+            keepsValues: Boolean,
+            read: Map<String, MutableList<Field>>,
+        ) {
+            var at = text.indexOf('"', tailStart)
+            while (at >= 0) {
+                if (isEscapedQuote(at, tailStart)) {
+                    at = text.indexOf('"', at + 1)
+                    continue
+                }
+                val head = Scanner(text.substring(at, minOf(text.length, at + MAX_KEY_CHARS)))
+                val key = try {
+                    head.string(strict = false, keep = true)
+                } catch (malformed: Malformed) {
+                    null
+                }
+                if (key != null && key in keys) {
+                    val rest = Scanner(text, at + head.pos)
+                    rest.space()
+                    if (rest.pos == text.length) {
+                        var back = at - 1
+                        while (back >= 0 && isSpaceChar(text[back])) back -= 1
+                        if (back < 0 || text[back] != ':') {
+                            read[key]?.add(Field(text.length, text.length))
+                        }
+                    } else if (text[rest.pos] !in ",]}") {
+                        val isColon = rest.take(':')
+                        rest.space()
+                        val value = if (keepsValues && isColon) strayValue(rest.pos) else Field(rest.pos, rest.pos)
+                        read[key]?.add(value)
+                    }
+                }
+                at = text.indexOf('"', at + 1)
             }
-            if (key !in keys) return null
-            val rest = Scanner(text, at + head.pos)
-            rest.space()
-            if (rest.pos == text.length || text[rest.pos] in ",]}") return null
-            rest.take(':')
-            rest.space()
-            return key to (if (keepsValue) strayValue(rest.pos) else Field(rest.pos, text.length))
         }
 
         private fun strayValue(start: Int): Field {
@@ -460,24 +826,12 @@ object A2UiRawJson {
             }
         }
 
-        private fun keyOrEmpty(): String {
-            val start = pos
-            return try {
-                string(strict = false, keep = true)
-            } catch (malformed: Malformed) {
-                pos = start
-                skipString()
-                ""
-            }
-        }
-
-        private inline fun members(strict: Boolean, skipsBadKeys: Boolean = false, visit: (String) -> Unit) {
+        private inline fun members(strict: Boolean, visit: (String) -> Unit) {
             expect('{')
             space()
             if (take('}')) return
             while (true) {
-                mark = pos
-                val key = if (skipsBadKeys) keyOrEmpty() else string(strict, keep = true)
+                val key = string(strict, keep = true)
                 space()
                 expect(':')
                 space()

@@ -336,7 +336,7 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
             if GenUiActivityMapper.isGenUi(activityType) {
                 self = .genUiActivity(GenUiActivityEvent(
                     messageId: messageId, activityType: activityType,
-                    botId: try Self.genUiBotId(in: container, content: content),
+                    owner: try Self.genUiOwner(in: container, content: content),
                     change: .snapshot(content: content, replace: replace),
                     timestamp: timestamp
                 ))
@@ -353,7 +353,7 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
             if GenUiActivityMapper.isGenUi(activityType) {
                 self = .genUiActivity(GenUiActivityEvent(
                     messageId: messageId, activityType: activityType,
-                    botId: try Self.genUiBotId(in: container, content: [:]),
+                    owner: try Self.genUiOwner(in: container, content: [:]),
                     change: .patch(patch),
                     timestamp: timestamp
                 ))
@@ -427,18 +427,29 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
         }
     }
 
-    private static func genUiBotId(
+    private static func genUiOwner(
         in container: KeyedDecodingContainer<CodingKeys>, content: [String: JsonValue]
-    ) throws -> String? {
-        let claimed = GenUiActivityMapper.exactBotId(content["botId"])
-        guard container.contains(.botId) else { return claimed }
-        let botId = try container.decode(String.self, forKey: .botId)
-        guard GenUiActivityMapper.exactBotId(.string(botId)) != nil, claimed == nil || claimed == botId else {
+    ) throws -> GenUiOwner {
+        let contentOwners: [String?] = content["botId"] == nil ? [] : [GenUiActivityMapper.exactBotId(content["botId"])]
+        let outer: GenUiOwner
+        if container.contains(.botId) {
+            let botId = try container.decode(String.self, forKey: .botId)
+            guard GenUiActivityMapper.exactBotId(.string(botId)) != nil else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .botId, in: container, debugDescription: "Untrusted bot identity"
+                )
+            }
+            outer = .valid(botId)
+        } else {
+            outer = .missing
+        }
+        let resolved = GenUiOwner.resolve(outer: outer, content: contentOwners)
+        guard resolved != .conflict else {
             throw DecodingError.dataCorruptedError(
                 forKey: .botId, in: container, debugDescription: "Untrusted bot identity"
             )
         }
-        return botId
+        return resolved
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -534,7 +545,7 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
             try container.encode(patch, forKey: .patch)
             try container.encode(timestamp, forKey: .timestamp)
         case .genUiActivity(let event):
-            try container.encodeIfPresent(event.hidesOwner ? nil : event.botId, forKey: .botId)
+            try container.encodeIfPresent(event.owner.botId, forKey: .botId)
             try event.wireEvent.encode(to: encoder)
         case .custom(let name, let value, let timestamp):
             try container.encode("CUSTOM", forKey: .type)

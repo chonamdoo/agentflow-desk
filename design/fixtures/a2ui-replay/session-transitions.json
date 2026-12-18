@@ -834,5 +834,62 @@
       "closed",
       "open"
     ]
+  },
+  {
+    "name": "truncated_identity_key_without_value_is_untrusted",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":1 2,\"botId\"",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":1 2,\"botId\"",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":1 2,\"messageId\"",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":1 2,\"title\":\"botId\"",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "unchanged",
+      "unchanged",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "truncated_after_nested_object_keeps_outer_identity",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"meta\":{\"messageId\":\"genui:other\"}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"meta\":{\"messageId\":\"genui:other\"}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"meta\":{\"messageId\":\"genui:other\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"meta\":{\"botId\":\"bot-b\"}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "mixed_valid_and_unreadable_content_owner_never_binds_empty_session",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"botId\":\"bot-a\",\"botId\":null},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"botId\":\"bot-b\",\"messageId\":\"genui:saved\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":3}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"botId\":\"bot-a\",\"botId\":null},\"timestamp\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"botId\":\"bot-b\",\"botId\":null},\"timestamp\":4}"
+    ],
+    "expected": [
+      "rejected",
+      "open",
+      "unchanged",
+      "unchanged"
+    ]
   }
 ]

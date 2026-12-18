@@ -742,4 +742,51 @@ class GenUiRawFrameTest {
         assertNotNull(AgUiEventParser.parse("""{"type":"CUSTOM","name":"x","name":"y","value":{"a":01},"timestamp":1}"""))
         assertThrows(AgUiParseException::class.java) { AgUiEventParser.parse("""{"type":"CUSTOM","name":""") }
     }
+
+    @Test
+    fun truncatedKeysNestedObjectsAndMixedOwnersPreserveContext() {
+        val fromA = open.from("\"bot-a\"")
+        val owned = reduce(fromA)
+        val truncatedKeys = listOf(
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"botId"""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"messageId"""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"bot\u0049d"""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":"abc,"botId"""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 "botId"""",
+        )
+        for (frame in truncatedKeys) assertNotDispatched(frame)
+
+        val truncatedContentOwner = """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"title":"hi","botId""""
+        assertEquals(owned.activities, reduce(fromA, truncatedContentOwner).activities)
+        assertClosed("gen_1", reduce(open, truncatedContentOwner))
+
+        val nestedTruncations = listOf(
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"meta":{"messageId":"genui:other"}}""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"meta":{"messageId":"genui:other"}""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"meta":{"botId":"bot-b"}}""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"title":"botId"""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":["botId"""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":{"a":1],"title":"say \"botId\": x"}""",
+        )
+        for (frame in nestedTruncations) {
+            assertTrue(frame, reduce(frame).activities.isEmpty())
+            assertClosed("gen_1", reduce(fromA, frame))
+            assertClosed("gen_1", reduce(open, frame))
+        }
+
+        val mixedSnapshot = """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"botId":"bot-a","botId":null},"timestamp":1}"""
+        val marker = reduce(mixedSnapshot)
+        assertClosed(null, marker)
+        assertEquals(null, activity(marker).botId)
+        val validBotB = open.from("\"bot-b\"")
+        val reopenedByB = AgUiStateReducer.reduce(marker, AgUiEventParser.parse(validBotB))
+        assertEquals(null, activity(reopenedByB).rejection)
+        assertEquals("bot-b", activity(reopenedByB).botId)
+        assertEquals(owned.activities, reduce(fromA, mixedSnapshot).activities)
+        assertClosed("gen_1", reduce(open, mixedSnapshot))
+
+        val conflictingMixed = """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","botId":"bot-a","messageId":"genui:saved","content":{"botId":"bot-b","botId":null},"timestamp":1}"""
+        assertTrue(reduce(conflictingMixed).activities.isEmpty())
+        assertEquals(owned.activities, reduce(fromA, conflictingMixed).activities)
+    }
 }

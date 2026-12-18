@@ -11,6 +11,35 @@ enum GenUiEnvelopeError: Error, Equatable {
     case unverifiedEnvelope
 }
 
+enum GenUiOwner: Sendable, Equatable, Hashable {
+    case missing
+    case valid(String)
+    case unreadable
+    case conflict
+
+    var botId: String? {
+        if case .valid(let id) = self { return id }
+        return nil
+    }
+
+    static func resolve(outer: GenUiOwner, content: [String?]) -> GenUiOwner {
+        switch outer {
+        case .conflict:
+            return .conflict
+        case .unreadable:
+            return .unreadable
+        case .valid(let outerId):
+            let distinct = Set(content.compactMap { $0 })
+            return distinct.contains { $0 != outerId } ? .conflict : .valid(outerId)
+        case .missing:
+            let distinct = Set(content.compactMap { $0 })
+            if distinct.count > 1 { return .conflict }
+            if content.contains(where: { $0 == nil }) { return .unreadable }
+            return distinct.first.map(GenUiOwner.valid) ?? .missing
+        }
+    }
+}
+
 public struct GenUiActivityEvent: Sendable, Hashable {
     enum Change: Sendable, Hashable {
         case snapshot(content: [String: JsonValue], replace: Bool)
@@ -40,48 +69,46 @@ public struct GenUiActivityEvent: Sendable, Hashable {
 
     let messageId: String
     let activityType: String
-    let botId: String?
-    let hidesOwner: Bool
+    let owner: GenUiOwner
     let change: Change
     let timestamp: Int64
 
     init(
         messageId: String,
         activityType: String = GenUiActivityMapper.activityType,
-        botId: String? = nil,
-        hidesOwner: Bool = false,
+        owner: GenUiOwner = .missing,
         change: Change,
         timestamp: Int64 = 0
     ) {
         self.messageId = messageId
         self.activityType = activityType
-        self.botId = botId
         switch change {
-        case .snapshot: self.hidesOwner = botId == nil && change.namesUnreadableBotId
-        case .patch: self.hidesOwner = false
-        case .rejectedSnapshot, .rejectedUpdate: self.hidesOwner = hidesOwner
+        case .snapshot(let content, _):
+            let contentOwners: [String?] = content["botId"] == nil ? [] : [GenUiActivityMapper.exactBotId(content["botId"])]
+            self.owner = GenUiOwner.resolve(outer: owner, content: contentOwners)
+        case .patch, .rejectedSnapshot, .rejectedUpdate:
+            self.owner = owner
         }
         self.change = change.normalized
         self.timestamp = timestamp
     }
 
-    var contentBotId: String? {
-        guard case .snapshot(let content, _) = change else { return nil }
-        return GenUiActivityMapper.exactBotId(content["botId"])
+    var claimedBotId: String? { owner.botId }
+
+    func isAddressed(to boundBotId: String?) -> Bool {
+        switch owner {
+        case .conflict:
+            return false
+        case .unreadable:
+            return boundBotId == nil
+        case .missing:
+            return true
+        case .valid(let id):
+            return boundBotId == nil || boundBotId == id
+        }
     }
 
-    var claimedBotId: String? { botId ?? contentBotId }
-
-    func isAddressed(to owner: String?) -> Bool {
-        guard !hasConflictingBotIds else { return false }
-        guard let owner else { return true }
-        return !hidesOwner && (claimedBotId == nil || claimedBotId == owner)
-    }
-
-    var hasConflictingBotIds: Bool {
-        guard let botId, let contentBotId else { return false }
-        return botId != contentBotId
-    }
+    var hasConflictingBotIds: Bool { owner == .conflict }
 
     var createsActivity: Bool {
         switch change {
@@ -102,13 +129,14 @@ public struct GenUiActivityEvent: Sendable, Hashable {
         }
         var hiddenOwnerContent = GenUiActivityMapper.rejectedContent
         hiddenOwnerContent["botId"] = .null
+        let isUnreadableOwner = owner == .unreadable
         switch change {
         case .snapshot(let content, let replace): return snapshot(content, replace)
         case .patch(let patch): return delta(patch)
         case .rejectedSnapshot:
-            return snapshot(hidesOwner ? hiddenOwnerContent : GenUiActivityMapper.rejectedContent, true)
+            return snapshot(isUnreadableOwner ? hiddenOwnerContent : GenUiActivityMapper.rejectedContent, true)
         case .rejectedUpdate:
-            return hidesOwner ? snapshot(hiddenOwnerContent, false) : delta([.remove(path: "")])
+            return isUnreadableOwner ? snapshot(hiddenOwnerContent, false) : delta([.remove(path: "")])
         }
     }
 }

@@ -191,33 +191,10 @@ struct A2UiLosslessJson {
         guard isObject(at: range) else { return [] }
         var reader = A2UiLosslessJson(bytes, range: range)
         var values: [String?] = []
-        let unread = reader.scanMembers { name, source, isReadable in
+        _ = reader.scanObject(routingKeys: [key], keepsTailValues: true) { name, source, isReadable in
             if name == key { values.append(isReadable ? string(at: source) : nil) }
         }
-        guard let unread else { return values }
-        return values + strayMembers(key, in: unread.text).map { strayString(at: $0.value) }
-    }
-
-    private func strayMembers(_ key: String, in range: Range<Int>) -> [(start: Int, value: Int)] {
-        let keyBytes = key.utf8.count * Self.escapedByteWidth + 2
-        var found: [(start: Int, value: Int)] = []
-        for start in range where bytes[start] == 0x22 {
-            var name = A2UiLosslessJson(bytes, range: start..<min(start + keyBytes, range.upperBound))
-            guard let text = try? name.string(), text == key else { continue }
-            var rest = A2UiLosslessJson(bytes, range: name.index..<range.upperBound)
-            rest.skipSpaces()
-            guard let next = rest.current, next != 0x2C, next != 0x5D, next != 0x7D else { continue }
-            _ = rest.take(0x3A)
-            rest.skipSpaces()
-            found.append((start: start, value: rest.index))
-        }
-        return found
-    }
-
-    private func strayString(at start: Int) -> String? {
-        let window = A2UiReplayLimits.identifierBytes * Self.escapedByteWidth + 2
-        var reader = A2UiLosslessJson(bytes, range: start..<min(start + window, end))
-        return try? reader.string()
+        return values
     }
 
     static func genUiEnvelope(in text: String) -> GenUiEnvelope {
@@ -229,7 +206,7 @@ struct A2UiLosslessJson {
         var names: Set<[UInt8]> = []
         var occurrences: [String: Int] = [:]
         var hasUniqueNames = true
-        let unread = reader.scanMembers { name, range, isReadable in
+        let isComplete = reader.scanObject(routingKeys: Set(routingKeys), keepsTailValues: false) { name, range, isReadable in
             if let name {
                 if !names.insert(Array(name.utf8)).inserted { hasUniqueNames = false }
                 occurrences[name, default: 0] += 1
@@ -237,21 +214,12 @@ struct A2UiLosslessJson {
                 hasUniqueNames = false
             }
             guard let name, eventKeys.contains(name) else {
-                unusedRanges.append(range)
+                if !range.isEmpty { unusedRanges.append(range) }
                 return
             }
-            if name == "content" { contents.append(range) }
-            if isReadable { fields[name, default: []].append(range) }
+            if name == "content", !range.isEmpty { contents.append(range) }
+            if isReadable, !range.isEmpty { fields[name, default: []].append(range) }
         }
-        if let unread {
-            for key in routingKeys {
-                let strays = source.strayMembers(key, in: unread.text).filter { stray in
-                    key != "botId" || unread.lastName != "content" || stray.start >= unread.lastValue.upperBound
-                }
-                occurrences[key, default: 0] += strays.count
-            }
-        }
-        let isComplete = unread == nil
         func strings(_ key: String) -> [String] { (fields[key] ?? []).compactMap { source.string(at: $0) } }
         func tokens(_ key: String) -> [String] { (fields[key] ?? []).compactMap { source.token(at: $0) } }
         func onlyString(_ key: String) -> String? { occurrences[key] == 1 ? strings(key).first : nil }
@@ -267,26 +235,32 @@ struct A2UiLosslessJson {
         guard hasGenUiType || isUntypedGenUi else { return .ordinary }
 
         guard let messageId = onlyString("messageId"), !messageId.isEmpty else { return .untrusted }
-        let outerBotId = exactBotId(onlyString("botId"))
-        guard occurrences["botId", default: 0] == 0 || outerBotId != nil else { return .untrusted }
+        let outerOwner: GenUiOwner
+        switch occurrences["botId", default: 0] {
+        case 0:
+            outerOwner = .missing
+        case 1:
+            guard let id = exactBotId(onlyString("botId")) else { return .untrusted }
+            outerOwner = .valid(id)
+        default:
+            return .untrusted
+        }
         let contentBotIds: [String?] = contents.flatMap { source.memberStrings("botId", at: $0) }.map { exactBotId($0) }
-        let botIds = Set((contentBotIds + [outerBotId]).compactMap { $0 })
-        guard botIds.count <= 1 else { return .untrusted }
-        let botId = botIds.first
-        let hidesOwner = outerBotId == nil && contentBotIds.contains { $0 == nil }
+        let owner = GenUiOwner.resolve(outer: outerOwner, content: contentBotIds)
+        guard owner != .conflict else { return .untrusted }
         guard isComplete, hasUniqueNames, let type = onlyString("type"), activityEventTypes.contains(type),
               let activityType = onlyString("activityType"), GenUiActivityMapper.isGenUi(activityType),
               let header = source.frameHeader(
                   isSnapshot: type == "ACTIVITY_SNAPSHOT", fields: fields, unusedRanges: unusedRanges
               ) else {
             return .dispatch(GenUiActivityEvent(
-                messageId: messageId, botId: botId, hidesOwner: hidesOwner, change: .rejectedUpdate
+                messageId: messageId, owner: owner, change: .rejectedUpdate
             ))
         }
         let rejected: GenUiActivityEvent.Change =
             header.isSnapshot && header.replace ? .rejectedSnapshot : .rejectedUpdate
         return .dispatch(GenUiActivityEvent(
-            messageId: messageId, activityType: activityType, botId: botId, hidesOwner: hidesOwner,
+            messageId: messageId, activityType: activityType, owner: owner,
             change: source.genUiChange(header) ?? rejected, timestamp: header.timestamp
         ))
     }
@@ -470,7 +444,10 @@ struct A2UiLosslessJson {
         while let byte = current {
             index += 1
             if byte == 0x22 { return }
-            if byte == 0x5C { index += 1 }
+            if byte == 0x5C {
+                guard index < end else { throw Malformed() }
+                index += 1
+            }
         }
         throw Malformed()
     }
@@ -548,13 +525,6 @@ struct A2UiLosslessJson {
         return name
     }
 
-    private func readablePrefix(of range: Range<Int>) -> Range<Int> {
-        let first = bytes[range.lowerBound]
-        if first == 0x22 || first == 0x5B || first == 0x7B { return range }
-        let end = range.first { bytes[$0] < 0x20 || bytes[$0] == 0x5C } ?? range.upperBound
-        return range.lowerBound..<end
-    }
-
     private mutating func memberNameIfReadable() throws -> String? {
         skipSpaces()
         let start = index
@@ -588,51 +558,351 @@ struct A2UiLosslessJson {
         }
     }
 
-    private struct UnreadMembers {
-        let text: Range<Int>
-        let lastName: String?
-        let lastValue: Range<Int>
+    private static let slotFirst: UInt8 = 0
+    private static let slotNext: UInt8 = 1
+    private static let slotColon: UInt8 = 2
+    private static let slotValue: UInt8 = 3
+    private static let slotAfter: UInt8 = 4
+    private static let arrayFlag: UInt8 = 0x10
+
+    private static func isSpace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
     }
 
-    private mutating func scanMembers(_ visit: (String?, Range<Int>, Bool) -> Void) -> UnreadMembers? {
-        var start = index
-        var lastName: String?
-        var lastValue = index..<index
-        var isClosed = false
-        do {
-            skipSpaces()
-            guard take(0x7B) else { throw Malformed() }
-            skipSpaces()
-            isClosed = take(0x7D)
-            while !isClosed {
-                skipSpaces()
-                start = index
-                let name = try memberNameIfReadable()
-                skipSpaces()
-                start = index
-                lastName = name
-                guard let source = try? skippedRange() else {
-                    lastValue = start..<min(index, end)
-                    visit(name, start..<end, false)
-                    throw Malformed()
-                }
-                lastValue = readablePrefix(of: source)
-                visit(name, lastValue, !lastValue.isEmpty)
-                guard lastValue == source else { throw Malformed() }
-                if bytes[source.lowerBound] == 0x7B || bytes[source.lowerBound] == 0x5B { start = index }
-                skipSpaces()
-                isClosed = take(0x7D)
-                guard isClosed || take(0x2C) else { throw Malformed() }
+    private mutating func skipStringToken() -> Int? {
+        guard take(0x22) else { return nil }
+        while let byte = current {
+            index += 1
+            if byte == 0x22 { return index - 1 }
+            if byte == 0x5C {
+                guard index < end else { return nil }
+                index += 1
             }
-            start = index
-            try finish()
-            return nil
-        } catch {
-            let isCutAfterValue = !isClosed && index >= end && lastValue.upperBound == start
-            return UnreadMembers(
-                text: (isCutAfterValue ? lastValue.lowerBound : start)..<end, lastName: lastName, lastValue: lastValue
-            )
         }
+        return nil
+    }
+
+    private func decodeStringToken(at range: Range<Int>) -> String? {
+        var reader = A2UiLosslessJson(bytes, range: range)
+        guard let text = try? reader.string(), reader.index == range.upperBound else { return nil }
+        return text
+    }
+
+    private func hasColonOrEndAhead(from start: Int) -> Bool {
+        var pos = start
+        while pos < end, Self.isSpace(bytes[pos]) { pos += 1 }
+        return pos >= end || bytes[pos] == 0x3A
+    }
+
+    private func isEscapedQuote(at pos: Int, bound: Int) -> Bool {
+        var slashes = 0
+        var cursor = pos - 1
+        while cursor >= bound, bytes[cursor] == 0x5C {
+            slashes += 1
+            cursor -= 1
+        }
+        return (slashes & 1) == 1
+    }
+
+    private func scanCorruptedTail(
+        from tailStart: Int,
+        routingKeys: Set<String>,
+        keepsValues: Bool,
+        visit: (String?, Range<Int>, Bool) -> Void
+    ) {
+        let maxKeyBytes = (routingKeys.map(\.utf8.count).max() ?? 0) * Self.escapedByteWidth + 2
+        let valueWindow = A2UiReplayLimits.identifierBytes * Self.escapedByteWidth + 2
+        guard maxKeyBytes > 2 else { return }
+        for start in tailStart..<end where bytes[start] == 0x22 && !isEscapedQuote(at: start, bound: tailStart) {
+            var name = A2UiLosslessJson(bytes, range: start..<min(start + maxKeyBytes, end))
+            guard let text = try? name.string(), routingKeys.contains(text) else { continue }
+            var rest = A2UiLosslessJson(bytes, range: name.index..<end)
+            rest.skipSpaces()
+            guard let next = rest.current else {
+                var back = start - 1
+                while back >= 0, Self.isSpace(bytes[back]) { back -= 1 }
+                if back < 0 || bytes[back] != 0x3A {
+                    visit(text, end..<end, false)
+                }
+                continue
+            }
+            guard next != 0x2C, next != 0x5D, next != 0x7D else { continue }
+            if keepsValues, next == 0x3A {
+                rest.index += 1
+                rest.skipSpaces()
+                let valStart = rest.index
+                var valReader = A2UiLosslessJson(bytes, range: valStart..<min(valStart + valueWindow, end))
+                if let _ = try? valReader.string() {
+                    visit(text, valStart..<valReader.index, true)
+                } else {
+                    visit(text, valStart..<valStart, false)
+                }
+            } else {
+                visit(text, rest.index..<rest.index, false)
+            }
+        }
+    }
+
+    private mutating func scanObject(
+        routingKeys: Set<String>,
+        keepsTailValues: Bool,
+        visit: (String?, Range<Int>, Bool) -> Void
+    ) -> Bool {
+        skipSpaces()
+        guard take(0x7B) else { return false }
+        var stack: [UInt8] = [Self.slotFirst]
+        var isComplete = true
+        var hasDepth1Error = false
+        var hasPendingKey = false
+        var pendingKeyName: String?
+        var openValue: (name: String?, start: Int)?
+        var lastStringClose: (quotePos: Int, endPos: Int)?
+        var tailStart: Int?
+
+        func flushPending(at pos: Int) {
+            guard hasPendingKey else { return }
+            visit(pendingKeyName, pos..<pos, false)
+            hasPendingKey = false
+            pendingKeyName = nil
+        }
+
+        func flushOpen() {
+            guard let open = openValue else { return }
+            visit(open.name, open.start..<end, false)
+            openValue = nil
+        }
+
+        while let top = stack.last {
+            let depth = stack.count
+            let isArray = (top & Self.arrayFlag) != 0
+            let slot = top & 0x0F
+            skipSpaces()
+            guard let byte = current else {
+                isComplete = false
+                flushPending(at: end)
+                flushOpen()
+                break
+            }
+
+            if !isArray && (slot == Self.slotFirst || slot == Self.slotNext) {
+                if slot == Self.slotFirst && byte == 0x7D {
+                    index += 1
+                    lastStringClose = nil
+                    stack.removeLast()
+                    if stack.count == 1, let open = openValue {
+                        visit(open.name, open.start..<index, true)
+                        openValue = nil
+                    }
+                    continue
+                }
+                if byte == 0x22 {
+                    let keyStart = index
+                    guard let quotePos = skipStringToken() else {
+                        isComplete = false
+                        flushOpen()
+                        break
+                    }
+                    let keyName = depth == 1 ? decodeStringToken(at: keyStart..<index) : nil
+                    lastStringClose = (quotePos, index)
+                    stack[depth - 1] = Self.slotColon
+                    if depth == 1 {
+                        hasPendingKey = true
+                        pendingKeyName = keyName
+                    }
+                    continue
+                }
+                if depth == 1 && byte == 0x7D {
+                    isComplete = false
+                    index += 1
+                    stack.removeLast()
+                    continue
+                }
+                isComplete = false
+                flushOpen()
+                tailStart = index
+                break
+            }
+
+            if !isArray && slot == Self.slotColon {
+                if byte == 0x3A {
+                    index += 1
+                    lastStringClose = nil
+                    stack[depth - 1] = Self.slotValue
+                    continue
+                }
+                isComplete = false
+                let errStart = lastStringClose?.endPos == index ? lastStringClose!.quotePos : index
+                flushPending(at: index)
+                flushOpen()
+                tailStart = errStart
+                break
+            }
+
+            if (isArray && (slot == Self.slotFirst || slot == Self.slotNext)) || (!isArray && slot == Self.slotValue) {
+                if isArray && slot == Self.slotFirst && byte == 0x5D {
+                    index += 1
+                    lastStringClose = nil
+                    stack.removeLast()
+                    if stack.count == 1, let open = openValue {
+                        visit(open.name, open.start..<index, true)
+                        openValue = nil
+                    }
+                    continue
+                }
+                let valStart = index
+                switch byte {
+                case 0x7B:
+                    index += 1
+                    lastStringClose = nil
+                    stack[depth - 1] = (isArray ? Self.arrayFlag : 0) | Self.slotAfter
+                    if depth == 1 {
+                        openValue = (pendingKeyName, valStart)
+                        hasPendingKey = false
+                        pendingKeyName = nil
+                    }
+                    stack.append(Self.slotFirst)
+                case 0x5B:
+                    index += 1
+                    lastStringClose = nil
+                    stack[depth - 1] = (isArray ? Self.arrayFlag : 0) | Self.slotAfter
+                    if depth == 1 {
+                        openValue = (pendingKeyName, valStart)
+                        hasPendingKey = false
+                        pendingKeyName = nil
+                    }
+                    stack.append(Self.arrayFlag | Self.slotFirst)
+                case 0x22:
+                    guard let quotePos = skipStringToken() else {
+                        isComplete = false
+                        if depth == 1 && hasPendingKey {
+                            visit(pendingKeyName, valStart..<end, false)
+                            hasPendingKey = false
+                            pendingKeyName = nil
+                        }
+                        flushOpen()
+                        tailStart = end
+                        break
+                    }
+                    lastStringClose = (quotePos, index)
+                    if depth == 1 {
+                        let readable = (keepsTailValues || !hasDepth1Error) && decodeStringToken(at: valStart..<index) != nil
+                        visit(pendingKeyName, valStart..<index, readable)
+                        hasPendingKey = false
+                        pendingKeyName = nil
+                    }
+                    stack[depth - 1] = (isArray ? Self.arrayFlag : 0) | Self.slotAfter
+                case 0x2C, 0x7D, 0x5D, 0x3A:
+                    isComplete = false
+                    if depth == 1 && (byte == 0x2C || byte == 0x7D) {
+                        hasDepth1Error = true
+                        flushPending(at: valStart)
+                        stack[0] = Self.slotAfter
+                    } else if isArray && slot == Self.slotNext && (byte == 0x2C || byte == 0x5D) {
+                        stack[depth - 1] = Self.arrayFlag | Self.slotAfter
+                    } else {
+                        flushPending(at: valStart)
+                        flushOpen()
+                        tailStart = index
+                    }
+                default:
+                    lastStringClose = nil
+                    while let ch = current, ch > 0x20,
+                          ch != 0x22, ch != 0x2C, ch != 0x3A, ch != 0x5B, ch != 0x5D, ch != 0x7B, ch != 0x7D, ch != 0x5C {
+                        index += 1
+                    }
+                    if index == valStart {
+                        if depth == 1 {
+                            isComplete = false
+                            hasDepth1Error = true
+                            flushPending(at: valStart)
+                            while let ch = current, !Self.isSpace(ch),
+                                  ch != 0x22, ch != 0x2C, ch != 0x5B, ch != 0x5D, ch != 0x7B, ch != 0x7D {
+                                index += 1
+                            }
+                            stack[0] = Self.slotAfter
+                        } else {
+                            isComplete = false
+                            flushOpen()
+                            tailStart = index
+                        }
+                    } else {
+                        if depth == 1 {
+                            visit(pendingKeyName, valStart..<index, keepsTailValues || !hasDepth1Error)
+                            hasPendingKey = false
+                            pendingKeyName = nil
+                        }
+                        stack[depth - 1] = (isArray ? Self.arrayFlag : 0) | Self.slotAfter
+                    }
+                }
+                if tailStart != nil { break }
+                continue
+            }
+
+            if byte == 0x2C {
+                index += 1
+                lastStringClose = nil
+                stack[depth - 1] = (isArray ? Self.arrayFlag : 0) | Self.slotNext
+                continue
+            }
+            if (!isArray && byte == 0x7D) || (isArray && byte == 0x5D) {
+                index += 1
+                lastStringClose = nil
+                stack.removeLast()
+                if stack.count == 1, let open = openValue {
+                    visit(open.name, open.start..<index, true)
+                    openValue = nil
+                }
+                continue
+            }
+            if let close = lastStringClose, close.endPos == index {
+                isComplete = false
+                flushOpen()
+                tailStart = close.quotePos
+                break
+            }
+            if byte == 0x7D || byte == 0x5D || byte == 0x7B || byte == 0x5B {
+                isComplete = false
+                flushOpen()
+                tailStart = index
+                break
+            }
+            if depth == 1 {
+                isComplete = false
+                hasDepth1Error = true
+            }
+            if byte == 0x22 {
+                let probeStart = index
+                var probe = A2UiLosslessJson(bytes, range: probeStart..<end)
+                if !isArray, let _ = probe.skipStringToken(), hasColonOrEndAhead(from: probe.index) {
+                    stack[depth - 1] = Self.slotNext
+                    continue
+                }
+                guard let quotePos = skipStringToken() else {
+                    isComplete = false
+                    flushOpen()
+                    break
+                }
+                lastStringClose = (quotePos, index)
+                continue
+            }
+            lastStringClose = nil
+            while let ch = current, !Self.isSpace(ch),
+                  ch != 0x22, ch != 0x2C, ch != 0x5B, ch != 0x5D, ch != 0x7B, ch != 0x7D {
+                index += 1
+            }
+        }
+
+        if tailStart == nil && stack.isEmpty {
+            skipSpaces()
+            if index < end {
+                isComplete = false
+                tailStart = index
+            }
+        }
+        if let tailStart, tailStart < end {
+            scanCorruptedTail(from: tailStart, routingKeys: routingKeys, keepsValues: keepsTailValues, visit: visit)
+        }
+        return isComplete
     }
 
     private mutating func elements(_ visit: (inout A2UiLosslessJson) throws -> Void) throws {

@@ -46,10 +46,9 @@ object AgUiEventParser {
             else -> AgUiEvent.GenUiRejected(
                 messageId = frame.messageId,
                 activityType = frame.activityType,
-                botId = botId,
+                owner = frame.resolveOwner(streamBotId),
                 isTrustedSnapshot = frame.isFullSnapshot && frame.envelope != GenUiEnvelope.MALFORMED,
                 timestamp = timestamp,
-                contentBotIds = frame.contentBotIds,
             )
         }
     }
