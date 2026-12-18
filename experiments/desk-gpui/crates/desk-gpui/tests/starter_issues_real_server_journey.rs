@@ -26,7 +26,8 @@ use serde_json::{Value, json};
 use crate::backend::{BackendController, BackendMsg};
 use crate::new_session_modal::{
     NewSessionModal, ProjectOption, StarterDraftFillOutcome, StarterDraftPreservationReason,
-    StarterIssueNoticeKind, StarterIssueRevalidationRequest, StarterProjectMeta,
+    StarterIssueNoticeKind, StarterIssueRevalidationRequest, StarterIssuesLoadState,
+    StarterKeyTarget, StarterProjectMeta,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::render_modal_scrim;
@@ -539,6 +540,16 @@ fn verify_starter_issues_real_server_journey(
         assert_eq!(preview.latest_session_id.as_deref(), Some("sess-prev-42"));
     });
 
+    let long_title = "아주 긴 이슈 제목 ".repeat(30);
+    modal.update(cx, |m, _| {
+        if let StarterIssuesLoadState::Loaded(list) = &mut m.state.starter_load_state {
+            list.items[0].title = long_title.clone();
+        }
+        if let Some(preview) = m.state.starter_preview_issue.as_mut() {
+            preview.title = long_title.clone();
+        }
+    });
+
     for (mode, mode_label) in [(ThemeMode::Dark, "dark"), (ThemeMode::Light, "light")] {
         let palette = ThemePalette::for_mode(mode);
         modal.update(cx, |m, _| {
@@ -565,6 +576,52 @@ fn verify_starter_issues_real_server_journey(
             }
         }
     }
+
+    modal.update(cx, |m, cx| {
+        assert!(m.handle_starter_key("tab", true, false, cx));
+        assert_eq!(
+            m.state.starter_key_target,
+            Some(StarterKeyTarget::Example("plan_change"))
+        );
+    });
+    let scrim = render_modal_scrim(ThemePalette::for_mode(ThemeMode::Light), modal.clone());
+    let _ = measure_first_child(window, cx, 900.0, 640.0, scrim);
+    modal.update(cx, |m, cx| {
+        assert!(
+            m.starter_scroll.offset().y < px(0.0),
+            "keyboard target below the fold must be scrolled into view"
+        );
+        assert!(m.handle_starter_key("enter", false, false, cx));
+        assert!(!m.state.composer.text().is_empty());
+        assert!(m.state.starter_key_target.is_none());
+        assert!(m.handle_starter_key("enter", false, true, cx));
+        assert!(!m.state.submitting);
+
+        m.state.composer.clear();
+        for _ in 0..m.state.starter_key_targets().len() {
+            assert!(m.handle_starter_key("tab", false, false, cx));
+            if m.state.starter_key_target == Some(StarterKeyTarget::IssueDraft(42)) {
+                break;
+            }
+        }
+        assert_eq!(
+            m.state.starter_key_target,
+            Some(StarterKeyTarget::IssueDraft(42))
+        );
+        assert!(m.handle_starter_key("enter", false, false, cx));
+        assert_eq!(m.state.composer.text(), "#42 ");
+        assert!(m.handle_starter_key("enter", false, true, cx));
+        assert!(m.state.pending_starter_send.is_none());
+        assert!(!m.state.submitting);
+
+        m.state.composer.clear();
+        m.state.unlink_starter_issue();
+    });
+    assert_eq!(
+        submit_count.load(Ordering::SeqCst),
+        0,
+        "keyboard starter activation and held Enter must never send"
+    );
 
     modal.update(cx, |m, _| {
         let fill = m
