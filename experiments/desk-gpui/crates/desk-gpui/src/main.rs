@@ -2309,6 +2309,12 @@ struct ProjectDefaultModel {
     effort: Option<String>,
 }
 
+struct BotUsageFetch {
+    session_id: String,
+    at: Instant,
+    settled_reply: Option<String>,
+}
+
 pub struct DeskApp {
     args: Args,
     pub(crate) task_pane: Entity<TaskListPane>,
@@ -2389,7 +2395,7 @@ pub struct DeskApp {
     status_bar_session_usage_cache: BoundedSessionUsageCache,
     status_bar_today_usage: Option<(String, TokenCountsSummary)>,
     status_bar_last_session_usage_fetch: Option<(String, Instant)>,
-    bots_last_usage_fetch: Option<(String, Instant)>,
+    bots_last_usage_fetch: Option<BotUsageFetch>,
     bots_usage_refetch: Option<Task<()>>,
     status_bar_last_today_usage_fetch: Option<Instant>,
     hydration: SecondaryHydrationTracker,
@@ -6394,18 +6400,19 @@ impl DeskApp {
         if self.center_mode != CenterMode::Bots || !self.surface_state.connection.connected {
             return;
         }
-        let Some(sid) = self.bots_pane.read(cx).usage_id() else {
+        let pane = self.bots_pane.read(cx);
+        let Some(session_id) = pane.usage_id() else {
             return;
         };
-        let now = Instant::now();
-        let wait = self
-            .bots_last_usage_fetch
-            .as_ref()
-            .filter(|(last, _)| last == &sid)
-            .and_then(|(_, ts)| BOT_USAGE_REFETCH_INTERVAL.checked_sub(now.duration_since(*ts)))
-            .filter(|wait| !wait.is_zero());
-        if let Some(wait) = wait {
-            if self.bots_usage_refetch.is_none() {
+        let settled_reply = pane.settled_reply_key();
+        let at = Instant::now();
+        if let Some(last) = &self.bots_last_usage_fetch
+            && last.session_id == session_id
+            && let Some(wait) = BOT_USAGE_REFETCH_INTERVAL
+                .checked_sub(at.duration_since(last.at))
+                .filter(|wait| !wait.is_zero())
+        {
+            if last.settled_reply != settled_reply && self.bots_usage_refetch.is_none() {
                 self.bots_usage_refetch = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(wait).await;
                     let _ = this.update(cx, |app, cx| {
@@ -6416,8 +6423,13 @@ impl DeskApp {
             }
             return;
         }
-        self.bots_last_usage_fetch = Some((sid.clone(), now));
-        self.backend.refresh_status_bar_session_usage(sid);
+        self.bots_usage_refetch = None;
+        self.bots_last_usage_fetch = Some(BotUsageFetch {
+            session_id: session_id.clone(),
+            at,
+            settled_reply,
+        });
+        self.backend.refresh_status_bar_session_usage(session_id);
     }
 
     fn sync_status_bar_usage(&mut self, force: bool) {

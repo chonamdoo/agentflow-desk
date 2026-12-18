@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,6 +25,78 @@ use crate::thread_pane::{
 use crate::{DeskApp, build_app_keybindings, platform_titlebar_options};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const USAGE_THROTTLE: Duration = Duration::from_secs(3);
+
+struct UsageRequestCounter {
+    url: String,
+    seen: Arc<Mutex<Vec<(Instant, String)>>>,
+}
+
+impl UsageRequestCounter {
+    fn start(target: &str) -> Self {
+        let target = target.trim_start_matches("http://").to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind usage counter");
+        let url = format!("http://{}", listener.local_addr().expect("counter addr"));
+        let seen: Arc<Mutex<Vec<(Instant, String)>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(server) = TcpStream::connect(&target) else {
+                    continue;
+                };
+                let (Ok(client_out), Ok(server_out)) = (client.try_clone(), server.try_clone())
+                else {
+                    continue;
+                };
+                Self::pump(client, server_out, Some(Arc::clone(&log)));
+                Self::pump(server, client_out, None);
+            }
+        });
+        Self { url, seen }
+    }
+
+    fn pump(
+        mut from: TcpStream,
+        mut to: TcpStream,
+        log: Option<Arc<Mutex<Vec<(Instant, String)>>>>,
+    ) {
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 65536];
+            while let Ok(n) = from.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Some(log) = &log
+                    && let Some(rest) = buf[..n].strip_prefix(b"GET /api/usage/sessions/")
+                {
+                    let end = rest
+                        .iter()
+                        .position(|b| matches!(b, b' ' | b'?'))
+                        .unwrap_or(rest.len());
+                    let session = String::from_utf8_lossy(&rest[..end]).into_owned();
+                    log.lock()
+                        .expect("usage log")
+                        .push((Instant::now(), session));
+                }
+                if to.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            let _ = to.shutdown(Shutdown::Both);
+            let _ = from.shutdown(Shutdown::Both);
+        });
+    }
+
+    fn times(&self, session: &str) -> Vec<Instant> {
+        self.seen
+            .lock()
+            .expect("usage log")
+            .iter()
+            .filter(|(_, seen)| seen == session)
+            .map(|(at, _)| *at)
+            .collect()
+    }
+}
 
 struct Journey {
     root: PathBuf,
@@ -459,7 +531,8 @@ pub fn run() {
     );
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx.clone()));
-    let client = DeskClient::new(DeskConfig::new(&base_url_for_app, host_token).expect("cfg"))
+    let usage_requests = UsageRequestCounter::start(&base_url_for_app);
+    let client = DeskClient::new(DeskConfig::new(&usage_requests.url, host_token).expect("cfg"))
         .expect("client");
     backend.connect_client(client);
     let bench = Arc::new(Mutex::new(BenchTracker::start_from(
@@ -667,101 +740,176 @@ pub fn run() {
                 assert_eq!(d_zero.used_percent_clamped, Some(0.0));
                 eprintln!("C58_STEP2_OBSERVED_ZERO_VERIFIED");
 
-                let (st_bot, bot_json) = http_json(
-                    &base_url_for_app,
-                    "POST",
-                    "/api/bots",
-                    Some(host_token),
-                    Some(&json!({
-                        "slug": "c58-usage-bot",
-                        "displayName": "C58 Usage Bot",
-                        "kind": "specialist",
-                        "role": "ops",
-                        "autonomyLevel": 2,
-                        "agentHarness": "claude",
-                        "model": "claude-sonnet-4-6",
-                    })),
-                );
-                assert!(
-                    st_bot == 200 || st_bot == 201,
-                    "create bot: {st_bot} {bot_json}"
-                );
-                let bot_id = bot_json["botId"]
-                    .as_str()
-                    .or_else(|| bot_json["bot"]["botId"].as_str())
-                    .expect("bot_id")
-                    .to_string();
+                let [bot_a, bot_b] = ["c58-usage-a", "c58-usage-b"].map(|slug| {
+                    let (status, body) = http_json(
+                        &base_url_for_app,
+                        "POST",
+                        "/api/bots",
+                        Some(host_token),
+                        Some(&json!({
+                            "slug": slug,
+                            "displayName": slug,
+                            "kind": "specialist",
+                            "role": "ops",
+                            "autonomyLevel": 2,
+                            "agentHarness": "claude",
+                            "model": "claude-sonnet-4-6",
+                        })),
+                    );
+                    assert!(
+                        matches!(status, 200 | 201),
+                        "create {slug}: {status} {body}"
+                    );
+                    body["botId"]
+                        .as_str()
+                        .or_else(|| body["bot"]["botId"].as_str())
+                        .expect("bot_id")
+                        .to_string()
+                });
+                let usage_a = format!("bot:{bot_a}");
+                let usage_b = format!("bot:{bot_b}");
                 backend.refresh_bots();
-                wait_for(cx, "usage bot listed", Duration::from_secs(15), |cx| {
+                wait_for(cx, "usage bots listed", Duration::from_secs(15), |cx| {
                     app_entity
                         .read_with(cx, |app, cx| {
-                            app.bots_pane
-                                .read(cx)
-                                .bots()
+                            let bots = app.bots_pane.read(cx).bots();
+                            [&bot_a, &bot_b]
                                 .iter()
-                                .any(|b| b.bot_id == bot_id)
+                                .all(|id| bots.iter().any(|b| &b.bot_id == *id))
                         })
                         .unwrap_or(false)
                 })
                 .await;
-                let _ = ui_tx.try_send(BackendMsg::SelectBot(bot_id.clone()));
-                let bot_usage_observed = |cx: &mut AsyncApp| {
+                let usage_observed = |cx: &mut AsyncApp, id: &str| {
                     app_entity
                         .read_with(cx, |app, cx| {
-                            app.bots_pane
-                                .read(cx)
-                                .usage_display()
-                                .map(|d| d.is_observed)
+                            let pane = app.bots_pane.read(cx);
+                            (pane.usage_id().as_deref() == Some(id))
+                                .then(|| pane.usage_display().map(|d| d.is_observed))
+                                .flatten()
                         })
                         .ok()
                         .flatten()
                 };
-                wait_for(
-                    cx,
-                    "bot usage before the first turn",
-                    Duration::from_secs(15),
-                    |cx| bot_usage_observed(cx) == Some(false),
-                )
-                .await;
-                let window_handle: AnyWindowHandle = app_handle.into();
-                window_handle
-                    .update(cx, |_, window, cx| {
-                        app_entity.update(cx, |app, cx| {
-                            app.bots_pane.update(cx, |pane, cx| {
-                                pane.focus_handle.focus(window);
-                                pane.replace_text_in_range(None, "C58 bot turn", window, cx);
-                            });
-                        });
-                        window.draw(cx).clear();
-                        window.dispatch_keystroke(
-                            Keystroke::parse("enter").expect("enter keystroke"),
-                            cx,
-                        );
-                    })
-                    .expect("send bot message");
-                wait_for(cx, "bot reply rendered", Duration::from_secs(15), |cx| {
+                let replies = |cx: &mut AsyncApp| {
                     app_entity
                         .read_with(cx, |app, cx| {
                             app.bots_pane
                                 .read(cx)
                                 .messages_by_bot
-                                .get(&bot_id)
-                                .is_some_and(|list| {
+                                .get(&bot_a)
+                                .map_or(0, |list| {
                                     list.iter()
-                                        .any(|m| m.content == "claude compact summary ok")
+                                        .filter(|m| m.content == "claude compact summary ok")
+                                        .count()
                                 })
                         })
-                        .unwrap_or(false)
+                        .unwrap_or(0)
+                };
+                let refetch_pending = |cx: &mut AsyncApp| {
+                    app_entity
+                        .read_with(cx, |app, _| app.bots_usage_refetch.is_some())
+                        .expect("read pending refetch")
+                };
+                let window_handle: AnyWindowHandle = app_handle.into();
+                let send = |cx: &mut AsyncApp, text: &str| {
+                    window_handle
+                        .update(cx, |_, window, cx| {
+                            app_entity.update(cx, |app, cx| {
+                                app.bots_pane.update(cx, |pane, cx| {
+                                    pane.focus_handle.focus(window);
+                                    pane.replace_text_in_range(None, text, window, cx);
+                                });
+                            });
+                            window.draw(cx).clear();
+                            window.dispatch_keystroke(
+                                Keystroke::parse("enter").expect("enter keystroke"),
+                                cx,
+                            );
+                        })
+                        .expect("send bot message");
+                };
+
+                ui_tx
+                    .try_send(BackendMsg::SelectBot(bot_a.clone()))
+                    .expect("select bot A");
+                wait_for(
+                    cx,
+                    "bot A usage before the first turn",
+                    Duration::from_secs(15),
+                    |cx| usage_observed(cx, &usage_a) == Some(false),
+                )
+                .await;
+                let opened = usage_requests.times(&usage_a);
+                assert_eq!(opened.len(), 1, "opening bot A fetches usage once");
+                send(cx, "C58 bot turn 1");
+                wait_for(cx, "bot reply 1 rendered", Duration::from_secs(15), |cx| {
+                    replies(cx) == 1
                 })
                 .await;
+                let reply_after = opened[0].elapsed();
+                assert!(
+                    reply_after < USAGE_THROTTLE - Duration::from_millis(300),
+                    "reply took {reply_after:?}, so the usage throttle was not exercised"
+                );
+                assert_eq!(
+                    usage_requests.times(&usage_a).len(),
+                    1,
+                    "usage refresh after the reply must be throttled"
+                );
+                assert!(refetch_pending(cx), "throttled refresh must be rescheduled");
                 wait_for(
                     cx,
                     "bot usage refreshed after the completed turn",
                     Duration::from_secs(15),
-                    |cx| bot_usage_observed(cx) == Some(true),
+                    |cx| usage_observed(cx, &usage_a) == Some(true),
                 )
                 .await;
+                cx.background_executor().timer(USAGE_THROTTLE * 2).await;
+                let fetched = usage_requests.times(&usage_a);
+                let gaps: Vec<Duration> = fetched.windows(2).map(|w| w[1] - w[0]).collect();
+                eprintln!("C58_STEP2A reply_after={reply_after:?} fetch_gaps={gaps:?}");
+                assert_eq!(fetched.len(), 2, "one trailing usage fetch, gaps {gaps:?}");
+                assert!(
+                    gaps[0] >= USAGE_THROTTLE - Duration::from_millis(100),
+                    "trailing usage fetch came before the throttle ended: {gaps:?}"
+                );
                 eprintln!("C58_STEP2A_BOT_USAGE_REFRESHED_VERIFIED");
+
+                send(cx, "C58 bot turn 2");
+                wait_for(cx, "bot reply 2 rendered", Duration::from_secs(15), |cx| {
+                    replies(cx) == 2
+                })
+                .await;
+                let before_switch = usage_requests.times(&usage_a).len();
+                assert!(
+                    refetch_pending(cx),
+                    "bot A must have a pending usage refetch before the switch"
+                );
+                ui_tx
+                    .try_send(BackendMsg::SelectBot(bot_b.clone()))
+                    .expect("select bot B");
+                wait_for(cx, "bot B usage", Duration::from_secs(15), |cx| {
+                    usage_observed(cx, &usage_b) == Some(false)
+                })
+                .await;
+                let still_pending = refetch_pending(cx);
+                cx.background_executor().timer(USAGE_THROTTLE * 2).await;
+                let fetched_b = usage_requests.times(&usage_b);
+                let gaps_b: Vec<Duration> = fetched_b.windows(2).map(|w| w[1] - w[0]).collect();
+                eprintln!("C58_STEP2A switch still_pending={still_pending} fetch_gaps={gaps_b:?}");
+                assert!(!still_pending, "opening bot B must cancel bot A's refetch");
+                assert_eq!(
+                    fetched_b.len(),
+                    1,
+                    "bot B fetches usage once, gaps {gaps_b:?}"
+                );
+                assert_eq!(
+                    usage_requests.times(&usage_a).len(),
+                    before_switch,
+                    "bot A must not fetch usage after the switch"
+                );
+                eprintln!("C58_STEP2A_BOT_SWITCH_CANCELS_REFETCH_VERIFIED");
 
                 let expected_conn = backend.connection_generation();
                 backend.refresh_settings_document();

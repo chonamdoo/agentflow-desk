@@ -5225,6 +5225,13 @@ impl BotsPane {
         }
     }
 
+    pub(crate) fn settled_reply_key(&self) -> Option<String> {
+        match self.active_room_and_messages_ref() {
+            Some((_, messages)) => settled_room_reply_key(messages),
+            None => settled_bot_reply_key(self.active_messages()),
+        }
+    }
+
     pub(crate) fn apply_usage_result(
         &mut self,
         id: &str,
@@ -21767,6 +21774,22 @@ fn prune_room_reply_targets(targets: &mut HashMap<String, RoomReplyTarget>, room
     });
 }
 
+fn settled_room_reply_key(messages: &[RoomMessage]) -> Option<String> {
+    let reply = messages.iter().rev().find(|m| !m.is_user_sender())?;
+    let status = reply.status.as_deref().unwrap_or_default();
+    Some(format!("{}:{status}", reply.message_id))
+}
+
+fn settled_bot_reply_key(messages: &[BotChatMessageView]) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .find(|m| {
+            m.role != "user" && matches!(m.phase, BotMessagePhase::Done | BotMessagePhase::Failed)
+        })
+        .map(|m| m.message_id.clone())
+}
+
 pub(crate) fn room_message_meta(msg: &RoomMessage) -> (Option<String>, Option<StatusBadgeSpec>) {
     let duration = msg
         .duration_ms
@@ -26777,6 +26800,49 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn usage_refetch_key_changes_only_when_a_reply_settles() {
+        let room = |id: &str, role: &str, status: Option<&str>| RoomMessage {
+            message_id: id.into(),
+            sender_role: role.into(),
+            status: status.map(str::to_string),
+            ..Default::default()
+        };
+        let running = [room("r1", "bot", Some("running"))];
+        assert_eq!(settled_room_reply_key(&[room("u1", "user", None)]), None);
+        for status in ["done", "completed", "cancelled", "failed"] {
+            let settled = [
+                room("r1", "bot", Some(status)),
+                room("u2", "user", Some("done")),
+            ];
+            assert_ne!(
+                settled_room_reply_key(&running),
+                settled_room_reply_key(&settled)
+            );
+            assert_eq!(
+                settled_room_reply_key(&settled),
+                settled_room_reply_key(&settled[..1])
+            );
+        }
+
+        let bot = |id: &str, role: &str, phase: BotMessagePhase| BotChatMessageView {
+            message_id: id.into(),
+            role: role.into(),
+            phase,
+            ..Default::default()
+        };
+        let mut chat = vec![
+            bot("a1", "assistant", BotMessagePhase::Done),
+            bot("u2", "user", BotMessagePhase::Done),
+            bot("a2", "assistant", BotMessagePhase::Pass1),
+        ];
+        assert_eq!(settled_bot_reply_key(&chat).as_deref(), Some("a1"));
+        for phase in [BotMessagePhase::Done, BotMessagePhase::Failed] {
+            chat[2].phase = phase;
+            assert_eq!(settled_bot_reply_key(&chat).as_deref(), Some("a2"));
+        }
     }
 
     #[test]
