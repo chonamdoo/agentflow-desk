@@ -323,8 +323,15 @@ public enum AgUiStateReducer {
                 break
             }
             if let index = next.activities.firstIndex(where: { $0.id == messageId }) {
+                guard canUpdate(next.activities[index], from: activityType) else {
+                    next.patchFailureCount += 1
+                    return next
+                }
                 if replace {
                     next.activities[index].content = content
+                } else if isRejectedGenUi(next.activities[index]) {
+                    next.patchFailureCount += 1
+                    return next
                 } else {
                     for (key, value) in content {
                         next.activities[index].content[key] = value
@@ -344,6 +351,17 @@ public enum AgUiStateReducer {
 
         case .activityDelta(let messageId, let activityType, let patch, let timestamp):
             if let index = next.activities.firstIndex(where: { $0.id == messageId }) {
+                guard canUpdate(next.activities[index], from: activityType),
+                      !isRejectedGenUi(next.activities[index]) else {
+                    next.patchFailureCount += 1
+                    return next
+                }
+                let isGenUi = GenUiActivityMapper.isGenUi(activityType)
+                guard !isGenUi || A2UiSurfaceReader.isSafePatch(patch) else {
+                    next.patchFailureCount += 1
+                    next.activities[index].content = GenUiActivityMapper.rejectedContent
+                    return next
+                }
                 do {
                     next.activities[index].content = try JsonPatchReducer.apply(
                         patch,
@@ -352,7 +370,10 @@ public enum AgUiStateReducer {
                     next.activities[index].timestamp = timestamp
                 } catch {
                     next.patchFailureCount += 1
+                    if isGenUi { next.activities[index].content = GenUiActivityMapper.rejectedContent }
                 }
+            } else if GenUiActivityMapper.isGenUi(activityType), !A2UiSurfaceReader.isSafePatch(patch) {
+                next.patchFailureCount += 1
             } else {
                 do {
                     let applied = try JsonPatchReducer.apply(patch, to: [:])
@@ -575,6 +596,14 @@ public enum AgUiStateReducer {
         state.roomProgressByRoomId[progress.roomId] = progress
         state.lastProgressTimestampMs = timestamp
         state.lastHeartbeatSequence += 1
+    }
+
+    private static func canUpdate(_ activity: AgUiActivityItem, from activityType: String) -> Bool {
+        GenUiActivityMapper.isGenUi(activity.activityType) == GenUiActivityMapper.isGenUi(activityType)
+    }
+
+    private static func isRejectedGenUi(_ activity: AgUiActivityItem) -> Bool {
+        GenUiActivityMapper.isGenUi(activity.activityType) && activity.content == GenUiActivityMapper.rejectedContent
     }
 
     private static func decodeFromContent<T: Decodable>(_ type: T.Type, content: [String: JsonValue]) -> T? {

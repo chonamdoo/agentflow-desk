@@ -1,0 +1,518 @@
+import Foundation
+
+struct A2UiLosslessJson {
+    private struct Malformed: Error {}
+    private struct OrdinaryEvent: Error {}
+
+    private static let maxDepth = 128
+    private static let activityEventTypes: Set<String> = ["ACTIVITY_SNAPSHOT", "ACTIVITY_DELTA"]
+    private static let eventKeys: Set<String> = [
+        "type", "activityType", "messageId", "content", "patch", "replace", "timestamp"
+    ]
+
+    private let bytes: [UInt8]
+    private var index: Int
+    private let end: Int
+
+    private init(_ bytes: [UInt8]) {
+        self.init(bytes, range: 0..<bytes.count)
+    }
+
+    private init(_ bytes: [UInt8], range: Range<Int>) {
+        self.bytes = bytes
+        index = range.lowerBound
+        end = range.upperBound
+    }
+
+    static func parse(_ text: String) throws -> JsonValue {
+        let bytes = Array(text.utf8)
+        return try A2UiLosslessJson(bytes).parse(at: 0..<bytes.count)
+    }
+
+    static func sessionBlockSources(in data: Data) throws -> [String?] {
+        var reader = A2UiLosslessJson(Array(data))
+        var sources: [String?]?
+        try reader.members { key, reader in
+            guard key == "items" else { return try reader.skip() }
+            guard sources == nil else { throw Malformed() }
+            var found: [String?] = []
+            try reader.elements { reader in found.append(try reader.itemBlockSource()) }
+            sources = found
+        }
+        try reader.finish()
+        return sources ?? []
+    }
+
+    private mutating func itemBlockSource() throws -> String? {
+        var itemCount = 0
+        var ranges: [Range<Int>] = []
+        try members { key, reader in
+            guard key == "item" else { return try reader.skip() }
+            itemCount += 1
+            try reader.members { key, reader in
+                guard key == "genuiBlocks" else { return try reader.skip() }
+                ranges.append(try reader.skippedRange())
+            }
+        }
+        guard itemCount == 1, ranges.count == 1 else { return nil }
+        return try? Self.text(bytes[ranges[0]])
+    }
+
+    struct StoredEntry {
+        var blockId: JsonValue?
+        var fenceIndex: JsonValue?
+        var block: JsonValue?
+        var hasObjectBlock = false
+        var isMalformed = false
+    }
+
+    static func storedEntries(in text: String) throws -> [StoredEntry] {
+        var reader = A2UiLosslessJson(Array(text.utf8))
+        var ranges: [Range<Int>] = []
+        try reader.elements { reader in ranges.append(try reader.skippedRange()) }
+        try reader.finish()
+        let source = reader
+        return ranges.filter { source.isObject(at: $0) }.map { source.storedEntry(at: $0) }
+    }
+
+    private func storedEntry(at range: Range<Int>) -> StoredEntry {
+        var reader = A2UiLosslessJson(bytes, range: range)
+        var entry = StoredEntry()
+        var hasBlock = false
+        do {
+            try reader.members { key, reader in
+                switch key {
+                case "blockId":
+                    guard entry.blockId == nil else { throw Malformed() }
+                    let source = try reader.skippedRange()
+                    entry.blockId = (try? reader.parse(at: source)) ?? .array([])
+                case "fenceIndex":
+                    guard entry.fenceIndex == nil else { throw Malformed() }
+                    entry.fenceIndex = try reader.value(depth: 0)
+                case "block":
+                    guard !hasBlock else { throw Malformed() }
+                    hasBlock = true
+                    let source = try reader.skippedRange()
+                    entry.hasObjectBlock = reader.isObject(at: source)
+                    entry.block = try? reader.parse(at: source)
+                default:
+                    try reader.validate()
+                }
+            }
+            try reader.finish()
+        } catch {
+            entry.isMalformed = true
+        }
+        return entry
+    }
+
+    static func genUiEvent(in text: String) throws -> AgUiEvent? {
+        var reader = A2UiLosslessJson(Array(text.utf8))
+        var fields: [String: [Range<Int>]] = [:]
+        var isComplete = false
+        do {
+            try reader.members { key, reader in
+                guard eventKeys.contains(key) else { return try reader.validate() }
+                let range = try reader.skippedRange()
+                fields[key, default: []].append(range)
+                if key == "type", !activityEventTypes.contains(reader.string(at: range) ?? "") {
+                    throw OrdinaryEvent()
+                }
+            }
+            try reader.finish()
+            isComplete = true
+        } catch is OrdinaryEvent {
+            return nil
+        } catch {
+            isComplete = false
+        }
+        let source = reader
+        guard let types = fields["type"] else { return nil }
+        let activityTypes = (fields["activityType"] ?? []).compactMap { source.string(at: $0) }
+        let messageIds = (fields["messageId"] ?? []).compactMap { source.string(at: $0) }
+        let activityType = activityTypes.first { GenUiActivityMapper.isGenUi($0) }
+        let isUntypedGenUi = activityTypes.isEmpty && messageIds.contains { $0.hasPrefix(GenUiActivityMapper.messageIdPrefix) }
+        guard activityType != nil || isUntypedGenUi else { return nil }
+        guard fields["messageId"]?.count == 1, let messageId = messageIds.first else { throw Malformed() }
+        let rejected = GenUiActivityMapper.rejectedEvent(messageId: messageId)
+        guard let activityType, isComplete, fields.values.allSatisfy({ $0.count == 1 }),
+              let type = source.string(at: types[0]) else { return rejected }
+        let body = fields.compactMapValues(\.first)
+        return (try? source.genUiEvent(type: type, activityType: activityType, messageId: messageId, body: body)) ?? rejected
+    }
+
+    private func genUiEvent(
+        type: String, activityType: String, messageId: String, body: [String: Range<Int>]
+    ) throws -> AgUiEvent {
+        let timestamp: Int64
+        switch try body["timestamp"].map({ try parse(at: $0) }) {
+        case nil, .null?: timestamp = 0
+        case .int(let value)?: timestamp = value
+        default: throw Malformed()
+        }
+        if type == "ACTIVITY_DELTA" {
+            guard let source = body["patch"], let operations = try parse(at: source).arrayValue else { throw Malformed() }
+            return .activityDelta(
+                messageId: messageId, activityType: activityType,
+                patch: try operations.map(Self.patchOperation), timestamp: timestamp
+            )
+        }
+        let replace: Bool
+        switch try body["replace"].map({ try parse(at: $0) }) {
+        case nil, .null?: replace = true
+        case .bool(let value)?: replace = value
+        default: throw Malformed()
+        }
+        guard let source = body["content"], let content = try parse(at: source).objectValue else { throw Malformed() }
+        return .activitySnapshot(
+            messageId: messageId, activityType: activityType, content: content, replace: replace, timestamp: timestamp
+        )
+    }
+
+    private static func patchOperation(_ raw: JsonValue) throws -> JsonPatchOp {
+        guard let fields = raw.objectValue, let path = fields["path"]?.stringValue else { throw Malformed() }
+        switch (fields["op"]?.stringValue, fields["value"]) {
+        case ("add"?, let value?): return .add(path: path, value: value)
+        case ("replace"?, let value?): return .replace(path: path, value: value)
+        case ("remove"?, _): return .remove(path: path)
+        default: throw Malformed()
+        }
+    }
+
+    private func parse(at range: Range<Int>) throws -> JsonValue {
+        var reader = A2UiLosslessJson(bytes, range: range)
+        let value = try reader.value(depth: 0)
+        try reader.finish()
+        return value
+    }
+
+    private func string(at range: Range<Int>) -> String? {
+        guard bytes[range].first == 0x22 else { return nil }
+        return (try? parse(at: range))?.stringValue
+    }
+
+    private func isObject(at range: Range<Int>) -> Bool {
+        bytes[range].first == 0x7B
+    }
+
+    private static func text(_ source: some Collection<UInt8>) throws -> String {
+        let text = String(decoding: source, as: UTF8.self)
+        guard text.utf8.elementsEqual(source) else { throw Malformed() }
+        return text
+    }
+
+    private mutating func finish() throws {
+        skipSpaces()
+        guard index == end else { throw Malformed() }
+    }
+
+    private mutating func skip() throws {
+        var closers: [UInt8] = []
+        while true {
+            skipSpaces()
+            guard let byte = current else { throw Malformed() }
+            switch byte {
+            case 0x22:
+                try skipString()
+            case 0x7B:
+                closers.append(0x7D)
+                index += 1
+            case 0x5B:
+                closers.append(0x5D)
+                index += 1
+            case 0x7D, 0x5D:
+                guard closers.popLast() == byte else { throw Malformed() }
+                index += 1
+            case 0x2C, 0x3A:
+                guard !closers.isEmpty else { throw Malformed() }
+                index += 1
+            default:
+                skipScalar()
+            }
+            if closers.isEmpty { return }
+        }
+    }
+
+    private mutating func skipString() throws {
+        index += 1
+        while let byte = current {
+            index += 1
+            if byte == 0x22 { return }
+            if byte == 0x5C { index += 1 }
+        }
+        throw Malformed()
+    }
+
+    private mutating func skipScalar() {
+        while let byte = current {
+            switch byte {
+            case 0x20, 0x09, 0x0A, 0x0D, 0x22, 0x2C, 0x3A, 0x5B, 0x5D, 0x7B, 0x7D: return
+            default: index += 1
+            }
+        }
+    }
+
+    private mutating func skippedRange() throws -> Range<Int> {
+        skipSpaces()
+        let start = index
+        try skip()
+        return start..<index
+    }
+
+    private mutating func validate() throws {
+        var closers: [UInt8] = []
+        while true {
+            skipSpaces()
+            if take(0x7B) {
+                skipSpaces()
+                if !take(0x7D) {
+                    _ = try memberName()
+                    closers.append(0x7D)
+                    continue
+                }
+            } else if take(0x5B) {
+                skipSpaces()
+                if !take(0x5D) {
+                    closers.append(0x5D)
+                    continue
+                }
+            } else {
+                _ = try scalar()
+            }
+            while let closer = closers.last {
+                skipSpaces()
+                if take(closer) {
+                    closers.removeLast()
+                    continue
+                }
+                guard take(0x2C) else { throw Malformed() }
+                if closer == 0x7D { _ = try memberName() }
+                break
+            }
+            if closers.isEmpty { return }
+        }
+    }
+
+    private mutating func memberName() throws -> String {
+        skipSpaces()
+        let name = try string()
+        skipSpaces()
+        guard take(0x3A) else { throw Malformed() }
+        return name
+    }
+
+    private mutating func members(_ visit: (String, inout A2UiLosslessJson) throws -> Void) throws {
+        skipSpaces()
+        guard take(0x7B) else { return try skip() }
+        skipSpaces()
+        if take(0x7D) { return }
+        while true {
+            let key = try memberName()
+            try visit(key, &self)
+            skipSpaces()
+            if take(0x7D) { return }
+            guard take(0x2C) else { throw Malformed() }
+        }
+    }
+
+    private mutating func elements(_ visit: (inout A2UiLosslessJson) throws -> Void) throws {
+        skipSpaces()
+        guard take(0x5B) else { return try skip() }
+        skipSpaces()
+        if take(0x5D) { return }
+        while true {
+            try visit(&self)
+            skipSpaces()
+            if take(0x5D) { return }
+            guard take(0x2C) else { throw Malformed() }
+        }
+    }
+
+    private var current: UInt8? { index < end ? bytes[index] : nil }
+
+    private mutating func skipSpaces() {
+        while let byte = current, byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D { index += 1 }
+    }
+
+    private mutating func take(_ byte: UInt8) -> Bool {
+        guard current == byte else { return false }
+        index += 1
+        return true
+    }
+
+    private mutating func value(depth: Int) throws -> JsonValue {
+        guard depth <= Self.maxDepth else { throw Malformed() }
+        skipSpaces()
+        switch current {
+        case 0x7B?: return try object(depth: depth)
+        case 0x5B?: return try array(depth: depth)
+        default: return try scalar()
+        }
+    }
+
+    private mutating func scalar() throws -> JsonValue {
+        switch current {
+        case 0x22?: return .string(try string())
+        case 0x74?: return try literal("true", .bool(true))
+        case 0x66?: return try literal("false", .bool(false))
+        case 0x6E?: return try literal("null", .null)
+        default: return try number()
+        }
+    }
+
+    private mutating func literal(_ text: String, _ value: JsonValue) throws -> JsonValue {
+        guard bytes[index..<end].starts(with: text.utf8) else { throw Malformed() }
+        index += text.utf8.count
+        return value
+    }
+
+    private mutating func object(depth: Int) throws -> JsonValue {
+        index += 1
+        var result: [String: JsonValue] = [:]
+        var equivalentSpellings: Set<[UInt8]> = []
+        skipSpaces()
+        if take(0x7D) { return .object(result) }
+        while true {
+            let key = try memberName()
+            let item = try value(depth: depth + 1)
+            try Self.insert(item, for: key, into: &result, equivalentSpellings: &equivalentSpellings)
+            skipSpaces()
+            if take(0x7D) { return .object(result) }
+            guard take(0x2C) else { throw Malformed() }
+        }
+    }
+
+    private static func insert(
+        _ item: JsonValue,
+        for key: String,
+        into result: inout [String: JsonValue],
+        equivalentSpellings: inout Set<[UInt8]>
+    ) throws {
+        guard let position = result.index(forKey: key) else {
+            result[key] = item
+            return
+        }
+        let existing = result[position].key
+        equivalentSpellings.insert(Array(existing.utf8))
+        guard equivalentSpellings.insert(Array(key.utf8)).inserted else { throw Malformed() }
+        let spelling = A2UiSurfaceReader.isComposed(existing) ? key : existing
+        result.remove(at: position)
+        result[spelling] = item
+    }
+
+    private mutating func array(depth: Int) throws -> JsonValue {
+        index += 1
+        var result: [JsonValue] = []
+        skipSpaces()
+        if take(0x5D) { return .array(result) }
+        while true {
+            result.append(try value(depth: depth + 1))
+            skipSpaces()
+            if take(0x5D) { return .array(result) }
+            guard take(0x2C) else { throw Malformed() }
+        }
+    }
+
+    private mutating func string() throws -> String {
+        guard take(0x22) else { throw Malformed() }
+        var decoded: [UInt8] = []
+        while let byte = current {
+            index += 1
+            switch byte {
+            case 0x22: return try Self.text(decoded)
+            case 0x5C: try escape(into: &decoded)
+            case 0x00..<0x20: throw Malformed()
+            default: decoded.append(byte)
+            }
+        }
+        throw Malformed()
+    }
+
+    private mutating func escape(into decoded: inout [UInt8]) throws {
+        guard let byte = current else { throw Malformed() }
+        index += 1
+        switch byte {
+        case 0x22, 0x5C, 0x2F: decoded.append(byte)
+        case 0x62: decoded.append(0x08)
+        case 0x66: decoded.append(0x0C)
+        case 0x6E: decoded.append(0x0A)
+        case 0x72: decoded.append(0x0D)
+        case 0x74: decoded.append(0x09)
+        case 0x75:
+            var code = try hexUnit()
+            if (0xD800..<0xDC00).contains(code) {
+                guard take(0x5C), take(0x75) else { throw Malformed() }
+                let low = try hexUnit()
+                guard (0xDC00..<0xE000).contains(low) else { throw Malformed() }
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+            }
+            guard let scalar = Unicode.Scalar(code) else { throw Malformed() }
+            decoded.append(contentsOf: String(Character(scalar)).utf8)
+        default: throw Malformed()
+        }
+    }
+
+    private mutating func hexUnit() throws -> UInt32 {
+        var code: UInt32 = 0
+        for _ in 0..<4 {
+            guard let byte = current else { throw Malformed() }
+            index += 1
+            switch byte {
+            case 0x30...0x39: code = code * 16 + UInt32(byte - 0x30)
+            case 0x41...0x46: code = code * 16 + UInt32(byte - 0x41 + 10)
+            case 0x61...0x66: code = code * 16 + UInt32(byte - 0x61 + 10)
+            default: throw Malformed()
+            }
+        }
+        return code
+    }
+
+    private mutating func digits() throws {
+        let start = index
+        while let byte = current, (0x30...0x39).contains(byte) { index += 1 }
+        guard index > start else { throw Malformed() }
+    }
+
+    private mutating func number() throws -> JsonValue {
+        let start = index
+        _ = take(0x2D)
+        if !take(0x30) { try digits() }
+        if take(0x2E) { try digits() }
+        if take(0x65) || take(0x45) {
+            if !take(0x2B) { _ = take(0x2D) }
+            try digits()
+        }
+        guard index - start <= A2UiReplayLimits.numberBytes else { return .double(.infinity) }
+        let text = String(decoding: bytes[start..<index], as: UTF8.self)
+        if let integer = Int64(text) { return .int(integer) }
+        guard let double = Double(text) else { throw Malformed() }
+        guard let integer = Int64(exactly: double) else { return .double(double) }
+        let limit = A2UiReplayLimits.safeInteger
+        if (-limit...limit).contains(integer), Self.exceedsSafeInteger(bytes[start..<index]) {
+            return .int(integer < 0 ? -limit - 1 : limit + 1)
+        }
+        return .int(integer)
+    }
+
+    private static func exceedsSafeInteger(_ literal: ArraySlice<UInt8>) -> Bool {
+        let mantissa = literal.prefix(while: { $0 != 0x65 && $0 != 0x45 }).drop(while: { $0 == 0x2D })
+        let exponent = literal.drop(while: { $0 != 0x65 && $0 != 0x45 }).dropFirst()
+        let wholeCount = mantissa.prefix(while: { $0 != 0x2E }).count
+        let digits: [UInt8] = mantissa.filter { $0 != 0x2E }
+        let significant = digits.drop(while: { $0 == 0x30 })
+        guard !significant.isEmpty else { return false }
+        let integerDigits = wholeCount - (digits.count - significant.count) + exponentValue(exponent)
+        let limit = Array(String(A2UiReplayLimits.safeInteger).utf8)
+        guard integerDigits == limit.count else { return integerDigits > limit.count }
+        var head = Array(significant.prefix(limit.count))
+        while head.count < limit.count { head.append(0x30) }
+        if head != limit { return limit.lexicographicallyPrecedes(head) }
+        return significant.dropFirst(limit.count).contains(where: { $0 != 0x30 })
+    }
+
+    private static func exponentValue(_ raw: ArraySlice<UInt8>) -> Int {
+        let digits = raw.drop(while: { $0 == 0x2B || $0 == 0x2D || $0 == 0x30 })
+        let magnitude = digits.count > 6 ? 1_000_000 : digits.reduce(0) { $0 * 10 + Int($1 - 0x30) }
+        return raw.first == 0x2D ? -magnitude : magnitude
+    }
+}

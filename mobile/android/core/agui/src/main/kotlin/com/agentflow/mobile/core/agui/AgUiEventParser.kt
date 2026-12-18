@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.agui
 
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import java.time.Instant
@@ -23,9 +24,41 @@ object AgUiEventParser {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun parse(rawJson: String): AgUiEvent {
-        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrElse {
-            throw AgUiParseException("Malformed AG-UI JSON frame")
+        val header = if (rawJson.contains(GENUI_ACTIVITY, ignoreCase = true)) A2UiRawJson.frameHeader(rawJson) else null
+        val isChecked = header != null && isGenUiFrame(header)
+        if (header != null && isChecked && !A2UiRawJson.accepts(rawJson)) {
+            return rejectedGenUi(header) ?: throw AgUiParseException("Malformed AG-UI genui frame")
         }
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrElse {
+            return rejectedGenUi(A2UiRawJson.frameHeader(rawJson)) ?: throw AgUiParseException("Malformed AG-UI JSON frame")
+        }
+        if (!isGenUiFrame(root)) return decode(root)
+        val hasTextId = (root["messageId"] as? JsonPrimitive)?.isString == true
+        val isSafe = hasTextId && (isChecked || A2UiRawJson.accepts(rawJson))
+        val event = if (isSafe) runCatching { decode(root) }.getOrNull() else null
+        return event ?: rejectedGenUi(root) ?: throw AgUiParseException("Malformed AG-UI genui frame")
+    }
+
+    private const val GENUI_ACTIVITY = "genui"
+
+    internal fun isGenUiActivity(activityType: String): Boolean = activityType.equals(GENUI_ACTIVITY, ignoreCase = true)
+
+    private fun isGenUiFrame(root: JsonObject): Boolean =
+        root.optionalString("type") in setOf("ACTIVITY_SNAPSHOT", "ACTIVITY_DELTA") &&
+            isGenUiActivity(root.optionalString("activityType").orEmpty())
+
+    private fun rejectedGenUi(header: JsonObject): AgUiEvent? {
+        if (!isGenUiFrame(header)) return null
+        return AgUiEvent.ActivitySnapshot(
+            messageId = header.optionalString("messageId") ?: return null,
+            activityType = header.optionalString("activityType") ?: return null,
+            content = A2UiRawJson.rejectedContent(),
+            replace = true,
+            timestamp = (header["timestamp"] as? JsonPrimitive)?.longOrNull ?: System.currentTimeMillis(),
+        )
+    }
+
+    private fun decode(root: JsonObject): AgUiEvent {
         val type = root.requiredString("type")
         val isProgressType = type == EVENT_AGENT_TURN_PROGRESS ||
             type == EVENT_BOT_CHAT_PROGRESS ||

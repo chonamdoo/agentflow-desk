@@ -547,6 +547,19 @@ object A2UiSurfaceValidator {
         )
     }
 
+    fun relabel(valid: A2UiValidationResult.Valid, title: String?, submitLabel: String?): A2UiValidationResult {
+        val labeled = valid.copy(
+            title = title?.takeIf { it.isNotBlank() } ?: valid.title,
+            submitLabel = submitLabel?.takeIf { it.isNotBlank() } ?: valid.submitLabel,
+        )
+        val fallbackText = valid.payload.fallbackText
+        val button = labeled.submitLabel.orEmpty().lowercase()
+        if (forbiddenWords.any { button.contains(it) }) {
+            return A2UiValidationResult.Rejected("authority_mimicry", "Button mimics approval", fallbackText)
+        }
+        return checkTitle(labeled, fallbackText)
+    }
+
     private fun checkTitle(valid: A2UiValidationResult.Valid, fallbackText: String): A2UiValidationResult {
         val lower = valid.title.trim().lowercase()
         if (lower.contains("agentflow 검증 요약") || lower.contains("actiondescriptor")) {

@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.agui
 
 import androidx.compose.runtime.Immutable
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.BotBrowserActivityState
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
@@ -13,6 +14,7 @@ import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 enum class AgUiConnectionStatus {
     IDLE,
@@ -342,13 +344,17 @@ object AgUiStateReducer {
             }
 
             is AgUiEvent.ActivitySnapshot -> {
+                val existing = state.activities[event.messageId]
+                if (crossesGenUiBoundary(existing, event.activityType)) {
+                    return state.copy(lastEventTimestamp = event.timestamp)
+                }
                 val updatedActivities = LinkedHashMap(state.activities)
-                val existing = updatedActivities[event.messageId]
-                val nextContent = if (event.replace || existing == null) {
+                val merged = if (event.replace || existing == null) {
                     event.content
                 } else {
                     JsonObject(existing.content + event.content)
                 }
+                val nextContent = guardedContent(existing, event.activityType, merged)
                 updatedActivities[event.messageId] = AgUiActivity(
                     messageId = event.messageId,
                     activityType = event.activityType,
@@ -365,14 +371,24 @@ object AgUiStateReducer {
 
             is AgUiEvent.ActivityDelta -> {
                 val existing = state.activities[event.messageId]
+                if (crossesGenUiBoundary(existing, event.activityType)) {
+                    return state.copy(lastEventTimestamp = event.timestamp)
+                }
                 val baseContent = existing?.content ?: JsonObject(emptyMap())
                 val patched = runCatching {
-                    JsonPatchApplier.apply(baseContent, event.patch)
+                    guardedContent(existing, event.activityType, JsonPatchApplier.apply(baseContent, event.patch))
                 }.getOrElse { error ->
-                    return state.copy(
+                    val failed = state.copy(
                         lastError = error.message ?: "ACTIVITY_DELTA patch failed",
                         lastEventTimestamp = event.timestamp,
                     )
+                    if (existing == null || !AgUiEventParser.isGenUiActivity(event.activityType)) return failed
+                    val closed = LinkedHashMap(state.activities)
+                    closed[event.messageId] = existing.copy(
+                        content = A2UiRawJson.rejectedContent(existing.content),
+                        updatedAt = event.timestamp,
+                    )
+                    return failed.copy(activities = closed.toImmutableMap())
                 }
                 val updatedActivities = LinkedHashMap(state.activities)
                 updatedActivities[event.messageId] = AgUiActivity(
@@ -559,6 +575,19 @@ object AgUiStateReducer {
             list.removeAt(0)
         }
         return list.toImmutableSet()
+    }
+
+    private fun crossesGenUiBoundary(existing: AgUiActivity?, activityType: String): Boolean =
+        existing != null &&
+            AgUiEventParser.isGenUiActivity(existing.activityType) != AgUiEventParser.isGenUiActivity(activityType)
+
+    private fun guardedContent(existing: AgUiActivity?, activityType: String, content: JsonObject): JsonObject {
+        if (!AgUiEventParser.isGenUiActivity(activityType)) return content
+        val previousId = (existing?.content?.get("blockId") as? JsonPrimitive)?.takeIf { it.isString }
+        val nextId = content["blockId"]
+        val keepsIdentity = previousId == null || nextId == null || previousId == nextId
+        if (keepsIdentity && !A2UiRawJson.isRejected(content) && A2UiRawJson.accepts(content)) return content
+        return A2UiRawJson.rejectedContent(existing?.content ?: content)
     }
 
     private fun reduceBrowserActivity(

@@ -75,6 +75,7 @@ object NetworkModule {
     ): Retrofit = Retrofit.Builder()
         .baseUrl(DynamicHostInterceptor.PLACEHOLDER_BASE_URL)
         .client(okHttpClient)
+        .addConverterFactory(A2UiBlockConverterFactory(json))
         .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
         .build()
 
