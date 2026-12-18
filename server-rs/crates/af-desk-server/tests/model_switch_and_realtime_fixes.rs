@@ -725,24 +725,21 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
         .expect("pid")
         .to_string();
 
-    let (status, session) = http_req(
-        port,
-        Method::POST,
-        "/api/sessions",
-        Some(json!({
-            "projectId": pid,
-            "provider": "claude",
-            "cwd": repo_dir.display().to_string()
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let sid = session["sessionId"]
-        .as_str()
-        .or_else(|| session["session"]["id"].as_str())
-        .or_else(|| session["id"].as_str())
-        .expect("sid")
-        .to_string();
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("db");
+    let sid = db
+        .create_session(
+            &json!({
+                "projectId": pid,
+                "provider": "claude",
+                "role": "agent",
+                "cwd": wt_dir.display().to_string(),
+                "worktreePath": wt_dir.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("create worktree session")
+        .0
+        .id;
     let (status, snap_check) = http_req(
         port,
         Method::GET,
@@ -755,16 +752,13 @@ async fn realtime_events_for_session_archive_bot_archive_conv_delete_and_github_
     assert_eq!(snap_check["session"]["workKey"], format!("session:{sid}"));
     assert_eq!(snap_check["session"]["scope"]["projectId"], pid);
 
-    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("db");
-    let wt_str = wt_dir.to_string_lossy().to_string();
-    db.with_conn(|conn| {
-        conn.execute(
-            "UPDATE sessions SET worktree_path = ?1 WHERE id = ?2",
-            [wt_str.as_str(), sid.as_str()],
-        )?;
-        Ok(())
-    })
-    .expect("attach worktree path");
+    assert_eq!(
+        db.get_session(&sid)
+            .expect("created session")
+            .worktree_path
+            .as_deref(),
+        wt_dir.to_str()
+    );
 
     let archive_started = tokio::time::Instant::now();
     let (status, archived_resp) = http_req(

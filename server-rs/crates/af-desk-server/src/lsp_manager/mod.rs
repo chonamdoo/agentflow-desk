@@ -17,8 +17,8 @@ mod tests;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell, RwLock, watch};
 use tokio::task::JoinHandle;
 
-use crate::worktree_identity::{PathBinding, WorktreeIdentity, WorktreeProbe};
+use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
 use evidence::{AdvertisedLspCapabilities, LSP_EVIDENCE_SOURCE, LspCapabilityOp};
 use impact::{PreEditImpact, PreEditImpactInput, summarize_pre_edit_impact};
 use install::{
@@ -313,6 +313,13 @@ impl ManagedInstance {
         }
     }
 
+    async fn ensure_closed(&self) {
+        let running = self.process.lock().await.is_some();
+        if running {
+            self.close_gracefully().await;
+        }
+    }
+
     async fn close_forcefully(&self) {
         if let Some(child) = self.process.lock().await.take() {
             child.force_reap().await;
@@ -345,6 +352,7 @@ impl Drop for ActiveRequestGuard {
 struct InFlightSpawn {
     identity: Arc<WorktreeIdentity>,
     retired: watch::Sender<bool>,
+    running: Mutex<()>,
     cell: OnceCell<Result<Arc<ManagedInstance>, LspError>>,
 }
 
@@ -353,6 +361,7 @@ impl InFlightSpawn {
         Self {
             identity,
             retired: watch::Sender::new(false),
+            running: Mutex::new(()),
             cell: OnceCell::new(),
         }
     }
@@ -371,6 +380,39 @@ impl InFlightSpawn {
         }
         ensure_current_worktree(&self.identity)
     }
+}
+
+pub struct WorktreeRetirementFence {
+    manager: Arc<LspManager>,
+    identity: Arc<WorktreeIdentity>,
+}
+
+impl Drop for WorktreeRetirementFence {
+    fn drop(&mut self) {
+        let mut retiring = lock_registry(&self.manager.retiring);
+        if let Some(index) = retiring.iter().position(|id| *id == self.identity.id()) {
+            retiring.swap_remove(index);
+        }
+    }
+}
+
+fn lock_registry<T>(registry: &std::sync::Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
+    registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn track<T>(registry: &std::sync::Mutex<Vec<Weak<T>>>, item: &Arc<T>) {
+    let mut tracked = lock_registry(registry);
+    tracked.retain(|known| known.strong_count() > 0);
+    tracked.push(Arc::downgrade(item));
+}
+
+fn tracked<T>(registry: &std::sync::Mutex<Vec<Weak<T>>>) -> Vec<Arc<T>> {
+    lock_registry(registry)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect()
 }
 
 fn worktree_replaced_error() -> LspError {
@@ -415,6 +457,9 @@ pub struct LspManager {
     db: Option<Arc<DeskDb>>,
     instances: Mutex<BTreeMap<InstanceKey, Arc<ManagedInstance>>>,
     in_flight_spawns: Mutex<HashMap<InstanceKey, Arc<InFlightSpawn>>>,
+    retiring: std::sync::Mutex<Vec<DirectoryId>>,
+    tracked_spawns: std::sync::Mutex<Vec<Weak<InFlightSpawn>>>,
+    tracked_instances: std::sync::Mutex<Vec<Weak<ManagedInstance>>>,
     spawn_budget_lock: Mutex<()>,
     oom_trips: std::sync::Mutex<HashMap<InstanceKey, u32>>,
     lifecycle: RwLock<()>,
@@ -475,6 +520,9 @@ impl LspManager {
             db,
             instances: Mutex::new(BTreeMap::new()),
             in_flight_spawns: Mutex::new(HashMap::new()),
+            retiring: std::sync::Mutex::new(Vec::new()),
+            tracked_spawns: std::sync::Mutex::new(Vec::new()),
+            tracked_instances: std::sync::Mutex::new(Vec::new()),
             spawn_budget_lock: Mutex::new(()),
             oom_trips: std::sync::Mutex::new(HashMap::new()),
             lifecycle: RwLock::new(()),
@@ -1119,6 +1167,24 @@ impl LspManager {
         Ok(false)
     }
 
+    pub fn fence_worktree(
+        self: &Arc<Self>,
+        identity: &Arc<WorktreeIdentity>,
+    ) -> WorktreeRetirementFence {
+        lock_registry(&self.retiring).push(identity.id());
+        WorktreeRetirementFence {
+            manager: Arc::clone(self),
+            identity: Arc::clone(identity),
+        }
+    }
+
+    fn ensure_not_retiring(&self, identity: &WorktreeIdentity) -> Result<(), LspError> {
+        if lock_registry(&self.retiring).contains(&identity.id()) {
+            return Err(worktree_replaced_error());
+        }
+        Ok(())
+    }
+
     pub fn begin_retire_worktree(
         self: &Arc<Self>,
         identity: Arc<WorktreeIdentity>,
@@ -1153,6 +1219,12 @@ impl LspManager {
             }
             !retired
         });
+        for flight in tracked(&self.tracked_spawns) {
+            if matches(&flight.identity) {
+                flight.retire();
+                drop(flight.running.lock().await);
+            }
+        }
         let retired: Vec<Arc<ManagedInstance>> = {
             let mut guard = self.instances.lock().await;
             let keys: Vec<InstanceKey> = guard
@@ -1168,6 +1240,11 @@ impl LspManager {
             inst.close_gracefully().await;
         }))
         .await;
+        let closing: Vec<Arc<ManagedInstance>> = tracked(&self.tracked_instances)
+            .into_iter()
+            .filter(|inst| matches(&inst.identity))
+            .collect();
+        futures_util::future::join_all(closing.iter().map(|inst| inst.ensure_closed())).await;
         count
     }
 
@@ -1287,6 +1364,7 @@ impl LspManager {
         let _lifecycle = self.lifecycle.read().await;
         {
             let mut map = self.instances.lock().await;
+            self.ensure_not_retiring(identity)?;
             if let Some(existing) = map.get(key).cloned() {
                 if !existing.identity.same_directory(identity) {
                     ensure_current_worktree(identity)?;
@@ -1306,11 +1384,13 @@ impl LspManager {
 
         let flight = {
             let mut in_flight = self.in_flight_spawns.lock().await;
+            self.ensure_not_retiring(identity)?;
             match in_flight.get(key) {
                 Some(current) if current.identity.same_directory(identity) => Arc::clone(current),
                 _ => {
                     ensure_current_worktree(identity)?;
                     let fresh = Arc::new(InFlightSpawn::new(Arc::clone(identity)));
+                    track(&self.tracked_spawns, &fresh);
                     if let Some(displaced) = in_flight.insert(key.clone(), Arc::clone(&fresh)) {
                         displaced.retire();
                     }
@@ -1321,7 +1401,10 @@ impl LspManager {
 
         let result = flight
             .cell
-            .get_or_init(|| async { self.spawn_instance_with_budget(key, root, &flight).await })
+            .get_or_init(|| async {
+                let _running = flight.running.lock().await;
+                self.spawn_instance_with_budget(key, root, &flight).await
+            })
             .await
             .clone();
 
@@ -1415,6 +1498,7 @@ impl LspManager {
             last_activity: std::sync::Mutex::new(Instant::now()),
             last_rss_bytes: AtomicU64::new(0),
         });
+        track(&self.tracked_instances, &instance);
 
         if let Some(rss) = self.rss_sampler.sample_rss_bytes_async(pid, pgid).await {
             instance.last_rss_bytes.store(rss, Ordering::Relaxed);

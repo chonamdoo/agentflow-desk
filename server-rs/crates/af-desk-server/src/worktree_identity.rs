@@ -38,7 +38,7 @@ pub enum WorktreeProbe {
 pub struct WorktreeIdentity {
     path: PathBuf,
     id: DirectoryId,
-    _handle: File,
+    handle: File,
 }
 
 impl WorktreeIdentity {
@@ -59,11 +59,7 @@ impl WorktreeIdentity {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)?;
         let id = DirectoryId::from_metadata(&handle.metadata()?);
-        let identity = Self {
-            path,
-            id,
-            _handle: handle,
-        };
+        let identity = Self { path, id, handle };
         if identity.binding() != PathBinding::Same {
             return Err(io::Error::other(
                 "directory changed while it was being opened",
@@ -78,6 +74,10 @@ impl WorktreeIdentity {
 
     pub fn id(&self) -> DirectoryId {
         self.id
+    }
+
+    pub fn fingerprint(&self) -> Option<String> {
+        af_desk_db::worktree_claims::worktree_fingerprint(&self.handle.metadata().ok()?)
     }
 
     pub fn same_directory(&self, other: &Self) -> bool {

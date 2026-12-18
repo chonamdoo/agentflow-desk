@@ -3487,6 +3487,7 @@ pub async fn run_worktree_cleanup_tick(
     data_dir: &Path,
     now_ms: i64,
     lsp_manager: Option<Arc<LspManager>>,
+    realtime: Option<Arc<Batch4State>>,
 ) -> usize {
     let wt_cfg = read_worktrees_settings(&read_settings_json(data_dir));
     if !wt_cfg.cleanup {
@@ -3509,20 +3510,14 @@ pub async fn run_worktree_cleanup_tick(
     };
     let mut removed = 0usize;
     for (sid, project_id, wt_path) in candidates {
-        let sid_c = sid.clone();
         let wt_c = wt_path.clone();
-        let pid_c = project_id.clone();
-        let Ok(Some((probe, approved_repo, peer_ids))) = run_db(db, move |d| {
+        let Ok((probe, approved_repo)) = run_db(db, move |d| {
             let probe = WorktreeIdentity::capture(Path::new(wt_c.trim()));
-            if d.has_other_live_session_in_worktree(&sid_c, &wt_c)? {
-                return Ok(None);
-            }
-            let repo = pid_c
+            let repo = project_id
                 .as_deref()
                 .and_then(|pid| d.get_project(pid).ok())
                 .map(|p| PathBuf::from(p.path));
-            let peers = d.find_sessions_referencing_worktree(&sid_c, &wt_c)?;
-            Ok(Some((probe, repo, peers)))
+            Ok((probe, repo))
         })
         .await
         else {
@@ -3530,9 +3525,10 @@ pub async fn run_worktree_cleanup_tick(
         };
         let cleanup = SessionWorktreeCleanup {
             db: Arc::clone(db),
+            realtime: realtime.clone(),
             session_id: sid,
             worktree_path: wt_path,
-            peer_ids,
+            stale_cutoff: Some(cutoff_iso.clone()),
             retirement: WorktreeRetirement {
                 approved_repo_root: approved_repo,
                 probe,
@@ -3582,7 +3578,8 @@ pub fn spawn_routine_scheduler(
                     run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, tick_now, &shutdown_rx).await;
                     if tick_now.saturating_sub(last_worktree_cleanup_ms) >= WORKTREE_CLEANUP_INTERVAL_MS {
                         last_worktree_cleanup_ms = tick_now;
-                        let _ = run_worktree_cleanup_tick(&runtime.db, &runtime.data_dir, tick_now, runtime.state.lsp_manager()).await;
+                        let _ = run_worktree_cleanup_tick(&runtime.db, &runtime.data_dir, tick_now, runtime.state.lsp_manager(), Some(Arc::clone(&runtime.realtime))).await;
+                        sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
                     }
                 }
                 ev_res = event_rx.recv(), if events_open => {

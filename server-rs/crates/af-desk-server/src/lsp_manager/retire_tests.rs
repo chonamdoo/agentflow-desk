@@ -258,6 +258,59 @@ async fn retire_by_identity_rejects_an_in_flight_spawn_and_allows_the_replacemen
 }
 
 #[tokio::test]
+async fn retire_by_identity_fence_blocks_new_spawns_but_not_the_replacement() {
+    let fixture = Fixture::new(true);
+    let original = fixture.identity();
+    fixture.query_pid().await;
+    let fence = fixture.manager.fence_worktree(&original);
+    let overlapping = fixture.manager.fence_worktree(&original);
+    let retired = fixture
+        .manager
+        .begin_retire_worktree(Arc::clone(&original))
+        .await
+        .expect("retirement task");
+    assert_eq!(retired, 1);
+
+    drop(overlapping);
+    let err = fixture
+        .manager
+        .query(fixture.request())
+        .await
+        .expect_err("a fenced worktree must not start a server");
+    assert_eq!(err.code, "worktree_replaced");
+    fixture.wait_for_spawns(1).await;
+    assert!(fixture.active_pids().await.is_empty());
+
+    fixture.replace_worktree();
+    let replacement_pid = fixture.query_pid().await;
+    assert_eq!(fixture.active_pids().await, vec![replacement_pid]);
+    drop(fence);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn retire_by_identity_waits_for_a_displaced_child_to_exit() {
+    let fixture = Fixture::new(true);
+    let original = fixture.identity();
+    fixture.query_pid().await;
+    let displaced = super::tracked(&fixture.manager.tracked_instances);
+    fixture.replace_worktree();
+    let replacement_pid = fixture.query_pid().await;
+
+    let retired = fixture
+        .manager
+        .begin_retire_worktree(original)
+        .await
+        .expect("retirement task");
+
+    assert_eq!(retired, 0);
+    assert_eq!(displaced.len(), 1);
+    assert!(displaced[0].process.lock().await.is_none());
+    assert_eq!(fixture.active_pids().await, vec![replacement_pid]);
+    fixture.manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn retire_by_identity_reaper_drops_only_displaced_worktrees() {
     let fixture = Fixture::new(true);
     let pid = fixture.query_pid().await;

@@ -733,6 +733,83 @@ async fn repeated_archive_never_deletes_a_same_path_same_head_replacement() {
 }
 
 #[tokio::test]
+async fn archive_preserves_legacy_and_replaced_worktrees() {
+    let tmp = TempDirGuard::new("unproven");
+    let root = tmp.path();
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+    let srv = spawn_test_server(root, None).await;
+    let port = srv.port();
+    let (st_proj, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "unproven", "path": repo.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let db =
+        DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("open db");
+
+    for legacy in [true, false] {
+        let worktree = root.join(format!("wt-legacy-{legacy}"));
+        let worktree_str = worktree.to_str().expect("wt path");
+        let add = [
+            "worktree",
+            "add",
+            "--force",
+            "--detach",
+            worktree_str,
+            "HEAD",
+        ];
+        run_git_sync(&repo, &add);
+        let mut body = json!({
+            "projectId": proj["project"]["id"],
+            "role": "worker",
+            "provider": "claude",
+            "cwd": repo.display().to_string()
+        });
+        if !legacy {
+            body["cwd"] = json!(worktree_str);
+            body["worktreePath"] = json!(worktree_str);
+        }
+        let (st_sess, sess) = http_req(port, Method::POST, "/api/sessions", Some(body)).await;
+        assert_eq!(st_sess, StatusCode::CREATED);
+        let session_id = sess["sessionId"].as_str().expect("session id");
+        if legacy {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
+                    af_desk_db::rusqlite::params![session_id, worktree_str],
+                )?;
+                Ok(())
+            })
+            .expect("legacy worktree_path");
+        } else {
+            fs::rename(&worktree, root.join("original")).expect("move original");
+            run_git_sync(&repo, &add);
+        }
+
+        let archive = format!("/api/sessions/{session_id}/archive");
+        let (st_archive, archived) = http_req(port, Method::POST, &archive, None).await;
+
+        assert_eq!(st_archive, StatusCode::OK);
+        assert_eq!(
+            archived["worktree"]["status"], "kept_changes",
+            "legacy={legacy}: {archived}"
+        );
+        assert_eq!(
+            archived["session"]["worktreeRemovedAt"].is_null(),
+            legacy,
+            "{archived}"
+        );
+        assert!(worktree.join("README.md").exists());
+    }
+    assert!(root.join("original/README.md").exists());
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     let tmp = TempDirGuard::new("worktree");
     let root = tmp.path();

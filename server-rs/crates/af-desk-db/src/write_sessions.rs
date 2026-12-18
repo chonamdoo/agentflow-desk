@@ -13,6 +13,10 @@ use crate::read::{
     get_session_on_conn,
 };
 use crate::settings::{is_known_provider_id, normalize_provider_id};
+use crate::worktree_claims::{
+    ensure_paths_not_retiring, ensure_session_worktree_available_on_conn,
+    record_worktree_identity_on_conn, worktree_was_replaced_on_conn,
+};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 use crate::write_usage::UsageInitiatorKind;
 
@@ -401,7 +405,7 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
     )
 }
 
-fn normalize_worktree_path_key(raw: &str) -> Option<String> {
+pub(crate) fn normalize_worktree_path_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -484,7 +488,7 @@ fn normalize_lexical_path(raw: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-fn resolve_existing_prefix_canonical(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_existing_prefix_canonical(path: &Path) -> Option<PathBuf> {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return Some(canon);
     }
@@ -504,7 +508,7 @@ fn resolve_existing_prefix_canonical(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
+pub(crate) fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
     let (Some(lex_base), Some(lex_candidate)) = (
         normalize_lexical_path(base),
         normalize_lexical_path(candidate),
@@ -1900,6 +1904,9 @@ fn create_session_on_conn_with_git_refs(
         normalize_git_ref_field(git_refs.base_branch)
     };
     let now = now_iso();
+    let workspace = requested_worktree.as_deref().unwrap_or(&cwd);
+    ensure_paths_not_retiring(&[workspace, &cwd])?;
+    record_worktree_identity_on_conn(tx, &id, workspace, &now)?;
 
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
@@ -1948,6 +1955,40 @@ fn create_session_on_conn_with_git_refs(
         &json!({ "session": created_val }),
     )?;
     Ok((created, seq))
+}
+
+pub(crate) fn has_open_pull_request(raw: Option<&str>) -> bool {
+    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|pr| {
+            pr.get("state")
+                .or_else(|| pr.get("prState"))
+                .and_then(Value::as_str)
+                .unwrap_or("open")
+                .eq_ignore_ascii_case("open")
+        })
+}
+
+pub(crate) fn mark_session_worktree_removed_on_conn(
+    tx: &Connection,
+    session_id: &str,
+    now: &str,
+) -> Result<SessionRecord, DbError> {
+    let current = get_session_on_conn(tx, session_id)?;
+    current.validate_wire_role()?;
+    tx.execute(
+        "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
+         updated_at = ?2 WHERE id = ?1",
+        params![session_id, now],
+    )?;
+    let updated = get_session_on_conn(tx, session_id)?;
+    let updated_val = serialize_session_record_value(&updated)?;
+    append_event_on_conn(
+        tx,
+        Some(session_id),
+        "session.updated",
+        &json!({ "session": updated_val }),
+    )?;
+    Ok(updated)
 }
 
 fn append_session_archived_on_conn(
@@ -2370,10 +2411,16 @@ impl DeskDb {
                 let archived_val = archived.then(|| now.clone());
                 let ended_val = archived.then(|| now.clone());
                 let status = if archived { "archived" } else { "idle" };
+                let mut detached_at = None;
+                if !archived {
+                    ensure_session_worktree_available_on_conn(tx, &sid)?;
+                    detached_at = worktree_was_replaced_on_conn(tx, &current)?.then_some(&now);
+                }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
-                     status = ?4, updated_at = ?5 WHERE id = ?1",
-                    params![sid, archived_val, ended_val, status, now],
+                     status = ?4, updated_at = ?5, \
+                     worktree_removed_at = COALESCE(worktree_removed_at, ?6) WHERE id = ?1",
+                    params![sid, archived_val, ended_val, status, now, detached_at],
                 )?;
                 let updated = get_session_on_conn(tx, &sid)?;
                 let updated_val = serialize_session_record_value(&updated)?;
@@ -2417,18 +2464,7 @@ impl DeskDb {
             let mut candidates = Vec::new();
             for row in rows {
                 let (id, project_id, wt_path, pr_raw) = row?;
-                let has_open_pr = pr_raw
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .is_some_and(|v| {
-                        let st = v
-                            .get("state")
-                            .or_else(|| v.get("prState"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("open");
-                        st.eq_ignore_ascii_case("open")
-                    });
-                if !has_open_pr {
+                if !has_open_pull_request(pr_raw.as_deref()) {
                     candidates.push((id, project_id, wt_path));
                 }
             }
@@ -2438,28 +2474,8 @@ impl DeskDb {
 
     /// Marks a session's linked worktree as removed on disk.
     pub fn mark_session_worktree_removed(&self, id: &str) -> Result<SessionRecord, DbError> {
-        let sid = id.to_string();
         let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let current = get_session_on_conn(tx, &sid)?;
-                current.validate_wire_role()?;
-                tx.execute(
-                    "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
-                     updated_at = ?2 WHERE id = ?1",
-                    params![sid, now],
-                )?;
-                let updated = get_session_on_conn(tx, &sid)?;
-                let updated_val = serialize_session_record_value(&updated)?;
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "session.updated",
-                    &json!({ "session": updated_val }),
-                )?;
-                Ok(updated)
-            })
-        })
+        self.with_write_tx(|tx| mark_session_worktree_removed_on_conn(tx, id, &now))
     }
 
     /// Finds other sessions with `worktree_removed_at IS NULL` referencing `worktree_path` (including symlink aliases while the directory still exists on disk).
@@ -2799,6 +2815,7 @@ impl DeskDb {
                     });
                 }
                 if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
+                    ensure_session_worktree_available_on_conn(tx, &sid)?;
                     crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
                 }
                 let thread_id = payload
@@ -4202,6 +4219,7 @@ impl DeskDb {
                         "turnId": turn_id,
                     }));
                 }
+                ensure_session_worktree_available_on_conn(tx, &sid)?;
                 let turn_id = new_uuid();
                 let thread_id = session.root_thread_id.unwrap_or_else(|| sid.clone());
                 tx.execute(
@@ -4290,7 +4308,9 @@ impl DeskDb {
                 meta_obj.insert("lens".to_string(), lens.clone());
             }
         }
-        let propagated_worktree = if source.worktree_removed_at.is_none() {
+        let detached = source.worktree_removed_at.is_some()
+            || self.with_conn(|conn| worktree_was_replaced_on_conn(conn, &source))?;
+        let propagated_worktree = if !detached {
             source
                 .worktree_path
                 .as_deref()
@@ -4300,7 +4320,7 @@ impl DeskDb {
         } else {
             None
         };
-        let propagated_cwd = if source.worktree_removed_at.is_some()
+        let propagated_cwd = if detached
             && source
                 .worktree_path
                 .as_deref()

@@ -418,6 +418,16 @@ mod unix_pty_registry {
             }
         }
 
+        pub fn has_live_terminal(&self, session_id: &str) -> bool {
+            let Ok(inner) = self.inner.lock() else {
+                return true;
+            };
+            inner.sessions.values().any(|entry| {
+                entry.session_id.as_deref() == Some(session_id)
+                    && !entry.state.lock().is_ok_and(|state| state.exited)
+            })
+        }
+
         pub async fn kill_for_session(&self, session_id: &str) {
             let matching: Vec<ManagedPtyEntry> = {
                 let Ok(mut inner) = self.inner.lock() else {
@@ -680,6 +690,10 @@ pub struct PtySessionRegistry;
 impl PtySessionRegistry {
     pub fn new() -> Self {
         Self
+    }
+
+    pub fn has_live_terminal(&self, _session_id: &str) -> bool {
+        false
     }
 
     pub async fn kill_for_session(&self, _session_id: &str) {}

@@ -1,25 +1,28 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use af_desk_db::{DeskDb, SessionRecord};
+use af_skill_bundle::fs_no_follow::rename_no_replace;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::OwnedMutexGuard;
 use tokio::task::JoinHandle;
 
-use crate::lsp_manager::LspManager;
+use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::lsp_manager::{LspManager, WorktreeRetirementFence};
 use crate::routes_batch1::run_db;
 use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, WorktreeProbe};
 
 const GIT_COMMAND_LIMIT: Duration = Duration::from_secs(60);
-const GIT_REMOVE_LIMIT: Duration = Duration::from_secs(600);
 const GIT_KILL_LIMIT: Duration = Duration::from_secs(5);
 
 static ACTIVE_CLEANUPS: LazyLock<Mutex<HashSet<DirectoryId>>> = LazyLock::new(Mutex::default);
@@ -97,9 +100,10 @@ pub struct WorktreeRetirement {
 
 pub struct SessionWorktreeCleanup {
     pub db: Arc<DeskDb>,
+    pub realtime: Option<Arc<Batch4State>>,
     pub session_id: String,
     pub worktree_path: String,
-    pub peer_ids: Vec<String>,
+    pub stale_cutoff: Option<String>,
     pub retirement: WorktreeRetirement,
 }
 
@@ -115,19 +119,38 @@ impl SessionWorktreeCleanup {
     ) -> JoinHandle<SessionWorktreeCleanupResult> {
         tokio::spawn(async move {
             let _session_lease = session_lease;
-            self.run().await
+            let db = Arc::clone(&self.db);
+            let realtime = self.realtime.clone();
+            let result = self.run().await;
+            if let Some(realtime) = realtime {
+                sync_db_events_and_notify(&db, &realtime).await;
+            }
+            result
         })
     }
 
     async fn run(self) -> SessionWorktreeCleanupResult {
-        let WorktreeProbe::Present(original) = &self.retirement.probe else {
-            return SessionWorktreeCleanupResult {
-                outcome: self.retirement.run().await,
-                session: None,
-            };
+        let original = match &self.retirement.probe {
+            WorktreeProbe::Present(original) => Arc::clone(original),
+            WorktreeProbe::Missing => {
+                let outcome = self.retirement.run().await;
+                let (session_id, path) = (self.session_id, self.worktree_path);
+                let session = run_db(&self.db, move |db| {
+                    db.record_absent_worktree(&session_id, &path)
+                })
+                .await
+                .ok()
+                .flatten();
+                return SessionWorktreeCleanupResult { outcome, session };
+            }
+            WorktreeProbe::Inaccessible(_) => {
+                return SessionWorktreeCleanupResult {
+                    outcome: self.retirement.run().await,
+                    session: None,
+                };
+            }
         };
-        let original = Arc::clone(original);
-        let Some(_claim) = CleanupClaim::acquire(&original) else {
+        let Some(_cleanup) = CleanupClaim::acquire(&original) else {
             return SessionWorktreeCleanupResult {
                 outcome: WorktreeRemovalOutcome::kept(
                     "Another cleanup of this worktree is already running",
@@ -135,17 +158,89 @@ impl SessionWorktreeCleanup {
                 session: None,
             };
         };
+        if original.is_displaced() {
+            return self.keep_replaced().await;
+        }
+        let (session_id, path, cutoff) = (
+            self.session_id.clone(),
+            self.worktree_path.clone(),
+            self.stale_cutoff.clone(),
+        );
+        let claim = match run_db(&self.db, move |db| {
+            db.claim_worktree_retirement(&session_id, &path, cutoff.as_deref())
+        })
+        .await
+        {
+            Ok(Some(claim)) => claim,
+            Ok(None) => {
+                return SessionWorktreeCleanupResult {
+                    outcome: WorktreeRemovalOutcome::kept(
+                        "Another session or running work still uses this worktree, so it was kept",
+                    ),
+                    session: None,
+                };
+            }
+            Err(err) => {
+                return SessionWorktreeCleanupResult {
+                    outcome: WorktreeRemovalOutcome::kept(format!(
+                        "Could not confirm that the worktree is unused, so it was kept: {err}"
+                    )),
+                    session: None,
+                };
+            }
+        };
+        match (&claim.recorded_identity, original.fingerprint()) {
+            (Some(recorded), Some(current)) if *recorded == current => {}
+            (Some(_), Some(_)) => return self.keep_replaced().await,
+            _ => {
+                return SessionWorktreeCleanupResult {
+                    outcome: WorktreeRemovalOutcome::kept(
+                        "Could not prove that this is the session's original worktree, so it was kept",
+                    ),
+                    session: None,
+                };
+            }
+        }
+        let has_live_terminal = self.realtime.as_ref().is_some_and(|realtime| {
+            std::iter::once(&self.session_id)
+                .chain(&claim.peer_ids)
+                .any(|id| realtime.pty_sessions.has_live_terminal(id))
+        });
+        if has_live_terminal {
+            return SessionWorktreeCleanupResult {
+                outcome: WorktreeRemovalOutcome::kept(
+                    "A terminal is still open for this worktree, so it was kept",
+                ),
+                session: None,
+            };
+        }
+        let _fence = self.retirement.fence();
         let outcome = self.retirement.run().await;
         let session = record_cleanup(
             &self.db,
             self.session_id,
             self.worktree_path,
-            self.peer_ids,
+            claim.peer_ids.clone(),
             original,
             &outcome,
         )
         .await;
         SessionWorktreeCleanupResult { outcome, session }
+    }
+
+    async fn keep_replaced(self) -> SessionWorktreeCleanupResult {
+        let (session_id, path) = (self.session_id, self.worktree_path);
+        let session = run_db(&self.db, move |db| {
+            db.record_replaced_worktree(&session_id, &path)
+        })
+        .await
+        .ok();
+        SessionWorktreeCleanupResult {
+            outcome: WorktreeRemovalOutcome::kept(
+                "The worktree path no longer holds the session's original worktree, so it was kept",
+            ),
+            session,
+        }
     }
 }
 
@@ -165,17 +260,30 @@ async fn record_cleanup(
         if removed && original.binding() == PathBinding::Missing {
             return db.mark_worktree_removed_for_path(&session_id, &worktree_path, &peer_ids);
         }
-        for peer_id in &peer_ids {
-            db.mark_session_worktree_removed(peer_id)?;
+        if removed {
+            for peer_id in &peer_ids {
+                db.mark_session_worktree_removed(peer_id)?;
+            }
+            return db.mark_session_worktree_removed(&session_id);
         }
-        db.mark_session_worktree_removed(&session_id)
+        db.record_replaced_worktree(&session_id, &worktree_path)
     })
     .await
     .ok()
 }
 
 impl WorktreeRetirement {
+    fn fence(&self) -> Option<WorktreeRetirementFence> {
+        let (Some(manager), WorktreeProbe::Present(identity)) = (&self.lsp_manager, &self.probe)
+        else {
+            return None;
+        };
+        (!is_repository_root(self.approved_repo_root.as_deref(), identity))
+            .then(|| manager.fence_worktree(identity))
+    }
+
     pub async fn run(self) -> WorktreeRemovalOutcome {
+        let fence = self.fence();
         let identity = match self.probe {
             WorktreeProbe::Missing => {
                 if let Some(manager) = &self.lsp_manager {
@@ -190,23 +298,18 @@ impl WorktreeRetirement {
             }
             WorktreeProbe::Present(identity) => identity,
         };
-        let approved = self.approved_repo_root.as_deref();
-        let lsp_manager = self
-            .lsp_manager
-            .filter(|_| !is_repository_root(approved, &identity));
-        if let Some(manager) = &lsp_manager {
-            let _ = manager.begin_retire_worktree(Arc::clone(&identity)).await;
+        if fence.is_some()
+            && let Some(manager) = &self.lsp_manager
+            && let Err(err) = manager.begin_retire_worktree(Arc::clone(&identity)).await
+        {
+            return WorktreeRemovalOutcome::kept(format!(
+                "Could not stop the worktree's language servers, so it was kept: {err}"
+            ));
         }
-        let outcome = match verify_worktree_removal(approved, &identity).await {
+        match verify_worktree_removal(self.approved_repo_root.as_deref(), &identity).await {
             Ok(verified) => verified.remove().await,
             Err(kept) => kept,
-        };
-        if outcome.is_removed()
-            && let Some(manager) = &lsp_manager
-        {
-            let _ = manager.begin_retire_worktree(identity).await;
         }
-        outcome
     }
 }
 
@@ -282,6 +385,9 @@ impl VerifiedWorktreeRemoval {
             GIT_COMMAND_LIMIT,
         )
         .await;
+        if !git_has_stopped(&result) {
+            return Err(moved.abandon("Git may still be moving the worktree"));
+        }
         match git_failure(&result) {
             None => Ok(moved),
             Some(reason) if !entry_may_exist(&moved.path) => {
@@ -341,26 +447,239 @@ impl MovedWorktree {
     }
 
     async fn remove_with_git(self) -> WorktreeRemovalOutcome {
-        let result = git_worktree(&self.repo, "remove", &[&self.path], GIT_REMOVE_LIMIT).await;
-        let interrupted = result.is_err();
-        let reason = match git_failure(&result) {
-            None if !entry_may_exist(&self.path) => {
-                let message = self.discard_private().err().map(|err| {
-                    format!(
-                        "The worktree was removed, but its private folder remains at {}: {err}",
-                        self.private.path().display()
-                    )
-                });
-                return WorktreeRemovalOutcome::new("removed", message);
-            }
-            None => "Git finished, but the worktree folder still exists".to_string(),
-            Some(reason) => format!("Git did not remove the worktree: {reason}"),
-        };
-        let mut outcome = self.restore(&reason).await;
-        if interrupted {
-            outcome.status = "failed";
+        match self.tracked_files().await {
+            Ok(files) => self.remove_tracked(files).await,
+            Err(reason) => self.restore(&reason).await,
         }
-        outcome
+    }
+
+    async fn tracked_files(&self) -> Result<Vec<TrackedFile>, String> {
+        if !holds_directory(&self.path, &self.original) {
+            return Err("The moved folder is not the verified worktree".to_string());
+        }
+        let listed = self.pinned_git(&["ls-files", "-v", "-z"]).await?;
+        let mut files = Vec::new();
+        for entry in listed.split(|byte| *byte == 0) {
+            let Some((tag, [b' ', name @ ..])) = entry.split_first() else {
+                continue;
+            };
+            let relative = PathBuf::from(OsStr::from_bytes(name));
+            match FileStamp::read(&self.path.join(&relative)) {
+                Ok(stamp) if *tag == b'H' => files.push(TrackedFile { relative, stamp }),
+                Err(err) if *tag == b'S' && err.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "Git does not check {} for changes",
+                        relative.display()
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!("Could not check {}: {err}", relative.display()));
+                }
+            }
+        }
+        let status = self
+            .pinned_git(&[
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignored=traditional",
+            ])
+            .await?;
+        if !status.is_empty() {
+            return Err("The worktree gained changes while it was being removed".to_string());
+        }
+        Ok(files)
+    }
+
+    async fn remove_tracked(self, files: Vec<TrackedFile>) -> WorktreeRemovalOutcome {
+        let private = self.private.path().to_path_buf();
+        let task = tokio::task::spawn_blocking(move || {
+            let emptied = self.empty_folder(&files);
+            (self, emptied)
+        });
+        match task.await {
+            Ok((moved, Emptied::Removed)) => moved.unregister().await,
+            Ok((moved, Emptied::Returned(reason))) => moved.restore(&reason).await,
+            Ok((_, Emptied::Stranded(reason))) => preserved_outcome(&reason, private),
+            Err(err) => preserved_outcome(&format!("The removal stopped: {err}"), private),
+        }
+    }
+
+    fn empty_folder(&self, files: &[TrackedFile]) -> Emptied {
+        let held = self
+            .private
+            .path()
+            .join(format!("tracked-{}", uuid::Uuid::new_v4()));
+        if let Err(err) = DirBuilder::new().mode(0o700).create(&held) {
+            return Emptied::Returned(format!("Could not prepare the removal: {err}"));
+        }
+        let emptied = self
+            .set_aside(files, &held)
+            .and_then(|()| self.remove_tracked_folders(files))
+            .and_then(|()| self.remove_emptied_folder());
+        if let Err(reason) = emptied {
+            return match self.put_back(files, &held) {
+                Ok(()) => Emptied::Returned(reason),
+                Err(err) => {
+                    Emptied::Stranded(format!("{reason}. Some files could not be put back: {err}"))
+                }
+            };
+        }
+        let mut all_removed = true;
+        for (index, file) in files.iter().enumerate() {
+            let path = held.join(index.to_string());
+            all_removed &= file.is_unchanged_at(&path) && fs::remove_file(&path).is_ok();
+        }
+        if !all_removed {
+            return Emptied::Stranded(
+                "Some files changed or could not be removed at the last step".to_string(),
+            );
+        }
+        let _ = fs::remove_dir(&held);
+        Emptied::Removed
+    }
+
+    fn set_aside(&self, files: &[TrackedFile], held: &Path) -> Result<(), String> {
+        for (index, file) in files.iter().enumerate() {
+            fs::rename(self.path.join(&file.relative), held.join(index.to_string()))
+                .map_err(|err| format!("Could not set {} aside: {err}", file.relative.display()))?;
+        }
+        for (index, file) in files.iter().enumerate() {
+            if !file.is_unchanged_at(&held.join(index.to_string())) {
+                return Err(format!(
+                    "{} was replaced or changed while the worktree was being removed",
+                    file.relative.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_tracked_folders(&self, files: &[TrackedFile]) -> Result<(), String> {
+        let folders: BTreeSet<&Path> = files
+            .iter()
+            .flat_map(|file| file.relative.ancestors().skip(1))
+            .filter(|folder| !folder.as_os_str().is_empty())
+            .collect();
+        for folder in folders.into_iter().rev() {
+            if let Err(err) = fs::remove_dir(self.path.join(folder))
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(format!(
+                    "The folder {} could not be removed: {err}",
+                    folder.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn put_back(&self, files: &[TrackedFile], held: &Path) -> io::Result<()> {
+        let mut result = Ok(());
+        for (index, file) in files.iter().enumerate() {
+            let source = held.join(index.to_string());
+            if !entry_may_exist(&source) {
+                continue;
+            }
+            let target = self.path.join(&file.relative);
+            let returned = target
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| rename_no_replace(&source, &target));
+            if returned.is_err() {
+                result = returned;
+            }
+        }
+        result?;
+        fs::remove_dir(held)
+    }
+
+    async fn unregister(self) -> WorktreeRemovalOutcome {
+        let unregistered =
+            git_worktree(&self.repo, "remove", &[&self.path], GIT_COMMAND_LIMIT).await;
+        let message = if let Some(reason) = git_failure(&unregistered) {
+            Some(format!(
+                "The worktree was removed, but its git registration remains: {reason}"
+            ))
+        } else {
+            self.discard_private().err().map(|err| {
+                format!(
+                    "The worktree was removed, but its private folder remains at {}: {err}",
+                    self.private.path().display()
+                )
+            })
+        };
+        WorktreeRemovalOutcome::new("removed", message)
+    }
+
+    async fn pinned_git(&self, args: &[&str]) -> Result<Vec<u8>, String> {
+        let mut cmd = git_command(&self.path);
+        cmd.env("GIT_DIR", self.admin.path())
+            .env("GIT_WORK_TREE", &self.path)
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(["-c", "core.checkStat=default"])
+            .args(["-c", "core.trustctime=true"])
+            .args(args);
+        let result = run_git(cmd, GIT_COMMAND_LIMIT).await;
+        match (git_failure(&result), result) {
+            (None, Ok(output)) => Ok(output.stdout),
+            (reason, _) => Err(format!(
+                "Git could not check the moved worktree: {}",
+                reason.unwrap_or_default()
+            )),
+        }
+    }
+
+    fn remove_emptied_folder(&self) -> Result<(), String> {
+        if !holds_directory(&self.path, &self.original) {
+            return Err("The worktree was replaced while it was being removed".to_string());
+        }
+        let only_git_entry = fs::read_dir(&self.path)
+            .and_then(|mut entries| {
+                entries.try_fold(true, |only, entry| Ok(only && entry?.file_name() == ".git"))
+            })
+            .map_err(|err| format!("The emptied worktree could not be read: {err}"))?;
+        if !only_git_entry {
+            return Err("The worktree still holds files that git does not track".to_string());
+        }
+        let git_entry = self.path.join(".git");
+        let held = self
+            .admin
+            .path()
+            .join(format!("af-retired-gitfile-{}", uuid::Uuid::new_v4()));
+        fs::rename(&git_entry, &held)
+            .map_err(|err| format!("The worktree link could not be set aside: {err}"))?;
+        let reason = if !self.is_own_gitfile(&held) {
+            "The worktree link was replaced while it was being removed".to_string()
+        } else if let Err(err) = fs::remove_dir(&self.path) {
+            format!("The emptied worktree could not be removed: {err}")
+        } else {
+            return Ok(());
+        };
+        match fs::hard_link(&held, &git_entry) {
+            Ok(()) => {
+                let _ = fs::remove_file(&held);
+                Err(reason)
+            }
+            Err(err) => Err(format!(
+                "{reason}. Its link is preserved at {}: {err}",
+                held.display()
+            )),
+        }
+    }
+
+    fn is_own_gitfile(&self, gitfile: &Path) -> bool {
+        gitfile_target(gitfile, &self.path).is_some_and(|target| target == self.admin.path())
+    }
+
+    fn abandon(&self, reason: &str) -> WorktreeRemovalOutcome {
+        let location = if entry_may_exist(&self.path) {
+            self.path.clone()
+        } else {
+            self.original.path().to_path_buf()
+        };
+        preserved_outcome(reason, location)
     }
 
     async fn restore(self, reason: &str) -> WorktreeRemovalOutcome {
@@ -372,38 +691,100 @@ impl MovedWorktree {
             ));
         }
         let target = self.original.path();
-        let mut location = self.path.clone();
-        if let WorktreeProbe::Present(held) = WorktreeIdentity::capture(&self.path)
-            && !entry_may_exist(target)
+        let may_return = registered_admin(&self.path)
+            .is_some_and(|admin| !entry_may_exist(&admin.join("locked")));
+        if may_return
+            && let WorktreeProbe::Present(held) = WorktreeIdentity::capture(&self.path)
+            && held.path() == self.path
+            && rename_no_replace(&self.path, target).is_ok()
         {
-            let _ =
-                git_worktree(&self.repo, "move", &[&self.path, target], GIT_COMMAND_LIMIT).await;
-            if holds_directory(target, &held) {
-                let _ = self.discard_private();
-                return WorktreeRemovalOutcome::kept(format!(
-                    "{reason}. The worktree was moved back to its original path"
+            if !holds_directory(target, &held) {
+                return preserved_outcome(reason, target.to_path_buf());
+            }
+            let repaired = git_worktree(&self.repo, "repair", &[target], GIT_COMMAND_LIMIT).await;
+            let _ = self.discard_private();
+            let mut message = format!("{reason}. The worktree was moved back to its original path");
+            if registered_admin(target).is_none() {
+                message.push_str(&format!(
+                    ", but its git registration needs `git worktree repair`: {}",
+                    git_failure(&repaired).unwrap_or_default()
                 ));
             }
-            if let Some(name) = self.path.file_name() {
-                let nested = target.join(name);
-                if holds_directory(&nested, &held) {
-                    location = nested;
-                }
-            }
+            return WorktreeRemovalOutcome::kept(message);
         }
-        let message = format!(
-            "{reason}. The worktree could not be moved back and is preserved at {}",
-            location.display()
-        );
-        eprintln!("worktree cleanup: {message}");
-        let mut outcome = WorktreeRemovalOutcome::failed(message);
-        outcome.preserved_at = Some(location);
-        outcome
+        self.abandon(reason)
     }
 
     fn discard_private(&self) -> io::Result<()> {
         fs::remove_dir(self.private.path())
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    size: u64,
+    modified: (i64, i64),
+}
+
+impl FileStamp {
+    fn read(path: &Path) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_dir() {
+            return Err(io::Error::other("a folder took the place of a file"));
+        }
+        Ok(Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            mode: meta.mode(),
+            size: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+        })
+    }
+}
+
+struct TrackedFile {
+    relative: PathBuf,
+    stamp: FileStamp,
+}
+
+impl TrackedFile {
+    fn is_unchanged_at(&self, path: &Path) -> bool {
+        FileStamp::read(path).is_ok_and(|stamp| stamp == self.stamp)
+    }
+}
+
+enum Emptied {
+    Removed,
+    Returned(String),
+    Stranded(String),
+}
+
+fn preserved_outcome(reason: &str, location: PathBuf) -> WorktreeRemovalOutcome {
+    let message = format!(
+        "{reason}. The worktree could not be moved back and is preserved at {}",
+        location.display()
+    );
+    eprintln!("worktree cleanup: {message}");
+    let mut outcome = WorktreeRemovalOutcome::failed(message);
+    outcome.preserved_at = Some(location);
+    outcome
+}
+
+fn gitfile_target(gitfile: &Path, worktree: &Path) -> Option<PathBuf> {
+    if !fs::symlink_metadata(gitfile).ok()?.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(gitfile).ok()?;
+    let target = raw.trim().strip_prefix("gitdir:")?;
+    fs::canonicalize(worktree.join(target.trim())).ok()
+}
+
+fn registered_admin(worktree: &Path) -> Option<PathBuf> {
+    let git_entry = worktree.join(".git");
+    gitfile_target(&git_entry, worktree).filter(|admin| admin_points_to_worktree(admin, &git_entry))
 }
 
 fn holds_directory(path: &Path, expected: &WorktreeIdentity) -> bool {
@@ -429,10 +810,14 @@ async fn run_git(mut cmd: Command, limit: Duration) -> io::Result<Output> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
     let (Some(mut stdout_pipe), Some(mut stderr_pipe)) = (child.stdout.take(), child.stderr.take())
     else {
-        return Err(io::Error::other("git output is unavailable"));
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "git output is unavailable and git may still be running",
+        ));
     };
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -444,23 +829,39 @@ async fn run_git(mut cmd: Command, limit: Duration) -> io::Result<Output> {
         )
     })
     .await;
-    match finished {
-        Ok(result) => {
-            let (_, _, status) = result?;
-            Ok(Output {
+    let failure = match finished {
+        Ok(Ok((_, _, status))) => {
+            return Ok(Output {
                 status,
                 stdout,
                 stderr,
-            })
+            });
         }
-        Err(_) => {
-            let _ = tokio::time::timeout(GIT_KILL_LIMIT, child.kill()).await;
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("git did not finish within {} seconds", limit.as_secs()),
-            ))
+        Ok(Err(err)) => io::Error::other(format!("git output could not be read: {err}")),
+        Err(_) => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("git did not finish within {} seconds", limit.as_secs()),
+        ),
+    };
+    let stopped = tokio::time::timeout(GIT_KILL_LIMIT, async {
+        if child.try_wait()?.is_none() {
+            child.kill().await?;
         }
+        tokio::io::copy(&mut stdout_pipe, &mut tokio::io::sink()).await?;
+        tokio::io::copy(&mut stderr_pipe, &mut tokio::io::sink()).await
+    })
+    .await;
+    match stopped {
+        Ok(Ok(_)) => Err(failure),
+        _ => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!("{failure}; git may still be running"),
+        )),
     }
+}
+
+fn git_has_stopped(result: &io::Result<Output>) -> bool {
+    !matches!(result, Err(err) if err.kind() == io::ErrorKind::ResourceBusy)
 }
 
 async fn git_worktree(
@@ -632,11 +1033,25 @@ pub async fn verify_worktree_removal(
     }
     match git_stdout(
         canon_wt,
-        &["status", "--porcelain", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored=traditional",
+        ],
     )
     .await
     {
         Some(stdout) if stdout.is_empty() => {}
+        Some(stdout)
+            if stdout
+                .split(|byte| *byte == b'\n')
+                .all(|line| line.is_empty() || line.starts_with(b"!! ")) =>
+        {
+            return Err(WorktreeRemovalOutcome::kept(
+                "The worktree holds files that git ignores, so it was kept",
+            ));
+        }
         Some(_) => {
             return Err(WorktreeRemovalOutcome::kept(
                 "The worktree has uncommitted or untracked changes, so it was kept",
@@ -687,6 +1102,8 @@ mod tests {
             fixture.git(&["init"]);
             fs::write(fixture.repo.join("README.md"), "initial\n").expect("readme");
             fs::write(fixture.repo.join(".gitignore"), "target/\n").expect("gitignore");
+            fs::create_dir_all(fixture.repo.join("src/deep")).expect("source dirs");
+            fs::write(fixture.repo.join("src/deep/lib.txt"), "tracked\n").expect("source");
             fixture.git(&["add", "."]);
             fixture.git(&["commit", "-m", "init"]);
             fixture.add_worktree();
@@ -747,8 +1164,9 @@ mod tests {
             SessionWorktreeCleanup {
                 db: Arc::clone(db),
                 session_id: session_id.to_string(),
+                realtime: None,
                 worktree_path: self.worktree.display().to_string(),
-                peer_ids: Vec::new(),
+                stale_cutoff: None,
                 retirement: WorktreeRetirement {
                     approved_repo_root: Some(self.repo.clone()),
                     probe: WorktreeIdentity::capture(&self.worktree),
@@ -793,10 +1211,157 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worktree_retirement_removes_clean_worktree_with_ignored_files_and_registration() {
+    async fn worktree_retirement_preserves_ignored_files_and_nested_repositories() {
+        for nested_repo in [false, true] {
+            let fixture = Fixture::new();
+            let ignored = fixture.worktree.join("target/private");
+            fs::create_dir_all(&ignored).expect("ignored dir");
+            if nested_repo {
+                fixture.git(&["init", ignored.to_str().expect("utf8 path")]);
+            }
+            fs::write(ignored.join("credentials"), "keep\n").expect("ignored file");
+
+            let outcome = fixture
+                .session_cleanup()
+                .0
+                .begin(None)
+                .await
+                .expect("cleanup task")
+                .outcome;
+
+            assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+            assert!(ignored.join("credentials").exists());
+            assert!(fixture.worktree.join("README.md").exists());
+            assert_eq!(fixture.private_folders(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_returns_ignored_and_nested_content_added_after_the_move() {
         let fixture = Fixture::new();
-        fs::create_dir(fixture.worktree.join("target")).expect("ignored dir");
-        fs::write(fixture.worktree.join("target/out"), "built\n").expect("ignored file");
+        let nested = fixture.worktree.join("target/nested");
+        let path = nested.to_str().expect("utf8 path");
+        let verified = fixture.verified().await;
+        fixture.git(&["worktree", "add", "--detach", path, "HEAD"]);
+        let Ok(moved) = verified.move_into_private().await else {
+            panic!("git moves a worktree that holds ignored content");
+        };
+
+        let outcome = moved.remove_with_git().await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert!(nested.join("README.md").exists());
+        assert!(fixture.worktree.join("README.md").exists());
+        assert_eq!(fixture.private_folders(), 0);
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_never_empties_a_clean_worktree_swapped_into_private() {
+        let fixture = Fixture::new();
+        let moved = fixture.moved().await;
+        let path = moved.path.clone();
+        let original = fixture.root.join("taken");
+        fs::rename(&path, &original).expect("take original");
+        let other = fixture.root.join("other");
+        fixture.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            other.to_str().expect("utf8 path"),
+            "HEAD",
+        ]);
+        fs::rename(&other, &path).expect("swap in another worktree");
+
+        let outcome = moved.remove_with_git().await;
+
+        assert!(!outcome.is_removed(), "{outcome:?}");
+        let survivors = [&path, &fixture.worktree, &original]
+            .into_iter()
+            .filter(|dir| dir.join("README.md").exists())
+            .count();
+        assert_eq!(survivors, 2);
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_a_worktree_replaced_before_the_archive() {
+        let fixture = Fixture::new();
+        let (_, db, session_id) = fixture.session_cleanup();
+        db.set_session_archived(&session_id, true).expect("archive");
+        fs::rename(&fixture.worktree, fixture.root.join("moved")).expect("move original");
+        fixture.add_worktree();
+
+        let result = fixture
+            .cleanup_for(&db, &session_id)
+            .begin(None)
+            .await
+            .expect("cleanup task");
+
+        assert_eq!(result.outcome.status, "kept_changes");
+        assert!(fixture.worktree.join("README.md").exists());
+        assert!(
+            result
+                .session
+                .is_some_and(|session| session.worktree_removed_at.is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_a_worktree_that_gained_a_live_session() {
+        let fixture = Fixture::new();
+        let (cleanup, db, session_id) = fixture.session_cleanup();
+        let path = fixture.worktree.display().to_string();
+        db.create_session(
+            &json!({ "provider": "claude", "cwd": path }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("late co-owner");
+
+        let result = cleanup.begin(None).await.expect("cleanup task");
+
+        assert_eq!(result.outcome.status, "kept_changes");
+        assert!(fixture.worktree.join("README.md").exists());
+        let session = db.get_session(&session_id).expect("session");
+        assert!(session.worktree_removed_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_publishes_the_recorded_absence() {
+        let fixture = Fixture::new();
+        let (_, db, session_id) = fixture.session_cleanup();
+        fs::rename(&fixture.worktree, fixture.root.join("moved")).expect("move original");
+        let realtime = Arc::new(Batch4State::default());
+        let mut events = realtime.subscribe();
+        let mut cleanup = fixture.cleanup_for(&db, &session_id);
+        cleanup.realtime = Some(realtime);
+
+        let result = cleanup.begin(None).await.expect("cleanup task");
+
+        assert_eq!(result.outcome.status, "none");
+        assert!(result.session.is_some());
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            seen.push(event.event_type.clone());
+        }
+        assert!(
+            seen.iter().any(|kind| kind == "session.updated"),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_reports_git_children_that_outlive_the_limit() {
+        let mut cmd = crate::git_env::command_tokio_without_git_env("sh");
+        cmd.args(["-c", "sleep 8 & wait"]);
+
+        let result = run_git(cmd, Duration::from_millis(200)).await;
+
+        assert!(result.is_err());
+        assert!(!git_has_stopped(&result));
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_removes_clean_worktree_and_registration() {
+        let fixture = Fixture::new();
         let verified = fixture.verified().await;
         let admin = verified.admin.path().to_path_buf();
 
@@ -912,6 +1477,177 @@ mod tests {
         );
         assert!(fixture.worktree.join("README.md").exists());
         assert_eq!(fixture.private_folders(), 0);
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_returns_a_subdirectory_swapped_after_the_last_check() {
+        let fixture = Fixture::new();
+        let moved = fixture.moved().await;
+        let files = moved.tracked_files().await.expect("clean files");
+        assert_eq!(files.len(), 3);
+        let src = moved.path.join("src");
+        fs::rename(&src, fixture.root.join("old-src")).expect("take subdirectory");
+        fs::create_dir_all(src.join("deep")).expect("new subdirectory");
+        fs::write(src.join("deep/lib.txt"), "newcome\n").expect("same name and size");
+
+        let outcome = moved.remove_tracked(files).await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert_eq!(
+            fs::read_to_string(fixture.worktree.join("src/deep/lib.txt")).expect("new content"),
+            "newcome\n"
+        );
+        assert!(fixture.root.join("old-src/deep/lib.txt").exists());
+        assert!(fixture.worktree.join("README.md").exists());
+        assert!(registered_admin(&fixture.worktree).is_some());
+        assert_eq!(fixture.private_folders(), 0);
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_files_hidden_from_git_status() {
+        let fixture = Fixture::new();
+        let path = fixture.worktree.to_str().expect("utf8 path");
+        fixture.git(&[
+            "-C",
+            path,
+            "update-index",
+            "--assume-unchanged",
+            "README.md",
+        ]);
+        fs::write(fixture.worktree.join("README.md"), "hidden edit\n").expect("hidden edit");
+
+        let outcome = fixture.verified().await.remove().await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert_eq!(
+            fs::read_to_string(fixture.worktree.join("README.md")).expect("hidden edit"),
+            "hidden edit\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_restore_never_replaces_a_new_empty_folder() {
+        let fixture = Fixture::new();
+        let moved = fixture.moved().await;
+        let path = moved.path.clone();
+        fs::create_dir(&fixture.worktree).expect("newcomer");
+        let newcomer = fixture.identity();
+
+        let outcome = moved.restore("stopped").await;
+
+        assert_eq!(outcome.status, "failed", "{outcome:?}");
+        assert_eq!(outcome.preserved_at, Some(path.clone()));
+        assert!(path.join("README.md").exists());
+        assert_eq!(newcomer.binding(), PathBinding::Same);
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_sessions_without_a_complete_creation_identity() {
+        let fixture = Fixture::new();
+        let (_, db, session_id) = fixture.session_cleanup();
+        let key = format!("session_worktree_identity:{session_id}");
+        let path = fixture.worktree.display().to_string();
+        for value in [
+            Some(json!({ "path": path }).to_string()),
+            Some(json!({ "path": "/elsewhere", "id": "1:1" }).to_string()),
+            Some("not json".to_string()),
+            None,
+        ] {
+            db.with_conn(|conn| {
+                match &value {
+                    Some(value) => conn.execute(
+                        "UPDATE desk_flags SET value = ?2 WHERE key = ?1",
+                        [&key, value],
+                    )?,
+                    None => conn.execute("DELETE FROM desk_flags WHERE key = ?1", [&key])?,
+                };
+                Ok(())
+            })
+            .expect("legacy identity");
+
+            let result = fixture
+                .cleanup_for(&db, &session_id)
+                .begin(None)
+                .await
+                .expect("cleanup task");
+
+            assert_eq!(result.outcome.status, "kept_changes", "{value:?}");
+            assert!(result.session.is_none());
+            assert!(fixture.worktree.join("README.md").exists());
+            let session = db.get_session(&session_id).expect("session");
+            assert!(session.worktree_removed_at.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_scheduler_waits_for_live_terminals() {
+        use crate::pty_registry::{ManagedPtyEntry, PtySessionSharedState, ScrollbackBuffer};
+
+        let fixture = Fixture::new();
+        let (_, db, _) = fixture.session_cleanup();
+        let data_dir = fixture.root.join("data");
+        fs::create_dir(&data_dir).expect("data dir");
+        db.patch_settings_json(
+            &data_dir,
+            &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
+        )
+        .expect("enable cleanup");
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "terminals",
+                "path": fixture.repo.display().to_string()
+            }))
+            .expect("project");
+        let session_id = db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET project_id = ?1, updated_at = '2020-01-01T00:00:00Z'",
+                    [&project.id],
+                )?;
+                Ok(conn.query_row("SELECT id FROM sessions", [], |row| row.get::<_, String>(0))?)
+            })
+            .expect("stale session");
+        let realtime = Arc::new(Batch4State::default());
+        let state = Arc::new(Mutex::new(PtySessionSharedState {
+            scrollback: ScrollbackBuffer::new(16),
+            cols: 80,
+            rows: 24,
+            active_client: None,
+            detached_at: None,
+            exited: false,
+            exit_code: None,
+            exited_at: None,
+        }));
+        let entry = ManagedPtyEntry {
+            pid: 0,
+            session_id: Some(session_id),
+            cmd_tx: tokio::sync::mpsc::channel(1).0,
+            state: Arc::clone(&state),
+            detach_notify: Arc::new(tokio::sync::Notify::new()),
+            task: tokio::spawn(std::future::pending()),
+        };
+        assert!(
+            realtime
+                .pty_sessions
+                .insert_entry("pty-test".to_string(), entry)
+                .is_ok()
+        );
+        let tick = || {
+            crate::schedule::run_worktree_cleanup_tick(
+                &db,
+                &data_dir,
+                af_desk_db::write::now_millis(),
+                None,
+                Some(Arc::clone(&realtime)),
+            )
+        };
+
+        assert_eq!(tick().await, 0);
+        assert!(fixture.worktree.join("README.md").exists());
+
+        state.lock().expect("terminal state").exited = true;
+        assert_eq!(tick().await, 1);
+        assert!(!fixture.worktree.exists());
     }
 
     #[tokio::test]

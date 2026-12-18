@@ -45,12 +45,7 @@ use crate::worktree_retirement::{
 
 enum ArchivedWorktree {
     None,
-    Shared,
-    Owned {
-        path: String,
-        probe: WorktreeProbe,
-        peer_ids: Vec<String>,
-    },
+    Owned { path: String, probe: WorktreeProbe },
 }
 
 fn extract_prompt_text(body: &Value) -> Option<String> {
@@ -2858,15 +2853,9 @@ pub async fn handle(
                         .filter(|s| archive && !s.is_empty())
                     {
                         Some(p) if session.worktree_removed_at.is_none() => {
-                            let probe = WorktreeIdentity::capture(Path::new(p));
-                            if db.has_other_live_session_in_worktree(&sid_c, p)? {
-                                ArchivedWorktree::Shared
-                            } else {
-                                ArchivedWorktree::Owned {
-                                    path: p.to_string(),
-                                    probe,
-                                    peer_ids: db.find_sessions_referencing_worktree(&sid_c, p)?,
-                                }
+                            ArchivedWorktree::Owned {
+                                path: p.to_string(),
+                                probe: WorktreeIdentity::capture(Path::new(p)),
                             }
                         }
                         _ => ArchivedWorktree::None,
@@ -2876,23 +2865,20 @@ pub async fn handle(
                 .await;
                 let (mut session, seq, approved_repo, worktree) = match res {
                     Ok(tuple) => tuple,
-                    Err(err) => return Some(db_error_response(err, &b1)),
+                    Err(err) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        return Some(db_error_response(err, &b1));
+                    }
                 };
                 let worktree_result = match worktree {
                     ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
-                    ArchivedWorktree::Shared => WorktreeRemovalOutcome::kept(
-                        "Another session still references this worktree, so it was kept",
-                    ),
-                    ArchivedWorktree::Owned {
-                        path,
-                        probe,
-                        peer_ids,
-                    } => {
+                    ArchivedWorktree::Owned { path, probe } => {
                         let cleanup = SessionWorktreeCleanup {
                             db: Arc::clone(ctx.db),
+                            realtime: Some(Arc::clone(ctx.realtime)),
                             session_id: sid.clone(),
                             worktree_path: path,
-                            peer_ids,
+                            stale_cutoff: None,
                             retirement: WorktreeRetirement {
                                 approved_repo_root: approved_repo,
                                 probe,

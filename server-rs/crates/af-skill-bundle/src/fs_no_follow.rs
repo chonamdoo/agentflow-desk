@@ -931,6 +931,21 @@ pub fn read_utf8_no_follow_ancestors(
     })
 }
 
+pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+        Ok(())
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+    {
+        let _ = (from, to);
+        Err(std::io::Error::from(ErrorKind::Unsupported))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DirIdentity {
     pub dev: u64,
@@ -1358,7 +1373,7 @@ mod tests {
 
     use super::{
         DirEntryKind, PinnedDirHandle, dir_identity_for_existing_path, dup_dir_fd_cloexec,
-        open_dir_fd_no_follow,
+        open_dir_fd_no_follow, rename_no_replace,
     };
 
     fn fresh_temp_dir(tag: &str) -> std::path::PathBuf {
@@ -1372,6 +1387,27 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn rename_no_replace_never_overwrites_an_empty_folder() {
+        let base = fresh_temp_dir("no-replace");
+        let from = base.join("from");
+        let to = base.join("to");
+        fs::create_dir(&from).expect("source");
+        fs::create_dir(&to).expect("newcomer");
+        let newcomer = dir_identity_for_existing_path(&to);
+
+        let err = rename_no_replace(&from, &to).expect_err("target exists");
+
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(from.is_dir());
+        assert_eq!(dir_identity_for_existing_path(&to), newcomer);
+        fs::remove_dir(&to).expect("remove newcomer");
+        rename_no_replace(&from, &to).expect("free target");
+        assert!(!from.exists());
+        assert!(to.is_dir());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

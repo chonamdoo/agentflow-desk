@@ -62,6 +62,7 @@ pub mod tool_schema;
 pub mod types;
 pub mod validation;
 pub mod work_items;
+pub mod worktree_claims;
 pub mod write;
 pub mod write_bots;
 pub mod write_realtime;
