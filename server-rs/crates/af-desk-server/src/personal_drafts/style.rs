@@ -130,11 +130,6 @@ async fn generate<A: DraftAccess>(
         let result = outcome.and_then(|outcome| {
             grant.confirm(|| {
                 verify(&grant, &original.scope)?;
-                if matches!(outcome, DraftCompletion::Success(_))
-                    && db.personal_style_succeeded(&original, &generation)?
-                {
-                    return Err(grant.violated_locked(PersonalViolation::DuplicateExecution));
-                }
                 db.finish_personal_style(&original, &generation, outcome, now(), || {
                     verify(&grant, &original.scope).is_ok()
                 })
@@ -154,7 +149,8 @@ async fn apply<A: DraftAccess>(
     id: &str,
     executor: impl FnOnce(A, DraftJob, model::Prompt, Cancel) -> DraftCompletion + Send + 'static,
 ) -> Reply {
-    let scope = match access.scope() {
+    let available = access.clone();
+    let scope = match run_db(req.db, move |_| available.available()).await {
         Ok(value) => value,
         Err(e) => return db_error(req, e),
     };

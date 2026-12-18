@@ -6,7 +6,6 @@ use af_desk_db::personal_assist::validate_style_example_text;
 use af_desk_db::personal_drafts::{
     DRAFT_LIFETIME_MS, DraftCompletion, DraftJob, DraftResult, DraftScope,
 };
-use af_desk_db::personal_safety::PersonalViolation;
 use af_desk_db::{DbError, DeskDb};
 use af_journey_runner::state_model::hmac_sha256_hex;
 use bytes::Bytes;
@@ -38,7 +37,9 @@ struct DraftRequest {
 pub(crate) trait DraftAccess: Clone + Send + Sync + 'static {
     fn scope(&self) -> Result<DraftScope, DbError>;
     fn confirm<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError>;
-    fn violated_locked(&self, violation: PersonalViolation) -> DbError;
+    fn available(&self) -> Result<DraftScope, DbError> {
+        self.scope()
+    }
 }
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
@@ -216,11 +217,6 @@ async fn complete<A: DraftAccess>(
         let result = outcome.and_then(|outcome| {
             grant.confirm(|| {
                 verify(&grant, &job.scope)?;
-                if matches!(outcome, DraftCompletion::Success(_))
-                    && db.personal_draft_succeeded(&job)?
-                {
-                    return Err(grant.violated_locked(PersonalViolation::DuplicateExecution));
-                }
                 db.finish_personal_draft(&job, outcome, now(), || {
                     verify(&grant, &job.scope).is_ok()
                 })
@@ -266,7 +262,8 @@ async fn dispatch<A: DraftAccess>(
     access: A,
     executor: impl FnOnce(A, DraftJob, String, Cancel) -> DraftCompletion + Send + 'static,
 ) -> Reply {
-    let scope = match access.scope() {
+    let available = access.clone();
+    let scope = match run_db(req.db, move |_| available.available()).await {
         Ok(s) => s,
         Err(err) => return db_error(req, err),
     };

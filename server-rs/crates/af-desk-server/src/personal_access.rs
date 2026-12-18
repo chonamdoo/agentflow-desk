@@ -1,7 +1,8 @@
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use af_desk_db::personal_assist::validate_opaque_id;
-use af_desk_db::personal_safety::PersonalViolation;
+use af_desk_db::personal_drafts::DraftScope;
+use af_desk_db::personal_safety::{PersonalViolation, is_safety_error, observed_violation};
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode, header::CACHE_CONTROL};
@@ -164,9 +165,7 @@ impl PersonalAssistGrant {
             {
                 return Err(denied());
             }
-            let value = action()?;
-            self.b2.personal.ensure_released(&self.db)?;
-            Ok(value)
+            self.b2.personal.settle_action(&self.db, action())
         })
     }
 
@@ -235,7 +234,7 @@ pub(crate) fn change_owner_settings(
 ) -> Result<serde_json::Value, DbError> {
     b2.with_remote_access_lock(|| {
         if af_desk_db::settings::accepts_reply_style_disable(patch, is_owner)? {
-            b2.personal.retire_feature_generation()?;
+            b2.personal.retire_feature_generation();
         }
         db.patch_settings_json_for_actor(data_dir, patch, is_owner)
     })
@@ -420,22 +419,37 @@ impl PersonalAccess {
         Ok(*feature.get_or_insert_with(Uuid::new_v4))
     }
 
-    fn retire_feature_generation(&self) -> Result<(), DbError> {
-        *self.feature.lock().map_err(|_| DbError::Poisoned)? = Some(Uuid::new_v4());
-        Ok(())
+    fn retire_feature_generation(&self) {
+        *self.feature.lock().unwrap_or_else(PoisonError::into_inner) = Some(Uuid::new_v4());
     }
 
     fn ensure_released(&self, db: &DeskDb) -> Result<(), DbError> {
-        let verdict = self.release.check(db);
-        if verdict.is_err() {
-            self.retire_feature_generation()?;
-        }
-        verdict
+        self.release.check(db).map_err(|_| self.stop(db, None))
     }
 
     fn stop(&self, db: &DeskDb, violation: Option<PersonalViolation>) -> DbError {
-        let reason = self.release.close(db, violation);
-        self.retire_feature_generation().err().unwrap_or(reason)
+        self.release.trip(violation);
+        self.retire_feature_generation();
+        self.release.settle(db);
+        unavailable()
+    }
+
+    fn settle_action<T>(&self, db: &DeskDb, result: Result<T, DbError>) -> Result<T, DbError> {
+        if let Err(error) = &result
+            && is_safety_error(error)
+        {
+            return Err(self.stop(db, observed_violation(error)));
+        }
+        self.ensure_released(db)?;
+        result
+    }
+
+    pub(crate) fn finish(&self, b2: &Batch2State, db: &DeskDb) {
+        b2.with_remote_access_lock(|| {
+            let clean = self.release.begin_shutdown();
+            self.retire_feature_generation();
+            self.release.finish_shutdown(db, clean);
+        });
     }
 
     fn identity(
@@ -574,7 +588,7 @@ fn session_lost() -> DbError {
 }
 
 impl crate::personal_drafts::DraftAccess for DraftGrant {
-    fn scope(&self) -> Result<af_desk_db::personal_drafts::DraftScope, DbError> {
+    fn scope(&self) -> Result<DraftScope, DbError> {
         let issued = &self.grant;
         let generation = issued.principal.generation(&issued.b2, &issued.binding);
         let missing = match &issued.principal {
@@ -597,7 +611,7 @@ impl crate::personal_drafts::DraftAccess for DraftGrant {
         }
         let (session_id, grant_generation, account_generation, feature_generation) =
             issued.draft_identity()?;
-        Ok(af_desk_db::personal_drafts::DraftScope {
+        Ok(DraftScope {
             account_id: issued.context.account_id.clone(),
             session_id,
             grant_generation,
@@ -613,31 +627,35 @@ impl crate::personal_drafts::DraftAccess for DraftGrant {
                 .db
                 .personal_install_owner(false)?
                 .ok_or_else(session_lost)?;
-            self.scope()?;
+            self.available_locked()?;
             if owner != issued.context.account_id || binding != issued.binding {
                 return Err(denied());
             }
-            let personal = &issued.b2.personal;
-            personal.ensure_released(&issued.db)?;
-            let saved = || {
-                issued
-                    .db
-                    .personal_style_example_ids(&owner)
-                    .map_err(|_| personal.stop(&issued.db, None))
-            };
-            let before = saved()?;
-            let result = f();
-            if saved()?.iter().any(|id| !before.contains(id)) {
-                return Err(self.violated_locked(PersonalViolation::UnrequestedSave));
-            }
-            personal.ensure_released(&issued.db)?;
-            result
+            issued.b2.personal.settle_action(&issued.db, f())
         })
     }
 
-    fn violated_locked(&self, violation: PersonalViolation) -> DbError {
+    fn available(&self) -> Result<DraftScope, DbError> {
+        self.grant
+            .b2
+            .with_remote_access_lock(|| self.available_locked())
+    }
+}
+
+impl DraftGrant {
+    fn available_locked(&self) -> Result<DraftScope, DbError> {
         let issued = &self.grant;
-        issued.b2.personal.stop(&issued.db, Some(violation))
+        let scope = crate::personal_drafts::DraftAccess::scope(self);
+        if !matches!(
+            scope,
+            Err(DbError::Forbidden {
+                code: "session_expired",
+                ..
+            })
+        ) {
+            issued.b2.personal.ensure_released(&issued.db)?;
+        }
+        scope
     }
 }
 

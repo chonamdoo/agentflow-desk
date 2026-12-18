@@ -586,6 +586,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         if let Some(existing) = suggestion_for_request_on_conn(&tx, &account_id, &request_id)? {
             let open_for_device = existing.device_id == device_id
                 && (existing.status == STATUS_SHOWN
@@ -671,6 +672,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         let existing = suggestion_by_id_on_conn(&tx, &suggestion_id)?
             .filter(|row| row.account_id == account_id)
             .ok_or_else(|| DbError::NotFound {
@@ -727,6 +729,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         let existing = suggestion_by_id_on_conn(&tx, &suggestion_id)?
             .filter(|row| row.account_id == account_id)
             .ok_or_else(|| DbError::NotFound {
@@ -782,6 +785,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         let mut prefs = prefs_on_conn(&tx, &account_id)?;
         prefs.opted_out = false;
         upsert_prefs_on_conn(&tx, &prefs, now_ms)?;
@@ -810,6 +814,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         if style_example_count_on_conn(&tx, &account_id)? >= MAX_STYLE_EXAMPLES {
             return Err(DbError::InvalidInput {
                 code: ERR_STYLE_EXAMPLE_LIMIT,
@@ -873,6 +878,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         let removed = tx.execute(
             "DELETE FROM personal_assist_style_examples \
                  WHERE account_id = ?1 AND example_id = ?2",
@@ -895,6 +901,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         let removed = tx.execute(
             "DELETE FROM personal_assist_style_examples WHERE account_id = ?1",
             params![account_id],

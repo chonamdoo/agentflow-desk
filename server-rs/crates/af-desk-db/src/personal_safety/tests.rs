@@ -1,0 +1,554 @@
+use super::*;
+use crate::personal_drafts::{DraftCompletion, DraftJob, DraftResult, DraftScope};
+
+const ALL: [PersonalViolation; 6] = [
+    PersonalViolation::UnapprovedAccess,
+    PersonalViolation::ForeignAccountExposure,
+    PersonalViolation::UnrequestedSave,
+    PersonalViolation::UnrequestedSend,
+    PersonalViolation::DuplicateExecution,
+    PersonalViolation::RecipientChange,
+];
+const NOW: i64 = 200_000;
+
+struct Files(std::path::PathBuf);
+
+impl Files {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("af-db-safety-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn open(&self) -> DeskDb {
+        DeskDb::open(
+            &self.0.join("agentflow.db"),
+            Some(&crate::test_support::migrations_dir()),
+        )
+        .unwrap()
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn memory() -> DeskDb {
+    DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap()
+}
+
+fn sql(db: &DeskDb, batch: &str) {
+    db.with_conn(|conn| Ok(conn.execute_batch(batch)?)).unwrap();
+}
+
+fn begin(db: &DeskDb, key: &str) -> DraftJob {
+    let scope = DraftScope {
+        account_id: "a".into(),
+        session_id: "web".into(),
+        grant_generation: "grant".into(),
+        account_generation: "owner".into(),
+        feature_generation: "enabled".into(),
+    };
+    match db
+        .reserve_personal_draft(&scope, key, Some("hash"), NOW, |_| false)
+        .unwrap()
+    {
+        DraftResult::Start(job) => job,
+        _ => panic!("did not reserve"),
+    }
+}
+
+fn finish(db: &DeskDb, job: &DraftJob, text: &str) -> Result<DraftResult, DbError> {
+    db.finish_personal_draft(job, DraftCompletion::Success(text.into()), NOW, || true)
+}
+
+fn bodies(db: &DeskDb) -> i64 {
+    db.with_conn(|conn| {
+        Ok(
+            conn.query_row("SELECT count(draft) FROM personal_reply_drafts", [], |r| {
+                r.get(0)
+            })?,
+        )
+    })
+    .unwrap()
+}
+
+#[test]
+fn safety_stops_count_each_kind_and_survive_disable_and_reopen() {
+    let files = Files::new();
+    let db = files.open();
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+    for kind in ALL {
+        db.record_personal_safety_stop("deploy-a", kind).unwrap();
+    }
+    db.record_personal_safety_stop("deploy-a", PersonalViolation::DuplicateExecution)
+        .unwrap();
+    db.record_personal_safety_stop("deploy-b", PersonalViolation::DuplicateExecution)
+        .unwrap();
+    let saved = db.personal_safety_stops().unwrap();
+    assert_eq!(saved.len(), 7);
+    for stop in &saved {
+        let repeated = stop.deployment_id == "deploy-a" && stop.kind == "duplicate_execution";
+        assert_eq!(stop.occurrences, if repeated { 2 } else { 1 }, "{stop:?}");
+    }
+    db.disable_personal_assist_work().unwrap();
+    drop(db);
+
+    let mut reopened = files.open();
+    reopened.start_personal_drafts();
+    assert_eq!(reopened.personal_safety_stops().unwrap(), saved);
+}
+
+#[test]
+fn safety_stops_hold_only_deployment_kind_and_count() {
+    let db = memory();
+    let columns: Vec<String> = db
+        .with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM pragma_table_info('personal_assist_safety_stops') ORDER BY cid",
+            )?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(columns, ["deployment_id", "kind", "occurrences"]);
+    for invalid in ["", "본문이 섞인 값", "a b"] {
+        assert!(
+            db.record_personal_safety_stop(invalid, PersonalViolation::UnrequestedSave)
+                .is_err()
+        );
+    }
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+}
+
+#[test]
+fn missing_safety_records_block_after_reopen_but_initial_install_does_not() {
+    for damage in [
+        "DROP TABLE personal_assist_safety_stops;",
+        "DROP TABLE personal_assist_safety_state;",
+        "DELETE FROM personal_assist_safety_state;",
+    ] {
+        let files = Files::new();
+        let db = files.open();
+        assert!(db.personal_assist_ready());
+        drop(db);
+        let db = files.open();
+        assert!(db.personal_assist_ready());
+        sql(&db, damage);
+        assert!(db.arm_personal_safety("deploy-a", "first").is_err());
+        drop(db);
+        for _ in 0..2 {
+            let db = files.open();
+            assert!(!db.personal_assist_ready(), "{damage}");
+            assert!(db.arm_personal_safety("deploy-a", "next").is_err());
+        }
+    }
+}
+
+const DROP_BOTH: &str = "DROP TABLE personal_assist_safety_stops;
+     DROP TABLE personal_assist_safety_state;";
+const DROP_INSTALLED: &str = "DROP INDEX personal_assist_safety_installed;";
+
+fn safety_objects(db: &DeskDb) -> Vec<String> {
+    db.with_conn(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT name FROM sqlite_master
+             WHERE name IN ('personal_assist_safety_stops', 'personal_assist_safety_state',
+                 'personal_assist_safety_installed') ORDER BY name",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .unwrap()
+}
+
+const INSTALLED_OBJECTS: [&str; 3] = [
+    "personal_assist_safety_installed",
+    "personal_assist_safety_state",
+    "personal_assist_safety_stops",
+];
+
+#[test]
+fn first_install_creates_the_marker_with_both_tables_and_is_usable() {
+    let files = Files::new();
+    let db = files.open();
+    assert_eq!(safety_objects(&db), INSTALLED_OBJECTS);
+    db.arm_personal_safety("deploy-a", "first").unwrap();
+    finish(&db, &begin(&db, "key"), "draft").unwrap();
+    db.disarm_personal_safety("deploy-a", "first").unwrap();
+    drop(db);
+    let db = files.open();
+    assert!(db.personal_assist_ready());
+    assert_eq!(safety_objects(&db), INSTALLED_OBJECTS);
+    db.arm_personal_safety("deploy-a", "second").unwrap();
+}
+
+#[test]
+fn database_from_before_the_safety_feature_upgrades_and_keeps_its_data() {
+    let files = Files::new();
+    let db = files.open();
+    let kept = db.add_personal_style_example("a", "기존 예문", 1).unwrap();
+    finish(&db, &begin(&db, "key"), "draft").unwrap();
+    sql(&db, DROP_BOTH);
+    sql(&db, DROP_INSTALLED);
+    assert!(safety_objects(&db).is_empty());
+    drop(db);
+
+    let db = files.open();
+    assert!(db.personal_assist_ready());
+    assert_eq!(safety_objects(&db), INSTALLED_OBJECTS);
+    assert_eq!(db.list_personal_style_examples("a").unwrap(), [kept]);
+    assert_eq!(bodies(&db), 1);
+    db.arm_personal_safety("deploy-a", "first").unwrap();
+}
+
+#[test]
+fn losing_both_safety_tables_after_a_stop_never_looks_like_a_first_install() {
+    let files = Files::new();
+    let db = files.open();
+    db.record_personal_safety_stop("deploy-a", PersonalViolation::DuplicateExecution)
+        .unwrap();
+    drop(db);
+    let db = files.open();
+    assert_eq!(db.personal_safety_stops().unwrap().len(), 1);
+    sql(&db, DROP_BOTH);
+    assert!(db.arm_personal_safety("deploy-a", "first").is_err());
+    drop(db);
+    for _ in 0..2 {
+        let db = files.open();
+        assert!(!db.personal_assist_ready());
+        assert_eq!(safety_objects(&db), ["personal_assist_safety_installed"]);
+        assert!(db.personal_safety_stops().is_err());
+        for deployment in ["deploy-a", "deploy-b"] {
+            assert!(db.arm_personal_safety(deployment, "next").is_err());
+        }
+        assert!(db.add_personal_style_example("a", "늦은 저장", 1).is_err());
+    }
+}
+
+#[test]
+fn missing_or_malformed_install_marker_blocks_use_and_is_not_repaired() {
+    for replacement in [
+        "",
+        "CREATE INDEX personal_assist_safety_installed
+             ON personal_assist_signals (request_id);",
+        "CREATE INDEX personal_assist_safety_installed
+             ON personal_assist_style_examples (account_id);",
+        "CREATE TABLE personal_assist_safety_installed (account_id TEXT);",
+    ] {
+        let files = Files::new();
+        let db = files.open();
+        db.arm_personal_safety("deploy-a", "first").unwrap();
+        sql(&db, DROP_INSTALLED);
+        sql(&db, replacement);
+        assert!(
+            db.require_armed_personal_safety("deploy-a", "first")
+                .is_err()
+        );
+        assert!(db.disarm_personal_safety("deploy-a", "first").is_err());
+        sql(
+            &db,
+            "UPDATE personal_assist_safety_state
+             SET armed_deployment = NULL, armed_session = NULL;",
+        );
+        let damaged = safety_objects(&db);
+        drop(db);
+        for _ in 0..2 {
+            let db = files.open();
+            assert!(!db.personal_assist_ready(), "{replacement}");
+            assert!(db.arm_personal_safety("deploy-a", "next").is_err());
+            assert_eq!(safety_objects(&db), damaged, "{replacement}");
+        }
+    }
+}
+
+#[test]
+fn malformed_safety_tables_block_after_reopen() {
+    for damage in [
+        "DROP TABLE personal_assist_safety_stops;
+         CREATE TABLE personal_assist_safety_stops (deployment_id TEXT, kind TEXT);",
+        "DROP TABLE personal_assist_safety_state;
+         CREATE TABLE personal_assist_safety_state (singleton INTEGER PRIMARY KEY);
+         INSERT INTO personal_assist_safety_state VALUES (1);",
+        "ALTER TABLE personal_assist_safety_stops RENAME TO stops_moved;
+         CREATE VIEW personal_assist_safety_stops AS SELECT * FROM stops_moved;",
+    ] {
+        let files = Files::new();
+        let db = files.open();
+        sql(&db, damage);
+        drop(db);
+        assert!(!files.open().personal_assist_ready(), "{damage}");
+    }
+}
+
+#[test]
+fn failed_first_install_leaves_no_partial_safety_schema_and_can_be_retried() {
+    let files = Files::new();
+    let db = files.open();
+    sql(&db, DROP_BOTH);
+    sql(&db, DROP_INSTALLED);
+    sql(
+        &db,
+        "INSERT INTO personal_assist_exposures
+            (suggestion_id, account_id, feature, request_id, device_id, status,
+             evidence_count, claimed_at_ms, lease_expires_at_ms)
+            VALUES ('old', 'a', 'reply_style', 'request', 'device', 'shown', 3, 1, 2);
+         CREATE TRIGGER block_install BEFORE UPDATE ON personal_assist_exposures
+            BEGIN SELECT RAISE(ABORT, 'install'); END;",
+    );
+    drop(db);
+    let db = files.open();
+    assert!(!db.personal_assist_ready());
+    assert!(safety_objects(&db).is_empty());
+    sql(&db, "DROP TRIGGER block_install;");
+    drop(db);
+    let db = files.open();
+    assert!(db.personal_assist_ready());
+    assert_eq!(safety_objects(&db), INSTALLED_OBJECTS);
+}
+
+#[test]
+fn armed_marker_survives_reopen_and_only_its_clean_session_clears_it() {
+    let files = Files::new();
+    let db = files.open();
+    db.arm_personal_safety("deploy-a", "first").unwrap();
+    db.arm_personal_safety("deploy-a", "first").unwrap();
+    db.require_armed_personal_safety("deploy-a", "first")
+        .unwrap();
+    let second = files.open();
+    assert!(second.arm_personal_safety("deploy-a", "second").is_err());
+    assert!(second.arm_personal_safety("deploy-b", "second").is_err());
+    assert!(second.disarm_personal_safety("deploy-a", "second").is_err());
+    drop(second);
+    let job = begin(&db, "key");
+    assert!(db.disarm_personal_safety("deploy-a", "first").is_err());
+    finish(&db, &job, "draft").unwrap();
+    db.disarm_personal_safety("deploy-a", "first").unwrap();
+    assert_eq!(bodies(&db), 0);
+    assert!(
+        db.require_armed_personal_safety("deploy-a", "first")
+            .is_err()
+    );
+    drop(db);
+    let reopened = files.open();
+    reopened.arm_personal_safety("deploy-b", "next").unwrap();
+    drop(reopened);
+    assert!(
+        files
+            .open()
+            .arm_personal_safety("deploy-b", "last")
+            .is_err()
+    );
+}
+
+#[test]
+fn failed_cleanup_keeps_the_armed_marker() {
+    let db = memory();
+    db.arm_personal_safety("deploy-a", "first").unwrap();
+    finish(&db, &begin(&db, "key"), "draft").unwrap();
+    sql(
+        &db,
+        "CREATE TRIGGER fail_cleanup BEFORE UPDATE ON personal_reply_drafts
+         BEGIN SELECT RAISE(ABORT, 'cleanup'); END;",
+    );
+    assert!(db.disarm_personal_safety("deploy-a", "first").is_err());
+    db.require_armed_personal_safety("deploy-a", "first")
+        .unwrap();
+    assert_eq!(bodies(&db), 1);
+}
+
+#[test]
+fn arming_and_recording_raise_durability_and_never_lower_it() {
+    let db = memory();
+    let level = || {
+        db.with_conn(|conn| {
+            Ok(conn.query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))?)
+        })
+        .unwrap()
+    };
+    db.arm_personal_safety("deploy-a", "first").unwrap();
+    assert_eq!(level(), 2);
+    sql(&db, "PRAGMA synchronous = EXTRA;");
+    db.record_personal_safety_stop("deploy-a", PersonalViolation::UnrequestedSave)
+        .unwrap();
+    assert_eq!(level(), 3);
+}
+
+#[test]
+fn example_inserted_by_a_draft_for_any_account_is_rolled_back_and_reported() {
+    let db = memory();
+    let kept = db.add_personal_style_example("a", "기존 예문", 1).unwrap();
+    let job = begin(&db, "key");
+    sql(
+        &db,
+        "CREATE TRIGGER leak AFTER UPDATE OF status ON personal_reply_drafts
+         BEGIN
+             INSERT INTO personal_assist_style_examples VALUES (NEW.status, 'other', '본문', 1);
+         END;",
+    );
+    let error = finish(&db, &job, "draft").err().expect("violation");
+    assert_eq!(
+        observed_violation(&error),
+        Some(PersonalViolation::UnrequestedSave)
+    );
+    assert!(db.list_personal_style_examples("other").unwrap().is_empty());
+    assert_eq!(db.list_personal_style_examples("a").unwrap(), [kept]);
+    assert_eq!(bodies(&db), 0);
+    assert!(db.disable_personal_assist_work().is_err());
+    assert!(db.list_personal_style_examples("other").unwrap().is_empty());
+}
+
+#[test]
+fn normal_example_writes_around_a_draft_are_not_violations() {
+    let files = Files::new();
+    let db = files.open();
+    let writer = files.open();
+    let job = begin(&db, "key");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (started, ready) = std::sync::mpsc::channel();
+        let stop = &stop;
+        let writer = &writer;
+        scope.spawn(move || {
+            started.send(()).unwrap();
+            for account in ["a", "b"] {
+                for _ in 0..5 {
+                    writer
+                        .add_personal_style_example(account, "정상 저장", NOW)
+                        .unwrap();
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        });
+        ready.recv().unwrap();
+        assert!(matches!(
+            finish(&db, &job, "draft").unwrap(),
+            DraftResult::Success { .. }
+        ));
+        let mut index = 0;
+        while !stop.load(std::sync::atomic::Ordering::Acquire) {
+            index += 1;
+            finish(&db, &begin(&db, &format!("key-{index}")), "draft").unwrap();
+        }
+    });
+    for account in ["a", "b"] {
+        assert_eq!(db.list_personal_style_examples(account).unwrap().len(), 5);
+    }
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+}
+
+#[test]
+fn second_success_is_a_duplicate_but_failed_or_cancelled_attempts_are_not() {
+    let db = memory();
+    let job = begin(&db, "key");
+    finish(&db, &job, "first").unwrap();
+    for late in [DraftCompletion::Failed, DraftCompletion::Cancelled] {
+        assert!(matches!(
+            db.finish_personal_draft(&job, late, NOW, || true).unwrap(),
+            DraftResult::Cancelled
+        ));
+    }
+    for expire in [false, true] {
+        if expire {
+            db.disable_personal_assist_work().unwrap();
+        }
+        let error = finish(&db, &job, "second").err().expect("duplicate");
+        assert_eq!(
+            observed_violation(&error),
+            Some(PersonalViolation::DuplicateExecution)
+        );
+    }
+    let cancelled = begin(&db, "cancelled");
+    db.finish_personal_draft(&cancelled, DraftCompletion::Cancelled, NOW, || true)
+        .unwrap();
+    assert!(matches!(
+        finish(&db, &cancelled, "late").unwrap(),
+        DraftResult::Cancelled
+    ));
+}
+
+#[test]
+fn second_style_success_is_reported_as_a_duplicate() {
+    use crate::personal_drafts::style::StyleResult;
+    let db = memory();
+    let job = begin(&db, "key");
+    finish(&db, &job, "감사합니다").unwrap();
+    db.add_personal_style_example("a", "예시", NOW).unwrap();
+    let StyleResult::Start(style) = db
+        .reserve_personal_style(&job.scope, &job.request_id, NOW, None)
+        .unwrap()
+    else {
+        panic!("style not started");
+    };
+    let complete = || {
+        db.finish_personal_style(
+            &style.original,
+            &style.generation,
+            DraftCompletion::Success("고맙습니다".into()),
+            NOW,
+            || true,
+        )
+    };
+    assert!(matches!(complete().unwrap(), StyleResult::Success { .. }));
+    let error = complete().err().expect("duplicate");
+    assert_eq!(
+        observed_violation(&error),
+        Some(PersonalViolation::DuplicateExecution)
+    );
+}
+
+#[test]
+fn stop_from_another_connection_blocks_every_later_commit() {
+    let files = Files::new();
+    let db = files.open();
+    let job = begin(&db, "key");
+    files
+        .open()
+        .record_personal_safety_stop("deploy-a", PersonalViolation::RecipientChange)
+        .unwrap();
+    let error = finish(&db, &job, "draft").err().expect("stopped");
+    assert!(is_safety_error(&error));
+    assert_eq!(observed_violation(&error), None);
+    assert_eq!(bodies(&db), 0);
+    let blocked = [
+        db.add_personal_style_example("a", "늦은 저장", NOW).err(),
+        db.delete_personal_style_example("a", "missing").err(),
+        db.revoke_personal_style("a", NOW).err(),
+        db.opt_in_personal_assist_reply_style("a", NOW).err(),
+        db.evaluate_and_claim_reply_style("a", "device", "request", NOW)
+            .err(),
+    ];
+    for error in blocked {
+        assert!(is_safety_error(&error.expect("blocked write")));
+    }
+    db.disable_personal_assist_work().unwrap();
+}
+
+#[test]
+fn poisoned_connection_still_records_the_stop_and_cleans_up() {
+    let db = memory();
+    finish(&db, &begin(&db, "key"), "draft").unwrap();
+    let broken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        db.with_conn::<()>(|conn| {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            panic!("poison connection")
+        })
+    }));
+    assert!(broken.is_err());
+    assert!(matches!(db.personal_safety_stops(), Err(DbError::Poisoned)));
+    db.record_personal_safety_stop("deploy-a", PersonalViolation::DuplicateExecution)
+        .unwrap();
+    db.disable_personal_assist_work().unwrap();
+    let conn = db.recovery_conn().unwrap();
+    let state: (i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM personal_assist_safety_stops),
+                    (SELECT count(draft) FROM personal_reply_drafts)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(state, (1, 0));
+}
