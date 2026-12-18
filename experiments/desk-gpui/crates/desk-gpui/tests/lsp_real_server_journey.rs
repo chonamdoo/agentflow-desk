@@ -328,8 +328,30 @@ async fn check_analysis(
             fs::read_to_string(fixture.root.join("repo").join(FILE)).unwrap(),
             SOURCE
         );
-        view.open_file(MISSING_SERVER_FILE.to_string(), cx);
-        view.apply_file_content(MISSING_SERVER_FILE, other);
+        let draft = view.analysis.draft.as_mut().unwrap();
+        draft.set_selection_utf8(0, draft.text().len());
+        draft.replace_text_in_range(None, "x");
+        view.select_analysis_line(0, 7);
+        view.select_analysis_line(4, 0);
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
+        view.follow_location(MISSING_SERVER_FILE.to_string(), 0, 5, cx);
+    })
+    .unwrap();
+    settled(&pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
+        view.follow_location(MISSING_SERVER_FILE.to_string(), 0, 7, cx);
+    })
+    .unwrap();
+    settled(&pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(
+            view.selected_file_path.as_deref(),
+            Some(MISSING_SERVER_FILE)
+        );
+        assert_eq!(view.loaded_file.as_ref(), Some(&other));
+        view.reset_analysis();
         assert!(view.analysis.result.is_none() && view.analysis.draft.is_none());
         view.select_analysis_line(0, 7);
         view.start_analysis(Operation::Definition, cx);

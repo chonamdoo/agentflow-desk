@@ -35,6 +35,10 @@ use crate::workbench_git_pane::{WorkbenchGitCallbacks, WorkbenchGitPane};
 
 actions!(desk_diff, [DiffFilterPaste]);
 
+fn single_line_input(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\r', '\n', '\0'], " ")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
     Files,
@@ -509,16 +513,12 @@ impl DiffPane {
         if self.selected_file_path.as_deref() != Some(path) {
             return;
         }
-        let jump = self.analysis.jump.take();
         if self.loaded_file.as_ref() != Some(&content) {
             self.reset_analysis();
         }
         self.loaded_file = Some(content);
         self.file_loading = false;
         self.file_error = None;
-        if let Some((line, byte)) = jump {
-            self.select_analysis_line(line, byte);
-        }
     }
 
     pub fn apply_file_error(&mut self, path: &str, error: String) {
@@ -1084,7 +1084,7 @@ impl DiffPane {
         {
             self.analysis.invalidate();
             self.active_filter_composer_mut()
-                .replace_text_in_range(None, &text.replace('\n', " "));
+                .replace_text_in_range(None, &single_line_input(&text));
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
             cx.notify();
         }
@@ -1191,7 +1191,7 @@ impl EntityInputHandler for DiffPane {
         }
         self.analysis.invalidate();
         self.active_filter_composer_mut()
-            .replace_text_in_range(range_utf16, &text.replace('\n', " "));
+            .replace_text_in_range(range_utf16, &single_line_input(text));
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
     }
@@ -1211,7 +1211,7 @@ impl EntityInputHandler for DiffPane {
         self.active_filter_composer_mut()
             .replace_and_mark_text_in_range(
                 range_utf16,
-                &new_text.replace('\n', " "),
+                &single_line_input(new_text),
                 new_selected_range,
             );
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);

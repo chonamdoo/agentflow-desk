@@ -76,6 +76,7 @@ pub struct ReadResult {
     operation: Operation,
     language: String,
     pub supported: bool,
+    pub pid: u32,
     pub locations: Vec<Location>,
     pub diagnostics: Vec<Diagnostic>,
     pub document_version: Option<i64>,
@@ -147,6 +148,10 @@ impl DeskClient {
             || result.worktree_root != request.worktree_root
             || result.operation != request.operation
             || result.language != language
+            || result.pid == 0
+            || (request.operation == Operation::Diagnostics
+                && (result.document_version.is_none_or(|v| v < 1)
+                    || result.diagnostics_generation.is_none()))
             || result.diagnostics.iter().any(|item| {
                 item.location.path != request.path
                     || item.document_version != result.document_version

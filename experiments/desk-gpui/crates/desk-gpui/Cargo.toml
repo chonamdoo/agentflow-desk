@@ -248,3 +248,4 @@ harness = false
 name = "lsp_real_server_journey"
 path = "tests/entrypoints/run_lsp_real_server_journey.rs"
 harness = false
+required-features = ["test-support"]

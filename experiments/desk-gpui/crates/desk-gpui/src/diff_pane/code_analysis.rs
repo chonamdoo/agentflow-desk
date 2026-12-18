@@ -10,6 +10,22 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
+use ring::digest::{SHA256, digest};
+
+struct DiagnosticRevision {
+    preview: [u8; 32],
+    pid: u32,
+    version: i64,
+    generation: u64,
+}
+
+fn preview_hash(text: &str) -> [u8; 32] {
+    digest(&SHA256, text.as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256")
+}
+
 #[derive(Default)]
 pub(super) struct Analysis {
     pub(super) available: bool,
@@ -17,7 +33,7 @@ pub(super) struct Analysis {
     cycle: Option<u64>,
     pending: bool,
     task: Option<tokio::task::AbortHandle>,
-    pub(super) jump: Option<(usize, usize)>,
+    revision: Option<DiagnosticRevision>,
     line: usize,
     pub(super) draft: Option<ComposerBuffer>,
     result: Option<Result<ReadResult, &'static str>>,
@@ -31,6 +47,33 @@ impl Analysis {
             generation: self.generation,
             ..Default::default()
         };
+    }
+
+    fn accept_diagnostics(&mut self, preview: [u8; 32], result: &ReadResult) -> bool {
+        let (Some(version), Some(generation)) =
+            (result.document_version, result.diagnostics_generation)
+        else {
+            return false;
+        };
+        if version < 1 || generation == 0 {
+            return false;
+        }
+        if let Some(last) = &self.revision
+            && result.pid == last.pid
+            && (version < last.version
+                || generation < last.generation
+                || (last.preview != preview
+                    && (version == last.version || generation == last.generation)))
+        {
+            return false;
+        }
+        self.revision = Some(DiagnosticRevision {
+            preview,
+            pid: result.pid,
+            version,
+            generation,
+        });
+        true
     }
 
     fn begin(&mut self) -> u64 {
@@ -53,8 +96,62 @@ impl Analysis {
     }
 }
 
+fn column_in_line(text: &str, byte: usize) -> Option<usize> {
+    Some(text.get(..byte)?.chars().count() + 1)
+}
+
 fn display_column(text: &str, line: usize, byte: usize) -> Option<usize> {
-    Some(text.lines().nth(line)?.get(..byte)?.chars().count() + 1)
+    column_in_line(text.lines().nth(line)?, byte)
+}
+
+fn visible_results<'a>(
+    result: &'a ReadResult,
+    files: &std::collections::HashSet<&str>,
+    path: &str,
+    original: &str,
+    line: usize,
+    draft: &str,
+) -> (
+    usize,
+    Vec<(&'a desk_protocol::lsp::Location, &'a str, Option<usize>)>,
+) {
+    let lines = original.lines().collect::<Vec<_>>();
+    let entries = result
+        .diagnostics
+        .iter()
+        .map(|d| (&d.location, d.message.as_str()))
+        .chain(result.locations.iter().map(|l| (l, "")));
+    let mut count = 0;
+    let mut visible = Vec::new();
+    for (location, message) in entries {
+        if location.range.encoding != "utf-8"
+            || !files.contains(location.path.as_str())
+            || language_for(&location.path).is_none()
+        {
+            continue;
+        }
+        let col = if location.path == path {
+            let target = location.range.start_line as usize;
+            let Some(text) = (if line == target {
+                Some(draft)
+            } else {
+                lines.get(target).copied()
+            }) else {
+                continue;
+            };
+            let Some(column) = column_in_line(text, location.range.start_character as usize) else {
+                continue;
+            };
+            Some(column)
+        } else {
+            None
+        };
+        count += 1;
+        if visible.len() < 100 {
+            visible.push((location, message, col));
+        }
+    }
+    (count, visible)
 }
 
 fn replace_line(text: &str, line: usize, replacement: &str) -> Option<String> {
@@ -231,7 +328,14 @@ impl DiffPane {
         if !self.analysis_enabled() {
             return;
         }
-        self.reset_analysis();
+        if let Some(draft) = self.analysis.draft.as_mut()
+            && self.analysis.line == line
+        {
+            if draft.text().is_char_boundary(column) {
+                draft.set_selection_utf8(column, column);
+            }
+            return;
+        }
         let Some(original) = self
             .loaded_file
             .as_ref()
@@ -245,6 +349,7 @@ impl DiffPane {
         let mut draft = ComposerBuffer::with_max_bytes(original.len().max(8192));
         draft.replace_text_in_range(None, original);
         draft.set_selection_utf8(column, column);
+        self.analysis.invalidate();
         self.analysis.cycle = self
             .workbench_client
             .as_ref()
@@ -290,6 +395,7 @@ impl DiffPane {
         };
         let serial = self.analysis.begin();
         let cycle = request.cycle;
+        let submitted = preview_hash(&request.preview);
         let task = runtime.spawn(async move { request.execute(&client).await });
         self.analysis.task = Some(task.abort_handle());
         cx.spawn(async move |this, cx| {
@@ -304,10 +410,72 @@ impl DiffPane {
                             .as_ref()
                             .is_some_and(|c| c.gate().connection_cycle() == cycle)
                     {
-                        pane.analysis.result = Some(result);
+                        let current = pane.analysis_request(operation);
+                        if current.as_ref().is_some_and(|request| preview_hash(&request.preview) == submitted) {
+                            pane.analysis.result = Some(result.and_then(|reply| {
+                                if operation == Operation::Diagnostics
+                                    && reply.supported
+                                    && !pane.analysis.accept_diagnostics(submitted, &reply) {
+                                    Err("현재 미리보기의 진단을 확인할 수 없습니다. 다시 시도하세요.")
+                                } else {
+                                    Ok(reply)
+                                }
+                            }));
+                        }
                     }
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn follow_location(&mut self, path: String, line: usize, byte: usize, cx: &mut Context<Self>) {
+        if self.selected_file_path.as_ref() == Some(&path) {
+            self.select_analysis_line(line, byte);
+            cx.notify();
+            return;
+        }
+        let (Some(runtime), Some(client), Some(session)) = (
+            self.live_runtime.clone(),
+            self.workbench_client.clone(),
+            self.session_id.clone(),
+        ) else {
+            return;
+        };
+        let serial = self.analysis.begin();
+        let target = path.clone();
+        let task = runtime.spawn(async move { client.read_session_file(&session, &target).await });
+        self.analysis.task = Some(task.abort_handle());
+        cx.spawn(async move |this, cx| {
+            let file = task.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |pane, cx| {
+                if !pane.analysis.accepts(serial) || !pane.analysis_enabled() {
+                    return;
+                }
+                pane.analysis.pending = false;
+                pane.analysis.task = None;
+                if let Some(file) = file
+                    && file.path == path
+                    && !file.truncated
+                    && !file.binary
+                    && display_column(&file.content, line, byte).is_some()
+                    && pane.file_list.as_ref().is_some_and(|files| {
+                        files
+                            .entries
+                            .iter()
+                            .any(|entry| entry.kind == "file" && entry.path == path)
+                    })
+                {
+                    pane.reset_analysis();
+                    pane.selected_file_path = Some(path.clone());
+                    pane.apply_file_content(&path, file);
+                    pane.select_analysis_line(line, byte);
+                } else {
+                    pane.analysis.result = Some(Err("이 위치로 이동할 수 없습니다."));
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -424,41 +592,32 @@ impl DiffPane {
             }
             Some(Ok(result)) => result,
         };
-        let total = result.diagnostics.len() + result.locations.len();
+        let files = self
+            .file_list
+            .iter()
+            .flat_map(|list| &list.entries)
+            .filter(|entry| entry.kind == "file")
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let (total, entries) = visible_results(
+            result,
+            &files,
+            &file.path,
+            &file.content,
+            line,
+            draft.text(),
+        );
         if total == 0 {
-            return panel.child("조회 결과가 없습니다.");
+            return panel.child("표시할 조회 결과가 없습니다.");
         }
         let mut rows = div()
             .id("lsp-results")
             .overflow_y_scroll()
             .max_h(px(crate::theme::dim::legacy::D80));
-        let entries = result
-            .diagnostics
-            .iter()
-            .map(|d| (&d.location, d.message.as_str()))
-            .chain(result.locations.iter().map(|l| (l, "")));
-        for (ix, (loc, message)) in entries.take(100).enumerate() {
-            if loc.range.encoding != "utf-8"
-                || language_for(&loc.path).is_none()
-                || !self.file_list.as_ref().is_some_and(|files| {
-                    files
-                        .entries
-                        .iter()
-                        .any(|entry| entry.path == loc.path && entry.kind == "file")
-                })
-            {
-                continue;
-            }
+        for (ix, (loc, message, col)) in entries.into_iter().enumerate() {
             let target_line = loc.range.start_line as usize;
             let byte = loc.range.start_character as usize;
             let path = loc.path.clone();
-            let col = if path != file.path {
-                None
-            } else if target_line == line {
-                display_column(draft.text(), 0, byte)
-            } else {
-                display_column(&file.content, target_line, byte)
-            };
             let col_text = col.map(|value| format!(" {value}열")).unwrap_or_default();
             let generation = self.analysis.generation;
             rows = rows.child(
@@ -470,20 +629,7 @@ impl DiffPane {
                         if pane.analysis.generation != generation || !pane.analysis_enabled() {
                             return;
                         }
-                        if pane.selected_file_path.as_ref() == Some(&path) {
-                            if let Some(draft) = pane.analysis.draft.as_mut()
-                                && pane.analysis.line == target_line
-                                && draft.text().is_char_boundary(byte)
-                            {
-                                draft.set_selection_utf8(byte, byte);
-                            } else {
-                                pane.select_analysis_line(target_line, byte);
-                            }
-                        } else {
-                            pane.open_file(path.clone(), cx);
-                            pane.analysis.jump = Some((target_line, byte));
-                        }
-                        cx.notify();
+                        pane.follow_location(path.clone(), target_line, byte, cx);
                     }))
                     .child(format!(
                         "{} · {}행{} {}",
@@ -528,6 +674,71 @@ mod tests {
         assert_eq!(display_column(source, 0, 7), Some(3));
         assert_eq!(display_column(source, 0, 5), None);
         assert_eq!(display_column(source, 1, 99), None);
+    }
+
+    #[test]
+    fn code_analysis_rejects_internally_consistent_diagnostics_for_old_preview() {
+        let reply = |version: Option<i64>, generation: u64| {
+            serde_json::from_value::<ReadResult>(serde_json::json!({
+                "source":"afdesk_lsp_manager", "language":"rust", "worktreeRoot":"/project",
+                "operation":"diagnostics", "supported":true, "pid":42,
+                "documentVersion":version, "diagnosticsGeneration":generation, "locations":[],
+                "diagnostics":[{"path":"src/lib.rs", "documentVersion":version,
+                    "generation":generation, "message":"old", "range":{"startLine":0,"startCharacter":0,"encoding":"utf-8"}}]
+            })).unwrap()
+        };
+        let mut state = Analysis::default();
+        let original = preview_hash("한😀원본");
+        let edited = preview_hash("한😀변경");
+        assert!(!state.accept_diagnostics(original, &reply(None, 1)));
+        assert!(state.accept_diagnostics(original, &reply(Some(3), 5)));
+        state.invalidate();
+        assert!(!state.accept_diagnostics(edited, &reply(Some(3), 5)));
+        assert!(!state.accept_diagnostics(edited, &reply(Some(3), 6)));
+        assert!(!state.accept_diagnostics(edited, &reply(Some(4), 5)));
+        assert!(state.accept_diagnostics(edited, &reply(Some(4), 6)));
+        assert!(state.accept_diagnostics(edited, &reply(Some(4), 6)));
+        assert!(!state.accept_diagnostics(edited, &reply(Some(3), 5)));
+    }
+
+    #[test]
+    fn code_analysis_filters_before_count_and_limit_and_keeps_empty_draft_column() {
+        use serde_json::json;
+        let entry = |path: &str, line: u32, byte: u32, encoding: &str| {
+            json!({
+                "path":path,"range":{"startLine":line,"startCharacter":byte,"encoding":encoding}
+            })
+        };
+        let mut result = serde_json::from_value::<ReadResult>(json!({
+            "source":"afdesk_lsp_manager","language":"rust","worktreeRoot":"/project",
+            "operation":"definition","supported":true,"pid":42,
+            "locations":vec![entry("external.rs",0,0,"utf-8");100],"diagnostics":[]
+        }))
+        .unwrap();
+        let files = std::collections::HashSet::from(["a.rs"]);
+        let filtered = |result| visible_results(result, &files, "a.rs", "원본\n😀", 0, "").0;
+        for l in [
+            entry("a.rs", 0, 0, "utf-16"),
+            entry("a.rs", 0, 3, "utf-8"),
+            entry("a.rs", 1, 2, "utf-8"),
+            entry("a.rs", 4, 0, "utf-8"),
+        ] {
+            result.locations.push(serde_json::from_value(l).unwrap());
+        }
+        assert_eq!(filtered(&result), 0);
+        for _ in 0..101 {
+            result
+                .locations
+                .push(serde_json::from_value(entry("a.rs", 0, 0, "utf-8")).unwrap());
+        }
+        let (count, rows) = visible_results(&result, &files, "a.rs", "원본\n😀", 0, "");
+        assert_eq!(count, 101);
+        assert_eq!(rows.len(), 100);
+        assert_eq!(rows[0].2, Some(1));
+        assert_eq!(
+            crate::diff_pane::single_line_input("가\r\n나\r다\n라"),
+            "가 나 다 라"
+        );
     }
 
     #[test]
