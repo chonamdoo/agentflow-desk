@@ -433,6 +433,33 @@ async fn ssh_attach_e2e_auth_ws_tailscale_and_sign_out() {
     let current = send_req(attach_port, "GET", "/api/settings", &auth_headers, None).await;
     assert_eq!(current.status, StatusCode::OK);
     assert_eq!(current.json["personalAssist"]["replyStyleEnabled"], false);
+    let enable = json!({"personalAssist":{"replyStyleEnabled":true}});
+    let refused = send_req(
+        attach_port,
+        "PATCH",
+        "/api/settings",
+        &auth_headers,
+        Some(&enable),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+    assert_eq!(refused.json["error"]["code"], "reply_style_unavailable");
+    let blocked = send_req(
+        attach_port,
+        "GET",
+        "/api/personal-assist/context",
+        &auth_headers,
+        None,
+    )
+    .await;
+    assert_eq!(
+        blocked.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        blocked.text
+    );
+    assert_eq!(blocked.json["error"]["code"], "capability_unavailable");
+    assert_eq!(blocked.json["error"]["reason"], "disabled");
 
     let ui = send_req(attach_port, "GET", "/", &auth_headers, None).await;
     assert_eq!(ui.status, StatusCode::OK);

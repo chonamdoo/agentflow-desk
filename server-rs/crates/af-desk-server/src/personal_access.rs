@@ -90,7 +90,7 @@ pub(crate) struct PersonalAccess {
     pub(crate) attach: OnceLock<Weak<SshAttachManager>>,
     listeners: Mutex<Vec<Listener>>,
     binding: Mutex<Option<String>>,
-    feature: OnceLock<Uuid>,
+    feature: Mutex<Option<Uuid>>,
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +102,7 @@ pub struct PersonalAssistGrant {
     principal: Principal,
     generation: Uuid,
     binding: String,
+    feature: Uuid,
     connection: Option<PersonalConnection>,
     b2: Arc<Batch2State>,
     db: Arc<DeskDb>,
@@ -140,6 +141,7 @@ impl PersonalAssistGrant {
                 principal,
                 generation,
                 binding,
+                feature: b2.personal.feature_generation()?,
                 connection: None,
                 b2: Arc::clone(b2),
                 db: Arc::clone(db),
@@ -153,6 +155,7 @@ impl PersonalAssistGrant {
             if self.b2.personal.identity(&self.db, &self.b2, false)?
                 != (account.clone(), self.binding.clone())
                 || self.principal.generation(&self.b2, &self.binding) != Some(self.generation)
+                || self.b2.personal.feature_generation()? != self.feature
             {
                 return Err(denied());
             }
@@ -166,12 +169,11 @@ impl PersonalAssistGrant {
             Principal::Attach(id) => format!("attach:{id}"),
             Principal::Mobile(id) => format!("mobile:{id}"),
         };
-        let feature = self.b2.personal.feature.get_or_init(Uuid::new_v4);
         Ok((
             session,
             self.generation.to_string(),
             self.binding.clone(),
-            feature.to_string(),
+            self.feature.to_string(),
         ))
     }
 
@@ -215,6 +217,20 @@ pub(crate) fn is_install_owner(ctx: &crate::routes_batch2::Batch2Context<'_>) ->
         Some(principal @ Principal::Attach(_)) => principal.generation(ctx.state, "").is_some(),
         _ => false,
     }
+}
+
+pub(crate) fn change_owner_settings(
+    db: &DeskDb,
+    b2: &Batch2State,
+    data_dir: &std::path::Path,
+    patch: &serde_json::Value,
+) -> Result<serde_json::Value, DbError> {
+    b2.with_remote_access_lock(|| {
+        if patch == &json!({"personalAssist": {"replyStyleEnabled": false}}) {
+            b2.personal.retire_feature_generation()?;
+        }
+        db.patch_settings_json_for_actor(data_dir, patch, true)
+    })
 }
 
 pub(crate) fn capture(
@@ -391,6 +407,16 @@ pub struct PersonalSocket {
 }
 
 impl PersonalAccess {
+    fn feature_generation(&self) -> Result<Uuid, DbError> {
+        let mut feature = self.feature.lock().map_err(|_| DbError::Poisoned)?;
+        Ok(*feature.get_or_insert_with(Uuid::new_v4))
+    }
+
+    fn retire_feature_generation(&self) -> Result<(), DbError> {
+        *self.feature.lock().map_err(|_| DbError::Poisoned)? = Some(Uuid::new_v4());
+        Ok(())
+    }
+
     fn identity(
         &self,
         db: &DeskDb,
@@ -545,7 +571,9 @@ impl crate::personal_drafts::DraftAccess for DraftGrant {
                 message: "Personal assist unavailable".into(),
             });
         }
-        if generation != Some(issued.generation) {
+        if generation != Some(issued.generation)
+            || issued.b2.personal.feature_generation()? != issued.feature
+        {
             return Err(denied());
         }
         let (session_id, grant_generation, account_generation, feature_generation) =

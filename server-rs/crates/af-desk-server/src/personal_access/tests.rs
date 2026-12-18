@@ -878,6 +878,83 @@ async fn personal_access_revoke_during_draft_suppresses_result_and_signal() {
     assert_eq!(counts, (0, 0, 0));
 }
 
+#[tokio::test]
+async fn personal_access_disable_during_draft_rejects_every_earlier_grant() {
+    use af_desk_db::personal_drafts::DraftCompletion;
+    let (db, state, before) = setup();
+    let data_dir = std::env::temp_dir().join(format!("af-pa-disable-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let connection = Some(PersonalConnection(Uuid::new_v4()));
+    let access = |mut grant: PersonalAssistGrant| {
+        grant.connection = connection;
+        DraftGrant {
+            grant,
+            capability: || State::Available,
+        }
+    };
+    let body =
+        serde_json::to_vec(&json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"답장"}))
+            .unwrap();
+    let req = PersonalAssistRequest {
+        db: &db,
+        actor: LOCAL,
+        raw_query: None,
+        body: &body,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let draft = crate::personal_drafts::submit(&req, access(before.clone()), {
+        let db = Arc::clone(&db);
+        let state = Arc::clone(&state);
+        let data_dir = data_dir.clone();
+        move |_, _, _, _| {
+            let off = json!({"personalAssist": {"replyStyleEnabled": false}});
+            let saved = change_owner_settings(&db, &state, &data_dir, &off).unwrap();
+            assert_eq!(saved["personalAssist"]["replyStyleEnabled"], false);
+            DraftCompletion::Success("discarded".into())
+        }
+    })
+    .await;
+    assert_eq!(draft.status(), StatusCode::FORBIDDEN);
+    assert!(
+        before
+            .confirm::<()>(|| panic!("stale feature generation"))
+            .is_err()
+    );
+    let stale = crate::personal_drafts::submit(&req, access(before), |_, _, _, _| {
+        panic!("stale execution")
+    })
+    .await;
+    assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+
+    let after = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
+    assert!(after.is_current());
+    let retry = crate::personal_drafts::submit(&req, access(after), |_, _, _, _| {
+        panic!("unexpected retry")
+    })
+    .await;
+    assert_eq!(retry.status(), StatusCode::CONFLICT);
+    let counts = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT count(draft), count(input_mac),
+                        (SELECT COUNT(*) FROM personal_assist_signals)
+                 FROM personal_reply_drafts",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap();
+    assert_eq!(counts, (0, 0, 0));
+    std::fs::remove_dir_all(data_dir).unwrap();
+}
+
 async fn personal_assist_http(
     listener: tokio::net::TcpListener,
     db: Arc<DeskDb>,

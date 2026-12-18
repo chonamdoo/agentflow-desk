@@ -384,6 +384,97 @@ fn obsolete_session_cleanup_does_not_cancel_new_grant() {
     assert!(!db.personal_draft_pending(&job).unwrap());
 }
 
+fn open_card_with_drafts(db: &DeskDb, scope: &DraftScope) -> String {
+    use crate::personal_assist::SuggestionDecision;
+    let mut anchor = String::new();
+    for key in ["one", "two", "three"] {
+        let DraftResult::Start(job) = db
+            .reserve_personal_draft(scope, key, Some("hash"), NOW, |_| false)
+            .unwrap()
+        else {
+            panic!("did not reserve {key}");
+        };
+        db.finish_personal_draft(&job, DraftCompletion::Success("draft".into()), NOW, || true)
+            .unwrap();
+        anchor = job.request_id;
+    }
+    begin(db, scope);
+    let SuggestionDecision::Show { suggestion, .. } = db
+        .evaluate_and_claim_reply_style(&scope.account_id, "device", &anchor, NOW)
+        .unwrap()
+    else {
+        panic!("expected a suggestion");
+    };
+    assert_eq!(counts(db), (3, 4, 3, 3));
+    suggestion.suggestion_id
+}
+
+fn block_suggestion_cleanup(db: &DeskDb) {
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER fail_cleanup BEFORE UPDATE ON personal_assist_exposures
+             BEGIN SELECT RAISE(ABORT,'cleanup'); END;",
+        )?)
+    })
+    .unwrap();
+}
+
+#[test]
+fn disabling_stays_off_after_cleanup_failure_and_repeating_it_finishes_cleanup() {
+    let dir = std::env::temp_dir().join(format!("af-personal-disable-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("settings.json");
+    std::fs::write(
+        &settings,
+        r#"{"personalAssist":{"replyStyleEnabled":true}}"#,
+    )
+    .unwrap();
+    let (db, scope) = fixture();
+    let card = open_card_with_drafts(&db, &scope);
+    let off = serde_json::json!({"personalAssist":{"replyStyleEnabled":false}});
+
+    block_suggestion_cleanup(&db);
+    assert!(db.patch_settings_json_for_actor(&dir, &off, true).is_err());
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(saved["personalAssist"]["replyStyleEnabled"], false);
+    assert_eq!(counts(&db), (3, 4, 3, 3));
+
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER fail_cleanup")?))
+        .unwrap();
+    db.patch_settings_json_for_actor(&dir, &off, true).unwrap();
+    assert_eq!(counts(&db), (0, 0, 3, 3));
+    assert!(matches!(
+        retry(&db, &scope, None, NOW),
+        DraftResult::Cancelled
+    ));
+    assert!(matches!(
+        db.mark_personal_assist_suggestion_shown(&scope.account_id, &card, "device", NOW),
+        Err(DbError::Conflict {
+            code: "suggestion_closed",
+            ..
+        })
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restart_blocks_personal_assist_when_open_suggestions_cannot_be_closed() {
+    let (mut db, scope) = fixture();
+    let card = open_card_with_drafts(&db, &scope);
+    block_suggestion_cleanup(&db);
+    db.start_personal_drafts();
+    assert!(!db.personal_assist_ready());
+    assert!(
+        db.mark_personal_assist_suggestion_shown(&scope.account_id, &card, "device", NOW)
+            .is_err()
+    );
+    assert!(
+        db.reserve_personal_draft(&scope, "one", Some("hash"), NOW, |_| false)
+            .is_err()
+    );
+}
+
 fn original(db: &DeskDb, scope: &DraftScope, text: &str) -> DraftJob {
     let job = begin(db, scope);
     db.finish_personal_draft(&job, DraftCompletion::Success(text.into()), NOW, || true)

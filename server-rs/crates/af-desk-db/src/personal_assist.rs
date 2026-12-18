@@ -441,6 +441,17 @@ fn invalidate_open_suggestions_on_conn(
     )?)
 }
 
+pub(crate) fn invalidate_all_open_suggestions_on_conn(
+    conn: &Connection,
+    now_ms: i64,
+) -> Result<usize, DbError> {
+    Ok(conn.execute(
+        "UPDATE personal_assist_exposures SET status = 'invalidated', closed_at_ms = ?1 \
+         WHERE status IN ('reserved', 'shown')",
+        [now_ms],
+    )?)
+}
+
 fn upsert_prefs_on_conn(
     conn: &Connection,
     prefs: &FeaturePrefs,

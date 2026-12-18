@@ -702,7 +702,7 @@ impl DeskDb {
                     message: "Set only personalAssist.replyStyleEnabled to a boolean.".into(),
                 });
             }
-            return self.with_conn(|conn| {
+            let saved = self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
                     let mut current = try_read_persisted_settings_json(data_dir)?;
                     if current["personalAssist"]["replyStyleEnabled"] != false {
@@ -712,6 +712,8 @@ impl DeskDb {
                     Ok(project_settings_for_read(&current))
                 })
             });
+            self.disable_personal_assist_work()?;
+            return saved;
         }
         if !is_owner
             && patch

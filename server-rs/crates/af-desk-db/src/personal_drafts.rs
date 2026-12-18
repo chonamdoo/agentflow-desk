@@ -472,10 +472,23 @@ impl DeskDb {
     }
 
     pub fn recover_personal_drafts(&self) -> Result<(), DbError> {
+        self.close_personal_assist_work("store_failed")
+    }
+
+    pub(crate) fn disable_personal_assist_work(&self) -> Result<(), DbError> {
+        if !self.personal_assist_ready() {
+            return Ok(());
+        }
+        self.close_personal_assist_work("cancelled")
+    }
+
+    fn close_personal_assist_work(&self, pending_status: &str) -> Result<(), DbError> {
+        let now = chrono::Utc::now().timestamp_millis();
         self.draft_transaction(|tx| {
             tx.execute("UPDATE personal_styled_drafts SET status='store_failed',generation=NULL WHERE status='pending'", [])?;
             tx.execute(EXPIRE, [])?;
-            tx.execute("UPDATE personal_reply_drafts SET status='store_failed',input_mac=NULL,closed_at_ms=?1 WHERE status='pending'", [chrono::Utc::now().timestamp_millis()])?;
+            tx.execute("UPDATE personal_reply_drafts SET status=?1,input_mac=NULL,closed_at_ms=?2 WHERE status='pending'", params![pending_status, now])?;
+            crate::personal_assist::invalidate_all_open_suggestions_on_conn(tx, now)?;
             Ok(())
         })
     }
