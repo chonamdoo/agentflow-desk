@@ -123,6 +123,9 @@ describe("web coarse touch targets single SSOT and mouse size guards (#1456)", (
     expect(touchCss).toContain('[data-variant][data-size^="icon"]:not([class*="min-w-"])');
     expect(touchCss).toContain('[data-touch-target="true"]:not([class*="min-h-"])');
     expect(touchCss).toContain('[data-touch-target="true"]:not([class*="min-w-"])');
+    expect(touchCss).toContain(".message-shortcuts button");
+    expect(touchCss).toContain('.message-tools button[data-composer-picker="context"]');
+    expect(touchCss).toContain(".set-footer .set-row");
 
     const tailwindEntry = resolve(WEB_ROOT, "node_modules/tailwindcss/index.css");
     const compiler = await compile('@import "tailwindcss";', {

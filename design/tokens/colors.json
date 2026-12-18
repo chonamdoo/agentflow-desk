@@ -328,7 +328,7 @@
       "id": "bright_black",
       "css": "--term-bright-black",
       "light": { "web": "#4b525e", "gpui": "#4b525e" },
-      "dark": { "web": "#767e8d", "gpui": "#767e8d" }
+      "dark": { "web": "#818a99", "gpui": "#767e8d" }
     },
     {
       "id": "bright_red",
