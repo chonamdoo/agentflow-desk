@@ -9,8 +9,12 @@ final class GenUiFrameIdentityTests: XCTestCase {
     private let unreadableOwners = [
         #""botId":null"#, #""botId":17"#, #""botId":true"#, #""botId":{}"#, #""botId":["bot-a"]"#, #""botId":"""#,
         #""botId":" ""#, #""botId":"bot-a ""#, #""botId":"bot-\u212a""#, #""botId":"\ud83d""#, #""botId":bot-a"#,
-        #""bot\u0049d":null"#, #""botId":17,"botId":17"#, #""botId":"bot-a","botId":null"#, #""botId":null,"botId":"bot-a""#
+        #""bot\u0049d":null"#, #""botId":17,"botId":17"#
     ]
+    private let mixedOwners = [
+        #""botId":"bot-a","botId":null"#, #""botId":null,"botId":"bot-a""#
+    ]
+    private var allUnreadableOwners: [String] { unreadableOwners + mixedOwners }
 
     private func header(_ owner: String = "", type: String = "ACTIVITY_SNAPSHOT") -> String {
         #""type":"\#(type)","activityType":"genui",\#(owner)"messageId":"genui:saved""#
@@ -161,7 +165,7 @@ final class GenUiFrameIdentityTests: XCTestCase {
         let owned = try openCard(ownedByA)
         let closed = try play(frame(ownedByA, content: #""note":01"#), from: owned)
         try assertClosed(closed, "closed")
-        for claim in unreadableOwners {
+        for claim in allUnreadableOwners {
             for raw in damaged("", claim) {
                 try assertIgnored(raw, by: owned)
                 try assertIgnored(raw, by: closed)
@@ -177,20 +181,28 @@ final class GenUiFrameIdentityTests: XCTestCase {
     func testAFullSnapshotWithAnUnreadableOwnerCannotCloseAnotherBotsCard() throws {
         let owned = try openCard(ownedByA)
         let closed = try play(frame(ownedByA, content: #""note":01"#), from: owned)
-        for claim in unreadableOwners {
+        for claim in allUnreadableOwners {
+            let isMixed = mixedOwners.contains(claim)
             for content in [claim, claim + "," + choice, claim + #","note":01"#, claim + #","messages":[]"#] {
                 let raw = frame(content: content)
                 try assertIgnored(raw, by: owned)
                 try assertIgnored(raw, by: closed)
                 try assertClosed(play(raw, from: openCard()), raw)
                 let own = frame(ownedByA, content: content)
-                try assertClosed(play(own, from: owned), own)
+                if isMixed {
+                    try assertIgnored(own, by: owned)
+                    try assertIgnored(own, by: closed)
+                    try assertClosed(play(own, from: openCard()), own)
+                } else {
+                    try assertClosed(play(own, from: owned), own)
+                }
             }
         }
     }
 
     func testAnUnreadableOwnerStillClosesACardThatItMayName() throws {
-        for claim in unreadableOwners {
+        for claim in allUnreadableOwners {
+            let isMixed = mixedOwners.contains(claim)
             for raw in damaged("", claim) {
                 let closed = try play(raw, from: openCard())
                 try assertClosed(closed, raw)
@@ -200,9 +212,16 @@ final class GenUiFrameIdentityTests: XCTestCase {
                 XCTAssertEqual(try onlyCard(reopened, raw).item.boundBotId, "bot-a", raw)
             }
             for raw in damaged(ownedByA, claim) {
-                let closed = try play(raw, from: openCard(ownedByA))
-                try assertClosed(closed, raw)
-                XCTAssertEqual(try onlyCard(closed, raw).item.boundBotId, "bot-a", raw)
+                if isMixed {
+                    try assertIgnored(raw, by: openCard(ownedByA))
+                    let closed = try play(raw, from: openCard())
+                    try assertClosed(closed, raw)
+                    XCTAssertNil(try onlyCard(closed, raw).item.boundBotId, raw)
+                } else {
+                    let closed = try play(raw, from: openCard(ownedByA))
+                    try assertClosed(closed, raw)
+                    XCTAssertEqual(try onlyCard(closed, raw).item.boundBotId, "bot-a", raw)
+                }
             }
         }
     }
@@ -228,7 +247,9 @@ final class GenUiFrameIdentityTests: XCTestCase {
         let owned = try openCard(ownedByA)
         let ownedB = try openCard(#""botId":"bot-b","#)
         let unowned = try openCard()
-        let mixedSamples = unreadableOwners.flatMap { damaged("", $0) } + complete
+        let mixedSamples = allUnreadableOwners.flatMap { damaged("", $0) }
+            + mixedOwners.map { frame(ownedByA, content: $0) }
+            + complete
         for raw in mixedSamples {
             let event = try decode(raw)
             let data = try JSONEncoder().encode(event)
