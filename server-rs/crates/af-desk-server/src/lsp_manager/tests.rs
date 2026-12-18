@@ -28,8 +28,8 @@ use super::path_guard::CanonicalWorktreeRoot;
 use super::process::{EnforcementGrade, MemoryEnforcementPolicy, RssSampler, SystemRssSampler};
 use super::routes::{LspRouteContext, try_handle_lsp};
 use super::{
-    BinarySpec, LspError, LspManager, LspManagerConfig, LspReadRequest, UNSHIP_TRIGGER,
-    parse_off_flag,
+    BinarySpec, LspError, LspManager, LspManagerConfig, LspReadRequest, ManualClock,
+    UNSHIP_TRIGGER, parse_off_flag,
 };
 use crate::config::HostMode;
 use crate::providers::drivers::is_process_group_alive;
@@ -448,6 +448,10 @@ impl MockRssSampler {
 
     fn set_pid_rss(&self, pid: u32, bytes: u64) {
         self.values.lock().unwrap().insert(pid, bytes);
+    }
+
+    fn set_default_rss(&self, bytes: u64) {
+        self.default_bytes.store(bytes, Ordering::Relaxed);
     }
 }
 
@@ -1331,6 +1335,7 @@ async fn memory_rss_soft_lru_hard_global_busy_eviction_and_circuit_breaker() {
     let after_global_hard = manager.status().await;
     assert_eq!(after_global_hard.active_instances, 1);
     assert!(after_global_hard.memory_evictions >= 1);
+    assert!(after_global_hard.degraded_keys.is_empty());
 
     let _ = busy_a.await;
     let _ = busy_b.await;
@@ -1353,6 +1358,26 @@ async fn memory_rss_soft_lru_hard_global_busy_eviction_and_circuit_breaker() {
         .unwrap();
     sampler.set_pid_rss(r_a2.pid, 150 * 1024 * 1024);
     manager.enforce_rss_limits().await;
+    assert!(manager.status().await.degraded_keys.is_empty());
+
+    let r_a3 = manager
+        .query(LspReadRequest {
+            language: LspLanguage::Rust,
+            worktree_root: wt_a.display().to_string(),
+            operation: ReadQueryKind::Definition,
+            raw_method: None,
+            path: Some("src/lib.rs".to_string()),
+            line: Some(0),
+            character: Some(0),
+            include_declaration: None,
+            query: None,
+            buffer_text: Some("fn a3() {}\n".to_string()),
+            timeout_ms: Some(5_000),
+        })
+        .await
+        .expect("single per-instance OOM after global eviction must not open breaker");
+    sampler.set_pid_rss(r_a3.pid, 150 * 1024 * 1024);
+    manager.enforce_rss_limits().await;
 
     let degraded = manager
         .query(LspReadRequest {
@@ -1369,7 +1394,7 @@ async fn memory_rss_soft_lru_hard_global_busy_eviction_and_circuit_breaker() {
             timeout_ms: Some(5_000),
         })
         .await
-        .expect_err("circuit breaker must open after 2 OOM evictions");
+        .expect_err("circuit breaker must open after 2 per-instance OOM evictions");
     assert_eq!(degraded.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(degraded.code, "lsp_degraded_oom");
     assert_eq!(degraded.fallback, Some("Read/Grep/Glob"));
@@ -3484,9 +3509,21 @@ fn start_push_only_manager(
 async fn default_rss_limits_fit_multi_process_language_server_without_eviction() {
     let cfg = LspManagerConfig::default();
     assert_eq!(cfg.per_instance_rss_limit_bytes, 1024 * 1024 * 1024);
+    assert_eq!(
+        cfg.per_instance_rss_limit_for(LspLanguage::Kotlin),
+        4 * 1024 * 1024 * 1024
+    );
+    assert_eq!(
+        cfg.per_instance_rss_limit_for(LspLanguage::Rust),
+        1024 * 1024 * 1024
+    );
     assert_eq!(cfg.global_rss_limit_bytes, 2048 * 1024 * 1024);
+    assert_eq!(cfg.global_rss_limit_for(false), 2048 * 1024 * 1024);
+    assert_eq!(cfg.global_rss_limit_for(true), 5 * 1024 * 1024 * 1024);
+    assert_eq!(cfg.max_concurrent_instances, 4);
     assert_eq!(cfg.soft_eviction_ratio_pct, 80);
     assert_eq!(cfg.circuit_breaker_threshold, 2);
+    assert_eq!(cfg.circuit_breaker_cooldown, Duration::from_secs(60));
     assert_eq!(cfg.push_diagnostics_wait, Duration::from_millis(2000));
     let soft_limit = cfg.global_rss_limit_bytes * u64::from(cfg.soft_eviction_ratio_pct) / 100;
     assert_eq!(soft_limit, 1_717_986_918);
@@ -4301,6 +4338,816 @@ async fn pull_diagnostics_repulls_once_when_quiescent_completes_mid_request_desp
     assert!(diag.diagnostics_generation.unwrap_or(0) >= 1);
     assert_eq!(diag.diagnostics.len(), 1);
     assert_eq!(diag.diagnostics[0].code.as_deref(), Some("E0308"));
+
+    manager.shutdown().await;
+}
+
+fn config_with_all_fake_languages(wrapper: &Path) -> LspManagerConfig {
+    let mut overrides = BTreeMap::new();
+    for &lang in LspLanguage::all() {
+        overrides.insert(
+            lang,
+            BinarySpec {
+                binary: wrapper.to_path_buf(),
+                args: Vec::new(),
+            },
+        );
+    }
+    LspManagerConfig {
+        disabled_override: Some(false),
+        binary_overrides: overrides,
+        ..LspManagerConfig::default()
+    }
+}
+
+fn lang_read_request(
+    language: LspLanguage,
+    worktree: &Path,
+    path: &str,
+    buffer_text: Option<&str>,
+) -> LspReadRequest {
+    LspReadRequest {
+        language,
+        worktree_root: worktree.display().to_string(),
+        operation: ReadQueryKind::Definition,
+        raw_method: None,
+        path: Some(path.to_string()),
+        line: Some(0),
+        character: Some(0),
+        include_declaration: None,
+        query: None,
+        buffer_text: buffer_text.map(ToString::to_string),
+        timeout_ms: Some(5_000),
+    }
+}
+
+#[tokio::test]
+async fn kotlin_per_language_rss_cap_allows_over_1gib_while_other_languages_trip() {
+    let tmp = TempTestDir::new("kotlin-per-lang-rss");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let wt_kt = tmp.create_worktree(
+        "wt-kt",
+        &[
+            ("workspace.json", "{}\n"),
+            ("src/Main.kt", "fun main() {}\n"),
+        ],
+    );
+    let wt_rs = tmp.create_worktree("wt-rs", &[("src/lib.rs", "fn a() {}\n")]);
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+
+    let sampler = Arc::new(MockRssSampler::new(50 * 1024 * 1024));
+    let (_tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        config_with_all_fake_languages(&wrapper),
+        sampler.clone(),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+
+    let kt_first = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt_kt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect("kotlin spawns");
+    sampler.set_pid_rss(kt_first.pid, 3_535 * 1024 * 1024);
+    manager.enforce_rss_limits().await;
+
+    let st_kt = manager.status().await;
+    assert_eq!(st_kt.active_instances, 1);
+    assert_eq!(st_kt.memory_evictions, 0);
+    assert!(st_kt.degraded_keys.is_empty());
+    assert_eq!(st_kt.global_rss_limit_bytes, 5 * 1024 * 1024 * 1024);
+
+    let kt_second = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt_kt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect("kotlin stays alive at 3535 MiB");
+    assert_eq!(kt_second.pid, kt_first.pid);
+
+    let rs_first = manager
+        .query(lang_read_request(
+            LspLanguage::Rust,
+            &wt_rs,
+            "src/lib.rs",
+            None,
+        ))
+        .await
+        .expect("rust spawns under 5 GiB global budget");
+    sampler.set_pid_rss(rs_first.pid, 1_100 * 1024 * 1024);
+    manager.enforce_rss_limits().await;
+
+    let st_after_rs = manager.status().await;
+    assert_eq!(st_after_rs.active_instances, 1);
+    assert_eq!(st_after_rs.instances[0].language, LspLanguage::Kotlin);
+    assert_eq!(st_after_rs.memory_evictions, 1);
+
+    let rs_second = manager
+        .query(lang_read_request(
+            LspLanguage::Rust,
+            &wt_rs,
+            "src/lib.rs",
+            None,
+        ))
+        .await
+        .expect("rust spawns for second trip");
+    sampler.set_pid_rss(rs_second.pid, 1_100 * 1024 * 1024);
+    manager.enforce_rss_limits().await;
+
+    let rs_blocked = manager
+        .query(lang_read_request(
+            LspLanguage::Rust,
+            &wt_rs,
+            "src/lib.rs",
+            None,
+        ))
+        .await
+        .expect_err("rust must trip circuit breaker after two >1 GiB evictions");
+    assert_eq!(rs_blocked.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(rs_blocked.code, "lsp_degraded_oom");
+
+    sampler.set_pid_rss(kt_first.pid, 4_200 * 1024 * 1024);
+    manager.enforce_rss_limits().await;
+    let kt_after_first_oom = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt_kt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect("kotlin allowed after 1 OOM trip");
+    assert_ne!(kt_after_first_oom.pid, kt_first.pid);
+
+    sampler.set_pid_rss(kt_after_first_oom.pid, 4_200 * 1024 * 1024);
+    manager.enforce_rss_limits().await;
+    let kt_blocked = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt_kt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("kotlin must trip circuit breaker after two >4 GiB evictions");
+    assert_eq!(kt_blocked.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(kt_blocked.code, "lsp_degraded_oom");
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn dynamic_global_rss_budget_expands_for_kotlin_and_global_eviction_does_not_trip_oom() {
+    let tmp = TempTestDir::new("dynamic-global-rss");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let wt_kt = tmp.create_worktree("wt-kt", &[("src/Main.kt", "fun main() {}\n")]);
+    let wt_rs = tmp.create_worktree("wt-rs", &[("src/lib.rs", "fn a() {}\n")]);
+    let wt_ts = tmp.create_worktree("wt-ts", &[("src/index.ts", "export const a = 1;\n")]);
+    let wt_sw = tmp.create_worktree("wt-sw", &[("Sources/main.swift", "let x = 1\n")]);
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+
+    let sampler = Arc::new(MockRssSampler::new(100 * 1024 * 1024));
+    let (_tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        config_with_all_fake_languages(&wrapper),
+        sampler.clone(),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+
+    assert_eq!(
+        manager.status().await.global_rss_limit_bytes,
+        2 * 1024 * 1024 * 1024
+    );
+
+    let kt = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt_kt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect("kotlin spawns");
+    sampler.set_pid_rss(kt.pid, 2_800 * 1024 * 1024);
+
+    let rs = manager
+        .query(lang_read_request(
+            LspLanguage::Rust,
+            &wt_rs,
+            "src/lib.rs",
+            None,
+        ))
+        .await
+        .expect("rust spawns alongside kotlin");
+    sampler.set_pid_rss(rs.pid, 350 * 1024 * 1024);
+
+    let ts = manager
+        .query(lang_read_request(
+            LspLanguage::TypeScript,
+            &wt_ts,
+            "src/index.ts",
+            None,
+        ))
+        .await
+        .expect("typescript spawns alongside kotlin");
+    sampler.set_pid_rss(ts.pid, 350 * 1024 * 1024);
+
+    let sw = manager
+        .query(lang_read_request(
+            LspLanguage::Swift,
+            &wt_sw,
+            "Sources/main.swift",
+            None,
+        ))
+        .await
+        .expect("swift spawns as 4th concurrent instance alongside kotlin");
+    sampler.set_pid_rss(sw.pid, 350 * 1024 * 1024);
+
+    manager.enforce_rss_limits().await;
+    let st_four = manager.status().await;
+    assert_eq!(st_four.active_instances, 4);
+    assert_eq!(st_four.global_rss_limit_bytes, 5 * 1024 * 1024 * 1024);
+    assert_eq!(st_four.memory_evictions, 0);
+    assert!(st_four.degraded_keys.is_empty());
+
+    assert!(
+        manager
+            .shutdown_instance(LspLanguage::Kotlin, &wt_kt.display().to_string())
+            .await
+            .expect("shutdown kotlin")
+    );
+    assert_eq!(
+        manager.status().await.global_rss_limit_bytes,
+        2 * 1024 * 1024 * 1024
+    );
+
+    let mgr_rs = Arc::clone(&manager);
+    let rs_root = wt_rs.clone();
+    let busy_rs = tokio::spawn(async move {
+        mgr_rs
+            .query(lang_read_request(
+                LspLanguage::Rust,
+                &rs_root,
+                "src/lib.rs",
+                Some("SLOW_600\n"),
+            ))
+            .await
+    });
+    let mgr_ts = Arc::clone(&manager);
+    let ts_root = wt_ts.clone();
+    let busy_ts = tokio::spawn(async move {
+        mgr_ts
+            .query(lang_read_request(
+                LspLanguage::TypeScript,
+                &ts_root,
+                "src/index.ts",
+                Some("SLOW_600\n"),
+            ))
+            .await
+    });
+    let mgr_sw = Arc::clone(&manager);
+    let sw_root = wt_sw.clone();
+    let busy_sw = tokio::spawn(async move {
+        mgr_sw
+            .query(lang_read_request(
+                LspLanguage::Swift,
+                &sw_root,
+                "Sources/main.swift",
+                Some("SLOW_600\n"),
+            ))
+            .await
+    });
+
+    let wait_three = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = manager.status().await;
+        if st.active_instances == 3 && st.instances.iter().all(|i| i.active_requests == 1) {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_three,
+            "three non-kotlin instances did not enter busy state"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    sampler.set_pid_rss(rs.pid, 950 * 1024 * 1024);
+    sampler.set_pid_rss(ts.pid, 850 * 1024 * 1024);
+    sampler.set_pid_rss(sw.pid, 500 * 1024 * 1024);
+    manager.enforce_rss_limits().await;
+
+    let st_reverted = manager.status().await;
+    assert_eq!(st_reverted.active_instances, 2);
+    assert_eq!(st_reverted.memory_evictions, 1);
+    assert!(st_reverted.degraded_keys.is_empty());
+
+    let _ = busy_rs.await;
+    let _ = busy_ts.await;
+    let _ = busy_sw.await;
+
+    let rs_busy_2 = {
+        let mgr_ts2 = Arc::clone(&manager);
+        let ts_root2 = wt_ts.clone();
+        let mgr_sw2 = Arc::clone(&manager);
+        let sw_root2 = wt_sw.clone();
+        let h_ts = tokio::spawn(async move {
+            mgr_ts2
+                .query(lang_read_request(
+                    LspLanguage::TypeScript,
+                    &ts_root2,
+                    "src/index.ts",
+                    Some("SLOW_600\n"),
+                ))
+                .await
+        });
+        let h_sw = tokio::spawn(async move {
+            mgr_sw2
+                .query(lang_read_request(
+                    LspLanguage::Swift,
+                    &sw_root2,
+                    "Sources/main.swift",
+                    Some("SLOW_600\n"),
+                ))
+                .await
+        });
+        let wait_two = Instant::now() + Duration::from_secs(3);
+        loop {
+            let st = manager.status().await;
+            if st.active_instances == 2 && st.instances.iter().all(|i| i.active_requests == 1) {
+                break;
+            }
+            assert!(
+                Instant::now() < wait_two,
+                "two instances did not enter busy state"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sampler.set_pid_rss(ts.pid, 1024 * 1024 * 1024);
+        sampler.set_pid_rss(sw.pid, 1024 * 1024 * 1024);
+
+        let non_kt_blocked = manager
+            .query(lang_read_request(
+                LspLanguage::Rust,
+                &wt_rs,
+                "src/lib.rs",
+                None,
+            ))
+            .await
+            .expect_err("non-kotlin spawn must be rejected at 2 GiB global budget");
+        assert_eq!(non_kt_blocked.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(non_kt_blocked.code, "lsp_memory_limit_exceeded");
+
+        let kt_starting_allowed = manager
+            .query(lang_read_request(
+                LspLanguage::Kotlin,
+                &wt_kt,
+                "src/Main.kt",
+                None,
+            ))
+            .await
+            .expect("kotlin starting must expand global budget to 5 GiB");
+        assert!(kt_starting_allowed.pid > 0);
+        let _ = h_ts.await;
+        let _ = h_sw.await;
+        kt_starting_allowed.pid
+    };
+    assert!(rs_busy_2 > 0);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn circuit_breaker_cooldown_single_probe_recovers_and_retrips_without_sleep() {
+    let tmp = TempTestDir::new("cb-recovery");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let wt = tmp.create_worktree("wt-kt", &[("src/Main.kt", "fun main() {}\n")]);
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+
+    let clock = ManualClock::new();
+    let sampler = Arc::new(MockRssSampler::new(150 * 1024 * 1024));
+    let mut cfg = config_with_all_fake_languages(&wrapper);
+    cfg.per_language_rss_limits
+        .insert(LspLanguage::Kotlin, 100 * 1024 * 1024);
+    cfg.circuit_breaker_threshold = 2;
+    cfg.circuit_breaker_cooldown = Duration::from_secs(60);
+    cfg.clock = Some(clock.clone());
+
+    let (_tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        cfg,
+        sampler.clone(),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+
+    let _ = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect("trip 1 executes and evicts");
+    assert!(manager.status().await.degraded_keys.is_empty());
+
+    let _ = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect("trip 2 executes and opens breaker");
+
+    let st_open = manager.status().await;
+    assert_eq!(st_open.degraded_keys.len(), 1);
+    assert_eq!(st_open.degraded_keys[0]["oomTrips"], 2);
+    assert_eq!(st_open.degraded_keys[0]["cooldownRemainingMs"], 60_000);
+
+    let err_immediate = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("must block immediately after opening");
+    assert_eq!(err_immediate.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err_immediate.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(59));
+    let err_before_expiry = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("must remain blocked before 60s cooldown elapses");
+    assert_eq!(err_before_expiry.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(1));
+    let _ = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect("half-open probe allowed after 60s");
+
+    let st_retripped = manager.status().await;
+    assert_eq!(st_retripped.degraded_keys.len(), 1);
+    assert_eq!(st_retripped.degraded_keys[0]["oomTrips"], 3);
+    assert_eq!(st_retripped.degraded_keys[0]["cooldownRemainingMs"], 60_000);
+    assert_eq!(st_retripped.degraded_keys[0]["probeInFlight"], false);
+
+    let err_after_retrip = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("re-tripped cooldown must block next request");
+    assert_eq!(err_after_retrip.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(59));
+    let err_still_retripped = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("re-tripped cooldown must last full 60s");
+    assert_eq!(err_still_retripped.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(1));
+    sampler.set_default_rss(50 * 1024 * 1024);
+
+    let mgr_probe = Arc::clone(&manager);
+    let wt_probe = wt.clone();
+    let probe_task = tokio::spawn(async move {
+        mgr_probe
+            .query(lang_read_request(
+                LspLanguage::Kotlin,
+                &wt_probe,
+                "src/Main.kt",
+                Some("SLOW_300\n"),
+            ))
+            .await
+    });
+
+    let wait_probe = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = manager.status().await;
+        if st.active_instances == 1
+            && st.instances[0].active_requests == 1
+            && st
+                .degraded_keys
+                .first()
+                .and_then(|k| k["probeInFlight"].as_bool())
+                == Some(true)
+        {
+            break;
+        }
+        assert!(Instant::now() < wait_probe, "probe did not start in time");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let concurrent_blocked = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("only 1 half-open probe request may run at a time");
+    assert_eq!(concurrent_blocked.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(concurrent_blocked.code, "lsp_degraded_oom");
+
+    probe_task
+        .await
+        .unwrap()
+        .expect("clean probe completes within RSS limit");
+
+    let st_recovered = manager.status().await;
+    assert!(st_recovered.degraded_keys.is_empty());
+    assert_eq!(st_recovered.active_instances, 1);
+
+    sampler.set_default_rss(150 * 1024 * 1024);
+    let _ = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect("first OOM after reset must not immediately re-open breaker");
+    assert!(manager.status().await.degraded_keys.is_empty());
+
+    let _ = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect("second OOM after reset opens breaker again");
+    let st_reopened = manager.status().await;
+    assert_eq!(st_reopened.degraded_keys.len(), 1);
+    assert_eq!(st_reopened.degraded_keys[0]["oomTrips"], 2);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn circuit_breaker_probe_cancel_spawn_failure_and_query_error_retrip_without_wedging() {
+    let tmp = TempTestDir::new("cb-probe-failures");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let wt = tmp.create_worktree("wt-kt", &[("src/Main.kt", "fun main() {}\n")]);
+    let inner_wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let fail_marker = tmp.path().join("fail-spawn.marker");
+    let gated_wrapper = tmp.path().join("fake-lsp-gated.sh");
+    fs::write(
+        &gated_wrapper,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then exit 1; fi\nexec '{}' \"$@\"\n",
+            fail_marker.display(),
+            inner_wrapper.display()
+        ),
+    )
+    .expect("write gated wrapper");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&gated_wrapper, fs::Permissions::from_mode(0o755))
+            .expect("chmod gated wrapper");
+    }
+
+    let clock = ManualClock::new();
+    let sampler = Arc::new(MockRssSampler::new(150 * 1024 * 1024));
+    let mut cfg = config_with_all_fake_languages(&gated_wrapper);
+    cfg.per_language_rss_limits
+        .insert(LspLanguage::Kotlin, 100 * 1024 * 1024);
+    cfg.circuit_breaker_threshold = 2;
+    cfg.circuit_breaker_cooldown = Duration::from_secs(60);
+    cfg.clock = Some(clock.clone());
+
+    let (_tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        cfg,
+        sampler.clone(),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+
+    for _ in 0..2 {
+        let _ = manager
+            .query(lang_read_request(
+                LspLanguage::Kotlin,
+                &wt,
+                "src/Main.kt",
+                None,
+            ))
+            .await
+            .expect("initial OOM trip");
+    }
+    assert_eq!(manager.status().await.degraded_keys.len(), 1);
+
+    clock.advance(Duration::from_secs(60));
+    sampler.set_default_rss(50 * 1024 * 1024);
+
+    let mgr_cancel = Arc::clone(&manager);
+    let wt_cancel = wt.clone();
+    let cancelled_probe = tokio::spawn(async move {
+        mgr_cancel
+            .query(lang_read_request(
+                LspLanguage::Kotlin,
+                &wt_cancel,
+                "src/Main.kt",
+                Some("SLOW_600\n"),
+            ))
+            .await
+    });
+    let wait_started = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = manager.status().await;
+        if st.active_instances == 1
+            && st.instances[0].active_requests == 1
+            && st
+                .degraded_keys
+                .first()
+                .and_then(|k| k["probeInFlight"].as_bool())
+                == Some(true)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_started,
+            "probe to cancel did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cancelled_probe.abort();
+    let _ = cancelled_probe.await;
+
+    let st_after_cancel = manager.status().await;
+    assert_eq!(st_after_cancel.degraded_keys.len(), 1);
+    assert_eq!(st_after_cancel.degraded_keys[0]["probeInFlight"], false);
+    assert_eq!(
+        st_after_cancel.degraded_keys[0]["cooldownRemainingMs"],
+        60_000
+    );
+    let blocked_after_cancel = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("cancelled probe must re-trip 60s cooldown");
+    assert_eq!(blocked_after_cancel.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(59));
+    let still_blocked_after_cancel = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("cancelled probe cooldown must hold until 60s");
+    assert_eq!(still_blocked_after_cancel.code, "lsp_degraded_oom");
+
+    let _ = manager
+        .shutdown_instance(LspLanguage::Kotlin, &wt.display().to_string())
+        .await;
+    fs::write(&fail_marker, "1").expect("create fail marker");
+    clock.advance(Duration::from_secs(1));
+    let spawn_err = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("spawn failure probe must surface spawn/handshake error");
+    assert_ne!(spawn_err.code, "lsp_degraded_oom");
+    fs::remove_file(&fail_marker).expect("remove fail marker");
+
+    let st_after_spawn_err = manager.status().await;
+    assert_eq!(st_after_spawn_err.degraded_keys.len(), 1);
+    assert_eq!(st_after_spawn_err.degraded_keys[0]["probeInFlight"], false);
+    assert_eq!(
+        st_after_spawn_err.degraded_keys[0]["cooldownRemainingMs"],
+        60_000
+    );
+    let blocked_after_spawn_err = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("spawn failure probe must re-trip 60s cooldown");
+    assert_eq!(blocked_after_spawn_err.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(59));
+    let still_blocked_after_spawn_err = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("spawn failure cooldown must hold until 60s");
+    assert_eq!(still_blocked_after_spawn_err.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(1));
+    let mut timeout_req =
+        lang_read_request(LspLanguage::Kotlin, &wt, "src/Main.kt", Some("SLOW_600\n"));
+    timeout_req.timeout_ms = Some(50);
+    let query_err = manager
+        .query(timeout_req)
+        .await
+        .expect_err("timed-out probe must return query error");
+    assert_eq!(query_err.code, "lsp_request_timeout");
+
+    let st_after_query_err = manager.status().await;
+    assert_eq!(st_after_query_err.active_instances, 1);
+    assert_eq!(st_after_query_err.degraded_keys.len(), 1);
+    assert_eq!(st_after_query_err.degraded_keys[0]["probeInFlight"], false);
+    assert_eq!(
+        st_after_query_err.degraded_keys[0]["cooldownRemainingMs"],
+        60_000
+    );
+    let blocked_after_query_err = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err(
+            "timed-out probe must re-trip cooldown even when instance stays alive within RSS",
+        );
+    assert_eq!(blocked_after_query_err.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(60));
+    let recovered = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            Some("fun clean() {}\n"),
+        ))
+        .await
+        .expect("fresh probe after re-tripped cooldown must succeed and recover");
+    assert!(recovered.pid > 0);
+    assert!(manager.status().await.degraded_keys.is_empty());
 
     manager.shutdown().await;
 }

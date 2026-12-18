@@ -58,9 +58,12 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_CONCURRENT_INSTANCES: usize = 4;
 const DEFAULT_PER_INSTANCE_RSS_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+const DEFAULT_KOTLIN_PER_INSTANCE_RSS_LIMIT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_GLOBAL_RSS_LIMIT_BYTES: u64 = 2048 * 1024 * 1024;
+const DEFAULT_KOTLIN_GLOBAL_RSS_LIMIT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 const DEFAULT_SOFT_EVICTION_RATIO_PCT: u8 = 80;
 const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 2;
+const DEFAULT_CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 const DEFAULT_PUSH_DIAGNOSTICS_WAIT: Duration = Duration::from_millis(2000);
 
 fn remaining_budget(deadline: Instant) -> Duration {
@@ -126,6 +129,36 @@ pub struct BinarySpec {
 }
 
 #[derive(Debug, Clone)]
+pub struct ManualClock {
+    base: Instant,
+    offset_nanos: Arc<AtomicU64>,
+}
+
+impl ManualClock {
+    pub fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            offset_nanos: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn now(&self) -> Instant {
+        self.base + Duration::from_nanos(self.offset_nanos.load(Ordering::Acquire))
+    }
+
+    pub fn advance(&self, delta: Duration) {
+        let nanos = u64::try_from(delta.as_nanos()).unwrap_or(u64::MAX);
+        self.offset_nanos.fetch_add(nanos, Ordering::AcqRel);
+    }
+}
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct LspManagerConfig {
     pub idle_timeout: Duration,
     pub reaper_interval: Duration,
@@ -133,15 +166,37 @@ pub struct LspManagerConfig {
     pub request_timeout: Duration,
     pub max_concurrent_instances: usize,
     pub per_instance_rss_limit_bytes: u64,
+    pub per_language_rss_limits: BTreeMap<LspLanguage, u64>,
     pub global_rss_limit_bytes: u64,
+    pub kotlin_global_rss_limit_bytes: u64,
     pub soft_eviction_ratio_pct: u8,
     pub memory_policy: MemoryEnforcementPolicy,
     pub circuit_breaker_threshold: u32,
+    pub circuit_breaker_cooldown: Duration,
+    pub clock: Option<ManualClock>,
     pub push_diagnostics_wait: Duration,
     pub disabled_override: Option<bool>,
     pub enforcement_grade_override: Option<EnforcementGrade>,
     pub path_override: Option<OsString>,
     pub binary_overrides: BTreeMap<LspLanguage, BinarySpec>,
+}
+
+impl LspManagerConfig {
+    pub fn per_instance_rss_limit_for(&self, language: LspLanguage) -> u64 {
+        self.per_language_rss_limits
+            .get(&language)
+            .copied()
+            .unwrap_or(self.per_instance_rss_limit_bytes)
+    }
+
+    pub fn global_rss_limit_for(&self, kotlin_active: bool) -> u64 {
+        if kotlin_active {
+            self.global_rss_limit_bytes
+                .max(self.kotlin_global_rss_limit_bytes)
+        } else {
+            self.global_rss_limit_bytes
+        }
+    }
 }
 
 impl Default for LspManagerConfig {
@@ -153,10 +208,17 @@ impl Default for LspManagerConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_concurrent_instances: DEFAULT_MAX_CONCURRENT_INSTANCES,
             per_instance_rss_limit_bytes: DEFAULT_PER_INSTANCE_RSS_LIMIT_BYTES,
+            per_language_rss_limits: BTreeMap::from([(
+                LspLanguage::Kotlin,
+                DEFAULT_KOTLIN_PER_INSTANCE_RSS_LIMIT_BYTES,
+            )]),
             global_rss_limit_bytes: DEFAULT_GLOBAL_RSS_LIMIT_BYTES,
+            kotlin_global_rss_limit_bytes: DEFAULT_KOTLIN_GLOBAL_RSS_LIMIT_BYTES,
             soft_eviction_ratio_pct: DEFAULT_SOFT_EVICTION_RATIO_PCT,
             memory_policy: MemoryEnforcementPolicy::BestEffort,
             circuit_breaker_threshold: DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+            circuit_breaker_cooldown: DEFAULT_CIRCUIT_BREAKER_COOLDOWN,
+            clock: None,
             push_diagnostics_wait: DEFAULT_PUSH_DIAGNOSTICS_WAIT,
             disabled_override: None,
             enforcement_grade_override: None,
@@ -252,6 +314,7 @@ pub struct LspManagerStatus {
     pub af_worker_connected: bool,
     pub max_concurrent_instances: usize,
     pub per_instance_rss_limit_bytes: u64,
+    pub per_language_rss_limits: BTreeMap<LspLanguage, u64>,
     pub global_rss_limit_bytes: u64,
     pub idle_timeout_ms: u64,
     pub active_instances: usize,
@@ -450,6 +513,70 @@ fn capture_worktree_identity(
     }
 }
 
+#[derive(Debug, Clone)]
+struct CircuitBreakerState {
+    oom_trips: u32,
+    opened_at: Option<Instant>,
+    probe_in_flight: bool,
+}
+
+struct CircuitBreakerProbeGuard {
+    manager: Arc<LspManager>,
+    key: InstanceKey,
+    start_trips: u32,
+    settled: bool,
+}
+
+impl CircuitBreakerProbeGuard {
+    fn finish_cleanly(mut self) {
+        self.settled = true;
+        let now = self.manager.circuit_breaker_now();
+        let mut guard = self
+            .manager
+            .oom_trips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&self.key) {
+            if entry.oom_trips == self.start_trips && entry.probe_in_flight {
+                guard.remove(&self.key);
+            } else {
+                entry.probe_in_flight = false;
+                if entry.oom_trips >= self.manager.config.circuit_breaker_threshold {
+                    entry.opened_at = Some(now);
+                }
+            }
+        }
+    }
+
+    fn re_trip(mut self) {
+        self.settled = true;
+        self.re_trip_inner();
+    }
+
+    fn re_trip_inner(&self) {
+        let now = self.manager.circuit_breaker_now();
+        let mut guard = self
+            .manager
+            .oom_trips
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&self.key) {
+            entry.probe_in_flight = false;
+            if entry.oom_trips >= self.manager.config.circuit_breaker_threshold {
+                entry.opened_at = Some(now);
+            }
+        }
+    }
+}
+
+impl Drop for CircuitBreakerProbeGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.re_trip_inner();
+        }
+    }
+}
+
 pub struct LspManager {
     data_dir: PathBuf,
     host_id: String,
@@ -465,7 +592,7 @@ pub struct LspManager {
     tracked_spawns: std::sync::Mutex<Vec<Weak<InFlightSpawn>>>,
     tracked_instances: std::sync::Mutex<Vec<Weak<ManagedInstance>>>,
     spawn_budget_lock: Mutex<()>,
-    oom_trips: std::sync::Mutex<HashMap<InstanceKey, u32>>,
+    oom_trips: std::sync::Mutex<HashMap<InstanceKey, CircuitBreakerState>>,
     lifecycle: RwLock<()>,
     shutdown: watch::Receiver<bool>,
     total_spawns: AtomicU64,
@@ -582,6 +709,7 @@ impl LspManager {
     }
 
     pub async fn status(&self) -> LspManagerStatus {
+        let kotlin_starting = self.has_in_flight_kotlin().await;
         let instances_list: Vec<Arc<ManagedInstance>> =
             self.instances.lock().await.values().cloned().collect();
         let mut snapshots = Vec::with_capacity(instances_list.len());
@@ -624,20 +752,37 @@ impl LspManager {
             });
         }
 
+        let now = self.circuit_breaker_now();
         let degraded_keys: Vec<Value> = self
             .oom_trips
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|(_, trips)| **trips >= self.config.circuit_breaker_threshold)
-            .map(|(k, trips)| {
+            .filter(|(_, state)| state.oom_trips >= self.config.circuit_breaker_threshold)
+            .map(|(k, state)| {
+                let remaining_ms = state.opened_at.map_or(0, |opened| {
+                    self.config
+                        .circuit_breaker_cooldown
+                        .saturating_sub(now.saturating_duration_since(opened))
+                        .as_millis() as u64
+                });
                 json!({
                     "language": k.language,
                     "worktreeRoot": k.worktree_root.display().to_string(),
-                    "oomTrips": trips,
+                    "oomTrips": state.oom_trips,
+                    "cooldownRemainingMs": remaining_ms,
+                    "probeInFlight": state.probe_in_flight,
                     "fallback": "Read/Grep/Glob",
                 })
             })
+            .collect();
+
+        let kotlin_active =
+            kotlin_starting || snapshots.iter().any(|s| s.language == LspLanguage::Kotlin);
+        let effective_global_rss_limit_bytes = self.config.global_rss_limit_for(kotlin_active);
+        let per_language_rss_limits = LspLanguage::all()
+            .iter()
+            .map(|&lang| (lang, self.config.per_instance_rss_limit_for(lang)))
             .collect();
 
         let disabled = self.is_disabled();
@@ -708,7 +853,8 @@ impl LspManager {
             af_worker_connected: false,
             max_concurrent_instances: self.config.max_concurrent_instances,
             per_instance_rss_limit_bytes: self.config.per_instance_rss_limit_bytes,
-            global_rss_limit_bytes: self.config.global_rss_limit_bytes,
+            per_language_rss_limits,
+            global_rss_limit_bytes: effective_global_rss_limit_bytes,
             idle_timeout_ms: self.config.idle_timeout.as_millis() as u64,
             active_instances: snapshots.len(),
             total_rss_bytes: total_rss,
@@ -779,7 +925,11 @@ impl LspManager {
             .map(|ms| Duration::from_millis(ms.clamp(10, 60_000)))
             .unwrap_or(self.config.request_timeout);
 
-        let (instance, _guard) = self.get_or_spawn_with_guard(&key, &root, &identity).await?;
+        let probe_guard = self.acquire_circuit_breaker_admission(&key)?;
+        let probe_start_trips = probe_guard.as_ref().map(|probe| probe.start_trips);
+        let (instance, _guard) = self
+            .get_or_spawn_with_guard(&key, &root, &identity, probe_start_trips)
+            .await?;
         let lang_id = req.language.as_str();
         let initial_caps = instance.connection.effective_capabilities();
         let cap_op = LspCapabilityOp::from_read_query_kind(req.operation);
@@ -1140,7 +1290,8 @@ impl LspManager {
         .await;
 
         drop(_guard);
-        if instance.connection.is_unhealthy() {
+        let instance_dead = instance.is_exited().await;
+        if instance_dead {
             let removed = {
                 let mut guard = self.instances.lock().await;
                 if guard
@@ -1158,6 +1309,15 @@ impl LspManager {
             }
         }
         self.enforce_rss_limits().await;
+        if let Some(probe) = probe_guard {
+            let rss = instance.last_rss_bytes.load(Ordering::Relaxed);
+            let within_limit = rss <= self.config.per_instance_rss_limit_for(key.language);
+            if result.is_ok() && !instance_dead && within_limit {
+                probe.finish_cleanly();
+            } else {
+                probe.re_trip();
+            }
+        }
         result
     }
 
@@ -1417,6 +1577,7 @@ impl LspManager {
         key: &InstanceKey,
         root: &CanonicalWorktreeRoot,
         identity: &Arc<WorktreeIdentity>,
+        probe_start_trips: Option<u32>,
     ) -> Result<(Arc<ManagedInstance>, ActiveRequestGuard), LspError> {
         let _lifecycle = self.lifecycle.read().await;
         {
@@ -1437,7 +1598,7 @@ impl LspManager {
             }
         }
 
-        self.check_circuit_breaker(key)?;
+        self.check_circuit_breaker_for_spawn(key, probe_start_trips)?;
 
         let flight = {
             let mut in_flight = self.in_flight_spawns.lock().await;
@@ -1460,7 +1621,8 @@ impl LspManager {
             .cell
             .get_or_init(|| async {
                 let _running = flight.running.lock().await;
-                self.spawn_instance_with_budget(key, root, &flight).await
+                self.spawn_instance_with_budget(key, root, &flight, probe_start_trips)
+                    .await
             })
             .await
             .clone();
@@ -1485,6 +1647,7 @@ impl LspManager {
         key: &InstanceKey,
         root: &CanonicalWorktreeRoot,
         flight: &InFlightSpawn,
+        probe_start_trips: Option<u32>,
     ) -> Result<Arc<ManagedInstance>, LspError> {
         let _budget_guard = self.spawn_budget_lock.lock().await;
         flight.ensure_live()?;
@@ -1508,8 +1671,8 @@ impl LspManager {
         {
             return Ok(existing);
         }
-        self.check_circuit_breaker(key)?;
-        self.prepare_budget_for_new_instance().await?;
+        self.check_circuit_breaker_for_spawn(key, probe_start_trips)?;
+        self.prepare_budget_for_new_instance(key.language).await?;
 
         let (binary, args) = self.resolve_launch_command(key.language)?;
         flight.ensure_live()?;
@@ -1621,12 +1784,27 @@ impl LspManager {
         samples
     }
 
-    async fn prepare_budget_for_new_instance(&self) -> Result<(), LspError> {
-        self.enforce_rss_limits().await;
+    async fn has_in_flight_kotlin(&self) -> bool {
+        self.in_flight_spawns
+            .lock()
+            .await
+            .keys()
+            .any(|key| key.language == LspLanguage::Kotlin)
+    }
+
+    async fn prepare_budget_for_new_instance(
+        &self,
+        spawning_language: LspLanguage,
+    ) -> Result<(), LspError> {
+        self.enforce_rss_limits_with_pending(Some(spawning_language))
+            .await;
+        let kotlin_starting =
+            spawning_language == LspLanguage::Kotlin || self.has_in_flight_kotlin().await;
         let samples = self.sample_all_rss_unlocked().await;
         let mut to_evict = Vec::new();
         let remaining_rss;
         let remaining_count;
+        let effective_global_limit;
         {
             let mut guard = self.instances.lock().await;
             for (k, inst) in guard.iter() {
@@ -1634,13 +1812,14 @@ impl LspManager {
                     inst.last_rss_bytes.store(rss, Ordering::Relaxed);
                 }
             }
-            let soft_limit = self
-                .config
-                .global_rss_limit_bytes
-                .saturating_mul(u64::from(self.config.soft_eviction_ratio_pct))
-                / 100;
 
             loop {
+                let global_limit = self
+                    .config
+                    .global_rss_limit_for(kotlin_starting || instances_has_kotlin(&guard));
+                let soft_limit = global_limit
+                    .saturating_mul(u64::from(self.config.soft_eviction_ratio_pct))
+                    / 100;
                 let total_rss = sum_cached_rss_locked(&guard);
                 let over_concurrency = guard.len() >= self.config.max_concurrent_instances;
                 let over_soft_rss = total_rss > soft_limit && !guard.is_empty();
@@ -1662,6 +1841,9 @@ impl LspManager {
 
             remaining_rss = sum_cached_rss_locked(&guard);
             remaining_count = guard.len();
+            effective_global_limit = self
+                .config
+                .global_rss_limit_for(kotlin_starting || instances_has_kotlin(&guard));
         }
 
         if !to_evict.is_empty() {
@@ -1675,7 +1857,7 @@ impl LspManager {
                 .fetch_add(evicted_count, Ordering::Relaxed);
         }
 
-        if remaining_rss >= self.config.global_rss_limit_bytes {
+        if remaining_rss >= effective_global_limit {
             return Err(LspError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "lsp_memory_limit_exceeded",
@@ -1696,6 +1878,12 @@ impl LspManager {
     }
 
     pub async fn enforce_rss_limits(&self) {
+        self.enforce_rss_limits_with_pending(None).await;
+    }
+
+    async fn enforce_rss_limits_with_pending(&self, pending_language: Option<LspLanguage>) {
+        let kotlin_starting =
+            pending_language == Some(LspLanguage::Kotlin) || self.has_in_flight_kotlin().await;
         let samples = self.sample_all_rss_unlocked().await;
         let mut hard_evicted = Vec::new();
         let mut soft_evicted = Vec::new();
@@ -1708,7 +1896,8 @@ impl LspManager {
                 };
                 if let Some(&rss) = samples.get(&key) {
                     inst.last_rss_bytes.store(rss, Ordering::Relaxed);
-                    if rss > self.config.per_instance_rss_limit_bytes
+                    let per_instance_limit = self.config.per_instance_rss_limit_for(key.language);
+                    if rss > per_instance_limit
                         && let Some(removed) = guard.remove(&key)
                     {
                         self.record_oom_trip(&key);
@@ -1717,12 +1906,16 @@ impl LspManager {
                 }
             }
 
-            let soft_limit = self
-                .config
-                .global_rss_limit_bytes
-                .saturating_mul(u64::from(self.config.soft_eviction_ratio_pct))
-                / 100;
-            while sum_cached_rss_locked(&guard) > soft_limit {
+            loop {
+                let global_limit = self
+                    .config
+                    .global_rss_limit_for(kotlin_starting || instances_has_kotlin(&guard));
+                let soft_limit = global_limit
+                    .saturating_mul(u64::from(self.config.soft_eviction_ratio_pct))
+                    / 100;
+                if sum_cached_rss_locked(&guard) <= soft_limit {
+                    break;
+                }
                 let lru_idle_key = guard
                     .iter()
                     .filter(|(_, inst)| inst.active_requests.load(Ordering::Acquire) == 0)
@@ -1736,7 +1929,13 @@ impl LspManager {
                 }
             }
 
-            while sum_cached_rss_locked(&guard) > self.config.global_rss_limit_bytes {
+            loop {
+                let global_limit = self
+                    .config
+                    .global_rss_limit_for(kotlin_starting || instances_has_kotlin(&guard));
+                if sum_cached_rss_locked(&guard) <= global_limit {
+                    break;
+                }
                 let heaviest_key = guard
                     .iter()
                     .max_by_key(|(_, inst)| {
@@ -1750,7 +1949,6 @@ impl LspManager {
                     break;
                 };
                 if let Some(removed) = guard.remove(&evict_key) {
-                    self.record_oom_trip(&evict_key);
                     hard_evicted.push(removed);
                 }
             }
@@ -1772,29 +1970,90 @@ impl LspManager {
         }
     }
 
-    fn record_oom_trip(&self, key: &InstanceKey) {
-        let mut guard = self.oom_trips.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(key.clone()).or_insert(0);
-        *entry = entry.saturating_add(1);
+    fn circuit_breaker_now(&self) -> Instant {
+        self.config
+            .clock
+            .as_ref()
+            .map_or_else(Instant::now, ManualClock::now)
     }
 
-    fn check_circuit_breaker(&self, key: &InstanceKey) -> Result<(), LspError> {
-        let trips = self
-            .oom_trips
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .copied()
-            .unwrap_or(0);
-        if trips >= self.config.circuit_breaker_threshold {
-            return Err(LspError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "lsp_degraded_oom",
-                "LSP instance repeatedly exceeded RSS limit and is degraded",
-            )
-            .with_fallback("Read/Grep/Glob"));
+    fn degraded_oom_error() -> LspError {
+        LspError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "lsp_degraded_oom",
+            "LSP instance repeatedly exceeded RSS limit and is degraded",
+        )
+        .with_fallback("Read/Grep/Glob")
+    }
+
+    fn record_oom_trip(&self, key: &InstanceKey) {
+        let now = self.circuit_breaker_now();
+        let mut guard = self.oom_trips.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key.clone()).or_insert(CircuitBreakerState {
+            oom_trips: 0,
+            opened_at: None,
+            probe_in_flight: false,
+        });
+        entry.oom_trips = entry.oom_trips.saturating_add(1);
+        if entry.oom_trips >= self.config.circuit_breaker_threshold {
+            entry.opened_at = Some(now);
+            entry.probe_in_flight = false;
         }
-        Ok(())
+    }
+
+    fn acquire_circuit_breaker_admission(
+        self: &Arc<Self>,
+        key: &InstanceKey,
+    ) -> Result<Option<CircuitBreakerProbeGuard>, LspError> {
+        if self.config.circuit_breaker_threshold == 0 {
+            return Err(Self::degraded_oom_error());
+        }
+        let now = self.circuit_breaker_now();
+        let mut guard = self.oom_trips.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get_mut(key) else {
+            return Ok(None);
+        };
+        if entry.oom_trips < self.config.circuit_breaker_threshold {
+            return Ok(None);
+        }
+        if entry.probe_in_flight {
+            return Err(Self::degraded_oom_error());
+        }
+        let opened = entry.opened_at.unwrap_or(now);
+        if now.saturating_duration_since(opened) < self.config.circuit_breaker_cooldown {
+            return Err(Self::degraded_oom_error());
+        }
+        entry.probe_in_flight = true;
+        Ok(Some(CircuitBreakerProbeGuard {
+            manager: Arc::clone(self),
+            key: key.clone(),
+            start_trips: entry.oom_trips,
+            settled: false,
+        }))
+    }
+
+    fn check_circuit_breaker_for_spawn(
+        &self,
+        key: &InstanceKey,
+        probe_start_trips: Option<u32>,
+    ) -> Result<(), LspError> {
+        if self.config.circuit_breaker_threshold == 0 {
+            return Err(Self::degraded_oom_error());
+        }
+        let guard = self.oom_trips.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(key) else {
+            return Ok(());
+        };
+        if entry.oom_trips < self.config.circuit_breaker_threshold {
+            return Ok(());
+        }
+        if let Some(start_trips) = probe_start_trips
+            && entry.probe_in_flight
+            && entry.oom_trips == start_trips
+        {
+            return Ok(());
+        }
+        Err(Self::degraded_oom_error())
     }
 
     fn record_retired_metrics(&self, inst: &ManagedInstance) {
@@ -1851,6 +2110,10 @@ impl LspManager {
             }
         });
     }
+}
+
+fn instances_has_kotlin(guard: &BTreeMap<InstanceKey, Arc<ManagedInstance>>) -> bool {
+    guard.keys().any(|key| key.language == LspLanguage::Kotlin)
 }
 
 fn sum_cached_rss_locked(guard: &BTreeMap<InstanceKey, Arc<ManagedInstance>>) -> u64 {

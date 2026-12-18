@@ -1395,3 +1395,245 @@ async fn real_server_indexing_empty_diagnostics_distinguished_and_requeried_for_
     );
     assert_eq!(second_diags[0]["code"], "E0308");
 }
+
+const KOTLIN_E2E_LSP_JS: &str = r#"
+if (process.argv.includes("--version")) {
+  console.log("kotlin-lsp 271.3588.0-EAP");
+  process.exit(0);
+}
+let buf = Buffer.alloc(0);
+const docs = new Map();
+function reply(id, result) {
+  const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id, result }), "utf8");
+  process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
+  process.stdout.write(body);
+}
+function handle({ id, method, params }) {
+  if (method === "initialize") {
+    reply(id, {
+      capabilities: {
+        positionEncoding: "utf-16",
+        definitionProvider: true,
+        referencesProvider: true,
+        diagnosticProvider: {},
+      },
+    });
+  } else if (method === "textDocument/didOpen") {
+    const td = params.textDocument || {};
+    docs.set(td.uri, td.text || "");
+  } else if (method === "textDocument/didChange") {
+    const td = params.textDocument || {};
+    const changes = params.contentChanges || [];
+    if (changes.length > 0) docs.set(td.uri, changes[0].text || "");
+  } else if (method === "textDocument/definition") {
+    const uri = (params.textDocument || {}).uri;
+    reply(id, [{ uri, range: { start: { line: 0, character: 4 }, end: { line: 0, character: 8 } } }]);
+  } else if (method === "textDocument/references") {
+    const uri = (params.textDocument || {}).uri;
+    reply(id, [{ uri, range: { start: { line: 1, character: 4 }, end: { line: 1, character: 8 } } }]);
+  } else if (method === "textDocument/diagnostic") {
+    const uri = (params.textDocument || {}).uri;
+    const text = docs.get(uri) || "";
+    const items = text.includes("UNRESOLVED")
+      ? [{
+          range: { start: { line: 0, character: 0 }, end: { line: 0, character: 10 } },
+          severity: 1,
+          source: "kotlin-lsp",
+          message: "미정의 심볼",
+        }]
+      : [];
+    reply(id, { kind: "full", items });
+  } else if (method === "exit") {
+    process.exit(0);
+  } else if (id !== undefined) {
+    reply(id, null);
+  }
+}
+process.stdin.on("data", (chunk) => {
+  buf = Buffer.concat([buf, chunk]);
+  while (true) {
+    const sep = buf.indexOf("\r\n\r\n");
+    if (sep < 0) break;
+    const len = parseInt(/Content-Length:\s*(\d+)/i.exec(buf.slice(0, sep).toString())[1], 10);
+    const total = sep + 4 + len;
+    if (buf.length < total) break;
+    const body = buf.slice(sep + 4, total).toString("utf8");
+    buf = buf.slice(total);
+    handle(JSON.parse(body));
+  }
+});
+"#;
+
+#[tokio::test]
+async fn real_server_kotlin_project_model_queries_and_dynamic_memory_budget() {
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonical temp dir")
+        .join(format!("af-lsp-kotlin-1883-{}", uuid::Uuid::new_v4()));
+    for dir in ["bin", "data", "home", "lock", "kt-repo/src"] {
+        fs::create_dir_all(root.join(dir)).expect("mkdir fixture");
+    }
+    fs::write(
+        root.join("kt-repo/workspace.json"),
+        json!({ "modules": [{ "name": "app", "sourceRoots": ["src"] }] }).to_string(),
+    )
+    .expect("write workspace.json");
+    fs::write(
+        root.join("kt-repo/src/Main.kt"),
+        "fun greet() = 1\nfun main() { greet() }\n",
+    )
+    .expect("write Main.kt");
+    fs::write(
+        root.join("data/settings.json"),
+        json!({ "lsp": { "enabled": true } }).to_string(),
+    )
+    .expect("write settings");
+
+    let node = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .expect("locate node");
+    assert!(node.status.success());
+    let node = String::from_utf8(node.stdout).expect("node path");
+    let kotlin_bin = root.join("bin/kotlin-lsp");
+    fs::write(
+        &kotlin_bin,
+        format!("#!{}\n{KOTLIN_E2E_LSP_JS}", node.trim()),
+    )
+    .expect("write kotlin-lsp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&kotlin_bin, fs::Permissions::from_mode(0o755))
+            .expect("chmod kotlin-lsp");
+    }
+
+    let mut command =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
+    let mut child = command
+        .current_dir(&root)
+        .env("HOME", root.join("home"))
+        .env("AFDESK_HOME", root.join("home"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+        )
+        .env("AFDESK_TOKEN", TOKEN)
+        .env("AFDESK_ISOLATED_BIN_DIR", root.join("bin"))
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env_remove("AFDESK_B_OFF")
+        .env_remove("AFDESK_LSP_OFF")
+        .args(["--host", "127.0.0.1", "--port", "0", "--attach-port", "0"])
+        .arg("--data-dir")
+        .arg(root.join("data"))
+        .arg("--lock-home")
+        .arg(root.join("lock"))
+        .arg("--migrations-dir")
+        .arg(af_desk_db::test_support::migrations_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut server = HeldDocumentServer {
+        child,
+        port: 0,
+        root,
+    };
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("ready line");
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+    server.port = ready["port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .expect("ready port");
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    });
+
+    let one_gib = 1024u64 * 1024 * 1024;
+    let (st_before, before) = server.owner(Method::GET, "/api/lsp/status", None).await;
+    assert_eq!(st_before, StatusCode::OK, "{before}");
+    assert_eq!(before["maxConcurrentInstances"], 4, "{before}");
+    assert_eq!(before["perInstanceRssLimitBytes"], one_gib, "{before}");
+    assert_eq!(
+        before["perLanguageRssLimits"]["kotlin"],
+        4 * one_gib,
+        "{before}"
+    );
+    assert_eq!(before["perLanguageRssLimits"]["rust"], one_gib, "{before}");
+    assert_eq!(before["globalRssLimitBytes"], 2 * one_gib, "{before}");
+
+    let kt_root = server.worktree("kt-repo");
+    let (st_def, def_body) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "kotlin",
+                "worktreeRoot": kt_root,
+                "operation": "definition",
+                "path": "src/Main.kt",
+                "line": 1,
+                "character": 13,
+            })),
+        )
+        .await;
+    assert_eq!(st_def, StatusCode::OK, "{def_body}");
+    assert_eq!(def_body["locations"].as_array().map(Vec::len), Some(1));
+
+    let (st_ref, ref_body) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "kotlin",
+                "worktreeRoot": kt_root,
+                "operation": "references",
+                "path": "src/Main.kt",
+                "line": 0,
+                "character": 4,
+            })),
+        )
+        .await;
+    assert_eq!(st_ref, StatusCode::OK, "{ref_body}");
+    assert_eq!(ref_body["locations"].as_array().map(Vec::len), Some(1));
+
+    let (st_diag, diag_body) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/query",
+            Some(json!({
+                "language": "kotlin",
+                "worktreeRoot": kt_root,
+                "operation": "diagnostics",
+                "path": "src/Main.kt",
+                "bufferText": "val broken = UNRESOLVED\n",
+            })),
+        )
+        .await;
+    assert_eq!(st_diag, StatusCode::OK, "{diag_body}");
+    assert_eq!(diag_body["diagnostics"][0]["message"], "미정의 심볼");
+
+    let (st_active, active) = server.owner(Method::GET, "/api/lsp/status", None).await;
+    assert_eq!(st_active, StatusCode::OK, "{active}");
+    assert_eq!(active["activeInstances"], 1, "{active}");
+    assert_eq!(active["globalRssLimitBytes"], 5 * one_gib, "{active}");
+    assert_eq!(active["degradedKeys"], json!([]), "{active}");
+
+    let (st_shut, shut_body) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/shutdown",
+            Some(json!({ "language": "kotlin", "worktreeRoot": kt_root })),
+        )
+        .await;
+    assert_eq!(st_shut, StatusCode::OK, "{shut_body}");
+    assert_eq!(shut_body["stopped"], true);
+
+    let (st_after, after) = server.owner(Method::GET, "/api/lsp/status", None).await;
+    assert_eq!(st_after, StatusCode::OK, "{after}");
+    assert_eq!(after["activeInstances"], 0, "{after}");
+    assert_eq!(after["globalRssLimitBytes"], 2 * one_gib, "{after}");
+}

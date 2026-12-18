@@ -2134,7 +2134,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - `(language_id, canonical_worktree_root)`별로 별도 외부 프로세스를 띄우며 `..`·심볼릭 링크 탈출·보호 경로(`.git`/`.agent-flow`/자격증명·프로바이더 로그인 디렉터리)를 차단한다.
    - 인덱스는 워크트리 외부 전용 디렉터리(`0700`)에 두어 sterile-git 오염 0건을 유지하고, 워크트리·run 종결·서버 종료·`estop=1` 시 즉시 회수한다.
    - 유휴 종료(`active_requests > 0` 보호, 연결 0건 + 유휴 시간 경과 시 `shutdown` → `exit`(2초) → PGID TERM/KILL, singleflight 투명 재기동)로 서버 유휴 RSS 예산(`<= 24 MiB`)을 지킨다.
-   - 인스턴스별 RSS·전역 RSS·동시 인스턴스 상한과 유휴 시간 기본값은 `#1016`(LS1) 실측으로 확정하며, 80% LRU 축출과 하드 초과/OOM 서킷 브레이커(`degraded` 전환 + `Read`/`Grep`/`Glob` 폴백)를 둔다.
+   - 인스턴스별 RSS 상한은 Kotlin `4 GiB`, 그 밖의 언어는 `1 GiB`로 둔다. 전역 RSS 상한은 Kotlin 인스턴스가 실행 중이거나 시작 중일 때 `5 GiB`, 그 외에는 `2 GiB`로 동적 적용하며, 동시 인스턴스 상한은 `4`개, 유휴 LRU 축출 기준은 전역 상한의 `80%`로 유지한다(`#1016` LS1, `#1883`).
+   - 전역 예산 압력으로 정상 인스턴스를 축출할 때는 개별 OOM 누적 횟수를 올리지 않는다. 개별 상한을 `2`회 넘기면 서킷 브레이커를 열어 `503 lsp_degraded_oom`과 `Read`/`Grep`/`Glob` 폴백을 반환하고 `60`초 대기한다. 대기 시간이 지나면 시험 요청 `1`건(half-open probe)만 허용하며, 시험 요청이 개별 RSS 상한 이내로 정상 완료하면 누적 횟수를 초기화하고 실패하거나 다시 상한을 넘기면 대기 시간을 새로 건다.
    - Linux(등급 A)는 LSP 자식 `pre_exec`에서 자기 자신만 전용 LSP cgroup에 가입한다(남의 프로세스·`af` run cgroup 가입 금지). macOS(등급 D)는 `process_group(0)`과 안전한 자식 PGID 정리를 best-effort로 정직 표기한다.
 5. **문서 일치 확인 (`POST /api/lsp/document/verify`, `#1020`).**
    - 요청은 `language`·`worktreeRoot`·`path`·`pid`·`documentVersion`·`contentSha256`만 받는다. `contentSha256`은 줄바꿈을 포함한 UTF-8 본문 전체의 SHA-256(소문자 16진수 64자)이다. 본문을 포함한 그 밖의 필드는 `400 invalid_lsp_request`로 거부하며 요청 값을 오류에 싣지 않는다.
@@ -2727,6 +2728,10 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-18 · #1883 Kotlin LSP 메모리 예산과 서킷 브레이커 복구
+
+§36의 메모리 상한과 OOM 서킷 브레이커 규칙을 개정한다. Kotlin 프로젝트 모델 환경에서 1 GiB 상한과 영구 차단 때문에 모든 LSP 조회가 막히던 문제를 해결하기 위해서다. 소유자는 언어별 개별 상한(Kotlin 4 GiB, 그 외 1 GiB), 동적 전역 상한(Kotlin 활성·시작 중 5 GiB, 그 외 2 GiB, 동시 실행 4개 유지), 전역 압력 축출과 개별 OOM 누적 분리, 개별 상한을 2회 넘겼을 때 60초 대기와 1건 시험 요청 복구 절차를 승인했다. 영향 범위는 af-desk-server다.
 
 ### 2026-12-18 · #1751 내장 출시 기록과 안전 중지 저장
 
