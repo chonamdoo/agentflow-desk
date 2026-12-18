@@ -61,17 +61,21 @@ struct ShutdownInstanceBody {
     worktree_root: Option<String>,
 }
 
-fn extract_worktree_root_from_query(query: Option<&str>) -> Option<CanonicalWorktreeRoot> {
-    let raw = query?;
+fn extract_worktree_root_from_query(
+    query: Option<&str>,
+) -> Result<Option<CanonicalWorktreeRoot>, LspError> {
+    let Some(raw) = query else {
+        return Ok(None);
+    };
     for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
         if k == "worktreeRoot" {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
-                return CanonicalWorktreeRoot::parse(trimmed).ok();
+                return CanonicalWorktreeRoot::parse(trimmed).map(Some);
             }
         }
     }
-    None
+    Ok(None)
 }
 
 pub async fn try_handle_lsp(
@@ -106,7 +110,10 @@ pub async fn try_handle_lsp_with_query(
 
     match (method, sub) {
         (&Method::GET, "status") => {
-            let worktree = extract_worktree_root_from_query(query);
+            let worktree = match extract_worktree_root_from_query(query) {
+                Ok(root) => root,
+                Err(err) => return Some(error_response(err, ctx.csp_host, ctx.skip_csp)),
+            };
             let snapshot = ctx
                 .manager
                 .status_for_worktree(worktree.as_ref().map(CanonicalWorktreeRoot::path))
@@ -122,7 +129,10 @@ pub async fn try_handle_lsp_with_query(
             if matches!(ctx.host_mode, HostMode::BootHold) {
                 return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
             }
-            let worktree = extract_worktree_root_from_query(query);
+            let worktree = match extract_worktree_root_from_query(query) {
+                Ok(root) => root,
+                Err(err) => return Some(error_response(err, ctx.csp_host, ctx.skip_csp)),
+            };
             match ctx
                 .manager
                 .rediscover_for_worktree(worktree.as_ref().map(CanonicalWorktreeRoot::path))

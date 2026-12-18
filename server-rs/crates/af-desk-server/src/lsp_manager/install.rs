@@ -412,6 +412,9 @@ const TS_WORKSPACE_MODULE_FOLDERS: &[&str] = &[
     ".pnpm/sdks/typescript/lib",
 ];
 
+const MAX_PACKAGE_JSON_BYTES: u64 = 64 * 1024;
+const MAX_SANITIZED_VERSION_LEN: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TsServerProbe {
     NotNodePackage,
@@ -419,9 +422,43 @@ pub enum TsServerProbe {
     Missing { detected_ts_version: Option<String> },
 }
 
+fn sanitize_package_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let first = trimmed.chars().next()?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        .take(MAX_SANITIZED_VERSION_LEN)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
 fn read_package_json_field(dir: &Path, field: &str) -> Option<String> {
-    let raw = fs::read_to_string(dir.join("package.json")).ok()?;
-    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let path = dir.join("package.json");
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > MAX_PACKAGE_JSON_BYTES {
+        return None;
+    }
+    let file = fs::File::open(&path).ok()?;
+    let opened_meta = file.metadata().ok()?;
+    if !opened_meta.file_type().is_file() || opened_meta.len() > MAX_PACKAGE_JSON_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(opened_meta.len().min(MAX_PACKAGE_JSON_BYTES) as usize);
+    file.take(MAX_PACKAGE_JSON_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_PACKAGE_JSON_BYTES {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     parsed
         .get(field)
         .and_then(|v| v.as_str())
@@ -430,8 +467,12 @@ fn read_package_json_field(dir: &Path, field: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn read_package_json_version(dir: &Path) -> Option<String> {
+    read_package_json_field(dir, "version").and_then(|raw| sanitize_package_version(&raw))
+}
+
 fn format_missing_tsserver_reason(detected_ts_version: Option<&str>) -> String {
-    match detected_ts_version {
+    match detected_ts_version.and_then(sanitize_package_version) {
         Some(ver) => format!("missing_tsserver:typescript_{ver}"),
         None => "missing_tsserver:no_tsserver_js".to_string(),
     }
@@ -466,7 +507,7 @@ fn inspect_typescript_package_dir(ts_dir: &Path) -> Option<TsServerProbe> {
         return Some(TsServerProbe::Available);
     }
     Some(TsServerProbe::Missing {
-        detected_ts_version: read_package_json_field(ts_dir, "version"),
+        detected_ts_version: read_package_json_version(ts_dir),
     })
 }
 
@@ -505,9 +546,7 @@ pub fn probe_workspace_typescript_tsserver(worktree_root: &Path) -> TsServerProb
                 if lib_folder.join("tsserver.js").is_file() {
                     return TsServerProbe::Available;
                 }
-                let detected_ts_version = lib_folder
-                    .parent()
-                    .and_then(|pkg| read_package_json_field(pkg, "version"));
+                let detected_ts_version = lib_folder.parent().and_then(read_package_json_version);
                 return TsServerProbe::Missing {
                     detected_ts_version,
                 };
@@ -521,7 +560,7 @@ pub fn probe_workspace_typescript_tsserver(worktree_root: &Path) -> TsServerProb
 
 pub fn typescript_incompatible_error(detected_ts_version: Option<&str>) -> LspError {
     let guide = LspLanguage::TypeScript.manual_install_guide();
-    let detail = match detected_ts_version {
+    let detail = match detected_ts_version.and_then(sanitize_package_version) {
         Some(ver) => format!("TypeScript {ver} provides no tsserver.js"),
         None => "No valid tsserver.js installation was found".to_string(),
     };
@@ -1635,6 +1674,35 @@ impl LspInstallCoordinator {
         report
     }
 
+    fn resolve_ts_candidate_for_worktree(
+        candidate: PathBuf,
+        origin: BinaryOrigin,
+        worktree_root: &Path,
+    ) -> Result<DiscoveredBinary, LspError> {
+        match probe_host_typescript_tsserver(&candidate) {
+            TsServerProbe::Available | TsServerProbe::NotNodePackage => Ok(DiscoveredBinary {
+                path: candidate,
+                origin,
+            }),
+            TsServerProbe::Missing {
+                detected_ts_version: bin_ts_ver,
+            } => match probe_workspace_typescript_tsserver(worktree_root) {
+                TsServerProbe::Available => Ok(DiscoveredBinary {
+                    path: candidate,
+                    origin,
+                }),
+                TsServerProbe::Missing {
+                    detected_ts_version: ws_ver,
+                } => Err(typescript_incompatible_error(
+                    ws_ver.as_deref().or(bin_ts_ver.as_deref()),
+                )),
+                TsServerProbe::NotNodePackage => {
+                    Err(typescript_incompatible_error(bin_ts_ver.as_deref()))
+                }
+            },
+        }
+    }
+
     pub fn resolve_launch_binary_for_worktree(
         &self,
         language: LspLanguage,
@@ -1646,23 +1714,53 @@ impl LspInstallCoordinator {
         let host_bin = find_host_binary(language, self.path_override.as_ref());
         let managed_bin = find_managed_binary(&self.data_dir, language);
         let runtime_ok = check_host_runtime_available(language, self.path_override.as_ref());
+        if !runtime_ok {
+            return Ok(None);
+        }
         if let Some(host) = host_bin {
-            if !runtime_ok {
-                return Ok(None);
-            }
             let host_str = host.display().to_string();
-            let cached_non_tsserver_incompat = self
+            let cached = self
                 .discovery_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&language)
-                .is_some_and(|report| {
-                    report.origin == Some(BinaryOrigin::HostPath)
-                        && report.binary_path.as_deref() == Some(host_str.as_str())
-                        && report.compatibility == CompatibilityState::Incompatible
-                        && !is_missing_tsserver_reason(report.compatibility_reason.as_deref())
-                });
-            if !cached_non_tsserver_incompat {
+                .cloned();
+            let mut skip_host = false;
+            let mut host_cached_installed = false;
+            if let Some(report) = cached {
+                if report.origin == Some(BinaryOrigin::ManagedToolDir)
+                    && report.installed
+                    && let Some(managed) = managed_bin
+                {
+                    return Self::resolve_ts_candidate_for_worktree(
+                        managed,
+                        BinaryOrigin::ManagedToolDir,
+                        worktree_root,
+                    )
+                    .map(Some);
+                }
+                if report.origin == Some(BinaryOrigin::HostPath)
+                    && report.binary_path.as_deref() == Some(host_str.as_str())
+                    && report.compatibility == CompatibilityState::Incompatible
+                    && !is_missing_tsserver_reason(report.compatibility_reason.as_deref())
+                {
+                    skip_host = true;
+                }
+                if report.origin == Some(BinaryOrigin::HostPath)
+                    && report.binary_path.as_deref() == Some(host_str.as_str())
+                    && report.installed
+                {
+                    host_cached_installed = true;
+                }
+            }
+            if !skip_host
+                && !host_cached_installed
+                && managed_bin.is_some()
+                && probe_binary_compatibility(language, &host, self.path_override.as_ref()).is_err()
+            {
+                skip_host = true;
+            }
+            if !skip_host {
                 match probe_host_typescript_tsserver(&host) {
                     TsServerProbe::Available | TsServerProbe::NotNodePackage => {
                         return Ok(Some(DiscoveredBinary {
@@ -1673,10 +1771,8 @@ impl LspInstallCoordinator {
                     TsServerProbe::Missing {
                         detected_ts_version: host_ts_ver,
                     } => {
-                        if matches!(
-                            probe_workspace_typescript_tsserver(worktree_root),
-                            TsServerProbe::Available
-                        ) {
+                        let ws_probe = probe_workspace_typescript_tsserver(worktree_root);
+                        if matches!(ws_probe, TsServerProbe::Available) {
                             return Ok(Some(DiscoveredBinary {
                                 path: host,
                                 origin: BinaryOrigin::HostPath,
@@ -1693,7 +1789,7 @@ impl LspInstallCoordinator {
                                 origin: BinaryOrigin::ManagedToolDir,
                             }));
                         }
-                        let ws_ver = match probe_workspace_typescript_tsserver(worktree_root) {
+                        let ws_ver = match ws_probe {
                             TsServerProbe::Missing {
                                 detected_ts_version,
                             } => detected_ts_version,
@@ -1707,39 +1803,12 @@ impl LspInstallCoordinator {
             }
         }
         if let Some(managed) = managed_bin {
-            if !runtime_ok {
-                return Ok(None);
-            }
-            match probe_host_typescript_tsserver(&managed) {
-                TsServerProbe::Available | TsServerProbe::NotNodePackage => {
-                    return Ok(Some(DiscoveredBinary {
-                        path: managed,
-                        origin: BinaryOrigin::ManagedToolDir,
-                    }));
-                }
-                TsServerProbe::Missing {
-                    detected_ts_version: managed_ts_ver,
-                } => {
-                    if matches!(
-                        probe_workspace_typescript_tsserver(worktree_root),
-                        TsServerProbe::Available
-                    ) {
-                        return Ok(Some(DiscoveredBinary {
-                            path: managed,
-                            origin: BinaryOrigin::ManagedToolDir,
-                        }));
-                    }
-                    let ws_ver = match probe_workspace_typescript_tsserver(worktree_root) {
-                        TsServerProbe::Missing {
-                            detected_ts_version,
-                        } => detected_ts_version,
-                        _ => None,
-                    };
-                    return Err(typescript_incompatible_error(
-                        ws_ver.as_deref().or(managed_ts_ver.as_deref()),
-                    ));
-                }
-            }
+            return Self::resolve_ts_candidate_for_worktree(
+                managed,
+                BinaryOrigin::ManagedToolDir,
+                worktree_root,
+            )
+            .map(Some);
         }
         Ok(None)
     }

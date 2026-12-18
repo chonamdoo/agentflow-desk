@@ -792,65 +792,109 @@ impl LspManager {
         let disabled = self.is_disabled();
         let policy_disabled = self.is_policy_disabled();
         let estop_active = self.check_estop_active();
-        let servers = LspLanguage::all()
-            .iter()
-            .map(|&lang| {
-                if disabled || policy_disabled || estop_active {
-                    return ServerDiscoverySnapshot {
-                        language: lang,
-                        server_name: lang.server_name().to_string(),
-                        installed: false,
-                        binary_path: None,
-                        origin: None,
-                        compatibility: CompatibilityState::NotInstalled,
-                        compatibility_reason: None,
-                        detected_version: None,
-                        required_runtime: lang.required_runtime().map(ToString::to_string),
-                        runtime_available: false,
-                        direct_install_supported: false,
-                        manual_guide: lang.manual_install_guide(),
-                        install_state: InstallLifecycleState::NotInstalled,
-                        last_install_error: self.installs.last_error_for(lang),
-                    };
-                }
-                let override_bin = self
-                    .config
-                    .binary_overrides
-                    .get(&lang)
-                    .map(|spec| spec.binary.as_path());
-                let report =
-                    self.installs
-                        .discovery_report_for_worktree(lang, override_bin, worktree_root);
-                let install_state = match self.installs.state_for(lang) {
-                    InstallLifecycleState::PendingApproval
-                    | InstallLifecycleState::Installing
-                    | InstallLifecycleState::Cancelled => self.installs.state_for(lang),
-                    InstallLifecycleState::Installed | InstallLifecycleState::NotInstalled => {
-                        if report.installed {
-                            InstallLifecycleState::Installed
-                        } else {
-                            InstallLifecycleState::NotInstalled
-                        }
-                    }
-                };
-                ServerDiscoverySnapshot {
+        let servers = if disabled || policy_disabled || estop_active {
+            LspLanguage::all()
+                .iter()
+                .map(|&lang| ServerDiscoverySnapshot {
                     language: lang,
                     server_name: lang.server_name().to_string(),
-                    installed: report.installed,
-                    binary_path: report.binary_path,
-                    origin: report.origin,
-                    compatibility: report.compatibility,
-                    compatibility_reason: report.compatibility_reason,
-                    detected_version: report.detected_version,
-                    required_runtime: report.required_runtime,
-                    runtime_available: report.runtime_available,
-                    direct_install_supported: report.direct_install_supported,
-                    manual_guide: report.manual_guide,
-                    install_state,
+                    installed: false,
+                    binary_path: None,
+                    origin: None,
+                    compatibility: CompatibilityState::NotInstalled,
+                    compatibility_reason: None,
+                    detected_version: None,
+                    required_runtime: lang.required_runtime().map(ToString::to_string),
+                    runtime_available: false,
+                    direct_install_supported: false,
+                    manual_guide: lang.manual_install_guide(),
+                    install_state: InstallLifecycleState::NotInstalled,
                     last_install_error: self.installs.last_error_for(lang),
-                }
+                })
+                .collect()
+        } else {
+            let installs = Arc::clone(&self.installs);
+            let overrides: Vec<(LspLanguage, Option<PathBuf>)> = LspLanguage::all()
+                .iter()
+                .map(|&lang| {
+                    (
+                        lang,
+                        self.config
+                            .binary_overrides
+                            .get(&lang)
+                            .map(|spec| spec.binary.clone()),
+                    )
+                })
+                .collect();
+            let worktree_owned = worktree_root.map(Path::to_path_buf);
+            let reports = tokio::task::spawn_blocking(move || {
+                overrides
+                    .into_iter()
+                    .map(|(lang, override_bin)| {
+                        let report = installs.discovery_report_for_worktree(
+                            lang,
+                            override_bin.as_deref(),
+                            worktree_owned.as_deref(),
+                        );
+                        (lang, report)
+                    })
+                    .collect::<Vec<_>>()
             })
-            .collect();
+            .await
+            .unwrap_or_else(|_| {
+                LspLanguage::all()
+                    .iter()
+                    .map(|&lang| {
+                        let override_bin = self
+                            .config
+                            .binary_overrides
+                            .get(&lang)
+                            .map(|spec| spec.binary.as_path());
+                        (
+                            lang,
+                            self.installs.discovery_report_for_worktree(
+                                lang,
+                                override_bin,
+                                worktree_root,
+                            ),
+                        )
+                    })
+                    .collect()
+            });
+            reports
+                .into_iter()
+                .map(|(lang, report)| {
+                    let install_state = match self.installs.state_for(lang) {
+                        InstallLifecycleState::PendingApproval
+                        | InstallLifecycleState::Installing
+                        | InstallLifecycleState::Cancelled => self.installs.state_for(lang),
+                        InstallLifecycleState::Installed | InstallLifecycleState::NotInstalled => {
+                            if report.installed {
+                                InstallLifecycleState::Installed
+                            } else {
+                                InstallLifecycleState::NotInstalled
+                            }
+                        }
+                    };
+                    ServerDiscoverySnapshot {
+                        language: lang,
+                        server_name: lang.server_name().to_string(),
+                        installed: report.installed,
+                        binary_path: report.binary_path,
+                        origin: report.origin,
+                        compatibility: report.compatibility,
+                        compatibility_reason: report.compatibility_reason,
+                        detected_version: report.detected_version,
+                        required_runtime: report.required_runtime,
+                        runtime_available: report.runtime_available,
+                        direct_install_supported: report.direct_install_supported,
+                        manual_guide: report.manual_guide,
+                        install_state,
+                        last_install_error: self.installs.last_error_for(lang),
+                    }
+                })
+                .collect()
+        };
 
         let disabled_reason = if disabled {
             Some("Disabled by AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1".to_string())
@@ -1674,6 +1718,25 @@ impl LspManager {
         flight: &InFlightSpawn,
         probe_start_trips: Option<u32>,
     ) -> Result<Arc<ManagedInstance>, LspError> {
+        flight.ensure_live()?;
+        if self.check_estop_active() {
+            return Err(LspError::new(
+                StatusCode::FORBIDDEN,
+                "estop_active",
+                "Emergency stop is active; LSP spawn is blocked",
+            ));
+        }
+        if *self.shutdown.borrow() {
+            return Err(LspError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "shutting_down",
+                "Desk server is shutting down",
+            ));
+        }
+        let (binary, args) = self
+            .resolve_launch_command(key.language, root.path())
+            .await?;
+
         let _budget_guard = self.spawn_budget_lock.lock().await;
         flight.ensure_live()?;
         if self.check_estop_active() {
@@ -1699,7 +1762,6 @@ impl LspManager {
         self.check_circuit_breaker_for_spawn(key, probe_start_trips)?;
         self.prepare_budget_for_new_instance(key.language).await?;
 
-        let (binary, args) = self.resolve_launch_command(key.language, root.path())?;
         flight.ensure_live()?;
         let (child, stdin, stdout) =
             LspChildProcess::spawn(&binary, &args, root, &self.data_dir, key.language.as_str())?;
@@ -1733,12 +1795,18 @@ impl LspManager {
                         .contains("Could not find a valid TypeScript installation")
                         || err.message.contains("provides no tsserver.js"))
                 {
-                    let detected = match install::probe_workspace_typescript_tsserver(root.path()) {
-                        install::TsServerProbe::Missing {
-                            detected_ts_version,
-                        } => detected_ts_version,
-                        _ => None,
-                    };
+                    let root_owned = root.path().to_path_buf();
+                    let detected = tokio::task::spawn_blocking(move || {
+                        match install::probe_workspace_typescript_tsserver(&root_owned) {
+                            install::TsServerProbe::Missing {
+                                detected_ts_version,
+                            } => detected_ts_version,
+                            _ => None,
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten();
                     return Err(install::typescript_incompatible_error(detected.as_deref()));
                 }
                 return Err(err);
@@ -2108,7 +2176,7 @@ impl LspManager {
             .fetch_add(inst.connection.blocked_server_edits(), Ordering::Relaxed);
     }
 
-    fn resolve_launch_command(
+    async fn resolve_launch_command(
         &self,
         language: LspLanguage,
         worktree_root: &Path,
@@ -2116,14 +2184,28 @@ impl LspManager {
         if let Some(spec) = self.config.binary_overrides.get(&language) {
             return Ok((spec.binary.clone(), spec.args.clone()));
         }
-        if let Some(found) = self
-            .installs
-            .resolve_launch_binary_for_worktree(language, worktree_root)?
-        {
-            if found.origin == BinaryOrigin::ManagedToolDir {
-                verify_managed_binary_integrity(&found.path)?;
+        let installs = Arc::clone(&self.installs);
+        let root_owned = worktree_root.to_path_buf();
+        let resolved = tokio::task::spawn_blocking(move || {
+            let found = installs.resolve_launch_binary_for_worktree(language, &root_owned)?;
+            if let Some(found) = found {
+                if found.origin == BinaryOrigin::ManagedToolDir {
+                    verify_managed_binary_integrity(&found.path)?;
+                }
+                return Ok(Some((found.path, language.default_args())));
             }
-            return Ok((found.path, language.default_args()));
+            Ok(None)
+        })
+        .await
+        .map_err(|err| {
+            LspError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lsp_probe_join_failed",
+                format!("LSP launch resolution task failed: {err}"),
+            )
+        })??;
+        if let Some(cmd) = resolved {
+            return Ok(cmd);
         }
         Err(LspError::new(
             StatusCode::SERVICE_UNAVAILABLE,
