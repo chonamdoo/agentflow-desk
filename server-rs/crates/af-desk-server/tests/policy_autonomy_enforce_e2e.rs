@@ -1260,7 +1260,11 @@ async fn b1_mobile_followup_usage_limit_auto_retry_preserves_narrowed_grant() {
         r#"#!/bin/sh
 ARGS_FLAT=$(printf '%s' "$*" | tr '\n' ' ')
 printf 'ARGS=%s\n' "$ARGS_FLAT" >> '{log}'
+USER_FRAME=''
 case "$*" in
+  *'--input-format stream-json'*) IFS= read -r USER_FRAME ;;
+esac
+case "$* $USER_FRAME" in
   *B1_MOBILE_LIMIT_TRIGGER*)
     if [ ! -f '{marker}' ]; then
       touch '{marker}'

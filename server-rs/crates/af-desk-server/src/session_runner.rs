@@ -12139,7 +12139,6 @@ mod tests {
             with_slice(
                 &[
                     "-p",
-                    "hello",
                     "--output-format",
                     "stream-json",
                     "--verbose",
@@ -12386,7 +12385,6 @@ mod tests {
             with_slice(
                 &[
                     "-p",
-                    "너 pm역할하는거지?",
                     "--output-format",
                     "stream-json",
                     "--verbose",
@@ -12423,7 +12421,6 @@ mod tests {
             with_slice(
                 &[
                     "-p",
-                    "후속 질문",
                     "--output-format",
                     "stream-json",
                     "--verbose",
@@ -12625,7 +12622,6 @@ mod tests {
             claude.args,
             vec![
                 "-p",
-                "inspect repo",
                 "--output-format",
                 "stream-json",
                 "--verbose",
@@ -12755,7 +12751,6 @@ mod tests {
             with_slice(
                 &[
                     "-p",
-                    "run review",
                     "--output-format",
                     "stream-json",
                     "--verbose",
