@@ -285,6 +285,450 @@ async fn personal_access_style_changes_are_private_and_recheck_the_socket_genera
     assert!(unapproved.rx.try_recv().is_err());
 }
 
+fn approved(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch2State>,
+    owner: &PersonalAssistGrant,
+) -> (PairExchangeOutput, PersonalAssistGrant, PersonalSocket) {
+    let phone = pair(state, "mobile:standard");
+    assert!(owner.decision(&phone.session_id, Some(true)).unwrap());
+    let grant = capture(
+        db,
+        state,
+        &IngressMode::Local,
+        "mobile:standard",
+        Some(&phone.session_token),
+    )
+    .unwrap();
+    let socket =
+        PersonalSocket::listen(state, Principal::Mobile(phone.session_id.clone())).unwrap();
+    (phone, grant, socket)
+}
+
+#[tokio::test]
+async fn personal_access_saved_changes_reach_sender_and_other_device_exactly_once() {
+    let (db, state, owner) = setup();
+    let (_, sender, mut sending) = approved(&db, &state, &owner);
+    let (_, _, mut other) = approved(&db, &state, &owner);
+    let mut local = PersonalSocket::listen(&state, Principal::Local).unwrap();
+    let account = &owner.context.account_id;
+    let examples = "/personal-assist/style/examples";
+    assert_eq!(
+        style(
+            &sender,
+            examples,
+            json!({"accountId":account,"text":"확인 후 답장드릴게요."})
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    for peer in [&mut sending, &mut other, &mut local] {
+        assert_eq!(
+            delivered(peer, &db).as_deref(),
+            Some("personal_assist.style_changed")
+        );
+        assert!(peer.rx.try_recv().is_err());
+    }
+    let saved = db.list_personal_style_examples(account).unwrap();
+    let path = format!("{examples}/{}", saved[0].example_id);
+    let query = format!("accountId={account}");
+    let req = PersonalAssistRequest {
+        db: &db,
+        actor: "mobile:standard",
+        raw_query: Some(&query),
+        body: &[],
+        csp_host: None,
+        skip_csp: true,
+    };
+    for expected in [StatusCode::OK, StatusCode::NOT_FOUND] {
+        let response = handle_with_state(
+            &Method::DELETE,
+            &path,
+            &req,
+            State::Available,
+            Some(Ok(sender.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    assert!(db.list_personal_style_examples(account).unwrap().is_empty());
+    for peer in [&mut sending, &mut other, &mut local] {
+        assert_eq!(
+            delivered(peer, &db).as_deref(),
+            Some("personal_assist.style_changed")
+        );
+        assert!(peer.rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn personal_access_unsaved_examples_are_neither_stored_nor_announced() {
+    let (db, state, owner) = setup();
+    let (_, sender, mut sending) = approved(&db, &state, &owner);
+    let (_, _, mut other) = approved(&db, &state, &owner);
+    let mut local = PersonalSocket::listen(&state, Principal::Local).unwrap();
+    let account = &owner.context.account_id;
+    for (body, expected) in [
+        (json!({"accountId":account}), StatusCode::BAD_REQUEST),
+        (
+            json!({"accountId":account,"text":"작성 중","draft":true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"accountId":"other-account","text":"작성 중"}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            json!({"accountId":account,"text":" \n "}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"accountId":account,"text":"가".repeat(1001)}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"accountId":account,"text":format!("ghp_{}", "a".repeat(30))}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            style(&sender, "/personal-assist/style/examples", body).await,
+            expected
+        );
+    }
+    assert!(db.list_personal_style_examples(account).unwrap().is_empty());
+    for peer in [&mut sending, &mut other, &mut local] {
+        assert!(peer.rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn personal_access_disconnect_discards_queued_changes_and_refuses_late_writes() {
+    let (db, state, owner) = setup();
+    let (phone, grant, mut socket) = approved(&db, &state, &owner);
+    let (_, remaining, mut other) = approved(&db, &state, &owner);
+    let account = &owner.context.account_id;
+    let examples = "/personal-assist/style/examples";
+    let body = json!({"accountId":account,"text":"내일 오전에 회신드릴게요."});
+    assert_eq!(
+        style(&grant, examples, body.clone()).await,
+        StatusCode::CREATED
+    );
+    assert!(state.revoke_device(&phone.session_id));
+    assert_eq!(delivered(&mut socket, &db), None);
+    assert_eq!(
+        delivered(&mut other, &db).as_deref(),
+        Some("personal_assist.style_changed")
+    );
+    assert_eq!(
+        style(&grant, examples, body.clone()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(db.list_personal_style_examples(account).unwrap().len(), 1);
+    assert!(other.rx.try_recv().is_err());
+    assert_eq!(
+        style(&remaining, examples, body.clone()).await,
+        StatusCode::CREATED
+    );
+    assert!(socket.rx.try_recv().is_err());
+    state.revoke_all_devices();
+    assert_eq!(delivered(&mut other, &db), None);
+    assert_eq!(
+        style(&remaining, examples, body).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(db.list_personal_style_examples(account).unwrap().len(), 2);
+    assert!(owner.is_current());
+}
+
+#[tokio::test]
+async fn personal_access_remote_owner_syncs_until_revoked_without_managing_devices() {
+    let (db, state, owner) = setup();
+    let attach = Arc::new(SshAttachManager::new(true, "test".into(), "test".into()));
+    attach.set_listener_handle(
+        49152,
+        tokio::sync::watch::channel(false).0,
+        tokio::spawn(std::future::pending()),
+    );
+    assert!(state.personal.attach.set(Arc::downgrade(&attach)).is_ok());
+    let issued = attach
+        .issue_code(crate::config::HostMode::Normal, None, None)
+        .unwrap();
+    let id = attach
+        .exchange_code(crate::ssh_attach::DeviceExchangeInput {
+            code: &issued.code,
+            device_label: None,
+            instance_id: None,
+            origin: Some("http://127.0.0.1:49152"),
+            peer_key: None,
+        })
+        .unwrap()
+        .response
+        .session_id;
+    let actor = format!("ssh_attach:{id}");
+    let mode = IngressMode::SshAttach { attach_port: 49152 };
+    assert!(capture(&db, &state, &mode, LOCAL, None).is_err());
+    assert!(capture(&db, &state, &mode, "ssh_attach:unknown", None).is_err());
+    let remote = capture(&db, &state, &mode, &actor, None).unwrap();
+    assert_eq!(remote.context.account_id, owner.context.account_id);
+    assert_eq!(remote.context.device_id, actor);
+    let phone = pair(&state, "mobile:standard");
+    for decision in [None, Some(true)] {
+        assert!(matches!(
+            remote.decision(&phone.session_id, decision),
+            Err(DbError::Forbidden { .. })
+        ));
+    }
+    assert!(!owner.decision(&phone.session_id, None).unwrap());
+    for target in [id.as_str(), LOCAL] {
+        assert!(matches!(
+            owner.decision(target, Some(true)),
+            Err(DbError::NotFound {
+                code: "device_not_found",
+                ..
+            })
+        ));
+    }
+    let mut socket = PersonalSocket::listen(&state, Principal::Attach(id.clone())).unwrap();
+    let examples = "/personal-assist/style/examples";
+    let body = json!({"accountId":owner.context.account_id,"text":"검토하고 알려드릴게요."});
+    assert_eq!(
+        style(&remote, examples, body.clone()).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        delivered(&mut socket, &db).as_deref(),
+        Some("personal_assist.style_changed")
+    );
+    owner
+        .confirm(|| {
+            owner.style_changed_locked();
+            Ok(())
+        })
+        .unwrap();
+    assert!(attach.revoke_session(&id));
+    assert_eq!(delivered(&mut socket, &db), None);
+    assert_eq!(style(&remote, examples, body).await, StatusCode::FORBIDDEN);
+    assert!(capture(&db, &state, &mode, &actor, None).is_err());
+    assert_eq!(
+        db.list_personal_style_examples(&owner.context.account_id)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+struct RevocationLockProbe {
+    state: Arc<Batch2State>,
+    held: Mutex<Option<bool>>,
+}
+
+impl std::task::Wake for RevocationLockProbe {
+    fn wake(self: Arc<Self>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = Arc::clone(&self.state);
+        std::thread::spawn(move || {
+            state.with_remote_access_lock(|| {
+                let _ = tx.send(());
+            });
+        });
+        let held = rx
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err();
+        self.held.lock().unwrap().get_or_insert(held);
+    }
+}
+
+fn attached(
+    db: &Arc<DeskDb>,
+    state: &Arc<Batch2State>,
+    attach: &SshAttachManager,
+) -> (crate::auth::VerifiedAttachSession, PersonalAssistGrant) {
+    let issued = attach
+        .issue_code(crate::config::HostMode::Normal, None, None)
+        .unwrap();
+    let exchanged = attach
+        .exchange_code(crate::ssh_attach::DeviceExchangeInput {
+            code: &issued.code,
+            device_label: None,
+            instance_id: None,
+            origin: Some("http://127.0.0.1:49152"),
+            peer_key: None,
+        })
+        .unwrap();
+    let cookie = exchanged.set_cookie.split(';').next().unwrap();
+    let token = cookie.split_once('=').unwrap().1;
+    let session = attach.verify_cookie_token(token).unwrap();
+    let grant = capture(
+        db,
+        state,
+        &IngressMode::SshAttach { attach_port: 49152 },
+        &format!("ssh_attach:{}", session.session_id),
+        None,
+    )
+    .unwrap();
+    (session, grant)
+}
+
+async fn revoke_by_route(
+    grant: &PersonalAssistGrant,
+    attach: &Arc<SshAttachManager>,
+    signed_in: Option<&crate::auth::VerifiedAttachSession>,
+    method: Method,
+    path: &str,
+) -> StatusCode {
+    let data_dir = std::env::temp_dir().join(format!("af-attach-revoke-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let host_state = crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
+    let (mode, actor) = match signed_in {
+        Some(session) => (
+            IngressMode::SshAttach { attach_port: 49152 },
+            format!("ssh_attach:{}", session.session_id),
+        ),
+        None => (IngressMode::Local, LOCAL.to_owned()),
+    };
+    let ctx = crate::routes_batch2::Batch2Context {
+        db: &grant.db,
+        state: &grant.b2,
+        server_state: None,
+        tailscale_serve: None,
+        ssh_attach: Some(attach),
+        ingress_mode: &mode,
+        attach_session: signed_in,
+        actor: &actor,
+        origin: None,
+        peer_ip: None,
+        bearer_token: None,
+        tailscale_ingress_host: None,
+        tailscale_authenticated: false,
+        data_dir: &data_dir,
+        host_state: &host_state,
+        model_discovery: None,
+        install_token: "",
+        version: "test",
+        port: 0,
+        csp_host: None,
+        skip_csp: true,
+        raw_query: None,
+        content_type: None,
+        body: &[],
+    };
+    let status = crate::routes_batch2::network_mobile_config::handle(&method, path, &ctx)
+        .await
+        .unwrap()
+        .status();
+    std::fs::remove_dir_all(&data_dir).unwrap();
+    status
+}
+
+fn attach_manager(state: &Batch2State) -> Arc<SshAttachManager> {
+    let attach = Arc::new(SshAttachManager::new(true, "test".into(), "test".into()));
+    attach.set_listener_handle(
+        49152,
+        tokio::sync::watch::channel(false).0,
+        tokio::spawn(std::future::pending()),
+    );
+    assert!(state.personal.attach.set(Arc::downgrade(&attach)).is_ok());
+    attach
+}
+
+#[tokio::test]
+async fn personal_access_attach_revocation_routes_end_sessions_under_the_access_lock() {
+    use futures_util::Stream;
+    let (db, state, _) = setup();
+    let attach = attach_manager(&state);
+    for route in ["sign-out", "network-device", "mobile-device", "all-devices"] {
+        let (session, remote) = attached(&db, &state, &attach);
+        let id = &session.session_id;
+        let probe = Arc::new(RevocationLockProbe {
+            state: Arc::clone(&state),
+            held: Mutex::new(None),
+        });
+        let waker = std::task::Waker::from(Arc::clone(&probe));
+        let mut watched = Box::pin(
+            attach
+                .session_subscription(id)
+                .unwrap()
+                .guard(futures_util::stream::pending::<()>()),
+        );
+        assert!(
+            watched
+                .as_mut()
+                .poll_next(&mut std::task::Context::from_waker(&waker))
+                .is_pending()
+        );
+        let (signed_in, method, path) = match route {
+            "sign-out" => (Some(&session), Method::POST, "/auth/sign-out".to_owned()),
+            "network-device" => (None, Method::DELETE, format!("/network/devices/{id}")),
+            "mobile-device" => (None, Method::DELETE, format!("/mobile/devices/{id}")),
+            _ => (None, Method::DELETE, "/network/devices".to_owned()),
+        };
+        assert_eq!(
+            revoke_by_route(&remote, &attach, signed_in, method, &path).await,
+            StatusCode::OK,
+            "{route}"
+        );
+        assert_eq!(*probe.held.lock().unwrap(), Some(true), "{route}");
+        assert!(
+            remote.confirm::<()>(|| panic!("late write")).is_err(),
+            "{route}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn personal_access_sign_out_waits_for_the_confirmed_write_in_progress() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (db, state, _) = setup();
+    let attach = attach_manager(&state);
+    let (session, remote) = attached(&db, &state, &attach);
+    let written = Arc::new(AtomicBool::new(false));
+    let (entered, confirmed) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn({
+        let remote = remote.clone();
+        let written = Arc::clone(&written);
+        move || {
+            remote.confirm(|| {
+                entered.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                written.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    });
+    confirmed.recv().unwrap();
+    let status = revoke_by_route(
+        &remote,
+        &attach,
+        Some(&session),
+        Method::POST,
+        "/auth/sign-out",
+    )
+    .await;
+    assert!(written.load(Ordering::SeqCst));
+    assert_eq!(status, StatusCode::OK);
+    writer.join().unwrap().unwrap();
+    assert!(remote.confirm::<()>(|| panic!("late write")).is_err());
+}
+
+#[test]
+fn personal_access_approval_targets_exclude_readonly_and_qa_sessions() {
+    let (_, state, owner) = setup();
+    for scope in ["mobile:readonly", "qa:node"] {
+        let device = pair(&state, scope);
+        for decision in [None, Some(true)] {
+            assert!(matches!(
+                owner.decision(&device.session_id, decision),
+                Err(DbError::NotFound {
+                    code: "device_not_found",
+                    ..
+                })
+            ));
+        }
+    }
+}
+
 #[test]
 fn personal_access_owner_switch_revokes_only_previously_approved_connections() {
     let (db, state, owner) = setup();
