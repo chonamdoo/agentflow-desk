@@ -103,3 +103,5 @@ pub mod state_journey_real_server;
 pub mod ui_layout_audit;
 #[path = "../ux_reliability_layout.rs"]
 pub mod ux_reliability_layout;
+#[cfg(unix)]
+pub use crate::diff_pane::code_analysis::journey as lsp_real_server_journey;

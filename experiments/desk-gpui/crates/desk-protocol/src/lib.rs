@@ -36,6 +36,7 @@ pub mod health_studio;
 pub mod inbox;
 pub mod inline_genui;
 pub mod liveness;
+pub mod lsp;
 pub mod mcp;
 pub mod mcp_marketplace;
 pub mod network;
