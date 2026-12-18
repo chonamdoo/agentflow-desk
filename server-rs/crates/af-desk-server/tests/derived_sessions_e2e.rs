@@ -135,7 +135,11 @@ if [ "${{1:-}}" = "exec" ] || [ "${{2:-}}" = "exec" ]; then
   exit 0
 fi
 reply="conformance ok"
-case "${{2:-}}" in
+prompt="${{2:-}}"
+case "$*" in
+  *"--input-format stream-json"*) IFS= read -r prompt ;;
+esac
+case "$prompt" in
   *"fixture-failed-review"*) exit 1 ;;
   *"fixture-held-review"*)
     i=0
@@ -146,7 +150,7 @@ case "${{2:-}}" in
     done
     ;;
 esac
-case "${{2:-}}" in
+case "$prompt" in
   *"fixture-no-verdict"*) reply="No structured verdict available" ;;
   *"fixture-approved-review"*) reply='approved fixture\nVERDICT: APPROVE' ;;
   *"Review instructions"*) reply='conformance ok\nVERDICT: REQUEST_CHANGES.' ;;

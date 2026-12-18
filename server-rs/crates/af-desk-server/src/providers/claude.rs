@@ -1214,7 +1214,9 @@ impl ClaudeAdapter {
             && request.permission.policy() == TurnPermissionPolicy::Supervised
             && !request.permission.rejects_interactive_prompts();
         args.push("-p".to_string());
-        args.push(framed_prompt.clone());
+        if !supervised_stdio {
+            args.push(framed_prompt.clone());
+        }
         args.push("--output-format".to_string());
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
@@ -2730,6 +2732,136 @@ mod tests {
                 .any(|a| a == "--include-partial-messages"),
             "expected --include-partial-messages on Claude session turns: {session_args:?}"
         );
+    }
+
+    #[test]
+    fn claude_prompt_is_delivered_once_by_stdin_when_supervised_and_by_argv_otherwise() {
+        use crate::providers::{
+            AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
+            SupportedProvider, TurnInstructions, TurnRequest,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+
+        let instructions =
+            TurnInstructions::compose(None, EffectiveInstructions::empty_for_compat());
+        let account_env = AccountRuntimeEnv::default();
+        let prompt = "deliver-once-marker";
+        let handoff = "[Previous Conversation Handoff]\nUser: prior";
+
+        for (policy, isolation, unattended, by_stdin) in [
+            (
+                TurnPermissionPolicy::Supervised,
+                IsolationScope::Session,
+                false,
+                true,
+            ),
+            (
+                TurnPermissionPolicy::Supervised,
+                IsolationScope::Session,
+                true,
+                false,
+            ),
+            (
+                TurnPermissionPolicy::Supervised,
+                IsolationScope::AfWorker,
+                false,
+                false,
+            ),
+            (
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                IsolationScope::Session,
+                false,
+                false,
+            ),
+            (
+                TurnPermissionPolicy::FullBypass,
+                IsolationScope::Session,
+                false,
+                false,
+            ),
+            (
+                TurnPermissionPolicy::ReadOnly,
+                IsolationScope::Session,
+                false,
+                false,
+            ),
+        ] {
+            for (resume_token, handoff_context) in
+                [(None, None), (None, Some(handoff)), (Some("tok-1"), None)]
+            {
+                let label = format!(
+                    "{policy:?} {isolation:?} unattended={unattended} resume={resume_token:?} handoff={handoff_context:?}"
+                );
+                let transport = SupportedProvider::Claude.launch(&TurnRequest {
+                    prompt,
+                    resume_token,
+                    model: None,
+                    effort: None,
+                    instructions: &instructions,
+                    handoff_context,
+                    permission: ResolvedPermission::from_parts(
+                        ToolProfile::WriteWorker,
+                        policy,
+                        unattended,
+                    ),
+                    isolation,
+                    account_env: &account_env,
+                    routing: None,
+                    readonly_mcp: None,
+                    session_work_items_mcp: None,
+                    lsp_bridge_mcp: None,
+                    skill_mcp: None,
+                    external_mcp: None,
+                    attachments: &[],
+                    extra_readable_dirs: &[],
+                    cwd: None,
+                });
+                let TurnTransport::OneShotCli {
+                    spawn,
+                    interactive_control,
+                    ..
+                } = transport
+                else {
+                    panic!("{label}: expected one-shot cli transport");
+                };
+                let args = &spawn.args;
+                let framed = super::frame_prompt(prompt, None, handoff_context);
+                let argv_deliveries = args.iter().filter(|arg| arg.contains(prompt)).count();
+                assert_eq!(args[0], "-p", "{label}: {args:?}");
+
+                if by_stdin {
+                    assert_eq!(argv_deliveries, 0, "{label}: {args:?}");
+                    assert_eq!(args[1], "--output-format", "{label}: {args:?}");
+                    for pair in [
+                        ["--input-format", "stream-json"],
+                        ["--permission-prompt-tool", "stdio"],
+                    ] {
+                        assert!(args.windows(2).any(|w| w == pair), "{label}: {args:?}");
+                    }
+                    let control = interactive_control.expect("supervised stdin control");
+                    let frame: serde_json::Value =
+                        serde_json::from_str(&control.initial_user_message).expect("user frame");
+                    assert_eq!(
+                        frame,
+                        json!({
+                            "type": "user",
+                            "message": { "role": "user", "content": framed }
+                        }),
+                        "{label}"
+                    );
+                } else {
+                    assert_eq!(argv_deliveries, 1, "{label}: {args:?}");
+                    assert_eq!(args[1], framed, "{label}: {args:?}");
+                    assert!(interactive_control.is_none(), "{label}");
+                    assert!(
+                        !args
+                            .iter()
+                            .any(|a| a == "--input-format" || a == "--permission-prompt-tool"),
+                        "{label}: {args:?}"
+                    );
+                }
+            }
+        }
     }
 
     fn claude_args_for_cwd_turn(

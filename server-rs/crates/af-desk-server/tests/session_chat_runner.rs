@@ -841,7 +841,6 @@ fn cli_invocation_and_output_parsing_cover_claude_codex_and_agy() {
         claude_inv.args,
         vec![
             "-p",
-            "어이",
             "--output-format",
             "stream-json",
             "--verbose",

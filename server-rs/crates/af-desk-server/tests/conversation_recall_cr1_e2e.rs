@@ -96,7 +96,7 @@ async fn spawn_test_server_on_port(
     let cfg = Config {
         host: "127.0.0.1".to_string(),
         port,
-        attach_port: None,
+        attach_port: Some(0),
         token: TEST_TOKEN.to_string(),
         host_mode: HostMode::Normal,
         headless_host: true,
@@ -309,12 +309,19 @@ fn build_recording_fake_claude(
          echo call >> \"{}\"\n\
          n=$(wc -l < \"{}\" | tr -d ' ')\n\
          printf '%s\\n' \"$@\" > \"{}/prompt-$n.txt\"\n\
+         case \" $* \" in\n\
+           *\" --input-format stream-json \"*)\n\
+             IFS= read -r frame\n\
+             printf '%s\\n' \"$frame\" >> \"{}/prompt-$n.txt\"\n\
+             ;;\n\
+         esac\n\
          {}\
          printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fake-resume-cr1\"}}\\n'\n\
          printf '{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"ok-$n\"}}]}}}}\\n'\n\
          printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}}\\n'\n",
         count_file.display(),
         count_file.display(),
+        prompts_dir.display(),
         prompts_dir.display(),
         gate_snippet
     );
@@ -3621,6 +3628,191 @@ async fn cr1_issue_1506_mobile_allowed_project_ids_scope_and_pre_validation_audi
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cr1_issue_1004_paired_mobile_quote_reaches_claude_once_per_call() {
+    const MARKER: &str = "SYNTH_PAIRED_QUOTE_1004";
+    let root = temp_dir("1004-paired-quote");
+    let data_dir = root.join("data");
+    let captured = root.join("captured");
+    let proj_dir = root.join("project");
+    for dir in [&data_dir, &captured, &proj_dir] {
+        fs::create_dir_all(dir).expect("fixture dir");
+    }
+    set_conversation_quote_enabled(&data_dir, true);
+
+    let cli_path = root.join("bin/fake-claude.sh");
+    let count_file = root.join("provider-calls.log");
+    write_fake_cli(
+        &cli_path,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+echo call >> "{count}"
+n=0
+while IFS= read -r _line; do n=$((n + 1)); done < "{count}"
+printf '%s\n' "$@" > "{captured}/args-$n.txt"
+: > "{captured}/stdin-$n.txt"
+case " $* " in
+  *" --input-format stream-json "*)
+    IFS= read -r frame
+    printf '%s\n' "$frame" > "{captured}/stdin-$n.txt"
+    ;;
+esac
+printf '{{"type":"system","subtype":"init","session_id":"claude-1004-%s"}}\n' "$n"
+printf '{{"type":"assistant","message":{{"id":"msg_1004_%s","model":"claude-opus-4-6","content":[{{"type":"text","text":"ok-%s"}}]}}}}\n' "$n" "$n"
+printf '{{"type":"result","subtype":"success","is_error":false,"result":"ok-%s","session_id":"claude-1004-%s"}}\n' "$n" "$n"
+"#,
+            count = count_file.display(),
+            captured = captured.display(),
+        ),
+    );
+    let server = spawn_test_server(&root, Some(cli_path)).await;
+    let port = server.port();
+
+    let (st, project, _) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Paired", "slug": "paired", "path": proj_dir.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{project}");
+    let project_id = project["project"]["id"].as_str().expect("project id");
+    let session_body = json!({
+        "projectId": project_id,
+        "role": "agent",
+        "provider": "claude",
+        "autonomy": "auto",
+        "cwd": proj_dir.display().to_string()
+    });
+
+    let (st, source_session, _) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(session_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{source_session}");
+    let source_sid = source_session["sessionId"].as_str().expect("source sid");
+    let source_item = {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        db.append_session_turn_message(
+            source_sid,
+            "messages",
+            &json!({ "text": MARKER }),
+            TurnOrigin::Owner,
+        )
+        .expect("source item")
+    };
+    let source_iid = source_item["itemId"].as_str().expect("source item id");
+
+    let (st, pair, _) = http_req(
+        port,
+        Method::POST,
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:standard", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "mobile pairing failed");
+    let (st, exchange, _) = http_req(
+        port,
+        Method::POST,
+        "/api/auth/pair/exchange",
+        Some(json!({ "code": pair["code"], "deviceName": "Standard Phone" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "pair exchange failed");
+    assert_eq!(exchange["scope"], "mobile:standard");
+    let mobile_token = exchange["sessionToken"].as_str().expect("mobile token");
+
+    let mut deliveries = Vec::new();
+    for (index, (caller, token)) in [("owner", TEST_TOKEN), ("mobile", mobile_token)]
+        .into_iter()
+        .enumerate()
+    {
+        let (st, target, _) = http_req(
+            port,
+            Method::POST,
+            "/api/sessions",
+            Some(session_body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{target}");
+        let target_sid = target["sessionId"].as_str().expect("target sid");
+        let (st, source, _) = http_req_with_token(
+            port,
+            token,
+            Method::GET,
+            &format!("/api/sessions/{source_sid}/items/{source_iid}/source"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{caller}: source lookup failed");
+        let quoted = json!({
+            "input": { "text": "quoted request" },
+            "clientMessageId": format!("cmid-1004-{caller}"),
+            "quoteRefs": [{
+                "sessionId": source_sid,
+                "itemId": source_iid,
+                "contentRevision": source["contentRevision"],
+                "contentSha256": source["contentSha256"]
+            }]
+        });
+        let plain = json!({ "input": { "text": "same chat without a quote" } });
+        for (turn, body) in [quoted, plain].into_iter().enumerate() {
+            let (st, sent, _) = http_req_with_token(
+                port,
+                token,
+                Method::POST,
+                &format!("/api/sessions/{target_sid}/messages"),
+                Some(body),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{caller}: {}", sent["error"]["code"]);
+            let snapshot = wait_for_session_idle_with_turns(port, target_sid, turn + 1).await;
+            assert_eq!(
+                snapshot["turns"][turn]["status"], "completed",
+                "{caller}: turn {turn} did not complete"
+            );
+            let call = index * 2 + turn + 1;
+            assert_eq!(provider_call_count(&count_file), call, "{caller}");
+            let args_path = captured.join(format!("args-{call}.txt"));
+            let stdin_path = captured.join(format!("stdin-{call}.txt"));
+            let args = fs::read_to_string(&args_path).expect("args");
+            let stdin = fs::read_to_string(&stdin_path).expect("stdin");
+            fs::remove_file(&args_path).expect("remove captured args");
+            fs::remove_file(&stdin_path).expect("remove captured stdin");
+            let approval_prompts = args.lines().any(|arg| arg == "--permission-prompt-tool");
+            assert_eq!(
+                approval_prompts,
+                caller == "mobile",
+                "{caller}: paired turns must keep supervised tool approval"
+            );
+            deliveries.push((
+                caller,
+                turn,
+                args.matches(MARKER).count() + stdin.matches(MARKER).count(),
+            ));
+        }
+    }
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(
+        deliveries,
+        [
+            ("owner", 0, 1),
+            ("owner", 1, 0),
+            ("mobile", 0, 1),
+            ("mobile", 1, 0)
+        ],
+        "each entry is caller, turn and marker count across argv and stdin"
+    );
 }
 
 #[cfg(unix)]

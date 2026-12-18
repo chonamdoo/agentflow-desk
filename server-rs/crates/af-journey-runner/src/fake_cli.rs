@@ -270,6 +270,26 @@ fn extract_print_prompt(args: &[String], value_flags: &[&str]) -> String {
     parts.join(" ")
 }
 
+fn claude_prompt_text<R: BufRead>(args: &[String], mut stdin: R) -> Result<String, String> {
+    let argv_prompt = extract_print_prompt(args, CLAUDE_VALUE_FLAGS);
+    if fval(args, "--input-format").as_deref() != Some("stream-json") {
+        return Ok(argv_prompt);
+    }
+    let mut line = String::new();
+    stdin.read_line(&mut line).map_err(s)?;
+    let frame = serde_json::from_str::<Value>(line.trim()).unwrap_or_default();
+    let stdin_prompt = if frame["type"] == "user" {
+        frame["message"]["content"].as_str().unwrap_or_default()
+    } else {
+        ""
+    };
+    Ok([argv_prompt.as_str(), stdin_prompt]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 fn is_claude_turn_invocation(args: &[String]) -> bool {
     is_print_turn_invocation(args, CLAUDE_VALUE_FLAGS)
 }
@@ -906,7 +926,7 @@ fn run_claude(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
         effort: fval(args, "--effort"),
         account_env_key: rel_acct("claude", &ctx.cfg.sandbox_root),
         instructions_text: fval(args, "--append-system-prompt"),
-        prompt_text: extract_print_prompt(args, CLAUDE_VALUE_FLAGS),
+        prompt_text: claude_prompt_text(args, std::io::stdin().lock())?,
         resume_token: fval(args, "--resume"),
         sandbox_flags: flags,
         bypass_flags,
@@ -2917,6 +2937,37 @@ mod tests {
         assert!(recs[1].prompt_text.contains("unknown-subcommand"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fake_cli_claude_prompt_reads_stdin_user_frame_only_for_stream_json_input() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let frame = format!(
+            "{}\n",
+            json!({"type": "user", "message": {"role": "user", "content": "stdin prompt"}})
+        );
+        let supervised = to_vec(&[
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--input-format",
+            "stream-json",
+        ]);
+        assert_eq!(
+            claude_prompt_text(&supervised, frame.as_bytes()).expect("stdin prompt"),
+            "stdin prompt"
+        );
+        let mut duplicated = supervised.clone();
+        duplicated.insert(1, "stdin prompt".to_string());
+        assert_eq!(
+            claude_prompt_text(&duplicated, frame.as_bytes()).expect("duplicated prompt"),
+            "stdin prompt\nstdin prompt"
+        );
+        let argv_only = to_vec(&["-p", "argv prompt", "--output-format", "stream-json"]);
+        assert_eq!(
+            claude_prompt_text(&argv_only, frame.as_bytes()).expect("argv prompt"),
+            "argv prompt"
+        );
     }
 
     #[test]
