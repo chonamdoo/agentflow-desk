@@ -1200,7 +1200,16 @@ public enum BotMemoryProvenance: String, CaseIterable, Codable, Sendable, Equata
 
     public init(rawOptional: String?) {
         let normalized = rawOptional?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        self = BotMemoryProvenance(rawValue: normalized) ?? .unverified
+        switch normalized {
+        case "owner":
+            self = .owner
+        case "verified":
+            self = .verified
+        case "bot_proposed", "proposed":
+            self = .proposed
+        default:
+            self = .unverified
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -1216,7 +1225,7 @@ public enum BotMemoryProvenance: String, CaseIterable, Codable, Sendable, Equata
         case .verified:
             return "소유자 승인"
         case .proposed:
-            return "제안 대기"
+            return "봇 제안"
         case .unverified:
             return "미검증"
         }
@@ -1225,14 +1234,34 @@ public enum BotMemoryProvenance: String, CaseIterable, Codable, Sendable, Equata
 
 public enum BotMemoryNoteStatus: String, CaseIterable, Codable, Sendable, Equatable, Hashable {
     case active
+    case pending
     case proposed
+    case quarantined
     case forgotten
     case expired
     case revoked
+    case unknown
 
     public init(rawOptional: String?) {
         let normalized = rawOptional?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        self = BotMemoryNoteStatus(rawValue: normalized) ?? .active
+        switch normalized {
+        case "active":
+            self = .active
+        case "pending":
+            self = .pending
+        case "proposed":
+            self = .proposed
+        case "quarantined":
+            self = .quarantined
+        case "forgotten":
+            self = .forgotten
+        case "expired":
+            self = .expired
+        case "revoked":
+            self = .revoked
+        default:
+            self = .unknown
+        }
     }
 
     public init(from decoder: Decoder) throws {
@@ -1245,14 +1274,18 @@ public enum BotMemoryNoteStatus: String, CaseIterable, Codable, Sendable, Equata
         switch self {
         case .active:
             return "활성"
-        case .proposed:
+        case .pending, .proposed:
             return "승인 대기"
+        case .quarantined:
+            return "격리됨"
         case .forgotten:
             return "철회·삭제됨"
         case .expired:
             return "만료됨"
         case .revoked:
             return "철회됨"
+        case .unknown:
+            return "알 수 없음"
         }
     }
 
@@ -1260,17 +1293,29 @@ public enum BotMemoryNoteStatus: String, CaseIterable, Codable, Sendable, Equata
         switch self {
         case .active:
             return .done
-        case .proposed:
+        case .pending, .proposed:
             return .needs
-        case .forgotten, .revoked:
+        case .quarantined, .forgotten, .revoked:
             return .refusal
-        case .expired:
+        case .expired, .unknown:
             return .idle
         }
     }
 
+    public var isPendingApproval: Bool {
+        self == .pending || self == .proposed
+    }
+
+    public var canApprove: Bool {
+        self == .pending || self == .proposed || self == .quarantined
+    }
+
+    public var canForget: Bool {
+        self != .forgotten && self != .revoked
+    }
+
     public var isInactive: Bool {
-        self == .forgotten || self == .expired || self == .revoked
+        self == .forgotten || self == .expired || self == .revoked || self == .unknown
     }
 }
 
@@ -1366,7 +1411,7 @@ public struct BotMemoryNote: Identifiable, Codable, Sendable, Equatable, Hashabl
         self.body = try container.decodeIfPresent(String.self, forKey: .body) ?? ""
         self.bodySha256 = try container.decodeIfPresent(String.self, forKey: .bodySha256) ?? ""
         self.provenance = try container.decodeIfPresent(BotMemoryProvenance.self, forKey: .provenance) ?? .unverified
-        self.status = try container.decodeIfPresent(BotMemoryNoteStatus.self, forKey: .status) ?? .active
+        self.status = try container.decodeIfPresent(BotMemoryNoteStatus.self, forKey: .status) ?? .unknown
         self.sourceRunId = try container.decodeIfPresent(String.self, forKey: .sourceRunId)
         self.sourceTaint = try container.decodeIfPresent(Int.self, forKey: .sourceTaint) ?? 0
         self.sourceRef = try container.decodeIfPresent(String.self, forKey: .sourceRef)
@@ -1377,6 +1422,13 @@ public struct BotMemoryNote: Identifiable, Codable, Sendable, Equatable, Hashabl
         self.createdAt = try container.decodeIfPresent(Int64.self, forKey: .createdAt) ?? 0
         self.updatedAt = try container.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? 0
         self.expiryNoticeEmitted = try container.decodeIfPresent(Bool.self, forKey: .expiryNoticeEmitted) ?? false
+    }
+
+    public func effectiveStatus(at nowMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> BotMemoryNoteStatus {
+        if status == .active, let expiresAt, expiresAt <= nowMillis {
+            return .expired
+        }
+        return status
     }
 }
 
@@ -1634,6 +1686,7 @@ public struct BotMemoryGraphEdge: Identifiable, Sendable, Equatable, Hashable {
 public struct BotMemoryGraphSummary: Sendable, Equatable, Hashable {
     public let activeBotNoteCount: Int
     public let proposedBotNoteCount: Int
+    public let quarantinedBotNoteCount: Int
     public let inactiveBotNoteCount: Int
     public let injectedPackNoteCount: Int
     public let skippedPackNoteCount: Int
@@ -1647,7 +1700,8 @@ public struct BotMemoryGraphSummary: Sendable, Equatable, Hashable {
         notes: [BotMemoryNote],
         pack: BotMemoryPackSnapshot?,
         globalMemories: [RecallMemory],
-        auditEntries: [RecallAuditEntry]
+        auditEntries: [RecallAuditEntry],
+        nowMillis: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
     ) -> BotMemoryGraphSummary {
         let injectedIds = Set(pack?.notes.map(\.noteId) ?? [])
         let skippedIds = Set(pack?.skippedNoteIds ?? [])
@@ -1673,12 +1727,22 @@ public struct BotMemoryGraphSummary: Sendable, Equatable, Hashable {
             } else {
                 sourceLabel = note.provenance.labelKo
             }
+            let resolvedStatus = note.effectiveStatus(at: nowMillis)
             let injectionLabel: String
             let tone: StatusTone
-            if note.status.isInactive {
+            if resolvedStatus == .quarantined {
+                injectionLabel = "격리됨(주입 차단)"
+                tone = .refusal
+            } else if resolvedStatus == .expired {
+                injectionLabel = "만료됨(주입 차단)"
+                tone = .idle
+            } else if resolvedStatus == .unknown {
+                injectionLabel = "상태 미확인(미주입)"
+                tone = .idle
+            } else if resolvedStatus.isInactive {
                 injectionLabel = "철회·비활성(주입 차단)"
                 tone = .refusal
-            } else if note.status == .proposed {
+            } else if resolvedStatus.isPendingApproval {
                 injectionLabel = "승인 대기(미주입)"
                 tone = .needs
             } else if injectedIds.contains(note.noteId) {
@@ -1722,9 +1786,10 @@ public struct BotMemoryGraphSummary: Sendable, Equatable, Hashable {
         }
 
         return BotMemoryGraphSummary(
-            activeBotNoteCount: notes.filter { $0.status == .active }.count,
-            proposedBotNoteCount: notes.filter { $0.status == .proposed }.count,
-            inactiveBotNoteCount: notes.filter { $0.status.isInactive }.count,
+            activeBotNoteCount: notes.filter { $0.effectiveStatus(at: nowMillis) == .active }.count,
+            proposedBotNoteCount: notes.filter { $0.effectiveStatus(at: nowMillis).isPendingApproval }.count,
+            quarantinedBotNoteCount: notes.filter { $0.effectiveStatus(at: nowMillis) == .quarantined }.count,
+            inactiveBotNoteCount: notes.filter { $0.effectiveStatus(at: nowMillis).isInactive }.count,
             injectedPackNoteCount: pack?.notes.count ?? 0,
             skippedPackNoteCount: pack?.skippedNoteIds.count ?? 0,
             distinctScopes: scopes,

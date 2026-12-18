@@ -78,3 +78,56 @@ test("C55 updates an open inspector after remote memory revocation, addition and
     await server.stop();
   }
 });
+
+test("Issue 1921 displays owner-approved bot memory with verified provenance rather than external", async ({
+  page,
+  request,
+}) => {
+  const server = await startE2eServer({ useAfStub: true });
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    const api = `${server.url}/api`;
+    expect((await request.post(`${api}/setup/complete`, { headers, data: {} })).ok()).toBe(true);
+    const created = await request.post(`${api}/bots`, {
+      headers,
+      data: { slug: "c58-verified-mem", displayName: "VerifiedMem", role: "editor" },
+    });
+    expect(created.status()).toBe(201);
+    const { bot } = await created.json();
+    const memory = `${api}/bots/${bot.botId}/memory`;
+    const proposed = await request.post(`${memory}/propose`, {
+      headers,
+      data: {
+        noteId: "verified-note",
+        sourceRunId: "run-1921-web",
+        title: "Owner Approved Fact",
+        body: "Always keep receipts.",
+        sourceTaint: 0,
+      },
+    });
+    expect(proposed.status()).toBe(201);
+    const { note: proposedNote } = (await proposed.json()) as {
+      note: { rev: number; bodySha256: string };
+    };
+    const approved = await request.post(`${memory}/verified-note/approve`, {
+      headers,
+      data: {
+        expectedRev: proposedNote.rev,
+        expectedBodySha256: proposedNote.bodySha256,
+      },
+    });
+    expect(approved.status()).toBe(200);
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/bots/${bot.botId}`);
+    await page.getByTestId("toggle-inspector-btn").click();
+    const panel = page.getByTestId("inspector-disclosure-memory");
+    await panel.locator("summary").click();
+    const approvedRow = panel.locator("li", { hasText: "Owner Approved Fact" });
+    await expect(approvedRow).toBeVisible();
+    await expect(approvedRow).toContainText("출처: verified · 상태: active");
+    await expect(approvedRow).not.toContainText("출처: external");
+  } finally {
+    await server.stop();
+  }
+});

@@ -198,30 +198,62 @@ export interface BotMemoryNoteApiRow {
   readonly expiresAt?: string | number | null;
 }
 
-function normalizeBotMemoryProvenance(provenance: string): "owner" | "bot_proposed" | "external" {
-  if (provenance === "owner") return "owner";
-  if (provenance === "bot_proposed" || provenance === "proposed") return "bot_proposed";
+export type BotMemoryNoteProvenance = "owner" | "verified" | "bot_proposed" | "external";
+export type BotMemoryNoteStatus = "active" | "pending" | "quarantined" | "expired" | "unknown";
+
+function normalizeBotMemoryProvenance(provenance: unknown): BotMemoryNoteProvenance {
+  const normalized = (typeof provenance === "string" ? provenance : "").trim().toLowerCase();
+  if (normalized === "owner") return "owner";
+  if (normalized === "verified") return "verified";
+  if (normalized === "bot_proposed" || normalized === "proposed") return "bot_proposed";
   return "external";
 }
 
-function normalizeBotMemoryStatus(status: string): "active" | "pending" | "quarantined" {
-  if (status === "quarantined" || status === "rejected") return "quarantined";
-  if (status === "pending") return "pending";
-  return "active";
+function isBotMemoryNoteExpired(
+  expiresAt: string | number | null | undefined,
+  nowMs: number,
+): boolean {
+  if (expiresAt === null || expiresAt === undefined) return false;
+  if (typeof expiresAt === "number") {
+    return Number.isFinite(expiresAt) && expiresAt <= nowMs;
+  }
+  const trimmed = expiresAt.trim();
+  if (!trimmed) return false;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric)) {
+    return numeric <= nowMs;
+  }
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) && parsed <= nowMs;
+}
+
+function normalizeBotMemoryStatus(
+  status: unknown,
+  expiresAt?: string | number | null,
+  nowMs: number = Date.now(),
+): BotMemoryNoteStatus {
+  const normalized = (typeof status === "string" ? status : "").trim().toLowerCase();
+  if (normalized === "quarantined" || normalized === "rejected") return "quarantined";
+  if (normalized === "pending" || normalized === "proposed") return "pending";
+  if (normalized === "expired") return "expired";
+  if (normalized === "active") {
+    return isBotMemoryNoteExpired(expiresAt, nowMs) ? "expired" : "active";
+  }
+  return "unknown";
 }
 
 function normalizeBotMemoryNote(note: BotMemoryNoteApiRow): {
   readonly noteId: string;
   readonly title: string;
-  readonly provenance: "owner" | "bot_proposed" | "external";
-  readonly status: "active" | "pending" | "quarantined";
+  readonly provenance: BotMemoryNoteProvenance;
+  readonly status: BotMemoryNoteStatus;
   readonly expiresAt?: string | number | null;
 } {
   return {
     noteId: note.noteId,
     title: note.title,
     provenance: normalizeBotMemoryProvenance(note.provenance),
-    status: normalizeBotMemoryStatus(note.status),
+    status: normalizeBotMemoryStatus(note.status, note.expiresAt),
     ...(note.expiresAt !== undefined ? { expiresAt: note.expiresAt } : {}),
   };
 }
@@ -253,8 +285,8 @@ export interface BotDetailPayload {
   readonly memoryNotes?: ReadonlyArray<{
     readonly noteId: string;
     readonly title: string;
-    readonly provenance: "owner" | "bot_proposed" | "external";
-    readonly status: "active" | "pending" | "quarantined";
+    readonly provenance: BotMemoryNoteProvenance;
+    readonly status: BotMemoryNoteStatus;
     readonly expiresAt?: string | number | null;
   }>;
   readonly guards?: ReadonlyArray<{
@@ -835,12 +867,17 @@ export async function fetchBotScopedData(
 
   const activeDetail =
     detail && typeof detail.bot?.botId === "string" && !isArchivedBotState(detail.bot.state)
-      ? detail.memoryNotes === undefined && rawMemoryNotes !== null
+      ? Array.isArray(detail.memoryNotes)
         ? {
             ...detail,
-            memoryNotes: rawMemoryNotes.map(normalizeBotMemoryNote),
+            memoryNotes: detail.memoryNotes.map(normalizeBotMemoryNote),
           }
-        : detail
+        : rawMemoryNotes !== null
+          ? {
+              ...detail,
+              memoryNotes: rawMemoryNotes.map(normalizeBotMemoryNote),
+            }
+          : detail
       : null;
 
   return {

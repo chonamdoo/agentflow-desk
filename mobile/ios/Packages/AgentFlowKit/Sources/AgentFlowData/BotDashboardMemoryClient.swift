@@ -366,7 +366,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
             throw DomainError.invalidInput("기억 제목과 내용을 모두 입력해 주세요.")
         }
         let encodedBot = try segment(botId, field: "botId")
-        return try await execute(requireWrite: true) { context in
+        let response: MemoryNoteEnvelope = try await execute(requireWrite: true) { context in
             try await api.post(
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/memory",
@@ -381,6 +381,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
                 bearerToken: context.token
             )
         }
+        return response.resolved
     }
 
     public func updateMemoryNote(
@@ -404,7 +405,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
         }
         let encodedBot = try segment(botId, field: "botId")
         let encodedNote = try segment(noteId, field: "noteId")
-        return try await execute(requireWrite: true) { context in
+        let response: MemoryNoteEnvelope = try await execute(requireWrite: true) { context in
             try await api.patch(
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/memory/\(encodedNote)",
@@ -420,6 +421,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
                 bearerToken: context.token
             )
         }
+        return response.resolved
     }
 
     public func approveMemoryProposal(
@@ -438,7 +440,7 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
         }
         let encodedBot = try segment(botId, field: "botId")
         let encodedNote = try segment(noteId, field: "noteId")
-        return try await execute(requireWrite: true) { context in
+        let response: MemoryNoteEnvelope = try await execute(requireWrite: true) { context in
             try await api.post(
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/memory/\(encodedNote)/approve",
@@ -453,6 +455,24 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
                 ),
                 bearerToken: context.token
             )
+        }
+        return response.resolved
+    }
+
+    private struct MemoryNoteEnvelope: Decodable, Sendable {
+        let resolved: BotMemoryNote
+
+        private enum CodingKeys: String, CodingKey {
+            case note
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            if let nested = try container.decodeIfPresent(BotMemoryNote.self, forKey: .note) {
+                self.resolved = nested
+            } else {
+                self.resolved = try BotMemoryNote(from: decoder)
+            }
         }
     }
 
