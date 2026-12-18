@@ -733,6 +733,7 @@ class BotLiveViewModel @Inject constructor(
     private val screenshotLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
     private val stagedHandoffDrafts = mutableMapOf<String, String>()
     private val draftsByBotId = mutableMapOf<String, ComposerDraftSnapshot>()
+    private val sendingBotIds = mutableSetOf<String>()
 
     fun resetConnection() {
         isThreadVisible = false
@@ -768,6 +769,7 @@ class BotLiveViewModel @Inject constructor(
         pendingReplies.clear()
         stagedHandoffDrafts.clear()
         draftsByBotId.clear()
+        sendingBotIds.clear()
         formsByBot.clear()
         activeFormBotId = null
         mutableForms.value = persistentMapOf()
@@ -787,6 +789,19 @@ class BotLiveViewModel @Inject constructor(
             draftsByBotId[currentBotId] = snapshot
         } else {
             draftsByBotId.remove(currentBotId)
+        }
+    }
+
+    private fun removeDeliveredDraft(botId: String, sentText: String, sentAttachmentIds: Set<String>) {
+        val saved = draftsByBotId[botId] ?: return
+        val remaining = ComposerDraftSnapshot(
+            text = if (saved.text.trim() == sentText) "" else saved.text,
+            attachments = saved.attachments.filterNot { it.id in sentAttachmentIds }.toImmutableList(),
+        )
+        if (remaining.hasContent) {
+            draftsByBotId[botId] = remaining
+        } else {
+            draftsByBotId.remove(botId)
         }
     }
 
@@ -865,6 +880,7 @@ class BotLiveViewModel @Inject constructor(
                 input = restoredInput,
                 attachments = restoredDraft.attachments,
                 deepDrill = initialDeepDrill,
+                isSending = bot.botId in sendingBotIds,
             )
             historyJob?.cancel()
             val generation = botGeneration
@@ -1462,7 +1478,7 @@ class BotLiveViewModel @Inject constructor(
     }
 
     fun reportChatAttachmentError(message: String) {
-        mutableComposerState.value = BotChatComposerReducer.failed(mutableComposerState.value, message)
+        mutableComposerState.value = mutableComposerState.value.copy(errorMessage = message)
     }
 
     fun sendChatMessage(botId: String) {
@@ -1471,8 +1487,10 @@ class BotLiveViewModel @Inject constructor(
         if ((trimmed.isEmpty() && composer.attachments.isEmpty()) || composer.isSending) return
         if (mutableState.value.bot?.botId != botId) return
         val generation = botGeneration
+        val connection = connectionGeneration
         val conversationId = mutableState.value.conversationId
         val sentAttachmentIds = composer.attachments.mapTo(mutableSetOf()) { it.id }
+        sendingBotIds += botId
         mutableComposerState.value = BotChatComposerReducer.sending(composer)
         viewModelScope.launch {
             botChat.sendMessage(
@@ -1484,7 +1502,21 @@ class BotLiveViewModel @Inject constructor(
                 deepDrill = composer.deepDrill,
             )
                 .onSuccess { result ->
-                    if (generation != botGeneration) return@onSuccess
+                    if (connection != connectionGeneration) return@onSuccess
+                    sendingBotIds -= botId
+                    if (generation != botGeneration) {
+                        removeDeliveredDraft(botId, trimmed, sentAttachmentIds)
+                        if (mutableState.value.bot?.botId == botId) {
+                            mutableComposerState.value = BotChatComposerReducer.sent(
+                                state = mutableComposerState.value,
+                                sentInput = trimmed,
+                                sentAttachmentIds = sentAttachmentIds,
+                            )
+                            refreshHistory(botId)
+                            syncPendingReplyPolling(botId, forceStart = true)
+                        }
+                        return@onSuccess
+                    }
                     val incomingConvId = result.conversationId?.trim()?.takeIf { it.isNotEmpty() }
                     val currentConvId = mutableState.value.conversationId?.trim()?.takeIf { it.isNotEmpty() }
                     if (incomingConvId != null && incomingConvId != currentConvId) {
@@ -1514,7 +1546,9 @@ class BotLiveViewModel @Inject constructor(
                     }
                 }
                 .onFailure { error ->
-                    if (generation != botGeneration) return@onFailure
+                    if (connection != connectionGeneration) return@onFailure
+                    sendingBotIds -= botId
+                    if (mutableState.value.bot?.botId != botId) return@onFailure
                     val message = error.message ?: "메시지를 보내지 못했습니다"
                     mutableComposerState.value = BotChatComposerReducer.failed(mutableComposerState.value, message)
                     effectChannel.trySend(message)
