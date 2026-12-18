@@ -1003,16 +1003,15 @@ fn contains_korean(text: &str) -> bool {
     text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c))
 }
 
+fn is_local_server_startup_diagnostic(lower: &str) -> bool {
+    lower.contains("local desk server") || lower.contains("af-desk-server binary")
+}
+
 fn has_raw_tech_marker(lower: &str) -> bool {
     lower.starts_with("io error:")
         || lower.starts_with("transport error:")
-        || lower.starts_with("http error")
-        || lower.starts_with("protocol error:")
-        || lower.starts_with("protocol decode error:")
         || lower.starts_with("websocket")
         || lower.starts_with("error sending request")
-        || lower.starts_with("invalid configuration:")
-        || lower.starts_with("remote server instance mismatch:")
         || lower.contains("(os error ")
 }
 
@@ -1087,6 +1086,18 @@ fn classify_connection_error_ko(raw: &str) -> Option<&'static str> {
     if lower.contains("http error 403") || lower.contains("forbidden") {
         return Some("서버 접근 권한이 없습니다. 계정과 연결 설정을 확인해 주세요.");
     }
+    if lower.contains("permission denied (publickey")
+        || (lower.contains("permission denied") && lower.contains("publickey"))
+    {
+        return Some(
+            "SSH 키 인증이 거부됐습니다. 포워드 전용 키 설정을 확인한 뒤 다시 시도해 주세요.",
+        );
+    }
+    if lower.contains("host key verification failed") {
+        return Some(
+            "원격 호스트 키 확인에 실패했습니다. known_hosts 설정을 확인한 뒤 다시 시도해 주세요.",
+        );
+    }
     if lower.contains("ssh exited") || lower.contains("tunnel exited") {
         return Some(
             "원격 SSH 터널이 종료됐습니다. 네트워크와 원격 호스트 상태를 확인한 뒤 다시 붙기를 눌러 주세요.",
@@ -1127,16 +1138,15 @@ fn classify_connection_error_ko(raw: &str) -> Option<&'static str> {
 }
 
 fn format_with_optional_korean_prefix(trimmed: &str, fallback_to_generic: bool) -> String {
+    let lower = trimmed.to_ascii_lowercase();
+    if is_local_server_startup_diagnostic(&lower) {
+        return trimmed.to_string();
+    }
     if let Some((prefix, suffix)) = trimmed.split_once(": ") {
         let prefix_lower = prefix.to_ascii_lowercase();
         if contains_korean(prefix) && !has_raw_tech_marker(&prefix_lower) {
             if let Some(translated) = classify_connection_error_ko(suffix) {
                 return format!("{prefix}: {translated}");
-            }
-            if !contains_korean(suffix) && fallback_to_generic {
-                return format!(
-                    "{prefix}: 서버 연결에 문제가 생겼습니다. 서버 실행 상태를 확인한 뒤 다시 연결해 주세요."
-                );
             }
             return trimmed.to_string();
         }
@@ -1197,7 +1207,12 @@ fn truncate_remote_width(raw: &str, max_units: usize) -> String {
 }
 
 pub fn remote_attach_step_error_detail(msg: &str) -> String {
-    truncate_remote_width(&format_disconnect_reason_ko(msg), 60)
+    let formatted = format_disconnect_reason_ko(msg);
+    let concise = match formatted.split_once(": ") {
+        Some((prefix, suffix)) if prefix.contains("단계(") && !suffix.trim().is_empty() => suffix,
+        _ => formatted.as_str(),
+    };
+    truncate_remote_width(concise, 60)
 }
 
 #[cfg(test)]
@@ -1295,7 +1310,10 @@ mod tests {
             "포트 4327 포워드 연결이 거부되었습니다.",
             "Select Claude or Codex instead",
             "Session f401a not found",
-            "local Desk server exited early (exit status: 1) before becoming ready (log: /tmp/desk.log)",
+            "http error 409: Change reply style separately.",
+            "http error 404: Session f401a not found",
+            "timed out after 20s waiting for local Desk server in /tmp (log: /tmp/desk.log)",
+            "local Desk server exited early (exit status: 1) before becoming ready (log: /tmp/desk.log) (Connection refused)",
             "could not locate af-desk-server binary (checked ../Resources/bin/af-desk-server); build with `cargo build --release`",
         ];
         for msg in preserved {
@@ -1341,6 +1359,24 @@ mod tests {
         let remote_ssh = remote_attach_step_error_detail("ssh exited with exit status: 255");
         assert!(remote_ssh.contains("원격 SSH 터널"));
         assert!(!remote_ssh.contains("ssh exited"));
+
+        let pubkey_raw = "2단계(일회용 코드 발급) 실패 — 로컬 서버를 대신 띄우지 않았습니다: ssh session issue failed (exit Some(255)): Permission denied (publickey).";
+        let pubkey_disconnect = format_disconnect_reason_ko(pubkey_raw);
+        assert!(pubkey_disconnect.contains("SSH 키 인증이 거부됐습니다"));
+        assert!(!pubkey_disconnect.contains("서버 연결에 문제가 생겼습니다"));
+        let pubkey_card = remote_attach_step_error_detail(pubkey_raw);
+        assert!(pubkey_card.starts_with("SSH 키 인증이 거부됐습니다"));
+        assert!(!pubkey_card.contains("2단계("));
+
+        let host_key_raw = "2단계(일회용 코드 발급) 실패 — 로컬 서버를 대신 띄우지 않았습니다: Host key verification failed.";
+        let host_key_card = remote_attach_step_error_detail(host_key_raw);
+        assert!(host_key_card.starts_with("원격 호스트 키 확인에 실패"));
+
+        let unknown_stage_raw = "2단계(일회용 코드 발급) 실패 — 로컬 서버를 대신 띄우지 않았습니다: custom remote helper exited with code 9";
+        assert_eq!(
+            format_disconnect_reason_ko(unknown_stage_raw),
+            unknown_stage_raw
+        );
 
         let remote_korean =
             remote_attach_step_error_detail("포트 4327 포워드 연결이 거부되었습니다.");
