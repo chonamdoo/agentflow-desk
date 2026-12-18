@@ -2608,7 +2608,22 @@ pub fn run() {
                 .await;
 
                 let assert_composer_pinned_900x640 =
-                    |stage: &str, probe: &crate::bots_pane::LayoutProbe| {
+                    |stage: &str,
+                     app: &Entity<DeskApp>,
+                     probe: &crate::bots_pane::LayoutProbe,
+                     cx: &mut gpui::AsyncApp| {
+                        let (content_top, content_bottom, footer_height) = app
+                            .read_with(cx, |app, cx| {
+                                let confirm_count = app.inbox_pane.read(cx).actionable_count();
+                                let footer_height =
+                                    app.shell_footer_layout(900.0, confirm_count).footer_height;
+                                (
+                                    crate::theme::SHELL_METRICS.top_bar_height(900.0),
+                                    640.0 - footer_height,
+                                    footer_height,
+                                )
+                            })
+                            .expect("read 900x640 shell bounds");
                         let map = probe.lock().expect("narrow probe");
                         let card = *map
                             .get("thread-composer-card")
@@ -2620,15 +2635,15 @@ pub fn run() {
                         let card_bottom = f32::from(card.origin.y + card.size.height);
                         let btn_bottom = f32::from(send_btn.origin.y + send_btn.size.height);
                         assert!(
-                            card_top >= 48.0 && card_bottom <= 610.0,
-                            "{stage}: thread-composer-card escaped 900x640 content bounds (48..610): top={card_top:.1} bottom={card_bottom:.1} h={:.1}",
+                            card_top >= content_top && card_bottom <= content_bottom,
+                            "{stage}: thread-composer-card escaped 900x640 content bounds ({content_top:.1}..{content_bottom:.1}, footer={footer_height:.1}): top={card_top:.1} bottom={card_bottom:.1} h={:.1}",
                             f32::from(card.size.height)
                         );
                         assert!(
-                            btn_bottom <= 610.0,
-                            "{stage}: thread-send-btn escaped 900x640 bottom (<=610): bottom={btn_bottom:.1}"
+                            btn_bottom <= card_bottom && btn_bottom <= content_bottom,
+                            "{stage}: thread-send-btn escaped 900x640 bottom (<={content_bottom:.1}, card_bottom={card_bottom:.1}): bottom={btn_bottom:.1}"
                         );
-                        (card_top, card_bottom, btn_bottom)
+                        (card_top, card_bottom, btn_bottom, footer_height)
                     };
 
                 for (theme_label, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
@@ -2638,15 +2653,53 @@ pub fn run() {
                         })
                         .expect("set narrow theme");
                     settle_and_draw(cx, narrow_any_win).await;
-                    let (t, b, sb) = assert_composer_pinned_900x640(
+                    let (t, b, sb, fh) = assert_composer_pinned_900x640(
                         &format!("900x640-home-starters-{theme_label}"),
+                        &narrow_app,
                         &narrow_probe,
+                        cx,
                     );
+                    assert_eq!(fh, 0.0, "idle 900x640 home must hide status bar");
                     println!(
-                        "NARROW_900X640_HOME_STARTERS_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1}",
+                        "NARROW_900X640_HOME_STARTERS_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1} footer={fh:.1}",
                         theme_label.to_ascii_uppercase()
                     );
                 }
+
+                for (theme_label, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+                    narrow_app
+                        .update(cx, |app, cx| {
+                            app.refreshing_usage = true;
+                            app.set_theme_mode(mode, cx);
+                        })
+                        .expect("set narrow theme with active status bar");
+                    settle_and_draw(cx, narrow_any_win).await;
+                    let (t, b, sb, fh) = assert_composer_pinned_900x640(
+                        &format!("900x640-home-starters-status-bar-{theme_label}"),
+                        &narrow_app,
+                        &narrow_probe,
+                        cx,
+                    );
+                    assert_eq!(
+                        fh,
+                        crate::STATUS_BAR_HEIGHT_PX,
+                        "active status bar on 900x640 must reserve STATUS_BAR_HEIGHT_PX"
+                    );
+                    assert!(
+                        b <= 640.0 - crate::STATUS_BAR_HEIGHT_PX,
+                        "900x640 active status bar must keep composer above 610.0: bottom={b:.1}"
+                    );
+                    println!(
+                        "NARROW_900X640_HOME_STARTERS_STATUS_BAR_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1} footer={fh:.1}",
+                        theme_label.to_ascii_uppercase()
+                    );
+                }
+                narrow_app
+                    .update(cx, |app, cx| {
+                        app.refreshing_usage = false;
+                        cx.notify();
+                    })
+                    .expect("clear refreshing_usage after status bar check");
 
                 let orch_sid_900 = narrow_app
                     .read_with(cx, |app, _| app.active_session_id.clone())
@@ -2671,12 +2724,14 @@ pub fn run() {
                         })
                         .expect("set narrow theme undo");
                     settle_and_draw(cx, narrow_any_win).await;
-                    let (t, b, sb) = assert_composer_pinned_900x640(
+                    let (t, b, sb, fh) = assert_composer_pinned_900x640(
                         &format!("900x640-starter-undo-{theme_label}"),
+                        &narrow_app,
                         &narrow_probe,
+                        cx,
                     );
                     println!(
-                        "NARROW_900X640_STARTER_UNDO_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1}",
+                        "NARROW_900X640_STARTER_UNDO_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1} footer={fh:.1}",
                         theme_label.to_ascii_uppercase()
                     );
                 }
@@ -2786,12 +2841,14 @@ pub fn run() {
                         })
                         .expect("set narrow theme ambiguous");
                     settle_and_draw(cx, narrow_any_win).await;
-                    let (t, b, sb) = assert_composer_pinned_900x640(
+                    let (t, b, sb, fh) = assert_composer_pinned_900x640(
                         &format!("900x640-ambiguous-banner-{theme_label}"),
+                        &narrow_app,
                         &narrow_probe,
+                        cx,
                     );
                     println!(
-                        "NARROW_900X640_AMBIGUOUS_BANNER_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1}",
+                        "NARROW_900X640_AMBIGUOUS_BANNER_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1} footer={fh:.1}",
                         theme_label.to_ascii_uppercase()
                     );
                 }
