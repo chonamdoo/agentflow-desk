@@ -152,7 +152,8 @@ export function SetupChecklist() {
   const queryClient = useQueryClient();
   const [fixing, setFixing] = useState<SetupCheck | null>(null);
   const [rechecking, setRechecking] = useState(false);
-  const { data } = useSetupStatus();
+  const { data, isError } = useSetupStatus();
+  const unavailable = isError && !data && !rechecking;
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const providerIds = new Set(providers.map((p) => p.id));
 
@@ -165,8 +166,8 @@ export function SetupChecklist() {
       if (focus && after?.state === "ok") {
         toast.success(t("setup.readyToast", { label: focus.label }));
       }
-    } catch (e) {
-      toast.error(t("setup.recheckError"), { description: (e as Error).message });
+    } catch {
+      toast.error(t("setup.recheckError"), { description: t("setup.statusErrorHint") });
     } finally {
       setRechecking(false);
     }
@@ -204,7 +205,7 @@ export function SetupChecklist() {
     label: string;
     check?: SetupCheck;
   }) => {
-    const state: RowState = !c || rechecking ? "checking" : c.state;
+    const state: RowState = unavailable ? "unknown" : !c || rechecking ? "checking" : c.state;
     const neutral = !rechecking && isNeutralSetupCheck(c);
     const needsAttention = state !== "ok" && state !== "checking" && !neutral;
     const neutralBadgeText = t("setup.verifyOnSessionStart");
@@ -213,11 +214,13 @@ export function SetupChecklist() {
     const subtitle =
       state === "checking"
         ? t("setup.checking")
-        : neutral
-          ? c?.message && c.message !== neutralBadgeText
-            ? c.message
-            : t("setup.neutralHint")
-          : c?.message;
+        : unavailable
+          ? t("setup.statusUnknown")
+          : neutral
+            ? c?.message && c.message !== neutralBadgeText
+              ? c.message
+              : t("setup.neutralHint")
+            : c?.message;
 
     return (
       <Fragment key={id}>
@@ -307,6 +310,24 @@ export function SetupChecklist() {
 
   return (
     <>
+      {unavailable ? (
+        <div
+          role="alert"
+          data-testid="setup-status-error"
+          className="mb-[var(--s4u)] flex items-start gap-[var(--s2_5u)] rounded-[var(--r-lg)] border border-destructive/40 bg-destructive/5 px-[var(--s4u)] py-[var(--s3_5u)] text-[length:var(--t-body)]"
+        >
+          <TriangleAlert
+            className="mt-[var(--s0_5u)] size-4 shrink-0 text-destructive"
+            aria-hidden="true"
+          />
+          <div className="min-w-0">
+            <p className="font-medium text-foreground">{t("setup.statusError")}</p>
+            <p className="mt-[var(--s0_5u)] text-[length:var(--t-2xs)] break-words text-muted-foreground">
+              {t("setup.statusErrorHint")}
+            </p>
+          </div>
+        </div>
+      ) : null}
       <div className="wlist ds-card-enter" data-testid="setup-checklist">
         {primaryRows.map(renderRow)}
       </div>

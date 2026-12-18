@@ -418,14 +418,7 @@ describe("first-run redirect and setup completion transition", () => {
 
     vi.spyOn(client, "getSetupStatus").mockResolvedValue(agyOnlyStatus);
     const completeSpy = vi.spyOn(client, "completeSetup").mockResolvedValue();
-    const updateSettingsSpy = vi.spyOn(client, "updateSettings").mockImplementation(async (patch) =>
-      Settings.parse({
-        setup: {
-          completed: patch.setup?.completed ?? true,
-          completedAt: patch.setup?.completedAt ?? new Date().toISOString(),
-        },
-      }),
-    );
+    const updateSettingsSpy = vi.spyOn(client, "updateSettings");
 
     const { router, queryClient } = renderRoutedApp(client, "/setup");
     const continueBtn = await screen.findByRole("button", { name: /^계속/ });
@@ -435,14 +428,8 @@ describe("first-run redirect and setup completion transition", () => {
     fireEvent.click(skipBtn);
 
     await waitFor(() => expect(completeSpy).toHaveBeenCalledTimes(1));
-    await waitFor(() =>
-      expect(updateSettingsSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          setup: expect.objectContaining({ completed: true }),
-        }),
-      ),
-    );
     await waitFor(() => expect(router.state.location.pathname).toBe("/"));
+    expect(updateSettingsSpy).not.toHaveBeenCalled();
     expect(queryClient.getQueryData<SetupStatus>(setupKey)?.setupCompleted).toBe(true);
     const cachedSnap = queryClient.getQueryData<Snapshot>(snapshotKey);
     if (cachedSnap) {

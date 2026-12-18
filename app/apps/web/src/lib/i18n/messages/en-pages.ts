@@ -600,6 +600,11 @@ export const enPages = {
   "setup.waitingProvider": "Waiting for a provider…",
   "setup.addLater": "Add project later",
   "setup.saveError": "Setup wasn't saved",
+  "setup.saveErrorHint": "You're still in setup. Check the server connection and try again.",
+  "setup.saveRetry": "Save again",
+  "setup.statusError": "Couldn't check your tools",
+  "setup.statusErrorHint": "Check the server connection, then press Re-check.",
+  "setup.statusUnknown": "Not checked",
   "setup.dictation": "Dictation",
   "setup.dictationSupported":
     "Your browser supports speech to text. Press {shortcut} in the composer.",

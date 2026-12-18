@@ -596,6 +596,11 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.waitingProvider": "프로바이더 준비 대기 중…",
   "setup.addLater": "프로젝트는 나중에 추가하기",
   "setup.saveError": "설정을 저장하지 못했습니다",
+  "setup.saveErrorHint": "아직 초기 설정 화면입니다. 서버 연결을 확인하고 다시 시도하세요.",
+  "setup.saveRetry": "다시 저장",
+  "setup.statusError": "도구 상태를 확인하지 못했습니다",
+  "setup.statusErrorHint": "서버 연결을 확인한 뒤 ‘다시 확인’을 누르세요.",
+  "setup.statusUnknown": "확인하지 못함",
   "setup.dictation": "음성 받아쓰기",
   "setup.dictationSupported":
     "이 브라우저는 음성 인식을 지원합니다. 입력창에서 {shortcut}을(를) 누르세요.",
