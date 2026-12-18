@@ -1,4 +1,4 @@
-import { expect, type Locator, type Page, test } from "@playwright/test";
+import { type APIRequestContext, expect, type Locator, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const UNAVAILABLE_COPY =
@@ -164,56 +164,98 @@ test("an AGY workspace-write bot linked to a project repository shows the repo-t
   await expect(page.getByTestId("bot-write-scope-notice")).toHaveText(UNAVAILABLE_REPO_TREE_COPY);
 });
 
+interface Appearance {
+  theme: "system" | "dark" | "light";
+  language: "ko" | "en";
+}
+
+async function readAppearance(request: APIRequestContext): Promise<Appearance> {
+  const res = await request.get(`${server.url}/api/settings`, { headers: auth() });
+  expect(res.status()).toBe(200);
+  return ((await res.json()) as { appearance: Appearance }).appearance;
+}
+
+async function saveTheme(request: APIRequestContext, theme: Appearance["theme"]): Promise<void> {
+  const res = await request.patch(`${server.url}/api/settings`, {
+    headers: auth(),
+    data: { appearance: { theme } },
+  });
+  expect(res.status()).toBe(200);
+}
+
 for (const theme of ["dark", "light"] as const) {
-  test(`notice and selector layout at narrow and wide widths (${theme})`, async ({
-    page,
-  }, testInfo) => {
-    await page.addInitScript((preference) => {
-      localStorage.setItem("codeden.theme", JSON.stringify({ state: { preference }, version: 0 }));
-    }, theme);
-    const agyId = await createBot(page, `Scope Layout Agy ${theme}`, "agy", "read_only");
-    const claudeId = await createBot(page, `Scope Layout Claude ${theme}`, "claude", "read_only");
+  const osPreference = theme === "dark" ? "light" : "dark";
 
-    const rows: string[] = [];
-    for (const [label, width, height] of [
-      ["narrow", 390, 844],
-      ["wide", 1440, 900],
-    ] as const) {
-      await page.setViewportSize({ width, height });
+  test.describe(`saved ${theme} theme on a ${osPreference} OS`, () => {
+    test.use({ colorScheme: osPreference });
 
-      const plainSelector = await openPermissions(page, claudeId);
-      await expect(page.getByTestId("bot-write-scope-notice")).toHaveCount(0);
-      const before = await box(plainSelector);
+    let prior: Appearance | undefined;
 
-      const selector = await openPermissions(page, agyId);
-      const notice = page.getByTestId("bot-write-scope-notice");
-      await expect(notice).toBeVisible();
-      await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
-      const after = await box(selector);
-      const noticeBox = await box(notice);
-      const effective = await box(page.getByTestId("bot-write-scope-effective"));
-      const buttons = await box(page.getByTestId("bot-write-mode-read_only"));
-      const description = await box(
-        selector.locator("p", { hasText: "파일을 읽고 분석·초안만 작성하며" }),
-      );
+    test.beforeEach(async ({ request }) => {
+      prior = undefined;
+      prior = await readAppearance(request);
+      await saveTheme(request, theme);
+      expect(await readAppearance(request)).toEqual({ ...prior, theme });
+    });
 
-      expect(noticeBox.h).toBeGreaterThanOrEqual(14);
-      expect(noticeBox.x).toBeGreaterThanOrEqual(after.x);
-      expect(noticeBox.x + noticeBox.w).toBeLessThanOrEqual(after.x + after.w);
-      expect(effective.y).toBeGreaterThanOrEqual(description.y + description.h);
-      expect(noticeBox.y).toBeGreaterThanOrEqual(effective.y + effective.h);
-      expect(noticeBox.y).toBeGreaterThanOrEqual(buttons.y + buttons.h);
-      expect(noticeBox.y + noticeBox.h).toBeLessThanOrEqual(after.y + after.h);
-      expect(after.y).toBe(before.y);
-      expect(after.w).toBe(before.w);
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      );
-      expect(overflow).toBeLessThanOrEqual(0);
-      rows.push(
-        `${theme} ${label} ${width}px | selector before ${JSON.stringify(before)} | selector after ${JSON.stringify(after)} | effective ${JSON.stringify(effective)} | notice ${JSON.stringify(noticeBox)}`,
-      );
-    }
-    await testInfo.attach("layout-table", { body: rows.join("\n"), contentType: "text/plain" });
+    test.afterEach(async ({ request }) => {
+      if (!prior) return;
+      await saveTheme(request, prior.theme);
+      expect(await readAppearance(request)).toEqual(prior);
+    });
+
+    test(`notice and selector layout at narrow and wide widths (${theme})`, async ({
+      page,
+    }, testInfo) => {
+      expect(
+        await page.evaluate(() => matchMedia("(prefers-color-scheme: dark)").matches),
+        "the OS preference is the opposite of the requested theme",
+      ).toBe(osPreference === "dark");
+      const agyId = await createBot(page, `Scope Layout Agy ${theme}`, "agy", "read_only");
+      const claudeId = await createBot(page, `Scope Layout Claude ${theme}`, "claude", "read_only");
+
+      const rows: string[] = [];
+      for (const [label, width, height] of [
+        ["narrow", 390, 844],
+        ["wide", 1440, 900],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+
+        const plainSelector = await openPermissions(page, claudeId);
+        await expect(page.getByTestId("bot-write-scope-notice")).toHaveCount(0);
+        const before = await box(plainSelector);
+
+        const selector = await openPermissions(page, agyId);
+        const notice = page.getByTestId("bot-write-scope-notice");
+        await expect(notice).toBeVisible();
+        await expect(page.locator("html")).toHaveClass(theme === "dark" ? /dark/ : /^(?!.*dark)/);
+        await expect(page.locator("html")).toHaveCSS("color-scheme", theme);
+        const after = await box(selector);
+        const noticeBox = await box(notice);
+        const effective = await box(page.getByTestId("bot-write-scope-effective"));
+        const buttons = await box(page.getByTestId("bot-write-mode-read_only"));
+        const description = await box(
+          selector.locator("p", { hasText: "파일을 읽고 분석·초안만 작성하며" }),
+        );
+
+        expect(noticeBox.h).toBeGreaterThanOrEqual(14);
+        expect(noticeBox.x).toBeGreaterThanOrEqual(after.x);
+        expect(noticeBox.x + noticeBox.w).toBeLessThanOrEqual(after.x + after.w);
+        expect(effective.y).toBeGreaterThanOrEqual(description.y + description.h);
+        expect(noticeBox.y).toBeGreaterThanOrEqual(effective.y + effective.h);
+        expect(noticeBox.y).toBeGreaterThanOrEqual(buttons.y + buttons.h);
+        expect(noticeBox.y + noticeBox.h).toBeLessThanOrEqual(after.y + after.h);
+        expect(after.y).toBe(before.y);
+        expect(after.w).toBe(before.w);
+        const overflow = await page.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow).toBeLessThanOrEqual(0);
+        rows.push(
+          `${theme} ${label} ${width}px | selector before ${JSON.stringify(before)} | selector after ${JSON.stringify(after)} | effective ${JSON.stringify(effective)} | notice ${JSON.stringify(noticeBox)}`,
+        );
+      }
+      await testInfo.attach("layout-table", { body: rows.join("\n"), contentType: "text/plain" });
+    });
   });
 }
