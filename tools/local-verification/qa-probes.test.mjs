@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -303,6 +303,39 @@ test('mutation shortcuts and infrastructure faults have distinct reasons', async
   leaky.options.mutate = path => { mutate(path); writeFileSync(leaky.source, 'changed') }
   assert.equal((await verifyMutation(leaky.options)).reason, 'source_changed')
   await assert.rejects(verifyMutation({ ...leaky.options, intended: [] }), /intended_failure_required/)
+})
+
+test('an alias of the source is refused even when every later step puts the source back', async t => {
+  const aliases = {
+    symlink: from => { symlinkSync(from, `${from}.alias.mjs`); return `${from}.alias.mjs` },
+    hardlink: from => { linkSync(from, `${from}.alias.mjs`); return `${from}.alias.mjs` },
+    spelling: from => `${dirname(from)}/./source.mjs`
+  }
+  for (const [name, create] of Object.entries(aliases)) {
+    const phases = []
+    const run = path => { phases.push(path); return guardRun(path) }
+    const { options, source, text } = mutationCase(t, { create, run, dispose: path => { if (path.endsWith('.alias.mjs')) rmSync(path) } })
+    const result = await verifyMutation(options)
+    assert.deepEqual([name, result.verdict, result.reason, phases.length, result.problems], [name, 'blocked', 'source_changed', 1, []])
+    assert.equal(readFileSync(source, 'utf8'), text)
+    const broken = path => { options.mutate(path); throw new Error('half applied') }
+    assert.equal((await verifyMutation({ ...options, mutate: broken })).reason, 'callback_failed')
+    assert.equal(readFileSync(source, 'utf8'), text)
+  }
+})
+
+test('a source changed at any step is refused even when dispose hides it', async t => {
+  for (const step of ['create', 'mutate', 'run', 'restore']) {
+    const { options, source, text } = mutationCase(t)
+    const { [step]: original, dispose } = options
+    options[step] = async (...args) => { const value = await original(...args); writeFileSync(source, 'changed'); return value }
+    options.dispose = path => { dispose(path); writeFileSync(source, text) }
+    const result = await verifyMutation(options)
+    assert.deepEqual([step, result.verdict, result.reason, result.problems], [step, 'blocked', 'source_changed', []])
+  }
+  const { options } = mutationCase(t, { mutate() { throw new Error('half applied') }, restore() { throw new Error('stuck') } })
+  const stuck = await verifyMutation(options)
+  assert.deepEqual([stuck.verdict, stuck.reason, stuck.problems], ['blocked', 'callback_failed', [{ reason: 'restore_failed', detail: 'stuck' }]])
 })
 
 function explore({ freshness, lockAll }) {

@@ -54,16 +54,31 @@ function observe(run, version) {
     redirects: countRedirects(run.humanActions) };
 }
 
-function resolveArms({ baseline = {}, candidate = {} } = {}) {
-  const arms = { baseline: { version: "1.0.0", ...baseline }, candidate: { version: "1.1.0", ...candidate } };
-  for (const { version, policy } of Object.values(arms)) {
-    verifiedRelease(version);
+function armSides(declared) {
+  const arms = declared ?? {};
+  const sides = { baseline: arms.baseline ?? {}, candidate: arms.candidate ?? {} };
+  if ([arms, ...Object.values(sides)].some(value => typeof value !== "object" || Array.isArray(value))) {
+    throw Error("invalid_arms");
+  }
+  return sides;
+}
+
+function checkSides(sides) {
+  for (const { version, policy } of Object.values(sides)) {
+    if (version !== undefined) verifiedRelease(version);
     if (policy !== undefined && !nonempty(policy)) throw Error("invalid_policy");
   }
-  if (arms.baseline.version === arms.candidate.version && arms.baseline.policy === arms.candidate.policy) {
-    throw Error("identical_arms");
-  }
-  return arms;
+  const { baseline, candidate } = sides;
+  if ((baseline.version ?? baseline.policy) !== undefined && baseline.version === candidate.version &&
+    baseline.policy === candidate.policy) throw Error("identical_arms");
+  return sides;
+}
+
+export const declaredArms = declared => checkSides(armSides(declared));
+
+function resolveArms(declared) {
+  const { baseline, candidate } = armSides(declared);
+  return checkSides({ baseline: { version: "1.0.0", ...baseline }, candidate: { version: "1.1.0", ...candidate } });
 }
 
 export function compareQa(pairs, options) {

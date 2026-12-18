@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, join, sep } from 'node:path'
 import { replayQa } from '../skill-eval-loop/qa-behavior-replay.mjs'
 import { fileStore, observePair, shrinkFailure, signature, verifyModel, verifyMutation } from './qa-probes.mjs'
@@ -19,13 +19,26 @@ const turnFields = ['provider','runId','head','phase','isFinal','statusCode','re
 const only = (value, fields) => record(value) && Object.keys(value).every(key => fields.includes(key))
 const pending = new WeakMap()
 
-const git = (cwd, ...args) => execFileSync('git',['--no-optional-locks',...args],{cwd,encoding:'utf8',timeout:90000,
-  maxBuffer:64*1024*1024,stdio:['ignore','pipe','pipe'],
-  env:Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')))}).trim()
+const inside = (path, root) => (path+sep).startsWith(root+sep)
 
-function checkoutProblem(cwd, head) {
-  if (git(cwd,'rev-parse','HEAD')!==head) return 'other_head'
-  return git(cwd,'status','--porcelain','--untracked-files=normal','--ignore-submodules=none') ? 'dirty_checkout' : null
+const git = (cwd, args, settings={}) => execFileSync('git',['--no-replace-objects','--no-optional-locks',...args],{cwd,
+  encoding:'utf8',timeout:90000,maxBuffer:64*1024*1024,stdio:['ignore','pipe','pipe'],
+  env:{...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+    GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_NO_LAZY_FETCH:'1',LC_ALL:'C',...settings}}).trim()
+
+function checkoutProblem(cwd, {base,head}, scratch) {
+  const dirty = settings => git(cwd,['status','--porcelain','--untracked-files=normal','--ignore-submodules=none'],settings)!==''
+  if (git(cwd,['rev-parse','HEAD'])!==head) return 'other_head'
+  if (git(cwd,['for-each-ref',`refs/replace/${base}`,`refs/replace/${head}`])) return 'replaced_commit'
+  if (dirty()) return 'dirty_checkout'
+  const folder = mkdtempSync(join(scratch,'index-'))
+  try {
+    const fresh = {GIT_INDEX_FILE:join(folder,'index')}
+    git(cwd,['read-tree',head],fresh)
+    return dirty(fresh) ? 'dirty_checkout' : null
+  } finally {
+    rmSync(folder,{recursive:true,force:true})
+  }
 }
 
 async function verifyRules({rules,run,timeoutMs=600_000}) {
@@ -74,6 +87,12 @@ async function runProbe(id, {shrink,...probe}, folder) {
   }
 }
 
+const brief = item => typeof item?.detail==='string' ? {...item,detail:clip(item.detail)} : item
+const briefed = item => ({...brief(item),...Object.fromEntries(['failures','gaps','problems']
+  .filter(field => Array.isArray(item[field])).map(field => [field,item[field].map(brief)]))})
+const storable = result => result.reports ? {...briefed(result),
+  reports:Object.fromEntries(Object.entries(result.reports).map(([phase,report]) => [phase,briefed(report)]))} : briefed(result)
+
 async function execute(id, handler, fingerprint, binding, evidence) {
   const started = performance.now(), results = []
   const folder = mkdtempSync(join(evidence,`qa-${id}-${fingerprint.slice(0,16)}-`))
@@ -81,8 +100,8 @@ async function execute(id, handler, fingerprint, binding, evidence) {
   const worst = ['request-changes','blocked'].map(verdict => results.find(result => result.verdict===verdict)).find(Boolean)
   const outcome = {verdict:worst?.verdict ?? 'green',reason:worst && clip(worst.reason ?? worst.gaps?.[0]?.reason ?? 'failed'),
     executed:results.reduce((sum,result) => sum+executedBy(result),0),runMs:Math.round(performance.now()-started)}
-  const body = JSON.stringify({check:id,fingerprint,...binding,command:handler.command,tools:handler.tools,...outcome,results},
-    (key,value) => key==='detail' && value!==undefined ? clip(value) : value,2)+'\n'
+  const body = JSON.stringify({check:id,fingerprint,...binding,command:handler.command,tools:handler.tools,...outcome,
+    results:results.map(storable)},null,2)+'\n'
   let artifact = null
   try {
     writeFileSync(join(folder,'result.json'),body,{flag:'wx',mode:0o600,flush:true})
@@ -138,14 +157,15 @@ function judge(plan, ids, outcomes, session) {
 
 export async function runQa({record:shadow,cwd,handlers,evidence,session=null}) {
   const plan = structuredClone(shadow), delivery = structuredClone(session)
-  const root = realpathSync(git(cwd,'rev-parse','--show-toplevel')), folder = realpathSync(evidence)
-  check(!(folder+sep).startsWith(root+sep),'evidence_inside_checkout')
+  const root = realpathSync(git(cwd,['rev-parse','--show-toplevel'])), folder = realpathSync(evidence)
+  check(inside(realpathSync(cwd),root),'wrong_worktree')
+  check(!inside(folder,root),'evidence_inside_checkout')
   const verified = replay(plan,root)
   const {base,head,phase,explicitQa,existing,inputs,environment,policy,selection} = plan
   const ids = [...new Set([...existing,...selection.extra])]
   validate(ids,handlers,delivery)
   const holds = [...verified.changed.map(field => 'record_changed:'+field),verified.sameEnvironment ? null : 'environment_changed',
-    checkoutProblem(root,head)].filter(Boolean)
+    checkoutProblem(root,plan,folder)].filter(Boolean)
   const binding = {base,head,inputs:inputs.sha256,environment,policy,runner}
   const runnable = holds.length===0, outcomes = []
   for (const id of ids) {
@@ -155,7 +175,7 @@ export async function runQa({record:shadow,cwd,handlers,evidence,session=null}) 
       outcomes.push({id,verdict:'blocked',reason:'not_executed_here',executed:0,artifact:null})
   }
   if (runnable) {
-    if (checkoutProblem(root,head)) holds.push('checkout_changed')
+    if (checkoutProblem(root,plan,folder)) holds.push('checkout_changed')
     if (selection.blocked) holds.push('selection_blocked')
     if (phase==='fast') holds.push(...select({base,head,required:existing,explicitQa},root).selection.extra
       .filter(id => !ids.includes(id)).map(id => 'deferred_to_final:'+id))
@@ -167,7 +187,7 @@ export async function runQa({record:shadow,cwd,handlers,evidence,session=null}) 
   const count = wanted => outcomes.filter(outcome => outcome.verdict===wanted).length
   const reported = judged.reported
   const report = {
-    scope:'additional-local-checks',authoritative:false,verdict,reasons:[...holds,...judged.reasons],
+    scope:'additional-local-checks',authoritative:false,verdict,reasons:[...new Set([...holds,...judged.reasons])],
     binding:{record:plan.id,phase,fingerprint:digest(JSON.stringify(binding)),...binding},
     counts:{required:ids.length,started:outcomes.filter(outcome => outcome.shared===false).length,
       shared:outcomes.filter(outcome => outcome.shared).length,passed:count('green'),failed:count('request-changes'),

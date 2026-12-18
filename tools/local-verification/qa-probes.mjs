@@ -290,17 +290,19 @@ export async function verifyMutation({ intended, source, create, digest, mutate,
   const requireDigest = async (target, expected, reason) => {
     if (await digestOf(target) !== expected) throw blocked(reason)
   }
+  const requireSource = () => requireDigest(source, origin, 'source_changed')
   const problems = []
   let origin, workspace
   const result = await settle(intended, async reports => {
     origin = await digestOf(source)
     const copy = await invoke(create, source)
     if (copy === undefined || copy === source) throw blocked('not_isolated')
-    workspace = { copy }
+    workspace = { copy, mutated: false }
     await requireDigest(copy, origin, 'copy_mismatch')
     await controlCycle(intended, reports, async phase => {
       let expected = origin
       if (phase === 'defect') {
+        workspace.mutated = true
         await invoke(mutate, copy)
         expected = await digestOf(copy)
         if (expected === origin) throw blocked('mutation_not_applied')
@@ -308,10 +310,13 @@ export async function verifyMutation({ intended, source, create, digest, mutate,
       if (phase === 'pristine') {
         await invoke(restore, copy)
         await requireDigest(copy, origin, 'restore_mismatch')
+        workspace.mutated = false
       }
-      const report = reportOf(await invoke(run, copy), rules)
+      await requireSource()
+      const raw = await invoke(run, copy)
       await requireDigest(copy, expected, 'run_changed_source')
-      return report
+      await requireSource()
+      return reportOf(raw, rules)
     })
   })
   const attempt = async (reason, action) => {
@@ -321,8 +326,9 @@ export async function verifyMutation({ intended, source, create, digest, mutate,
       problems.push({ reason, detail: detail(error) ?? error.message })
     }
   }
+  if (workspace?.mutated) await attempt('restore_failed', () => invoke(restore, workspace.copy))
   if (workspace) await attempt('dispose_failed', () => invoke(dispose, workspace.copy))
-  if (origin) await attempt('source_changed', () => requireDigest(source, origin, 'source_changed'))
+  if (origin) await attempt('source_changed', requireSource)
   if (problems.length && result.verdict === 'green') Object.assign(result, { verdict: 'blocked', reason: problems[0].reason })
   return { ...result, problems }
 }

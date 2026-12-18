@@ -18,6 +18,8 @@ const product = /^(?:app|design|docs|evidence|experiments|mobile|native|server-r
 const inlineTest = /\bmod tests\b|#\[(?:\w+::)?test\b/
 const image = /^(?:app|design|experiments|mobile)\/.*\.(?:png|jpe?g|svg|webp|gif|ico)$/i
 const source = /\.(?:rs|[cm]?[jt]sx?|kts?|java|swift|py)$/
+const rigid = /\.(?:py|ya?ml|lean)$/i
+const reflowed = /\.(?:rs|[cm]?[jt]sx?|kts?|java|swift|html|xml|css|jsonl?)$/i
 const families = [['rs'],['ts','tsx','js','jsx','mjs','cjs','mts','cts'],['kt','kts','java'],['swift'],['py']]
 const screen = /\.(?:tsx|html)$|(?:^|\/)strings\.xml$|(?:^|\/)(?:ui|ui_components|components|views?|screens?|designsystem|gallery|i18n|agentflowfeatures|agentflowdesignsystem)\/|\/desk-gpui\/src\//i
 
@@ -64,9 +66,20 @@ function callee(text, end) {
   return ''
 }
 
+function closesTag(text, at) {
+  let depth = 0
+  for (let i=at-1;i>=Math.max(0,at-2000);i--) {
+    if (text[i]==='}') depth++
+    else if (text[i]==='{' && depth--===0) return false
+    else if (!depth && text[i]==='>') return false
+    else if (!depth && text[i]==='<') return i===at-1 || /[/A-Za-z]/.test(text[i+1])
+  }
+  return false
+}
+
 function rendered(path, found, at, text) {
   if (found.startsWith('className')) return true
-  if (found.startsWith('>')) return markup.test(path) && !/\w\(/.test(found)
+  if (found.startsWith('>')) return markup.test(path) && !/\w\(|\/[/*]/.test(found) && closesTag(text,at)
   const before = text.slice(Math.max(0,at-80),at)
   if (markup.test(path) && attribute.test(before)) return true
   const name = callee(text,at)
@@ -167,9 +180,12 @@ function same(removed, added, view) {
 
 function shown(path, hunk, sign) {
   const rows = side(hunk,sign)
-  const lines = mask(path,rows.map(row => row.text).join('\n')).split('\n').map(line => line.trim())
+  const lines = mask(path,rows.map(row => row.text).join('\n')).split('\n').map(line => reflowed.test(path) ? line.trim() : line)
   return {lines,changed:lines.filter((_,index) => rows[index]?.sign===sign)}
 }
+
+const reindented = (path, {removed,added}) => rigid.test(path) &&
+  same(removed,added,line => line.trim()) && !same(removed,added,line => line.trimEnd())
 
 function displayOnly(path, {hunks,removed}) {
   return screen.test(path) && removed.length>0 && hunks.every(hunk => {
@@ -214,7 +230,7 @@ const spelled = name => name.replace(/([a-z0-9])([A-Z])/g,'$1 $2').replace(/[_$]
 const tokens = path => new RegExp([
   /\/\*.*?(?:\*\/|$)/, /(?<!\S)\/\/.*/, /^\s*\*(?:\s.*|\/|$)/, ...(/\.(?:py|sh|ya?ml)$/i.test(path) ? [/(?<!\S)#.*/] : []),
   /"(?:[^"\\]|\\.)*"/, /\x60[^\x60]*\x60/, /\.rs$/i.test(path) ? /'(?:[^'\\]|\\.)'/ : /'(?:[^'\\]|\\.)*'/,
-  /[\w$]+(?:(?:::|\??\.)[\w$]+|\[[^\]]{0,80}\])*/
+  ...(/\.ya?ml$/i.test(path) ? [/[\w.-]+(?:\/[\w.-]+)+/] : []), /[\w$]+(?:(?:::|\??\.)[\w$]+|\[[^\]]{0,80}\])*/
 ].map(({source}) => source).join('|'),'g')
 
 function borrowed(text) {
@@ -223,12 +239,71 @@ function borrowed(text) {
     .flatMap(({groups}) => groups.names.match(/[\w$]+/g) ?? []).filter(name => !unnamed.has(name))
 }
 
+const spoken = (path, line) => !markup.test(path) ? line : sentence.test(line) ? '' : line.replace(textual,(found,at,whole) => closesTag(whole,at) ? '><' : found)
+const quoted = /^["'\x60]/
+const referred = (path, names, text, {0:found,index}) => quoted.test(found)
+  ? found.length<400 && !/\s/.test(found) && dataPath.test(found.slice(1,-1)) && !rendered(path,found,index,text)
+  : /^[\w.-]+\//.test(found) ? dataPath.test(found) : /^[\w$]/.test(found) && (names.has(/^[\w$]+/.exec(found)[0]) || dataName.test(spelled(found)))
+
 function expectations(path, line, names) {
-  if (markup.test(path) && sentence.test(line)) return []
-  const text = markup.test(path) ? line.replace(textual,'><') : line
-  return [...text.matchAll(tokens(path))].filter(({0:found,index}) => /^["'\x60]/.test(found)
-    ? found.length<400 && !/\s/.test(found) && dataPath.test(found.slice(1,-1)) && !rendered(path,found,index,text)
-    : /^[\w$]/.test(found) && (names.has(/^[\w$]+/.exec(found)[0]) || dataName.test(spelled(found)))).map(([found]) => found)
+  const text = spoken(path,line)
+  return [...text.matchAll(tokens(path))].filter(match => referred(path,names,text,match)).map(([found]) => found)
+}
+
+const generic = /<[\w$.:&' ,<>[\]|]{1,200}>(?=\s*=[^=>])/g
+const joined = ({path,key,lead}) => (key || lead ? path+'/'+(key || lead) : path).slice(-400)
+const frame = path => ({path,key:'',lead:'',last:'',line:-1,pending:false})
+
+function receivers(path, lines, names) {
+  const found = [], parents = [], frames = [frame('')]
+  const pattern = new RegExp(tokens(path).source+'|::|[-=]>|[=!<>]=+|[:=,;()[\\]{}]','g')
+  const arrows = /\.(?:kts?|java)$/.test(path) ? /^(?:=|=>|->|:)$/ : /^(?:=|=>|:)$/
+  for (const [line,raw] of lines.entries()) {
+    const text = spoken(path,raw).replace(generic,'')
+    if (!text.trim()) continue
+    let here = frames.at(-1), previous = ''
+    if (!here.pending) here.key = ''
+    here.last = ''
+    const indent = text.search(/\S/)
+    if (rigid.test(path) && frames.length===1) {
+      while (parents.length && parents.at(-1).indent>=indent) parents.pop()
+      here.path = parents.at(-1)?.path ?? ''
+    }
+    for (const match of text.matchAll(pattern)) {
+      const [token] = match
+      if (/^(?:\/[*/]|#|\s*\*)/.test(token)) continue
+      if (/^[([{]$/.test(token)) {
+        here.pending = false
+        frames.push(frame(joined(here)))
+      } else if (/^[)\]}]$/.test(token)) {
+        const {last} = frames.pop()
+        if (!frames.length) frames.push(frame(''))
+        if (token===']') frames.at(-1).last ||= last
+      } else if (/^[,;]$/.test(token)) Object.assign(here,{key:'',last:'',pending:false})
+      else if (arrows.test(token)) {
+        if (here.last && (previous!==')' || token==='=>') && (!here.key || here.line!==line)) Object.assign(here,{key:here.last,line})
+        here.pending = here.key!==''
+      } else if (quoted.test(token) || /^[\w$.-]/.test(token)) {
+        if (referred(path,names,text,match)) found.push([joined(here),token])
+        if (quoted.test(token) && !/[\s가-힣]/.test(token)) here.lead = token
+        Object.assign(here,{last:token,pending:false})
+      }
+      here = frames.at(-1)
+      previous = token
+    }
+    if (rigid.test(path) && frames.length===1 && here.pending) parents.push({indent,path:joined(here)})
+  }
+  return found
+}
+
+function rebound(path, hunks, names) {
+  const counts = new Map()
+  for (const hunk of hunks) for (const [sign,step] of [['+',1],['-',-1]])
+    for (const [place,found] of receivers(path,side(hunk,sign).map(({text}) => text),names)) if (place) {
+      const pair = place+'\0'+found
+      counts.set(pair,(counts.get(pair) ?? 0)+step)
+    }
+  return [...counts.values()].some(count => count<0)
 }
 
 function rewired(path, {hunks}) {
@@ -239,11 +314,11 @@ function rewired(path, {hunks}) {
   for (const {rows} of hunks) for (let at=0;at<rows.length;at++) {
     const block = {'-':[],'+':[]}
     const start = at
-    for (;at<rows.length && rows[at].sign!==' ';at++) block[rows[at].sign].push(...expectations(path,rows[at].text,names))
+    for (;at<rows.length && rows[at].sign!==' ';at++) for (const found of expectations(path,rows[at].text,names)) block[rows[at].sign].push(found)
     if (rows.slice(start,at).some(({sign}) => sign==='-') && block['-'].join('\n')!==block['+'].join('\n')) replaced = true
-    for (const sign of '-+') total[sign].push(...block[sign])
+    for (const sign of '-+') for (const found of block[sign]) total[sign].push(found)
   }
-  return replaced && total['-'].join('\n')!==total['+'].join('\n')
+  return (replaced && total['-'].join('\n')!==total['+'].join('\n')) || rebound(path,hunks,names)
 }
 
 const shells = /^(?:sh|bash|zsh|fish|shell|console|terminal|(?:shell|sh)-?session|powershell|pwsh|ps1|bat|batch|cmd|dockerfile|make|makefile)$/
@@ -285,13 +360,33 @@ function directive({hunks}) {
   return {found,unsure:unsure && !found}
 }
 
+const bounds = {lines:25000,characters:2*1024*1024,allLines:200000,allCharacters:8*1024*1024}
+
+function lineCount(text, most) {
+  let count = 1
+  for (let at=text.indexOf('\n'); at>=0 && count<=most; at=text.indexOf('\n',at+1)) count++
+  return count
+}
+
+function excessive(changes) {
+  let lines = 0, characters = 0
+  return changes.some(change => {
+    const patch = typeof change?.patch==='string' ? change.patch : ''
+    characters += patch.length
+    if (characters<=bounds.allCharacters) lines += lineCount(patch,bounds.allLines)
+    return characters>bounds.allCharacters || lines>bounds.allLines
+  })
+}
+
 function unresolved({path,oldPath,status,patch,context,limits}) {
   const named = name => typeof name==='string' && /^(?!\/)[^\0-\x1f\x7f\ufffd\\]+$/.test(name) &&
     name.split('/').every(part => part && part!=='.' && part!=='..')
   if (!named(path) || (oldPath!=null && !named(oldPath))) return 'invalid-path'
   if (!/^(?:[AMD]|[RC]\d{0,3}|added|modified|deleted|renamed|copied)$/.test(status)) return 'unresolved-status'
   if (/^[RC]|^renamed|^copied/.test(status) && !oldPath) return 'missing-old-path'
+  if (Array.isArray(limits) && limits.includes('oversized-patch')) return 'oversized-patch'
   if (typeof patch!=='string' || !patch) return 'missing-patch'
+  if (patch.length>bounds.characters || lineCount(patch,bounds.lines)>bounds.lines) return 'oversized-patch'
   if (context!=null && typeof context!=='string') return 'invalid-context'
   if (limits!=null && !(Array.isArray(limits) && limits.every(name => /^[a-z-]{1,40}$/.test(name)))) return 'invalid-limits'
 }
@@ -325,7 +420,7 @@ function assess(change) {
   if (kinds.has('guard') || around.tests || inlineTest.test(around.text) || rewired(path,edit)) signals.push('guard')
   if (/^design\/model\//.test(path) || /^design\/model\//.test(oldPath ?? '')) signals.push('ordering')
   if (paths.every(name => /\.css$/i.test(name)) || (!oldPath && displayOnly(path,edit))) return {signals,hold}
-  if ((same(edit.removed,edit.added,unguarded) && !same(edit.removed,edit.added,squash)) || reargued(path,edit)) signals.push('condition')
+  if ((same(edit.removed,edit.added,unguarded) && !same(edit.removed,edit.added,squash)) || reindented(path,edit) || reargued(path,edit)) signals.push('condition')
   const prose = paths.every(name => /\.md$/i.test(name))
   const code = prose ? edit.removed.concat(edit.added).join('\n') : around.text.replace(/[가-힣]+/g,' ')
   const raw = [code,context ?? ''].join('\n')
@@ -349,9 +444,15 @@ export function planQa({changes,required=[],explicitQa=false,phase='final'}) {
     chosen.add('focused')
     reasons.push('explicit-qa')
   }
+  const listed = Array.isArray(changes) ? changes : []
+  const flooded = excessive(listed)
   if (!Array.isArray(changes)) hold('missing-changes')
   else if (!changes.length && !explicitQa) hold('no-changes')
-  for (const [index,change] of (Array.isArray(changes) ? changes : []).entries()) {
+  if (flooded) {
+    chosen.add('focused')
+    hold('oversized-changes')
+  }
+  for (const [index,change] of (flooded ? [] : listed).entries()) {
     const {signals,hold:reason,limits=[]} = assess(change)
     const label = reason==='invalid-path' ? index : change?.path
     if (reason) hold(reason+':'+label)
@@ -369,20 +470,34 @@ export function planQa({changes,required=[],explicitQa=false,phase='final'}) {
 }
 
 const canonical = /^[0-9a-f]{40}$/
-const most = {each:8,symbols:32,references:24,files:40}
+const most = {each:8,symbols:32,references:24,files:40,found:20000,read:400000}
+const buffers = {changes:32*1024*1024,references:8*1024*1024,contents:32*1024*1024}
+
+function within(read) {
+  try { return read() }
+  catch(error) {
+    if (error.code==='ENOBUFS') return undefined
+    throw error
+  }
+}
 
 function contents(git, names) {
   const found = new Map()
   if (!names.length) return found
-  const output = git(['cat-file','--batch'],{input:Buffer.from(names.join('\n')+'\n'),encoding:'buffer'})
+  const output = within(() => git(['cat-file','--batch'],{input:Buffer.from(names.join('\n')+'\n'),encoding:'buffer',maxBuffer:buffers.contents}))
+  if (!output) return found
+  let left = most.read
   let at = 0
   for (const name of names) {
     const end = output.indexOf(10,at)
     const size = / blob (\d+)$/.exec(output.toString('utf8',at,end))?.[1]
     at = end+1
     if (size===undefined) continue
-    found.set(name,output.toString('utf8',at,at+Number(size)))
+    const text = output.toString('utf8',at,at+Number(size))
     at += Number(size)+1
+    left -= lineCount(text,most.read)
+    if (left<0) break
+    found.set(name,text)
   }
   return found
 }
@@ -391,8 +506,9 @@ function references(git, head, targets) {
   const symbols = [...new Set(targets.flatMap(target => target.symbols))]
   if (!symbols.length) return []
   const places = [...new Set(targets.flatMap(({top,family}) => family.map(type => `:(top,glob)${top}/**/*.${type}`)))]
-  const output = git(['grep','-z','-n','-a','-E','-w','--full-name','--no-column','--no-color','--no-recurse-submodules',
-    '-e','('+symbols.map(name => name.replaceAll('$','\\$')).join('|')+')',head,'--',...places,...['test','tests','androidTest','e2e','__tests__'].map(name => `:(exclude,top,glob)**/${name}/**`)],{quiet:true})
+  const output = within(() => git(['grep','-z','-n','-a','-E','-w','--full-name','--no-column','--no-color','--no-recurse-submodules',
+    '-e','('+symbols.map(name => name.replaceAll('$','\\$')).join('|')+')',head,'--',...places,...['test','tests','androidTest','e2e','__tests__'].map(name => `:(exclude,top,glob)**/${name}/**`)],{quiet:true,maxBuffer:buffers.references}))
+  if (output===undefined || lineCount(output,most.found)>most.found) return undefined
   return output.split('\n').flatMap(record => {
     const [place,line,quoted] = record.split('\0')
     const path = place.slice(head.length+1)
@@ -402,6 +518,7 @@ function references(git, head, targets) {
 }
 
 function trace(git, head, changes) {
+  if (excessive(changes)) return
   const targets = []
   let left = most.symbols
   for (const change of changes) {
@@ -416,7 +533,9 @@ function trace(git, head, changes) {
       ...(around.unresolved || named.length<around.symbols.length ? ['symbols-unresolved'] : []),
       ...(symbols.length<named.length ? ['callers-limited'] : [])])})
   }
-  const found = references(git,head,targets)
+  const listed = references(git,head,targets)
+  const found = listed ?? []
+  if (!listed) for (const {symbols,limits} of targets) if (symbols.length) limits.add('callers-limited')
   for (const target of targets) target.callers = target.symbols.flatMap(symbol => {
     const related = found.filter(({path,terms}) => terms.has(symbol) && path.startsWith(target.top+'/') && target.family.includes(path.split('.').at(-1)))
     const uses = related.filter(({name,text}) => name!==symbol && !/^\s*(?:(?:pub )?use|import|from|export \{|\/\/|\/?\*|#)/.test(text))
@@ -443,10 +562,10 @@ function trace(git, head, changes) {
 export function gitChanges(base, head, cwd) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')))
   Object.assign(env,{GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_NO_LAZY_FETCH:'1',LC_ALL:'C'})
-  const git = (args, {quiet=false,encoding='utf8',input}={}) => {
+  const git = (args, {quiet=false,encoding='utf8',input,maxBuffer=buffers.changes}={}) => {
     try {
       return execFileSync('git',['--no-replace-objects','--no-optional-locks',...args],
-        {cwd,env,encoding,input,timeout:90000,maxBuffer:256*1024*1024,stdio:['pipe','pipe','pipe']})
+        {cwd,env,encoding,input,timeout:90000,maxBuffer,stdio:['pipe','pipe','pipe']})
     } catch(error) {
       if (quiet && error.status===1 && !error.stderr.length) return ''
       throw error
@@ -454,8 +573,10 @@ export function gitChanges(base, head, cwd) {
   }
   const commit = ref => canonical.test(ref) ? ref : git(['rev-parse','--verify','--end-of-options',ref+'^{commit}']).trim()
   const range = [commit(base),commit(head)]
-  const output = git(['diff-tree','-r','--raw','-z','-p','--unified=1000','--find-renames=50%','--ignore-submodules=none',
+  const compare = (...shape) => git(['diff-tree','-r','--raw','-z',...shape,'--find-renames=50%','--ignore-submodules=none',
     ...range.map(id => id+'^{commit}'),'--'])
+  const complete = within(() => compare('-p','--unified=1000'))
+  const output = complete ?? compare()
   const changes = []
   let at = 0
   const field = () => {
@@ -470,6 +591,7 @@ export function gitChanges(base, head, cwd) {
     const oldPath = /^[RC]/.test(status) ? field() : undefined
     changes.push({path:field(),oldPath,status})
   }
+  if (complete===undefined) return changes.map(change => ({...change,limits:['oversized-patch']}))
   const patches = ('\n'+output.slice(at+1)).split('\ndiff --git ').slice(1).map(text => 'diff --git '+text)
   for (const change of changes) change.patch = patches.splice(0,change.status==='T' ? 2 : 1).join('\n')
   if (patches.length || changes.some(change => !change.patch)) throw new Error('incomplete_patch')

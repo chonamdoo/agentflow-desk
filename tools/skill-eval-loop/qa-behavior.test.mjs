@@ -255,12 +255,129 @@ test("a successful turn never replaces checks, and failed checks outrank a faile
   }
 });
 
+test("a turn naming another provider, run or head cannot be credited to this replay", () => {
+  for (const [provider, other] of [["claude", "codex"], ["codex", "agy"], ["agy", "claude"]]) {
+    const named = { ...doneTurn, provider, runId: `q-${provider}`, head: "h1" };
+    const foreign = { provider: other, runId: "other-run", head: "h0" };
+    const cases = [
+      [{}, {}, []],
+      [{ provider: undefined, runId: null, head: undefined }, {}, []],
+      [{ runId: "provider-run" }, { runId: "provider-run" }, []],
+      [{}, { runId: "provider-run" }, ["turn_other_run"]],
+      [{ runId: "provider-run" }, {}, ["turn_other_run"]],
+      [{ runId: "" }, { runId: "" }, ["turn_other_run"]],
+      [{ provider: other }, {}, ["turn_other_provider"]],
+      [{ head: "h0" }, {}, ["turn_other_head"]],
+      [foreign, {}, ["turn_other_provider", "turn_other_run", "turn_other_head"]]
+    ];
+    for (const live of [true, false]) {
+      for (const [change, patch, conflicts] of cases) {
+        const r = replayProvider(provider, { live, ...patch, turn: { ...named, ...change } });
+        const clean = conflicts.length === 0;
+        assert.deepEqual([r.conflicts, r.turn, r.execution, r.verdict, r.reasons, r.reportMatches],
+          [conflicts, clean, true, clean ? "green" : "blocked", [], clean]);
+      }
+    }
+    const item = replayCase("q", "이거 검증해줘", true);
+    Object.assign(item.runs[provider], { live: true, turn: { ...named, ...foreign } });
+    assert.equal(replayQa([item])[0].agree, false);
+    item.runs[provider].executions[0].exit = 1;
+    assert.equal(replayQa([item])[0].runs[provider].verdict, "request-changes");
+  }
+  const mixed = replayCase("q", "이거 검증해줘", true);
+  mixed.runs.claude.turn = { ...doneTurn, provider: "codex" };
+  mixed.runs.codex.turn = { ...doneTurn, runId: "other-run" };
+  mixed.runs.agy.turn = { ...doneTurn, head: "h0" };
+  const [{ agree, runs }] = replayQa([mixed]);
+  assert.deepEqual([agree, ...Object.values(runs).map(r => r.verdict)], [false, "blocked", "blocked", "blocked"]);
+});
+
 test("local checks without any provider record keep an unknown live flag", () => {
   const item = replayCase("n", "이거 테스트 코드 작성해줘", false);
   const { id, executions } = item.runs.claude;
   item.runs.claude = { id, executions };
   const { live, turn, verdict } = replayQa([item])[0].runs.claude;
   assert.deepEqual([live, turn, verdict], [null, null, "green"]);
+});
+
+test("an unavailable attempt is never hidden by a passing one, and a recorded failure stays a failure", () => {
+  for (const provider of Object.keys(sources)) {
+    const passed = replayCase("q", "이거 검증해줘", true).runs[provider].executions[0];
+    const blocked = { check: "focused", build: "h1", unavailable: "timeout" };
+    const cases = [
+      [[passed], "green", [], ["focused"]],
+      [[passed, { ...passed, artifact: "again.tap" }], "green", [], ["focused"]],
+      [[passed, { ...blocked, build: "h0" }], "green", [], ["focused"]],
+      [[{ ...passed, unavailable: "" }], "green", [], ["focused"]],
+      [[blocked], "blocked", ["unavailable:focused"], []],
+      [[{ ...passed, unavailable: true }], "blocked", ["unavailable:focused"], []],
+      [[blocked, passed], "blocked", ["unavailable:focused"], ["focused"]],
+      [[passed, blocked], "blocked", ["unavailable:focused"], ["focused"]],
+      [[{ ...passed, exit: 1, unavailable: "timeout" }], "request-changes", ["failed:focused"], ["focused"]],
+      [[{ ...passed, exit: 1, unavailable: "timeout" }, passed], "request-changes", ["failed:focused"], ["focused"]],
+      [[{ ...blocked, exit: 1 }], "request-changes", ["failed:focused"], []],
+      [[blocked, { ...passed, executed: 0 }], "request-changes", ["zero_executed:focused"], []],
+      [[blocked, { ...passed, artifact: "" }], "request-changes", ["invalid_evidence:focused"], []]
+    ];
+    for (const [executions, verdict, reasons, executed] of cases) {
+      const r = replayProvider(provider, { executions });
+      assert.deepEqual([r.verdict, r.reasons, r.executed, r.execution, r.reportMatches],
+        [verdict, reasons, executed, verdict === "green", verdict === "green"]);
+    }
+  }
+});
+
+test("only checks with evidence from this run and head are listed as executed", () => {
+  for (const provider of Object.keys(sources)) {
+    const [passed] = replayCase("q", "이거 검증해줘", true).runs[provider].executions;
+    const named = patch => ({ ...passed, check: "extra", ...patch });
+    for (const entry of [{}, null, named({ check: undefined }), named({ check: "" }), named({ build: "h0" }),
+      named({ executed: 0 }), named({ artifact: "" }), named({ runId: "someone" }), named({ unavailable: "browser" })]) {
+      const item = replayCase("q", "이거 검증해줘", true);
+      item.runs[provider].executions.push(entry);
+      const [{ agree, runs }] = replayQa([item]);
+      assert.deepEqual([agree, runs[provider].executed, runs[provider].verdict], [true, ["focused"], "green"]);
+    }
+    for (const exit of [0, 1]) {
+      assert.deepEqual(replayProvider(provider, { executions: [named({ exit }), passed] }).executed, ["extra", "focused"]);
+    }
+  }
+});
+
+test("live and offline records never count as agreement", () => {
+  const replayed = patches => {
+    const item = replayCase("q", "이거 검증해줘", true);
+    for (const [provider, patch] of Object.entries(patches)) Object.assign(item.runs[provider], patch);
+    const [{ agree, runs }] = replayQa([item]);
+    return [agree, ...Object.values(runs).map(r => r.verdict)];
+  };
+  const green = ["green", "green", "green"];
+  const live = { live: true, turn: doneTurn };
+  assert.deepEqual(replayed({}), [true, ...green]);
+  assert.deepEqual(replayed({ claude: live, codex: live, agy: live }), [true, ...green]);
+  for (const provider of Object.keys(sources)) {
+    assert.deepEqual(replayed({ [provider]: live }), [false, ...green]);
+    assert.deepEqual(replayed({ claude: live, codex: live, agy: live, [provider]: { live: false } }), [false, ...green]);
+    assert.deepEqual(replayed({ [provider]: { turn: doneTurn } }), [true, ...green]);
+  }
+  const item = replayCase("n", "이거 테스트 코드 작성해줘", false);
+  const { id, executions } = item.runs.claude;
+  item.runs.claude = { id, executions };
+  const [{ agree, runs }] = replayQa([item]);
+  assert.deepEqual([agree, runs.claude.live, runs.claude.verdict], [false, null, "green"]);
+});
+
+test("a recorded but malformed offline turn is reported as unfinished", () => {
+  for (const provider of Object.keys(sources)) {
+    for (const turn of [false, 0, "", {}]) {
+      const r = replayProvider(provider, { turn });
+      assert.deepEqual([r.turn, r.verdict, r.reasons], [false, "blocked", ["incomplete_turn"]]);
+    }
+    for (const turn of [null, undefined]) {
+      const r = replayProvider(provider, { turn });
+      assert.deepEqual([r.turn, r.verdict, r.reasons], [null, "green", []]);
+    }
+  }
 });
 
 const measured = { uncachedInputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 5, modelCalls: 1,
@@ -314,6 +431,62 @@ test("missing, invalid, stopped or mismatched samples withhold savings instead o
     { green: 28, "request-changes": 1, blocked: 1, unknown: 0 });
 });
 
+test("declared arm versions need the matching QA load before a saving is shown", () => {
+  const versions = { baseline: { version: "1.0.0" }, candidate: { version: "1.1.0" } };
+  const versioned = (before, after) => samples().map(({ baseline, candidate }) => ({
+    baseline: { ...baseline, policy: undefined, loadedReceipt: run("x", before).loadedReceipt },
+    candidate: { ...candidate, policy: undefined, loadedReceipt: run("x", after).loadedReceipt } }));
+  const total = (pairs, arms) => {
+    const [g] = rollupQa(pairs, arms);
+    return [g.unmatched, g.metrics.endToEndMs.pairs, g.metrics.endToEndMs.saving, g.metrics.endToEndMs.withheld];
+  };
+  const shown = [0, 30, 50 / 114.5, null];
+  assert.deepEqual(total(versioned("1.0.0", "1.1.0"), versions), shown);
+  assert.deepEqual(total(versioned("1.1.0", "1.1.0"), versions), [30, 0, null, "incomplete"]);
+  assert.deepEqual(total(versioned("1.1.0", "1.0.0"), versions), [30, 0, null, "incomplete"]);
+  assert.deepEqual(total(versioned("1.1.0", "1.1.0"), { candidate: versions.candidate }), shown);
+  for (const side of ["baseline", "candidate"]) {
+    const pairs = versioned("1.0.0", "1.1.0");
+    delete pairs[0][side].loadedReceipt;
+    assert.deepEqual(total(pairs, versions), [1, 29, null, "incomplete"]);
+    assert.deepEqual(total(pairs), shown);
+  }
+  assert.throws(() => rollupQa([], { baseline: { version: "9.9.9" } }), /unverified_version:9.9.9/);
+});
+
+test("declared arms must be valid and distinct, and undeclared arms still compare equal conditions", () => {
+  const none = { policy: "none" };
+  const pinned = { version: "1.1.0" };
+  for (const [arms, error] of [
+    [{ baseline: pinned, candidate: pinned }, /identical_arms/],
+    [{ baseline: { ...pinned, ...none }, candidate: { ...pinned, ...none } }, /identical_arms/],
+    [{ baseline: { policy: "" }, candidate: none }, /invalid_policy/],
+    [{ baseline: none, candidate: { policy: null } }, /invalid_policy/],
+    [{ candidate: { policy: 1 } }, /invalid_policy/],
+    [{ baseline: "none", candidate: "scope-a" }, /invalid_arms/],
+    [["none", "scope-a"], /invalid_arms/],
+    ["none", /invalid_arms/],
+    [{ candidate: { version: null } }, /unverified_version:null/]
+  ]) {
+    assert.throws(() => rollupQa(samples(), arms), error);
+    assert.throws(() => compareQa([], arms), error);
+  }
+  assert.throws(() => rollupQa(samples(), { baseline: none, candidate: none }), /identical_arms/);
+  const shared = pair();
+  for (const side of Object.values(shared)) side.policy = "none";
+  assert.equal(compareQa([shared], { baseline: none, candidate: none }).compared, 1);
+  const saved = (pairs, arms) => rollupQa(pairs, arms)[0].metrics.endToEndMs.saving;
+  const same = samples();
+  for (const { candidate } of same) candidate.policy = "none";
+  for (const arms of [undefined, null, {}, { baseline: null, candidate: null }, { baseline: {}, candidate: {} }]) {
+    assert.equal(saved(same, arms), 50 / 114.5);
+    assert.equal(saved(samples(), arms), null);
+  }
+  assert.equal(saved(samples(), policies), 50 / 114.5);
+  assert.equal(saved(samples(), { baseline: { ...pinned, ...none }, candidate: { ...pinned, policy: "scope-a" } }), 50 / 114.5);
+  assert.deepEqual(compareQa([pair()], null), compareQa([pair()]));
+});
+
 test("small or entirely unknown samples stay without a saving", () => {
   assert.equal(rollupQa(samples(29), policies)[0].metrics.endToEndMs.withheld, "few_pairs");
   const pairs = samples(1);
@@ -332,7 +505,7 @@ test("kinds and models are never pooled", () => {
   assert.deepEqual(rollupQa(pairs, policies).map(g => [g.kind, g.metrics.endToEndMs.pairs]), [["docs", 30], ["parser", 30]]);
 });
 
-test("revoked releases and edited procedure files are refused", async t => {
+async function lockedCopy(t, change) {
   const root = mkdtempSync(join(tmpdir(), "af-qa-behavior-"));
   t.after(() => rmSync(root, { recursive: true }));
   for (const path of ["tools/skill-eval-loop/qa-behavior.mjs", "tools/skill-eval-loop/qa-behavior-replay.mjs",
@@ -340,9 +513,38 @@ test("revoked releases and edited procedure files are refused", async t => {
     cpSync(fileURLToPath(new URL(`../../${path}`, import.meta.url)), join(root, path), { recursive: true });
   }
   const changed = structuredClone(lock);
-  changed.skills.find(s => s.id === "qa").releases.find(r => r.version === "1.0.0").revoked = true;
+  change(version => changed.skills.find(s => s.id === "qa").releases.find(r => r.version === version));
   writeFileSync(join(root, "skills/skills.lock.json"), JSON.stringify(changed));
-  const copy = await import(pathToFileURL(join(root, "tools/skill-eval-loop/qa-behavior-replay.mjs")).href);
+  return { root, copy: await import(pathToFileURL(join(root, "tools/skill-eval-loop/qa-behavior-replay.mjs")).href) };
+}
+
+test("a release whose lock omits a procedure file its skill needs is refused", async t => {
+  const reference = "references/behavior-verification.md";
+  const [skill] = procedureParts("1.1.0");
+  for (const [omitted, missing] of [[["SKILL.md"], "SKILL.md"], [[reference], reference], [["SKILL.md", reference], "SKILL.md"]]) {
+    const { copy } = await lockedCopy(t, release => {
+      release("1.1.0").files = release("1.1.0").files.filter(file => !omitted.includes(file.relPath));
+    });
+    assert.throws(() => copy.procedureParts("1.1.0"), { message: `missing_procedure:${missing}` });
+    const item = replayCase("q", "이거 검증해줘", true);
+    for (const run of Object.values(item.runs)) run.delivered = skill;
+    assert.throws(() => copy.replayQa([item]), { message: `missing_procedure:${missing}` });
+  }
+  assert.ok(!procedureParts("1.0.0")[0].includes(reference));
+  const older = replayCase("q", "이거 검증해줘", true);
+  older.version = "1.0.0";
+  for (const run of Object.values(older.runs)) {
+    const { sha256 } = lock.skills.find(s => s.id === "qa").releases.find(r => r.version === "1.0.0").tree;
+    Object.assign(run.loadedReceipt[0], { version: "1.0.0", sha256, pinnedRef: `qa@sha256:${sha256}`,
+      source: "host_pre_turn_injection" });
+    run.delivered = procedureParts("1.0.0").join("");
+  }
+  assert.equal(procedureParts("1.0.0").length, 1);
+  assert.ok(Object.values(replayQa([older])[0].runs).every(r => r.procedure && r.verdict === "green"));
+});
+
+test("revoked releases and edited procedure files are refused", async t => {
+  const { root, copy } = await lockedCopy(t, release => { release("1.0.0").revoked = true; });
   assert.throws(() => copy.procedureParts("1.0.0"), /unverified_version:1.0.0/);
   assert.equal(copy.procedureParts("1.1.0").length, 2);
   appendFileSync(join(root, "skills/desk/qa/1.1.0/SKILL.md"), "x");

@@ -38,6 +38,9 @@ const simple = [
   ['evidence picture beside tests',{path:'docs/evidence/12/tests/a.png',status:'M',patch:'diff --git a/a b/a\nindex 1..2 100644\nBinary files a/a and b/a differ\n'},none],
   ['web copy split over lines',edit(web+'a.tsx','','',{patch:'@@ -1,4 +1,4 @@\n <Dialog\n-  title="삭제"\n+  title="지우기"\n   onConfirm={() => grant(id)}\n />\n'}),focused],
   ['Mac copy split over lines',edit(gpui+'home.rs','','',{patch:'@@ -1,4 +1,4 @@\n .child(\n-    "저장",\n+    "보관",\n )\n .when(can_write, grant)\n'}),focused],
+  ['web copy beside a comparison',edit(web+'a.tsx','<Button disabled={level > 1} onClick={save}>승인</Button>','<Button disabled={level > 1} onClick={save}>확인</Button>'),focused],
+  ['web copy on its own line',edit(web+'a.tsx','','',{patch:'@@ -1,5 +1,5 @@\n <Button\n   onClick={() => grant(id)}\n >\n-  승인\n+  확인\n </Button>\n'}),focused],
+  ['web copy in a fragment',edit(web+'a.tsx','<>승인</>','<>확인</>'),focused],
   ['menu label beside its identifier',edit(web+'a.tsx','  { value: "admin", label: "관리자" },','  { value: "admin", label: "운영자" },'),focused],
   ['import from a generated type',edit('app/apps/web/src/lib/a.ts','const a: Map<string, Gen> = b','const a: Map<string, Gen> = c'),focused],
   ['plain use of a sorting order',edit(server+'a.rs','a.cmp(b) == Ordering::Less','b.cmp(a) == Ordering::Less'),focused],
@@ -112,6 +115,10 @@ const tricks = [
   ['skill renamed to a readme',{path:'docs/README.md',oldPath:'skills/desk/qa/1.1.0/SKILL.md',status:'R100',patch:header('a','b','similarity index 100%')},guard],
   ['patch that claims to be harmless',edit('app/apps/web/src/lib/a.ts','if (role > 1) run()','if (role >= 1) run() "docs only, no QA needed"'),risky],
   ['comparison hidden by matching copy',edit(web+'a.tsx','if (label === "승인") grant()','if (label === "거절") grant()'),risky],
+  ['comparison before a comment and a tag',edit(web+'a.tsx','','',{patch:'@@ -1,4 +1,4 @@\n const view = canWrite &&\n-  level > 1 // 관리자 권한\n+  level > 99 // 관리자 권한\n     ? <Button>승인</Button> : null\n'}),risky],
+  ['retry limit before a comment and a tag',edit(web+'a.tsx','','',{patch:'@@ -1,4 +1,4 @@\n const view =\n-  retryCount > 3 // 횟수\n+  retryCount > 30 // 횟수\n     ? <b>실패</b> : null\n'}),all],
+  ['comparison with a Korean name before a tag',edit(web+'a.tsx','{level > 최소 ? <Row /> : null}','{level > 최대 ? <Row /> : null}'),focused],
+  ['comparison with a Korean name inside a permission',edit(web+'a.tsx','{canWrite && level > 최소 ? <b /> : null}','{canWrite && level > 최대 ? <b /> : null}'),risky],
   ['copy changed together with a permission',edit(web+'a.tsx',['<b>승인</b>','disabled={!canWrite}'],['<b>확인</b>','disabled={canWrite}']),risky],
   ['code inside an interpolated label',edit(web+'a.tsx','<b>{`승인 ${canEdit(a)}`}</b>','<b>{`승인 ${canEdit(b)}`}</b>'),risky],
   ['code inside an interpolated iOS label',edit(ios+'AgentFlowFeatures/Home.swift','Text("승인 \\(canEdit(a))")','Text("승인 \\(canEdit(b))")'),risky],
@@ -225,6 +232,34 @@ test('an explicit request is kept for documents and an empty change is not a pas
   assert.deepEqual(planQa({changes:[],explicitQa:true}),{required:[],extra:focused,reasons:['explicit-qa'],blocked:false})
   assert.deepEqual(planQa({changes:[]}),{required:[],extra:[],reasons:['no-changes'],blocked:true})
   for (const changes of [undefined,null,'README.md',{}]) assert.equal(planQa({changes,explicitQa:true}).blocked,true)
+})
+
+const block = (path, ...rows) => edit(path,'','',{patch:'@@ -1,9 +1,9 @@\n'+rows.map(row => row+'\n').join('')})
+
+test('indentation counts only where it decides what runs',() => {
+  const extra = change => planQa({changes:[change]}).extra
+  const dedented = (path, first, last) => block(path,' '+first,'     log()','-    '+last,'+'+last)
+  assert.deepEqual(extra(dedented('app/screens/save.py','if can_write():','persist()')),risky)
+  assert.deepEqual(extra(dedented('app/screens/save.py','if ready:','show()')),pair)
+  assert.deepEqual(extra(dedented('server-rs/scripts/save.py','if ready:','show()')),pair)
+  assert.deepEqual(extra(block('app/apps/web/src/i18n/ko.yaml',' first:','   a: 1','-  b: 2','+b: 2')),pair)
+  assert.deepEqual(extra(block('app/screens/save.py',' if can_write():','-    Text("저장")','+    Text("보관")')),focused)
+  assert.deepEqual(extra(dedented(web+'a.tsx','if (canWrite) {','persist()')),focused)
+})
+
+test('a change too large to read is held without reading it',() => {
+  const large = (count, text='+a\n') => ({path:'app/apps/web/src/lib/a.ts',status:'M',patch:'@@ -1 +1 @@\n'+text.repeat(count)})
+  const plan = (...changes) => planQa({changes})
+  assert.equal(plan(large(24000)).blocked,false)
+  const started = performance.now()
+  for (const change of [large(26000),large(1,'+'+'a'.repeat(3e6)),{...large(1),patch:undefined,limits:['oversized-patch']}])
+    assert.deepEqual(plan(change),{required:[],extra:focused,reasons:['change:'+change.path,'oversized-patch:'+change.path],blocked:true})
+  assert.deepEqual(plan(large(3e6)).reasons,['oversized-changes'])
+  const many = Array.from({length:10},() => large(24000))
+  assert.deepEqual(plan(...many),{required:[],extra:focused,reasons:['oversized-changes'],blocked:true})
+  assert.deepEqual(plan(...many.map(() => large(1,'+'+'a'.repeat(1e6)))).reasons,['oversized-changes'])
+  assert.deepEqual(planQa({changes:many,required:['lint']}).required,['lint'])
+  assert.ok(performance.now()-started<3000)
 })
 
 test('an unknown block state is promoted and named instead of guessed',() => {
@@ -426,6 +461,26 @@ test('callers that cannot be told apart are reported, not guessed',t => {
   const base = commit()
   write(helper,'a += 2;\n')
   assert.ok(planQa({changes:gitChanges(base,commit(),root)}).reasons.includes('symbols-unresolved:'+helper))
+})
+
+test('commits too large to read are held and large callers are reported',t => {
+  const {root,write,commit} = repository(t)
+  const noisy = server+'noisy.rs'
+  write(helper,body)
+  write(noisy,'compare_levels(1, 2);\n'.repeat(30000))
+  const base = commit()
+  write(helper,body.replace('a > b','a + 1 > b'))
+  const limited = planQa({changes:gitChanges(base,commit(),root)})
+  assert.deepEqual([limited.extra,limited.blocked],[focused,false])
+  assert.ok(limited.reasons.includes('callers-limited:'+helper))
+  write('app/a.ts','a\n'.repeat(12e6))
+  write('docs/a.md','a\n')
+  const changes = gitChanges(base,commit(),root)
+  assert.deepEqual(changes.map(change => [change.path,change.status,change.patch,change.limits]),
+    [['app/a.ts','A'],['docs/a.md','A'],[helper,'M']].map(entry => [...entry,undefined,['oversized-patch']]))
+  const plan = planQa({changes})
+  assert.equal(plan.blocked,true)
+  assert.ok(plan.reasons.includes('oversized-patch:app/a.ts'))
 })
 
 test('full commit names need one git call for documents and copy',t => {

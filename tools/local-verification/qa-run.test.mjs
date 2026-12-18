@@ -229,6 +229,57 @@ test('a checkout that changes during the run cannot pass',async t=>{
   assert.deepEqual([report.verdict,report.reasons],['blocked',['checkout_changed']])
 })
 
+const disguised={
+  'a replaced target commit':['replaced_commit',({git,head,fixed})=>{ git('replace',head,fixed); git('reset','-q','--hard') }],
+  'a replaced base commit':['replaced_commit',({git,head,base,fixed})=>{ git('reset','-q','--hard',head); git('replace',base,fixed) }],
+  'a replaced target tree':['dirty_checkout',({git,head,fixed})=>{
+    git('replace',`${head}^{tree}`,`${fixed}^{tree}`)
+    git('reset','-q','--hard')
+  }],
+  'an edit hidden from the index':['dirty_checkout',({cwd,git})=>{
+    git('update-index','--assume-unchanged',product)
+    writeFileSync(join(cwd,product),source(guard))
+  }]
+}
+for (const [name,[reason,disguise]] of Object.entries(disguised)) test(`${name} runs nothing`,async t=>{
+  const fixture=setup(t), {cwd,evidence,base,head:fixed,git,commit,calls,run}=fixture
+  const head=commit(product,source('event.epoch === state.epoch - 9'))
+  disguise({cwd,git,base,head,fixed})
+  assert.deepEqual([git('rev-parse','HEAD'),git('status','--porcelain')],[head,''])
+  const report=await run(select({base,head},cwd))
+  assert.deepEqual([report.verdict,report.reasons[0],ran(report),calls],['blocked',reason,0,{}])
+  assert.deepEqual(readdirSync(evidence).filter(entry=>!entry.startsWith('qa-report-')),[])
+})
+
+test('a folder whose Git metadata points at another worktree is rejected',async t=>{
+  const {home,cwd,evidence,base,head,git,calls,run}=setup(t)
+  const other=join(home,'other')
+  git('worktree','add','-q','--detach',other,head)
+  const record=select({base,head},cwd)
+  git('config','core.worktree',other)
+  writeFileSync(join(cwd,product),source('false'))
+  assert.deepEqual([git('rev-parse','HEAD'),git('status','--porcelain')],[head,''])
+  await assert.rejects(run(record),/wrong_worktree/)
+  assert.deepEqual([calls,readdirSync(evidence)],[{},[]])
+})
+
+test('saved results keep structured observations and shorten only error text',async t=>{
+  const {cwd,evidence,base,head,handlers,run}=setup(t)
+  const long='x'.repeat(5000), note={text:long,writes:1}
+  const observed=probe(handlers,'pair',{subjects:{store:events=>({detail:{writes:events.length,note}})},
+    positive:{input:['a'],expected:{detail:{writes:1,note}}},negative:{input:[],expected:{detail:{writes:0,note}}}})
+  const failures=[{rule:'accept',kind:'lost_write',detail:{writes:[0,1]}},{rule:'accept',kind:'lost_write',detail:long}]
+  const changed=probe(probe(observed,'focused',{run:()=>({checks:{accept:1},failures})}),'property',{run:()=>{ throw Error(long) }})
+  const record=select({base,head},cwd), report=await run(record,{handlers:changed})
+  const saved=Object.fromEntries(report.checks.map(({id,artifact})=>[id,read(evidence,artifact).results[0]]))
+  assert.deepEqual(saved.pair.observations.map(item=>item.observed.detail),[1,0,1].map(writes=>({writes,note})))
+  assert.deepEqual(saved.focused.failures.map(item=>item.detail),[{writes:[0,1]},long.slice(0,500)])
+  assert.equal(saved.property.detail,long.slice(0,500))
+  const broken=await run(record,{handlers:probe(handlers,'pair',{subjects:{store:()=>{ throw Error(long) }}})})
+  assert.equal(read(evidence,broken.checks[1].artifact).results[0].gaps[0].detail,long.slice(0,500))
+  for (const item of [report,broken]) assert.equal(readFileSync(item.evidence.path,'utf8').includes('xxxx'),false)
+})
+
 test('existing, deferred, unresolved and empty selections stay visible and never pass',async t=>{
   const {cwd,base,head,commit,handlers,run}=setup(t)
   const existing=await run(select({base,head,required:['lint']},cwd))

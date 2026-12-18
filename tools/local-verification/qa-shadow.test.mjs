@@ -125,6 +125,58 @@ test('local feedback stays separate, writes nothing by default and reports measu
   assert.deepEqual(devCheck('no events'),{existing:[],runs:[]})
 })
 
+test('a final comparison keeps every existing check whatever the log holds',t=>{
+  const {home,evidence,base,head,accept}=setup(t)
+  const log=join(home,'dev-check.log')
+  const plan=tasks=>JSON.stringify({event:'af-dev-check-plan',tasks})
+  const ran=(task,run_s)=>JSON.stringify({event:'af-dev-check',task,exit:0,wait_s:0,run_s})
+  const final=(...lines)=>{
+    writeFileSync(log,lines.join('\n'))
+    return accept('compare',base,head,'--final','--dev-check-log',log,'--evidence',evidence)
+  }
+  for (const lines of [[],['no events'],[plan([])],[plan('broken')]]) {
+    const result=final(...lines)
+    assert.deepEqual([result.existing,result.dropped,result.timing.runs],[existingChecks,[],[]])
+    assert.deepEqual(JSON.parse(readFileSync(result.evidence.path,'utf8')).existing,existingChecks)
+  }
+  assert.deepEqual(final(plan(['web','lint']),ran('web',3)).existing,[...existingChecks,'web'])
+})
+
+test('replaced or grafted history cannot hide a change',t=>{
+  const {cwd,base,head,git,accept}=setup(t)
+  const expected=accept('compare',base,head,'--final')
+  assert.equal(expected.extra.includes('pair'),true)
+  const later=git('-c','user.name=Test','-c','user.email=test@example.invalid','commit-tree',head+'^{tree}','-p',head,'-m','later')
+  git('replace',base,later)
+  assert.equal(git('merge-base',base,head),head)
+  assert.deepEqual(accept('compare',base,head,'--final'),expected)
+  git('replace','-d',base)
+  writeFileSync(join(cwd,'.git/info/grafts'),head+'\n'+base+' '+head+'\n')
+  assert.equal(git('merge-base',base,head),head)
+  assert.deepEqual(accept('compare',base,head,'--final'),expected)
+})
+
+test('only runs after the last plan are measured',()=>{
+  const plan=JSON.stringify({event:'af-dev-check-plan',tasks:['web']})
+  const ran=run_s=>JSON.stringify({event:'af-dev-check',task:'web',exit:0,wait_s:0,run_s})
+  const seconds=(...lines)=>devCheck(lines.join('\n')).runs.map(run=>run.run_s)
+  assert.deepEqual(devCheck([plan,ran(100),plan].join('\n')),{existing:['web'],runs:[]})
+  assert.deepEqual(seconds(plan,ran(100),plan,ran(5)),[5])
+  assert.deepEqual(seconds(ran(1),ran(2)),[1,2])
+})
+
+test('a change too large to read is recorded as unsettled',t=>{
+  const {cwd,evidence,head,git}=setup(t)
+  writeFileSync(join(cwd,'docs/note.md'),'a\n'.repeat(30000))
+  git('add','-A')
+  git('-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','change')
+  const shown=keep({base:head,head:git('rev-parse','HEAD'),plan:null,timing:null},evidence,cwd)
+  assert.deepEqual([shown.blocked,shown.dropped,shown.authoritative],[true,[],false])
+  const record=JSON.parse(readFileSync(shown.evidence.path,'utf8'))
+  assert.deepEqual([record.existing,record.selection.reasons.includes('oversized-patch:docs/note.md')],[existingChecks,true])
+  assert.equal(replay(record,cwd).same,true)
+})
+
 test('bad targets and forged records are refused instead of reported',t=>{
   const {cwd,evidence,base,head,run}=setup(t)
   for (const args of [[],['compare',base],['compare',base,'missing'],['compare',base,'--output=x'],['compare',base,head,'--unknown'],

@@ -15,8 +15,9 @@ const limit = 256*1024
 
 export const existingChecks = ['independent_reviews','lint','policy_model','check_model_drift','build_server_and_runner','regression_journeys']
 
-const git = (cwd, ...args) => execFileSync('git',args,{cwd,encoding:'utf8',timeout:10000,stdio:['ignore','pipe','pipe'],
-  env:Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')))}).trim()
+const git = (cwd, ...args) => execFileSync('git',['--no-replace-objects','--no-optional-locks',...args],{cwd,encoding:'utf8',timeout:10000,stdio:['ignore','pipe','pipe'],
+  env:{...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+    GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_NO_LAZY_FETCH:'1',GIT_GRAFT_FILE:'/dev/null',LC_ALL:'C'}}).trim()
 const policy = () => Object.fromEntries(['qa-scope.mjs','qa-shadow.mjs']
   .map(file => [file,digest(readFileSync(new URL(file,import.meta.url)))]))
 
@@ -57,8 +58,9 @@ export function devCheck(text) {
     try { return [JSON.parse(line)] } catch { return [] }
   })
   const seconds = value => Number.isFinite(value) && value>=0 ? value : null
-  const planned = events.filter(event => event.event==='af-dev-check-plan').at(-1)?.tasks
-  const runs = events.filter(event => event.event==='af-dev-check' && typeof event.task==='string' && name.test(event.task))
+  const latest = events.findLastIndex(event => event.event==='af-dev-check-plan')
+  const planned = events[latest]?.tasks
+  const runs = events.slice(latest+1).filter(event => event.event==='af-dev-check' && typeof event.task==='string' && name.test(event.task))
     .slice(-64).map(({task,exit,cached,wait_s,run_s}) => ({task,exit:Number.isInteger(exit) ? exit : null,
       cached:cached===true,wait_s:seconds(wait_s),run_s:seconds(run_s)}))
   return {existing:list(planned) ? planned : [...new Set(runs.map(run => run.task))],runs}
@@ -103,7 +105,7 @@ function main([action,...args], cwd) {
   const head = resolve(to)
   const observed = options['--dev-check-log'] && devCheck(readFileSync(options['--dev-check-log'],'utf8'))
   const entry = select({base:git(cwd,'merge-base',resolve(from),head),head,
-    required:observed ? observed.existing : options['--final'] ? existingChecks : [],
+    required:[...new Set([...(options['--final'] ? existingChecks : []),...(observed?.existing ?? [])])],
     explicitQa:options['--explicit-qa']===true,phase:options['--final'] ? 'final' : 'fast'},cwd)
   entry.timing = {runs:observed?.runs ?? null}
   const folder = options['--evidence']

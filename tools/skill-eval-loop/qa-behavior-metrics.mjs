@@ -1,4 +1,4 @@
-import { claimRun, countRedirects, nonempty, runCli, sameConditions } from "./qa-behavior.mjs";
+import { claimRun, countRedirects, declaredArms, loadedQa, nonempty, runCli, sameConditions } from "./qa-behavior.mjs";
 
 const minimumPairs = 30;
 const counts = ["uncachedInputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "modelCalls", "checks"];
@@ -43,14 +43,18 @@ const tally = runs => Object.fromEntries([
   ["unknown", runs.filter(r => !verdicts.includes(r.verdict)).length]
 ]);
 
-export function rollupQa(pairs, arms) {
+const loadedArm = (run, arm) => arm.version === undefined || loadedQa(run, arm.version);
+
+export function rollupQa(pairs, declared) {
+  const arms = declaredArms(declared);
   const seen = new Set();
   const groups = new Map();
   for (const { baseline, candidate } of pairs) {
     for (const run of [baseline, candidate]) claimRun(seen, run);
     const { kind, provider, model, live } = baseline;
     const label = { kind, provider, model, live };
-    const matched = sameConditions(baseline, candidate, arms) && nonempty(kind) && nonempty(provider) &&
+    const matched = sameConditions(baseline, candidate, arms) &&
+      loadedArm(baseline, arms.baseline) && loadedArm(candidate, arms.candidate) && nonempty(kind) && nonempty(provider) &&
       typeof live === "boolean" && Object.keys(label).every(key => label[key] === candidate[key]);
     const key = JSON.stringify(Object.values(label).map(value => value ?? null));
     if (!groups.has(key)) groups.set(key, { label, pairs: [] });
