@@ -51,7 +51,8 @@ class A2UiReplayCorpusTest {
         "nest" -> (0 until argument.jsonPrimitive.int).fold(JsonPrimitive(true) as JsonElement) { inner, _ ->
             JsonObject(mapOf("n" to inner))
         }
-        "join" -> JsonPrimitive(expand(argument).jsonArray.joinToString("") { it.jsonPrimitive.content })
+        "keys" -> JsonObject((0 until argument.jsonPrimitive.int).associate { "k$it" to JsonPrimitive(1) })
+        "join" ->JsonPrimitive(expand(argument).jsonArray.joinToString("") { it.jsonPrimitive.content })
         "concat" -> JsonArray(expand(argument).jsonArray.flatMap { it.jsonArray })
         "repeat" -> {
             val item = expand(argument.jsonObject.getValue("item"))
@@ -93,6 +94,7 @@ class A2UiReplayCorpusTest {
             "pointerBytes" to A2UiReplayLimits.POINTER_BYTES,
             "stringBytes" to A2UiReplayLimits.STRING_BYTES,
             "replayCost" to A2UiReplayLimits.REPLAY_COST,
+            "numberBytes" to A2UiReplayLimits.NUMBER_BYTES,
         )
         assertEquals(expected, actual)
     }
@@ -128,12 +130,113 @@ class A2UiReplayCorpusTest {
                 assertEquals(name, expected.text("blockId"), card.blockId)
                 assertEquals(name, expected.text("title"), card.title)
                 assertEquals(name, expected.text("value"), card.payload.fields.first().value)
+                if ("submitLabel" in expected) assertEquals(name, expected.text("submitLabel"), card.submitLabel)
             } else {
                 assertTrue("$name: $result", result is GenUiGateResult.DegradedToProse)
                 val prose = result as GenUiGateResult.DegradedToProse
                 assertTrue("$name: ${prose.requestedType}", prose.requestedType.startsWith("a2ui_rejected:"))
             }
         }
+    }
+
+    @Test
+    fun rawValuesHaveTheSharedOutcome() {
+        val cases = corpus.getValue("rawValues").jsonArray.map { it.jsonObject }
+        assertTrue(cases.isNotEmpty())
+        val bundled = expand(JsonPrimitive("\$bundled"))
+        for (case in cases) {
+            val name = case.text("name")
+            val raw = expand(case.getValue("raw")).jsonPrimitive.content
+            val text = """{"messages":[$bundled,{"updateDataModel":{"surfaceId":"bot-form","value":$raw}}]}"""
+            val result = evaluate(Json.parseToJsonElement(text).jsonObject)
+            assertEquals("$name: $result", case.text("outcome") == "card", result is GenUiGateResult.Allowed)
+        }
+    }
+
+    @Test
+    fun nonFiniteNumbersAreRejected() {
+        for (number in listOf(Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            val model = JsonObject(mapOf("n" to JsonPrimitive(number)))
+            val content = JsonObject(mapOf("components" to expand(JsonPrimitive("\$nodes")), "dataModel" to model))
+            assertTrue("$number", evaluate(content) is GenUiGateResult.DegradedToProse)
+        }
+    }
+
+    @Test
+    fun storedChoicesSurviveNestedSurfaceKeys() {
+        val cases = corpus.getValue("storedChoices").jsonArray.map { it.jsonObject }
+        assertTrue(cases.isNotEmpty())
+        for (case in cases) {
+            val name = case.text("name")
+            val entry = JsonObject(mapOf("fenceIndex" to JsonPrimitive(0), "block" to expand(case.getValue("block"))))
+            val item = JsonObject(mapOf("genuiBlocks" to JsonArray(listOf(entry))))
+            val result = GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item, 1L).single().result
+            assertTrue("$name: $result", result is GenUiGateResult.Allowed)
+            val card = result as GenUiGateResult.Allowed
+            assertEquals(name, GenUiAllowedKind.SELECT_LIST, card.kind)
+            assertEquals(name, "고르기", card.title)
+            assertEquals(name, listOf("a"), card.payload.options.map { it.id })
+        }
+    }
+
+    @Test
+    fun storedSurfacesReplayEvenWhenTheyDeclareAChoice() {
+        val cases = corpus.getValue("storedSurfaces").jsonArray.map { it.jsonObject }
+        assertTrue(cases.isNotEmpty())
+        for (case in cases) {
+            val name = case.text("name")
+            val entry = JsonObject(
+                mapOf("blockId" to JsonPrimitive("i:0"), "fenceIndex" to JsonPrimitive(0), "block" to expand(case.getValue("block"))),
+            )
+            val stored = Json.parseToJsonElement(JsonObject(mapOf("genuiBlocks" to JsonArray(listOf(entry)))).toString()).jsonObject
+            val result = GenUiActivityMapper.evaluateCoreBlocks("봇", "i", stored, 1L).single().result
+            if (case.text("outcome") == "card") {
+                assertTrue("$name: $result", result is GenUiGateResult.Allowed)
+                val card = result as GenUiGateResult.Allowed
+                assertEquals(name, GenUiAllowedKind.SELECT_LIST, card.kind)
+                assertEquals(name, "i:0", card.blockId)
+                assertEquals(name, "고르기", card.title)
+                assertEquals(name, listOf("a"), card.payload.options.map { it.id })
+            } else {
+                assertTrue("$name: $result", result is GenUiGateResult.DegradedToProse)
+                val prose = result as GenUiGateResult.DegradedToProse
+                assertTrue("$name: ${prose.requestedType}", prose.requestedType.startsWith("a2ui_rejected:"))
+            }
+        }
+    }
+
+    @Test
+    fun rejectedIdentityIsNotReused() {
+        val kelvin = "bot-\u212a"
+        val fullwidth = "bot-\uff2b"
+        val oversized = "a".repeat(A2UiReplayLimits.IDENTIFIER_BYTES + 1)
+        val ids = listOf(kelvin, fullwidth, " ", oversized).map { raw ->
+            val content = JsonObject(history("\$bundled") + ("blockId" to JsonPrimitive(raw)))
+            val activity = AgUiActivity("genui:$raw", "genui", content, 1L)
+            val result = GenUiActivityMapper.evaluate("봇", listOf(activity)).single()
+            assertTrue("$raw: $result", result is GenUiGateResult.DegradedToProse)
+            (result as GenUiGateResult.DegradedToProse).id
+        }
+        assertEquals(ids.size, ids.toSet().size)
+        assertTrue("$ids", ids.all { Regex("genui:rejected-[0-9a-f]{1,16}").matches(it) })
+
+        val stored = JsonObject(history("\$bundled") + ("blockId" to JsonPrimitive(kelvin)))
+        val replayed = GenUiActivityMapper.evaluateStoredBlocks("봇", listOf(stored)).single()
+        assertEquals(ids.first(), (replayed as GenUiGateResult.DegradedToProse).id)
+    }
+
+    @Test
+    fun oversizedIdentityOrKindIsNeverInteractive() {
+        val padding = " ".repeat(A2UiReplayLimits.IDENTIFIER_BYTES)
+        val options = expand(corpus.getValue("storedChoices").jsonArray.first().jsonObject.getValue("block")).jsonObject
+            .getValue("content").jsonObject.getValue("options")
+        fun block(id: String, kind: String) =
+            JsonObject(mapOf("blockId" to JsonPrimitive(id), "kind" to JsonPrimitive(kind), "options" to options))
+
+        assertTrue(evaluate(block("saved", "choice_list")) is GenUiGateResult.Allowed)
+        assertTrue(evaluate(block("saved$padding", "choice_list")) is GenUiGateResult.DegradedToProse)
+        assertTrue(evaluate(block("saved", "choice_list$padding")) is GenUiGateResult.DegradedToProse)
+        assertTrue(GenUiActivityMapper.evaluateStoredBlocks("봇", listOf(block("saved$padding", "choice_list"))).isEmpty())
     }
 
     @Test

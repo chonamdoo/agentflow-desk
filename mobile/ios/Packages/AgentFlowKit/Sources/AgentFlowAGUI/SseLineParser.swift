@@ -169,6 +169,7 @@ public struct SseLineParser: Sendable {
 
     public static func decodeAgUiEvent(from frame: SseFrame) throws -> AgUiEvent {
         let data = Data(frame.data.utf8)
-        return try JSONDecoder().decode(AgUiEvent.self, from: data)
+        let event = try JSONDecoder().decode(AgUiEvent.self, from: data)
+        return try A2UiLosslessJson.restore(event, from: frame.data)
     }
 }

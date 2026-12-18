@@ -1797,11 +1797,13 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     public func fetchSessionDetail(sessionId: String) async throws -> ProjectSessionDetail {
         let (profile, token) = try await activeContext()
         let encodedSession = try encodedSegment(sessionId, field: "sessionId")
-        let dto: SessionDetailResponseDTO = try await apiClient.get(
+        let body = try await apiClient.getData(
             baseURL: profile.baseURL,
             path: "/api/sessions/\(encodedSession)",
-            bearerToken: token
-        )
+            bearerToken: token,
+            accept: "application/json"
+        ).data
+        let dto = try apiClient.decode(SessionDetailResponseDTO.self, from: body).keepingGenuiSources(from: body)
         let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
         guard let afRun = detail.session.afRun, !afRun.isEmpty else {
             return ProjectSessionDetail(

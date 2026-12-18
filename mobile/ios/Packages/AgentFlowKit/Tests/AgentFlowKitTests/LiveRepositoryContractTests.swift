@@ -1290,6 +1290,43 @@ final class LiveRepositoryContractTests: XCTestCase {
         }
     }
 
+    func testFetchSessionDetailValidatesStoredBlocksFromTheResponseText() async throws {
+        let (repo, _) = try await makeRepository()
+        let models = [
+            (#"{"K":1}"#, "form"),
+            (#"{"K":1,"\u212a":2}"#, "a2ui_rejected:invalid_surface"),
+            (#"{"\u212a":2,"K":1}"#, "a2ui_rejected:invalid_surface"),
+            (#"{"\u00e9":1,"e\u0301":2}"#, "a2ui_rejected:invalid_surface"),
+            (#"{"e\u0301":2,"\u00e9":1}"#, "a2ui_rejected:invalid_surface"),
+            (#"{"n":9007199254740993}"#, "a2ui_rejected:invalid_surface")
+        ]
+        for (model, expectedKind) in models {
+            let nodes = #"""
+            [{"id":"root","component":"Card","child":"col"},{"id":"col","component":"Column","children":["topic"]},
+             {"id":"topic","component":"TextField","label":"안건","value":"전시"}]
+            """#
+            let json = #"""
+            {"session":{"id":"sess-raw","projectId":"p1","title":"기록","status":"idle"},"items":[
+              {"sessionId":"sess-raw","turnId":"t1","position":2,"item":{"id":"m2","kind":"assistant_message","text":"카드","genuiBlocks":[
+                {"blockId":"m2:0","fenceIndex":0,"block":{"surfaceId":"express-0","root":"root","components":\#(nodes),"dataModel":\#(model)}}]}},
+              {"sessionId":"sess-raw","turnId":"t1","position":1,"item":{"id":"m1","kind":"assistant_message","text":"앞글"}}
+            ]}
+            """#
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                XCTAssertEqual(url.path, "/api/sessions/sess-raw")
+                return (try self.response(url), Data(json.utf8))
+            }
+
+            let detail = try await repo.fetchSessionDetail(sessionId: "sess-raw")
+            XCTAssertEqual(detail.messages.map(\.id), ["m1", "m2"], model)
+            XCTAssertNil(detail.messages[0].genuiBlocksJson, model)
+            let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: detail.messages[1].genuiBlocksJson, agentName: "봇")
+            XCTAssertEqual(core.map(\.block.rawKind), [expectedKind], model)
+            XCTAssertEqual(core.map(\.block.id), ["m2:0"], model)
+        }
+    }
+
     func testProjectSessionsNeutralStatusesLinkedAfCardStateAndAttachmentOnlyMessages() async throws {
         let (repo, _) = try await makeRepository()
 

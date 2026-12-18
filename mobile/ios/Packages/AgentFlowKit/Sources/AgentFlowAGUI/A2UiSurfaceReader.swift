@@ -14,6 +14,8 @@ enum A2UiReplayLimits {
     static let pointerBytes = 256
     static let stringBytes = 8_192
     static let replayCost = 65_536
+    static let numberBytes = 64
+    static let safeInteger: Int64 = 9_007_199_254_740_991
 }
 
 enum A2UiIdentity: Equatable {
@@ -32,7 +34,15 @@ enum A2UiIdentity: Equatable {
         }
     }
 
+    static func fits(_ text: String) -> Bool {
+        text.utf8.count <= A2UiReplayLimits.identifierBytes
+    }
+
     init(text: String) {
+        guard Self.fits(text) else {
+            self = .malformed
+            return
+        }
         var bytes = text.utf8[...]
         while bytes.first == 0x20 { bytes.removeFirst() }
         while bytes.last == 0x20 { bytes.removeLast() }
@@ -40,7 +50,7 @@ enum A2UiIdentity: Equatable {
             self = .blank
             return
         }
-        guard bytes.count <= A2UiReplayLimits.identifierBytes, Self.isAlphanumeric(first),
+        guard Self.isAlphanumeric(first),
               bytes.allSatisfy({ Self.isAlphanumeric($0) || Self.marks.contains($0) }) else {
             self = .malformed
             return
@@ -64,7 +74,7 @@ enum A2UiReadResult: Equatable {
     case absent
     case invalid
     case deleted
-    case ready(A2UiSurface)
+    case ready(A2UiSurface, replayed: Bool)
 }
 
 enum A2UiSurfaceReader {
@@ -76,12 +86,18 @@ enum A2UiSurfaceReader {
         case create, updateComponents, updateData, delete
     }
 
-    private struct EntryCounter {
-        private var used = 0
+    private struct ReplayBudget {
+        private var usedEntries = 0
+        private var usedCost = 0
 
-        mutating func add() throws {
-            used += 1
-            if used > A2UiReplayLimits.dataEntries { throw Rejected() }
+        mutating func addEntry() throws {
+            usedEntries += 1
+            if usedEntries > A2UiReplayLimits.dataEntries { throw Rejected() }
+        }
+
+        mutating func charge(_ amount: Int) throws {
+            usedCost += amount
+            if usedCost > A2UiReplayLimits.replayCost { throw Rejected() }
         }
     }
 
@@ -100,6 +116,7 @@ enum A2UiSurfaceReader {
     private static let versions: Set<String> = ["1.0", "0.9.1"]
     private static let unsafeKeys: Set<String> = ["__proto__", "constructor", "prototype"]
     private static let structuralKeys: Set<String> = ["id", "component", "type", "child", "children", "props"]
+    private static let componentNames = A2UiSpec.allowedCatalogComponents.union(A2UiSpec.rejectedCatalogComponents)
     private static let operations: [String: Operation] = [
         "createSurface": .create,
         "beginRendering": .create,
@@ -109,6 +126,8 @@ enum A2UiSurfaceReader {
         "dataModelUpdate": .updateData,
         "deleteSurface": .delete
     ]
+
+    static var operationNames: Set<String> { Set(operations.keys) }
 
     static func read(_ content: [String: JsonValue], blockId: String) -> A2UiReadResult {
         do {
@@ -130,8 +149,10 @@ enum A2UiSurfaceReader {
         switch rawNested {
         case .object?:
             nested = try rawNested.map(sourceRecord)
-        case .array(let items)? where items.contains(where: { $0.objectValue.map(hasOperation) ?? false }):
-            nested = ["messages": .array(items)]
+        case .array(let items)?:
+            guard items.count <= A2UiReplayLimits.messages else { throw Rejected() }
+            let isHistory = items.contains { $0.objectValue.map(hasOperation) ?? false }
+            nested = isHistory ? ["messages": .array(items)] : nil
         default:
             nested = nil
         }
@@ -161,18 +182,19 @@ enum A2UiSurfaceReader {
             case .exact(let id): surfaceId = id
             case .blank, .malformed: throw Rejected()
             }
-            try checkWireCost([source["components"], source["dataModel"]].compactMap { $0 }, depth: 3)
-            var entries = EntryCounter()
-            state = try create(source, entries: &entries)
+            var budget = ReplayBudget()
+            try checkWireCost([source["components"], source["dataModel"]].compactMap { $0 }, depth: 3, budget: &budget)
+            state = try create(source, budget: &budget)
         }
         try checkGraph(state)
-        return .ready(A2UiSurface(
+        let surface = A2UiSurface(
             surfaceId: surfaceId,
             root: state.root,
             kindHint: try declaredKind(records + [state.source]),
             components: state.nodes,
             dataModel: state.model
-        ))
+        )
+        return .ready(surface, replayed: !histories.isEmpty)
     }
 
     private static func hasOperation(_ record: Object) -> Bool {
@@ -213,30 +235,30 @@ enum A2UiSurfaceReader {
         }
     }
 
-    private static func checkWireCost(_ roots: [JsonValue], depth: Int) throws {
-        var cost = 0
-        func charge(_ amount: Int) throws {
-            cost += amount
-            if cost > A2UiReplayLimits.replayCost { throw Rejected() }
-        }
-        try charge(roots.count)
+    private static func checkWireCost(_ roots: [JsonValue], depth: Int, budget: inout ReplayBudget) throws {
+        try budget.charge(roots.count)
         var pending = roots.map { ($0, depth) }
         while let (element, level) = pending.popLast() {
             if level > A2UiReplayLimits.wireDepth { throw Rejected() }
             switch element {
             case .object(let object):
-                try charge(object.count)
+                try budget.charge(object.count)
                 for (key, value) in object {
-                    try charge(textBytes(key))
+                    try budget.charge(textBytes(key))
                     try checkKey(key)
                     pending.append((value, level + 1))
                 }
             case .array(let items):
-                try charge(items.count)
+                try budget.charge(items.count)
                 for item in items { pending.append((item, level + 1)) }
             case .string(let text):
-                try charge(textBytes(text))
-            case .null, .bool, .int, .double:
+                try budget.charge(textBytes(text))
+            case .int(let value):
+                let limit = A2UiReplayLimits.safeInteger
+                guard (-limit...limit).contains(value) else { throw Rejected() }
+            case .double(let value):
+                guard value.magnitude <= Double(A2UiReplayLimits.safeInteger) else { throw Rejected() }
+            case .null, .bool:
                 break
             }
         }
@@ -250,8 +272,11 @@ enum A2UiSurfaceReader {
 
     private static func checkKey(_ key: String) throws {
         if unsafeKeys.contains(key) || key.unicodeScalars.contains(where: isUnsafeScalar) { throw Rejected() }
-        let composed = key.precomposedStringWithCanonicalMapping
-        guard key.unicodeScalars.elementsEqual(composed.unicodeScalars) else { throw Rejected() }
+        guard isComposed(key) else { throw Rejected() }
+    }
+
+    static func isComposed(_ key: String) -> Bool {
+        key.unicodeScalars.elementsEqual(key.precomposedStringWithCanonicalMapping.unicodeScalars)
     }
 
     private static func isUnsafeScalar(_ scalar: Unicode.Scalar) -> Bool {
@@ -271,8 +296,8 @@ enum A2UiSurfaceReader {
 
     private static func replay(_ messages: [JsonValue]) throws -> (String, State?) {
         guard !messages.isEmpty, messages.count <= A2UiReplayLimits.messages else { throw Rejected() }
-        try checkWireCost([.array(messages)], depth: 0)
-        var entries = EntryCounter()
+        var budget = ReplayBudget()
+        try checkWireCost([.array(messages)], depth: 0, budget: &budget)
         var surfaceId: String?
         var created = false
         var live: State?
@@ -289,7 +314,7 @@ enum A2UiSurfaceReader {
             switch operation {
             case .create:
                 created = true
-                live = try create(body, entries: &entries)
+                live = try create(body, budget: &budget)
             case .delete:
                 live = nil
             case .updateComponents, .updateData:
@@ -298,9 +323,9 @@ enum A2UiSurfaceReader {
                 let isLive = live != nil
                 live = nil
                 if operation == .updateComponents {
-                    try addNodes(to: &target, body["components"])
+                    try addNodes(to: &target, body["components"], budget: &budget)
                 } else {
-                    try updateModel(of: &target, body, entries: &entries)
+                    try updateModel(of: &target, body, budget: &budget)
                 }
                 if isLive { live = target }
             }
@@ -309,7 +334,7 @@ enum A2UiSurfaceReader {
         return (surfaceId, live)
     }
 
-    private static func create(_ source: Object, entries: inout EntryCounter) throws -> State {
+    private static func create(_ source: Object, budget: inout ReplayBudget) throws -> State {
         var state = State(source: source)
         var declaredRoot: String?
         for raw in [source["root"], source["rootId"]] {
@@ -326,17 +351,17 @@ enum A2UiSurfaceReader {
         state.root = declaredRoot ?? "root"
         if let raw = source["dataModel"] {
             guard let model = raw.objectValue else { throw Rejected() }
-            state.model = try plainObject(model, depth: 0, entries: &entries)
+            state.model = try plainObject(model, depth: 0, budget: &budget)
         }
-        if let components = source["components"] { try addNodes(to: &state, components) }
+        if let components = source["components"] { try addNodes(to: &state, components, budget: &budget) }
         return state
     }
 
-    private static func addNodes(to state: inout State, _ raw: JsonValue?) throws {
+    private static func addNodes(to state: inout State, _ raw: JsonValue?, budget: inout ReplayBudget) throws {
         guard let batch = raw?.arrayValue, batch.count <= A2UiReplayLimits.components else { throw Rejected() }
         var seen: Set<String> = []
         for entry in batch {
-            let node = try parseNode(entry)
+            let node = try parseNode(entry, budget: &budget)
             guard seen.insert(node.id).inserted else { throw Rejected() }
             if let position = state.positions[node.id] {
                 state.nodes[position] = node
@@ -348,7 +373,12 @@ enum A2UiSurfaceReader {
         }
     }
 
-    private static func parseNode(_ raw: JsonValue) throws -> A2UiComponentNode {
+    private static func namesOtherComponent(_ raw: JsonValue?, than component: String) -> Bool {
+        guard let type = A2UiIdentity(raw).value else { return false }
+        return type != component && componentNames.contains(type)
+    }
+
+    private static func parseNode(_ raw: JsonValue, budget: inout ReplayBudget) throws -> A2UiComponentNode {
         guard let node = raw.objectValue else { throw Rejected() }
         let id = try exact(node["id"])
         let declared = present(node, "component")
@@ -372,17 +402,17 @@ enum A2UiSurfaceReader {
             if conflicts { throw Rejected() }
         }
         let sources = [node, separateProps].compactMap { $0 }
+        if sources.contains(where: { namesOtherComponent($0["type"], than: name) }) { throw Rejected() }
         let single = sources.compactMap { present($0, "child") }
         let multiple = sources.compactMap { present($0, "children") }
         guard single.count + multiple.count <= 1 else { throw Rejected() }
         let props = (separateProps ?? node).filter { !structuralKeys.contains($0.key) }
-        var entries = EntryCounter()
         return A2UiComponentNode(
             id: id,
             component: name,
             child: try single.first.map { try exact($0) },
             children: try multiple.first.map(childList) ?? [],
-            props: try plainObject(props, depth: 0, entries: &entries)
+            props: try plainObject(props, depth: 0, budget: &budget)
         )
     }
 
@@ -403,7 +433,7 @@ enum A2UiSurfaceReader {
         return ids
     }
 
-    private static func updateModel(of state: inout State, _ body: Object, entries: inout EntryCounter) throws {
+    private static func updateModel(of state: inout State, _ body: Object, budget: inout ReplayBudget) throws {
         let path: String
         switch present(body, "path") {
         case nil: path = ""
@@ -413,13 +443,14 @@ enum A2UiSurfaceReader {
         if path.isEmpty {
             let values = [present(body, "value"), present(body, "contents")].compactMap { $0 }
             guard values.count == 1, let patch = values[0].objectValue else { throw Rejected() }
-            state.model.merge(try plainObject(patch, depth: 0, entries: &entries)) { _, next in next }
+            try budget.charge(state.model.count + patch.count)
+            state.model.merge(try plainObject(patch, depth: 0, budget: &budget)) { _, next in next }
             return
         }
         guard present(body, "contents") == nil, let raw = body["value"] else { throw Rejected() }
         let segments = try pointerSegments(path)
-        let value = try plainValue(raw, depth: segments.count, entries: &entries)
-        state.model = try put(value, at: segments[...], in: state.model)
+        let value = try plainValue(raw, depth: segments.count, budget: &budget)
+        state.model = try put(value, at: segments[...], in: state.model, budget: &budget)
     }
 
     private static func pointerSegments(_ path: String) throws -> [String] {
@@ -451,27 +482,30 @@ enum A2UiSurfaceReader {
     }
 
     private static func put(
-        _ value: A2UiValue, at path: ArraySlice<String>, in object: [String: A2UiValue]
+        _ value: A2UiValue, at path: ArraySlice<String>, in object: [String: A2UiValue], budget: inout ReplayBudget
     ) throws -> [String: A2UiValue] {
         guard let key = path.first else { throw Rejected() }
+        try budget.charge(object.count)
         var copy = object
-        copy[key] = try put(value, at: path.dropFirst(), replacing: object[key] ?? .null)
+        copy[key] = try put(value, at: path.dropFirst(), replacing: object[key] ?? .null, budget: &budget)
         return copy
     }
 
     private static func put(
-        _ value: A2UiValue, at path: ArraySlice<String>, replacing current: A2UiValue
+        _ value: A2UiValue, at path: ArraySlice<String>, replacing current: A2UiValue, budget: inout ReplayBudget
     ) throws -> A2UiValue {
         guard let key = path.first else { return value }
         switch current {
         case .null:
-            return .object(try put(value, at: path, in: [:]))
+            try budget.addEntry()
+            return .object(try put(value, at: path, in: [:], budget: &budget))
         case .object(let object):
-            return .object(try put(value, at: path, in: object))
+            return .object(try put(value, at: path, in: object, budget: &budget))
         case .array(var items):
             let index = try arrayIndex(key)
             guard index < items.count else { throw Rejected() }
-            items[index] = try put(value, at: path.dropFirst(), replacing: items[index])
+            try budget.charge(items.count)
+            items[index] = try put(value, at: path.dropFirst(), replacing: items[index], budget: &budget)
             return .array(items)
         case .string, .number, .bool:
             throw Rejected()
@@ -485,10 +519,29 @@ enum A2UiSurfaceReader {
         return index
     }
 
+    private static func checkAcyclic(_ state: State) throws {
+        var incoming: [String: Int] = [:]
+        for node in state.nodes {
+            for child in node.childIds { incoming[child, default: 0] += 1 }
+        }
+        var ready = state.nodes.filter { incoming[$0.id] == nil }
+        var settled = 0
+        while let node = ready.popLast() {
+            settled += 1
+            for child in node.childIds {
+                incoming[child, default: 0] -= 1
+                if incoming[child] == 0, let position = state.positions[child] { ready.append(state.nodes[position]) }
+            }
+        }
+        guard settled == state.nodes.count else { throw Rejected() }
+    }
+
     private static func checkGraph(_ state: State) throws {
+        guard state.positions[state.root] != nil else { throw Rejected() }
         for node in state.nodes {
             guard node.childIds.allSatisfy({ state.positions[$0] != nil }) else { throw Rejected() }
         }
+        try checkAcyclic(state)
         var visits = 0
         var pending = [(state.root, 0)]
         while let (id, depth) = pending.popLast() {
@@ -500,25 +553,25 @@ enum A2UiSurfaceReader {
     }
 
     private static func plainObject(
-        _ source: Object, depth: Int, entries: inout EntryCounter
+        _ source: Object, depth: Int, budget: inout ReplayBudget
     ) throws -> [String: A2UiValue] {
         if depth > A2UiReplayLimits.dataDepth { throw Rejected() }
-        try entries.add()
+        try budget.addEntry()
         var result: [String: A2UiValue] = [:]
         for (key, value) in source {
-            result[key] = try plainValue(value, depth: depth + 1, entries: &entries)
+            result[key] = try plainValue(value, depth: depth + 1, budget: &budget)
         }
         return result
     }
 
     private static func plainValue(
-        _ source: JsonValue, depth: Int, entries: inout EntryCounter
+        _ source: JsonValue, depth: Int, budget: inout ReplayBudget
     ) throws -> A2UiValue {
         if case .object(let object) = source {
-            return .object(try plainObject(object, depth: depth, entries: &entries))
+            return .object(try plainObject(object, depth: depth, budget: &budget))
         }
         if depth > A2UiReplayLimits.dataDepth { throw Rejected() }
-        try entries.add()
+        try budget.addEntry()
         switch source {
         case .null: return .null
         case .bool(let value): return .bool(value)
@@ -527,7 +580,7 @@ enum A2UiSurfaceReader {
         case .string(let value): return .string(value)
         case .array(let items):
             var result: [A2UiValue] = []
-            for item in items { result.append(try plainValue(item, depth: depth + 1, entries: &entries)) }
+            for item in items { result.append(try plainValue(item, depth: depth + 1, budget: &budget)) }
             return .array(result)
         case .object:
             throw Rejected()

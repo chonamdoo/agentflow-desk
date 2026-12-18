@@ -492,11 +492,29 @@ public struct SessionItemDTO: Decodable, Sendable {
     public let item: JsonValue?
     public let createdAt: FlexibleTimestamp?
     public let updatedAt: FlexibleTimestamp?
+    var genuiSource = GenuiBlocksSource.decoded
+
+    enum GenuiBlocksSource: Sendable {
+        case decoded
+        case response(String?)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId, threadId, turnId, position, item, createdAt, updatedAt
+    }
 }
 
 public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
+
+    func keepingGenuiSources(from data: Data) -> SessionDetailResponseDTO {
+        guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
+        let sources = GenUiActivityMapper.storedBlockSources(inSessionDetail: data) ?? []
+        let isAligned = sources.count == items.count
+        for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
+        return SessionDetailResponseDTO(session: session, items: items)
+    }
 }
 
 public struct ChatAttachmentUploadDTO: Codable, Sendable {
@@ -1991,6 +2009,13 @@ extension DtoMapper {
         }
     }
 
+    private static func genuiBlocksJson(of entry: SessionItemDTO, decoded: JsonValue?) -> String? {
+        switch entry.genuiSource {
+        case .decoded: return encodedJson(decoded)
+        case .response(let source): return source
+        }
+    }
+
     private static func encodedJson(_ value: JsonValue?) -> String? {
         guard let value, let data = try? JSONEncoder().encode(value) else { return nil }
         return String(data: data, encoding: .utf8)
@@ -2100,7 +2125,7 @@ extension DtoMapper {
                 rawText: text ?? "",
                 attachments: structuredAttachments,
                 createdAt: createdAt,
-                genuiBlocksJson: encodedJson(obj["genuiBlocks"])
+                genuiBlocksJson: genuiBlocksJson(of: entry, decoded: obj["genuiBlocks"])
             )
         case "error":
             let text = [

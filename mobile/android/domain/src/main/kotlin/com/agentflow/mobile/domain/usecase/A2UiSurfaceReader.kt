@@ -1,8 +1,10 @@
 package com.agentflow.mobile.domain.usecase
 
 import com.agentflow.mobile.core.model.A2UiComponentNode
+import com.agentflow.mobile.core.model.A2UiSpec
 import com.agentflow.mobile.core.model.A2UiSurface
 import java.text.Normalizer
+import kotlin.math.abs
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -25,6 +27,8 @@ internal object A2UiReplayLimits {
     const val POINTER_BYTES = 256
     const val STRING_BYTES = 8_192
     const val REPLAY_COST = 65_536
+    const val NUMBER_BYTES = 64
+    const val SAFE_INTEGER = 9_007_199_254_740_991.0
 }
 
 internal sealed interface A2UiIdentity {
@@ -42,11 +46,15 @@ internal sealed interface A2UiIdentity {
             return classify(raw.content)
         }
 
+        fun fits(raw: String): Boolean =
+            raw.length <= A2UiReplayLimits.IDENTIFIER_BYTES &&
+                raw.encodeToByteArray().size <= A2UiReplayLimits.IDENTIFIER_BYTES
+
         fun classify(raw: String): A2UiIdentity {
+            if (!fits(raw)) return Malformed
             val text = raw.trim(' ')
             return when {
                 text.isEmpty() -> Blank
-                text.length > A2UiReplayLimits.IDENTIFIER_BYTES -> Malformed
                 !isAlphanumeric(text[0]) -> Malformed
                 text.any { !isAlphanumeric(it) && it !in "._:/-" } -> Malformed
                 else -> Exact(text)
@@ -70,12 +78,18 @@ internal object A2UiSurfaceReader {
 
     private class Rejected : RuntimeException(null, null, false, false)
 
-    private class EntryCounter {
-        private var used = 0
+    private class ReplayBudget {
+        private var usedEntries = 0
+        private var usedCost = 0
 
-        fun add() {
-            used += 1
-            if (used > A2UiReplayLimits.DATA_ENTRIES) reject()
+        fun addEntry() {
+            usedEntries += 1
+            if (usedEntries > A2UiReplayLimits.DATA_ENTRIES) reject()
+        }
+
+        fun charge(amount: Int) {
+            usedCost += amount
+            if (usedCost > A2UiReplayLimits.REPLAY_COST) reject()
         }
     }
 
@@ -89,6 +103,8 @@ internal object A2UiSurfaceReader {
     private val unsafeKeys = setOf("__proto__", "constructor", "prototype")
     private val kindKeys = listOf("componentType", "kind", "kindHint")
     private val structuralKeys = setOf("id", "component", "type", "child", "children", "props")
+    private val componentNames = A2UiSpec.ALLOWED_CATALOG_COMPONENTS + A2UiSpec.REJECTED_CATALOG_COMPONENTS +
+        setOf("Map", "Favicon", "LinkCard", "Citation")
     private val operations = mapOf(
         "createSurface" to Operation.CREATE,
         "beginRendering" to Operation.CREATE,
@@ -98,6 +114,9 @@ internal object A2UiSurfaceReader {
         "dataModelUpdate" to Operation.UPDATE_DATA,
         "deleteSurface" to Operation.DELETE,
     )
+    private val numberPattern = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
+
+    val operationNames: Set<String> get() = operations.keys
 
     fun read(content: JsonObject, blockId: String): A2UiReadResult =
         try {
@@ -112,6 +131,7 @@ internal object A2UiSurfaceReader {
 
     private fun readSources(content: JsonObject, blockId: String): A2UiReadResult {
         val rawNested = content["content"]
+        if (rawNested is JsonArray && rawNested.size > A2UiReplayLimits.MESSAGES) reject()
         val nested = when {
             rawNested is JsonObject -> sourceRecord(rawNested)
             rawNested is JsonArray && rawNested.any { it is JsonObject && hasOperation(it) } -> sourceRecord(rawNested)
@@ -139,8 +159,9 @@ internal object A2UiSurfaceReader {
                 is A2UiIdentity.Exact -> id.value
                 A2UiIdentity.Blank, A2UiIdentity.Malformed -> reject()
             }
-            checkWireCost(listOfNotNull(source["components"], source["dataModel"]), depth = 3)
-            state = create(source, EntryCounter())
+            val budget = ReplayBudget()
+            checkWireCost(listOfNotNull(source["components"], source["dataModel"]), depth = 3, budget)
+            state = create(source, budget)
         }
         checkGraph(state)
         val surface = A2UiSurface(
@@ -184,33 +205,39 @@ internal object A2UiSurfaceReader {
         else -> kind
     }
 
-    private fun checkWireCost(roots: List<JsonElement>, depth: Int) {
-        var cost = 0
-        fun charge(amount: Int) {
-            cost += amount
-            if (cost > A2UiReplayLimits.REPLAY_COST) reject()
-        }
-        charge(roots.size)
+    private fun checkWireCost(roots: List<JsonElement>, depth: Int, budget: ReplayBudget) {
+        budget.charge(roots.size)
         val pending = ArrayDeque(roots.map { it to depth })
         while (pending.isNotEmpty()) {
             val (element, level) = pending.removeLast()
             if (level > A2UiReplayLimits.WIRE_DEPTH) reject()
             when (element) {
                 is JsonObject -> {
-                    charge(element.size)
+                    budget.charge(element.size)
                     for ((key, value) in element) {
-                        charge(textBytes(key))
+                        budget.charge(textBytes(key))
                         checkKey(key)
                         pending.addLast(value to level + 1)
                     }
                 }
                 is JsonArray -> {
-                    charge(element.size)
+                    budget.charge(element.size)
                     element.forEach { pending.addLast(it to level + 1) }
                 }
-                is JsonPrimitive -> if (element.isString) charge(textBytes(element.content))
+                is JsonNull -> Unit
+                is JsonPrimitive -> if (element.isString) {
+                    budget.charge(textBytes(element.content))
+                } else {
+                    checkLiteral(element.content)
+                }
             }
         }
+    }
+
+    private fun checkLiteral(text: String) {
+        if (text == "true" || text == "false") return
+        if (text.length > A2UiReplayLimits.NUMBER_BYTES || !numberPattern.matches(text)) reject()
+        if (abs(text.toDouble()) > A2UiReplayLimits.SAFE_INTEGER) reject()
     }
 
     private fun textBytes(text: String): Int {
@@ -240,8 +267,8 @@ internal object A2UiSurfaceReader {
 
     private fun replay(messages: JsonArray): Pair<String, State?> {
         if (messages.isEmpty() || messages.size > A2UiReplayLimits.MESSAGES) reject()
-        checkWireCost(listOf(messages), depth = 0)
-        val entries = EntryCounter()
+        val budget = ReplayBudget()
+        checkWireCost(listOf(messages), depth = 0, budget)
         var surfaceId: String? = null
         var created = false
         var live: State? = null
@@ -260,23 +287,23 @@ internal object A2UiSurfaceReader {
             when (operation) {
                 Operation.CREATE -> {
                     created = true
-                    live = create(body, entries)
+                    live = create(body, budget)
                 }
                 Operation.DELETE -> live = null
                 Operation.UPDATE_COMPONENTS -> {
                     if (!created) reject()
-                    addNodes(live ?: State(body), body["components"])
+                    addNodes(live ?: State(body), body["components"], budget)
                 }
                 Operation.UPDATE_DATA -> {
                     if (!created) reject()
-                    updateModel(live ?: State(body), body, entries)
+                    updateModel(live ?: State(body), body, budget)
                 }
             }
         }
         return (surfaceId ?: reject()) to live
     }
 
-    private fun create(source: JsonObject, entries: EntryCounter): State {
+    private fun create(source: JsonObject, budget: ReplayBudget): State {
         val state = State(source)
         val roots = listOf(source["root"], source["rootId"]).mapNotNull { raw ->
             when (val id = A2UiIdentity.classify(raw)) {
@@ -288,25 +315,30 @@ internal object A2UiSurfaceReader {
         if (roots.size > 1) reject()
         state.root = roots.firstOrNull() ?: "root"
         if ("dataModel" in source) {
-            state.model = plainObject(source["dataModel"] as? JsonObject ?: reject(), 0, entries)
+            state.model = plainObject(source["dataModel"] as? JsonObject ?: reject(), 0, budget)
         }
-        if ("components" in source) addNodes(state, source["components"])
+        if ("components" in source) addNodes(state, source["components"], budget)
         return state
     }
 
-    private fun addNodes(state: State, raw: JsonElement?) {
+    private fun addNodes(state: State, raw: JsonElement?, budget: ReplayBudget) {
         val batch = raw as? JsonArray ?: reject()
         if (batch.size > A2UiReplayLimits.COMPONENTS) reject()
         val seen = mutableSetOf<String>()
         for (entry in batch) {
-            val node = parseNode(entry)
+            val node = parseNode(entry, budget)
             if (!seen.add(node.id)) reject()
             state.nodes[node.id] = node
             if (state.nodes.size > A2UiReplayLimits.COMPONENTS) reject()
         }
     }
 
-    private fun parseNode(raw: JsonElement): A2UiComponentNode {
+    private fun namesOtherComponent(raw: JsonElement?, component: String): Boolean {
+        val type = (A2UiIdentity.classify(raw) as? A2UiIdentity.Exact)?.value ?: return false
+        return type != component && type in componentNames
+    }
+
+    private fun parseNode(raw: JsonElement, budget: ReplayBudget): A2UiComponentNode {
         val node = raw as? JsonObject ?: reject()
         val id = exact(node["id"])
         val declared = node.present("component")
@@ -325,6 +357,7 @@ internal object A2UiSurfaceReader {
         val separate = props !== node
         if (separate && props.keys.any { it in node || it == "id" || it == "component" || it == "props" }) reject()
         val sources = if (separate) listOf(node, props) else listOf(node)
+        if (sources.any { namesOtherComponent(it["type"], name) }) reject()
         val single = sources.mapNotNull { it.present("child") }
         val multiple = sources.mapNotNull { it.present("children") }
         if (single.size + multiple.size > 1) reject()
@@ -333,7 +366,7 @@ internal object A2UiSurfaceReader {
             component = name,
             child = single.firstOrNull()?.let(::exact),
             children = multiple.firstOrNull()?.let(::childList).orEmpty(),
-            props = plainObject(JsonObject(props.filterKeys { it !in structuralKeys }), 0, EntryCounter()),
+            props = plainObject(JsonObject(props.filterKeys { it !in structuralKeys }), 0, budget),
         )
     }
 
@@ -349,7 +382,7 @@ internal object A2UiSurfaceReader {
         return ids
     }
 
-    private fun updateModel(state: State, body: JsonObject, entries: EntryCounter) {
+    private fun updateModel(state: State, body: JsonObject, budget: ReplayBudget) {
         val rawPath = body.present("path")
         val path = when {
             rawPath == null -> ""
@@ -358,14 +391,16 @@ internal object A2UiSurfaceReader {
         }
         if (path.isEmpty()) {
             val patch = listOfNotNull(body.present("value"), body.present("contents")).singleOrNull() as? JsonObject
-            state.model = state.model + plainObject(patch ?: reject(), 0, entries)
+            if (patch == null) reject()
+            budget.charge(state.model.size + patch.size)
+            state.model = state.model + plainObject(patch, 0, budget)
             return
         }
         if (body.present("contents") != null) reject()
         val raw = body["value"] ?: reject()
         val segments = pointerSegments(path)
-        val value = plainValue(raw, segments.size, entries)
-        state.model = putInObject(state.model, segments, 0, value)
+        val value = plainValue(raw, segments.size, budget)
+        state.model = putInObject(state.model, segments, 0, value, budget)
     }
 
     private fun pointerSegments(path: String): List<String> {
@@ -397,23 +432,34 @@ internal object A2UiSurfaceReader {
         return decoded.toString().also(::checkKey)
     }
 
-    private fun putInObject(current: Map<*, *>, path: List<String>, index: Int, value: Any?): Map<String, Any?> {
+    private fun putInObject(
+        current: Map<*, *>,
+        path: List<String>,
+        index: Int,
+        value: Any?,
+        budget: ReplayBudget,
+    ): Map<String, Any?> {
+        budget.charge(current.size)
         val copy = linkedMapOf<String, Any?>()
         for ((key, item) in current) copy[key as? String ?: reject()] = item
         val key = path[index]
-        copy[key] = putValue(copy[key], path, index + 1, value)
+        copy[key] = putValue(copy[key], path, index + 1, value, budget)
         return copy
     }
 
-    private fun putValue(current: Any?, path: List<String>, index: Int, value: Any?): Any? {
+    private fun putValue(current: Any?, path: List<String>, index: Int, value: Any?, budget: ReplayBudget): Any? {
         if (index == path.size) return value
         return when (current) {
-            null -> putInObject(emptyMap<String, Any?>(), path, index, value)
-            is Map<*, *> -> putInObject(current, path, index, value)
+            null -> {
+                budget.addEntry()
+                putInObject(emptyMap<String, Any?>(), path, index, value, budget)
+            }
+            is Map<*, *> -> putInObject(current, path, index, value, budget)
             is List<*> -> {
                 val position = arrayIndex(path[index])
                 if (position >= current.size) reject()
-                current.toMutableList().also { it[position] = putValue(it[position], path, index + 1, value) }
+                budget.charge(current.size)
+                current.toMutableList().also { it[position] = putValue(it[position], path, index + 1, value, budget) }
             }
             else -> reject()
         }
@@ -424,10 +470,31 @@ internal object A2UiSurfaceReader {
         return raw.toIntOrNull() ?: reject()
     }
 
+    private fun checkAcyclic(state: State) {
+        val incoming = mutableMapOf<String, Int>()
+        for (node in state.nodes.values) {
+            for (child in node.childIds()) incoming[child] = (incoming[child] ?: 0) + 1
+        }
+        val ready = ArrayDeque(state.nodes.keys.filter { it !in incoming })
+        var settled = 0
+        while (ready.isNotEmpty()) {
+            val id = ready.removeLast()
+            settled += 1
+            for (child in state.nodes.getValue(id).childIds()) {
+                val remaining = incoming.getValue(child) - 1
+                incoming[child] = remaining
+                if (remaining == 0) ready.addLast(child)
+            }
+        }
+        if (settled != state.nodes.size) reject()
+    }
+
     private fun checkGraph(state: State) {
+        if (state.root !in state.nodes) reject()
         for (node in state.nodes.values) {
             if (node.childIds().any { it !in state.nodes }) reject()
         }
+        checkAcyclic(state)
         var visits = 0
         val pending = ArrayDeque(listOf(state.root to 0))
         while (pending.isNotEmpty()) {
@@ -438,22 +505,22 @@ internal object A2UiSurfaceReader {
         }
     }
 
-    private fun plainObject(source: JsonObject, depth: Int, entries: EntryCounter): Map<String, Any?> {
+    private fun plainObject(source: JsonObject, depth: Int, budget: ReplayBudget): Map<String, Any?> {
         if (depth > A2UiReplayLimits.DATA_DEPTH) reject()
-        entries.add()
-        return source.mapValues { (_, value) -> plainValue(value, depth + 1, entries) }
+        budget.addEntry()
+        return source.mapValues { (_, value) -> plainValue(value, depth + 1, budget) }
     }
 
-    private fun plainValue(source: JsonElement, depth: Int, entries: EntryCounter): Any? {
-        if (source is JsonObject) return plainObject(source, depth, entries)
+    private fun plainValue(source: JsonElement, depth: Int, budget: ReplayBudget): Any? {
+        if (source is JsonObject) return plainObject(source, depth, budget)
         if (depth > A2UiReplayLimits.DATA_DEPTH) reject()
-        entries.add()
+        budget.addEntry()
         return when (source) {
-            is JsonArray -> source.map { plainValue(it, depth + 1, entries) }
+            is JsonArray -> source.map { plainValue(it, depth + 1, budget) }
             is JsonNull -> null
             is JsonPrimitive -> when {
                 source.isString -> source.content
-                else -> source.booleanOrNull ?: source.longOrNull ?: source.doubleOrNull ?: source.content
+                else -> source.booleanOrNull ?: source.longOrNull ?: source.doubleOrNull ?: reject()
             }
             is JsonObject -> reject()
         }

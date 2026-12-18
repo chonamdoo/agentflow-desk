@@ -34,6 +34,9 @@ final class A2UiReplayCorpusTests: XCTestCase {
             return .string(String(repeating: "a", count: try XCTUnwrap(argument.intValue)))
         case "$nest":
             return (0..<(try XCTUnwrap(argument.intValue))).reduce(.bool(true)) { inner, _ in .object(["n": inner]) }
+        case "$keys":
+            let count = try XCTUnwrap(argument.intValue)
+            return .object(Dictionary(uniqueKeysWithValues: (0..<count).map { ("k\($0)", .int(1)) }))
         case "$join":
             let parts = try XCTUnwrap(expand(argument, templates).arrayValue)
             return .string(parts.compactMap(\.stringValue).joined())
@@ -85,7 +88,8 @@ final class A2UiReplayCorpusTests: XCTestCase {
             "identifierBytes": A2UiReplayLimits.identifierBytes,
             "pointerBytes": A2UiReplayLimits.pointerBytes,
             "stringBytes": A2UiReplayLimits.stringBytes,
-            "replayCost": A2UiReplayLimits.replayCost
+            "replayCost": A2UiReplayLimits.replayCost,
+            "numberBytes": A2UiReplayLimits.numberBytes
         ])
     }
 
@@ -126,6 +130,9 @@ final class A2UiReplayCorpusTests: XCTestCase {
                 XCTAssertEqual(block.id, expected["blockId"]?.stringValue, name)
                 XCTAssertEqual(block.title, expected["title"]?.stringValue, name)
                 XCTAssertEqual(block.fields.first?.value, expected["value"]?.stringValue, name)
+                if let submitLabel = expected["submitLabel"]?.stringValue {
+                    XCTAssertEqual(block.submitLabel, submitLabel, name)
+                }
             } else {
                 XCTAssertTrue(block.rawKind.hasPrefix("a2ui_rejected:"), "\(name): \(block.rawKind)")
                 XCTAssertTrue(block.fields.isEmpty, name)
@@ -135,6 +142,144 @@ final class A2UiReplayCorpusTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testDefaultDecoderCollapsesCanonicallyEquivalentKeys() throws {
+        for raw in [#"{"K":1,"\u212a":2}"#, #"{"\u212a":2,"K":1}"#] {
+            let decoded = try JSONDecoder().decode([String: JsonValue].self, from: Data(raw.utf8))
+            XCTAssertEqual(decoded.count, 1, raw)
+            let restored = try XCTUnwrap(A2UiLosslessJson.parse(raw).objectValue)
+            XCTAssertEqual(restored.keys.map { Array($0.utf8) }, [Array("\u{212A}".utf8)], raw)
+        }
+    }
+
+    func testLosslessParserMatchesTheDefaultDecoder() throws {
+        let raw = #" {"a":[1,-2.5,1.0,1e2,true,false,null],"b":"\"\\\/\b\f\n\r\t\uac00\ud83d\ude00","c":{},"d":[ ]} "#
+        XCTAssertEqual(try A2UiLosslessJson.parse(raw), try JSONDecoder().decode(JsonValue.self, from: Data(raw.utf8)))
+        for broken in ["", "{", #"{"a":}"#, "[1,]", "01", "1 2", #""\ud800""#, "nul", "-"] {
+            XCTAssertThrowsError(try A2UiLosslessJson.parse(broken), broken)
+        }
+    }
+
+    func testRawValuesHaveTheSharedOutcome() throws {
+        let shared = try corpus()
+        let templates = try XCTUnwrap(shared["templates"]?.objectValue)
+        let cases = try XCTUnwrap(shared["rawValues"]?.arrayValue)
+        XCTAssertFalse(cases.isEmpty)
+        let bundled = String(decoding: try JSONEncoder().encode(expand(.string("$bundled"), templates)), as: UTF8.self)
+        for entry in cases {
+            let spec = try XCTUnwrap(entry.objectValue)
+            let name = try XCTUnwrap(spec["name"]?.stringValue)
+            let raw = try XCTUnwrap(expand(XCTUnwrap(spec["raw"]), templates).stringValue, name)
+            let isCard = spec["outcome"]?.stringValue == "card"
+            let content = #"{"messages":[\#(bundled),{"updateDataModel":{"surfaceId":"bot-form","value":\#(raw)}}]}"#
+
+            let stored = #"[{"blockId":"saved","fenceIndex":0,"block":\#(content)}]"#
+            let core = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: stored, agentName: "봇").first, name)
+            XCTAssertEqual(core.block.rawKind == "form", isCard, name)
+
+            let frame = SseFrame(
+                data: #"{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:saved","activityType":"genui","content":\#(content)}"#
+            )
+            var live: GenUiBlock?
+            if case .activitySnapshot(_, _, let decoded, _, _)? = try? SseLineParser.decodeAgUiEvent(from: frame) {
+                live = map(decoded)
+            }
+            XCTAssertEqual(live?.rawKind == "form", isCard, name)
+        }
+    }
+
+    func testActivityDeltaKeepsTheUnsafeKeySpelling() throws {
+        let frame = SseFrame(data: #"""
+        {"type":"ACTIVITY_DELTA","messageId":"genui:saved","activityType":"genui","patch":[{"op":"add","path":"/dataModel","value":{"K":1,"\u212a":2}}]}
+        """#)
+        guard case .activityDelta(_, _, let patch, _) = try SseLineParser.decodeAgUiEvent(from: frame),
+              case .add(_, let value)? = patch.first else { return XCTFail("unexpected event") }
+        XCTAssertEqual(value.objectValue?.keys.map { Array($0.utf8) }, [Array("\u{212A}".utf8)])
+    }
+
+    func testStoredChoicesSurviveNestedSurfaceKeys() throws {
+        let shared = try corpus()
+        let templates = try XCTUnwrap(shared["templates"]?.objectValue)
+        let cases = try XCTUnwrap(shared["storedChoices"]?.arrayValue)
+        XCTAssertFalse(cases.isEmpty)
+        for entry in cases {
+            let spec = try XCTUnwrap(entry.objectValue)
+            let name = try XCTUnwrap(spec["name"]?.stringValue)
+            let block = try expand(XCTUnwrap(spec["block"]), templates)
+            let stored = JsonValue.array([.object(["blockId": .string("i:0"), "fenceIndex": .int(0), "block": block])])
+            let json = String(decoding: try JSONEncoder().encode(stored), as: UTF8.self)
+            let core = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first, name)
+            XCTAssertEqual(core.block.rawKind, "choice_list", name)
+            XCTAssertEqual(core.block.title, "고르기", name)
+            XCTAssertEqual(core.block.options.map(\.id), ["a"], name)
+        }
+    }
+
+    func testStoredSurfacesReplayEvenWhenTheyDeclareAChoice() throws {
+        let shared = try corpus()
+        let templates = try XCTUnwrap(shared["templates"]?.objectValue)
+        let cases = try XCTUnwrap(shared["storedSurfaces"]?.arrayValue)
+        XCTAssertFalse(cases.isEmpty)
+        for entry in cases {
+            let spec = try XCTUnwrap(entry.objectValue)
+            let name = try XCTUnwrap(spec["name"]?.stringValue)
+            let block = try expand(XCTUnwrap(spec["block"]), templates)
+            let stored = JsonValue.array([.object(["blockId": .string("i:0"), "fenceIndex": .int(0), "block": block])])
+            let json = String(decoding: try JSONEncoder().encode(stored), as: UTF8.self)
+            let core = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: json, agentName: "봇").first, name)
+            XCTAssertEqual(core.block.id, "i:0", name)
+            if spec["outcome"]?.stringValue == "card" {
+                XCTAssertEqual(core.block.rawKind, "choice_list", name)
+                XCTAssertEqual(core.block.title, "고르기", name)
+                XCTAssertEqual(core.block.options.map(\.id), ["a"], name)
+            } else {
+                XCTAssertTrue(core.block.rawKind.hasPrefix("a2ui_rejected:"), "\(name): \(core.block.rawKind)")
+                XCTAssertTrue(core.block.options.isEmpty, name)
+            }
+        }
+    }
+
+    func testSessionBlockSourcesKeepTheResponseText() throws {
+        let raw = #"""
+        {"session":null,"items":[{"item":{"id":"m1","genuiBlocks": [ {"K":1,"\u212a":2} ] }},{"position":2,"item":null},{"item":{"genuiBlocks":[1e400]}}]}
+        """#
+        XCTAssertEqual(
+            try A2UiLosslessJson.sessionBlockSources(in: Data(raw.utf8)),
+            [#"[ {"K":1,"\u212a":2} ]"#, nil, "[1e400]"]
+        )
+        XCTAssertEqual(try A2UiLosslessJson.sessionBlockSources(in: Data(#"{"items":null}"#.utf8)), [])
+        for broken in [
+            #"{"items":[{"item":{"genuiBlocks":[],"genuiBlocks":[]}}]}"#, #"{"items":[{"item":{},"item":{}}]}"#,
+            #"{"items":[],"items":[]}"#, #"{"items":[]"#, #"{"items":[]} 1"#
+        ] {
+            XCTAssertThrowsError(try A2UiLosslessJson.sessionBlockSources(in: Data(broken.utf8)), broken)
+        }
+    }
+
+    func testRejectedIdentityIsNotReused() throws {
+        let templates = try XCTUnwrap(corpus()["templates"]?.objectValue)
+        let messages = JsonValue.array([try expand(.string("$bundled"), templates)])
+        let kelvin = try XCTUnwrap(map(["blockId": .string("bot-\u{212A}"), "messages": messages]))
+        let fullwidth = try XCTUnwrap(map(["blockId": .string("bot-\u{FF2B}"), "messages": messages]))
+        XCTAssertTrue(kelvin.rawKind.hasPrefix("a2ui_rejected:"))
+        XCTAssertNotEqual(kelvin.id, "bot-K")
+        XCTAssertNotEqual(kelvin.id, fullwidth.id)
+        XCTAssertTrue(kelvin.id.utf8.allSatisfy { $0 < 0x80 })
+    }
+
+    func testOversizedIdentityOrKindIsNeverInteractive() throws {
+        let padding = String(repeating: " ", count: A2UiReplayLimits.identifierBytes)
+        func block(_ id: String, _ kind: String) throws -> GenUiBlock {
+            try XCTUnwrap(map([
+                "blockId": .string(id), "kind": .string(kind),
+                "options": .array([.object(["id": .string("a"), "title": .string("A")])])
+            ]))
+        }
+        XCTAssertEqual(try block("saved", "choice_list").rawKind, "choice_list")
+        XCTAssertEqual(try block("saved" + padding, "choice_list").rawKind, "unsupported")
+        XCTAssertEqual(try block("saved", "choice_list" + padding).rawKind, "unsupported")
+        XCTAssertLessThanOrEqual(try block("saved" + padding, "choice_list").id.utf8.count, A2UiReplayLimits.identifierBytes)
     }
 
     func testCoreReplayKeepsTheStoredIdAndStaysSubmitted() throws {
