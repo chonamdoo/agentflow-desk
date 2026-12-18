@@ -631,6 +631,7 @@ impl LspManager {
         shutdown: watch::Receiver<bool>,
         db: Option<Arc<DeskDb>>,
     ) -> Arc<Self> {
+        process::sweep_stale_lsp_cache_dir(&data_dir);
         let enforcement_grade = config
             .enforcement_grade_override
             .unwrap_or_else(EnforcementGrade::detect);
@@ -1662,7 +1663,7 @@ impl LspManager {
                     return Ok((existing, guard));
                 } else {
                     map.remove(key);
-                    self.record_retired_metrics(&existing);
+                    self.close_displaced(existing);
                 }
             }
         }
