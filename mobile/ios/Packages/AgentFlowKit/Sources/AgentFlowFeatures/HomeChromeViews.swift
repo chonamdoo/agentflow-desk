@@ -623,27 +623,27 @@ struct HomeAssistantProse: View {
                     }
                 case .fence(let fenceIndex):
                     if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
-                        genUiCard(for: core.block)
+                        genUiCard(for: core)
                     }
                 }
             }
             ForEach(trailingBlocks) { core in
-                genUiCard(for: core.block)
+                genUiCard(for: core)
             }
         }
         .padding(.vertical, AgentFlowSpace.u1)
     }
 
     @ViewBuilder
-    private func genUiCard(for block: GenUiBlock) -> some View {
-        let isChoice = block.rawKind == GenUiAllowedKind.choiceList.rawValue
-        let isSubmitted = submittedBlockIds.contains(block.id) || !isChoice
+    private func genUiCard(for core: CoreGenUiBlock) -> some View {
+        let isSubmitted = submittedBlockIds.contains(core.block.id) || !core.isSelectable
         GenUiFrameView(
-            block: block,
+            block: core.block,
             isSubmitted: isSubmitted,
             isSending: isSendingChoice,
-            onSelectChoice: isChoice && canChoose && onSelectChoice != nil ? { optionId in
-                onSelectChoice?(block, optionId)
+            onSelectChoice: core.isSelectable && canChoose && onSelectChoice != nil ? { optionId in
+                guard core.selectableOption(id: optionId) != nil else { return }
+                onSelectChoice?(core.block, optionId)
             } : nil
         )
     }

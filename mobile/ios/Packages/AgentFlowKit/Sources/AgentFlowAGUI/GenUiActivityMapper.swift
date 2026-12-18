@@ -10,11 +10,18 @@ import Foundation
 public struct CoreGenUiBlock: Identifiable, Sendable, Equatable {
     public let fenceIndex: Int
     public let block: GenUiBlock
+    public let isReplayed: Bool
     public var id: String { block.id }
+    public var isSelectable: Bool { !isReplayed && block.rawKind == GenUiAllowedKind.choiceList.rawValue }
 
-    public init(fenceIndex: Int, block: GenUiBlock) {
+    public init(fenceIndex: Int, block: GenUiBlock, isReplayed: Bool = false) {
         self.fenceIndex = fenceIndex
         self.block = block
+        self.isReplayed = isReplayed
+    }
+
+    public func selectableOption(id optionId: String) -> GenUiOption? {
+        isSelectable ? block.options.first { $0.id == optionId } : nil
     }
 }
 
@@ -46,7 +53,7 @@ public enum GenUiActivityMapper {
         let result = surfaceResult(
             of: content, blockId: blockId, submissionId: blockId, agentName: "", isSubmitted: false
         )
-        guard case .rejected(_, _, let fallbackText)? = result else { return nil }
+        guard case .rejected(_, _, let fallbackText)? = result?.outcome else { return nil }
         var kept = rejectedContent
         kept["title"] = string(content["title"]).map(JsonValue.string)
         kept["fallback"] = .string(string(content["fallback"]) ?? fallbackText)
@@ -56,20 +63,22 @@ public enum GenUiActivityMapper {
 
     private static func surfaceResult(
         of content: [String: JsonValue], blockId: String, submissionId: String?, agentName: String, isSubmitted: Bool
-    ) -> A2UiValidationResult? {
+    ) -> (outcome: A2UiValidationResult, isReplayed: Bool)? {
         let read = A2UiSurfaceReader.read(content, blockId: blockId)
         if case .absent = read { return nil }
         guard case .ready(let surface, let replayed) = read, let submissionId,
               let result = validate(surface, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted)
         else {
-            return .rejected(
+            let unreadable = A2UiValidationResult.rejected(
                 code: "invalid_surface", message: "Unreadable A2UI surface", fallbackText: "유효하지 않은 A2UI 블록입니다."
             )
+            return (unreadable, false)
         }
-        guard !replayed, case .valid(let flat) = result else { return result }
-        return A2UiSurfaceValidator.relabel(
+        guard !replayed, case .valid(let flat) = result else { return (result, replayed) }
+        let labeled = A2UiSurfaceValidator.relabel(
             flat, title: string(content["title"]), submitLabel: string(content["submitLabel"])
         )
+        return (labeled, false)
     }
 
     private static func messageBlockId(_ messageId: String) -> String {
@@ -119,8 +128,8 @@ public enum GenUiActivityMapper {
             content["blockId"] = .string(blockId)
             content["status"] = .string("submitted")
             let item = AgUiActivityItem(id: "\(activityType):\(blockId)", activityType: activityType, content: content, timestamp: 0)
-            return block(from: item, agentName: agentName, isVerified: true)
-                .map { CoreGenUiBlock(fenceIndex: fenceIndex, block: $0) }
+            return mapped(item, agentName: agentName, isVerified: true)
+                .map { CoreGenUiBlock(fenceIndex: fenceIndex, block: $0.block, isReplayed: $0.isReplayed) }
         }
         func isRejected(_ core: CoreGenUiBlock) -> Bool { core.block.rawKind.hasPrefix(rejectedKindPrefix) }
         let usedFences = Set(cores.filter { !isRejected($0) }.map(\.fenceIndex))
@@ -180,10 +189,12 @@ public enum GenUiActivityMapper {
     }
 
     public static func block(from item: AgUiActivityItem, agentName: String) -> GenUiBlock? {
-        block(from: item, agentName: agentName, isVerified: false)
+        mapped(item, agentName: agentName, isVerified: false)?.block
     }
 
-    private static func block(from item: AgUiActivityItem, agentName: String, isVerified: Bool) -> GenUiBlock? {
+    private static func mapped(
+        _ item: AgUiActivityItem, agentName: String, isVerified: Bool
+    ) -> (block: GenUiBlock, isReplayed: Bool)? {
         guard isGenUi(item.activityType) else { return nil }
         let c = item.content
         let messageBlockId = Self.messageBlockId(item.id)
@@ -197,16 +208,17 @@ public enum GenUiActivityMapper {
         let submissionId = item.boundBlockId ?? exactSubmissionId(declared: c["blockId"], messageBlockId: messageBlockId)
         let safeId = submissionId ?? rejectedId(rawBlockId)
         guard !item.isRejected, isVerified || isWellFormed(c) else {
-            return rejectedStoredBlock(
+            let rejected = rejectedStoredBlock(
                 id: safeId, code: "invalid_surface", content: c, agentName: agentName, isSubmitted: isSubmitted
             )
+            return (rejected, false)
         }
         if let result = surfaceResult(
             of: c, blockId: safeId, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted
         ) {
-            switch result {
+            switch result.outcome {
             case .rejected(let code, _, let fallbackText):
-                return GenUiBlock(
+                let rejected = GenUiBlock(
                     id: safeId,
                     rawKind: rejectedKindPrefix + code,
                     agentName: agentName,
@@ -214,16 +226,18 @@ public enum GenUiActivityMapper {
                     plainTextFallback: string(c["fallback"]) ?? fallbackText,
                     isSubmitted: isSubmitted
                 )
+                return (rejected, result.isReplayed)
             case .valid(let validatedBlock):
-                return attachDecisionEvidence(to: validatedBlock, content: c)
+                return (attachDecisionEvidence(to: validatedBlock, content: c), result.isReplayed)
             }
         }
 
         guard !kind.isEmpty else { return nil }
         guard !hasBoundedId || (submissionId != nil && !hasUnusableId(c["blockId"])) else {
-            return rejectedStoredBlock(
+            let rejected = rejectedStoredBlock(
                 id: safeId, code: "invalid_surface", content: c, agentName: agentName, isSubmitted: isSubmitted
             )
+            return (rejected, false)
         }
         let title = string(c["title"]) ?? ""
         let normalizedKind = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -283,7 +297,7 @@ public enum GenUiActivityMapper {
             plainTextFallback: string(c["fallback"]) ?? title,
             isSubmitted: isSubmitted
         )
-        return attachDecisionEvidence(to: baseBlock, content: c)
+        return (attachDecisionEvidence(to: baseBlock, content: c), false)
     }
 
     private static func allowsOptions(for normalizedKind: String) -> Bool {
