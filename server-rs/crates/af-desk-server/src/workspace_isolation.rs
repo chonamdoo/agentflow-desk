@@ -512,6 +512,13 @@ fn get_or_insert_workspace_lock(cwd: &Path) -> Arc<AsyncMutex<()>> {
     created
 }
 
+pub fn try_acquire_workspace_write_lease(cwd: &Path) -> Option<WorkspaceWriteLease> {
+    let lock = get_or_insert_workspace_lock(cwd);
+    lock.try_lock_owned()
+        .ok()
+        .map(|guard| WorkspaceWriteLease { _guard: guard })
+}
+
 pub async fn acquire_workspace_write_lease(cwd: &Path) -> WorkspaceWriteLease {
     let lock = get_or_insert_workspace_lock(cwd);
     let guard = lock.lock_owned().await;

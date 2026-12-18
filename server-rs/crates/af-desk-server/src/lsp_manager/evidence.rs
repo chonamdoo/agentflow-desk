@@ -1129,7 +1129,11 @@ pub fn build_evidence_value_for_reply(
             json!(build_bounded_symbol_evidence(&ctx, op, &reply.symbols))
         }
         LspCapabilityOp::Diagnostics => {
-            json!(build_bounded_diagnostic_evidence(&ctx, &reply.diagnostics))
+            let mut env = json!(build_bounded_diagnostic_evidence(&ctx, &reply.diagnostics));
+            if let (Some(obj), Some(state)) = (env.as_object_mut(), reply.diagnostics_state) {
+                obj.insert("diagnosticsState".to_string(), json!(state));
+            }
+            env
         }
         LspCapabilityOp::Hover => {
             let env = build_bounded_hover_evidence(
@@ -1789,6 +1793,7 @@ mod tests {
             diagnostics: Vec::new(),
             hover: None,
             diagnostics_generation: None,
+            diagnostics_state: None,
             document_version: None,
             impact: Some(impact),
         };

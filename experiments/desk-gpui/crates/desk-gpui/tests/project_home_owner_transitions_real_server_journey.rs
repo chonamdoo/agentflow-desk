@@ -2608,7 +2608,22 @@ pub fn run() {
                 .await;
 
                 let assert_composer_pinned_900x640 =
-                    |stage: &str, probe: &crate::bots_pane::LayoutProbe| {
+                    |stage: &str,
+                     app: &Entity<DeskApp>,
+                     probe: &crate::bots_pane::LayoutProbe,
+                     cx: &mut gpui::AsyncApp| {
+                        let (content_top, content_bottom, footer_height) = app
+                            .read_with(cx, |app, cx| {
+                                let confirm_count = app.inbox_pane.read(cx).actionable_count();
+                                let footer_height =
+                                    app.shell_footer_layout(900.0, confirm_count).footer_height;
+                                (
+                                    crate::theme::SHELL_METRICS.top_bar_height(900.0),
+                                    640.0 - footer_height,
+                                    footer_height,
+                                )
+                            })
+                            .expect("read 900x640 shell bounds");
                         let map = probe.lock().expect("narrow probe");
                         let card = *map
                             .get("thread-composer-card")
@@ -2620,15 +2635,15 @@ pub fn run() {
                         let card_bottom = f32::from(card.origin.y + card.size.height);
                         let btn_bottom = f32::from(send_btn.origin.y + send_btn.size.height);
                         assert!(
-                            card_top >= 48.0 && card_bottom <= 610.0,
-                            "{stage}: thread-composer-card escaped 900x640 content bounds (48..610): top={card_top:.1} bottom={card_bottom:.1} h={:.1}",
+                            card_top >= content_top && card_bottom <= content_bottom,
+                            "{stage}: thread-composer-card escaped 900x640 content bounds ({content_top:.1}..{content_bottom:.1}, footer={footer_height:.1}): top={card_top:.1} bottom={card_bottom:.1} h={:.1}",
                             f32::from(card.size.height)
                         );
                         assert!(
-                            btn_bottom <= 610.0,
-                            "{stage}: thread-send-btn escaped 900x640 bottom (<=610): bottom={btn_bottom:.1}"
+                            btn_bottom <= card_bottom && btn_bottom <= content_bottom,
+                            "{stage}: thread-send-btn escaped 900x640 bottom (<={content_bottom:.1}, card_bottom={card_bottom:.1}): bottom={btn_bottom:.1}"
                         );
-                        (card_top, card_bottom, btn_bottom)
+                        (card_top, card_bottom, btn_bottom, footer_height)
                     };
 
                 for (theme_label, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
@@ -2638,15 +2653,53 @@ pub fn run() {
                         })
                         .expect("set narrow theme");
                     settle_and_draw(cx, narrow_any_win).await;
-                    let (t, b, sb) = assert_composer_pinned_900x640(
+                    let (t, b, sb, fh) = assert_composer_pinned_900x640(
                         &format!("900x640-home-starters-{theme_label}"),
+                        &narrow_app,
                         &narrow_probe,
+                        cx,
                     );
+                    assert_eq!(fh, 0.0, "idle 900x640 home must hide status bar");
                     println!(
-                        "NARROW_900X640_HOME_STARTERS_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1}",
+                        "NARROW_900X640_HOME_STARTERS_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1} footer={fh:.1}",
                         theme_label.to_ascii_uppercase()
                     );
                 }
+
+                for (theme_label, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+                    narrow_app
+                        .update(cx, |app, cx| {
+                            app.refreshing_usage = true;
+                            app.set_theme_mode(mode, cx);
+                        })
+                        .expect("set narrow theme with active status bar");
+                    settle_and_draw(cx, narrow_any_win).await;
+                    let (t, b, sb, fh) = assert_composer_pinned_900x640(
+                        &format!("900x640-home-starters-status-bar-{theme_label}"),
+                        &narrow_app,
+                        &narrow_probe,
+                        cx,
+                    );
+                    assert_eq!(
+                        fh,
+                        crate::STATUS_BAR_HEIGHT_PX,
+                        "active status bar on 900x640 must reserve STATUS_BAR_HEIGHT_PX"
+                    );
+                    assert!(
+                        b <= 640.0 - crate::STATUS_BAR_HEIGHT_PX,
+                        "900x640 active status bar must keep composer above 610.0: bottom={b:.1}"
+                    );
+                    println!(
+                        "NARROW_900X640_HOME_STARTERS_STATUS_BAR_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1} footer={fh:.1}",
+                        theme_label.to_ascii_uppercase()
+                    );
+                }
+                narrow_app
+                    .update(cx, |app, cx| {
+                        app.refreshing_usage = false;
+                        cx.notify();
+                    })
+                    .expect("clear refreshing_usage after status bar check");
 
                 let orch_sid_900 = narrow_app
                     .read_with(cx, |app, _| app.active_session_id.clone())
@@ -2671,12 +2724,14 @@ pub fn run() {
                         })
                         .expect("set narrow theme undo");
                     settle_and_draw(cx, narrow_any_win).await;
-                    let (t, b, sb) = assert_composer_pinned_900x640(
+                    let (t, b, sb, fh) = assert_composer_pinned_900x640(
                         &format!("900x640-starter-undo-{theme_label}"),
+                        &narrow_app,
                         &narrow_probe,
+                        cx,
                     );
                     println!(
-                        "NARROW_900X640_STARTER_UNDO_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1}",
+                        "NARROW_900X640_STARTER_UNDO_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1} footer={fh:.1}",
                         theme_label.to_ascii_uppercase()
                     );
                 }
@@ -2786,12 +2841,14 @@ pub fn run() {
                         })
                         .expect("set narrow theme ambiguous");
                     settle_and_draw(cx, narrow_any_win).await;
-                    let (t, b, sb) = assert_composer_pinned_900x640(
+                    let (t, b, sb, fh) = assert_composer_pinned_900x640(
                         &format!("900x640-ambiguous-banner-{theme_label}"),
+                        &narrow_app,
                         &narrow_probe,
+                        cx,
                     );
                     println!(
-                        "NARROW_900X640_AMBIGUOUS_BANNER_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1}",
+                        "NARROW_900X640_AMBIGUOUS_BANNER_{} composer_top={t:.1} composer_bottom={b:.1} send_bottom={sb:.1} footer={fh:.1}",
                         theme_label.to_ascii_uppercase()
                     );
                 }
@@ -2824,6 +2881,61 @@ pub fn run() {
                 drop(server_guard_exit.lock().expect("server process").take().expect("running server"));
                 assert!(runtime_flow.block_on(client_flow.get_room(&room_id)).is_err(), "server must really be offline");
                 wait_for_ui(cx, &app_entity, "actual transport closes before queueing", |cx| app_entity.read_with(cx, |app,_| !app.surface_state.connection.connected).expect("offline surface")).await;
+                wait_for_ui(
+                    cx,
+                    &app_entity,
+                    "reconnect attempt records Korean sidebar disconnect error",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, cx| app.task_pane.read(cx).error_message.is_some())
+                            .expect("read sidebar error_message")
+                    },
+                )
+                .await;
+                let (disconnect_detail, sidebar_err) = app_entity
+                    .read_with(cx, |app, cx| {
+                        (
+                            crate::banners::disconnect_banner_detail(&app.surface_state.connection),
+                            app.task_pane
+                                .read(cx)
+                                .error_message
+                                .clone()
+                                .expect("sidebar disconnect error"),
+                        )
+                    })
+                    .expect("read disconnect copy");
+                for (label, text) in [
+                    ("disconnect_banner_detail", disconnect_detail.as_str()),
+                    ("sidebar_error_message", sidebar_err.as_str()),
+                ] {
+                    assert!(
+                        text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                        "{label} must be Korean: {text:?}"
+                    );
+                    for forbidden in [
+                        "IO error",
+                        "io error",
+                        "Connection refused",
+                        "os error",
+                        "realtime disconnected",
+                        "heartbeat timeout",
+                        "transport error",
+                    ] {
+                        assert!(
+                            !text.contains(forbidden),
+                            "{label} leaked raw English fragment {forbidden:?}: {text:?}"
+                        );
+                    }
+                }
+                for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                    app_entity
+                        .update(cx, |app, cx| app.set_theme_mode(mode, cx))
+                        .expect("switch theme during real disconnect");
+                    settle_and_draw(cx, any_win).await;
+                }
+                println!(
+                    "REAL_SERVER_DISCONNECT_KOREAN_COPY_VERIFIED detail={disconnect_detail:?} sidebar_err={sidebar_err:?}"
+                );
                 let queued_text = "실제 전송 중단 후 한 번만 도착할 요청";
                 set_bots_draft(cx, &app_entity, queued_text, None);
                 app_entity.update(cx, |app,cx| app.bots_pane.update(cx, |pane,cx| pane.trigger_submit(cx))).expect("send during actual outage");

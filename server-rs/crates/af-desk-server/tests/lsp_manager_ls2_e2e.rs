@@ -18,12 +18,16 @@ use af_desk_server::lsp_manager::install::{
     ApprovalOrigin, BinaryOrigin, CompatibilityState, InstallApprovalRequest,
     InstallArtifactSource, InstallBinding, InstallLifecycleState, InstallPreviewInput,
     InstallSourceSpec, LspInstallCoordinator, LspLanguage, StrictOfflineRejectSource,
-    cleanup_stale_partials_on_boot, probe_server_host, validate_archive_entry_path,
+    TsServerProbe, cleanup_stale_partials_on_boot, probe_server_host,
+    probe_workspace_typescript_tsserver, typescript_incompatible_error,
+    validate_archive_entry_path,
 };
 use af_desk_server::lsp_manager::process::{
     EnforcementGrade, MemoryEnforcementPolicy, SystemRssSampler,
 };
-use af_desk_server::lsp_manager::routes::{LspRouteContext, try_handle_lsp};
+use af_desk_server::lsp_manager::routes::{
+    LspRouteContext, try_handle_lsp, try_handle_lsp_with_query,
+};
 use af_desk_server::lsp_manager::{BinarySpec, LspError, LspManager, LspManagerConfig};
 use af_desk_server::providers::{
     AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
@@ -1944,6 +1948,674 @@ async fn ls2_r2_broken_host_proxy_falls_back_to_managed_and_raii_drop_cleans_ins
         .await
         .expect("subsequent install succeeds after dropped future RAII cleanup");
     assert_eq!(retry_res.state, InstallLifecycleState::Installed);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ls2_typescript_7_without_tsserver_reports_incompatible_while_ts6_projects_work() {
+    let root = std::env::temp_dir().join(format!("af-ls2-ts702-{}", Uuid::new_v4()));
+    let data = root.join("data");
+    let global_prefix = root.join("global-node");
+    let global_bin = global_prefix.join("bin");
+    let ts_lsp_pkg = global_prefix
+        .join("lib")
+        .join("node_modules")
+        .join("typescript-language-server");
+    let global_ts_pkg = global_prefix
+        .join("lib")
+        .join("node_modules")
+        .join("typescript");
+    fs::create_dir_all(&data).expect("mkdir data");
+    fs::create_dir_all(&global_bin).expect("mkdir global bin");
+    fs::create_dir_all(ts_lsp_pkg.join("lib")).expect("mkdir ts lsp lib");
+    fs::create_dir_all(global_ts_pkg.join("lib")).expect("mkdir global ts lib");
+
+    make_executable(&global_bin.join("node"), "#!/bin/sh\necho v24.14.1\n");
+    fs::write(
+        ts_lsp_pkg.join("package.json"),
+        r#"{"name":"typescript-language-server","version":"6.0.2"}"#,
+    )
+    .expect("write ts lsp package.json");
+    let cli_mjs = ts_lsp_pkg.join("lib").join("cli.mjs");
+    make_executable(&cli_mjs, "#!/bin/sh\necho 6.0.2\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&cli_mjs, global_bin.join("typescript-language-server"))
+        .expect("symlink ts lsp");
+    fs::write(
+        global_ts_pkg.join("package.json"),
+        r#"{"name":"typescript","version":"7.0.2"}"#,
+    )
+    .expect("write global ts 7.0.2 package.json");
+
+    let ws_ts7 = root.join("ws-ts7");
+    fs::create_dir_all(ws_ts7.join("node_modules/typescript/lib")).expect("mkdir ws7 ts");
+    fs::create_dir_all(ws_ts7.join("src")).expect("mkdir ws7 src");
+    fs::write(
+        ws_ts7.join("node_modules/typescript/package.json"),
+        r#"{"name":"typescript","version":"7.0.2"}"#,
+    )
+    .expect("write ws7 package.json");
+    fs::write(ws_ts7.join("src/index.ts"), "export const x: number = 1;\n").expect("write ws7 ts");
+
+    let ws_ts6 = root.join("ws-ts6");
+    fs::create_dir_all(ws_ts6.join("node_modules/typescript/lib")).expect("mkdir ws6 ts");
+    fs::create_dir_all(ws_ts6.join("src")).expect("mkdir ws6 src");
+    fs::write(
+        ws_ts6.join("node_modules/typescript/package.json"),
+        r#"{"name":"typescript","version":"6.0.3"}"#,
+    )
+    .expect("write ws6 package.json");
+    fs::write(
+        ws_ts6.join("node_modules/typescript/lib/tsserver.js"),
+        "module.exports = {};\n",
+    )
+    .expect("write ws6 tsserver.js");
+    fs::write(ws_ts6.join("src/index.ts"), "export const y: number = 2;\n").expect("write ws6 ts");
+
+    let path_override = OsString::from(global_bin.as_os_str());
+    let host_report = probe_server_host(&data, LspLanguage::TypeScript, Some(&path_override), None);
+    assert!(!host_report.installed);
+    assert_eq!(host_report.compatibility, CompatibilityState::Incompatible);
+    assert_eq!(
+        host_report.compatibility_reason.as_deref(),
+        Some("missing_tsserver:typescript_7.0.2")
+    );
+    assert_eq!(host_report.detected_version.as_deref(), Some("6.0.2"));
+    assert!(host_report.runtime_available);
+    assert!(
+        host_report
+            .manual_guide
+            .recommended_command
+            .contains("typescript@6.0.3")
+    );
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cfg = LspManagerConfig {
+        path_override: Some(path_override.clone()),
+        ..Default::default()
+    };
+    let manager = LspManager::start_with_options(
+        data.clone(),
+        "host-ls2-ts702".into(),
+        cfg,
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        shutdown_rx,
+        None,
+    );
+
+    let ctx_empty = LspRouteContext {
+        manager: &manager,
+        host_mode: HostMode::Normal,
+        ingress_mode: &af_desk_server::auth::IngressMode::Local,
+        actor: "desktop_owner:local",
+        body: &[],
+        csp_host: None,
+        skip_csp: true,
+    };
+
+    let ws7_query = format!(
+        "worktreeRoot={}",
+        url::form_urlencoded::byte_serialize(ws_ts7.to_string_lossy().as_bytes())
+            .collect::<String>()
+    );
+    let ws6_query = format!(
+        "worktreeRoot={}",
+        url::form_urlencoded::byte_serialize(ws_ts6.to_string_lossy().as_bytes())
+            .collect::<String>()
+    );
+
+    let resp_ts7 = try_handle_lsp_with_query(
+        &Method::GET,
+        "/api/lsp/status",
+        Some(&ws7_query),
+        &ctx_empty,
+    )
+    .await
+    .expect("status ws7");
+    assert_eq!(resp_ts7.status(), StatusCode::OK);
+    let body_ts7: Value =
+        serde_json::from_slice(&resp_ts7.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ts_entry_7 = body_ts7["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["language"] == "type_script")
+        .unwrap();
+    assert_eq!(ts_entry_7["installed"], false);
+    assert_eq!(ts_entry_7["compatibility"], "incompatible");
+    assert_eq!(
+        ts_entry_7["compatibilityReason"],
+        "missing_tsserver:typescript_7.0.2"
+    );
+    assert!(
+        ts_entry_7["manualGuide"]["recommendedCommand"]
+            .as_str()
+            .unwrap()
+            .contains("typescript@6.0.3")
+    );
+
+    let rediscover_ts7 = try_handle_lsp_with_query(
+        &Method::POST,
+        "/api/lsp/rediscover",
+        Some(&ws7_query),
+        &ctx_empty,
+    )
+    .await
+    .expect("rediscover ws7");
+    assert_eq!(rediscover_ts7.status(), StatusCode::OK);
+    let rediscover_body_7: Value = serde_json::from_slice(
+        &rediscover_ts7
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let ts_rediscover_7 = rediscover_body_7["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["language"] == "type_script")
+        .unwrap();
+    assert_eq!(ts_rediscover_7["installed"], false);
+    assert_eq!(ts_rediscover_7["compatibility"], "incompatible");
+    assert_eq!(
+        ts_rediscover_7["compatibilityReason"],
+        "missing_tsserver:typescript_7.0.2"
+    );
+
+    let query_payload = serde_json::to_vec(&json!({
+        "language": "type_script",
+        "worktreeRoot": ws_ts7.display().to_string(),
+        "operation": "diagnostics",
+        "path": "src/index.ts",
+    }))
+    .unwrap();
+    let ctx_query = LspRouteContext {
+        manager: &manager,
+        host_mode: HostMode::Normal,
+        ingress_mode: &af_desk_server::auth::IngressMode::Local,
+        actor: "desktop_owner:local",
+        body: &query_payload,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let query_resp = try_handle_lsp_with_query(&Method::POST, "/api/lsp/query", None, &ctx_query)
+        .await
+        .expect("query ws7");
+    assert_eq!(query_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let query_body: Value =
+        serde_json::from_slice(&query_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(query_body["error"]["code"], "lsp_incompatible");
+    assert_eq!(query_body["error"]["fallback"], "Read/Grep/Glob");
+    let err_msg = query_body["error"]["message"].as_str().unwrap();
+    assert!(err_msg.contains("7.0.2"));
+    assert!(err_msg.contains("tsserver.js"));
+    assert!(err_msg.contains("typescript@6.0.3"));
+
+    let resp_ts6 = try_handle_lsp_with_query(
+        &Method::GET,
+        "/api/lsp/status",
+        Some(&ws6_query),
+        &ctx_empty,
+    )
+    .await
+    .expect("status ws6");
+    assert_eq!(resp_ts6.status(), StatusCode::OK);
+    let body_ts6: Value =
+        serde_json::from_slice(&resp_ts6.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ts_entry_6 = body_ts6["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["language"] == "type_script")
+        .unwrap();
+    assert_eq!(ts_entry_6["installed"], true);
+    assert_eq!(ts_entry_6["compatibility"], "compatible");
+    assert!(ts_entry_6["compatibilityReason"].is_null());
+
+    let resolved_ts6 = manager
+        .installs()
+        .resolve_launch_binary_for_worktree(LspLanguage::TypeScript, &ws_ts6)
+        .expect("ts6 launch binary resolves");
+    assert!(resolved_ts6.is_some());
+
+    fs::write(
+        global_ts_pkg.join("package.json"),
+        r#"{"name":"typescript","version":"6.0.3"}"#,
+    )
+    .expect("upgrade global ts to 6.0.3");
+    fs::write(
+        global_ts_pkg.join("lib").join("tsserver.js"),
+        "module.exports = {};\n",
+    )
+    .expect("write global tsserver.js");
+    let rediscover_isolated = try_handle_lsp_with_query(
+        &Method::POST,
+        "/api/lsp/rediscover",
+        Some(&ws7_query),
+        &ctx_empty,
+    )
+    .await
+    .expect("rediscover after ts6 bundled install");
+    let rediscover_iso_body: Value = serde_json::from_slice(
+        &rediscover_isolated
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let ts_iso = rediscover_iso_body["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["language"] == "type_script")
+        .unwrap();
+    assert_eq!(ts_iso["installed"], true);
+    assert_eq!(ts_iso["compatibility"], "compatible");
+
+    manager.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ls2_typescript_broken_host_falls_back_to_managed_and_rejects_invalid_worktree_query() {
+    let root = std::env::temp_dir().join(format!("af-ls2-ts-fallback-{}", Uuid::new_v4()));
+    let data = root.join("data");
+    let host_bin = root.join("host-bin");
+    let managed_ver_dir = data
+        .join("tools")
+        .join("lsp")
+        .join("typescript-language-server")
+        .join("6.0.2");
+    let ws = root.join("ws");
+    fs::create_dir_all(&host_bin).expect("mkdir host-bin");
+    fs::create_dir_all(&managed_ver_dir).expect("mkdir managed");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+
+    make_executable(&host_bin.join("node"), "#!/bin/sh\necho v24.14.1\n");
+    make_executable(
+        &host_bin.join("typescript-language-server"),
+        "#!/bin/sh\necho 'broken host shim' >&2\nexit 1\n",
+    );
+    let managed_bin = managed_ver_dir.join("typescript-language-server");
+    let managed_body = "#!/bin/sh\necho 6.0.2\n";
+    make_executable(&managed_bin, managed_body);
+    fs::write(
+        managed_ver_dir.join("typescript-language-server.sha256"),
+        format!("{}\n", sha256_hex(managed_body.as_bytes())),
+    )
+    .expect("write managed sha256 pin");
+
+    let db = open_test_db(&root);
+    let (_tx, rx) = watch::channel(false);
+    let cfg = LspManagerConfig {
+        path_override: Some(OsString::from(host_bin.as_os_str())),
+        ..Default::default()
+    };
+    let manager = LspManager::start_with_options(
+        data.clone(),
+        "host-ts-fallback".into(),
+        cfg,
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        Some(Arc::clone(&db)),
+    );
+
+    let uncached = manager
+        .installs()
+        .resolve_launch_binary_for_worktree(LspLanguage::TypeScript, &ws)
+        .expect("uncached broken host should fall back to managed")
+        .expect("managed binary must be selected");
+    assert_eq!(uncached.origin, BinaryOrigin::ManagedToolDir);
+    assert_eq!(uncached.path, managed_bin);
+
+    manager.installs().rediscover_all().await;
+    let report =
+        manager
+            .installs()
+            .discovery_report_for_worktree(LspLanguage::TypeScript, None, Some(&ws));
+    assert!(report.installed);
+    assert_eq!(report.origin, Some(BinaryOrigin::ManagedToolDir));
+    assert_eq!(report.compatibility, CompatibilityState::Compatible);
+
+    let cached = manager
+        .installs()
+        .resolve_launch_binary_for_worktree(LspLanguage::TypeScript, &ws)
+        .expect("cached managed fallback should resolve")
+        .expect("managed binary must remain selected");
+    assert_eq!(cached.origin, BinaryOrigin::ManagedToolDir);
+    assert_eq!(cached.path, managed_bin);
+
+    let ctx_empty = LspRouteContext {
+        manager: &manager,
+        host_mode: HostMode::Normal,
+        ingress_mode: &af_desk_server::auth::IngressMode::Local,
+        actor: "desktop_owner:local",
+        body: &[],
+        csp_host: None,
+        skip_csp: true,
+    };
+    let invalid_status = try_handle_lsp_with_query(
+        &Method::GET,
+        "/api/lsp/status",
+        Some("worktreeRoot=relative/invalid/path"),
+        &ctx_empty,
+    )
+    .await
+    .expect("invalid status worktreeRoot");
+    assert_eq!(invalid_status.status(), StatusCode::BAD_REQUEST);
+
+    let invalid_rediscover = try_handle_lsp_with_query(
+        &Method::POST,
+        "/api/lsp/rediscover",
+        Some("worktreeRoot=relative/invalid/path"),
+        &ctx_empty,
+    )
+    .await
+    .expect("invalid rediscover worktreeRoot");
+    assert_eq!(invalid_rediscover.status(), StatusCode::BAD_REQUEST);
+
+    manager.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ls2_typescript_package_json_bounds_sanitization_and_real_query_execution() {
+    let root = std::env::temp_dir().join(format!("af-ls2-ts-bounds-{}", Uuid::new_v4()));
+    let ws_oversize = root.join("ws-oversize");
+    let oversize_ts = ws_oversize.join("node_modules").join("typescript");
+    fs::create_dir_all(oversize_ts.join("lib")).expect("mkdir oversize");
+    let big_pad = "x".repeat(70 * 1024);
+    fs::write(
+        oversize_ts.join("package.json"),
+        format!(r#"{{"name":"typescript","version":"7.0.2","pad":"{big_pad}"}}"#),
+    )
+    .expect("write oversized package.json");
+    assert_eq!(
+        probe_workspace_typescript_tsserver(&ws_oversize),
+        TsServerProbe::Missing {
+            detected_ts_version: None
+        }
+    );
+
+    let ws_newline = root.join("ws-newline");
+    let newline_ts = ws_newline.join("node_modules").join("typescript");
+    fs::create_dir_all(newline_ts.join("lib")).expect("mkdir newline");
+    fs::write(
+        newline_ts.join("package.json"),
+        r#"{"name":"typescript","version":"7.0.2\nINJECTED_LINE"}"#,
+    )
+    .expect("write newline version");
+    assert_eq!(
+        probe_workspace_typescript_tsserver(&ws_newline),
+        TsServerProbe::Missing {
+            detected_ts_version: Some("7.0.2".to_string())
+        }
+    );
+
+    let ws_traversal = root.join("ws-traversal");
+    let traversal_ts = ws_traversal.join("node_modules").join("typescript");
+    fs::create_dir_all(traversal_ts.join("lib")).expect("mkdir traversal");
+    fs::write(
+        traversal_ts.join("package.json"),
+        r#"{"name":"typescript","version":"../../etc/passwd"}"#,
+    )
+    .expect("write traversal version");
+    assert_eq!(
+        probe_workspace_typescript_tsserver(&ws_traversal),
+        TsServerProbe::Missing {
+            detected_ts_version: None
+        }
+    );
+    let err_traversal = typescript_incompatible_error(Some("../../etc/passwd"));
+    assert!(!err_traversal.message.contains("etc/passwd"));
+
+    let ws_long = root.join("ws-long");
+    let long_ts = ws_long.join("node_modules").join("typescript");
+    fs::create_dir_all(long_ts.join("lib")).expect("mkdir long");
+    let long_ver = "9".repeat(60);
+    fs::write(
+        long_ts.join("package.json"),
+        format!(r#"{{"name":"typescript","version":"{long_ver}"}}"#),
+    )
+    .expect("write long version");
+    assert_eq!(
+        probe_workspace_typescript_tsserver(&ws_long),
+        TsServerProbe::Missing {
+            detected_ts_version: Some("9".repeat(32))
+        }
+    );
+
+    let data = root.join("data");
+    let global_prefix = root.join("global-node");
+    let global_bin = global_prefix.join("bin");
+    let global_ts_lsp_pkg = global_prefix
+        .join("lib")
+        .join("node_modules")
+        .join("typescript-language-server");
+    let global_ts_pkg = global_prefix
+        .join("lib")
+        .join("node_modules")
+        .join("typescript");
+    fs::create_dir_all(&data).expect("mkdir data");
+    fs::create_dir_all(&global_bin).expect("mkdir global bin");
+    fs::create_dir_all(global_ts_lsp_pkg.join("lib")).expect("mkdir ts-lsp");
+    fs::create_dir_all(global_ts_pkg.join("lib")).expect("mkdir global ts");
+    make_executable(&global_bin.join("node"), "#!/bin/sh\necho v24.14.1\n");
+    fs::write(
+        global_ts_lsp_pkg.join("package.json"),
+        r#"{"name":"typescript-language-server","version":"6.0.2"}"#,
+    )
+    .expect("write ts-lsp pkg");
+    fs::write(
+        global_ts_pkg.join("package.json"),
+        r#"{"name":"typescript","version":"7.0.2"}"#,
+    )
+    .expect("write global ts 7.0.2 pkg");
+
+    let cli_path = global_ts_lsp_pkg.join("lib").join("cli.mjs");
+    make_executable(
+        &cli_path,
+        r#"#!/usr/bin/env python3
+import json, sys
+if "--version" in sys.argv:
+    print("6.0.2")
+    sys.exit(0)
+buf = b""
+def send(msg):
+    body = json.dumps(msg).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+while True:
+    chunk = sys.stdin.buffer.read(1)
+    if not chunk:
+        break
+    buf += chunk
+    if buf.endswith(b"\r\n\r\n"):
+        length = 0
+        for line in buf.decode("ascii", "ignore").split("\r\n"):
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip())
+        body = sys.stdin.buffer.read(length)
+        buf = b""
+        msg = json.loads(body.decode("utf-8"))
+        method = msg.get("method")
+        req_id = msg.get("id")
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"capabilities": {"diagnosticProvider": {"interFileDependencies": False, "workspaceDiagnostics": False}}}})
+        elif method == "textDocument/diagnostic":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"kind": "full", "items": []}})
+        elif method == "shutdown":
+            send({"jsonrpc": "2.0", "id": req_id, "result": None})
+        elif method == "exit":
+            break
+"#,
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&cli_path, global_bin.join("typescript-language-server"))
+        .expect("symlink ts-lsp");
+
+    let ws_ts6 = root.join("ws-ts6-query");
+    fs::create_dir_all(ws_ts6.join("src")).expect("mkdir ws6 src");
+    fs::create_dir_all(ws_ts6.join("node_modules/typescript/lib")).expect("mkdir ws6 ts");
+    fs::write(
+        ws_ts6.join("src/index.ts"),
+        "export const ok: number = 1;\n",
+    )
+    .expect("write ts");
+    fs::write(
+        ws_ts6.join("node_modules/typescript/package.json"),
+        r#"{"name":"typescript","version":"6.0.3"}"#,
+    )
+    .expect("write ws6 pkg");
+    fs::write(
+        ws_ts6.join("node_modules/typescript/lib/tsserver.js"),
+        "module.exports = {};\n",
+    )
+    .expect("write ws6 tsserver.js");
+
+    let db = open_test_db(&root);
+    let (_tx, rx) = watch::channel(false);
+    let cfg = LspManagerConfig {
+        path_override: Some(OsString::from(global_bin.as_os_str())),
+        ..Default::default()
+    };
+    let manager = LspManager::start_with_options(
+        data.clone(),
+        "host-ts6-query".into(),
+        cfg,
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        Some(Arc::clone(&db)),
+    );
+
+    let ws6_canon = fs::canonicalize(&ws_ts6).expect("canon ws6");
+    let query_payload = serde_json::to_vec(&json!({
+        "language": "type_script",
+        "worktreeRoot": ws6_canon.display().to_string(),
+        "operation": "diagnostics",
+        "path": "src/index.ts",
+    }))
+    .unwrap();
+    let ctx_query = LspRouteContext {
+        manager: &manager,
+        host_mode: HostMode::Normal,
+        ingress_mode: &af_desk_server::auth::IngressMode::Local,
+        actor: "desktop_owner:local",
+        body: &query_payload,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let query_resp = try_handle_lsp_with_query(&Method::POST, "/api/lsp/query", None, &ctx_query)
+        .await
+        .expect("ts6 query response");
+    assert_eq!(query_resp.status(), StatusCode::OK);
+    let query_body: Value =
+        serde_json::from_slice(&query_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(query_body["diagnostics"], json!([]));
+    manager.shutdown().await;
+
+    let fail_bin = root.join("fail-bin");
+    fs::create_dir_all(&fail_bin).expect("mkdir fail-bin");
+    make_executable(&fail_bin.join("node"), "#!/bin/sh\necho v24.14.1\n");
+    make_executable(
+        &fail_bin.join("typescript-language-server"),
+        r#"#!/usr/bin/env python3
+import json, sys
+if "--version" in sys.argv:
+    print("6.0.2")
+    sys.exit(0)
+buf = b""
+while True:
+    chunk = sys.stdin.buffer.read(1)
+    if not chunk:
+        break
+    buf += chunk
+    if buf.endswith(b"\r\n\r\n"):
+        length = 0
+        for line in buf.decode("ascii", "ignore").split("\r\n"):
+            if line.lower().startswith("content-length:"):
+                length = int(line.split(":", 1)[1].strip())
+        body = sys.stdin.buffer.read(length)
+        msg = json.loads(body.decode("utf-8"))
+        resp = json.dumps({
+            "jsonrpc": "2.0",
+            "id": msg.get("id"),
+            "error": {"code": -32603, "message": "Request initialize failed with message: Could not find a valid TypeScript installation."}
+        }).encode("utf-8")
+        sys.stdout.buffer.write(f"Content-Length: {len(resp)}\r\n\r\n".encode("ascii") + resp)
+        sys.stdout.buffer.flush()
+        break
+"#,
+    );
+    let ws_hs = root.join("ws-handshake-fallback");
+    fs::create_dir_all(ws_hs.join("src")).expect("mkdir ws_hs");
+    fs::create_dir_all(ws_hs.join("node_modules/typescript/lib")).expect("mkdir ws_hs ts");
+    fs::write(ws_hs.join("src/index.ts"), "export const x = 1;\n").expect("write ws_hs ts");
+    fs::write(
+        ws_hs.join("node_modules/typescript/package.json"),
+        r#"{"name":"typescript","version":"7.0.2"}"#,
+    )
+    .expect("write ws_hs pkg");
+
+    let (_tx2, rx2) = watch::channel(false);
+    let fail_mgr = LspManager::start_with_options(
+        data,
+        "host-ts-handshake".into(),
+        LspManagerConfig {
+            path_override: Some(OsString::from(fail_bin.as_os_str())),
+            ..Default::default()
+        },
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        rx2,
+        Some(db),
+    );
+    let ws_hs_canon = fs::canonicalize(&ws_hs).expect("canon ws_hs");
+    let hs_payload = serde_json::to_vec(&json!({
+        "language": "type_script",
+        "worktreeRoot": ws_hs_canon.display().to_string(),
+        "operation": "diagnostics",
+        "path": "src/index.ts",
+    }))
+    .unwrap();
+    let hs_resp = try_handle_lsp_with_query(
+        &Method::POST,
+        "/api/lsp/query",
+        None,
+        &LspRouteContext {
+            manager: &fail_mgr,
+            host_mode: HostMode::Normal,
+            ingress_mode: &af_desk_server::auth::IngressMode::Local,
+            actor: "desktop_owner:local",
+            body: &hs_payload,
+            csp_host: None,
+            skip_csp: true,
+        },
+    )
+    .await
+    .expect("handshake fallback response");
+    assert_eq!(hs_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let hs_body: Value =
+        serde_json::from_slice(&hs_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(hs_body["error"]["code"], "lsp_incompatible");
+    assert!(
+        hs_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("typescript@6.0.3")
+    );
+    fail_mgr.shutdown().await;
 
     let _ = fs::remove_dir_all(&root);
 }

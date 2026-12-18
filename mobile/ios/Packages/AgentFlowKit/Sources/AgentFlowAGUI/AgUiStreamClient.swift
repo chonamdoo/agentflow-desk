@@ -37,6 +37,7 @@ public struct AgUiReconnectPolicy: Sendable, Equatable {
 public enum AgUiStreamOutput: Sendable, Equatable {
     case status(AgUiStreamConnectionStatus)
     case event(AgUiEvent)
+    case unverifiedGenUi
 }
 
 public protocol AgUiStreamingClient: Sendable {
@@ -136,6 +137,16 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
         self.nowProvider = now
     }
 
+    private static func output(for frame: SseFrame) -> AgUiStreamOutput? {
+        do {
+            return .event(try SseLineParser.decodeAgUiEvent(from: frame))
+        } catch is GenUiEnvelopeError {
+            return .unverifiedGenUi
+        } catch {
+            return nil
+        }
+    }
+
     public func stream(url: URL, bearerToken: String?) -> AsyncStream<AgUiStreamOutput> {
         let session = self.session
         let policy = self.reconnectPolicy
@@ -213,9 +224,9 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                                 if let frameId = frame.id, !frameId.isEmpty {
                                     lastEventId = frameId
                                 }
-                                if let event = try? SseLineParser.decodeAgUiEvent(from: frame) {
-                                    receivedEventCount += 1
-                                    continuation.yield(.event(event))
+                                if let output = Self.output(for: frame) {
+                                    if output != .unverifiedGenUi { receivedEventCount += 1 }
+                                    continuation.yield(output)
                                 }
                             }
                         }
@@ -224,9 +235,9 @@ public final class URLSessionAgUiStreamClient: AgUiStreamingClient, Sendable {
                             if let frameId = trailing.id, !frameId.isEmpty {
                                 lastEventId = frameId
                             }
-                            if let event = try? SseLineParser.decodeAgUiEvent(from: trailing) {
-                                receivedEventCount += 1
-                                continuation.yield(.event(event))
+                            if let output = Self.output(for: trailing) {
+                                if output != .unverifiedGenUi { receivedEventCount += 1 }
+                                continuation.yield(output)
                             }
                         }
 

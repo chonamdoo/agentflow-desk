@@ -817,12 +817,25 @@ impl DeskClient {
         session_id: &str,
         query: &UsageReportQuery,
     ) -> Result<UsageSessionSummary, DeskError> {
+        self.get_usage_session_for_conversation(session_id, None, query)
+            .await
+    }
+
+    pub async fn get_usage_session_for_conversation(
+        &self,
+        session_id: &str,
+        conversation_id: Option<&str>,
+        query: &UsageReportQuery,
+    ) -> Result<UsageSessionSummary, DeskError> {
         let clean_id = validate_path_id(session_id, "session_id")?;
         let mut url = self.config().http_url("api/usage/sessions")?;
         url.path_segments_mut()
             .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?
             .push(clean_id);
         query.write_query_pairs(&mut url);
+        if let Some(conv) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            url.query_pairs_mut().append_pair("conversationId", conv);
+        }
         self.get_url_json(url).await
     }
 

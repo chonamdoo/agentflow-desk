@@ -992,6 +992,20 @@ pub fn run() {
                     gap >= USAGE_THROTTLE,
                     "trailing usage fetch came before the throttle ended: {gap:?}"
                 );
+                let bot_display = app_entity
+                    .read_with(cx, |app, cx| app.bots_pane.read(cx).usage_display())
+                    .expect("read bot usage display")
+                    .expect("bot usage display present");
+                assert_eq!(bot_display.owner_label, "Desk");
+                assert_eq!(bot_display.source_label, "Desk 직접 요약 (최근 20개)");
+                assert_eq!(
+                    bot_display.policy_summary,
+                    "설정 기준 · 최근 20개 유지 (전역 임계값 미적용)"
+                );
+                assert_eq!(
+                    bot_display.counts_summary,
+                    "실제 압축 · Desk 0 · 프로바이더 0 · 합계 0"
+                );
                 eprintln!("C58_STEP2A_BOT_USAGE_REFRESHED_VERIFIED");
 
                 send(cx, "C58 bot turn 2");

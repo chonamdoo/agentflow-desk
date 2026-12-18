@@ -106,6 +106,15 @@ fn db_error_response(req: &PersonalAssistRequest<'_>, err: DbError) -> Response<
             error(req, StatusCode::UNPROCESSABLE_ENTITY, code, &message)
         }
         DbError::NotFound { code, message } => error(req, StatusCode::NOT_FOUND, code, &message),
+        DbError::Conflict {
+            code: crate::capability::CAPABILITY_UNAVAILABLE_CODE,
+            ..
+        } => unavailable_response(
+            Capability::PersonalAssistReplyStyle,
+            crate::capability::Reason::Disabled,
+            req.csp_host,
+            req.skip_csp,
+        ),
         DbError::Conflict { code, message } => error(req, StatusCode::CONFLICT, code, &message),
         DbError::Gone { code, message } => error(req, StatusCode::GONE, code, &message),
         _ => error(

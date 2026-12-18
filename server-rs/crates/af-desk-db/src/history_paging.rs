@@ -8,6 +8,10 @@ use crate::rooms::map_room_message_row;
 use crate::types::BotMessagePhase;
 use crate::validation::truncate_utf8_bytes;
 use crate::write::{new_uuid, now_millis, sha256_lower_hex, with_write_tx};
+use crate::write_sessions::{
+    bot_conv_compact_counts_key, canonical_bot_id_on_conn, read_compaction_counts_by_key_on_conn,
+    write_compaction_counts_by_key_on_conn,
+};
 
 pub const DEFAULT_HISTORY_PAGE_LIMIT: usize = 40;
 pub const MAX_HISTORY_PAGE_LIMIT: usize = 100;
@@ -167,6 +171,14 @@ fn parse_json_or(raw: Option<String>, fallback: Value) -> Value {
         .unwrap_or(fallback)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct BotCheckpointCompactionMeta<'a> {
+    pub bot_id: &'a str,
+    pub reason: &'a str,
+    pub threshold_tokens: Option<i64>,
+    pub context_tokens: Option<i64>,
+}
+
 impl DeskDb {
     /// Returns a cursor-paginated slice of group room messages ordered oldest-to-newest.
     pub fn list_p4_room_messages_page(
@@ -285,6 +297,10 @@ fn resolve_bot_and_effective_conversation(
                            SELECT 1 FROM history_purge hp
                            WHERE hp.kind = 'bot_conversation' AND hp.owner_id = p.conversation_id
                        )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM bot_conversations bc
+                           WHERE bc.conversation_id = p.conversation_id AND bc.archived_at IS NOT NULL
+                       )
                      ORDER BY p.page_seq DESC
                      LIMIT 1",
                     [&canonical_bot_id],
@@ -293,21 +309,30 @@ fn resolve_bot_and_effective_conversation(
                 .optional()?;
             match latest_paged {
                 Some(cid) => cid,
-                None => conn
-                    .query_row(
-                        "SELECT conversation_id FROM bot_conversations
-                         WHERE bot_id = ?1
-                           AND NOT EXISTS (
-                               SELECT 1 FROM history_purge hp
-                               WHERE hp.kind = 'bot_conversation' AND hp.owner_id = bot_conversations.conversation_id
-                           )
-                         ORDER BY updated_at DESC, conversation_id DESC
-                         LIMIT 1",
-                        [&canonical_bot_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .unwrap_or_else(|| format!("conv-{canonical_bot_id}")),
+                None => {
+                    let latest_active: Option<String> = conn
+                        .query_row(
+                            "SELECT conversation_id FROM bot_conversations
+                             WHERE bot_id = ?1
+                               AND archived_at IS NULL
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM history_purge hp
+                                   WHERE hp.kind = 'bot_conversation' AND hp.owner_id = bot_conversations.conversation_id
+                               )
+                             ORDER BY updated_at DESC, conversation_id DESC
+                             LIMIT 1",
+                            [&canonical_bot_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    match latest_active {
+                        Some(cid) => cid,
+                        None => crate::write_bots::resolve_default_bot_conversation_id_on_conn(
+                            conn,
+                            &canonical_bot_id,
+                        )?,
+                    }
+                }
             }
         }
     };
@@ -572,6 +597,77 @@ impl DeskDb {
                         now
                     ],
                 )?;
+                Ok(changed > 0)
+            })
+        })
+    }
+
+    pub fn upsert_bot_conversation_checkpoint_with_count(
+        &self,
+        conversation_id: &str,
+        through_seq: i64,
+        source_hash: &str,
+        mask_version: i64,
+        summary: &RedactedText,
+        meta: BotCheckpointCompactionMeta<'_>,
+    ) -> Result<bool, DbError> {
+        inspect_text_clean(summary.as_str()).map_err(|_| DbError::InvalidInput {
+            code: "unredacted_checkpoint",
+            message: "Checkpoint summary failed secret clean inspection".to_string(),
+        })?;
+        let bounded = if summary.len() <= CONVERSATION_SUMMARY_MAX_BYTES {
+            summary.as_str().to_string()
+        } else {
+            roll_checkpoint_summary(Some(summary.as_str()), &[], CONVERSATION_SUMMARY_MAX_BYTES)
+        };
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let prev_through_seq: Option<i64> = tx
+                    .query_row(
+                        "SELECT through_seq FROM prompt_checkpoint WHERE kind = 'conversation' AND scope_id = ?1 LIMIT 1",
+                        [conversation_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let changed = tx.execute(
+                    "INSERT INTO prompt_checkpoint (
+                        kind, scope_id, through_seq, source_hash, mask_version, summary, updated_at
+                     ) VALUES ('conversation', ?1, ?2, ?3, ?4, ?5, ?6)
+                     ON CONFLICT(kind, scope_id) DO UPDATE SET
+                        through_seq = excluded.through_seq,
+                        source_hash = excluded.source_hash,
+                        mask_version = excluded.mask_version,
+                        summary = excluded.summary,
+                        updated_at = excluded.updated_at
+                     WHERE excluded.through_seq > prompt_checkpoint.through_seq",
+                    params![
+                        conversation_id,
+                        through_seq,
+                        source_hash,
+                        mask_version,
+                        bounded,
+                        now
+                    ],
+                )?;
+                if changed > 0 {
+                    let canonical_bot = canonical_bot_id_on_conn(tx, meta.bot_id)?;
+                    let key = bot_conv_compact_counts_key(&canonical_bot, conversation_id);
+                    let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
+                    if prev_through_seq.unwrap_or(0) > 0 && counts.desk_compact_count == 0 {
+                        counts.has_unrecorded_history = true;
+                    }
+                    counts.desk_compact_count = counts.desk_compact_count.saturating_add(1);
+                    counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
+                    let trimmed_reason = meta.reason.trim();
+                    counts.last_reason =
+                        (!trimmed_reason.is_empty()).then(|| trimmed_reason.to_string());
+                    counts.last_threshold_owner = Some("desk".to_string());
+                    counts.last_threshold_tokens = meta.threshold_tokens;
+                    counts.last_context_tokens = meta.context_tokens;
+                    counts.last_through_seq = Some(through_seq);
+                    write_compaction_counts_by_key_on_conn(tx, &key, &counts, now)?;
+                }
                 Ok(changed > 0)
             })
         })

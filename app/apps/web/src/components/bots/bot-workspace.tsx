@@ -86,7 +86,7 @@ import {
 } from "@/lib/project-materials";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
-import { VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
+import { isViewOnlyReason, VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
 import { type BotDraftHandle, useBotDraftStore } from "@/stores/bot-drafts";
 import { type ComposerAttachment, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import {
@@ -262,8 +262,8 @@ export interface BotRosterItem {
   memoryNotes: Array<{
     noteId: string;
     title: string;
-    provenance: "owner" | "bot_proposed" | "external";
-    status: "active" | "pending" | "quarantined";
+    provenance: "owner" | "verified" | "bot_proposed" | "external";
+    status: "active" | "pending" | "quarantined" | "expired" | "unknown";
     expiresAt?: string;
   }>;
   guards: Array<{ actionClass: string; mode: string }>;
@@ -302,8 +302,8 @@ export interface BotRosterItem {
   }>;
   vaultCredentialRefs: Array<{ refId: string; label: string; scopeHost: string }>;
   usageSummary: {
-    tokens24h: number;
-    costUsd24h: number;
+    tokens24h: number | null;
+    costUsd24h: number | null;
     detectorAlert?: string | null;
   };
   skills?: ReadonlyArray<{
@@ -578,6 +578,10 @@ export function mapRoomStatusToFsm(status: BotRoomChainStatus, state?: string): 
   if (status === "running") return "TURN_ACTIVE";
   if (status === "halted" || status === "halted_loop") return "HALTED_LOOP";
   return "IDLE";
+}
+
+function usageCostLabel(costUsd: number | null): string {
+  return costUsd === null ? "—" : `$${costUsd.toFixed(2)}`;
 }
 
 function formatBotStatusKo(status: BotRosterItem["status"]): string {
@@ -4646,6 +4650,7 @@ export function BotWorkspace({
                     <ComposerContext
                       key={activeBot.botId}
                       usageSessionId={`bot:${activeBot.botId}`}
+                      conversationId={activeBotConversationId ?? `conv-${activeBot.botId}`}
                       refreshKey={lastFinishedAnswerId ?? ""}
                     />
                   )}
@@ -4863,7 +4868,7 @@ export function BotWorkspace({
               const draftLocked =
                 promptLocked ||
                 roomOutbox.restoring ||
-                estopActive ||
+                changesLocked ||
                 activeRoomSendBusy ||
                 Boolean(pendingRetry);
               const sendDisabled =
@@ -4872,7 +4877,7 @@ export function BotWorkspace({
                 botSendLocked ||
                 roomOutbox.restoring ||
                 (!scope && !onSendRoomMessage) ||
-                estopActive ||
+                changesLocked ||
                 activeRoomSendBusy ||
                 heldRetry ||
                 retryBlockedByLaunchState ||
@@ -5211,7 +5216,7 @@ export function BotWorkspace({
                                         type="button"
                                         data-testid={`room-owner-card-commit-${card.cardId}-${option.optionId}`}
                                         data-action-kind={option.actionKind}
-                                        disabled={Boolean(activeCommitKey) || estopActive}
+                                        disabled={Boolean(activeCommitKey) || changesLocked}
                                         onClick={() => {
                                           void handleCommitRoomCard(activeRoom, card, {
                                             actionKind: option.actionKind,
@@ -5232,7 +5237,7 @@ export function BotWorkspace({
                                     type="button"
                                     data-testid={`room-owner-card-dismiss-${card.cardId}`}
                                     data-action-kind="dismiss"
-                                    disabled={Boolean(activeCommitKey)}
+                                    disabled={Boolean(activeCommitKey) || viewOnly}
                                     onClick={() => {
                                       void handleCommitRoomCard(activeRoom, card, {
                                         actionKind: "dismiss",
@@ -5482,6 +5487,16 @@ export function BotWorkspace({
                           void handleAttachRoomFiles(draftKey, picked);
                         }}
                       />
+                      {viewOnly ? (
+                        <p
+                          role="status"
+                          data-testid="room-view-only-notice"
+                          style={toneSurfaceStyle("needs")}
+                          className="mx-3.5 mt-3 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
+                        >
+                          {VIEW_ONLY_SEND_REASON}
+                        </p>
+                      ) : null}
                       <AttachmentStrip
                         compact
                         items={activeRoomAttachments}
@@ -5539,7 +5554,7 @@ export function BotWorkspace({
                             {roomOutbox.recoveryNotice}
                           </p>
                         ) : null}
-                        {activeRoomSendError ? (
+                        {activeRoomSendError && !isViewOnlyReason(activeRoomSendError) ? (
                           <p
                             data-testid="room-composer-error"
                             className="mt-1.5 text-[11px] font-medium"
@@ -5575,7 +5590,12 @@ export function BotWorkspace({
                               <button
                                 type="button"
                                 data-testid="room-delivery-confirm"
-                                disabled={activeRoomSendBusy || deliveryLocked || checkingDelivery}
+                                disabled={
+                                  viewOnly ||
+                                  activeRoomSendBusy ||
+                                  deliveryLocked ||
+                                  checkingDelivery
+                                }
                                 onClick={() =>
                                   void handleRecheckBlockedRoomDelivery(
                                     activeRoom,
@@ -5801,6 +5821,7 @@ export function BotWorkspace({
                           <button
                             type="button"
                             data-testid="room-composer-stop-btn"
+                            disabled={viewOnly}
                             aria-label="대화 멈추기"
                             onClick={activeRoomStopHandler}
                             data-composer-stop=""
@@ -6188,7 +6209,9 @@ export function BotWorkspace({
                             ? "taint"
                             : note.status === "pending"
                               ? "needs"
-                              : "done";
+                              : note.status === "active"
+                                ? "done"
+                                : "idle";
                         return (
                           <li key={note.noteId} className="flex flex-col gap-1 p-3">
                             <div className="flex items-center justify-between gap-2">
@@ -6291,7 +6314,7 @@ export function BotWorkspace({
                   <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
                     <span>사용량</span>
                     <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
-                      ${activeBot.usageSummary.costUsd24h.toFixed(2)}
+                      {usageCostLabel(activeBot.usageSummary.costUsd24h)}
                     </span>
                   </summary>
                   <div className="mt-2.5 flex flex-col gap-2.5">
@@ -6301,7 +6324,7 @@ export function BotWorkspace({
                           24시간 토큰
                         </div>
                         <div className="mt-1 font-mono text-[18px] font-bold tracking-tight text-foreground tabular-nums">
-                          {activeBot.usageSummary.tokens24h}
+                          {activeBot.usageSummary.tokens24h ?? "—"}
                         </div>
                       </div>
                       <div className={`${AF_SURFACE_WELL} p-2.5`}>
@@ -6309,7 +6332,7 @@ export function BotWorkspace({
                           24시간 추정 비용
                         </div>
                         <div className="mt-1 font-mono text-[18px] font-bold tracking-tight text-foreground tabular-nums">
-                          ${activeBot.usageSummary.costUsd24h.toFixed(2)}
+                          {usageCostLabel(activeBot.usageSummary.costUsd24h)}
                         </div>
                       </div>
                     </div>

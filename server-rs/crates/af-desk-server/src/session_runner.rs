@@ -331,6 +331,8 @@ pub struct CliCacheMetrics {
     pub cache_write_1h_tokens: Option<i64>,
     pub compact_boundary_seen: bool,
     pub(crate) seen_message_ids: HashSet<String>,
+    pub(crate) assistant_message_usage: std::collections::HashMap<String, [i64; 5]>,
+    pub(crate) active_stream_message_ids: std::collections::HashMap<Option<String>, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -6667,6 +6669,64 @@ async fn persist_session_turn_usage(
     persist_usage_snapshot(db, target, Some(snapshot)).await;
 }
 
+async fn emit_session_usage_updated(
+    db: &Arc<DeskDb>,
+    realtime: &Arc<Batch4State>,
+    session_id: &str,
+    thread_id: &str,
+    turn_id: &str,
+    snapshot: Option<&CliUsageSnapshot>,
+) {
+    let Some(snapshot) = snapshot.filter(|s| s.has_usage()) else {
+        return;
+    };
+    let mut usage = serde_json::Map::new();
+    if snapshot.usage_observed || snapshot.has_tokens() {
+        usage.insert(
+            "inputTokens".to_string(),
+            json!(snapshot.input_tokens.max(0)),
+        );
+        usage.insert(
+            "outputTokens".to_string(),
+            json!(snapshot.output_tokens.max(0)),
+        );
+        usage.insert(
+            "cachedInputTokens".to_string(),
+            json!(snapshot.cache_read_tokens.max(0)),
+        );
+        usage.insert(
+            "cacheWriteTokens".to_string(),
+            json!(snapshot.cache_write_tokens.max(0)),
+        );
+        usage.insert(
+            "reasoningTokens".to_string(),
+            json!(snapshot.reasoning_tokens.max(0)),
+        );
+    }
+    if let Some(cost) = snapshot
+        .reported_cost_usd
+        .filter(|&c| c >= 0.0 && c.is_finite())
+    {
+        usage.insert("costUsd".to_string(), json!(cost));
+    }
+    if usage.is_empty() {
+        return;
+    }
+    let payload = json!({
+        "type": "usage.updated",
+        "threadId": thread_id,
+        "turnId": turn_id,
+        "usage": Value::Object(usage),
+    });
+    let sid = session_id.to_string();
+    let _ = run_db(db, move |d| {
+        d.append_event(Some(&sid), "agent.usage.updated", &payload)?;
+        Ok(())
+    })
+    .await;
+    sync_db_events_and_notify(db, realtime).await;
+}
+
 struct SessionTurnShadowArgs<'a> {
     db: &'a Arc<DeskDb>,
     state: &'a Arc<Batch3State>,
@@ -9568,6 +9628,15 @@ pub fn spawn_session_turn_with_provenance(
                 last_usage.as_ref(),
             )
             .await;
+            emit_session_usage_updated(
+                &db,
+                &realtime,
+                &session.id,
+                &thread_id,
+                &turn_id,
+                last_usage.as_ref(),
+            )
+            .await;
             handle_non_success_compaction_boundary(
                 &db,
                 &data_dir,
@@ -9857,6 +9926,15 @@ pub fn spawn_session_turn_with_provenance(
                     started_at: Some(turn_started_at_ms),
                     executed_model: model_executed.as_deref(),
                 },
+                fallback.as_ref(),
+            )
+            .await;
+            emit_session_usage_updated(
+                &db,
+                &realtime,
+                &session.id,
+                &thread_id,
+                &turn_id,
                 fallback.as_ref(),
             )
             .await;
@@ -11331,6 +11409,15 @@ async fn execute_session_failover_attempt(
             executed_model: attempt_model,
         };
         persist_session_turn_usage(ctx.db, &attempt_session, meta, backup_usage.as_ref()).await;
+        emit_session_usage_updated(
+            ctx.db,
+            ctx.realtime,
+            &attempt_session.id,
+            ctx.thread_id,
+            ctx.turn_id,
+            backup_usage.as_ref(),
+        )
+        .await;
         handle_non_success_compaction_boundary(
             ctx.db,
             ctx.data_dir,

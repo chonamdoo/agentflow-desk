@@ -927,7 +927,7 @@ public struct OrchestratorMessageRequestDTO: Encodable, Sendable {
     ) {
         self.input = input
         self.whenBusy = whenBusy
-        self.modelSelection = model.map(ComposerSelectionDTO.init)
+        self.modelSelection = model.flatMap(ComposerSelectionDTO.init)
     }
 }
 

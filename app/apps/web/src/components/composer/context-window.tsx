@@ -101,7 +101,35 @@ function compactionSourceLabel(compaction: SessionCompactionPolicy, isKo: boolea
       return isKo ? "전역 설정 상속" : "Inherited from global";
     case "provider_default":
       return isKo ? "프로바이더 기본 위임" : "Provider default";
+    case "desk_bot_window": {
+      const keep = compaction.recentMessagesWindow ?? 20;
+      return isKo
+        ? `Desk 직접 요약 (최근 ${keep}개 유지)`
+        : `Desk direct summary (last ${keep} messages)`;
+    }
+    case "desk_bot_threshold":
+      return isKo ? "Desk 봇 문맥 임계값" : "Desk bot context threshold";
   }
+}
+
+function compactionCountsText(compaction: SessionCompactionPolicy, isKo: boolean): string {
+  if (compaction.countStatus === "unknown") {
+    return isKo
+      ? "압축 횟수 · 미확인 (과거 요약 미기록)"
+      : "Compactions · Unknown (prior summaries unrecorded)";
+  }
+  if (compaction.owner === "desk") {
+    const deskCount = compaction.deskCompactCount ?? compaction.autoCompactCount;
+    const providerCount = compaction.providerCompactCount ?? 0;
+    const partialSuffix =
+      compaction.countStatus === "partial" ? (isKo ? " · 이전 미기록" : " · prior unrecorded") : "";
+    return isKo
+      ? `압축 횟수 · Desk ${deskCount} · 프로바이더 ${providerCount} · 합계 ${compaction.totalCompactCount}${partialSuffix}`
+      : `Compactions · Desk ${deskCount} · Provider ${providerCount} · Total ${compaction.totalCompactCount}${partialSuffix}`;
+  }
+  return isKo
+    ? `압축 횟수 · 자동 ${compaction.autoCompactCount} · 수동 ${compaction.manualCompactCount} · 합계 ${compaction.totalCompactCount}`
+    : `Compactions · Auto ${compaction.autoCompactCount} · Manual ${compaction.manualCompactCount} · Total ${compaction.totalCompactCount}`;
 }
 
 function parseCompactionThresholdPercent(raw: string): number | null {
@@ -210,10 +238,15 @@ function SessionCompactionControls({
 
 type ContextSource =
   | { session: Session }
-  | { usageSessionId: `bot:${string}` | `room:${string}`; refreshKey: string };
+  | {
+      usageSessionId: `bot:${string}` | `room:${string}`;
+      refreshKey: string;
+      conversationId?: string | null;
+    };
 
 function useContextReading(source: ContextSource) {
   const sessionId = "session" in source ? source.session.id : source.usageSessionId;
+  const conversationId = "session" in source ? undefined : source.conversationId;
   const refreshKey =
     "session" in source ? `${source.session.model}:${source.session.status}` : source.refreshKey;
   const liveUsage = useTranscriptsStore((s) => s.byId[sessionId]?.usage ?? null);
@@ -221,7 +254,7 @@ function useContextReading(source: ContextSource) {
     data: sessionUsage,
     refetch,
     isRefetchError,
-  } = useLiveSessionUsage(sessionId, refreshKey);
+  } = useLiveSessionUsage(sessionId, refreshKey, conversationId);
   const restContext = sessionUsage?.contextUsage;
   const restObserved = restContext?.usageStatus === "observed" && restContext.usedTokens !== null;
   const used =
@@ -248,6 +281,7 @@ function useContextReading(source: ContextSource) {
       : `${hasObservedUsage ? compact(used) : "—"} / ${size ? compact(size) : "—"} tokens${pctLabel !== null ? ` · ${pctLabel}` : ""}`;
   return {
     sessionId,
+    conversationId,
     session: "session" in source ? source.session : undefined,
     refetch,
     isRefetchError,
@@ -335,7 +369,16 @@ export function ContextWindow({ session }: { session: Session }) {
 function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
-  const { session, sessionId, hasObservedUsage, pct, reading, sessionUsage, compaction } = usage;
+  const {
+    session,
+    sessionId,
+    conversationId,
+    hasObservedUsage,
+    pct,
+    reading,
+    sessionUsage,
+    compaction,
+  } = usage;
   const thresholdPercent = compaction?.thresholdPercent ?? null;
   const thresholdTokens = compaction?.thresholdTokens ?? null;
   const hasCumulativeTotals =
@@ -388,7 +431,7 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
         >
           {reading}
         </span>
-        <SessionCostText sessionId={sessionId} />
+        <SessionCostText sessionId={sessionId} conversationId={conversationId} />
       </div>
       {!session && hasObservedUsage && sessionUsage?.contextUsage?.remainingTokens != null && (
         <div className="flex justify-between gap-3 text-2xs text-muted-foreground tabular-nums">
@@ -399,12 +442,12 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
       {hasCumulativeTotals && (
         <div className="flex items-center justify-between gap-(--s3u) text-3xs text-muted-foreground tabular-nums">
           <span>{isKo ? "누적 토큰" : "Cumulative total"}</span>
-          <SessionTotalTokensText sessionId={sessionId} />
+          <SessionTotalTokensText sessionId={sessionId} conversationId={conversationId} />
         </div>
       )}
-      {session && compaction && (
+      {compaction && (session || compaction.owner === "desk") && (
         <div className="space-y-(--s1u) pt-(--s0_5u)">
-          {thresholdPercent !== null && (
+          {thresholdPercent !== null ? (
             <div
               data-testid="context-compaction-policy"
               data-compaction-source={compaction.source}
@@ -415,7 +458,18 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
               {thresholdTokens !== null ? ` (${compact(thresholdTokens)} tokens)` : ""}
               {compaction.wouldTrigger ? (isKo ? " · 기준 도달" : " · threshold reached") : ""}
             </div>
-          )}
+          ) : compaction.source === "desk_bot_window" ? (
+            <div
+              data-testid="context-compaction-policy"
+              data-compaction-source={compaction.source}
+              data-compaction-owner={compaction.owner}
+              className="text-3xs text-muted-foreground/90 tabular-nums"
+            >
+              {isKo
+                ? `최근 ${compaction.recentMessagesWindow ?? 20}개 메시지 유지 · 전역 사용자 임계값 미적용`
+                : `Last ${compaction.recentMessagesWindow ?? 20} messages · Global user threshold not applied`}
+            </div>
+          ) : null}
           <div
             data-testid="context-compaction-source"
             data-compaction-source={compaction.source}
@@ -426,13 +480,12 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
           </div>
           <div
             data-testid="context-compaction-counts"
+            data-compaction-count-status={compaction.countStatus ?? "exact"}
             className="text-3xs text-muted-foreground/75 tabular-nums"
           >
-            {isKo
-              ? `압축 횟수 · 자동 ${compaction.autoCompactCount} · 수동 ${compaction.manualCompactCount} · 합계 ${compaction.totalCompactCount}`
-              : `Compactions · Auto ${compaction.autoCompactCount} · Manual ${compaction.manualCompactCount} · Total ${compaction.totalCompactCount}`}
+            {compactionCountsText(compaction, isKo)}
           </div>
-          {!session.archivedAt && (
+          {session && !session.archivedAt && (
             <SessionCompactionControls key={session.id} session={session} compaction={compaction} />
           )}
         </div>

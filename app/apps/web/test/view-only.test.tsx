@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { saveBotToneFile } from "@/components/bots/bot-c10-chat-api";
 import { type BotCardItem, BotCardView } from "@/components/bots/bot-cards";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
-import { patchBot, postBotMessage } from "@/components/bots/bots-api";
+import { patchBot, postBotMessage, postBotRoomMessage } from "@/components/bots/bots-api";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
@@ -87,6 +87,14 @@ describe("view-only device", () => {
   it("locks after a refused message and after a refused change, each with its reason", async () => {
     refuse("/api/bots/a/messages", 403, "forbidden", DEVICE);
     expect(await postBotMessage("a", { content: "x", clientMessageId: "1" })).toMatchObject({
+      ok: false,
+      error: VIEW_ONLY_SEND_REASON,
+    });
+    expect(viewOnly()).toBe(true);
+
+    useConnectionStore.setState({ viewOnly: false });
+    refuse("/api/bots/rooms/r/messages", 403, "forbidden", DEVICE);
+    expect(await postBotRoomMessage("r", { content: "x", clientMessageId: "1" })).toMatchObject({
       ok: false,
       error: VIEW_ONLY_SEND_REASON,
     });

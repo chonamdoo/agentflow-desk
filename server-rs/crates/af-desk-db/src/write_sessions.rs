@@ -13,8 +13,14 @@ use crate::read::{
     get_session_on_conn,
 };
 use crate::settings::{is_known_provider_id, normalize_provider_id};
+use crate::worktree_claims::{
+    ensure_paths_not_retiring, ensure_session_worktree_available_on_conn,
+    record_worktree_identity_on_conn, worktree_was_replaced_on_conn,
+};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 use crate::write_usage::UsageInitiatorKind;
+
+const MAX_RECORDED_PROVIDER_TURN_IDS: usize = 256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +29,16 @@ pub struct SessionCompactionCounts {
     pub auto_compact_count: u64,
     #[serde(default)]
     pub manual_compact_count: u64,
+    #[serde(default)]
+    pub desk_compact_count: u64,
+    #[serde(default)]
+    pub provider_compact_count: u64,
+    #[serde(default)]
+    pub has_unrecorded_history: bool,
+    #[serde(default)]
+    pub last_through_seq: Option<i64>,
+    #[serde(default)]
+    pub recorded_provider_turn_ids: Vec<String>,
     #[serde(default)]
     pub last_reason: Option<String>,
     #[serde(default)]
@@ -33,11 +49,53 @@ pub struct SessionCompactionCounts {
     pub last_context_tokens: Option<i64>,
 }
 
-pub(crate) fn read_session_compaction_counts_on_conn(
+pub(crate) fn bot_conv_compact_counts_key(bot_id: &str, conversation_id: &str) -> String {
+    format!(
+        "bot_conv_compact_counts:{}:{}",
+        bot_id.trim(),
+        conversation_id.trim()
+    )
+}
+
+pub(crate) fn bot_routine_compact_counts_key(bot_id: &str, conversation_id: &str) -> String {
+    format!(
+        "bot_routine_compact_counts:{}:{}",
+        bot_id.trim(),
+        conversation_id.trim()
+    )
+}
+
+pub(crate) fn table_exists_on_conn(conn: &Connection, table: &str) -> Result<bool, DbError> {
+    let hit: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )?;
+    Ok(hit)
+}
+
+pub(crate) fn canonical_bot_id_on_conn(conn: &Connection, bot_id: &str) -> Result<String, DbError> {
+    let trimmed = bot_id.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if !table_exists_on_conn(conn, "bots")? {
+        return Ok(trimmed.to_string());
+    }
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT bot_id FROM bots WHERE bot_id = ?1 OR slug = ?1 ORDER BY bot_id = ?1 DESC LIMIT 1",
+            [trimmed],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.unwrap_or_else(|| trimmed.to_string()))
+}
+
+pub(crate) fn read_compaction_counts_by_key_on_conn(
     conn: &Connection,
-    session_id: &str,
+    key: &str,
 ) -> Result<SessionCompactionCounts, DbError> {
-    let key = format!("session_compact_counts:{}", session_id.trim());
     let raw: Option<String> = conn
         .query_row(
             "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
@@ -48,6 +106,49 @@ pub(crate) fn read_session_compaction_counts_on_conn(
     Ok(raw
         .and_then(|s| serde_json::from_str::<SessionCompactionCounts>(&s).ok())
         .unwrap_or_default())
+}
+
+pub(crate) fn write_compaction_counts_by_key_on_conn(
+    tx: &Connection,
+    key: &str,
+    counts: &SessionCompactionCounts,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    let encoded = serde_json::to_string(counts)?;
+    tx.execute(
+        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, encoded, now_ms],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_session_compaction_counts_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<SessionCompactionCounts, DbError> {
+    let key = format!("session_compact_counts:{}", session_id.trim());
+    read_compaction_counts_by_key_on_conn(conn, &key)
+}
+
+fn push_recorded_provider_turn_id(counts: &mut SessionCompactionCounts, turn_id: &str) -> bool {
+    let trimmed = turn_id.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if counts
+        .recorded_provider_turn_ids
+        .iter()
+        .any(|existing| existing == trimmed)
+    {
+        return false;
+    }
+    counts.recorded_provider_turn_ids.push(trimmed.to_string());
+    if counts.recorded_provider_turn_ids.len() > MAX_RECORDED_PROVIDER_TURN_IDS {
+        let excess = counts.recorded_provider_turn_ids.len() - MAX_RECORDED_PROVIDER_TURN_IDS;
+        counts.recorded_provider_turn_ids.drain(0..excess);
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,7 +502,7 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
     )
 }
 
-fn normalize_worktree_path_key(raw: &str) -> Option<String> {
+pub(crate) fn normalize_worktree_path_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -484,7 +585,7 @@ fn normalize_lexical_path(raw: &str) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-fn resolve_existing_prefix_canonical(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_existing_prefix_canonical(path: &Path) -> Option<PathBuf> {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return Some(canon);
     }
@@ -504,7 +605,7 @@ fn resolve_existing_prefix_canonical(path: &Path) -> Option<PathBuf> {
     }
 }
 
-fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
+pub(crate) fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
     let (Some(lex_base), Some(lex_candidate)) = (
         normalize_lexical_path(base),
         normalize_lexical_path(candidate),
@@ -525,7 +626,7 @@ fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
     }
 }
 
-fn worktree_paths_match(a: &str, b: &str) -> bool {
+pub(crate) fn worktree_paths_match(a: &str, b: &str) -> bool {
     let (Some(ka), Some(kb)) = (
         normalize_worktree_path_key(a),
         normalize_worktree_path_key(b),
@@ -1900,6 +2001,9 @@ fn create_session_on_conn_with_git_refs(
         normalize_git_ref_field(git_refs.base_branch)
     };
     let now = now_iso();
+    let workspace = requested_worktree.as_deref().unwrap_or(&cwd);
+    ensure_paths_not_retiring(&[workspace, &cwd])?;
+    record_worktree_identity_on_conn(tx, &id, workspace, forked_from.as_deref(), &now)?;
 
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
@@ -1948,6 +2052,40 @@ fn create_session_on_conn_with_git_refs(
         &json!({ "session": created_val }),
     )?;
     Ok((created, seq))
+}
+
+pub(crate) fn has_open_pull_request(raw: Option<&str>) -> bool {
+    raw.and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|pr| {
+            pr.get("state")
+                .or_else(|| pr.get("prState"))
+                .and_then(Value::as_str)
+                .unwrap_or("open")
+                .eq_ignore_ascii_case("open")
+        })
+}
+
+pub(crate) fn mark_session_worktree_removed_on_conn(
+    tx: &Connection,
+    session_id: &str,
+    now: &str,
+) -> Result<SessionRecord, DbError> {
+    let current = get_session_on_conn(tx, session_id)?;
+    current.validate_wire_role()?;
+    tx.execute(
+        "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
+         updated_at = ?2 WHERE id = ?1",
+        params![session_id, now],
+    )?;
+    let updated = get_session_on_conn(tx, session_id)?;
+    let updated_val = serialize_session_record_value(&updated)?;
+    append_event_on_conn(
+        tx,
+        Some(session_id),
+        "session.updated",
+        &json!({ "session": updated_val }),
+    )?;
+    Ok(updated)
 }
 
 fn append_session_archived_on_conn(
@@ -2334,24 +2472,109 @@ impl DeskDb {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let mut counts = read_session_compaction_counts_on_conn(tx, &sid)?;
+                let key = format!("session_compact_counts:{sid}");
+                let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
                 if is_manual {
                     counts.manual_compact_count = counts.manual_compact_count.saturating_add(1);
                 } else {
                     counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
+                    let is_desk_reseed = reason_str.eq_ignore_ascii_case("threshold_exceeded")
+                        || reason_str.eq_ignore_ascii_case("desk_bot_window")
+                        || reason_str.eq_ignore_ascii_case("desk_bot_threshold")
+                        || reason_str.to_ascii_lowercase().starts_with("desk_");
+                    let is_provider_signal = matches!(
+                        reason_str.to_ascii_lowercase().as_str(),
+                        "compact_boundary" | "context_token_drop" | "intra_turn_context_drop"
+                    );
+                    if is_desk_reseed {
+                        counts.desk_compact_count = counts.desk_compact_count.saturating_add(1);
+                    } else if is_provider_signal || owner_str.eq_ignore_ascii_case("provider") {
+                        counts.provider_compact_count =
+                            counts.provider_compact_count.saturating_add(1);
+                    } else {
+                        counts.desk_compact_count = counts.desk_compact_count.saturating_add(1);
+                    }
                 }
                 counts.last_reason = (!reason_str.is_empty()).then_some(reason_str.clone());
                 counts.last_threshold_owner = (!owner_str.is_empty()).then_some(owner_str.clone());
                 counts.last_threshold_tokens = threshold_tokens;
                 counts.last_context_tokens = context_tokens;
-                let key = format!("session_compact_counts:{sid}");
-                let encoded = serde_json::to_string(&counts)?;
-                tx.execute(
-                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    params![key, encoded, now_ms],
-                )?;
+                write_compaction_counts_by_key_on_conn(tx, &key, &counts, now_ms)?;
                 Ok(counts)
+            })
+        })
+    }
+
+    pub fn record_bot_provider_compaction_event(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+        turn_id: &str,
+        is_routine: bool,
+        reason: &str,
+        context_tokens: Option<i64>,
+    ) -> Result<(SessionCompactionCounts, bool), DbError> {
+        let raw_bot_id = bot_id.trim().to_string();
+        let conv_id = conversation_id.trim().to_string();
+        let tid = turn_id.trim().to_string();
+        let reason_str = reason.trim().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let canonical_bot = canonical_bot_id_on_conn(tx, &raw_bot_id)?;
+                let effective_conv = if conv_id.is_empty() {
+                    crate::write_bots::resolve_default_bot_conversation_id_on_conn(
+                        tx,
+                        &canonical_bot,
+                    )?
+                } else {
+                    conv_id.clone()
+                };
+                let key = if is_routine {
+                    bot_routine_compact_counts_key(&canonical_bot, &effective_conv)
+                } else {
+                    bot_conv_compact_counts_key(&canonical_bot, &effective_conv)
+                };
+                let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
+                if !push_recorded_provider_turn_id(&mut counts, &tid) {
+                    return Ok((counts, false));
+                }
+                counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
+                counts.provider_compact_count = counts.provider_compact_count.saturating_add(1);
+                counts.last_reason = (!reason_str.is_empty()).then_some(reason_str.clone());
+                counts.last_threshold_owner = Some("provider".to_string());
+                counts.last_context_tokens = context_tokens;
+                write_compaction_counts_by_key_on_conn(tx, &key, &counts, now_ms)?;
+                Ok((counts, true))
+            })
+        })
+    }
+
+    pub fn record_session_provider_compaction_event_dedup(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        reason: &str,
+        context_tokens: Option<i64>,
+    ) -> Result<(SessionCompactionCounts, bool), DbError> {
+        let sid = session_id.trim().to_string();
+        let tid = turn_id.trim().to_string();
+        let reason_str = reason.trim().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let key = format!("session_compact_counts:{sid}");
+                let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
+                if !push_recorded_provider_turn_id(&mut counts, &tid) {
+                    return Ok((counts, false));
+                }
+                counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
+                counts.provider_compact_count = counts.provider_compact_count.saturating_add(1);
+                counts.last_reason = (!reason_str.is_empty()).then_some(reason_str.clone());
+                counts.last_threshold_owner = Some("provider".to_string());
+                counts.last_context_tokens = context_tokens;
+                write_compaction_counts_by_key_on_conn(tx, &key, &counts, now_ms)?;
+                Ok((counts, true))
             })
         })
     }
@@ -2370,10 +2593,16 @@ impl DeskDb {
                 let archived_val = archived.then(|| now.clone());
                 let ended_val = archived.then(|| now.clone());
                 let status = if archived { "archived" } else { "idle" };
+                let mut detached_at = None;
+                if !archived {
+                    ensure_session_worktree_available_on_conn(tx, &sid)?;
+                    detached_at = worktree_was_replaced_on_conn(tx, &current)?.then_some(&now);
+                }
                 tx.execute(
                     "UPDATE sessions SET archived_at = ?2, ended_at = COALESCE(ended_at, ?3), \
-                     status = ?4, updated_at = ?5 WHERE id = ?1",
-                    params![sid, archived_val, ended_val, status, now],
+                     status = ?4, updated_at = ?5, \
+                     worktree_removed_at = COALESCE(worktree_removed_at, ?6) WHERE id = ?1",
+                    params![sid, archived_val, ended_val, status, now, detached_at],
                 )?;
                 let updated = get_session_on_conn(tx, &sid)?;
                 let updated_val = serialize_session_record_value(&updated)?;
@@ -2417,18 +2646,7 @@ impl DeskDb {
             let mut candidates = Vec::new();
             for row in rows {
                 let (id, project_id, wt_path, pr_raw) = row?;
-                let has_open_pr = pr_raw
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .is_some_and(|v| {
-                        let st = v
-                            .get("state")
-                            .or_else(|| v.get("prState"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("open");
-                        st.eq_ignore_ascii_case("open")
-                    });
-                if !has_open_pr {
+                if !has_open_pull_request(pr_raw.as_deref()) {
                     candidates.push((id, project_id, wt_path));
                 }
             }
@@ -2438,28 +2656,8 @@ impl DeskDb {
 
     /// Marks a session's linked worktree as removed on disk.
     pub fn mark_session_worktree_removed(&self, id: &str) -> Result<SessionRecord, DbError> {
-        let sid = id.to_string();
         let now = now_iso();
-        self.with_conn(|conn| {
-            with_write_tx(conn, |tx| {
-                let current = get_session_on_conn(tx, &sid)?;
-                current.validate_wire_role()?;
-                tx.execute(
-                    "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
-                     updated_at = ?2 WHERE id = ?1",
-                    params![sid, now],
-                )?;
-                let updated = get_session_on_conn(tx, &sid)?;
-                let updated_val = serialize_session_record_value(&updated)?;
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "session.updated",
-                    &json!({ "session": updated_val }),
-                )?;
-                Ok(updated)
-            })
-        })
+        self.with_write_tx(|tx| mark_session_worktree_removed_on_conn(tx, id, &now))
     }
 
     /// Finds other sessions with `worktree_removed_at IS NULL` referencing `worktree_path` (including symlink aliases while the directory still exists on disk).
@@ -2607,6 +2805,7 @@ impl DeskDb {
     }
 
     /// Returns `true` when another live (`archived_at IS NULL`) session with `worktree_removed_at IS NULL` still references `worktree_path` via `worktree_path` or `cwd`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn has_other_live_session_in_worktree(
         &self,
         session_id: &str,
@@ -2799,6 +2998,7 @@ impl DeskDb {
                     });
                 }
                 if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
+                    ensure_session_worktree_available_on_conn(tx, &sid)?;
                     crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
                 }
                 let thread_id = payload
@@ -4202,6 +4402,7 @@ impl DeskDb {
                         "turnId": turn_id,
                     }));
                 }
+                ensure_session_worktree_available_on_conn(tx, &sid)?;
                 let turn_id = new_uuid();
                 let thread_id = session.root_thread_id.unwrap_or_else(|| sid.clone());
                 tx.execute(
@@ -4290,7 +4491,12 @@ impl DeskDb {
                 meta_obj.insert("lens".to_string(), lens.clone());
             }
         }
-        let propagated_worktree = if source.worktree_removed_at.is_none() {
+        let detached = source.worktree_removed_at.is_some()
+            || self.with_conn(|conn| {
+                ensure_session_worktree_available_on_conn(conn, &source.id)?;
+                worktree_was_replaced_on_conn(conn, &source)
+            })?;
+        let propagated_worktree = if !detached {
             source
                 .worktree_path
                 .as_deref()
@@ -4300,7 +4506,7 @@ impl DeskDb {
         } else {
             None
         };
-        let propagated_cwd = if source.worktree_removed_at.is_some()
+        let propagated_cwd = if detached
             && source
                 .worktree_path
                 .as_deref()

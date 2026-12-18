@@ -1,5 +1,8 @@
 package com.agentflow.mobile.core.agui
 
+import com.agentflow.mobile.core.model.A2UiRawJson
+import com.agentflow.mobile.core.model.A2UiRawJson.GenUiEnvelope
+import com.agentflow.mobile.core.model.A2UiRawJson.GenUiFrame
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import java.time.Instant
@@ -17,21 +20,65 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
-class AgUiParseException(message: String) : IllegalArgumentException(message)
+open class AgUiParseException(message: String) : IllegalArgumentException(message)
+
+class AgUiAmbiguousGenUiException : AgUiParseException(UNTRUSTED_FRAME_MESSAGE)
+
+private const val UNTRUSTED_FRAME_MESSAGE = "Untrusted AG-UI genui frame"
 
 object AgUiEventParser {
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun parse(rawJson: String): AgUiEvent {
-        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrElse {
+    fun parse(rawJson: String, streamBotId: String? = null): AgUiEvent =
+        when (val frame = A2UiRawJson.classifyFrame(rawJson)) {
+            GenUiFrame.Ordinary -> decode(parseRoot(rawJson)).also { if (isGenUiEvent(it)) throw AgUiAmbiguousGenUiException() }
+            GenUiFrame.Untrusted -> throw AgUiAmbiguousGenUiException()
+            is GenUiFrame.Routed -> routedEvent(rawJson, frame, streamBotId)
+        }
+
+    private fun routedEvent(rawJson: String, frame: GenUiFrame.Routed, streamBotId: String?): AgUiEvent {
+        if (frame.botId != null && streamBotId != null && frame.botId != streamBotId) {
+            throw AgUiParseException(UNTRUSTED_FRAME_MESSAGE)
+        }
+        val owner = frame.resolveOwner(streamBotId)
+        if (streamBotId != null && owner == A2UiRawJson.GenUiOwner.Unreadable) throw AgUiAmbiguousGenUiException()
+        val botId = frame.botId ?: streamBotId
+        val timestamp = frame.timestamp ?: System.currentTimeMillis()
+        val event = when (frame.envelope) {
+            GenUiEnvelope.VALID -> runCatching { decode(parseRoot(rawJson), timestamp) }.getOrNull()
+            GenUiEnvelope.INVALID_PAYLOAD, GenUiEnvelope.MALFORMED -> null
+        }
+        return when (event) {
+            is AgUiEvent.ActivitySnapshot -> event.copy(botId = botId)
+            is AgUiEvent.ActivityDelta -> event.copy(botId = botId)
+            else -> AgUiEvent.GenUiRejected(
+                messageId = frame.messageId,
+                activityType = frame.activityType,
+                owner = owner,
+                isTrustedSnapshot = frame.isFullSnapshot && frame.envelope != GenUiEnvelope.MALFORMED,
+                timestamp = timestamp,
+            )
+        }
+    }
+
+    private fun parseRoot(rawJson: String): JsonObject =
+        runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrElse {
             throw AgUiParseException("Malformed AG-UI JSON frame")
         }
+
+    private fun isGenUiEvent(event: AgUiEvent): Boolean = when (event) {
+        is AgUiEvent.ActivitySnapshot -> A2UiRawJson.isGenUiActivity(event.activityType)
+        is AgUiEvent.ActivityDelta -> A2UiRawJson.isGenUiActivity(event.activityType)
+        else -> false
+    }
+
+    private fun decode(root: JsonObject, verifiedTimestamp: Long? = null): AgUiEvent {
         val type = root.requiredString("type")
         val isProgressType = type == EVENT_AGENT_TURN_PROGRESS ||
             type == EVENT_BOT_CHAT_PROGRESS ||
             type == EVENT_ROOM_PROGRESS
         val isBotRunEvent = root.containsKey("runRowId") && (type.startsWith("bot.") || type.startsWith("deliverable."))
-        val timestamp = when {
+        val timestamp = verifiedTimestamp ?: when {
             isBotRunEvent || type.startsWith("bot.browser.") -> root.flexibleTimestamp()
             isProgressType -> root.flexibleTimestampOrNull() ?: System.currentTimeMillis()
             (type == "STATE_SNAPSHOT" || type == "CUSTOM") && !root.containsKey("timestamp") -> System.currentTimeMillis()

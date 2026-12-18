@@ -2832,6 +2832,7 @@ impl DeskDb {
     }
 
     /// Commits a real bot turn output, updates anti-loop/handoff state, and emits realtime room events.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn commit_p4_room_bot_turn(
         &self,
         input: &RoomBotTurnCommit,
@@ -3366,6 +3367,7 @@ impl DeskDb {
         self.with_conn(|conn| key.replay(conn, room_id))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn send_p4_room_request(
         &self,
         room_id: &str,

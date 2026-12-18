@@ -118,6 +118,22 @@ public struct ProjectSessionSummary: Identifiable, Codable, Sendable, Equatable,
             archivedAt: archivedAt
         )
     }
+
+    public func withModel(_ model: String?) -> ProjectSessionSummary {
+        ProjectSessionSummary(
+            id: id,
+            projectId: projectId,
+            title: title,
+            status: status,
+            role: role,
+            provider: provider,
+            model: model,
+            updatedAt: updatedAt,
+            afRun: afRun,
+            linkedCardState: linkedCardState,
+            archivedAt: archivedAt
+        )
+    }
 }
 
 public struct SessionMessageAttachment: Codable, Sendable, Equatable, Hashable {

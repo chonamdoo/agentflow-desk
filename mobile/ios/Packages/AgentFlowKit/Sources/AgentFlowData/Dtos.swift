@@ -492,11 +492,35 @@ public struct SessionItemDTO: Decodable, Sendable {
     public let item: JsonValue?
     public let createdAt: FlexibleTimestamp?
     public let updatedAt: FlexibleTimestamp?
+    var genuiSource = GenuiBlocksSource.decoded
+
+    enum GenuiBlocksSource: Sendable {
+        case decoded
+        case response(String?)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionId, threadId, turnId, position, item, createdAt, updatedAt
+    }
 }
 
 public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
+
+    static func isolatingGenuiBlocks(
+        in data: Data, decode: (Data) throws -> SessionDetailResponseDTO
+    ) rethrows -> SessionDetailResponseDTO {
+        let stored = GenUiActivityMapper.storedBlocks(inSessionDetail: data)
+        return try decode(stored?.envelope ?? data).keepingGenuiSources(stored?.sources ?? [])
+    }
+
+    private func keepingGenuiSources(_ sources: [String?]) -> SessionDetailResponseDTO {
+        guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
+        let isAligned = sources.count == items.count
+        for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
+        return SessionDetailResponseDTO(session: session, items: items)
+    }
 }
 
 public struct ChatAttachmentUploadDTO: Codable, Sendable {
@@ -535,7 +559,7 @@ public struct SendSessionMessageRequestDTO: Encodable, Sendable {
         excludeMemoryIds: [String]? = nil,
         clientMessageId: String? = nil
     ) {
-        self.modelSelection = model.map(ComposerSelectionDTO.init)
+        self.modelSelection = model.flatMap(ComposerSelectionDTO.init)
         let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
         self.input = InputDTO(text: text, attachments: encodedAttachments)
         self.whenBusy = whenBusy
@@ -559,7 +583,7 @@ public struct CreateSessionRequestDTO: Encodable, Sendable {
         self.projectId = input.projectId
         self.title = input.title
         self.role = input.role
-        self.modelSelection = input.model.map(ComposerSelectionDTO.init)
+        self.modelSelection = input.model.flatMap { $0.isDefaultReset ? nil : ComposerSelectionDTO($0) }
         self.materialRef = input.materialRef
         let hasText = input.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         if hasText || !input.attachments.isEmpty {
@@ -593,19 +617,32 @@ struct ComposerCatalogDTO: Decodable {
 }
 
 public struct ComposerSelectionDTO: Encodable, Sendable {
-    let accountId: String
+    let accountId: String?
+    let provider: String?
     let model: String
     let effort: String?
     let clearEffort: Bool
 
     private enum CodingKeys: String, CodingKey {
         case accountId
+        case provider
         case model
         case effort
     }
 
-    init(_ selected: ComposerModel) {
+    init?(_ selected: ComposerModel) {
+        if selected.isDefaultReset {
+            let trimmedProvider = selected.provider.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedProvider.isEmpty else { return nil }
+            accountId = nil
+            provider = trimmedProvider
+            model = ComposerModel.defaultModelId
+            effort = nil
+            clearEffort = false
+            return
+        }
         accountId = selected.accountId
+        provider = nil
         model = selected.model
         let normalized = selected.effort?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -616,7 +653,12 @@ public struct ComposerSelectionDTO: Encodable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(accountId, forKey: .accountId)
+        if let accountId {
+            try container.encode(accountId, forKey: .accountId)
+        }
+        if let provider {
+            try container.encode(provider, forKey: .provider)
+        }
         try container.encode(model, forKey: .model)
         if let effort {
             try container.encode(effort, forKey: .effort)
@@ -1991,6 +2033,13 @@ extension DtoMapper {
         }
     }
 
+    private static func genuiBlocksJson(of entry: SessionItemDTO, decoded: JsonValue?) -> String? {
+        switch entry.genuiSource {
+        case .decoded: return encodedJson(decoded)
+        case .response(let source): return source
+        }
+    }
+
     private static func encodedJson(_ value: JsonValue?) -> String? {
         guard let value, let data = try? JSONEncoder().encode(value) else { return nil }
         return String(data: data, encoding: .utf8)
@@ -2100,7 +2149,7 @@ extension DtoMapper {
                 rawText: text ?? "",
                 attachments: structuredAttachments,
                 createdAt: createdAt,
-                genuiBlocksJson: encodedJson(obj["genuiBlocks"])
+                genuiBlocksJson: genuiBlocksJson(of: entry, decoded: obj["genuiBlocks"])
             )
         case "error":
             let text = [

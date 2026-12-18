@@ -1772,7 +1772,7 @@ impl TaskListPane {
                     .border_color(danger_border)
                     .text_size(px(type_scale::legacy::T12))
                     .text_color(danger_fg)
-                    .child(err.clone()),
+                    .child(crate::banners::format_connection_error_ko(err)),
             );
         }
 

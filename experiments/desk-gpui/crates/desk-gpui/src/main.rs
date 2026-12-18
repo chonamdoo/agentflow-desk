@@ -2311,6 +2311,7 @@ struct ProjectDefaultModel {
 
 struct BotUsageFetch {
     session_id: String,
+    conversation_id: Option<String>,
     at: Instant,
     settled_replies: HashSet<String>,
 }
@@ -5131,6 +5132,7 @@ impl DeskApp {
         let thread_gen = Arc::new(AtomicU64::new(0));
         let initial_show_diff = args.bench_report.is_some();
         let initial_generation = backend.connection_generation();
+        backend.set_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref()));
 
         let mut app = Self {
             args: args.clone(),
@@ -6404,9 +6406,11 @@ impl DeskApp {
         let Some(session_id) = pane.usage_id() else {
             return;
         };
+        let conversation_id = pane.usage_conversation_id();
         let at = Instant::now();
         if let Some(last) = &self.bots_last_usage_fetch
             && last.session_id == session_id
+            && last.conversation_id == conversation_id
             && let Some(wait) = BOT_USAGE_REFETCH_INTERVAL
                 .checked_sub(at.duration_since(last.at))
                 .filter(|wait| !wait.is_zero())
@@ -6428,10 +6432,12 @@ impl DeskApp {
         self.bots_usage_refetch = None;
         self.bots_last_usage_fetch = Some(BotUsageFetch {
             session_id: session_id.clone(),
+            conversation_id: conversation_id.clone(),
             at,
             settled_replies,
         });
-        self.backend.refresh_status_bar_session_usage(session_id);
+        self.backend
+            .refresh_status_bar_session_usage_for_conversation(session_id, conversation_id);
     }
 
     fn sync_status_bar_usage(&mut self, force: bool) {
@@ -7687,8 +7693,9 @@ impl DeskApp {
                     }
                     ConnectionState::Disconnected => {
                         self.ensured_orchestrator = false;
-                        self.surface_state
-                            .on_transport_closed("realtime disconnected");
+                        self.surface_state.on_transport_closed(
+                            crate::banners::format_disconnect_reason_ko("realtime disconnected"),
+                        );
                         self.home_project_request_state.dismiss();
                         self.pending_target_suggestion = None;
                         self.factory_stop
@@ -7975,7 +7982,7 @@ impl DeskApp {
             }
             BackendMsg::StateError(err) => {
                 self.task_pane.update(cx, |pane, cx| {
-                    pane.error_message = Some(err);
+                    pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
                     cx.notify();
                 });
             }
@@ -12268,6 +12275,10 @@ impl DeskApp {
             BackendMsg::ProviderLimitReached(connection, notice) => {
                 self.open_limit_switch(connection, notice, cx)
             }
+            BackendMsg::PersonalAssistChanged { revoked, .. } => {
+                self.settings_pane
+                    .update(cx, |pane, cx| pane.personal_access_changed(revoked, cx));
+            }
             BackendMsg::ProviderAccountCreated(_, res) => match res {
                 Ok(()) => {
                     self.show_add_account_modal = false;
@@ -13282,12 +13293,20 @@ impl DeskApp {
                 });
             }
             BackendMsg::StatusBarSessionUsageLoaded {
-                session_id, result, ..
+                session_id,
+                conversation_id,
+                result,
+                ..
             } => {
                 let verified = result.ok().filter(|s| s.session_id == session_id);
                 if session_id.starts_with("bot:") || session_id.starts_with("room:") {
                     self.bots_pane.update(cx, |pane, cx| {
-                        pane.apply_usage_result(&session_id, verified, cx);
+                        pane.apply_usage_result_for_conversation(
+                            &session_id,
+                            conversation_id.as_deref(),
+                            verified,
+                            cx,
+                        );
                     });
                 } else {
                     let cache = &mut self.status_bar_session_usage_cache;
@@ -13350,7 +13369,10 @@ impl DeskApp {
         }
         .to_string();
         let resync_count = state.resync_count;
-        let last_error = state.last_error.clone();
+        let last_error = state
+            .last_error
+            .as_deref()
+            .map(crate::banners::format_disconnect_reason_ko);
         let ws_open = matches!(state.connection, ConnectionState::Open);
         self.thread_pane
             .update(cx, |pane, _| pane.set_subagents_connected(ws_open));
@@ -14970,7 +14992,9 @@ impl DeskApp {
             return;
         }
         let Some(base_url) = self.backend.current_base_url() else {
-            self.server_error = Some("Not connected to Desk server".to_string());
+            self.server_error = Some(crate::banners::format_connection_error_ko(
+                "Not connected to Desk server",
+            ));
             cx.notify();
             return;
         };
@@ -14993,14 +15017,7 @@ impl DeskApp {
 
     fn is_auth_locked_reason(raw: &str) -> bool {
         let lower = raw.to_ascii_lowercase();
-        let has_401_status = lower.match_indices("401").any(|(idx, _)| {
-            let prev = lower[..idx].chars().next_back();
-            let next = lower[idx + 3..].chars().next();
-            let prev_ok = prev.is_none_or(|c| !c.is_ascii_digit() && c != ':' && c != '.');
-            let next_ok = next.is_none_or(|c| !c.is_ascii_digit() && c != '.');
-            prev_ok && next_ok
-        });
-        has_401_status
+        crate::banners::has_http_status_token(&lower, "401")
             || lower.contains("unauthorized")
             || lower.contains("revoked")
             || lower.contains("sign_in_required")
@@ -15940,7 +15957,10 @@ impl DeskApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_color(danger_fg)
-                            .child(format!("Desk 서버 연결 오류: {err}")),
+                            .child(format!(
+                                "Desk 서버 연결 오류: {}",
+                                crate::banners::format_connection_error_ko(err)
+                            )),
                     ),
             )
             .child(
@@ -19958,6 +19978,56 @@ impl DeskApp {
             on_open_confirm,
         )
     }
+
+    fn shell_footer_layout(&self, viewport_width: f32, confirm_count: usize) -> ShellFooterLayout {
+        let mut meters = self.provider_accounts_state.status_bar_meters();
+        let rail_width = self.workspace_rail_width(viewport_width);
+        let models_open = self.center_mode == CenterMode::Settings
+            && !self.show_settings_index()
+            && self.settings_page == SettingsPage::Native(SettingsTab::Models);
+        let subscriptions = if rail_width > 0. || models_open {
+            subscription_rail::groups(
+                &self.provider_accounts_state,
+                &mut meters,
+                self.active_session_id
+                    .as_ref()
+                    .and_then(|id| self.sessions_meta.get(id))
+                    .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
+            )
+        } else {
+            Vec::new()
+        };
+        let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
+        let footer_height = status_bar_height(
+            self.server_error.is_some()
+                || !self.surface_state.connection.connected
+                || self.connection_mode.is_remote()
+                || self.bots_estop
+                || self.surface_state.show_quarantine_banner()
+                || self.surface_state.show_boot_hold_banner()
+                || self.refreshing_usage,
+            confirm_count,
+            self.total_working_count(),
+            !meters.is_empty(),
+        );
+        ShellFooterLayout {
+            rail_width,
+            models_open,
+            meters,
+            subscriptions,
+            visible,
+            footer_height,
+        }
+    }
+}
+
+struct ShellFooterLayout {
+    rail_width: f32,
+    models_open: bool,
+    meters: Vec<StatusBarQuotaMeter>,
+    subscriptions: Vec<subscription_rail::Service>,
+    visible: usize,
+    footer_height: f32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -21184,36 +21254,14 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(self.render_target_switcher_overlay(palette, cx));
         }
 
-        let mut meters = self.provider_accounts_state.status_bar_meters();
-        let rail_width = self.workspace_rail_width(viewport_width);
-        let models_open = self.center_mode == CenterMode::Settings
-            && !self.show_settings_index()
-            && self.settings_page == SettingsPage::Native(SettingsTab::Models);
-        let subscriptions = if rail_width > 0. || models_open {
-            subscription_rail::groups(
-                &self.provider_accounts_state,
-                &mut meters,
-                self.active_session_id
-                    .as_ref()
-                    .and_then(|id| self.sessions_meta.get(id))
-                    .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
-            )
-        } else {
-            Vec::new()
-        };
-        let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
-        let footer_height = status_bar_height(
-            self.server_error.is_some()
-                || !self.surface_state.connection.connected
-                || self.connection_mode.is_remote()
-                || self.bots_estop
-                || self.surface_state.show_quarantine_banner()
-                || self.surface_state.show_boot_hold_banner()
-                || self.refreshing_usage,
-            confirm_count,
-            self.total_working_count(),
-            !meters.is_empty(),
-        );
+        let ShellFooterLayout {
+            rail_width,
+            models_open,
+            meters,
+            subscriptions,
+            visible,
+            footer_height,
+        } = self.shell_footer_layout(viewport_width, confirm_count);
         if self.root_modal_open()
             || (!models_open && self.open_subscription == Some(subscription_rail::Selection::All))
             || self
@@ -21831,7 +21879,10 @@ pub fn run() -> Result<()> {
         args.pty_marker.clone(),
     )));
 
-    let backend = Arc::new(BackendController::new(runtime, ui_tx));
+    let backend = Arc::new(
+        BackendController::new(runtime, ui_tx)
+            .with_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref())),
+    );
 
     let backend_for_signal = backend.clone();
     let bench_for_signal = bench.clone();

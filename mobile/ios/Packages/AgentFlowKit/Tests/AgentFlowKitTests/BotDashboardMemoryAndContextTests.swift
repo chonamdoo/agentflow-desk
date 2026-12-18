@@ -440,6 +440,41 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         XCTAssertEqual(observedZeroUsage.compaction?.sourceLabelKo, "세션 설정")
         XCTAssertEqual(observedZeroUsage.compaction?.totalCompactCount, 3)
 
+        let botDeskJson = """
+        {
+          "model": "claude-sonnet-4-6",
+          "usageStatus": "observed",
+          "usedTokens": 12000,
+          "remainingTokens": 188000,
+          "contextWindowTokens": 200000,
+          "usedPercent": 6,
+          "compaction": {
+            "owner": "desk",
+            "source": "desk_bot_window",
+            "inheritedFrom": null,
+            "thresholdPercent": null,
+            "thresholdTokens": null,
+            "wouldTrigger": null,
+            "recentMessagesWindow": 20,
+            "scope": "conversation",
+            "conversationId": "conv-bot-1",
+            "autoCompactCount": 3,
+            "manualCompactCount": 0,
+            "totalCompactCount": 3,
+            "deskCompactCount": 2,
+            "providerCompactCount": 1,
+            "countStatus": "exact"
+          }
+        }
+        """
+        let botDeskUsage = try JSONDecoder().decode(ComposerUsage.self, from: Data(botDeskJson.utf8))
+        XCTAssertEqual(botDeskUsage.compaction?.ownerLabelKo, "Desk 직접 관리")
+        XCTAssertEqual(botDeskUsage.compaction?.sourceLabelKo, "Desk 직접 요약 (최근 20개)")
+        XCTAssertEqual(botDeskUsage.compaction?.deskCompactCount, 2)
+        XCTAssertEqual(botDeskUsage.compaction?.providerCompactCount, 1)
+        XCTAssertEqual(botDeskUsage.compaction?.countStatus, "exact")
+        XCTAssertEqual(botDeskUsage.compaction?.conversationId, "conv-bot-1")
+
         let unknownUsage = try JSONDecoder().decode(
             ComposerUsage.self,
             from: Data(#"{"usageStatus":"unknown","model":"sonnet-4"}"#.utf8)

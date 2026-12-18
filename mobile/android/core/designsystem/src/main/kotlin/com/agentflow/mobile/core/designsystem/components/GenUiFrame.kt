@@ -53,10 +53,26 @@ import kotlinx.collections.immutable.toImmutableMap
 
 /** Values of a form block, hoisted so the keyboard-anchored 보내기 bar and a bottom sheet can share them. */
 @Composable
-fun rememberGenUiFormValues(blockId: String, fields: ImmutableList<GenUiFormField>): SnapshotStateMap<String, String> =
-    remember(blockId) {
-        mutableStateMapOf<String, String>().apply { fields.forEach { put(it.id, it.value) } }
+fun rememberGenUiFormValues(blockId: String, fields: ImmutableList<GenUiFormField>): SnapshotStateMap<String, String> {
+    val draft = remember(blockId) { GenUiFormDraft() }
+    return remember(draft, fields) { draft.valuesFor(fields) }
+}
+
+private class GenUiFormDraft {
+    private var defaults = emptyMap<String, String>()
+    private var values = mutableStateMapOf<String, String>()
+
+    fun valuesFor(fields: List<GenUiFormField>): SnapshotStateMap<String, String> {
+        val next = mutableStateMapOf<String, String>()
+        for (field in fields) {
+            val typed = values[field.id]?.takeIf { it != defaults[field.id] }
+            next[field.id] = typed ?: field.value
+        }
+        defaults = fields.associate { it.id to it.value }
+        values = next
+        return next
     }
+}
 
 @Composable
 fun GenUiFrame(

@@ -109,8 +109,9 @@ public final class BotDashboardMemoryViewModel {
     public var filteredMemoryNotes: [BotMemoryNote] {
         let query = memorySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let scope = memoryScopeFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nowMillis = Int64(Date().timeIntervalSince1970 * 1000)
         return memoryNotes.filter { note in
-            if !includeInactiveMemory && note.status.isInactive {
+            if !includeInactiveMemory && note.effectiveStatus(at: nowMillis).isInactive {
                 return false
             }
             if !scope.isEmpty {
@@ -2198,6 +2199,9 @@ public struct BotDetailWorkspaceSheet: View {
                 AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                     KindTag("봇 활성 \(graph.activeBotNoteCount)")
                     KindTag("승인 대기 \(graph.proposedBotNoteCount)")
+                    if graph.quarantinedBotNoteCount > 0 {
+                        KindTag("격리됨 \(graph.quarantinedBotNoteCount)")
+                    }
                     KindTag("철회·비활성 \(graph.inactiveBotNoteCount)")
                     KindTag("팩 주입 \(graph.injectedPackNoteCount)")
                     KindTag("제외 \(graph.skippedPackNoteCount)")
@@ -2279,9 +2283,10 @@ public struct BotDetailWorkspaceSheet: View {
 
     private func botMemoryNoteCard(_ note: BotMemoryNote, palette: AgentFlowPalette) -> some View {
         let isHighlighted = highlightedNoteId == note.noteId
+        let effectiveStatus = note.effectiveStatus()
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
             AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
-                StatusPill(text: note.status.labelKo, tone: note.status.tone)
+                StatusPill(text: effectiveStatus.labelKo, tone: effectiveStatus.tone)
                 KindTag(note.provenance.labelKo)
                 if note.pinned { KindTag("고정") }
                 if let scope = note.scopeRef, !scope.isEmpty {
@@ -2309,9 +2314,9 @@ public struct BotDetailWorkspaceSheet: View {
                     .font(AgentFlowFont.monoXxs)
                     .foregroundStyle(palette.fg3)
             }
-            if !note.status.isInactive {
+            if effectiveStatus.canApprove || effectiveStatus.canForget {
                 AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
-                    if note.status == .proposed {
+                    if effectiveStatus.canApprove {
                         Button("소유자 승인") {
                             pendingConfirmation = .approveMemory(note)
                         }
@@ -2319,12 +2324,14 @@ public struct BotDetailWorkspaceSheet: View {
                         .disabled(!canMutate || viewModel.isMutating)
                         .accessibilityIdentifier("bot-memory-approve-\(note.noteId)")
                     }
-                    Button("기억 철회") {
-                        pendingConfirmation = .forgetMemory(note)
+                    if effectiveStatus.canForget {
+                        Button("기억 철회") {
+                            pendingConfirmation = .forgetMemory(note)
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .disabled(!canMutate || viewModel.isMutating)
+                        .accessibilityIdentifier("bot-memory-forget-\(note.noteId)")
                     }
-                    .buttonStyle(SurfaceSecondaryButtonStyle())
-                    .disabled(!canMutate || viewModel.isMutating)
-                    .accessibilityIdentifier("bot-memory-forget-\(note.noteId)")
                 }
             }
         }

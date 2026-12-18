@@ -20,6 +20,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 
@@ -75,6 +76,7 @@ object NetworkModule {
     ): Retrofit = Retrofit.Builder()
         .baseUrl(DynamicHostInterceptor.PLACEHOLDER_BASE_URL)
         .client(okHttpClient)
+        .addConverterFactory(A2UiBlockConverterFactory(json))
         .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
         .build()
 
@@ -101,7 +103,20 @@ object NetworkModule {
 
     @Provides
     @Singleton
-    fun provideReplyStyleApi(retrofit: Retrofit): ReplyStyleApi = retrofit.create(ReplyStyleApi::class.java)
+    fun provideReplyStyleApi(retrofit: Retrofit): ReplyStyleApi {
+        val client = (retrofit.callFactory() as OkHttpClient).newBuilder()
+            .addInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                if (response.code in setOf(401, 403, 503)) {
+                    response.close()
+                    response.newBuilder().body("".toResponseBody()).build()
+                } else {
+                    response
+                }
+            }
+            .build()
+        return retrofit.newBuilder().client(client).build().create(ReplyStyleApi::class.java)
+    }
 
     @Provides
     @Singleton

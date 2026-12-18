@@ -391,7 +391,7 @@ public struct ProjectSessionView: View {
                         .textSelection(.enabled)
                     case .fence(let fenceIndex):
                         if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
-                            coreBlockView(core.block, canChoose: canChoose)
+                            coreBlockView(core, canChoose: canChoose)
                         }
                     }
                 }
@@ -403,15 +403,14 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func coreBlockView(_ block: GenUiBlock, canChoose: Bool) -> some View {
-        let isChoice = block.rawKind == GenUiAllowedKind.choiceList.rawValue
-        let isSubmitted = submittedChoiceBlockIds.contains(block.id) || !isChoice
+    private func coreBlockView(_ core: CoreGenUiBlock, canChoose: Bool) -> some View {
+        let isSubmitted = submittedChoiceBlockIds.contains(core.block.id) || !core.isSelectable
         GenUiFrameView(
-            block: block,
+            block: core.block,
             isSubmitted: isSubmitted,
-            onSelectChoice: isChoice && canChoose ? { optionId in
-                guard let option = block.options.first(where: { $0.id == optionId }) else { return }
-                pendingChoiceBlockId = block.id
+            onSelectChoice: core.isSelectable && canChoose ? { optionId in
+                guard let option = core.selectableOption(id: optionId) else { return }
+                pendingChoiceBlockId = core.block.id
                 store.send(.submitChoice(option.title))
             } : nil
         )
@@ -494,6 +493,7 @@ public struct ProjectSessionView: View {
                         UnifiedComposerModelConfig(
                             repository: repo,
                             target: .session(sessionId),
+                            currentProvider: session?.provider,
                             currentModel: session?.model,
                             selection: Binding(
                                 get: { store.state.selectedModel },

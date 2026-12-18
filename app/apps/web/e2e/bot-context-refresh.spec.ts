@@ -100,6 +100,7 @@ if (ask === "FAIL") {
     await call("POST", `/bots/context/conversations/${conversation}/stop`);
     await refreshed(4);
     expect(await lastRow()).toMatchObject({ role: "assistant", phase: "failed" });
+    await contextShows(/^컨텍스트 3\.3K \//);
 
     await ask("ASK-COMPACT");
     await refreshed(5);
@@ -107,6 +108,37 @@ if (ask === "FAIL") {
     await page.waitForTimeout(2_000);
     expect(requests).toBe(5);
     await expect(page.locator("body")).toHaveAttribute("data-same-document", "yes");
+
+    const usageAfterCompact = await call(
+      "GET",
+      `/usage/sessions/bot:context?conversationId=${conversation}`,
+    );
+    expect(usageAfterCompact.contextUsage?.compaction).toMatchObject({
+      owner: "desk",
+      source: "desk_bot_window",
+      inheritedFrom: null,
+      thresholdPercent: null,
+      thresholdTokens: null,
+      wouldTrigger: null,
+      recentMessagesWindow: 20,
+      scope: "conversation",
+      deskCompactCount: 0,
+      providerCompactCount: 1,
+      autoCompactCount: 1,
+      totalCompactCount: 1,
+      countStatus: "exact",
+    });
+
+    await form.getByLabel(/^컨텍스트 2\.2K \//).click();
+    await expect(page.getByTestId("context-compaction-source")).toHaveText(
+      "Desk 직접 요약 (최근 20개 유지)",
+    );
+    await expect(page.getByTestId("context-compaction-policy")).toHaveText(
+      "최근 20개 메시지 유지 · 전역 사용자 임계값 미적용",
+    );
+    await expect(page.getByTestId("context-compaction-counts")).toHaveText(
+      "압축 횟수 · Desk 0 · 프로바이더 1 · 합계 1",
+    );
   } finally {
     await server.stop();
   }

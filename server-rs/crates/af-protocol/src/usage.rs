@@ -1,5 +1,21 @@
 use serde::{Deserialize, Serialize};
 
+pub const BOT_COMPACTION_RECENT_MESSAGES: usize = 20;
+pub const BOT_COMPACTION_THRESHOLD_PERCENT: u8 = 75;
+pub const DEFAULT_BOT_CONTEXT_WINDOW_TOKENS: i64 = 200_000;
+pub const BOT_COMPACTION_TOKEN_THRESHOLD: i64 = DEFAULT_BOT_CONTEXT_WINDOW_TOKENS * 3 / 4;
+
+pub fn provider_supports_isolated_bot_resume(provider: &str) -> bool {
+    provider.trim().eq_ignore_ascii_case("agy")
+}
+
+pub fn bot_compaction_token_threshold_for_window(context_window_tokens: i64) -> i64 {
+    if context_window_tokens <= 0 {
+        return BOT_COMPACTION_TOKEN_THRESHOLD;
+    }
+    context_window_tokens - context_window_tokens / 4
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCompactionPolicySummary {
@@ -9,9 +25,21 @@ pub struct SessionCompactionPolicySummary {
     pub threshold_percent: Option<u8>,
     pub threshold_tokens: Option<i64>,
     pub would_trigger: Option<bool>,
+    #[serde(default)]
+    pub recent_messages_window: Option<u32>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
     pub auto_compact_count: u64,
     pub manual_compact_count: u64,
     pub total_compact_count: u64,
+    #[serde(default)]
+    pub desk_compact_count: u64,
+    #[serde(default)]
+    pub provider_compact_count: u64,
+    #[serde(default)]
+    pub count_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

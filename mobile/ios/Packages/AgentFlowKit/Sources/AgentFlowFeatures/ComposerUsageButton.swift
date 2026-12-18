@@ -208,18 +208,32 @@ public struct ContextUsageDetailPanel: View {
                             LabeledContent("자동 압축 기준", value: "\(pct)%\(tokensDetail)\(triggerDetail)")
                                 .font(AgentFlowFont.xxs)
                                 .accessibilityIdentifier("context-compaction-threshold")
+                        } else if compaction.source == "desk_bot_window" {
+                            LabeledContent(
+                                "자동 압축 기준",
+                                value: "최근 \(compaction.recentMessagesWindow ?? 20)개 유지 · 전역 기준 미적용"
+                            )
+                            .font(AgentFlowFont.xxs)
+                            .accessibilityIdentifier("context-compaction-threshold")
                         } else {
                             LabeledContent("자동 압축 기준", value: "제공자 기본 기준")
                                 .font(AgentFlowFont.xxs)
                                 .accessibilityIdentifier("context-compaction-threshold")
                         }
 
-                        LabeledContent(
-                            "압축 호출 횟수",
-                            value: "자동 \(compaction.autoCompactCount) · 수동 \(compaction.manualCompactCount) · 합계 \(compaction.totalCompactCount)"
-                        )
-                        .font(AgentFlowFont.xxs)
-                        .accessibilityIdentifier("context-compaction-counts")
+                        let countsValue: String = {
+                            if compaction.countStatus == "unknown" {
+                                return "미확인 (과거 요약 미기록)"
+                            }
+                            if compaction.owner.lowercased() == "desk" {
+                                let partialSuffix = compaction.countStatus == "partial" ? " · 이전 미기록" : ""
+                                return "Desk \(compaction.deskCompactCount) · 제공자 \(compaction.providerCompactCount) · 합계 \(compaction.totalCompactCount)\(partialSuffix)"
+                            }
+                            return "자동 \(compaction.autoCompactCount) · 수동 \(compaction.manualCompactCount) · 합계 \(compaction.totalCompactCount)"
+                        }()
+                        LabeledContent("압축 호출 횟수", value: countsValue)
+                            .font(AgentFlowFont.xxs)
+                            .accessibilityIdentifier("context-compaction-counts")
 
                         if supportsSessionCompactionControls {
                             let canEditControls = canMutate && compactionRepository != nil && !actionController.isMutating

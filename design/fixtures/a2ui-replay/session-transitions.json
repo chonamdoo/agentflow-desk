@@ -1,0 +1,1000 @@
+[
+  {
+    "name": "testUnquotedTypesCloseTheKnownCard",
+    "frames": [
+      "{\"type\":ACTIVITY_SNAPSHOT,\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":ACTIVITY_SNAPSHOT,\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{}}",
+      "{\"type\":ACTIVITY_SNAPSHOT,\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "unquoted_snapshot_type_with_a_valid_card",
+    "frames": [
+      "{\"type\":ACTIVITY_SNAPSHOT,\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":ACTIVITY_SNAPSHOT,\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "unquoted_delta_type",
+    "frames": [
+      "{\"type\":ACTIVITY_DELTA,\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":ACTIVITY_DELTA,\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "unquoted_activity_type",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":genui,\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":genui,\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "duplicate_event_type",
+    "frames": [
+      "{\"type\":\"CUSTOM\",\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"CUSTOM\",\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "missing_activity_type",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "truncated_snapshot",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "missing_event_type",
+    "frames": [
+      "{\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "unchanged"
+    ]
+  },
+  {
+    "name": "missing_message_id",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "unchanged"
+    ]
+  },
+  {
+    "name": "duplicate_message_id",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:other\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"message\\u0049d\":\"genui:other\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "unchanged",
+      "unchanged",
+      "unchanged"
+    ]
+  },
+  {
+    "name": "invalid_top_level_bot_id_creates_nothing",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-\\u212a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"bot\\u0049d\":\"bot-\\u212a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":17,\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":null,\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\" \",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"-bot\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "open"
+    ]
+  },
+  {
+    "name": "invalid_top_level_bot_id_keeps_the_open_card",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-\\u212a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"bot\\u0049d\":\"bot-\\u212a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":17,\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":null,\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\" \",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"-bot\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"botId\":\"bot-\\u212a\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}],\"timestamp\":2}"
+    ],
+    "expected": [
+      "open",
+      "unchanged",
+      "unchanged",
+      "unchanged",
+      "unchanged",
+      "unchanged",
+      "unchanged",
+      "unchanged"
+    ]
+  },
+  {
+    "name": "duplicate_top_level_bot_id",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"bot\\u0049d\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"botId\":\"bot-\\u212a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "unchanged",
+      "unchanged",
+      "unchanged",
+      "unchanged"
+    ]
+  },
+  {
+    "name": "untrusted_identity_keeps_the_closed_card",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-\\u212a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "open",
+      "closed",
+      "unchanged",
+      "unchanged",
+      "unchanged",
+      "open"
+    ]
+  },
+  {
+    "name": "valid_bot_id_updates_its_own_card",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "open",
+      "open",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "other_bot_cannot_change_an_open_card",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":ACTIVITY_SNAPSHOT,\"messageId\":\"genui:saved\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "open",
+      "unchanged",
+      "unchanged",
+      "unchanged",
+      "unchanged",
+      "open"
+    ]
+  },
+  {
+    "name": "other_bot_cannot_reopen_a_closed_card",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "open",
+      "closed",
+      "unchanged",
+      "open"
+    ]
+  },
+  {
+    "name": "outer_and_content_bot_ids_conflict",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"botId\":\"bot-b\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"botId\":\"bot-b\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "unchanged"
+    ]
+  },
+  {
+    "name": "unquoted_type_still_checks_the_bot_id",
+    "frames": [
+      "{\"type\":ACTIVITY_SNAPSHOT,\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":ACTIVITY_SNAPSHOT,\"messageId\":\"genui:saved\",\"botId\":\"bot-\\u212a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":ACTIVITY_SNAPSHOT,\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":ACTIVITY_SNAPSHOT,\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "unchanged",
+      "unchanged",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "trusted_snapshot_with_an_invalid_card",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_2\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":[],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "open",
+      "closed",
+      "closed",
+      "closed",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "invalid_content_bot_id_closes_the_card",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"botId\":\"bot-\\u212a\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "delta_and_partial_cannot_create_or_reopen",
+    "frames": [
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"unknown\",\"path\":\"/title\"}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"replace\",\"path\":\"\",\"value\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"replace\":false,\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}],\"timestamp\":2}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "closed",
+      "closed",
+      "closed",
+      "open",
+      "open"
+    ]
+  },
+  {
+    "name": "ordinary_activity_never_crosses",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"PROGRESS\",\"content\":{\"a\":1},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"activityType\":\"PROGRESS\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"PROGRESS\",\"content\":{\"a\":1},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "open",
+      "unchanged",
+      "unchanged",
+      "closed",
+      "unchanged",
+      "open"
+    ]
+  },
+  {
+    "name": "malformed_frame_for_another_message",
+    "frames": [
+      "{\"type\":ACTIVITY_SNAPSHOT,\"messageId\":\"genui:other\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":ACTIVITY_SNAPSHOT,\"messageId\":\"genui:other\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "unchanged"
+    ]
+  },
+  {
+    "name": "malformed_extra_fields",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":1,\"meta\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":1,\"m\\u0065ta\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":01}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":{\"a\":1,\"a\":2}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"patch\":oops}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":a\\b}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"\\ud83d\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"\\x\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":1,\"meta\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":1,\"m\\u0065ta\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":01}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":{\"a\":1,\"a\":2}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"patch\":oops}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":a\\b}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"\\ud83d\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"\\x\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "missing_repeated_or_cut_content",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"contents\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{},\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":a\\b,\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"contents\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{},\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":a\\b,\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "empty",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "replace_is_not_a_boolean",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"replace\":\"true\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"replace\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"replace\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"replace\":\"true\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"replace\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"replace\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "empty",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "timestamp_is_not_an_integer",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":\"2\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2.5}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":true}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":\"2\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2.5}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":true}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "cut_or_followed_by_text",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2} x",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2} x",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "empty",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "unreadable_activity_type",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"\\ud83d\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"\\ud83d\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "timestamp_may_be_absent_or_integral",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}]}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2.0}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2e0}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}}"
+    ],
+    "expected": [
+      "open",
+      "open",
+      "open",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "invalid_payload_json_marks_an_empty_session",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/title\",\"value\":\"Next\"}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "rejected",
+      "rejected",
+      "open"
+    ]
+  },
+  {
+    "name": "payload_without_an_object_marks_an_empty_session",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":null,\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "rejected",
+      "open"
+    ]
+  },
+  {
+    "name": "bare_word_payload_marks_an_empty_session",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":oops}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "rejected",
+      "open"
+    ]
+  },
+  {
+    "name": "unreadable_name_does_not_hide_a_repeated_identity",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"\\ud83d\":1,\"messageId\":\"genui:other\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"\\x\":1,\"messageId\":\"genui:other\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"\\ud83d\":1,\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"\\x\":1,\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"\\ud83d\":1,\"messageId\":\"genui:other\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"\\x\":1,\"messageId\":\"genui:other\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"\\ud83d\":1,\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"\\x\":1,\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "open",
+      "unchanged",
+      "unchanged",
+      "unchanged",
+      "unchanged"
+    ]
+  },
+  {
+    "name": "other_bot_cannot_close_with_a_malformed_envelope",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":01}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":01}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":01}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-b\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "open",
+      "unchanged",
+      "unchanged",
+      "closed",
+      "unchanged",
+      "unchanged",
+      "open"
+    ]
+  },
+  {
+    "name": "partial_snapshot_cannot_create_a_card",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"replace\":false,\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"replace\":false,\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"replace\":false,\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "open",
+      "open"
+    ]
+  },
+  {
+    "name": "removing_an_invalid_history_does_not_reopen_the_card",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"add\",\"path\":\"/messages\",\"value\":[]}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_DELTA\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"patch\":[{\"op\":\"remove\",\"path\":\"/messages\"}],\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"replace\":false,\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_2\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "open",
+      "closed",
+      "closed",
+      "closed",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "conflicting_content_bot_id_with_a_malformed_timestamp",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"botId\":\"bot-b\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"botId\":\"bot-b\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2.5}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"botId\":\"bot-b\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"botId\":\"bot-b\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2.5}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"botId\":\"bot-b\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"botId\":\"bot-b\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2.5}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "open",
+      "unchanged",
+      "unchanged",
+      "closed",
+      "unchanged",
+      "unchanged",
+      "open"
+    ]
+  },
+  {
+    "name": "malformed_bare_value_does_not_hide_a_repeated_identity",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":a\\b,\"messageId\":\"genui:other\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":a\\b,\"botId\":\"bot-b\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":a\\b,\"messageId\":\"genui:other\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":a\\b,\"botId\":\"bot-b\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":a\\b,\"messageId\":\"genui:other\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":2,\"meta\":a\\b,\"botId\":\"bot-b\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "open",
+      "unchanged",
+      "unchanged",
+      "closed",
+      "unchanged",
+      "unchanged",
+      "open"
+    ]
+  },
+  {
+    "name": "timestamp_is_not_an_exact_int64",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1.0000000000000001}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1e-400}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":-9223372036854775809}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":9223372036854775808}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1e400}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1e999999999}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1.0000000000000001}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1e-400}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":-9223372036854775809}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":9223372036854775808}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1e400}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1e999999999}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1.0000000000000001}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "empty",
+      "open",
+      "closed",
+      "closed",
+      "closed",
+      "closed",
+      "closed",
+      "closed",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "exact_int64_timestamps_create_and_reopen",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":7.0}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":7e0}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":9223372036854775807}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}],\"note\":01},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":-9223372036854775808}"
+    ],
+    "expected": [
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "truncated_identity_key_without_value_is_untrusted",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":1 2,\"botId\"",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":1 2,\"botId\"",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":1 2,\"messageId\"",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":1 2,\"title\":\"botId\"",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "unchanged",
+      "unchanged",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "truncated_after_nested_object_keeps_outer_identity",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"meta\":{\"messageId\":\"genui:other\"}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"meta\":{\"messageId\":\"genui:other\"}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"meta\":{\"messageId\":\"genui:other\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"meta\":{\"botId\":\"bot-b\"}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed",
+      "open"
+    ]
+  },
+  {
+    "name": "mixed_valid_and_unreadable_content_owner_never_binds_empty_session",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"botId\":\"bot-a\",\"botId\":null},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"botId\":\"bot-b\",\"messageId\":\"genui:saved\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":3}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"botId\":\"bot-a\",\"botId\":null},\"timestamp\":null}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"botId\":\"bot-b\",\"botId\":null},\"timestamp\":4}"
+    ],
+    "expected": [
+      "rejected",
+      "open",
+      "unchanged",
+      "unchanged"
+    ]
+  },
+  {
+    "name": "invalid_escape_in_envelope_fields_never_opens_a_card",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":\"\\ud83d\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"replace\":\"\\q\",\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":\"\\ud83d\",\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":\"\\ud83d\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"replace\":\"\\q\",\"timestamp\":1}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "rejected",
+      "open",
+      "closed",
+      "open",
+      "closed"
+    ]
+  },
+  {
+    "name": "fields_after_depth1_syntax_error_match_across_platforms",
+    "frames": [
+      "{\"messageId\":\"genui:saved\",\"meta\":1 2,\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"content\":{}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"m1\",\"meta\":1 2,\"activityType\":\"genui\",\"content\":{}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"messageId\":\"genui:saved\",\"meta\":1 2,\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"content\":{}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"m1\",\"meta\":1 2,\"activityType\":\"genui\",\"content\":{}}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"meta\":1 2,\"activityType\":\"genui\",\"content\":{}}"
+    ],
+    "expected": [
+      "empty",
+      "empty",
+      "open",
+      "unchanged",
+      "unchanged",
+      "closed"
+    ]
+  },
+  {
+    "name": "nested_balanced_syntax_errors_preserve_outer_and_content_identity",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"title\":\"x\",},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"options\":[{\"id\":\"a\",}],\"botId\":\"bot-a\"},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"options\":[{\"id\":\"a\",}],\"botId\":\"bot-b\"},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"options\":[,],\"botId\":\"bot-a\"},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"title\":,\"botId\":\"bot-a\"},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"a\":\\x,\"botId\":\"bot-a\"},\"timestamp\":2}"
+    ],
+    "expected": [
+      "rejected",
+      "open",
+      "closed",
+      "open",
+      "unchanged",
+      "closed",
+      "open",
+      "closed",
+      "open",
+      "closed"
+    ]
+  },
+  {
+    "name": "stray_routing_key_after_value_and_eof_array_element",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":1 \"botId\" \"bot-b\",\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":1 \"messageId\";\"genui:other\"}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{},\"meta\":{\"a\":1],\"tags\":[\"botId\""
+    ],
+    "expected": [
+      "open",
+      "unchanged",
+      "unchanged",
+      "closed"
+    ]
+  },
+  {
+    "name": "nested_colon_in_array_double_comma_and_non_routing_stray_string",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"options\":[1:2]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"options\":[1:2],\"botId\":\"bot-a\"},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"options\":[1:2],\"botId\":\"bot-b\"},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"meta\":{\"a\":1,,\"b\":2},\"botId\":\"bot-a\"},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"meta\":1 \"x\" 2,\"content\":{\"botId\":\"bot-a\"},\"timestamp\":2}"
+    ],
+    "expected": [
+      "rejected",
+      "open",
+      "closed",
+      "open",
+      "unchanged",
+      "closed",
+      "open",
+      "closed"
+    ]
+  }
+]

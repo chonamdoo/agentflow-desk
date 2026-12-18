@@ -44,12 +44,85 @@ public struct AgUiActivityItem: Identifiable, Sendable, Equatable {
     public let activityType: String
     public var content: [String: JsonValue]
     public var timestamp: Int64
+    private(set) var boundBlockId: String?
+    private(set) var boundBotId: String?
+    private(set) var isRejected = false
+    private var contentBeforeInference: [String: JsonValue]?
 
     public init(id: String, activityType: String, content: [String: JsonValue], timestamp: Int64) {
         self.id = id
         self.activityType = activityType
         self.content = content
         self.timestamp = timestamp
+    }
+
+    public var exactId: [UInt8] { Array(id.utf8) }
+
+    init(opening event: GenUiActivityEvent) {
+        self.init(id: event.messageId, activityType: event.activityType, content: [:], timestamp: event.timestamp)
+        boundBotId = event.claimedBotId
+    }
+
+    mutating func applyGenUi(_ event: GenUiActivityEvent) -> Bool {
+        guard isTarget(of: event) else { return false }
+        switch event.change {
+        case .rejectedSnapshot, .rejectedUpdate:
+            return rejectGenUi()
+        case .snapshot(let incoming, let replace):
+            let canRecover = replace && (boundBotId == nil || boundBotId == event.claimedBotId)
+            guard !isRejected || canRecover else { return false }
+            return commitGenUi(replace ? incoming : recordedContent.merging(incoming) { _, next in next }, from: event)
+        case .patch(let operations):
+            guard !isRejected else { return false }
+            guard A2UiSurfaceReader.isSafePatch(operations),
+                  let patched = try? JsonPatchReducer.apply(operations, to: recordedContent) else { return rejectGenUi() }
+            return commitGenUi(patched, from: event)
+        }
+    }
+
+    private func isTarget(of event: GenUiActivityEvent) -> Bool {
+        GenUiActivityMapper.isGenUi(activityType) && id.utf8.elementsEqual(event.messageId.utf8)
+            && event.isAddressed(to: boundBotId)
+    }
+
+    private mutating func commitGenUi(_ candidate: [String: JsonValue], from event: GenUiActivityEvent) -> Bool {
+        let contentBotId = GenUiActivityMapper.exactBotId(candidate["botId"])
+        let botId = boundBotId ?? event.claimedBotId ?? contentBotId
+        guard let blockId = GenUiActivityMapper.verifiedBlockId(of: candidate, messageId: id),
+              boundBlockId == nil || boundBlockId == blockId,
+              contentBotId == nil || contentBotId == botId else { return rejectGenUi() }
+        if let rejected = GenUiActivityMapper.rejectedSurfaceContent(of: candidate, blockId: blockId) {
+            return rejectGenUi(keeping: rejected)
+        }
+        boundBlockId = blockId
+        boundBotId = botId
+        content = candidate
+        contentBeforeInference = nil
+        timestamp = event.timestamp
+        isRejected = false
+        return true
+    }
+
+    private mutating func rejectGenUi(
+        keeping rejected: [String: JsonValue] = GenUiActivityMapper.rejectedContent
+    ) -> Bool {
+        content = rejected
+        contentBeforeInference = nil
+        isRejected = true
+        return false
+    }
+
+    private var recordedContent: [String: JsonValue] { contentBeforeInference ?? content }
+
+    var recordedSubmissionBlockId: String? {
+        let isSubmitted = !isRejected && recordedContent["status"] == .string("submitted")
+        return isSubmitted ? boundBlockId : nil
+    }
+
+    mutating func inferSubmission() {
+        guard !isRejected, contentBeforeInference == nil, recordedSubmissionBlockId == nil else { return }
+        contentBeforeInference = content
+        content["status"] = .string("submitted")
     }
 }
 
@@ -85,11 +158,28 @@ public struct AgUiSessionState: Sendable, Equatable {
     public var progressGuard: ProgressLivenessGuard
     public var botChatRevision: Int
     public private(set) var botResyncRevision = 0
+    private var submittedGenUiOwners: [String: Set<String?>] = [:]
 
     public mutating func requestBotResync() {
         botChatRevision += 1
         botResyncRevision += 1
     }
+
+    fileprivate mutating func settleGenUiSubmissions(changedAt changedIndex: Int) {
+        let changed = activities[changedIndex]
+        if let blockId = changed.recordedSubmissionBlockId {
+            submittedGenUiOwners[blockId, default: []].insert(changed.boundBotId)
+        }
+        for index in activities.indices where hasSubmission(for: activities[index]) {
+            activities[index].inferSubmission()
+        }
+    }
+
+    private func hasSubmission(for activity: AgUiActivityItem) -> Bool {
+        guard let blockId = activity.boundBlockId, let owners = submittedGenUiOwners[blockId] else { return false }
+        return activity.boundBotId == nil || owners.contains(nil) || owners.contains(activity.boundBotId)
+    }
+
     public var activeConversationId: String?
     public var activeStreamMessageId: String?
     public var activeChatMessageIds: Set<String>
@@ -302,6 +392,24 @@ public enum AgUiStateReducer {
                 next.patchFailureCount += 1
             }
 
+        case .genUiActivity(let event):
+            applyGenUi(event, to: &next)
+
+        case .activitySnapshot(let messageId, let activityType, let content, let replace, let timestamp)
+            where GenUiActivityMapper.isGenUi(activityType):
+            let change = GenUiActivityEvent.Change.snapshot(content: content, replace: replace)
+            applyGenUi(
+                GenUiActivityEvent(messageId: messageId, activityType: activityType, change: change, timestamp: timestamp),
+                to: &next
+            )
+
+        case .activityDelta(let messageId, let activityType, let patch, let timestamp)
+            where GenUiActivityMapper.isGenUi(activityType):
+            applyGenUi(
+                GenUiActivityEvent(messageId: messageId, activityType: activityType, change: .patch(patch), timestamp: timestamp),
+                to: &next
+            )
+
         case .activitySnapshot(let messageId, let activityType, let content, let replace, let timestamp):
             switch activityType {
             case "BOT_BROWSER_STEP":
@@ -322,14 +430,14 @@ public enum AgUiStateReducer {
             default:
                 break
             }
-            if let index = next.activities.firstIndex(where: { $0.id == messageId }) {
-                if replace {
-                    next.activities[index].content = content
-                } else {
-                    for (key, value) in content {
-                        next.activities[index].content[key] = value
-                    }
+            if let index = ordinaryIndex(of: messageId, in: next.activities) {
+                guard !GenUiActivityMapper.isGenUi(next.activities[index].activityType) else {
+                    next.patchFailureCount += 1
+                    return next
                 }
+                next.activities[index].content = replace
+                    ? content
+                    : next.activities[index].content.merging(content) { _, incoming in incoming }
                 next.activities[index].timestamp = timestamp
             } else {
                 next.activities.append(
@@ -343,12 +451,13 @@ public enum AgUiStateReducer {
             }
 
         case .activityDelta(let messageId, let activityType, let patch, let timestamp):
-            if let index = next.activities.firstIndex(where: { $0.id == messageId }) {
+            if let index = ordinaryIndex(of: messageId, in: next.activities) {
+                guard !GenUiActivityMapper.isGenUi(next.activities[index].activityType) else {
+                    next.patchFailureCount += 1
+                    return next
+                }
                 do {
-                    next.activities[index].content = try JsonPatchReducer.apply(
-                        patch,
-                        to: next.activities[index].content
-                    )
+                    next.activities[index].content = try JsonPatchReducer.apply(patch, to: next.activities[index].content)
                     next.activities[index].timestamp = timestamp
                 } catch {
                     next.patchFailureCount += 1
@@ -575,6 +684,27 @@ public enum AgUiStateReducer {
         state.roomProgressByRoomId[progress.roomId] = progress
         state.lastProgressTimestampMs = timestamp
         state.lastHeartbeatSequence += 1
+    }
+
+    private static func applyGenUi(_ event: GenUiActivityEvent, to state: inout AgUiSessionState) {
+        var isApplied = false
+        if let index = state.activities.firstIndex(where: { $0.id.utf8.elementsEqual(event.messageId.utf8) }) {
+            isApplied = state.activities[index].applyGenUi(event)
+            state.settleGenUiSubmissions(changedAt: index)
+        } else if event.createsActivity, !event.hasConflictingBotIds,
+                  GenUiActivityMapper.namesABlock(event.messageId)
+                    || !state.activities.contains(where: { $0.id == event.messageId }) {
+            var activity = AgUiActivityItem(opening: event)
+            isApplied = activity.applyGenUi(event)
+            state.activities.append(activity)
+            state.settleGenUiSubmissions(changedAt: state.activities.count - 1)
+        }
+        if !isApplied { state.patchFailureCount += 1 }
+    }
+
+    private static func ordinaryIndex(of messageId: String, in activities: [AgUiActivityItem]) -> Int? {
+        activities.firstIndex { $0.id.utf8.elementsEqual(messageId.utf8) }
+            ?? activities.firstIndex { $0.id == messageId && !GenUiActivityMapper.isGenUi($0.activityType) }
     }
 
     private static func decodeFromContent<T: Decodable>(_ type: T.Type, content: [String: JsonValue]) -> T? {

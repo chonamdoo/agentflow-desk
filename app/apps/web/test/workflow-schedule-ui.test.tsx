@@ -242,8 +242,12 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
         providerInvoked: false,
         estopActive: false,
         botArchived: false,
+        botPaused: false,
         paused: true,
         activeRunExists: false,
+        inQuietHoursNow: false,
+        firstChatPending: false,
+        firstChatTriggered: false,
         scheduleMode: "daily",
         scheduleSummary: "매일 09:00",
         cron: "0 9 * * *",
@@ -254,6 +258,8 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
         missedPolicy: "run_once_on_wake",
         overlapPolicy: "skip",
         quietHours: null,
+        critical: false,
+        workflowId: null,
         deepDrill: false,
         promptPreview: "요약 작성",
         warnings: ["routine_paused"],
@@ -418,8 +424,12 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
             providerInvoked: false,
             estopActive: false,
             botArchived: false,
+            botPaused: false,
             paused: true,
             activeRunExists: false,
+            inQuietHoursNow: false,
+            firstChatPending: false,
+            firstChatTriggered: false,
             scheduleMode: "custom",
             scheduleSummary: "bad",
             cron: "bad",
@@ -430,6 +440,8 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
             missedPolicy: "skip",
             overlapPolicy: "skip",
             quietHours: null,
+            critical: false,
+            workflowId: null,
             deepDrill: false,
             promptPreview: "요약",
             warnings: [],
@@ -468,8 +480,12 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
             providerInvoked: false,
             estopActive: true,
             botArchived: false,
+            botPaused: false,
             paused: true,
             activeRunExists: false,
+            inQuietHoursNow: false,
+            firstChatPending: false,
+            firstChatTriggered: false,
             scheduleMode: "daily",
             scheduleSummary: "매일 09:00",
             cron: "0 9 * * *",
@@ -480,6 +496,8 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
             missedPolicy: "skip",
             overlapPolicy: "skip",
             quietHours: null,
+            critical: false,
+            workflowId: null,
             deepDrill: false,
             promptPreview: "요약",
             warnings: ["estop_active"],
@@ -621,4 +639,43 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
       expect((screen.getByTestId("workflow-create-btn") as HTMLButtonElement).disabled).toBe(false);
     },
   );
+
+  it("keeps a non-zero flex minimum on the workflow card title block so action buttons wrap instead of collapsing the name (#1894)", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/api/bots/bot-1/workflows")) {
+        return Promise.resolve(
+          Response.json({
+            workflows: [
+              {
+                workflowId: "wf_1894",
+                name: "매일 아침 요약",
+                description: "",
+                enabled: true,
+                version: 1,
+                trigger: { type: "manual" },
+                skillIds: [],
+                definition: { steps: [{ kind: "check", stepName: "c", outputKey: "c" }] },
+              },
+            ],
+          }),
+        );
+      }
+      return Promise.resolve(Response.json({ workflows: [] }));
+    });
+
+    renderWithClient(<WorkflowBuilder botId="bot-1" bootHold={false} estopActive={false} />);
+    const nameEl = await screen.findByTestId("workflow-name-wf_1894");
+    expect(nameEl.textContent).toBe("매일 아침 요약");
+    expect(nameEl.className.split(/\s+/)).toContain("min-w-0");
+    expect(nameEl.className.split(/\s+/)).toContain("truncate");
+
+    const titleRow = nameEl.parentElement;
+    const titleBlock = titleRow?.parentElement;
+    expect(titleRow?.className.split(/\s+/)).toContain("min-w-0");
+    expect(titleBlock?.className.split(/\s+/)).toContain("min-w-[min(100%,11rem)]");
+    expect(titleBlock?.className.split(/\s+/)).toContain("max-w-full");
+    expect(titleBlock?.className.split(/\s+/)).toContain("flex-1");
+    expect(titleBlock?.className.split(/\s+/)).not.toContain("min-w-0");
+  });
 });

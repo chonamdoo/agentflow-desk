@@ -295,6 +295,18 @@ object GenUiPolicyGate {
             )
         }
 
+        if (allowed == GenUiAllowedKind.FORM && request.payload.fields.isEmpty()) {
+            return GenUiGateResult.DegradedToProse(
+                id = request.id,
+                botDisplayName = request.botDisplayName,
+                requestedType = request.componentType,
+                forbiddenKind = null,
+                reasonKo = "입력 항목이 없는 폼은 글로 내려 표시합니다",
+                plainText = buildFallbackText(request),
+                conversationId = request.conversationId,
+            )
+        }
+
         return GenUiGateResult.Allowed(
             id = request.id,
             botDisplayName = request.botDisplayName,
@@ -545,6 +557,19 @@ object A2UiSurfaceValidator {
             "A2UI surface does not match any of the 6 allowed compositions",
             fallbackText,
         )
+    }
+
+    fun relabel(valid: A2UiValidationResult.Valid, title: String?, submitLabel: String?): A2UiValidationResult {
+        val labeled = valid.copy(
+            title = title?.takeIf { it.isNotBlank() } ?: valid.title,
+            submitLabel = submitLabel?.takeIf { it.isNotBlank() } ?: valid.submitLabel,
+        )
+        val fallbackText = valid.payload.fallbackText
+        val button = labeled.submitLabel.orEmpty().lowercase()
+        if (forbiddenWords.any { button.contains(it) }) {
+            return A2UiValidationResult.Rejected("authority_mimicry", "Button mimics approval", fallbackText)
+        }
+        return checkTitle(labeled, fallbackText)
     }
 
     private fun checkTitle(valid: A2UiValidationResult.Valid, fallbackText: String): A2UiValidationResult {

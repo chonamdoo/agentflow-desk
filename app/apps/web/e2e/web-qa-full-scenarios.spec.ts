@@ -192,7 +192,7 @@ test("S-01: first-run setup checklist and full navigation across core routes", a
   });
 });
 
-test("S-02: left sidebar resize (220px, 258px, 360px) keeps zero overflow and zero overlap with child task rows", async ({
+test("S-02: left sidebar resize (220px, 272px, 360px) keeps zero overflow and zero overlap with child task rows", async ({
   page,
 }) => {
   const errors = trackErrors(page);
@@ -245,7 +245,7 @@ test("S-02: left sidebar resize (220px, 258px, 360px) keeps zero overflow and ze
     };
 
     await test.step("check the default sidebar at 1440px", async () => {
-      await assertSidebarBounds(258);
+      await assertSidebarBounds(272);
     });
 
     const dragSidebarTo = async (targetWidth: number) => {
@@ -613,7 +613,9 @@ test("S-07: real-server incidents overview/tracking contract and deterministic c
     await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}/new`);
     const draft = page.getByTestId("new-session");
     await expect(draft).toBeVisible();
-    await expect(draft.getByRole("button", { name: /Provider and model/ })).toBeVisible();
+    await expect(
+      draft.getByRole("button", { name: /^(제공자와 모델|Provider and model):/ }),
+    ).toBeVisible();
     const resolutionPrompt = "Resolve synthetic incident inc-e2e-001 on demo-repo";
     await draft.getByLabel("메시지", { exact: true }).fill(resolutionPrompt);
     await draft.getByLabel("메시지", { exact: true }).press("Enter");
@@ -621,10 +623,15 @@ test("S-07: real-server incidents overview/tracking contract and deterministic c
     const sessionId = page.url().match(/\/sessions\/([^/?]+)/)?.[1] ?? "";
     expect(sessionId.length).toBeGreaterThan(0);
 
-    await expect(page.locator("main").getByText(resolutionPrompt)).toBeVisible({
+    const threadBody = page.locator(
+      'main [data-testid="first-message"], main [data-testid="transcript-scroll"]',
+    );
+    await expect(threadBody.getByText(resolutionPrompt)).toBeVisible({
       timeout: 30_000,
     });
-    await expect(page.locator("main").getByText("ok", { exact: true })).toBeVisible({
+    await expect(
+      page.getByTestId("transcript-scroll").getByText("ok", { exact: true }),
+    ).toBeVisible({
       timeout: 30_000,
     });
     await expect(page.getByRole("button", { name: "답변 멈추기", exact: true })).toHaveCount(0, {
@@ -640,7 +647,10 @@ test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K pale
   browser,
 }) => {
   await test.step("1440x900 desktop: Command Palette navigation and dark/light theme toggle", async () => {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      colorScheme: "dark",
+    });
     const page = await context.newPage();
     const errors = trackErrors(page);
     try {
@@ -731,7 +741,10 @@ test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K pale
         .tap();
       await expect(drawer).toBeHidden();
       await expect(page).toHaveURL(/\/bots(\/|$)/);
-      await expect(page.getByTestId("bot-workspace")).toBeVisible();
+      const botsSurface = /\/bots\/[^/?#]+/.test(page.url())
+        ? page.getByTestId("bot-workspace")
+        : page.getByTestId("mobile-bots-list");
+      await expect(botsSurface).toBeVisible();
       const overflow = await page.evaluate(
         () => document.documentElement.scrollWidth - window.innerWidth,
       );

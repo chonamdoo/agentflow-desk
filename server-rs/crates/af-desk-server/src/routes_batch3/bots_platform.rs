@@ -5898,22 +5898,26 @@ async fn handle_bot_subroute(
             }
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let bid_lookup = bot_id.clone();
-            let canonical_bid = match run_db(ctx.db, move |db| {
-                let bot = db.get_bot(&bid_lookup)?;
-                Ok(bot["botId"].as_str().unwrap_or(&bid_lookup).to_string())
-            })
-            .await
-            {
-                Ok(id) => id,
-                Err(err) => return Some(db_error_response(err, &b1)),
-            };
-            let conv_id_for_att = raw_body
+            let explicit_conv_for_att = raw_body
                 .get("conversationId")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("conv-{canonical_bid}"));
+                .map(ToString::to_string);
+            let (canonical_bid, conv_id_for_att) = match run_db(ctx.db, move |db| {
+                let bot = db.get_bot(&bid_lookup)?;
+                let canonical = bot["botId"].as_str().unwrap_or(&bid_lookup).to_string();
+                let conv = match explicit_conv_for_att {
+                    Some(cid) => cid,
+                    None => db.resolve_default_bot_conversation_id(&canonical)?,
+                };
+                Ok((canonical, conv))
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
             let bid_for_att = canonical_bid.clone();
             let ingest_res = tokio::task::spawn_blocking(move || {
                 crate::chat_attachments::stage_bot_uploads(

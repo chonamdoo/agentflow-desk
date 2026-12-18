@@ -44,6 +44,21 @@ function safeHttpsUrl(raw: string): string | null {
   }
 }
 
+function formatReason(server: LspServerDiscovery): string {
+  const guideReason = server.manualGuide.reason;
+  if (server.lastInstallError) return server.lastInstallError;
+  const compat = server.compatibilityReason;
+  if (!compat) return guideReason;
+  if (compat.startsWith("missing_tsserver:")) {
+    const detail = compat.slice("missing_tsserver:".length);
+    const prefix = detail.startsWith("typescript_")
+      ? `감지된 TypeScript ${detail.slice("typescript_".length)}에 tsserver.js가 없습니다.`
+      : "사용 가능한 tsserver.js를 찾지 못했습니다.";
+    return `${prefix} ${guideReason}`;
+  }
+  return compat;
+}
+
 export function LspInstallCard({
   server,
   worktreeRoot,
@@ -62,7 +77,7 @@ export function LspInstallCard({
   const titleId = useId();
   const guide = server.manualGuide;
   const officialUrl = safeHttpsUrl(guide.officialUrl);
-  const reason = server.lastInstallError ?? server.compatibilityReason ?? guide.reason;
+  const reason = formatReason(server);
   const note = approvalNote(server);
   const copyCommand = async () => {
     try {

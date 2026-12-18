@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
@@ -285,6 +287,98 @@ test.describe("HealthStudio real server E2E", () => {
     await expect(page.getByTestId("hill-climb-run-list")).toContainText("ops-audit");
     await expect(page.getByTestId("hill-climb-stat-total")).toContainText("1");
   });
+
+  test("preserves direct hill-climb tab form input without remounting during snapshot hydration", async ({
+    page,
+  }) => {
+    let holdSnapshot = false;
+    let releaseSnapshot: () => void = () => {};
+    let snapshotGate = new Promise<void>((resolveGate) => {
+      releaseSnapshot = resolveGate;
+    });
+    let markSnapshotArrived: () => void = () => {};
+    const snapshotArrived = new Promise<void>((resolveArrived) => {
+      markSnapshotArrived = resolveArrived;
+    });
+
+    const upstream = new URL(server.url);
+    let proxyOrigin = "";
+    const proxy = http.createServer(async (req, res) => {
+      const reqUrl = req.url ?? "/";
+      if (holdSnapshot && reqUrl.startsWith("/api/snapshot")) {
+        markSnapshotArrived();
+        await snapshotGate;
+      }
+      const headers: http.IncomingHttpHeaders = { ...req.headers, host: upstream.host };
+      if (typeof headers.origin === "string") {
+        headers.origin = upstream.origin;
+      }
+      if (typeof headers.referer === "string" && proxyOrigin) {
+        headers.referer = headers.referer.replace(proxyOrigin, upstream.origin);
+      }
+      const upstreamReq = http.request(
+        {
+          hostname: upstream.hostname,
+          port: upstream.port,
+          path: reqUrl,
+          method: req.method,
+          headers,
+        },
+        (upstreamRes) => {
+          res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+          upstreamRes.pipe(res);
+        },
+      );
+      upstreamReq.on("error", () => {
+        if (!res.headersSent) res.writeHead(502);
+        res.end();
+      });
+      req.pipe(upstreamReq);
+    });
+
+    await new Promise<void>((resolveListen) => proxy.listen(0, "127.0.0.1", resolveListen));
+    proxyOrigin = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+
+    try {
+      await page.goto(`${proxyOrigin}/?token=${server.token}`);
+      await page.evaluate(async () => {
+        await fetch("/api/setup/complete", {
+          method: "POST",
+          credentials: "include",
+          headers: { "content-type": "application/json" },
+          body: "{}",
+        });
+      });
+
+      holdSnapshot = true;
+      snapshotGate = new Promise<void>((resolveGate) => {
+        releaseSnapshot = resolveGate;
+      });
+
+      await page.goto(`${proxyOrigin}/health-studio?tab=hill-climb`);
+      const skillInput = page.getByTestId("hill-climb-skill-id-input");
+      await expect(skillInput).toBeVisible();
+      await snapshotArrived;
+      await skillInput.fill("ops-audit-draft");
+      await expect(skillInput).toHaveValue("ops-audit-draft");
+
+      const reproResponsePromise = page.waitForResponse(
+        (res) =>
+          res.url().includes("/api/oncall/repro-runs") &&
+          res.request().method() === "GET" &&
+          res.status() === 200,
+      );
+      holdSnapshot = false;
+      releaseSnapshot();
+      await reproResponsePromise;
+
+      await expect(skillInput).toHaveValue("ops-audit-draft");
+    } finally {
+      releaseSnapshot();
+      proxy.closeAllConnections();
+      await new Promise<void>((resolveClose) => proxy.close(() => resolveClose()));
+    }
+  });
 });
 
 test.describe("HealthStudio Class B off gate E2E", () => {
@@ -307,6 +401,12 @@ test.describe("HealthStudio Class B off gate E2E", () => {
   test("renders plain Korean capability error when AFDESK_B_OFF=1 disables oncall repro", async ({
     page,
   }) => {
+    const reproRequests: string[] = [];
+    page.on("request", (request) => {
+      if (new URL(request.url()).pathname.startsWith("/api/oncall/repro")) {
+        reproRequests.push(request.url());
+      }
+    });
     await openHealthStudio(page, serverBOff);
     await page.getByTestId("health-studio-tab-repro").click();
     await expect(page.getByTestId("health-studio-repro-error")).toBeVisible();
@@ -314,5 +414,18 @@ test.describe("HealthStudio Class B off gate E2E", () => {
     await expect(page.getByTestId("health-studio-repro-error")).not.toContainText(
       "capability_unavailable",
     );
+    expect(reproRequests).toEqual([]);
+
+    const refreshRespPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes("/api/bots/health-summary") &&
+        res.request().method() === "GET" &&
+        res.status() === 200,
+    );
+    const refreshBtn = page.getByTestId("health-studio-refresh-btn");
+    await expect(refreshBtn).toBeEnabled();
+    await refreshBtn.click();
+    await refreshRespPromise;
+    expect(reproRequests).toEqual([]);
   });
 });

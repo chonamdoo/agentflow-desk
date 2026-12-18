@@ -31,6 +31,8 @@ sealed interface AgUiStreamSignal {
     data class EventReceived(val event: AgUiEvent) : AgUiStreamSignal
     @Immutable
     data class StreamError(val message: String, val willRetry: Boolean) : AgUiStreamSignal
+    @Immutable
+    data object GenUiAmbiguous : AgUiStreamSignal
 }
 
 @Immutable
@@ -159,17 +161,21 @@ class AgUiSseClient(
                             source = body.source(),
                             onEventId = { eventId -> lastEventId = eventId },
                             onEventPayload = { payload ->
-                                runCatching { AgUiEventParser.parse(payload) }
+                                runCatching { AgUiEventParser.parse(payload, streamBotId = botId) }
                                     .onSuccess { event ->
                                         receivedEventCount += 1
                                         send(AgUiStreamSignal.EventReceived(event))
                                     }
                                     .onFailure { error ->
                                         send(
-                                            AgUiStreamSignal.StreamError(
-                                                message = error.message ?: "AG-UI parse failure",
-                                                willRetry = false,
-                                            ),
+                                            if (error is AgUiAmbiguousGenUiException) {
+                                                AgUiStreamSignal.GenUiAmbiguous
+                                            } else {
+                                                AgUiStreamSignal.StreamError(
+                                                    message = error.message ?: "AG-UI parse failure",
+                                                    willRetry = false,
+                                                )
+                                            },
                                         )
                                     }
                             },

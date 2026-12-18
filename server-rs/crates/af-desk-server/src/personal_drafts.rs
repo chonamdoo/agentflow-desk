@@ -34,9 +34,18 @@ struct DraftRequest {
     input: String,
 }
 
+pub(crate) type BackgroundErrorObserver = Arc<dyn Fn(&DeskDb, &DbError) + Send + Sync>;
+
 pub(crate) trait DraftAccess: Clone + Send + Sync + 'static {
     fn scope(&self) -> Result<DraftScope, DbError>;
     fn confirm<T>(&self, f: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError>;
+    fn available(&self) -> Result<DraftScope, DbError> {
+        self.scope()
+    }
+    fn observe_error(&self, _error: &DbError) {}
+    fn on_background_error(&self) -> BackgroundErrorObserver {
+        Arc::new(|_, _| {})
+    }
 }
 
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
@@ -210,6 +219,7 @@ async fn complete<A: DraftAccess>(
             }
         }
     };
+    let on_error = grant.on_background_error();
     let res = run_db(&db, move |db| {
         let result = outcome.and_then(|outcome| {
             grant.confirm(|| {
@@ -219,19 +229,35 @@ async fn complete<A: DraftAccess>(
                 })
             })
         });
-        if result.as_ref().is_err_and(access_lost) {
-            let _ = db.finish_personal_draft(&job, DraftCompletion::Cancelled, now(), || false);
+        if result.as_ref().is_err_and(access_lost)
+            && let Err(error) =
+                db.finish_personal_draft(&job, DraftCompletion::Cancelled, now(), || false)
+        {
+            grant.observe_error(&error);
         }
         result
     })
     .await?;
     if let DraftResult::Success { expires_at_ms, .. } = &res {
-        tokio::spawn(expire_at(Arc::downgrade(&db), *expires_at_ms));
+        tokio::spawn(expire_at_with_observer(
+            Arc::downgrade(&db),
+            *expires_at_ms,
+            on_error,
+        ));
     }
     Ok(res)
 }
 
+#[cfg(test)]
 async fn expire_at(weak: std::sync::Weak<DeskDb>, expires: i64) {
+    expire_at_with_observer(weak, expires, Arc::new(|_, _| {})).await;
+}
+
+async fn expire_at_with_observer(
+    weak: std::sync::Weak<DeskDb>,
+    expires: i64,
+    on_error: BackgroundErrorObserver,
+) {
     let mut retry = Duration::from_millis(250);
     loop {
         let remaining = expires.saturating_sub(now());
@@ -242,9 +268,18 @@ async fn expire_at(weak: std::sync::Weak<DeskDb>, expires: i64) {
         let Some(db) = weak.upgrade() else {
             return;
         };
-        if run_db(&db, move |db| db.expire_personal_drafts(now().max(expires)))
-            .await
-            .is_ok()
+        let observer = Arc::clone(&on_error);
+        if run_db(&db, move |db| {
+            match db.expire_personal_drafts(now().max(expires)) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    observer(db, &error);
+                    Err(error)
+                }
+            }
+        })
+        .await
+        .is_ok()
         {
             return;
         }
@@ -259,7 +294,8 @@ async fn dispatch<A: DraftAccess>(
     access: A,
     executor: impl FnOnce(A, DraftJob, String, Cancel) -> DraftCompletion + Send + 'static,
 ) -> Reply {
-    let scope = match access.scope() {
+    let available = access.clone();
+    let scope = match run_db(req.db, move |_| available.available()).await {
         Ok(s) => s,
         Err(err) => return db_error(req, err),
     };
@@ -308,6 +344,7 @@ async fn dispatch<A: DraftAccess>(
     let host = req.csp_host.map(str::to_owned);
     let skip_csp = req.skip_csp;
     let response_scope = scope.clone();
+    let observer = access.clone();
     let response = run_db(req.db, move |_| {
         access.confirm(|| {
             verify(&access, &response_scope)?;
@@ -320,7 +357,13 @@ async fn dispatch<A: DraftAccess>(
         Ok(Err(err)) => db_error(req, err),
         Err(err) => {
             if access_lost(&err) {
-                let _ = run_db(req.db, move |db| db.purge_personal_draft_scope(&scope)).await;
+                let _ = run_db(req.db, move |db| {
+                    if let Err(error) = db.purge_personal_draft_scope(&scope) {
+                        observer.observe_error(&error);
+                    }
+                    Ok(())
+                })
+                .await;
             }
             db_error(req, err)
         }

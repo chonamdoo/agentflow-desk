@@ -12,6 +12,7 @@ final class GenUiGateTests: XCTestCase {
                 agentName: "Research Bot",
                 title: "Structured input",
                 submitLabel: "Send to Review",
+                fields: [GenUiField(id: "topic", label: "Topic", value: "")],
                 plainTextFallback: "Fallback text"
             )
             XCTAssertEqual(GenUiGateEvaluator.evaluate(block), .allowed(kind))

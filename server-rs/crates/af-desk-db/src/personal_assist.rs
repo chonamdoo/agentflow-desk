@@ -104,6 +104,8 @@ pub struct Suggestion {
     pub claimed_at_ms: i64,
     pub lease_expires_at_ms: i64,
     pub shown_at_ms: Option<i64>,
+    #[serde(skip)]
+    pub closed_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +127,8 @@ pub struct FeaturePrefs {
     pub opted_out: bool,
     pub snoozed_until_ms: Option<i64>,
     pub dismissed_at_ms: Option<i64>,
+    #[serde(skip)]
+    pub updated_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -210,6 +214,7 @@ pub(crate) fn ensure_personal_assist_schema(conn: &Connection) -> Result<(), DbE
             ON personal_assist_style_examples (account_id, created_at_ms);",
     )?;
     crate::personal_drafts::ensure_schema(&tx)?;
+    crate::personal_safety::ensure_schema(&tx)?;
     let valid_receipts: bool = tx.query_row(
         "SELECT NOT EXISTS (SELECT 1 FROM pragma_foreign_key_check('personal_assist_server_receipts'))
          AND (SELECT COUNT(*) FROM pragma_table_info('personal_assist_server_receipts')
@@ -313,11 +318,12 @@ fn suggestion_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Suggestion> 
         claimed_at_ms: row.get(7)?,
         lease_expires_at_ms: row.get(8)?,
         shown_at_ms: row.get(9)?,
+        closed_at_ms: row.get(10)?,
     })
 }
 
 const SUGGESTION_COLUMNS: &str = "suggestion_id, account_id, feature, request_id, device_id, \
-     status, evidence_count, claimed_at_ms, lease_expires_at_ms, shown_at_ms";
+     status, evidence_count, claimed_at_ms, lease_expires_at_ms, shown_at_ms, closed_at_ms";
 
 fn suggestion_by_id_on_conn(
     conn: &Connection,
@@ -356,7 +362,7 @@ fn suggestion_for_request_on_conn(
 fn prefs_on_conn(conn: &Connection, account_id: &str) -> Result<FeaturePrefs, DbError> {
     let row = conn
         .query_row(
-            "SELECT opted_out, snoozed_until_ms, dismissed_at_ms \
+            "SELECT opted_out, snoozed_until_ms, dismissed_at_ms, updated_at_ms \
              FROM personal_assist_feature_prefs WHERE account_id = ?1 AND feature = ?2",
             params![account_id, FEATURE_REPLY_STYLE],
             |r| {
@@ -364,17 +370,20 @@ fn prefs_on_conn(conn: &Connection, account_id: &str) -> Result<FeaturePrefs, Db
                     r.get::<_, i64>(0)?,
                     r.get::<_, Option<i64>>(1)?,
                     r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
                 ))
             },
         )
         .optional()?;
-    let (opted_out, snoozed_until_ms, dismissed_at_ms) = row.unwrap_or((0, None, None));
+    let (opted_out, snoozed_until_ms, dismissed_at_ms, updated_at_ms) =
+        row.unwrap_or((0, None, None, None));
     Ok(FeaturePrefs {
         account_id: account_id.to_string(),
         feature: FEATURE_REPLY_STYLE.to_string(),
         opted_out: opted_out == 1,
         snoozed_until_ms,
         dismissed_at_ms,
+        updated_at_ms,
     })
 }
 
@@ -446,7 +455,7 @@ pub(crate) fn invalidate_all_open_suggestions_on_conn(
     now_ms: i64,
 ) -> Result<usize, DbError> {
     Ok(conn.execute(
-        "UPDATE personal_assist_exposures SET status = 'invalidated', closed_at_ms = ?1 \
+        "UPDATE main.personal_assist_exposures SET status = 'invalidated', closed_at_ms = ?1 \
          WHERE status IN ('reserved', 'shown')",
         [now_ms],
     )?)
@@ -585,6 +594,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         if let Some(existing) = suggestion_for_request_on_conn(&tx, &account_id, &request_id)? {
             let open_for_device = existing.device_id == device_id
                 && (existing.status == STATUS_SHOWN
@@ -670,6 +680,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         let existing = suggestion_by_id_on_conn(&tx, &suggestion_id)?
             .filter(|row| row.account_id == account_id)
             .ok_or_else(|| DbError::NotFound {
@@ -726,6 +737,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         let existing = suggestion_by_id_on_conn(&tx, &suggestion_id)?
             .filter(|row| row.account_id == account_id)
             .ok_or_else(|| DbError::NotFound {
@@ -762,6 +774,7 @@ impl DeskDb {
         )?;
         let mut prefs = prefs_on_conn(&tx, &existing.account_id)?;
         prefs.dismissed_at_ms = Some(now_ms);
+        prefs.updated_at_ms = Some(now_ms);
         match action {
             FeedbackAction::Dismiss => prefs.snoozed_until_ms = Some(now_ms + DISMISS_COOLDOWN_MS),
             FeedbackAction::OptOut => prefs.opted_out = true,
@@ -781,8 +794,10 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         let mut prefs = prefs_on_conn(&tx, &account_id)?;
         prefs.opted_out = false;
+        prefs.updated_at_ms = Some(now_ms);
         upsert_prefs_on_conn(&tx, &prefs, now_ms)?;
         tx.commit()?;
         Ok(prefs)
@@ -809,6 +824,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         if style_example_count_on_conn(&tx, &account_id)? >= MAX_STYLE_EXAMPLES {
             return Err(DbError::InvalidInput {
                 code: ERR_STYLE_EXAMPLE_LIMIT,
@@ -872,6 +888,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         let removed = tx.execute(
             "DELETE FROM personal_assist_style_examples \
                  WHERE account_id = ?1 AND example_id = ?2",
@@ -894,6 +911,7 @@ impl DeskDb {
         let mut guard = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        crate::personal_safety::require_clear(&tx)?;
         let removed = tx.execute(
             "DELETE FROM personal_assist_style_examples WHERE account_id = ?1",
             params![account_id],
@@ -904,6 +922,7 @@ impl DeskDb {
         Ok(removed)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn personal_style_prompt_examples(
         &self,
         account_id: &str,
@@ -1606,5 +1625,34 @@ mod tests {
             db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r4", after)
                 .expect("eval"),
         );
+    }
+
+    #[test]
+    fn suggestion_and_prefs_wire_json_omit_internal_audit_timestamps() {
+        let db = test_db();
+        seed_successes(&db, "acct-a", &["r1", "r2", "r3"], T0);
+        let suggestion = show(
+            db.evaluate_and_claim_reply_style("acct-a", "dev-1", "r3", T0)
+                .expect("eval"),
+        );
+        let prefs = db
+            .record_personal_assist_feedback(
+                &suggestion.account_id,
+                &suggestion.suggestion_id,
+                &suggestion.device_id,
+                FeedbackAction::Dismiss,
+                T0 + 1000,
+            )
+            .expect("dismiss");
+        assert_eq!(prefs.updated_at_ms, Some(T0 + 1000));
+        let stored_prefs = db
+            .personal_assist_reply_style_prefs("acct-a")
+            .expect("prefs");
+        assert_eq!(stored_prefs.updated_at_ms, Some(T0 + 1000));
+
+        let suggestion_json = serde_json::to_value(&suggestion).expect("serialize suggestion");
+        assert!(suggestion_json.get("closedAtMs").is_none());
+        let prefs_json = serde_json::to_value(&stored_prefs).expect("serialize prefs");
+        assert!(prefs_json.get("updatedAtMs").is_none());
     }
 }

@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotChatSendResult
@@ -11,19 +12,26 @@ import com.agentflow.mobile.core.model.McpPreviewServer
 import com.agentflow.mobile.core.model.DeviceOverview
 import com.agentflow.mobile.core.model.EvidenceImage
 import com.agentflow.mobile.core.model.GenUiAlreadySubmittedException
+import com.agentflow.mobile.core.model.GenUiGateResult
+import com.agentflow.mobile.core.model.GenUiStatus
 import com.agentflow.mobile.core.model.GenUiSubmission
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairedDevice
 import com.agentflow.mobile.core.model.VisualEvidence
+import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.BotChatMessageDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
+import com.agentflow.mobile.core.network.dto.BotGenUiBlocksResponseDto
 import com.agentflow.mobile.core.network.dto.BotRunPromptRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
 import com.agentflow.mobile.core.network.dto.McpInstallDto
 import com.agentflow.mobile.core.network.dto.McpInstallToggleRequestDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.core.model.BiometricSigning
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
@@ -38,15 +46,27 @@ import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
+import com.agentflow.mobile.domain.usecase.GenUiHold
+import com.agentflow.mobile.domain.usecase.GenUiHoldArchive
+import com.agentflow.mobile.domain.usecase.GenUiReadReport
+import com.agentflow.mobile.domain.usecase.GenUiSubmissionAuthority
+import com.agentflow.mobile.domain.usecase.GenUiSubmitOutcome
+import com.agentflow.mobile.domain.usecase.GenUiThread
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonPrimitive
 import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import java.security.MessageDigest
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import retrofit2.Response
 
 private fun HostConnectionRepository.requireActiveHost() {
     if (activeProfile.value == null) throw HostNotConnectedException()
@@ -56,12 +76,45 @@ private fun HostConnectionRepository.requireActiveHost() {
 class GenUiRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
+    private val registry: ActiveHostRegistry?,
+    archive: GenUiHoldArchive?,
 ) : GenUiRepository {
+    constructor(hostRepository: HostConnectionRepository, api: AgentFlowApiService, registry: ActiveHostRegistry? = null) :
+        this(hostRepository, api, registry, null)
 
-    override suspend fun loadBlocks(botId: String): Result<List<JsonObject>> =
+    private val authority = GenUiSubmissionAuthority(archive)
+
+    override fun threadFor(botId: String): GenUiThread =
+        GenUiThread(hostRepository.activeProfile.value?.toSessionKey(), botId)
+
+    override fun currentHold(thread: GenUiThread): GenUiHold = authority.hold(thread)
+
+    override fun observeHold(thread: GenUiThread): Flow<GenUiHold> =
+        authority.holds.map { authority.hold(thread) }.distinctUntilChanged()
+
+    override fun holdThread(thread: GenUiThread) = authority.holdThread(thread)
+
+    override fun holdBlock(thread: GenUiThread, blockId: String) = authority.holdBlock(thread, blockId)
+
+    private fun requireHost(thread: GenUiThread): HostProfile =
+        hostRepository.activeProfile.value?.takeIf { it.toSessionKey() == thread.host } ?: throw HostNotConnectedException()
+
+    private fun requireBinding(host: HostProfile): HostBinding? {
+        val endpoint = (registry ?: return null).snapshot()?.takeIf {
+            it.hostId == host.id && it.baseUrl == host.baseUrl && it.pairedAtEpochMs == host.pairedAtEpochMs
+        }
+        return endpoint?.binding ?: throw HostNotConnectedException()
+    }
+
+    override suspend fun loadBlocks(botId: String): Result<List<JsonObject>> = loadBlocks(threadFor(botId))
+
+    override suspend fun loadBlocks(thread: GenUiThread): Result<List<JsonObject>> =
         try {
-            hostRepository.requireActiveHost()
-            val response = api.getBotGenUiBlocks(botId)
+            val botId = thread.botId
+            val binding = requireBinding(requireHost(thread))
+            val read = authority.beginRead(thread)
+            val response = api.getBotGenUiBlocks(botId, binding)
+            val host = requireHost(thread)
             if (response.code() == 401) throw UnauthorizedSessionException()
             if (response.code() == 403) {
                 throw SecurityException("권한이 없어 봇 양식을 불러올 수 없습니다 (HTTP 403)")
@@ -70,8 +123,11 @@ class GenUiRepositoryImpl @Inject constructor(
                 throw IllegalStateException("봇 양식 조회 실패 (HTTP ${response.code()})")
             }
             val blocks = response.body()?.blocks.orEmpty().filter { block ->
-                val blockBotId = block["botId"]?.jsonPrimitive?.contentOrNull?.trim()
-                blockBotId.isNullOrEmpty() || blockBotId == botId
+                val blockBotId = block["botId"]
+                blockBotId == null || (A2UiRawJson.hasValidBotId(block) && (blockBotId as? JsonPrimitive)?.content == botId)
+            }
+            if (!authority.completeRead(read, readReport(host, botId, response, blocks))) {
+                throw IllegalStateException("봇 양식의 최신 상태를 아직 확인하지 못했습니다")
             }
             Result.success(blocks)
         } catch (e: CancellationException) {
@@ -80,37 +136,115 @@ class GenUiRepositoryImpl @Inject constructor(
             Result.failure(e)
         }
 
+    private fun readReport(
+        host: HostProfile,
+        botId: String,
+        response: Response<BotGenUiBlocksResponseDto>,
+        shown: List<JsonObject>,
+    ): GenUiReadReport {
+        val openIds = completeOpenIds(host, botId, response)
+        val damaged = response.body()?.blocks.orEmpty().filter(A2UiRawJson::isRejected)
+        val damagedIds = damaged.filter { (A2UiRawJson.botId(it) ?: botId) == botId }.map(::exactBlockId)
+        return GenUiReadReport(
+            openBlockIds = openIds.takeIf { damaged.isEmpty() },
+            unverifiedBlockIds = if (MobileScope.isMobileOwner(host.scope)) shownOpenIds(shown) - openIds.orEmpty() else emptySet(),
+            damagedBlockIds = damagedIds.filterNotNull().toSet(),
+            hasUnknownDamage = null in damagedIds,
+        )
+    }
+
+    private fun exactBlockId(block: JsonObject): String? =
+        (block["blockId"] as? JsonPrimitive)?.takeIf { it.isString && A2UiRawJson.exactId(it.content) == it.content }?.content
+
+    private fun completeOpenIds(host: HostProfile, botId: String, response: Response<BotGenUiBlocksResponseDto>): Set<String>? {
+        val expected = host.baseUrl.trim().toHttpUrlOrNull() ?: return null
+        val served = response.raw().request.url
+        val isSameOrigin = served.scheme == expected.scheme && served.host == expected.host && served.port == expected.port
+        if (!isSameOrigin || response.code() != 200) return null
+        val blocks = response.body()?.blocks ?: return null
+        val byId = blocks.associateBy { block ->
+            if (A2UiRawJson.botId(block) != botId) return null
+            exactBlockId(block) ?: return null
+        }
+        if (byId.size != blocks.size) return null
+        if (!MobileScope.isMobileOwner(host.scope)) return emptySet()
+        return byId.filter { (id, block) -> isOpenCard(id, block) }.keys
+    }
+
+    private fun shownOpenIds(blocks: List<JsonObject>): Set<String> =
+        GenUiActivityMapper.evaluateStoredBlocks("", blocks)
+            .filterIsInstance<GenUiGateResult.Allowed>()
+            .filter { it.isOpen }
+            .mapTo(mutableSetOf()) { it.blockId }
+
+    private fun isOpenCard(blockId: String, block: JsonObject): Boolean {
+        val conversation = block["conversationId"] ?: JsonNull
+        val hasUsableConversation = conversation is JsonNull ||
+            (conversation is JsonPrimitive && conversation.isString && conversation.content.isNotBlank())
+        val isUnsubmitted = listOf("approvalId", "submittedValues").all { (block[it] ?: JsonNull) is JsonNull }
+        if (!hasUsableConversation || !isUnsubmitted || block["status"] != JsonPrimitive(GenUiStatus.OPEN)) return false
+        val card = GenUiActivityMapper.evaluateStoredBlocks("", listOf(block)).singleOrNull()
+        return card is GenUiGateResult.Allowed && card.isOpen && card.blockId == blockId
+    }
+
     override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
+        submit(threadFor(botId), blockId, values)
+
+    override suspend fun submit(thread: GenUiThread, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
         try {
-            val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+            val active = requireHost(thread)
             if (!MobileScope.isMobileOwner(active.scope)) {
                 throw SecurityException("거부 — 읽기 전용 세션은 폼을 보낼 수 없습니다 (mobile_readonly)")
             }
-            val response = api.submitGenUiBlock(botId, blockId, GenUiSubmitRequestDto(values))
-            if (response.code() == 401) throw UnauthorizedSessionException()
-            val body = response.body()
-            val approvalId = body?.approvalId?.trim().orEmpty()
-            if (response.isSuccessful && body != null && approvalId.isNotEmpty()) {
-                val resolvedBlockId = body.blockId.trim().ifBlank { blockId }
-                val resolvedCardId = body.cardId.trim().ifBlank { "apr:$approvalId" }
-                Result.success(GenUiSubmission(resolvedBlockId, approvalId, resolvedCardId, body.actionClass.trim()))
-            } else {
-                val error = parseApiError(response.errorBody()?.string())
-                val code = error?.code?.trim()?.takeIf { it.isNotEmpty() }
-                val message = submitFailure(response.code(), code, error?.message)
-                when {
-                    code == "block_already_submitted" || code == "block_not_open" ->
-                        throw GenUiAlreadySubmittedException(blockId, code, message)
-                    response.code() == 403 || code == "mobile_scope_denied" || code == "mobile_readonly" ->
-                        throw SecurityException(message)
-                    else -> throw IllegalStateException(message)
-                }
+            val binding = requireBinding(active)
+            if (authority.isSubmitted(thread, blockId)) {
+                val message = submitFailure(409, ALREADY_SUBMITTED, null)
+                throw GenUiAlreadySubmittedException(blockId, ALREADY_SUBMITTED, message)
             }
+            if (!authority.beginSubmit(thread, blockId)) {
+                throw IllegalStateException("카드 상태를 확인하는 중이라 보내지 않았습니다. 잠시 후 다시 시도하세요.")
+            }
+            Result.success(send(thread, blockId, values, binding))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             Result.failure(e)
         }
+
+    private suspend fun send(
+        thread: GenUiThread,
+        blockId: String,
+        values: Map<String, String>,
+        binding: HostBinding?,
+    ): GenUiSubmission {
+        var outcome = GenUiSubmitOutcome.UNKNOWN
+        try {
+            val response = api.submitGenUiBlock(thread.botId, blockId, GenUiSubmitRequestDto(values), binding)
+            if (response.code() in 400..499) outcome = GenUiSubmitOutcome.REFUSED
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            val body = response.body()
+            val approvalId = body?.approvalId?.trim().orEmpty()
+            if (response.isSuccessful && body != null && approvalId.isNotEmpty()) {
+                outcome = GenUiSubmitOutcome.SETTLED
+                val resolvedBlockId = body.blockId.trim().ifBlank { blockId }
+                val resolvedCardId = body.cardId.trim().ifBlank { "apr:$approvalId" }
+                return GenUiSubmission(resolvedBlockId, approvalId, resolvedCardId, body.actionClass.trim())
+            }
+            val error = parseApiError(response.errorBody()?.string())
+            val code = error?.code?.trim()?.takeIf { it.isNotEmpty() }
+            val message = submitFailure(response.code(), code, error?.message)
+            if (code == ALREADY_SUBMITTED || code == "block_not_open") {
+                outcome = GenUiSubmitOutcome.SETTLED
+                throw GenUiAlreadySubmittedException(blockId, code, message)
+            }
+            if (response.code() == 403 || code == "mobile_scope_denied" || code == "mobile_readonly") {
+                throw SecurityException(message)
+            }
+            throw IllegalStateException(message)
+        } finally {
+            authority.endSubmit(thread, blockId, outcome)
+        }
+    }
 
     private fun submitFailure(httpCode: Int, code: String?, serverMessage: String?): String = when (code) {
         "mobile_scope_denied", "mobile_readonly" -> "거부 — 읽기 전용 세션은 폼을 보낼 수 없습니다 ($code)"
@@ -127,6 +261,10 @@ class GenUiRepositoryImpl @Inject constructor(
             code != null -> "보내지 못했습니다 (HTTP $httpCode · $code)"
             else -> "보내지 못했습니다 (HTTP $httpCode)"
         }
+    }
+
+    private companion object {
+        const val ALREADY_SUBMITTED = "block_already_submitted"
     }
 }
 

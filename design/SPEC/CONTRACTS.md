@@ -2134,7 +2134,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - `(language_id, canonical_worktree_root)`별로 별도 외부 프로세스를 띄우며 `..`·심볼릭 링크 탈출·보호 경로(`.git`/`.agent-flow`/자격증명·프로바이더 로그인 디렉터리)를 차단한다.
    - 인덱스는 워크트리 외부 전용 디렉터리(`0700`)에 두어 sterile-git 오염 0건을 유지하고, 워크트리·run 종결·서버 종료·`estop=1` 시 즉시 회수한다.
    - 유휴 종료(`active_requests > 0` 보호, 연결 0건 + 유휴 시간 경과 시 `shutdown` → `exit`(2초) → PGID TERM/KILL, singleflight 투명 재기동)로 서버 유휴 RSS 예산(`<= 24 MiB`)을 지킨다.
-   - 인스턴스별 RSS·전역 RSS·동시 인스턴스 상한과 유휴 시간 기본값은 `#1016`(LS1) 실측으로 확정하며, 80% LRU 축출과 하드 초과/OOM 서킷 브레이커(`degraded` 전환 + `Read`/`Grep`/`Glob` 폴백)를 둔다.
+   - 인스턴스별 RSS 상한은 Kotlin `4 GiB`, 그 밖의 언어는 `1 GiB`로 둔다. 전역 RSS 상한은 Kotlin 인스턴스가 실행 중이거나 시작 중일 때 `5 GiB`, 그 외에는 `2 GiB`로 동적 적용하며, 동시 인스턴스 상한은 `4`개, 유휴 LRU 축출 기준은 전역 상한의 `80%`로 유지한다(`#1016` LS1, `#1883`).
+   - 전역 예산 압력으로 정상 인스턴스를 축출할 때는 개별 OOM 누적 횟수를 올리지 않는다. 개별 상한을 `2`회 넘기면 서킷 브레이커를 열어 `503 lsp_degraded_oom`과 `Read`/`Grep`/`Glob` 폴백을 반환하고 `60`초 대기한다. 대기 시간이 지나면 시험 요청 `1`건(half-open probe)만 허용하며, 시험 요청이 개별 RSS 상한 이내로 정상 완료하면 누적 횟수를 초기화하고 실패하거나 다시 상한을 넘기면 대기 시간을 새로 건다.
    - Linux(등급 A)는 LSP 자식 `pre_exec`에서 자기 자신만 전용 LSP cgroup에 가입한다(남의 프로세스·`af` run cgroup 가입 금지). macOS(등급 D)는 `process_group(0)`과 안전한 자식 PGID 정리를 best-effort로 정직 표기한다.
 5. **문서 일치 확인 (`POST /api/lsp/document/verify`, `#1020`).**
    - 요청은 `language`·`worktreeRoot`·`path`·`pid`·`documentVersion`·`contentSha256`만 받는다. `contentSha256`은 줄바꿈을 포함한 UTF-8 본문 전체의 SHA-256(소문자 16진수 64자)이다. 본문을 포함한 그 밖의 필드는 `400 invalid_lsp_request`로 거부하며 요청 값을 오류에 싣지 않는다.
@@ -2542,6 +2543,16 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 4. 서버는 저장소별로 한 실행 주체만 이 기능에 접근하도록 배타권을 유지한다. 배타권을 얻지 못했거나 잃은 인스턴스는 읽기와 쓰기를 모두 차단한다. 사용을 허용하기 전에 복구가 필요하다는 표시를 영속화한다. 정상 종료 시 진행 중 요청이 모두 종료되고 상태 저장과 정리가 끝나야 해당 표시를 지운다. 기동·인계 시 표시가 남았거나 정상 종료를 입증할 수 없으면 이전 활성값을 무시한다. 세대 교체와 정리를 먼저 완료하고 소유자의 재활성화까지 차단한다. 실제 위반 여부를 확인할 수 없으면 재활성화도 허용하지 않는다.
 5. 서버는 기존 연결에 본문 없는 표지 변경을 알린다. 네 앱은 비활성·표지 누락·연결 상실 또는 해당 기능의 503을 받으면 열린 카드와 임시 내용, 늦게 도착한 결과를 폐기한다. 다시 연결할 때 사용 가능 상태와 현재 권한을 확인하기 전에는 카드를 표시하지 않는다.
 
+**내장 출시 기록과 중지 기록의 1차 구현 범위**
+
+- 출시 기록은 서버 빌드에 포함한 읽기 전용 `personal_release/manifest.json`이다. `release`가 `null`이면 증거 없음이다. 배포 식별자, #1748·#1749·#1750 구현 커밋, 웹·Mac·Android·iOS의 버전·빌드 커밋·계약 판·검증 결과·증거 SHA-256이 모두 있고 모든 결과가 `passed`일 때만 증거로 인정한다. 누락, 알 수 없는 필드, 중복 필드, 객체 자리의 배열, 형식 오류, 다른 계약 판은 증거 없음이다. 실행 중에 이 기록을 바꾸는 설정·환경 변수·명령행 옵션·API는 없다. 검증 전에는 `null`을 유지한다.
+- 안전 중지는 `personal_assist_safety_stops`에 배포 식별자, 사건 종류, 발생 건수만 저장한다. 접근 허가를 발급할 때와 작업 확정 및 응답 전후에 출시 기록과 중지 기록을 확인한다. 중지 기록이 있거나 읽을 수 없으면 접근을 막고 세대 교체와 정리를 수행한다. 거절한 시도와 조회 실패는 건수에 넣지 않는다. 한 번 막힌 실행 주체는 상태가 회복돼도 다시 열지 않는다. 개인 답장 쓰기는 중지 기록 확인과 확정을 한 쓰기 트랜잭션에서 처리한다.
+- 서버는 첫 접근을 허가하기 전에 `personal_assist_safety_state`에 배포 식별자와 실행 주체를 복구 표시로 확정한다. 미완료 초안·변환이 없고 정리까지 같은 트랜잭션으로 끝난 정상 종료에서만 지운다. 표시가 남아 있으면 중지 기록을 저장하지 못했더라도 다음 실행 주체는 배포와 무관하게 접근을 막는다. 남은 표시를 해소하는 경로는 아직 없다.
+- 두 안전 테이블과 설치 표시가 모두 없을 때만 최초 설치로 보고 셋을 한 트랜잭션으로 만든다. 설치 표시는 기존 `personal_assist_signals`에 둔 색인 `personal_assist_safety_installed`다. 셋 중 일부만 있거나 정의가 다르거나 상태 행이 없으면 소실로 보고 개인 답장 기능만 막으며 다시 만들지 않는다. 두 안전 테이블이 함께 사라져도 설치 표시가 남아 있으면 막는다. 셋이 모두 사라지면 기능 도입 전 DB와 구분하지 못한다.
+- 서버가 실제 발생을 확인하는 사건은 두 종류다. 이미 성공을 확정한 같은 초안 또는 변환에서 성공 결과가 다시 나오면 중복 실행이다. 초안·변환의 저장 트랜잭션 안에서 계정과 무관하게 예문이 추가되면 요청 없는 저장이다. 이때 트랜잭션 전체를 취소하고 발생 1건으로 기록한다. 다른 트랜잭션의 정상 저장은 세지 않는다.
+- 승인 전 자료 조회와 다른 계정 자료 노출은 반환 전에 거절하므로 발생 건수로 기록하지 않는다. 검사를 우회한 노출은 감지하지 못한다. 요청 없는 발송과 수신자 변경은 이 서버 경로에 발송 기능과 수신자 정보가 없어 관측할 수 없다. 앱의 신고를 근거로 추정하지 않는다. 이 네 종류의 0건을 검증된 결과로 표시하지 않는다.
+- 소유자의 켜기, 해소 검증, 영속 세대, 저장소 배타권의 인계와 복구 표시 해소, 표지 변경 알림은 아직 구현하지 않았다. 완료 전에는 유효한 출시 기록이 있어도 표지를 꺼짐으로 유지하고 켜기 요청을 409로 거절한다.
+
 **수락 시험**은 활성화 전·중·후를 구분한다. 네 앱에서 자료 부족, 권한 만료, 분석 취소, 초안 편집, 재시작, 기기 전환, 키보드·포커스·화면 읽기·44px 이상 조작 영역을 확인한다. 정상 사용 시 여섯 위반은 각각 0건이어야 한다. 격리 시험에서 위반을 하나씩 주입해 즉시 차단, 재시작 후 차단, 열린 카드 0건, 이전 요청의 쓰기와 발송 0건을 확인한다. 통신 단절과 저장 오류 뒤의 재접속도 같은 기준으로 검사한다.
 
 - 설정 변경에서 401·403·400·409, 모바일 승인과 설정 권한의 분리, 끄기 허용과 반복 요청의 멱등성을 확인한다.
@@ -2716,7 +2727,57 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
+## 48. 세션·봇 대화 압축 주체·기준·횟수 집계 계약 (`#1896`, C58)
+
+`GET /api/usage/sessions/:sessionId`가 반환하는 `contextUsage.compaction`은 실제 실행 경로의 압축 주체·적용 기준·집계 범위를 그대로 보고한다.
+
+### 48.1 주체(`owner`)와 출처(`source`)
+
+| 대상 | 실제 동작 | `owner` | `source` | `inheritedFrom` | `thresholdPercent` / `thresholdTokens` | `recentMessagesWindow` |
+|---|---|---|---|---|---|---|
+| 일반 세션(세션 임계값 지정) | 세션 지정 비율 도달 시 Desk 재시드 | `session` | `session_override` | `null` | 지정 `%` / 창 기준 계산 토큰 | `null` |
+| 일반 세션(세션 제공자 위임) | 제공자 자체 압축에 위임 | `provider` | `session_provider_delegation` | `null` | `null` / `null` | `null` |
+| 일반 세션(전역 설정 상속) | 전역 `compaction.autoCompactThresholdPercent` 적용 | `user` | `user_setting` | `"global"` | 전역 `%` / 창 기준 계산 토큰 | `null` |
+| 일반 세션(기본값) | 제공자 기본 위임(PM·오케스트레이터는 75%) | `provider` | `provider_default` | `"provider"` | 기본 `%` 또는 `null` | `null` |
+| 봇 대화(격리 재개 미지원 또는 `rewrite_and_execute`) | 최근 20개 메시지를 유지하고 이전 메시지를 Desk가 직접 요약 | `desk` | `desk_bot_window` | `null` | `null` / `null` (`wouldTrigger: null`) | `20` |
+| 봇 대화(격리 재개 지원, `single_pass`) | 최근 20개 유지 + 문맥 창 75% 도달 시 Desk가 재시드·요약 | `desk` | `desk_bot_threshold` | `null` | `75` / `window - window / 4` (기본 창 `200,000` 기준 `150,000`) | `20` |
+
+- 봇 대화(`bot:{botId}`)는 전역 `compaction.autoCompactThresholdPercent`(예: `50%`, `90%`)를 적용하지 않는다. 따라서 봇 응답은 전역 `user_setting`이나 `provider_default`로 내려앉지 않는다.
+- `desk_bot_window` 경로의 봇 대화는 최근 20개 메시지 창(`BOT_COMPACTION_RECENT_MESSAGES = 20`)을 유지하며, 토큰 사용량이 `149,999`이든 `150,000`이든 전역 사용자 임계값에 따라 동작이 바뀌지 않는다.
+- `desk_bot_threshold` 경로의 봇 대화는 `149,999` 토큰에서는 `wouldTrigger: false`이고 `150,000` 토큰(기본 200K 창 75%)에서 `wouldTrigger: true`다.
+
+### 48.2 횟수 분리와 중복 방지
+
+- `deskCompactCount`: Desk가 실제로 수행한 자동 요약·압축 횟수다. 봇 대화에서는 `prompt_checkpoint`의 `through_seq`가 실제로 전진한 저장(`excluded.through_seq > prompt_checkpoint.through_seq`)만 한 트랜잭션 안에서 1회로 집계한다. 기존 요약 캐시 재사용, `estop` 활성, Class B 비활성 경로는 횟수를 늘리지 않는다.
+- `providerCompactCount`: 제공자가 반환한 압축 신호(`compact_boundary` 등)의 횟수다. 봇 실행에서는 `(botId, conversationId, turnId)` 단위로 중복을 제거해 같은 턴의 재전송·중복 신호를 1회만 기록한다.
+- `autoCompactCount`는 `deskCompactCount + providerCompactCount`이며, `totalCompactCount`는 `autoCompactCount + manualCompactCount`다.
+- **과거 미기록 데이터 정직 표기(`countStatus`)**:
+  - `exact`: 범위 내 모든 요약·압축이 추적된 상태다(`0`은 실제 0회).
+  - `unknown`: 해당 대화에 `through_seq > 0`인 기존 `prompt_checkpoint`가 있으나 추적된 `deskCompactCount`와 `totalCompactCount`가 `0`인 상태다. 과거 횟수를 임의로 추산하거나 `0`을 확정값으로 꾸미지 않는다.
+  - `partial`: 과거 미기록 `prompt_checkpoint` 위에 추적 이후 새 요약·압축이 1회 이상 누적된 상태다.
+
+### 48.3 봇 대화별 집계 범위(`scope`, `conversationId`)
+
+- 직접 봇 대화의 압축 횟수는 `(botId, conversationId)`별로 저장한다. 같은 봇의 다른 대화(`conv-a`와 `conv-b`)는 횟수를 섞지 않는다.
+- 예약 루틴 실행(`BotChatOrigin::Routine`)에서 발생한 제공자 압축 신호는 직접 대화 저장 키와 분리된 루틴 키에 기록해 직접 대화 횟수로 번지지 않게 한다.
+- `GET /api/usage/sessions/bot:{botId}?conversationId={convId}`는 사용량 원장과 압축 횟수를 모두 해당 `(botId, convId)`로 한정하고 `scope: "conversation"`, `conversationId: convId`를 반환한다. 다른 봇이 소유한 `conversationId`는 `404 conversation_not_found`로 거절한다.
+- `conversationId`를 생략한 `GET /api/usage/sessions/bot:{botId}`는 기존 봇 총 사용량 집계를 유지하되, `contextUsage.compaction`은 해당 봇의 최근 비보관 대화(없으면 기본 `conv-{botId}`)에 범위 지정해 `scope: "conversation"`과 `conversationId`를 함께 반환한다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-18 · #1896 봇 대화 압축 주체·기준·대화별 횟수 계약
+
+§48에 일반 세션과 봇 대화(`bot:{botId}`)의 압축 주체(`desk`), 출처(`desk_bot_window`·`desk_bot_threshold`), 전역 임계값 미적용 표기(`thresholdPercent: null`, `inheritedFrom: null`), `through_seq` 전진 저장만 세는 Desk 요약 횟수와 `turnId` 중복 방지 제공자 압축 횟수 분리, 과거 미기록 상태(`countStatus`), 대화별·루틴별 격리 규칙을 추가한다. 소유자가 2026-12-18 추천안을 승인했다. 영향 범위는 af-protocol, af-desk-db, af-desk-server, app/packages/contracts, 웹·Mac GPUI·iOS·Android 사용량 표시다.
+
+### 2026-12-18 · #1883 Kotlin LSP 메모리 예산과 서킷 브레이커 복구
+
+§36의 메모리 상한과 OOM 서킷 브레이커 규칙을 개정한다. Kotlin 프로젝트 모델 환경에서 1 GiB 상한과 영구 차단 때문에 모든 LSP 조회가 막히던 문제를 해결하기 위해서다. 소유자는 언어별 개별 상한(Kotlin 4 GiB, 그 외 1 GiB), 동적 전역 상한(Kotlin 활성·시작 중 5 GiB, 그 외 2 GiB, 동시 실행 4개 유지), 전역 압력 축출과 개별 OOM 누적 분리, 개별 상한을 2회 넘겼을 때 60초 대기와 1건 시험 요청 복구 절차를 승인했다. 영향 범위는 af-desk-server다.
+
+### 2026-12-18 · #1751 내장 출시 기록과 안전 중지 저장
+
+§47.2.1에 서버 빌드에 포함하는 출시 기록의 형식, 중지 기록의 저장 항목, 서버가 관측할 수 있는 사건과 없는 사건을 정한다. 설정이나 기기의 주장으로 기능을 열지 않고, 관측하지 못한 사건을 0건으로 보고하지 않기 위해서다. 소유자는 내장 기록과 별도 중지 저장소를 승인했다. 중지 저장에 실패한 뒤 재시작해도 막히도록 접근 전 복구 표시와 안전 테이블 소실 판정을 더한다. 실제 출시 증거가 없어 기능은 꺼짐을 유지한다. 영향 범위는 af-desk-server, af-desk-db다.
 
 ### 2026-12-18 · #1020 문서 일치 확인
 

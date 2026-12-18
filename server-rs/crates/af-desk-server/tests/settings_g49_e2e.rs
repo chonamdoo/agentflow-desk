@@ -627,7 +627,7 @@ async fn g49_worktrees_cleanup_and_after_days_removes_stale_clean_worktree_only(
     )
     .expect("disable cleanup");
     assert_eq!(
-        run_worktree_cleanup_tick(&db, &data_dir, now_millis()).await,
+        run_worktree_cleanup_tick(&db, &data_dir, now_millis(), None, None).await,
         0
     );
     assert!(wt_stale.exists());
@@ -638,7 +638,7 @@ async fn g49_worktrees_cleanup_and_after_days_removes_stale_clean_worktree_only(
     )
     .expect("enable cleanup");
     assert_eq!(
-        run_worktree_cleanup_tick(&db, &data_dir, now_millis()).await,
+        run_worktree_cleanup_tick(&db, &data_dir, now_millis(), None, None).await,
         1
     );
     assert!(!wt_stale.exists(), "stale clean worktree must be removed");

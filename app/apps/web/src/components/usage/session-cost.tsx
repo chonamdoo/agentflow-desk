@@ -8,7 +8,11 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { usageKeys, useSessionUsage } from "./api";
 import { money, percent, tokens, totalTokens } from "./format";
 
-export function useLiveSessionUsage(sessionId: string, refreshKey?: string) {
+export function useLiveSessionUsage(
+  sessionId: string,
+  refreshKey?: string,
+  conversationId?: string | null,
+) {
   const queryClient = useQueryClient();
   const live = useTranscriptsStore((s) => s.byId[sessionId]?.usage);
   const marker = `${live?.inputTokens ?? ""}:${live?.outputTokens ?? ""}:${live?.costUsd ?? ""}:${live?.contextTokens ?? ""}:${live?.contextWindow ?? ""}:${refreshKey ?? ""}`;
@@ -16,9 +20,11 @@ export function useLiveSessionUsage(sessionId: string, refreshKey?: string) {
   useEffect(() => {
     if (prevMarkerRef.current === marker) return;
     prevMarkerRef.current = marker;
-    void queryClient.invalidateQueries({ queryKey: usageKeys.session(sessionId) });
-  }, [marker, queryClient, sessionId]);
-  return useSessionUsage(sessionId);
+    void queryClient.invalidateQueries({
+      queryKey: usageKeys.session(sessionId, conversationId),
+    });
+  }, [conversationId, marker, queryClient, sessionId]);
+  return useSessionUsage(sessionId, conversationId);
 }
 
 const NOT_PRICED = "Not priced";
@@ -52,8 +58,14 @@ function costHeading(u: SessionUsage): string {
  * The session's cost for Session details, from the same ledger figures and labels as the header
  * chip: "No usage yet" before the first turn, "Not priced" when no turn could be priced.
  */
-export function SessionCostText({ sessionId }: { sessionId: string }) {
-  const { data } = useLiveSessionUsage(sessionId);
+export function SessionCostText({
+  sessionId,
+  conversationId,
+}: {
+  sessionId: string;
+  conversationId?: string | null;
+}) {
+  const { data } = useLiveSessionUsage(sessionId, undefined, conversationId);
   if (!data) return null;
   if (data.totals.turns === 0 || data.totals.usageStatus === "no_data") {
     return <span>No usage yet</span>;
@@ -71,8 +83,14 @@ export function SessionCostText({ sessionId }: { sessionId: string }) {
   );
 }
 
-export function SessionTotalTokensText({ sessionId }: { sessionId: string }) {
-  const { data } = useLiveSessionUsage(sessionId);
+export function SessionTotalTokensText({
+  sessionId,
+  conversationId,
+}: {
+  sessionId: string;
+  conversationId?: string | null;
+}) {
+  const { data } = useLiveSessionUsage(sessionId, undefined, conversationId);
   if (!data || data.totals.turns === 0 || data.totals.usageStatus === "no_data") {
     return null;
   }

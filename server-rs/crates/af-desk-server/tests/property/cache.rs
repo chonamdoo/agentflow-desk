@@ -44,35 +44,45 @@ fi
     }
     let cache = Arc::new(SetupStatusCache::default());
     cache.configure_for_test(
-        Some(SetupProbeEnv::for_isolated_path(
-            bin.clone(),
-            home,
-            Duration::from_secs(8),
-        )),
+        Some(
+            SetupProbeEnv::for_isolated_path(bin.clone(), home, Duration::from_secs(8))
+                .with_class_b_off(false),
+        ),
         Some(Duration::from_secs(600)),
     );
-    rt.block_on(cache.get_status(root, false, false));
+    let initial = rt.block_on(cache.get_status(root, false, false));
+    let agy_initial = initial
+        .checks
+        .iter()
+        .find(|check| check.id == "agy")
+        .expect("agy check");
+    assert!(agy_initial.installed);
+    assert_eq!(agy_initial.state, "unknown");
+    assert!(!bin.join("agy.hits").exists());
+
+    let probed_providers = ["claude", "codex"];
     let hits = || {
-        providers.map(|id| {
+        probed_providers.map(|id| {
             fs::read_to_string(bin.join(format!("{id}.hits")))
                 .unwrap()
                 .lines()
                 .count()
         })
     };
-    let finite = (1..8).flat_map(|mask| (0..3).map(move |during| [mask, during]));
-    runner::check("P-07", finite, [8, 3], 4, |[mask, during]| {
+    let finite = (1..4).flat_map(|mask| (0..2).map(move |during| [mask, during]));
+    runner::check("P-07", finite, [4, 2], 4, |[mask, during]| {
         let before = hits();
         let mask = mask | 1 << during;
-        let marked = providers[during as usize];
+        let marked = probed_providers[during as usize];
         let wait = bin.join(format!("{marked}.wait"));
         let started = bin.join(format!("{marked}.started"));
         fs::write(&wait, "").unwrap();
-        for (i, provider) in providers.iter().enumerate() {
+        for (i, provider) in probed_providers.iter().enumerate() {
             if mask & (1 << i) != 0 {
                 cache.invalidate_provider(provider);
             }
         }
+        cache.invalidate_provider("agy");
         let probed = rt.block_on(async {
             let task_cache = Arc::clone(&cache);
             let dir = root.to_path_buf();
@@ -97,7 +107,10 @@ fi
         let mid = hits();
         rt.block_on(cache.get_status(root, false, false));
         let after = hits();
-        for i in 0..providers.len() {
+        if bin.join("agy.hits").exists() {
+            return Err("agy --version must not run during refresh=false probes".to_owned());
+        }
+        for i in 0..probed_providers.len() {
             if (mid[i] > before[i]) != (mask & (1 << i) != 0)
                 || (after[i] > mid[i]) != (i == during as usize)
             {
@@ -106,6 +119,21 @@ fi
         }
         Ok(())
     });
+
+    let refreshed = rt.block_on(cache.get_status(root, false, true));
+    let agy_refreshed = refreshed
+        .checks
+        .iter()
+        .find(|check| check.id == "agy")
+        .expect("agy refreshed check");
+    assert_eq!(agy_refreshed.version.as_deref(), Some("1.2.3"));
+    assert_eq!(
+        fs::read_to_string(bin.join("agy.hits"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 fn git_tree(path: &Path) -> Vec<(String, Vec<u8>)> {

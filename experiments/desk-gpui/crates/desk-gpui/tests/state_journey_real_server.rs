@@ -50,6 +50,118 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use std::fmt::Write as _;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let rng = SystemRandom::new();
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let mut bytes = [0u8; 16];
+        rng.fill(&mut bytes)
+            .map_err(|_| "generate temp dir entropy".to_owned())?;
+        let mut suffix = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(&mut suffix, "{byte:02x}");
+        }
+        let candidate = base.join(format!("{prefix}-{suffix}"));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("create {}: {err}", candidate.display())),
+        }
+    }
+    Err(format!("exhausted temp dir attempts for {prefix}"))
+}
+
+struct RealPendingRoomsSnapshot {
+    dir: Option<PathBuf>,
+    existed: bool,
+    entries: std::collections::BTreeSet<std::ffi::OsString>,
+}
+
+impl RealPendingRoomsSnapshot {
+    fn capture() -> Result<Self, String> {
+        let dir = crate::room_outbox::resolve_dir(None);
+        let Some(path) = dir.as_deref() else {
+            return Ok(Self {
+                dir: None,
+                existed: false,
+                entries: std::collections::BTreeSet::new(),
+            });
+        };
+        match std::fs::read_dir(path) {
+            Ok(iter) => {
+                let mut entries = std::collections::BTreeSet::new();
+                for entry in iter {
+                    let entry = entry.map_err(|e| format!("entry in {}: {e}", path.display()))?;
+                    entries.insert(entry.file_name());
+                }
+                Ok(Self {
+                    dir,
+                    existed: true,
+                    entries,
+                })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                dir,
+                existed: false,
+                entries: std::collections::BTreeSet::new(),
+            }),
+            Err(err) => Err(format!("read {}: {err}", path.display())),
+        }
+    }
+
+    fn assert_unchanged(&self, stage: &str) -> Result<(), String> {
+        let Some(path) = self.dir.as_deref() else {
+            return Ok(());
+        };
+        if !self.existed {
+            return match std::fs::symlink_metadata(path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Ok(_) => Err(format!(
+                    "{stage}: created real user pending-rooms directory {}",
+                    path.display()
+                )),
+                Err(err) => Err(format!("{stage}: stat {}: {err}", path.display())),
+            };
+        }
+        let mut added = Vec::new();
+        for entry in
+            std::fs::read_dir(path).map_err(|e| format!("{stage}: read {}: {e}", path.display()))?
+        {
+            let entry = entry.map_err(|e| format!("{stage}: entry in {}: {e}", path.display()))?;
+            let name = entry.file_name();
+            if !self.entries.contains(&name) {
+                added.push(name.to_string_lossy().into_owned());
+            }
+        }
+        if !added.is_empty() {
+            added.sort();
+            return Err(format!(
+                "{stage}: created {} new file(s) in real user pending-rooms {}: {added:?}",
+                added.len(),
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn count_lock_files(dir: &Path) -> Result<usize, String> {
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("entry in {}: {e}", dir.display()))?;
+        if entry.path().extension().and_then(|ext| ext.to_str()) == Some("lock") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 struct IsolatedRealServer {
     server_bin: PathBuf,
     migrations_dir: PathBuf,
@@ -827,15 +939,21 @@ impl LiveGpuiWindow {
         height: f32,
     ) -> Result<Self, String> {
         let (ui_tx, ui_rx) = async_channel::unbounded();
-        let backend = Arc::new(BackendController::new(Arc::clone(runtime), ui_tx));
+        let args = Args::parse_from([
+            std::ffi::OsStr::new("desk-gpui"),
+            std::ffi::OsStr::new("--home"),
+            client_home.as_os_str(),
+        ]);
+        let backend = Arc::new(
+            BackendController::new(Arc::clone(runtime), ui_tx)
+                .with_room_outbox_dir(crate::room_outbox::explicit_dir(args.home.as_deref())),
+        );
         backend.connect_client(client);
         let bench = Arc::new(Mutex::new(BenchTracker::start_from(
             Instant::now(),
             None,
             None,
         )));
-        let home_str = client_home.display().to_string();
-        let args = Args::parse_from(["desk-gpui", "--home", &home_str]);
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(height)));
         let entity_slot = Arc::new(Mutex::new(None));
         let entity_slot_init = Arc::clone(&entity_slot);
@@ -2354,6 +2472,7 @@ async fn run_all_journeys(
             srv.root_path().join("gpui-client-home"),
         )
     };
+    let real_pending_rooms = RealPendingRoomsSnapshot::capture()?;
     ensure_approval_bot(&base_url, &owner_token)?;
     let readonly_token =
         provision_mobile_token_named(&base_url, &owner_token, "mobile:readonly", "GPUI-891-RO")?;
@@ -2366,6 +2485,15 @@ async fn run_all_journeys(
         &client_home,
     )
     .await?;
+    let isolated_pending_rooms = client_home.join("pending-rooms");
+    let isolated_locks = count_lock_files(&isolated_pending_rooms)?;
+    if isolated_locks != 3 {
+        return Err(format!(
+            "expected 3 isolated pending-rooms lock files in {}, found {isolated_locks}",
+            isolated_pending_rooms.display()
+        ));
+    }
+    real_pending_rooms.assert_unchanged("after read_only_send")?;
     let initial_bots = count_server_bots(&base_url, &owner_token)?;
 
     let cfg = DeskConfig::new(base_url, owner_token).map_err(|e| format!("DeskConfig: {e}"))?;
@@ -2660,6 +2788,7 @@ async fn run_all_journeys(
     let live = live_approval::run(cx, &harness).await;
     harness.primary_win.shutdown(cx);
     live?;
+    real_pending_rooms.assert_unchanged("after full state journey")?;
     println!(
         "GPUI_891_REAL_SERVER_STATE_JOURNEY_PASS serverBinSha256={}",
         &server_bin_sha[..12]
@@ -2668,15 +2797,8 @@ async fn run_all_journeys(
 }
 
 pub fn run() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "af-gpui-891-state-journey-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).expect("create temp journey root");
+    let root = create_private_temp_dir("af-gpui-891-state-journey")
+        .expect("create private temp journey root");
     let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
     let server = match IsolatedRealServer::start(root) {
         Ok(srv) => Arc::new(Mutex::new(Some(srv))),

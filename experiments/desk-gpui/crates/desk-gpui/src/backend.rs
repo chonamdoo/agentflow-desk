@@ -716,6 +716,10 @@ pub enum BackendMsg {
         result: Result<SelfImprovementProposalExport, String>,
     },
     ProviderFailoverToast(u64, ProviderFailoverEvent),
+    PersonalAssistChanged {
+        connection: u64,
+        revoked: bool,
+    },
     ProviderLimitReached(u64, ProviderLimitReachedNotice),
     ProviderAccountCreated(u64, Result<(), String>),
     ProviderAccountProbeStarted(u64, u64, String),
@@ -917,6 +921,7 @@ pub enum BackendMsg {
     StatusBarSessionUsageLoaded {
         connection: u64,
         session_id: String,
+        conversation_id: Option<String>,
         result: Result<UsageSessionSummary, String>,
     },
     StatusBarTodayUsageLoaded {
@@ -995,6 +1000,10 @@ impl BackendMsg {
             | Self::ProviderCliReinstallResult { generation, .. }
             | Self::ProviderFailoverToast(generation, _)
             | Self::ProviderLimitReached(generation, _)
+            | Self::PersonalAssistChanged {
+                connection: generation,
+                ..
+            }
             | Self::SessionTurnFailed {
                 connection: generation,
                 ..
@@ -1814,6 +1823,7 @@ pub struct BackendController {
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     computer_stream_slot: Arc<Mutex<Option<ComputerStream>>>,
+    room_outbox_dir: OnceLock<std::path::PathBuf>,
 }
 
 fn increment_bot_patch_counter(map: &Arc<Mutex<HashMap<String, usize>>>, bot_id: &str) {
@@ -2088,6 +2098,21 @@ impl BackendController {
             last_bot_patch_completed_at,
             last_bot_model_patch_completed_at,
             computer_stream_slot,
+            room_outbox_dir: OnceLock::new(),
+        }
+    }
+
+    pub fn with_room_outbox_dir(self, dir: Option<std::path::PathBuf>) -> Self {
+        self.set_room_outbox_dir(dir);
+        self
+    }
+
+    pub(crate) fn set_room_outbox_dir(&self, dir: Option<std::path::PathBuf>) {
+        if let Some(dir) = dir.filter(|path| {
+            path.to_str()
+                .map_or(!path.as_os_str().is_empty(), |s| !s.trim().is_empty())
+        }) {
+            let _ = self.room_outbox_dir.set(dir);
         }
     }
 
@@ -2856,6 +2881,7 @@ impl BackendController {
                         .send(BackendMsg::StatusBarSessionUsageLoaded {
                             connection,
                             session_id: session_id.clone(),
+                            conversation_id: None,
                             result: usage_result,
                         })
                         .await;
@@ -3797,6 +3823,7 @@ impl BackendController {
                 .send(BackendMsg::StatusBarSessionUsageLoaded {
                     connection,
                     session_id: session_id.clone(),
+                    conversation_id: None,
                     result: usage_result,
                 })
                 .await;
@@ -7139,6 +7166,14 @@ impl BackendController {
     }
 
     pub fn refresh_status_bar_session_usage(&self, session_id: String) {
+        self.refresh_status_bar_session_usage_for_conversation(session_id, None);
+    }
+
+    pub fn refresh_status_bar_session_usage_for_conversation(
+        &self,
+        session_id: String,
+        conversation_id: Option<String>,
+    ) {
         let connection = self.connection_generation();
         let Some(client) = self.client_for_view(connection) else {
             return;
@@ -7146,13 +7181,18 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .get_usage_session_with_query(&session_id, &UsageReportQuery::default())
+                .get_usage_session_for_conversation(
+                    &session_id,
+                    conversation_id.as_deref(),
+                    &UsageReportQuery::default(),
+                )
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx
                 .send(BackendMsg::StatusBarSessionUsageLoaded {
                     connection,
                     session_id,
+                    conversation_id,
                     result: res,
                 })
                 .await;
@@ -8553,6 +8593,7 @@ impl BackendController {
             return;
         };
         let tx = self.scoped_tx(generation);
+        let room_outbox_dir = self.room_outbox_dir.get().cloned();
         self.runtime.spawn(async move {
             let (res, page_res) = tokio::join!(
                 async {
@@ -8566,7 +8607,8 @@ impl BackendController {
             );
             if let Ok((detail, _)) = &res {
                 let scope = detail.room.room_send_scope.clone().unwrap_or_default();
-                let scope = crate::room_outbox::Session::new(&client, scope, generation);
+                let scope =
+                    crate::room_outbox::Session::new(&client, scope, generation, room_outbox_dir);
                 let pending = crate::room_outbox::preview(scope.clone())
                     .await
                     .map_err(|err| err.to_string());
@@ -10601,6 +10643,14 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::ProviderLimitReached(notice) => {
             Some(BackendMsg::ProviderLimitReached(connection, notice))
         }
+        RealtimeNotice::PersonalStyleChanged => Some(BackendMsg::PersonalAssistChanged {
+            connection,
+            revoked: false,
+        }),
+        RealtimeNotice::PersonalAccessRevoked => Some(BackendMsg::PersonalAssistChanged {
+            connection,
+            revoked: true,
+        }),
         RealtimeNotice::ProvidersUpdated { reason, .. } => {
             Some(BackendMsg::ProvidersUpdated { connection, reason })
         }
@@ -12173,6 +12223,7 @@ mod tests {
             BackendMsg::StatusBarSessionUsageLoaded {
                 connection: 3,
                 session_id: "same-session-id".into(),
+                conversation_id: None,
                 result: Ok(Default::default()),
             },
             BackendMsg::UsageSessionLoaded {
@@ -17403,5 +17454,25 @@ Idle: 2
         let reacquired =
             CliUpdatePollerGuard::try_acquire(pollers.clone(), 7, "claude".to_string());
         assert!(reacquired.is_some());
+    }
+
+    #[test]
+    fn backend_room_outbox_dir_ignores_empty_and_keeps_first_explicit_path() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, _rx) = async_channel::unbounded();
+        let backend = BackendController::new(rt, tx)
+            .with_room_outbox_dir(Some(std::path::PathBuf::from("   ")));
+        assert_eq!(backend.room_outbox_dir.get(), None);
+
+        let first = std::path::PathBuf::from("/tmp/isolated-home-a/pending-rooms");
+        let second = std::path::PathBuf::from("/tmp/isolated-home-b/pending-rooms");
+        backend.set_room_outbox_dir(Some(first.clone()));
+        backend.set_room_outbox_dir(Some(second));
+        assert_eq!(backend.room_outbox_dir.get(), Some(&first));
     }
 }

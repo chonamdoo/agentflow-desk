@@ -156,6 +156,10 @@ public enum GenUiGateEvaluator {
             )
         }
 
+        if allowed == .form, block.fields.isEmpty {
+            return .fallbackToPlainText(reason: "form_without_fields", text: block.plainTextFallback)
+        }
+
         return .allowed(allowed)
     }
 }
@@ -170,6 +174,10 @@ public struct GenUiSubmission: Sendable, Equatable {
         self.blockId = blockId
         self.approvalId = approvalId
         self.cardId = cardId
+    }
+
+    public static func storageKey(hostId: String, botId: String, blockId: String) -> String {
+        [hostId, botId].map { "\($0.utf8.count):\($0)" }.joined() + blockId
     }
 }
 
@@ -411,6 +419,28 @@ public enum A2UiSurfaceValidator {
             return checkTitle(progress, fallback: fallback)
         }
         return .rejected(code: "invalid_composition", message: "Surface does not match the 6 allowed compositions", fallbackText: fallback)
+    }
+
+    public static func relabel(_ block: GenUiBlock, title: String?, submitLabel: String?) -> A2UiValidationResult {
+        func visible(_ text: String?) -> String? {
+            guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return text
+        }
+        let button = visible(submitLabel) ?? block.submitLabel
+        let lowered = (button ?? "").lowercased()
+        if forbiddenWords.contains(where: { lowered.contains($0) }) {
+            return .rejected(
+                code: "authority_mimicry", message: "Button mimics approval", fallbackText: block.plainTextFallback
+            )
+        }
+        let labeled = GenUiBlock(
+            id: block.id, rawKind: block.rawKind, agentName: block.agentName, title: visible(title) ?? block.title,
+            subtitle: block.subtitle, submitLabel: button, fields: block.fields, options: block.options,
+            progressItems: block.progressItems, columns: block.columns, rows: block.rows,
+            plainTextFallback: block.plainTextFallback, isSubmitted: block.isSubmitted,
+            blockClaims: block.blockClaims, decisionEvidence: block.decisionEvidence
+        )
+        return checkTitle(labeled, fallback: block.plainTextFallback)
     }
 
     private static func checkTitle(_ block: GenUiBlock, fallback: String) -> A2UiValidationResult {

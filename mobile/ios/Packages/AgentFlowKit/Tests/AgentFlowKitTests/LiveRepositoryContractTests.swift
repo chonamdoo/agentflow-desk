@@ -924,7 +924,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             return (try self.response(url, 409), Data(#"{"error":{"code":"block_not_open","message":"already submitted"}}"#.utf8))
         }
         do {
-            _ = try await repo.submitGenUi(botId: "bot-1", blockId: "gen_abc", values: [:])
+            _ = try await repo.submitGenUi(botId: "bot-1", blockId: "gen_closed", values: [:])
             XCTFail("a refused submit must not look accepted")
         } catch let error as DomainError {
             XCTAssertEqual(error, .serverRefused(code: "block_not_open", message: "already submitted"))
@@ -1288,6 +1288,114 @@ final class LiveRepositoryContractTests: XCTestCase {
         } catch let DomainError.serverRefused(code, _) {
             XCTAssertEqual(code, "mobile_readonly")
         }
+    }
+
+    func testFetchSessionDetailValidatesStoredBlocksFromTheResponseText() async throws {
+        let (repo, _) = try await makeRepository()
+        let models = [
+            (#"{"K":1}"#, "form"),
+            (#"{"K":1,"\u212a":2}"#, "a2ui_rejected:invalid_surface"),
+            (#"{"\u212a":2,"K":1}"#, "a2ui_rejected:invalid_surface"),
+            (#"{"\u00e9":1,"e\u0301":2}"#, "a2ui_rejected:invalid_surface"),
+            (#"{"e\u0301":2,"\u00e9":1}"#, "a2ui_rejected:invalid_surface"),
+            (#"{"n":9007199254740993}"#, "a2ui_rejected:invalid_surface")
+        ]
+        let deep = String(repeating: "[", count: 130) + String(repeating: "]", count: 130)
+        for (model, expectedKind) in models {
+            let nodes = #"""
+            [{"id":"root","component":"Card","child":"col"},{"id":"col","component":"Column","children":["topic"]},
+             {"id":"topic","component":"TextField","label":"안건","value":"전시"}]
+            """#
+            let json = #"""
+            {"session":{"id":"sess-raw","projectId":"p1","title":"기록","status":"idle"},"items":[
+              {"sessionId":"sess-raw","turnId":"t1","position":2,"item":{"id":"m2","kind":"assistant_message","text":"카드","genuiBlocks":[
+                {"blockId":"m2:0","fenceIndex":0,"block":{"surfaceId":"express-0","root":"root","components":\#(nodes),"dataModel":\#(model)}}]}},
+              {"sessionId":"sess-raw","turnId":"t1","position":1,"item":{"id":"m1","kind":"assistant_message","text":"앞글","metadata":\#(deep)}}
+            ]}
+            """#
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                XCTAssertEqual(url.path, "/api/sessions/sess-raw")
+                return (try self.response(url), Data(json.utf8))
+            }
+
+            let detail = try await repo.fetchSessionDetail(sessionId: "sess-raw")
+            XCTAssertEqual(detail.messages.map(\.id), ["m1", "m2"], model)
+            XCTAssertNil(detail.messages[0].genuiBlocksJson, model)
+            let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: detail.messages[1].genuiBlocksJson, agentName: "봇")
+            XCTAssertEqual(core.map(\.block.rawKind), [expectedKind], model)
+            XCTAssertEqual(core.map(\.block.id), ["m2:0"], model)
+        }
+    }
+
+    func testOneBrokenStoredBlockDoesNotHideTheSession() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let client = repo.workspace(for: try XCTUnwrap(current))
+        let tooDeep = String(repeating: "[", count: 600) + String(repeating: "]", count: 600)
+        func entry(_ id: String, _ index: Int, _ note: String) -> String {
+            #"{"blockId":"\#(id)","fenceIndex":\#(index),"block":{"kind":"choice_list","title":"고르기","note":\#(note),"options":[{"id":"a","title":"A"}]}}"#
+        }
+        for note in ["01", #""\ud83d""#, tooDeep, "1e400", "oops"] {
+            let blocks = [entry("m2:0", 0, "1"), entry("m2:1", 1, note), entry("m2:2", 2, "2")].joined(separator: ",")
+            let json = #"""
+            {"session":{"id":"sess-raw","projectId":"p1","title":"기록","status":"idle"},"items":[
+              {"sessionId":"sess-raw","turnId":"t1","position":1,"item":{"id":"m1","kind":"user_message","text":"질문"}},
+              {"sessionId":"sess-raw","turnId":"t1","position":2,"item":{"id":"m2","kind":"assistant_message","text":"카드","genuiBlocks":[\#(blocks)]}},
+              {"sessionId":"sess-raw","turnId":"t1","position":3,"item":{"id":"m3","kind":"assistant_message","text":"뒷글","genuiBlocks":[\#(entry("m3:0", 0, "3"))]}}
+            ]}
+            """#
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let body = url.path.hasSuffix("/git/status")
+                    ? #"{"branch":"main","ahead":0,"behind":0,"clean":true,"truncated":false}"#
+                    : json
+                return (try self.response(url), Data(body.utf8))
+            }
+            let detail = try await repo.fetchSessionDetail(sessionId: "sess-raw")
+            XCTAssertEqual(detail.messages.map(\.content), ["질문", "카드", "뒷글"], note)
+            let core = detail.messages.map {
+                GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: $0.genuiBlocksJson, agentName: "봇").map(\.block)
+            }
+            XCTAssertEqual(core.map { $0.map(\.id) }, [[], ["m2:0", "m2:1", "m2:2"], ["m3:0"]], note)
+            XCTAssertEqual(
+                core.map { $0.map(\.rawKind) },
+                [[], ["choice_list", "a2ui_rejected:invalid_surface", "choice_list"], ["choice_list"]], note
+            )
+            XCTAssertEqual(core.flatMap { $0 }.filter { $0.id == "m2:1" }.flatMap(\.options).count, 0, note)
+
+            let session = ProjectSessionSummary(id: "sess-raw", projectId: "p1", title: "기록", status: "idle")
+            let inspection = try await client.projectInspection(projectID: "p1", session: session)
+            XCTAssertEqual(inspection.branch, "main", note)
+        }
+    }
+
+    func testOversizedStoredEntryDoesNotHideTheSession() async throws {
+        let (repo, _) = try await makeRepository()
+        let wide = "[" + Array(repeating: "0", count: 32_999).joined(separator: ",") + "]"
+        func entry(_ index: Int, _ fields: String) -> String {
+            #"{"blockId":"m1:\#(index)","fenceIndex":\#(index),\#(fields)"block":{"kind":"choice_list","title":"고르기","options":[{"id":"a","title":"A"}]}}"#
+        }
+        let blocks = [
+            entry(0, ""), entry(1, #""x":\#(wide),"y":\#(wide),"#), entry(2, #""botId":"a b","#), entry(3, #""botId":"bot-K","#)
+        ].joined(separator: ",")
+        let json = #"""
+        {"session":{"id":"sess-raw","projectId":"p1","title":"기록","status":"idle"},"items":[
+          {"sessionId":"sess-raw","turnId":"t1","position":1,"item":{"id":"m1","kind":"assistant_message","text":"카드","genuiBlocks":[\#(blocks)]}},
+          {"sessionId":"sess-raw","turnId":"t1","position":2,"item":{"id":"m2","kind":"assistant_message","text":"뒷글"}}
+        ]}
+        """#
+        MockDeskURLProtocol.configure { request in
+            (try self.response(XCTUnwrap(request.url)), Data(json.utf8))
+        }
+        let detail = try await repo.fetchSessionDetail(sessionId: "sess-raw")
+        XCTAssertEqual(detail.messages.map(\.content), ["카드", "뒷글"])
+        let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: detail.messages.first?.genuiBlocksJson, agentName: "봇")
+        XCTAssertEqual(core.map(\.block.id), ["m1:0", "m1:1", "m1:2", "m1:3"])
+        XCTAssertEqual(
+            core.map(\.block.rawKind),
+            ["choice_list", "a2ui_rejected:invalid_surface", "a2ui_rejected:invalid_surface", "choice_list"]
+        )
     }
 
     func testProjectSessionsNeutralStatusesLinkedAfCardStateAndAttachmentOnlyMessages() async throws {

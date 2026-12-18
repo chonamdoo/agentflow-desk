@@ -1994,9 +1994,10 @@ async fn wait_for_bot_stop(runtime: &BotChatRuntime, turn: &BotChatTurn) -> CliT
     .await
 }
 
-pub const BOT_COMPACTION_TOKEN_THRESHOLD: i64 = DEFAULT_MODEL_CONTEXT_WINDOW * 3 / 4;
-pub const BOT_COMPACTION_RECENT_MESSAGES: usize = 20;
-pub const DEFAULT_MODEL_CONTEXT_WINDOW: i64 = 200_000;
+pub const BOT_COMPACTION_TOKEN_THRESHOLD: i64 = af_protocol::usage::BOT_COMPACTION_TOKEN_THRESHOLD;
+pub const BOT_COMPACTION_RECENT_MESSAGES: usize =
+    af_protocol::usage::BOT_COMPACTION_RECENT_MESSAGES;
+pub const DEFAULT_MODEL_CONTEXT_WINDOW: i64 = af_protocol::usage::DEFAULT_BOT_CONTEXT_WINDOW_TOKENS;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BotResumeDecision {
@@ -2130,10 +2131,7 @@ pub fn model_context_window_for_id(model: Option<&str>) -> i64 {
 
 /// Computes the proportional compaction token threshold for a model context window.
 pub fn compaction_token_threshold_for_window(model_context_window: i64) -> i64 {
-    if model_context_window <= 0 {
-        return BOT_COMPACTION_TOKEN_THRESHOLD;
-    }
-    model_context_window - model_context_window / 4
+    af_protocol::usage::bot_compaction_token_threshold_for_window(model_context_window)
 }
 
 /// Returns `true` when context tokens reach the window-scaled compaction threshold and require checkpoint re-seeding.
@@ -2144,6 +2142,7 @@ pub fn should_reseed_bot_resume(last_input_tokens: i64, model_context_window: i6
 
 /// Persists a DC1-safe, `RedactedText`-enforced 1:1 conversation checkpoint covering messages older than the recent 20 turns.
 /// During `estop_active`, returns the existing checkpoint read-only without performing any writes.
+#[cfg(any(test, feature = "test-support"))]
 pub fn compact_bot_conversation_checkpoint(
     db: &DeskDb,
     bot_id: &str,
@@ -2237,13 +2236,23 @@ pub fn resolve_bot_resume_decision(
         .map(ToOwned::to_owned);
     if let Some(tok) = clean_resume {
         if should_reseed_bot_resume(input.last_input_tokens, input.model_context_window) {
-            let checkpoint = compact_bot_conversation_checkpoint(
-                db,
-                input.bot_id,
-                input.conversation_id,
-                input.before_seq,
-                input.estop_active,
-            )?;
+            let threshold_tokens =
+                compaction_token_threshold_for_window(input.model_context_window);
+            let checkpoint =
+                crate::prompt_compaction::compact_bot_conversation_checkpoint_structured_with_meta(
+                    db,
+                    &crate::prompt_compaction::BotCompactionRequest {
+                        bot_id: input.bot_id,
+                        conversation_id: input.conversation_id,
+                        before_seq: input.before_seq,
+                        keep_recent_messages: BOT_COMPACTION_RECENT_MESSAGES,
+                        estop_active: input.estop_active,
+                        static_system_prefix: None,
+                    },
+                    "desk_bot_threshold",
+                    Some(threshold_tokens),
+                    Some(input.last_input_tokens),
+                )?;
             let handoff_context = build_bot_handoff_context(
                 db,
                 input.bot_id,
@@ -2263,13 +2272,21 @@ pub fn resolve_bot_resume_decision(
             handoff_context: None,
         });
     }
-    let checkpoint = compact_bot_conversation_checkpoint(
-        db,
-        input.bot_id,
-        input.conversation_id,
-        input.before_seq,
-        input.estop_active,
-    )?;
+    let checkpoint =
+        crate::prompt_compaction::compact_bot_conversation_checkpoint_structured_with_meta(
+            db,
+            &crate::prompt_compaction::BotCompactionRequest {
+                bot_id: input.bot_id,
+                conversation_id: input.conversation_id,
+                before_seq: input.before_seq,
+                keep_recent_messages: BOT_COMPACTION_RECENT_MESSAGES,
+                estop_active: input.estop_active,
+                static_system_prefix: None,
+            },
+            "desk_bot_window",
+            None,
+            (input.last_input_tokens > 0).then_some(input.last_input_tokens),
+        )?;
     let handoff_context = build_bot_handoff_context(
         db,
         input.bot_id,
@@ -2327,6 +2344,14 @@ async fn load_turn_context(
     .map_err(bot_db_error)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BotCompactionScope {
+    DirectConversation { bot_id: String },
+    RoutineRun { bot_id: String },
+    Session { session_id: String },
+    Subagent,
+}
+
 #[derive(Clone)]
 struct BotUsageAttribution {
     session_id: String,
@@ -2336,6 +2361,7 @@ struct BotUsageAttribution {
     role: String,
     source: String,
     initiator_kind: UsageInitiatorKind,
+    compaction_scope: BotCompactionScope,
 }
 
 impl BotUsageAttribution {
@@ -2345,7 +2371,7 @@ impl BotUsageAttribution {
         initiator_kind: UsageInitiatorKind,
     ) -> Self {
         match origin {
-            BotChatOrigin::Direct | BotChatOrigin::Routine => Self {
+            BotChatOrigin::Direct => Self {
                 session_id: format!("bot:{bot_id}"),
                 project_id: None,
                 thread_id_override: None,
@@ -2353,6 +2379,21 @@ impl BotUsageAttribution {
                 role: "bot".to_string(),
                 source: "bot".to_string(),
                 initiator_kind,
+                compaction_scope: BotCompactionScope::DirectConversation {
+                    bot_id: bot_id.to_string(),
+                },
+            },
+            BotChatOrigin::Routine => Self {
+                session_id: format!("bot:{bot_id}"),
+                project_id: None,
+                thread_id_override: None,
+                turn_id_override: None,
+                role: "bot".to_string(),
+                source: "bot".to_string(),
+                initiator_kind,
+                compaction_scope: BotCompactionScope::RoutineRun {
+                    bot_id: bot_id.to_string(),
+                },
             },
             BotChatOrigin::Session {
                 session_id,
@@ -2368,6 +2409,9 @@ impl BotUsageAttribution {
                 role: format!("bot:{bot_id}"),
                 source: "bot".to_string(),
                 initiator_kind,
+                compaction_scope: BotCompactionScope::Session {
+                    session_id: session_id.clone(),
+                },
             },
         }
     }
@@ -2386,6 +2430,7 @@ impl BotUsageAttribution {
                 role: format!("bot:{bot_id}:subagent"),
                 source: "bot".to_string(),
                 initiator_kind,
+                compaction_scope: BotCompactionScope::Subagent,
             },
             BotChatOrigin::Session {
                 session_id,
@@ -2399,6 +2444,7 @@ impl BotUsageAttribution {
                 role: format!("bot:{bot_id}:subagent"),
                 source: "bot".to_string(),
                 initiator_kind,
+                compaction_scope: BotCompactionScope::Subagent,
             },
         }
     }
@@ -2460,6 +2506,7 @@ fn format_failover_turn_id(base_turn_id: &str, attempt_idx: usize) -> String {
 #[derive(Clone)]
 struct PendingSubagentPassEntry {
     target: UsagePersistenceTarget,
+    compaction_scope: BotCompactionScope,
     sink: UsageSnapshotSink,
     persisted: Arc<AtomicBool>,
 }
@@ -2470,11 +2517,17 @@ struct SubagentPendingRegistry {
 }
 
 impl SubagentPendingRegistry {
-    fn register(&self, target: UsagePersistenceTarget, sink: UsageSnapshotSink) -> Arc<AtomicBool> {
+    fn register(
+        &self,
+        target: UsagePersistenceTarget,
+        compaction_scope: BotCompactionScope,
+        sink: UsageSnapshotSink,
+    ) -> Arc<AtomicBool> {
         let persisted = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.entries.lock() {
             guard.push(PendingSubagentPassEntry {
                 target,
+                compaction_scope,
                 sink,
                 persisted: Arc::clone(&persisted),
             });
@@ -2494,7 +2547,8 @@ impl SubagentPendingRegistry {
             }
             let snap = entry.sink.lock().ok().and_then(|g| g.clone());
             if snap.is_some() {
-                persist_usage_snapshot(db, entry.target, snap.as_ref()).await;
+                persist_bot_pass_usage(db, entry.target, entry.compaction_scope, snap.as_ref())
+                    .await;
                 entry.persisted.store(true, Ordering::Release);
             }
         }
@@ -2503,9 +2557,72 @@ impl SubagentPendingRegistry {
 
 struct PendingTurnUsageState {
     target: UsagePersistenceTarget,
+    compaction_scope: BotCompactionScope,
     sink: UsageSnapshotSink,
     persisted: Arc<AtomicBool>,
     managed_by_registry: bool,
+}
+
+async fn persist_bot_pass_usage(
+    db: &Arc<DeskDb>,
+    target: UsagePersistenceTarget,
+    compaction_scope: BotCompactionScope,
+    snapshot: Option<&CliUsageSnapshot>,
+) {
+    let Some(snap) = snapshot else {
+        return;
+    };
+    let compact_boundary = snap.compact_boundary_seen();
+    let thread_id = target.thread_id.clone();
+    let turn_id = target.turn_id.clone();
+    let ctx_tok = snap.last_context_tokens();
+    persist_usage_snapshot(db, target, Some(snap)).await;
+    if !compact_boundary {
+        return;
+    }
+    match compaction_scope {
+        BotCompactionScope::DirectConversation { bot_id } => {
+            let _ = run_db(db, move |d| {
+                let _ = d.record_bot_provider_compaction_event(
+                    &bot_id,
+                    &thread_id,
+                    &turn_id,
+                    false,
+                    "compact_boundary",
+                    ctx_tok,
+                );
+                Ok(())
+            })
+            .await;
+        }
+        BotCompactionScope::RoutineRun { bot_id } => {
+            let _ = run_db(db, move |d| {
+                let _ = d.record_bot_provider_compaction_event(
+                    &bot_id,
+                    &thread_id,
+                    &turn_id,
+                    true,
+                    "compact_boundary",
+                    ctx_tok,
+                );
+                Ok(())
+            })
+            .await;
+        }
+        BotCompactionScope::Session { session_id } => {
+            let _ = run_db(db, move |d| {
+                let _ = d.record_session_provider_compaction_event_dedup(
+                    &session_id,
+                    &turn_id,
+                    "compact_boundary",
+                    ctx_tok,
+                );
+                Ok(())
+            })
+            .await;
+        }
+        BotCompactionScope::Subagent => {}
+    }
 }
 
 struct DirectMemoryQuery {
@@ -2594,7 +2711,8 @@ impl Drop for BotCliTurn {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let db = Arc::clone(&self.db);
             handle.spawn(async move {
-                persist_usage_snapshot(&db, state.target, Some(&snap)).await;
+                persist_bot_pass_usage(&db, state.target, state.compaction_scope, Some(&snap))
+                    .await;
             });
         }
     }
@@ -3350,7 +3468,13 @@ impl BotCliTurn {
         if snapshot.is_none() {
             return;
         }
-        persist_usage_snapshot(&self.db, target, snapshot).await;
+        persist_bot_pass_usage(
+            &self.db,
+            target,
+            self.usage_attribution.compaction_scope.clone(),
+            snapshot,
+        )
+        .await;
     }
 
     async fn run_pass_output(
@@ -3464,14 +3588,6 @@ impl BotCliTurn {
                 spawn: crate::providers::ProcessSpec,
                 harness: LegacySubagentHarness,
             },
-        }
-        impl BotPassTransport {
-            fn is_acp(&self) -> bool {
-                match self {
-                    Self::Official(t) => t.is_acp(),
-                    Self::LegacyOneShot { .. } => false,
-                }
-            }
         }
         let mut turn = crate::providers::resolve_bot_turn_permission(
             crate::providers::BotTurnPermissionInput {
@@ -3707,18 +3823,27 @@ impl BotCliTurn {
         {
             return Err((err, snapshot_evidence(&evidence_sink)));
         }
-        let is_acp = exec_transport.is_acp();
+        let cancel_timeout = crate::session_runner::cancel_timeout_duration();
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         let started_at_ms = chrono::Utc::now().timestamp_millis();
         let target =
             self.build_usage_target(thread_id, turn_id, prefix_sha256, Some(started_at_ms));
+        let compaction_scope = self.usage_attribution.compaction_scope.clone();
         let (persisted, managed_by_registry) = match &self.subagent_pending {
-            Some(reg) => (reg.register(target.clone(), Arc::clone(&usage_sink)), true),
+            Some(reg) => (
+                reg.register(
+                    target.clone(),
+                    compaction_scope.clone(),
+                    Arc::clone(&usage_sink),
+                ),
+                true,
+            ),
             None => (Arc::new(AtomicBool::new(false)), false),
         };
         if let Ok(mut guard) = self.pending_usage.lock() {
             *guard = Some(PendingTurnUsageState {
                 target: target.clone(),
+                compaction_scope,
                 sink: Arc::clone(&usage_sink),
                 persisted: Arc::clone(&persisted),
                 managed_by_registry,
@@ -3977,9 +4102,7 @@ impl BotCliTurn {
                     if let Some(tx) = acp_cancel_tx.take() {
                         let _ = tx.send(());
                     }
-                    if is_acp {
-                        let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
-                    }
+                    let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
                     BotPassOutcome::Cancelled
                 }
                 error = wait_for_bots_stop(
@@ -3990,9 +4113,7 @@ impl BotCliTurn {
                     if let Some(tx) = acp_cancel_tx.take() {
                         let _ = tx.send(());
                     }
-                    if is_acp {
-                        let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
-                    }
+                    let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
                     BotPassOutcome::Stopped(error)
                 }
                 result = &mut cli_fut => BotPassOutcome::Finished(result),
@@ -9288,6 +9409,9 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             role: "bot:b1".to_string(),
             source: "bot".to_string(),
             initiator_kind: UsageInitiatorKind::Owner,
+            compaction_scope: BotCompactionScope::Session {
+                session_id: "sess-1".to_string(),
+            },
         };
         assert_eq!(
             attr.resolve_target_ids("conv-1", "msg-1:failover"),

@@ -124,6 +124,9 @@ public protocol BotRepository: Sendable {
     ) async throws -> BotResultChecklistSnapshot
     /// Submits a bot-drawn form. The server answers with the pending approval it created.
     func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission
+    func submitGenUi(
+        host: RemoteHostProfile, botId: String, blockId: String, values: [String: String]
+    ) async throws -> GenUiSubmission
     func fetchMcpInstalls() async throws -> [McpInstallSummary]
     func toggleBotMcpInstall(installId: String, botId: String, enabled: Bool) async throws -> McpInstallSummary
     func fetchBotDetail(botId: String) async throws -> BotDetailSnapshot
@@ -234,6 +237,12 @@ public protocol BotRepository: Sendable {
 }
 
 public extension BotRepository {
+    func submitGenUi(
+        host: RemoteHostProfile, botId: String, blockId: String, values: [String: String]
+    ) async throws -> GenUiSubmission {
+        throw DomainError.noActiveProfile
+    }
+
     func sendBotChatMessage(
         botId: String,
         prompt: String,

@@ -79,7 +79,7 @@ describe("SkillsView", () => {
       withRouter: true,
     });
     await screen.findByText("playwright-e2e");
-    expect(screen.getByText("name-only")).toBeTruthy();
+    expect(await screen.findByText("name-only")).toBeTruthy();
     expect(screen.queryByRole("switch")).toBeNull();
   });
 
@@ -108,6 +108,7 @@ describe("SkillsView", () => {
     renderWithClient(<SkillsView projectId="p-storefront" />, client, { withRouter: true });
     expect(await screen.findByText("AGY")).toBeTruthy();
     expect(screen.getByText("plan")).toBeTruthy();
+    await screen.findByText("name-only");
     expect(screen.queryByRole("switch", { name: /plan:/ })).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: /New skill/ }));

@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.serialization.json.jsonObject
 import okhttp3.mockwebserver.MockResponse
@@ -94,12 +95,12 @@ class HostFeatureRepositoriesTest {
             val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
             val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
             val repo = UsageRepositoryImpl(hosts, api, registry)
-            server.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"model":"model-a","usageStatus":"observed","usedTokens":41,"usedPercent":41,"compaction":{"owner":"user","source":"user_setting","autoCompactCount":0}}}"""))
+            server.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"model":"model-a","usageStatus":"observed","usedTokens":41,"usedPercent":41,"compaction":{"owner":"desk","source":"desk_bot_window","inheritedFrom":null,"thresholdPercent":null,"recentMessagesWindow":20,"scope":"conversation","conversationId":"conv-42","autoCompactCount":2,"manualCompactCount":0,"totalCompactCount":2,"deskCompactCount":1,"providerCompactCount":1,"countStatus":"exact"}}}"""))
             server.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"model":" ","usageStatus":"unknown","compaction":{"owner":""}}}"""))
             server.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"usageStatus":"unknown"}}"""))
             val known = repo.sessionUsage(host, "bot:42").getOrThrow()
             assertEquals("model-a", known.model)
-            assertEquals("user", known.compactionOwner)
+            assertEquals("desk", known.compactionOwner)
             repeat(2) {
                 val unknown = repo.sessionUsage(host, "bot:42").getOrThrow()
                 assertNull(unknown.model)
@@ -436,7 +437,7 @@ class HostFeatureRepositoriesTest {
     fun genUiSubmitSendsOnlyTheValuesAndReturnsTheApprovalTheHostCreated() = runTest {
         var seen: Triple<String, String, GenUiSubmitRequestDto>? = null
         val api = object : StubApiService() {
-            override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto): Response<GenUiSubmitResponseDto> {
+            override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto, binding: HostBinding?): Response<GenUiSubmitResponseDto> {
                 seen = Triple(botId, blockId, request)
                 return Response.success(201, GenUiSubmitResponseDto(blockId = blockId, approvalId = "apr_1", cardId = "apr:apr_1", actionClass = "write_external"))
             }
@@ -454,31 +455,31 @@ class HostFeatureRepositoriesTest {
         var code = "block_not_open"
         var status = 409
         val api = object : StubApiService() {
-            override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto): Response<GenUiSubmitResponseDto> =
+            override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto, binding: HostBinding?): Response<GenUiSubmitResponseDto> =
                 Response.error(status, """{"error":{"code":"$code","message":"m"}}""".toResponseBody())
         }
         val repo = GenUiRepositoryImpl(FakeHostRepository(), api)
-        val legacyDup = repo.submit("b", "g", emptyMap()).exceptionOrNull()
+        val legacyDup = repo.submit("b", "g1", emptyMap()).exceptionOrNull()
         assertTrue(legacyDup is com.agentflow.mobile.core.model.GenUiAlreadySubmittedException)
         assertTrue(legacyDup!!.message!!.contains("block_not_open"))
         code = "block_already_submitted"; status = 409
-        val serverDup = repo.submit("b", "g", emptyMap()).exceptionOrNull()
+        val serverDup = repo.submit("b", "g2", emptyMap()).exceptionOrNull()
         assertTrue(serverDup is com.agentflow.mobile.core.model.GenUiAlreadySubmittedException)
         assertTrue(serverDup!!.message!!.contains("block_already_submitted"))
         code = "bot_not_active"; status = 409
-        val botInactive = repo.submit("b", "g", emptyMap()).exceptionOrNull()
+        val botInactive = repo.submit("b", "g3", emptyMap()).exceptionOrNull()
         assertFalse(botInactive is com.agentflow.mobile.core.model.GenUiAlreadySubmittedException)
         assertTrue(botInactive!!.message!!.contains("bot_not_active"))
         code = "mobile_scope_denied"; status = 403
-        val denied = repo.submit("b", "g", emptyMap()).exceptionOrNull()
+        val denied = repo.submit("b", "g4", emptyMap()).exceptionOrNull()
         assertTrue(denied is SecurityException)
         assertTrue(denied!!.message!!.contains("읽기 전용"))
         code = "invalid_values"; status = 400
-        assertTrue(repo.submit("b", "g", emptyMap()).isFailure)
+        assertTrue(repo.submit("b", "g5", emptyMap()).isFailure)
         code = "estop_active"; status = 423
-        assertTrue(repo.submit("b", "g", emptyMap()).exceptionOrNull()!!.message!!.contains("전체 봇 멈춤"))
+        assertTrue(repo.submit("b", "g6", emptyMap()).exceptionOrNull()!!.message!!.contains("전체 봇 멈춤"))
         code = "unauthorized"; status = 401
-        assertTrue(repo.submit("b", "g", emptyMap()).exceptionOrNull() is com.agentflow.mobile.domain.repository.UnauthorizedSessionException)
+        assertTrue(repo.submit("b", "g7", emptyMap()).exceptionOrNull() is com.agentflow.mobile.domain.repository.UnauthorizedSessionException)
     }
 
     @Test
@@ -518,7 +519,12 @@ class HostFeatureRepositoriesTest {
             assertEquals("apr:apr-c13a-1", first.cardId)
             assertEquals("write_external", first.actionClass)
 
-            val dupErr = ownerRepo.submit("bot-1", "blk-c13a", mapOf("target" to "prod")).exceptionOrNull()
+            val repeated = ownerRepo.submit("bot-1", "blk-c13a", mapOf("target" to "prod")).exceptionOrNull()
+            assertTrue(repeated is com.agentflow.mobile.core.model.GenUiAlreadySubmittedException)
+            assertEquals(1, server.requestCount)
+
+            val dupErr = GenUiRepositoryImpl(FakeHostRepository(), api)
+                .submit("bot-1", "blk-c13a", mapOf("target" to "prod")).exceptionOrNull()
             assertTrue(dupErr is com.agentflow.mobile.core.model.GenUiAlreadySubmittedException)
             assertEquals("block_already_submitted", (dupErr as com.agentflow.mobile.core.model.GenUiAlreadySubmittedException).errorCode)
             assertEquals(2, server.requestCount)

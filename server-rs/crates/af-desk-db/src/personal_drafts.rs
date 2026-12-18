@@ -1,6 +1,6 @@
 use crate::personal_assist::{SignalOutcome, record_on_conn};
 use crate::{DbError, DeskDb};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub mod style;
 
@@ -44,6 +44,27 @@ pub enum DraftCompletion {
     Cancelled,
 }
 
+impl DraftCompletion {
+    fn has_text(&self) -> bool {
+        matches!(self, Self::Success(text) if !text.trim().is_empty())
+    }
+}
+
+pub(crate) fn close_work(conn: &Connection, pending_status: &str) -> Result<(), DbError> {
+    let now = chrono::Utc::now().timestamp_millis();
+    conn.execute(
+        "UPDATE main.personal_styled_drafts SET status='store_failed',generation=NULL WHERE status='pending'",
+        [],
+    )?;
+    conn.execute(EXPIRE, [])?;
+    conn.execute(
+        "UPDATE main.personal_reply_drafts SET status=?1,input_mac=NULL,closed_at_ms=?2 WHERE status='pending'",
+        params![pending_status, now],
+    )?;
+    crate::personal_assist::invalidate_all_open_suggestions_on_conn(conn, now)?;
+    Ok(())
+}
+
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS personal_reply_drafts (
         account_id TEXT NOT NULL,
@@ -68,7 +89,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
     style::schema(conn)
 }
 
-const EXPIRE: &str = "UPDATE personal_reply_drafts SET status='expired', draft=NULL, input_mac=NULL,
+const EXPIRE: &str = "UPDATE main.personal_reply_drafts SET status='expired', draft=NULL, input_mac=NULL,
         created_at_ms=NULL, closed_at_ms=NULL, account_generation=NULL, feature_generation=NULL, grant_generation=NULL
         WHERE status='succeeded'";
 
@@ -144,19 +165,19 @@ impl DeskDb {
         if !self.personal_assist_ready() {
             return Err(store_error());
         }
-        self.storage_transaction(action)
+        let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
+        self.touch_access_time();
+        crate::personal_safety::without_new_examples(&mut conn, action)
     }
 
-    fn storage_transaction<T>(
+    fn released_transaction<T>(
         &self,
         action: impl FnOnce(&mut rusqlite::Transaction<'_>) -> Result<T, DbError>,
     ) -> Result<T, DbError> {
-        let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
-        self.touch_access_time();
-        let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let value = action(&mut tx)?;
-        tx.commit()?;
-        Ok(value)
+        self.draft_transaction(|tx| {
+            crate::personal_safety::require_clear(tx)?;
+            action(tx)
+        })
     }
 
     pub fn reserve_personal_draft(
@@ -180,7 +201,7 @@ impl DeskDb {
         {
             return Err(store_error());
         }
-        self.draft_transaction(|tx| {
+        self.released_transaction(|tx| {
             let stored = tx
                 .query_row(
                     "SELECT request_id,session_id,status,
@@ -310,7 +331,7 @@ impl DeskDb {
         at: i64,
         mut still_current: impl FnMut() -> bool,
     ) -> Result<DraftResult, DbError> {
-        let result = self.draft_transaction(|tx| {
+        let result = self.released_transaction(|tx| {
             let status: Option<String> = tx
                 .query_row(
                     "SELECT status FROM personal_reply_drafts WHERE account_id=?1 AND request_id=?2",
@@ -320,6 +341,9 @@ impl DeskDb {
                 .optional()?;
             match status.as_deref() {
                 Some("pending") => {}
+                Some("succeeded" | "expired") if outcome.has_text() => {
+                    return Err(crate::personal_safety::duplicate_execution());
+                }
                 Some("store_failed") => return Ok(DraftResult::StoreFailed),
                 _ => return Ok(DraftResult::Cancelled),
             }
@@ -356,6 +380,9 @@ impl DeskDb {
             })
         });
         if let Err(error) = result {
+            if crate::personal_safety::is_safety_error(&error) {
+                return Err(error);
+            }
             let cancelled = matches!(error, DbError::Forbidden { .. });
             let status = if cancelled {
                 "cancelled"
@@ -458,7 +485,8 @@ impl DeskDb {
         })
     }
 
-    pub fn delete_personal_draft_account(&self, account: &str) -> Result<(), DbError> {
+    #[cfg(test)]
+    pub(crate) fn delete_personal_draft_account(&self, account: &str) -> Result<(), DbError> {
         self.draft_transaction(|tx| {
             tx.execute(
                 "DELETE FROM personal_style_versions WHERE account_id=?1",
@@ -482,19 +510,13 @@ impl DeskDb {
         self.close_personal_assist_work("store_failed")
     }
 
-    pub(crate) fn disable_personal_assist_work(&self) -> Result<(), DbError> {
+    pub fn disable_personal_assist_work(&self) -> Result<(), DbError> {
         self.close_personal_assist_work("cancelled")
     }
 
     fn close_personal_assist_work(&self, pending_status: &str) -> Result<(), DbError> {
-        let now = chrono::Utc::now().timestamp_millis();
-        self.storage_transaction(|tx| {
-            tx.execute("UPDATE personal_styled_drafts SET status='store_failed',generation=NULL WHERE status='pending'", [])?;
-            tx.execute(EXPIRE, [])?;
-            tx.execute("UPDATE personal_reply_drafts SET status=?1,input_mac=NULL,closed_at_ms=?2 WHERE status='pending'", params![pending_status, now])?;
-            crate::personal_assist::invalidate_all_open_suggestions_on_conn(tx, now)?;
-            Ok(())
-        })
+        let mut conn = self.recovery_conn()?;
+        crate::personal_safety::without_new_examples(&mut conn, |tx| close_work(tx, pending_status))
     }
 }
 

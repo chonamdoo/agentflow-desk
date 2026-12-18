@@ -882,7 +882,8 @@ class GenUiFormSubmissionFlowTest {
             assertTrue(first.approvalId.isNotBlank())
             assertEquals("apr:${first.approvalId}", first.cardId)
 
-            val dupError = runBlocking { repo.submit(liveBotId, liveBlockId, mapOf("target" to "staging")) }.exceptionOrNull()
+            val otherDevice = GenUiRepositoryImpl(hostRepo, api)
+            val dupError = runBlocking { otherDevice.submit(liveBotId, liveBlockId, mapOf("target" to "staging")) }.exceptionOrNull()
             assertTrue(dupError is GenUiAlreadySubmittedException)
             assertEquals("block_already_submitted", (dupError as GenUiAlreadySubmittedException).errorCode)
 

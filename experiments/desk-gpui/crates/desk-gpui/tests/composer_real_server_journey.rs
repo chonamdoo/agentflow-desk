@@ -1630,6 +1630,7 @@ pub fn run() {
             .expect("room DeskClient"),
             room_detail.room.room_send_scope.clone().unwrap_or_default(),
             1,
+            crate::room_outbox::explicit_dir(Some(&fake_host_home)),
         );
 
         let bots_pane = cx.new(|cx| {
@@ -1643,7 +1644,12 @@ pub fn run() {
             pane.set_room_detail(room_detail, cx);
             pane.select_bot_external(bot_id.clone(), cx);
             assert_eq!(pane.usage_id().as_deref(), Some(fixture.bot_usage.session_id.as_str()));
-            pane.apply_usage_result(&fixture.bot_usage.session_id, Some(fixture.bot_usage.clone()), cx);
+            pane.apply_usage_result_for_conversation(
+                &fixture.bot_usage.session_id,
+                None,
+                Some(fixture.bot_usage.clone()),
+                cx,
+            );
             pane
         });
 
@@ -1712,7 +1718,12 @@ pub fn run() {
                 pane.composer.clear();
                 pane.select_room(Some(room_id.clone()), cx);
                 assert_eq!(pane.usage_id().as_deref(), Some(fixture.room_usage.session_id.as_str()));
-                pane.apply_usage_result(&fixture.room_usage.session_id, Some(fixture.room_usage.clone()), cx);
+                pane.apply_usage_result_for_conversation(
+                    &fixture.room_usage.session_id,
+                    None,
+                    Some(fixture.room_usage.clone()),
+                    cx,
+                );
                 let id = &fixture.room_usage.session_id;
                 let fresh = pane.usage_display().expect("room usage before late bot response").usage_summary;
                 let mut late = fixture.bot_usage.clone();
@@ -1720,11 +1731,21 @@ pub fn run() {
                 context.usage_status = "observed".to_owned();
                 context.used_tokens = Some(4321);
                 assert_ne!(crate::thread_pane::build_session_context_display(context).usage_summary, fresh);
-                pane.apply_usage_result(&fixture.bot_usage.session_id, Some(late), cx);
+                pane.apply_usage_result_for_conversation(
+                    &fixture.bot_usage.session_id,
+                    None,
+                    Some(late),
+                    cx,
+                );
                 assert_eq!(pane.usage_display().expect("room usage after late bot response").usage_summary, fresh);
-                pane.apply_usage_result(id, None, cx);
+                pane.apply_usage_result_for_conversation(id, None, None, cx);
                 assert!(pane.usage_display().expect("retained on failure").usage_summary.contains("갱신 실패"));
-                pane.apply_usage_result(id, Some(fixture.room_usage.clone()), cx);
+                pane.apply_usage_result_for_conversation(
+                    id,
+                    None,
+                    Some(fixture.room_usage.clone()),
+                    cx,
+                );
                 assert_eq!(pane.usage_display().expect("recovered").usage_summary, fresh);
                 pane.room_delivery_changed(room_id.clone(), room_session.clone(), Ok(None), None, cx);
             });

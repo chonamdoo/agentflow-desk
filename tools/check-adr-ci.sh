@@ -134,6 +134,7 @@ SERVER_TEST_TARGETS=(
   "agy_ro_failclosed_e2e"
   "agy_review_home_e2e"
   "bot_resume_reseed_e2e"
+  "bot_compaction_source_e2e"
   "bot_write_scope_e2e"
   "af_delegation_and_room_reply_target_e2e"
   "af_delegation_completion_seal"
@@ -170,6 +171,7 @@ SERVER_TEST_TARGETS=(
   "bot_upload_redesign_e2e"
   "starter_issues_e2e"
   "c37_usage_unknown_vs_zero_e2e"
+  "aborted_run_token_usage_e2e"
   "session_role_policy_e2e"
   "provider_contract_n02_e2e"
   "provider_contract_execution_e2e"
@@ -192,6 +194,7 @@ SERVER_TEST_TARGETS=(
   "lsp_manager_ls7_e2e"
   "personal_assist_e2e"
   "personal_assist_release_e2e"
+  "bot_delete_resend_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -219,6 +222,10 @@ SERVER_LIB_TEST_FILTERS=(
   "classify_cli_turn_error_auth_fixtures"
   "parses_logged_out_claude_2_1_345"
   "routes_personal_assist::tests::"
+  "worktree_identity"
+  "worktree_retirement"
+  "worktree_removal"
+  "retire_by_identity"
 )
 
 G1_SERVER_PKGS=(

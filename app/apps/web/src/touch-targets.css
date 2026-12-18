@@ -21,6 +21,26 @@
       min-height: var(--sz-control-lg);
       min-width: var(--sz-control-lg);
     }
+
+    .message-shortcuts button {
+      min-height: var(--sz-control-lg);
+    }
+  }
+}
+
+@layer utilities {
+  @media (pointer: coarse) {
+    .message-tools button[data-composer-picker="context"] {
+      min-width: var(--sz-control-lg);
+      min-height: var(--sz-control-lg);
+    }
+
+    .button-field,
+    .set-list .set-rows > button,
+    .set-exit,
+    .set-footer .set-row {
+      min-height: var(--sz-control-lg);
+    }
   }
 }
 

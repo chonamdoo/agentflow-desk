@@ -1,6 +1,8 @@
 import Foundation
 
 public struct ComposerModel: Decodable, Hashable, Sendable {
+    public static let defaultModelId = "default"
+
     public let accountId: String
     public let provider: String
     public let providerLabel: String?
@@ -10,6 +12,7 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
     public let defaultEffort: String?
     public let effort: String?
     public let clearEffort: Bool
+    public let isDefaultReset: Bool
 
     private enum CodingKeys: String, CodingKey {
         case accountId
@@ -31,7 +34,8 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         efforts: [String] = [],
         defaultEffort: String? = nil,
         effort: String? = nil,
-        clearEffort: Bool = false
+        clearEffort: Bool = false,
+        isDefaultReset: Bool = false
     ) {
         self.accountId = accountId
         self.provider = provider
@@ -42,6 +46,7 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         self.defaultEffort = defaultEffort
         self.effort = effort
         self.clearEffort = clearEffort
+        self.isDefaultReset = isDefaultReset
     }
 
     public init(from decoder: Decoder) throws {
@@ -55,9 +60,32 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
         defaultEffort = try container.decodeIfPresent(String.self, forKey: .defaultEffort)
         effort = try container.decodeIfPresent(String.self, forKey: .effort)
         clearEffort = false
+        isDefaultReset = false
+    }
+
+    public static func isDefaultModelName(_ raw: String?) -> Bool {
+        raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == defaultModelId
+    }
+
+    public static func defaultReset(provider: String) -> ComposerModel? {
+        let trimmed = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return ComposerModel(
+            accountId: "",
+            provider: trimmed,
+            model: defaultModelId,
+            label: "기본 모델",
+            providerLabel: nil,
+            efforts: [],
+            defaultEffort: nil,
+            effort: nil,
+            clearEffort: false,
+            isDefaultReset: true
+        )
     }
 
     public func withEffort(_ selectedEffort: String?) -> ComposerModel {
+        guard !isDefaultReset else { return self }
         let normalized = selectedEffort?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -76,7 +104,8 @@ public struct ComposerModel: Decodable, Hashable, Sendable {
     }
 
     public func preservingDefaultEffortState() -> ComposerModel {
-        ComposerModel(
+        guard !isDefaultReset else { return self }
+        return ComposerModel(
             accountId: accountId,
             provider: provider,
             model: model,
@@ -116,9 +145,15 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
     public let thresholdPercent: Int?
     public let thresholdTokens: Int?
     public let wouldTrigger: Bool?
+    public let recentMessagesWindow: Int?
+    public let scope: String?
+    public let conversationId: String?
     public let autoCompactCount: Int
     public let manualCompactCount: Int
     public let totalCompactCount: Int
+    public let deskCompactCount: Int
+    public let providerCompactCount: Int
+    public let countStatus: String?
 
     public init(
         owner: String = "provider",
@@ -127,9 +162,15 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         thresholdPercent: Int? = nil,
         thresholdTokens: Int? = nil,
         wouldTrigger: Bool? = nil,
+        recentMessagesWindow: Int? = nil,
+        scope: String? = nil,
+        conversationId: String? = nil,
         autoCompactCount: Int = 0,
         manualCompactCount: Int = 0,
-        totalCompactCount: Int = 0
+        totalCompactCount: Int = 0,
+        deskCompactCount: Int = 0,
+        providerCompactCount: Int = 0,
+        countStatus: String? = nil
     ) {
         self.owner = owner
         self.source = source
@@ -137,9 +178,15 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         self.thresholdPercent = thresholdPercent
         self.thresholdTokens = thresholdTokens
         self.wouldTrigger = wouldTrigger
+        self.recentMessagesWindow = recentMessagesWindow
+        self.scope = scope
+        self.conversationId = conversationId
         self.autoCompactCount = autoCompactCount
         self.manualCompactCount = manualCompactCount
         self.totalCompactCount = totalCompactCount
+        self.deskCompactCount = deskCompactCount
+        self.providerCompactCount = providerCompactCount
+        self.countStatus = countStatus
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -149,9 +196,15 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         case thresholdPercent
         case thresholdTokens
         case wouldTrigger
+        case recentMessagesWindow
+        case scope
+        case conversationId
         case autoCompactCount
         case manualCompactCount
         case totalCompactCount
+        case deskCompactCount
+        case providerCompactCount
+        case countStatus
     }
 
     public init(from decoder: Decoder) throws {
@@ -162,10 +215,16 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         self.thresholdPercent = try container.decodeIfPresent(Int.self, forKey: .thresholdPercent)
         self.thresholdTokens = try container.decodeIfPresent(Int.self, forKey: .thresholdTokens)
         self.wouldTrigger = try container.decodeIfPresent(Bool.self, forKey: .wouldTrigger)
+        self.recentMessagesWindow = try container.decodeIfPresent(Int.self, forKey: .recentMessagesWindow)
+        self.scope = try container.decodeIfPresent(String.self, forKey: .scope)
+        self.conversationId = try container.decodeIfPresent(String.self, forKey: .conversationId)
         self.autoCompactCount = try container.decodeIfPresent(Int.self, forKey: .autoCompactCount) ?? 0
         self.manualCompactCount = try container.decodeIfPresent(Int.self, forKey: .manualCompactCount) ?? 0
         self.totalCompactCount = try container.decodeIfPresent(Int.self, forKey: .totalCompactCount)
             ?? (self.autoCompactCount + self.manualCompactCount)
+        self.deskCompactCount = try container.decodeIfPresent(Int.self, forKey: .deskCompactCount) ?? 0
+        self.providerCompactCount = try container.decodeIfPresent(Int.self, forKey: .providerCompactCount) ?? 0
+        self.countStatus = try container.decodeIfPresent(String.self, forKey: .countStatus)
     }
 
     public var hasSessionOverride: Bool {
@@ -182,6 +241,10 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
             return "전역 설정 상속"
         case "provider_default":
             return "제공자 기본 위임"
+        case "desk_bot_window":
+            return "Desk 직접 요약 (최근 \(recentMessagesWindow ?? 20)개)"
+        case "desk_bot_threshold":
+            return "Desk 봇 문맥 임계값"
         default:
             return source
         }
@@ -191,8 +254,10 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         switch owner.lowercased() {
         case "session":
             return "이 세션"
-        case "user", "global", "desk":
+        case "user", "global":
             return "전역 사용자 설정"
+        case "desk":
+            return "Desk 직접 관리"
         case "provider":
             return "제공자 기본 정책"
         default:
