@@ -188,13 +188,13 @@ describe("G-54: Home and StartComposer slash commands & skills", () => {
 
     try {
       renderWithClient(<StartComposer kind="pm" projectId="p-storefront" />, client);
-      const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+      const box = (await screen.findByRole("textbox", { name: "Message" })) as HTMLTextAreaElement;
 
       fireEvent.change(box, { target: { value: "@src", selectionStart: 4 } });
       fireEvent.select(box, { target: { selectionStart: 4 } });
 
       const listbox = await screen.findByRole("listbox", { name: "Files" });
-      await within(listbox).findByRole("option", { name: "src/app.ts, file" });
+      const fileOption = await within(listbox).findByRole("option", { name: "src/app.ts, file" });
       await within(listbox).findByRole("option", { name: "src, folder" });
       expect(fetchSpy).toHaveBeenCalledWith(
         "http://127.0.0.1/api/projects/p-storefront/files",
@@ -202,6 +202,82 @@ describe("G-54: Home and StartComposer slash commands & skills", () => {
       );
 
       fireEvent.keyDown(box, { key: "ArrowDown" });
+      await waitFor(() => {
+        expect(fileOption.getAttribute("aria-selected")).toBe("true");
+      });
+      fireEvent.keyDown(box, { key: "Enter" });
+      await waitFor(() => {
+        expect(getDraft(useComposerStore.getState(), "role:pm:p-storefront").text).toBe(
+          "@src/app.ts ",
+        );
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("keeps @ file mention selection intact when snapshot hydrates provider mid-interaction", async () => {
+    const baseClient = createMockClient();
+    const initialSnapshot = await baseClient.getSnapshot();
+    let resolveSnapshot: (value: typeof initialSnapshot) => void = () => {};
+    const snapshotPromise = new Promise<typeof initialSnapshot>((resolve) => {
+      resolveSnapshot = resolve;
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : "";
+      if (url.endsWith("/api/projects/p-storefront/files")) {
+        return new Response(
+          JSON.stringify({
+            root: "/repo/storefront",
+            entries: [
+              { path: "src", kind: "directory", size: 0 },
+              { path: "src/app.ts", kind: "file", sizeBytes: 42 },
+            ],
+            truncated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: { code: "not_found", message: url } }), {
+        status: 404,
+        headers: { "content-type": "application/json" },
+      });
+    });
+    const httpClient = createHttpClient("http://127.0.0.1");
+    const client: CodeDenClient = {
+      ...baseClient,
+      getSnapshot: () => snapshotPromise,
+      searchProjectMentions: httpClient.searchProjectMentions,
+    };
+
+    try {
+      renderWithClient(<StartComposer kind="pm" projectId="p-storefront" focusedStart />, client, {
+        withRouter: true,
+      });
+      const box = (await screen.findByRole("textbox", { name: "Message" })) as HTMLTextAreaElement;
+
+      fireEvent.change(box, { target: { value: "@src", selectionStart: 4 } });
+      fireEvent.select(box, { target: { selectionStart: 4 } });
+
+      const listbox = await screen.findByRole("listbox", { name: "Files" });
+      const fileOption = await within(listbox).findByRole("option", { name: "src/app.ts, file" });
+
+      fireEvent.keyDown(box, { key: "ArrowDown" });
+      await waitFor(() => {
+        expect(fileOption.getAttribute("aria-selected")).toBe("true");
+      });
+
+      await act(async () => {
+        resolveSnapshot(initialSnapshot);
+        await snapshotPromise;
+      });
+
+      const hydratedProviderLink = await screen.findByRole("link", { name: /Claude|Codex|Auto/ });
+      expect(hydratedProviderLink).toBeTruthy();
+
+      const liveListbox = screen.getByRole("listbox", { name: "Files" });
+      const liveOption = within(liveListbox).getByRole("option", { name: "src/app.ts, file" });
+      expect(liveOption.getAttribute("aria-selected")).toBe("true");
       fireEvent.keyDown(box, { key: "Enter" });
       await waitFor(() => {
         expect(getDraft(useComposerStore.getState(), "role:pm:p-storefront").text).toBe(

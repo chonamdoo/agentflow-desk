@@ -55,97 +55,97 @@ interface ReproControllerData {
 
 const DISABLED_REPRO_UNAVAILABLE_TEXT = "현재 온콜 자동 재현 기능이 비활성화되어 있습니다.";
 
-function HealthStudioWithRepro({ initialTab }: { readonly initialTab: HealthStudioTab }) {
+export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProps) {
+  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const reproAvailable = isCapabilityAvailable(capabilities, "oncall.repro");
   const queryClient = useQueryClient();
   const [reproCreateError, setReproCreateError] = useState<string | null>(null);
   const [reproDecisionError, setReproDecisionError] = useState<string | null>(null);
   const [submittingPlan, setSubmittingPlan] = useState(false);
   const [decidingPlanId, setDecidingPlanId] = useState<string | null>(null);
+  const [prevReproAvailable, setPrevReproAvailable] = useState(reproAvailable);
+  if (prevReproAvailable !== reproAvailable) {
+    setPrevReproAvailable(reproAvailable);
+    setReproCreateError(null);
+    setReproDecisionError(null);
+  }
 
   const reproQuery = useQuery({
     queryKey: REPRO_RUNS_KEY,
     queryFn: () => fetchOncallReproRuns(),
+    enabled: reproAvailable,
     retry: false,
   });
+  const { refetch: refetchRepro } = reproQuery;
 
-  const handleRefresh = async () => {
+  const handleRefresh = useCallback(async () => {
+    if (!reproAvailable) return;
     setReproCreateError(null);
     setReproDecisionError(null);
-    await reproQuery.refetch();
-  };
+    await refetchRepro();
+  }, [refetchRepro, reproAvailable]);
 
-  const handleCreatePlan = async (input: CreateReproPlanInput): Promise<OncallReproPlan | null> => {
-    setSubmittingPlan(true);
-    setReproCreateError(null);
-    try {
-      const created = await createOncallReproPlan(input);
-      await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
-      return created;
-    } catch (err) {
-      setReproCreateError(errorMessage(err));
-      return null;
-    } finally {
-      setSubmittingPlan(false);
-    }
-  };
+  const handleCreatePlan = useCallback(
+    async (input: CreateReproPlanInput): Promise<OncallReproPlan | null> => {
+      if (!reproAvailable) return null;
+      setSubmittingPlan(true);
+      setReproCreateError(null);
+      try {
+        const created = await createOncallReproPlan(input);
+        await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
+        return created;
+      } catch (err) {
+        setReproCreateError(errorMessage(err));
+        return null;
+      } finally {
+        setSubmittingPlan(false);
+      }
+    },
+    [queryClient, reproAvailable],
+  );
 
-  const handleDecidePlan = async (
-    planId: string,
-    decision: "approve" | "reject",
-    reason?: string,
-  ): Promise<boolean> => {
-    setDecidingPlanId(planId);
-    setReproDecisionError(null);
-    try {
-      await decideOncallReproRun(planId, decision, reason);
-      await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
-      return true;
-    } catch (err) {
-      setReproDecisionError(errorMessage(err));
-      return false;
-    } finally {
-      setDecidingPlanId(null);
-    }
-  };
+  const handleDecidePlan = useCallback(
+    async (planId: string, decision: "approve" | "reject", reason?: string): Promise<boolean> => {
+      if (!reproAvailable) return false;
+      setDecidingPlanId(planId);
+      setReproDecisionError(null);
+      try {
+        await decideOncallReproRun(planId, decision, reason);
+        await queryClient.invalidateQueries({ queryKey: REPRO_RUNS_KEY });
+        return true;
+      } catch (err) {
+        setReproDecisionError(errorMessage(err));
+        return false;
+      } finally {
+        setDecidingPlanId(null);
+      }
+    },
+    [queryClient, reproAvailable],
+  );
 
   return (
     <HealthStudioPageView
       initialTab={initialTab}
-      repro={{
-        runs: reproQuery.data ?? null,
-        loading: reproQuery.isPending,
-        fetching: reproQuery.isFetching,
-        createError: reproCreateError,
-        loadError: errorMessage(reproQuery.error),
-        decisionError: reproDecisionError,
-        submitting: submittingPlan,
-        decidingPlanId,
-      }}
-      reproUnavailableReason={null}
+      repro={
+        reproAvailable
+          ? {
+              runs: reproQuery.data ?? null,
+              loading: reproQuery.isPending,
+              fetching: reproQuery.isFetching,
+              createError: reproCreateError,
+              loadError: errorMessage(reproQuery.error),
+              decisionError: reproDecisionError,
+              submitting: submittingPlan,
+              decidingPlanId,
+            }
+          : null
+      }
+      reproUnavailableReason={
+        reproAvailable || !capabilities ? null : DISABLED_REPRO_UNAVAILABLE_TEXT
+      }
       onRefreshRepro={handleRefresh}
       onCreateReproPlan={handleCreatePlan}
       onDecideReproPlan={handleDecidePlan}
-    />
-  );
-}
-
-const noopRefreshRepro = async () => {};
-const noopCreateReproPlan = async () => null;
-const noopDecideReproPlan = async () => false;
-
-export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProps) {
-  const capabilities = useSnapshotData((s) => s.capabilities, undefined);
-  const reproAvailable = isCapabilityAvailable(capabilities, "oncall.repro");
-  return reproAvailable ? (
-    <HealthStudioWithRepro initialTab={initialTab} />
-  ) : (
-    <HealthStudioPageView
-      initialTab={initialTab}
-      repro={null}
-      reproUnavailableReason={capabilities ? DISABLED_REPRO_UNAVAILABLE_TEXT : null}
-      onRefreshRepro={noopRefreshRepro}
-      onCreateReproPlan={noopCreateReproPlan}
-      onDecideReproPlan={noopDecideReproPlan}
     />
   );
 }
