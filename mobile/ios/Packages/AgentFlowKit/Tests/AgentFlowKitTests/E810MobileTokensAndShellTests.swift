@@ -98,6 +98,75 @@ final class E810MobileTokensAndShellTests: XCTestCase {
     }
 
     #if os(macOS)
+    private struct PixelRow {
+        let bytes: [UInt8]
+
+        func extent(of color: Color) -> ClosedRange<Int>? {
+            let resolved = color.resolve(in: EnvironmentValues())
+            let target = [resolved.red, resolved.green, resolved.blue].map { Int((Double($0) * 255).rounded()) }
+            let matches = (0..<(bytes.count / 4)).filter { x in
+                (0..<3).allSatisfy { abs(Int(bytes[x * 4 + $0]) - target[$0]) <= 1 }
+            }
+            guard let first = matches.first, let last = matches.last else { return nil }
+            return first...last
+        }
+    }
+
+    private func pixelRow(_ image: CGImage, y: Int) throws -> PixelRow {
+        let bytesPerRow = image.width * 4
+        var bytes = [UInt8](repeating: 0, count: bytesPerRow * image.height)
+        let colorSpace = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        try bytes.withUnsafeMutableBytes { buffer in
+            let context = try XCTUnwrap(CGContext(
+                data: buffer.baseAddress,
+                width: image.width,
+                height: image.height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        }
+        return PixelRow(bytes: Array(bytes[(y * bytesPerRow)..<((y + 1) * bytesPerRow)]))
+    }
+
+    @MainActor
+    func testPhoneTabsShareTabBarWidthAtCompactAndRegularWidths() throws {
+        let tabs = AgentFlowTabLayout.phone.destinations
+        XCTAssertEqual(tabs, [.home, .confirmations, .projects])
+        let scale: CGFloat = 2
+        let leading = AgentFlowLayout.tabBarHorizontalMargin + AgentFlowLayout.tabBarInset
+        let gap = AgentFlowLayout.tabBarItemGap
+        let centerY = AgentFlowLayout.tabBarTopPadding + AgentFlowLayout.tabBarInset + AgentFlowLayout.tabBarItemHeight / 2
+
+        for scheme in [ColorScheme.dark, .light] {
+            let selectedFill = AgentFlowPalette.resolved(for: scheme).tileBg
+            for width in [CGFloat(320), 360, 390] {
+                let itemWidth = (width - 2 * leading - CGFloat(tabs.count - 1) * gap) / CGFloat(tabs.count)
+                XCTAssertGreaterThanOrEqual(itemWidth, 44)
+                for (index, tab) in tabs.enumerated() {
+                    let name = "\(tab.rawValue) \(scheme) \(width)"
+                    let renderer = ImageRenderer(
+                        content: AgentFlowTabBar(selection: tab, confirmationsBadgeCount: 120) { _ in }
+                            .frame(width: width)
+                            .environment(\.colorScheme, scheme)
+                    )
+                    renderer.scale = scale
+                    let image = try XCTUnwrap(renderer.cgImage, name)
+                    XCTAssertEqual(CGFloat(image.width), width * scale, accuracy: 1, name)
+
+                    let row = try pixelRow(image, y: Int(centerY * scale))
+                    let extent = try XCTUnwrap(row.extent(of: selectedFill), name)
+                    let expectedLeft = leading + CGFloat(index) * (itemWidth + gap) + AgentFlowBorder.hairline
+                    let expectedRight = expectedLeft + itemWidth - 2 * AgentFlowBorder.hairline
+                    XCTAssertEqual(CGFloat(extent.lowerBound) / scale, expectedLeft, accuracy: 1.5, name)
+                    XCTAssertEqual(CGFloat(extent.upperBound + 1) / scale, expectedRight, accuracy: 1.5, name)
+                }
+            }
+        }
+    }
+
     @MainActor
     func testCommonShellComponentsMeasureAgainstE810MobileDimensions() {
         XCTAssertEqual(UserFacingCopy.conversationsTitle, "대화")
