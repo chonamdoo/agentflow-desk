@@ -153,7 +153,14 @@ for (const surface of ["wide", "touch"] as const) {
           await page.goto(server.launchUrl);
           await openNew();
           await expect(panel.getByTestId(`recall-memory-${memoryId}`)).toContainText(instruction);
-          await delivered(await send("chat after approval and restart"), 1, 1);
+          const firstRemembered = await send("chat after approval and restart");
+          await delivered(firstRemembered, 1, 1);
+
+          await openNew();
+          await expect(panel.getByTestId(`recall-memory-${memoryId}`)).toContainText(instruction);
+          const secondRemembered = await send("second new chat before revocation");
+          expect(secondRemembered).not.toBe(firstRemembered);
+          await delivered(secondRemembered, 1, 1);
 
           await page.goto(`${server.url}/settings/memory`);
           const row = page.getByTestId(`recall-settings-memory-${memoryId}`);
