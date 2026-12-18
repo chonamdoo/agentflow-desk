@@ -248,6 +248,8 @@ fn spawn_guarded_server(
     .arg(root.join("data"))
     .arg("--migrations-dir")
     .arg(migrations_dir)
+    .env_clear()
+    .env("PATH", root.join("bin"))
     .env("HOME", root.join("home"))
     .env("AFDESK_HOME", root.join("afdesk-home"))
     .env("AFDESK_DATA_DIR", root.join("data"))
@@ -462,6 +464,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
             .start_session_with_input(
                 &StartSessionRequest {
                     provider: Some("claude".to_string()),
+                    project_id: Some(last_id.clone()),
                     purpose: Some("Search E2E".to_string()),
                     title: Some("G21 Search Session".to_string()),
                     create_worktree: Some(false),
@@ -936,6 +939,35 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         &serde_json::json!({}),
     );
 
+    std::fs::write(
+        root.join("data/settings.json"),
+        serde_json::json!({"sessions":{"conversationQuote":true,"approvedRecall":true}})
+            .to_string(),
+    )
+    .map_err(|_| "could not opt into approved recall")?;
+    let memory_id = rt
+        .block_on(async {
+            let result = client
+                .search_owner_transcripts(&ServerTranscriptSearchQuery::new("G21-E2E-MATCH"))
+                .await?;
+            let hit = result
+                .hits
+                .iter()
+                .find(|h| h.message.session_id == session_id)
+                .ok_or_else(|| desk_protocol::DeskError::Protocol("source missing".into()))?;
+            let source = client
+                .owner_source(&session_id, &hit.message.item_id)
+                .await?;
+            let approved = client.approve_recall_memory(&source.quote_ref()?).await?;
+            if approved.duplicate || approved.memory.project_id.as_deref() != Some(last_id.as_str())
+            {
+                return Err(desk_protocol::DeskError::Protocol(
+                    "expected a new project memory".into(),
+                ));
+            }
+            Ok::<_, desk_protocol::DeskError>(approved.memory.memory_id)
+        })
+        .map_err(|e| format!("approve owner message: {e}"))?;
     let pair_issued = super::composer_real_server_journey::http_post_json(
         &base_url,
         token,
@@ -1060,6 +1092,58 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         bound_port,
         "0.1.0-g21-e2e-restart",
     )?;
+    let plan = |excluded: &[String]| {
+        rt.block_on(client.recall_memories(Some(&last_id), excluded))
+            .map_err(|e| format!("recall after restart: {e}"))?
+            .next_session
+            .ok_or("missing next session plan".to_string())
+    };
+    let restored = plan(&[])?;
+    if restored.memory_ids != [memory_id.clone()] || restored.total_bytes == 0 {
+        return Err("approved memory missing after restart".into());
+    }
+    let excluded = plan(std::slice::from_ref(&memory_id))?;
+    if !excluded.memory_ids.is_empty()
+        || excluded.total_bytes != 0
+        || plan(&[])?.memory_ids != [memory_id.clone()]
+    {
+        return Err("one-shot exclusion changed persistent memory".into());
+    }
+    let post = super::composer_real_server_journey::http_post_json;
+    let issued_phone = post(
+        &base_url,
+        token,
+        "/api/network/mobile-pair",
+        &serde_json::json!({"allowLoopback":true,"scope":"mobile:standard","projectIds":[last_id]}),
+    );
+    let phone = post(
+        &base_url,
+        "",
+        "/api/auth/pair/exchange",
+        &serde_json::json!({"code":issued_phone["code"].as_str().ok_or("pairing unavailable")?,"deviceName":"CR4 synthetic phone"}),
+    );
+    if phone["scope"] != "mobile:standard" {
+        return Err("unexpected paired scope".into());
+    }
+    let scoped = phone["sessionToken"]
+        .as_str()
+        .filter(|v| !v.is_empty() && *v != token)
+        .ok_or("missing second device")?;
+    let remote = DeskClient::new(DeskConfig::new(&base_url, scoped).map_err(|_| "phone config")?)
+        .map_err(|_| "phone client")?;
+    let first = rt
+        .block_on(remote.revoke_recall_memory(&memory_id))
+        .map_err(|e| format!("paired revoke: {e}"))?;
+    if first.already_revoked {
+        return Err("paired device did not perform the revocation".into());
+    }
+    let revoked = plan(&[])?;
+    if !revoked.memory_ids.is_empty() || revoked.total_bytes != 0 {
+        return Err("revocation left memory in the next session".into());
+    }
+    println!(
+        "CR4 approved=1 restarted=1 excluded_bytes=0 restored=1 remote_revoked=1 next_bytes=0"
+    );
     let _ = e2e_win.update(cx, |_, window, cx| {
         modal.update(cx, |m, cx| {
             m.on_transport_reconnected(true, cx);
