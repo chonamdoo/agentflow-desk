@@ -2,7 +2,7 @@ use std::marker::PhantomData;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use af_desk_db::personal_assist::validate_opaque_id;
-use af_desk_db::personal_safety::PersonalViolation;
+use af_desk_db::personal_safety::{PersonalViolation, observed_violation};
 use af_desk_db::{DbError, DeskDb};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{MapAccess, Visitor};
@@ -125,9 +125,17 @@ struct Latch {
     closed: bool,
     cleanup_due: bool,
     unsaved: Vec<PersonalViolation>,
+    reported: Vec<PersonalViolation>,
 }
 
 impl Latch {
+    fn observe(&mut self, error: &DbError) -> bool {
+        let fresh = observed_violation(error).filter(|kind| !self.reported.contains(kind));
+        self.reported.extend(fresh);
+        self.unsaved.extend(fresh);
+        fresh.is_some()
+    }
+
     fn close(&mut self) {
         if !self.closed {
             self.closed = true;
@@ -204,17 +212,31 @@ impl ReleaseGate {
     pub(crate) fn trip(&self, violation: Option<PersonalViolation>) {
         let mut latch = self.latch();
         latch.close();
+        latch.reported.extend(violation);
         latch.unsaved.extend(violation);
     }
 
     pub(crate) fn settle(&self, db: &DeskDb) {
-        let (unsaved, cleanup) = {
-            let mut latch = self.latch();
-            (
-                std::mem::take(&mut latch.unsaved),
-                std::mem::take(&mut latch.cleanup_due),
-            )
-        };
+        self.save_stops(db);
+        let cleanup = std::mem::take(&mut self.latch().cleanup_due);
+        if !cleanup {
+            return;
+        }
+        let deployment = self.deployment.as_deref().unwrap_or_default();
+        if let Err(error) = db.cleanup_personal_safety_work(deployment, &self.session) {
+            let observed = {
+                let mut latch = self.latch();
+                latch.cleanup_due = true;
+                latch.observe(&error)
+            };
+            if observed {
+                self.save_stops(db);
+            }
+        }
+    }
+
+    fn save_stops(&self, db: &DeskDb) {
+        let unsaved = std::mem::take(&mut self.latch().unsaved);
         let failed: Vec<_> = unsaved
             .into_iter()
             .filter(|kind| {
@@ -223,15 +245,16 @@ impl ReleaseGate {
                 })
             })
             .collect();
-        let cleanup_failed = cleanup && db.disable_personal_assist_work().is_err();
-        let mut latch = self.latch();
-        latch.unsaved.extend(failed);
-        latch.cleanup_due |= cleanup_failed;
+        self.latch().unsaved.extend(failed);
     }
 
     pub(crate) fn begin_shutdown(&self) -> bool {
-        let clean = self.open_latch().is_ok_and(|latch| latch.armed);
-        self.trip(None);
+        let (mut latch, intact) = match self.latch.lock() {
+            Ok(latch) => (latch, true),
+            Err(poisoned) => (poisoned.into_inner(), false),
+        };
+        let clean = intact && latch.armed && !latch.closed;
+        latch.close();
         clean
     }
 
@@ -239,11 +262,17 @@ impl ReleaseGate {
         let Some(deployment) = self.deployment.as_deref() else {
             return;
         };
-        if clean && db.disarm_personal_safety(deployment, &self.session).is_ok() {
-            self.latch().cleanup_due = false;
-        } else {
-            self.settle(db);
+        if clean {
+            let disarmed = db.disarm_personal_safety(deployment, &self.session);
+            let mut latch = self.latch();
+            match disarmed {
+                Ok(()) => latch.cleanup_due = false,
+                Err(error) => {
+                    latch.observe(&error);
+                }
+            }
         }
+        self.settle(db);
     }
 }
 

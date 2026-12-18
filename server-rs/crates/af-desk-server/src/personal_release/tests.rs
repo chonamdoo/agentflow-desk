@@ -1,4 +1,5 @@
 use super::*;
+use af_desk_db::personal_drafts::{DraftCompletion, DraftJob, DraftResult, DraftScope};
 use serde_json::{Value, json};
 
 pub(crate) fn synthetic_manifest(deployment: &str) -> Value {
@@ -166,6 +167,216 @@ fn shut_down(gate: &ReleaseGate, db: &DeskDb) {
 
 const FAIL_STOP: &str = "CREATE TRIGGER fail_stop BEFORE INSERT ON personal_assist_safety_stops
      BEGIN SELECT RAISE(ABORT, 'stop save'); END;";
+
+const LEAK_ON_CLEANUP: &str = "CREATE TRIGGER leak AFTER UPDATE OF status ON personal_reply_drafts
+     WHEN NEW.status IN ('expired', 'cancelled') BEGIN
+         INSERT INTO personal_assist_style_examples VALUES ('leak', 'other', '본문', 1);
+     END;";
+
+fn sql(db: &DeskDb, batch: &str) {
+    db.with_conn(|conn| Ok(conn.execute_batch(batch)?)).unwrap();
+}
+
+fn begin_draft(db: &DeskDb, key: &str) -> DraftJob {
+    let scope = DraftScope {
+        account_id: "a".into(),
+        session_id: "web".into(),
+        grant_generation: "grant".into(),
+        account_generation: "owner".into(),
+        feature_generation: "enabled".into(),
+    };
+    match db
+        .reserve_personal_draft(&scope, key, Some("hash"), 200_000, |_| false)
+        .unwrap()
+    {
+        DraftResult::Start(job) => job,
+        _ => panic!("did not reserve"),
+    }
+}
+
+fn finish_draft(db: &DeskDb, job: &DraftJob) {
+    let done = DraftCompletion::Success("초안".into());
+    assert!(matches!(
+        db.finish_personal_draft(job, done, 200_000, || true)
+            .unwrap(),
+        DraftResult::Success { .. }
+    ));
+}
+
+fn open_work(db: &DeskDb) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT count(*) FROM personal_reply_drafts WHERE status IN ('pending', 'succeeded')",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
+fn owns_marker(gate: &ReleaseGate, db: &DeskDb) -> bool {
+    db.owns_personal_safety_marker(gate.deployment.as_deref().unwrap(), &gate.session)
+        .unwrap()
+}
+
+fn counts(db: &DeskDb) -> Vec<(String, i64)> {
+    db.personal_safety_stops()
+        .unwrap()
+        .into_iter()
+        .map(|stop| (stop.kind, stop.occurrences))
+        .collect()
+}
+
+#[test]
+fn unrequested_save_during_shutdown_is_counted_once_and_keeps_the_marker() {
+    for pending in [false, true] {
+        for save_fails in [false, true] {
+            let db = test_db();
+            let first = gate("deploy-a");
+            first.check(&db).unwrap();
+            let job = begin_draft(&db, "key");
+            if !pending {
+                finish_draft(&db, &job);
+            }
+            sql(&db, LEAK_ON_CLEANUP);
+            if save_fails {
+                sql(&db, FAIL_STOP);
+            }
+            shut_down(&first, &db);
+            assert!(owns_marker(&first, &db));
+            if save_fails {
+                assert!(counts(&db).is_empty());
+                sql(&db, "DROP TRIGGER fail_stop;");
+            }
+            for _ in 0..3 {
+                first.settle(&db);
+                shut_down(&first, &db);
+            }
+            let once = [("unrequested_save".to_owned(), 1)];
+            assert_eq!(counts(&db), once);
+            assert_eq!(open_work(&db), 1);
+            assert!(db.list_personal_style_examples("other").unwrap().is_empty());
+            sql(&db, "DROP TRIGGER leak;");
+            first.settle(&db);
+            assert_eq!(open_work(&db), 0);
+            assert_eq!(counts(&db), once);
+            assert!(owns_marker(&first, &db));
+            assert!(gate("deploy-a").check(&db).is_err());
+        }
+    }
+}
+
+#[test]
+fn unrequested_save_while_settling_a_stop_is_one_incident_per_kind() {
+    for (violation, expected) in [
+        (
+            PersonalViolation::DuplicateExecution,
+            vec![
+                ("duplicate_execution".to_owned(), 1),
+                ("unrequested_save".to_owned(), 1),
+            ],
+        ),
+        (
+            PersonalViolation::UnrequestedSave,
+            vec![("unrequested_save".to_owned(), 1)],
+        ),
+    ] {
+        let db = test_db();
+        let first = gate("deploy-a");
+        first.check(&db).unwrap();
+        finish_draft(&db, &begin_draft(&db, "key"));
+        sql(&db, LEAK_ON_CLEANUP);
+        stop(&first, &db, violation);
+        assert_eq!(counts(&db), expected);
+        first.settle(&db);
+        shut_down(&first, &db);
+        assert_eq!(counts(&db), expected);
+        assert!(owns_marker(&first, &db));
+    }
+}
+
+#[test]
+fn cleanup_failure_without_a_violation_is_retried_but_not_counted() {
+    let db = test_db();
+    let first = gate("deploy-a");
+    first.check(&db).unwrap();
+    finish_draft(&db, &begin_draft(&db, "key"));
+    sql(
+        &db,
+        "CREATE TRIGGER fail_cleanup BEFORE UPDATE ON personal_reply_drafts
+         BEGIN SELECT RAISE(ABORT, 'cleanup'); END;",
+    );
+    shut_down(&first, &db);
+    assert_eq!(open_work(&db), 1);
+    sql(&db, "DROP TRIGGER fail_cleanup;");
+    first.settle(&db);
+    assert_eq!(open_work(&db), 0);
+    assert!(counts(&db).is_empty());
+    assert!(owns_marker(&first, &db));
+}
+
+#[test]
+fn other_gates_sharing_the_database_never_touch_the_owners_work() {
+    let dir = std::env::temp_dir().join(format!("af-release-{}", uuid::Uuid::new_v4()));
+    let open = || {
+        DeskDb::open(
+            &dir.join("agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .unwrap()
+    };
+    let db = open();
+    let shared = open();
+    let owner = gate("deploy-a");
+    owner.check(&db).unwrap();
+    finish_draft(&db, &begin_draft(&db, "saved"));
+    let job = begin_draft(&db, "running");
+    sql(&db, LEAK_ON_CLEANUP);
+    for other in [gate("deploy-a"), gate("deploy-b"), ReleaseGate::default()] {
+        assert!(other.check(&shared).is_err());
+        other.settle(&shared);
+        shut_down(&other, &shared);
+        other.finish_shutdown(&shared, true);
+        assert_eq!(open_work(&db), 2);
+        assert!(owns_marker(&owner, &db));
+        assert!(counts(&db).is_empty());
+        owner.check(&db).unwrap();
+    }
+    sql(&db, "DROP TRIGGER leak;");
+    finish_draft(&db, &job);
+    shut_down(&owner, &db);
+    assert_eq!(open_work(&db), 0);
+    gate("deploy-b").check(&shared).unwrap();
+    drop((db, shared));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn only_one_concurrent_shutdown_is_clean() {
+    for _ in 0..20 {
+        let db = test_db();
+        let gate = gate("deploy-a");
+        gate.check(&db).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let clean = std::thread::scope(|scope| {
+            let closing: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        gate.begin_shutdown()
+                    })
+                })
+                .collect();
+            closing
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .filter(|clean| *clean)
+                .count()
+        });
+        assert_eq!(clean, 1);
+        assert!(!gate.is_open());
+    }
+}
 
 #[test]
 fn only_a_clean_shutdown_lets_the_next_process_open() {

@@ -1,15 +1,54 @@
-use std::collections::HashSet;
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, MutexGuard, PoisonError};
 
 use crate::personal_assist::validate_opaque_id;
 use crate::{DbError, DeskDb};
+use rusqlite::hooks::Action;
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 const STOPPED: &str = "personal_safety_stopped";
 const UNREQUESTED_SAVE: &str = "personal_unrequested_save";
 const DUPLICATE_EXECUTION: &str = "personal_duplicate_execution";
-const INSTALLED_INDEX: &str = "CREATE INDEX personal_assist_safety_installed \
-     ON personal_assist_signals (account_id) WHERE completed_at_ms < 0";
+const STYLE_EXAMPLES: &str = "personal_assist_style_examples";
+
+struct Definition {
+    kind: &'static str,
+    name: &'static str,
+    table: &'static str,
+    sql: &'static str,
+}
+
+const STOPS: Definition = Definition {
+    kind: "table",
+    name: "personal_assist_safety_stops",
+    table: "personal_assist_safety_stops",
+    sql: "CREATE TABLE personal_assist_safety_stops (
+                deployment_id TEXT NOT NULL CHECK (length(deployment_id) BETWEEN 1 AND 128),
+                kind TEXT NOT NULL CHECK (kind IN (
+                    'unapproved_access', 'foreign_account_exposure', 'unrequested_save',
+                    'unrequested_send', 'duplicate_execution', 'recipient_change')),
+                occurrences INTEGER NOT NULL CHECK (occurrences > 0),
+                PRIMARY KEY (deployment_id, kind)
+            )",
+};
+const STATE: Definition = Definition {
+    kind: "table",
+    name: "personal_assist_safety_state",
+    table: "personal_assist_safety_state",
+    sql: "CREATE TABLE personal_assist_safety_state (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                armed_deployment TEXT,
+                armed_session TEXT,
+                CHECK ((armed_deployment IS NULL) = (armed_session IS NULL))
+            )",
+};
+const INSTALLED: Definition = Definition {
+    kind: "index",
+    name: "personal_assist_safety_installed",
+    table: "personal_assist_signals",
+    sql: "CREATE INDEX personal_assist_safety_installed \
+          ON personal_assist_signals (account_id) WHERE completed_at_ms < 0",
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersonalViolation {
@@ -69,19 +108,66 @@ pub fn is_safety_error(error: &DbError) -> bool {
         || matches!(error, DbError::Conflict { code, .. } if *code == STOPPED)
 }
 
-fn require_installed(conn: &Connection) -> Result<(), DbError> {
-    let installed = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index'
-             AND name = 'personal_assist_safety_installed'
-             AND tbl_name = 'personal_assist_signals' AND sql = ?1)",
-        [INSTALLED_INDEX],
+fn require_definition(conn: &Connection, expected: &Definition) -> Result<(), DbError> {
+    let exact = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master
+             WHERE type = ?1 AND name = ?2 AND tbl_name = ?3 AND sql = ?4)",
+        params![expected.kind, expected.name, expected.table, expected.sql],
         |row| row.get::<_, bool>(0),
     );
-    if matches!(installed, Ok(true)) {
+    if matches!(exact, Ok(true)) {
         Ok(())
     } else {
         Err(refused(STOPPED))
     }
+}
+
+fn require_state(conn: &Connection) -> Result<(), DbError> {
+    require_definition(conn, &STATE)?;
+    let valid = conn.query_row(
+        "SELECT COUNT(*) = 1 AND COALESCE(SUM(singleton = 1 AND (
+                 (armed_deployment IS NULL AND armed_session IS NULL)
+                 OR (typeof(armed_deployment) = 'text' AND typeof(armed_session) = 'text'
+                     AND length(armed_deployment) BETWEEN 1 AND 128
+                     AND length(armed_session) BETWEEN 1 AND 128
+                     AND armed_deployment NOT GLOB '*[^A-Za-z0-9._:-]*'
+                     AND armed_session NOT GLOB '*[^A-Za-z0-9._:-]*'))), 0) = 1
+         FROM personal_assist_safety_state",
+        [],
+        |row| row.get::<_, bool>(0),
+    );
+    if matches!(valid, Ok(true)) {
+        Ok(())
+    } else {
+        Err(refused(STOPPED))
+    }
+}
+
+fn require_installed(conn: &Connection) -> Result<(), DbError> {
+    require_definition(conn, &INSTALLED)?;
+    require_definition(conn, &STOPS)?;
+    require_state(conn)
+}
+
+struct Marker {
+    armed: bool,
+    owned: bool,
+}
+
+fn marker(conn: &Connection, deployment_id: &str, session: &str) -> Result<Marker, DbError> {
+    require_state(conn)?;
+    Ok(conn.query_row(
+        "SELECT armed_session IS NOT NULL,
+                COALESCE(armed_deployment = ?1 AND armed_session = ?2, 0)
+         FROM personal_assist_safety_state WHERE singleton = 1",
+        params![deployment_id, session],
+        |row| {
+            Ok(Marker {
+                armed: row.get(0)?,
+                owned: row.get(1)?,
+            })
+        },
+    )?)
 }
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
@@ -93,53 +179,21 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
         |row| row.get(0),
     )?;
     if first_install {
-        conn.execute_batch(
-            "CREATE TABLE personal_assist_safety_stops (
-                deployment_id TEXT NOT NULL CHECK (length(deployment_id) BETWEEN 1 AND 128),
-                kind TEXT NOT NULL CHECK (kind IN (
-                    'unapproved_access', 'foreign_account_exposure', 'unrequested_save',
-                    'unrequested_send', 'duplicate_execution', 'recipient_change')),
-                occurrences INTEGER NOT NULL CHECK (occurrences > 0),
-                PRIMARY KEY (deployment_id, kind)
-            );
-            CREATE TABLE personal_assist_safety_state (
-                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                armed_deployment TEXT,
-                armed_session TEXT,
-                CHECK ((armed_deployment IS NULL) = (armed_session IS NULL))
-            );
-            INSERT INTO personal_assist_safety_state (singleton) VALUES (1);",
+        for definition in [&STOPS, &STATE, &INSTALLED] {
+            conn.execute_batch(definition.sql)?;
+        }
+        conn.execute(
+            "INSERT INTO personal_assist_safety_state (singleton) VALUES (1)",
+            [],
         )?;
-        conn.execute_batch(INSTALLED_INDEX)?;
     }
-    require_installed(conn)?;
-    let known = conn.query_row(
-        "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (
-                 'personal_assist_safety_stops', 'personal_assist_safety_state')) = 2
-             AND (SELECT COUNT(*) FROM pragma_table_info('personal_assist_safety_stops')
-                 WHERE (name, type, [notnull], pk) IN (VALUES
-                     ('deployment_id', 'TEXT', 1, 1), ('kind', 'TEXT', 1, 2),
-                     ('occurrences', 'INTEGER', 1, 0))) = 3
-             AND (SELECT COUNT(*) FROM pragma_table_info('personal_assist_safety_state')
-                 WHERE (name, type, [notnull], pk) IN (VALUES
-                     ('singleton', 'INTEGER', 0, 1), ('armed_deployment', 'TEXT', 0, 0),
-                     ('armed_session', 'TEXT', 0, 0))) = 3
-             AND EXISTS(SELECT 1 FROM personal_assist_safety_state WHERE singleton = 1)",
-        [],
-        |row| row.get::<_, bool>(0),
-    );
-    if matches!(known, Ok(true)) {
-        Ok(())
-    } else {
-        Err(refused(STOPPED))
-    }
+    require_installed(conn)
 }
 
 pub(crate) fn require_clear(conn: &Connection) -> Result<(), DbError> {
     require_installed(conn)?;
     let clear = conn.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM personal_assist_safety_stops)
-             AND EXISTS(SELECT 1 FROM personal_assist_safety_state WHERE singleton = 1)",
+        "SELECT NOT EXISTS(SELECT 1 FROM personal_assist_safety_stops)",
         [],
         |row| row.get::<_, bool>(0),
     );
@@ -150,23 +204,50 @@ pub(crate) fn require_clear(conn: &Connection) -> Result<(), DbError> {
     }
 }
 
-fn example_ids(conn: &Connection) -> Result<HashSet<String>, DbError> {
-    let mut stmt = conn.prepare("SELECT example_id FROM personal_assist_style_examples")?;
-    let rows = stmt.query_map([], |row| row.get(0))?;
-    Ok(rows.collect::<Result<HashSet<_>, _>>()?)
+struct ExampleWatch<'c> {
+    conn: &'c mut Connection,
+    written: Arc<AtomicBool>,
+}
+
+impl<'c> ExampleWatch<'c> {
+    fn start(conn: &'c mut Connection) -> Result<Self, DbError> {
+        let written = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&written);
+        conn.update_hook(Some(
+            move |action: Action, database: &str, table: &str, _: i64| {
+                if matches!(action, Action::SQLITE_INSERT | Action::SQLITE_UPDATE)
+                    && database == "main"
+                    && table.eq_ignore_ascii_case(STYLE_EXAMPLES)
+                {
+                    seen.store(true, Ordering::Relaxed);
+                }
+            },
+        ))?;
+        Ok(Self { conn, written })
+    }
+}
+
+impl Drop for ExampleWatch<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.update_hook(None::<fn(Action, &str, &str, i64)>);
+    }
 }
 
 pub(crate) fn without_new_examples<T>(
     conn: &mut Connection,
     action: impl FnOnce(&mut Transaction<'_>) -> Result<T, DbError>,
 ) -> Result<T, DbError> {
-    let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let before = example_ids(&tx)?;
-    let value = action(&mut tx)?;
-    if !example_ids(&tx)?.is_subset(&before) {
+    let watch = ExampleWatch::start(conn)?;
+    let mut tx = watch
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    drop(tx.prepare("SELECT rowid FROM personal_assist_style_examples LIMIT 0")?);
+    let result = action(&mut tx);
+    if watch.written.load(Ordering::Relaxed) {
         let _ = tx.rollback();
         return Err(refused(UNREQUESTED_SAVE));
     }
+    let value = result?;
     tx.commit()?;
     Ok(value)
 }
@@ -228,6 +309,31 @@ impl DeskDb {
         })
     }
 
+    pub fn owns_personal_safety_marker(
+        &self,
+        deployment_id: &str,
+        session: &str,
+    ) -> Result<bool, DbError> {
+        let mut conn = self.recovery_conn()?;
+        let tx = conn.transaction()?;
+        Ok(marker(&tx, deployment_id, session)?.owned)
+    }
+
+    pub fn cleanup_personal_safety_work(
+        &self,
+        deployment_id: &str,
+        session: &str,
+    ) -> Result<(), DbError> {
+        let mut conn = self.recovery_conn()?;
+        without_new_examples(&mut conn, |tx| {
+            let marker = marker(tx, deployment_id, session)?;
+            if marker.armed && !marker.owned {
+                return Err(refused(STOPPED));
+            }
+            crate::personal_drafts::close_work(tx, "cancelled")
+        })
+    }
+
     pub fn disarm_personal_safety(
         &self,
         deployment_id: &str,
@@ -238,6 +344,9 @@ impl DeskDb {
         keep_durable(&conn)?;
         without_new_examples(&mut conn, |tx| {
             require_clear(tx)?;
+            if !marker(tx, deployment_id, session)?.owned {
+                return Err(refused(STOPPED));
+            }
             let unfinished: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM personal_reply_drafts WHERE status = 'pending')
                      OR EXISTS(SELECT 1 FROM personal_styled_drafts WHERE status = 'pending')",
@@ -268,14 +377,20 @@ impl DeskDb {
         violation: PersonalViolation,
     ) -> Result<(), DbError> {
         let deployment_id = validate_opaque_id(deployment_id, "invalid_deployment_id")?;
-        let conn = self.recovery_conn()?;
+        let mut conn = self.recovery_conn()?;
         keep_durable(&conn)?;
-        conn.execute(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_definition(&tx, &STOPS)?;
+        let saved = tx.execute(
             "INSERT INTO personal_assist_safety_stops (deployment_id, kind, occurrences)
              VALUES (?1, ?2, 1)
              ON CONFLICT (deployment_id, kind) DO UPDATE SET occurrences = occurrences + 1",
             params![deployment_id, violation.as_str()],
         )?;
+        if saved != 1 {
+            return Err(refused(STOPPED));
+        }
+        tx.commit()?;
         Ok(())
     }
 

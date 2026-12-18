@@ -197,6 +197,27 @@ fn personal_access_retires_the_generation_even_when_cleanup_fails() {
     assert_eq!(db.personal_safety_stops().unwrap()[0].occurrences, 1);
 }
 
+#[tokio::test]
+async fn personal_access_second_server_state_cannot_stop_the_owners_work() {
+    let (db, _, owner) = setup();
+    assert_eq!(submit_draft(&owner, |_, _| {}).await, StatusCode::OK);
+    let before = stored_draft_bodies(&db);
+    assert!(before > 0);
+    let mut released = Batch2State::default();
+    released.personal.release = ReleaseGate::from_manifest(
+        &crate::personal_release::tests::synthetic_manifest("deploy-b").to_string(),
+    );
+    for other in [released, Batch2State::default()] {
+        let other = Arc::new(other);
+        assert!(capture(&db, &other, &IngressMode::Local, LOCAL, None).is_err());
+        other.personal.stop(&db, None);
+        other.personal.finish(&other, &db);
+        assert_eq!(stored_draft_bodies(&db), before);
+        assert!(owner.is_current());
+    }
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+}
+
 #[test]
 fn personal_access_stop_waits_for_a_write_in_progress_and_refuses_the_next() {
     let (db, state, owner) = setup();
