@@ -14,11 +14,11 @@ async function check(device, theme) {
   page.setDefaultTimeout(4000);
   page.on("pageerror", e => errors.push(e.message));
   try {
-    for (const id of roots) {
+    for (const id of device === "Web" ? roots : [...roots, "supp-composer"]) {
       const wide = { width:1440, height:900 };
       await page.setViewportSize(device === "Web" ? wide : { width:320, height:568 });
       const frame = await preview(page,device,theme,id);
-      const tabs = frame.locator(".appTabs:visible,.surface>nav:visible,.bottom.mh-tabs:visible");
+      const tabs = frame.locator(".appTabs:visible,.surface>nav:visible,.bottom.mh-tabs:visible,.phone-nav.mh-tabs:visible");
       const label = [id,device,theme].join(" ");
       if (device === "Web") assert.equal(await tabs.count(),0,label);
       for (const [width,height] of sizes) {
@@ -30,7 +30,18 @@ async function check(device, theme) {
         assert.deepEqual(names.map(t=>t.trim()),["홈","확인","프로젝트"],key);
         const bounds = await tabs.boundingBox();
         assert(bounds.x>=0 && bounds.y+bounds.height<=height && bounds.x+bounds.width<=width,key);
-        if (id === "flow-test" || id === "flow-home" || id === "d-start") {
+        const reachable = await tabs.locator(":scope > button:visible").evaluateAll(buttons=>buttons.every(button=>{
+          const r=button.getBoundingClientRect();
+          return button.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+        }));
+        assert(reachable,key+" tab hit test");
+        if (id === "supp-composer") {
+          const stop = frame.locator('[data-action="composer-stop"]:visible').first();
+          const pos = await stop.boundingBox();
+          assert(pos.y>=0 && pos.y+pos.height<=bounds.y,key+" stop");
+          assert.equal(await frame.locator(".att-chip:visible").count(),2,key);
+        }
+        if (["flow-test","flow-home","d-start","supp-composer"].includes(id)) {
           const box = frame.locator(".af-entry:visible").first();
           const rect = await box.boundingBox();
           assert(rect.height>0 && rect.y+rect.height<=bounds.y && rect.x>=0 && rect.x+rect.width<=width,key);
