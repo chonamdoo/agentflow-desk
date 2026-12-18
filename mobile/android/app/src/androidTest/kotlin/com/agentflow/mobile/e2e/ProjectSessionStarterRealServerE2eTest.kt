@@ -46,6 +46,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -72,7 +73,7 @@ class ProjectSessionStarterRealServerE2eTest {
         val number: String,
         val repo: String,
         val title: String,
-        val linkedSessionCount: String,
+        val linkedSessionCount: Int,
     )
 
     @Test
@@ -161,6 +162,8 @@ class ProjectSessionStarterRealServerE2eTest {
                 waitForTagAbsent("starter_issue_detail_sheet")
                 waitForTagAbsent("starter_selected_issue_banner")
                 assertEquals("Closing the detail must leave the draft empty", "", composerText())
+                val starterChoiceTags = listOf("starter_issue_draft_${linkedIssue.number}", "starter_example_run_project")
+                starterChoiceTags.forEach { assertStarterChoiceExposed(it) }
 
                 openIssueDetailAndVerifyMetadata(linkedIssue)
                 composeRule.onNodeWithTag("starter_detail_fill_draft").performScrollTo().assertIsEnabled().performClick()
@@ -173,8 +176,7 @@ class ProjectSessionStarterRealServerE2eTest {
                 composeRule.onNodeWithTag("composer-input").performTextInput(editedSuffix)
                 waitForComposerText(issueDraft + editedSuffix)
                 composeRule.onNodeWithTag("starter_selected_issue_banner").assertIsDisplayed()
-                waitForTagAbsent("starter_issue_draft_${linkedIssue.number}")
-                waitForTagAbsent("starter_example_run_project")
+                assertStarterChoicesCollapsed(starterChoiceTags)
                 assertEquals(
                     "Filling and editing an issue draft must not mutate the server session",
                     initialLedger,
@@ -200,7 +202,9 @@ class ProjectSessionStarterRealServerE2eTest {
                         true
                     }.getOrDefault(false)
                 }
-                assertEquals(0, composeRule.onAllNodesWithTag("starter_example_run_project").fetchSemanticsNodes().size)
+                assertStarterChoicesCollapsed(
+                    listOf("starter_issue_draft_${linkedIssue.number}", "starter_example_run_project"),
+                )
             }
 
             val afterLedger = readSessionLedgerSnapshot(baseUrl, adminToken, sessionId)
@@ -259,6 +263,38 @@ class ProjectSessionStarterRealServerE2eTest {
     private fun waitForTagAbsent(tag: String) {
         composeRule.waitUntil("Absent: $tag", remainingMs()) {
             composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isEmpty()
+        }
+    }
+
+    private fun assertStarterChoiceExposed(tag: String) {
+        composeRule.waitUntil("Starter choice exposed: $tag", remainingMs()) {
+            scrollToTag(tag)
+            runCatching { composeRule.onNodeWithTag(tag).isDisplayed() }.getOrDefault(false)
+        }
+        composeRule.onNodeWithTag(tag).assertIsEnabled()
+    }
+
+    private fun assertStarterChoicesCollapsed(tags: List<String>) {
+        waitForCollapsedStarterHint()
+        tags.forEach { tag ->
+            assertEquals(
+                "Collapsed starter section must not expose $tag",
+                0,
+                composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().size,
+            )
+            assertThrows("Full list traversal must not find $tag", AssertionError::class.java) {
+                screenList.performScrollToNode(hasTestTag(tag))
+            }
+        }
+        waitForCollapsedStarterHint()
+    }
+
+    private fun waitForCollapsedStarterHint() {
+        val hintInStarter = hasTestTag("starter_collapsed_hint") and
+            hasAnyAncestor(hasTestTag("project_session_starter_root"))
+        composeRule.waitUntil("Starter section collapsed", remainingMs()) {
+            scrollToTag("starter_collapsed_hint")
+            runCatching { composeRule.onNode(hintInStarter).isDisplayed() }.getOrDefault(false)
         }
     }
 
@@ -359,11 +395,15 @@ class ProjectSessionStarterRealServerE2eTest {
         val item = items.map { it.jsonObject }.singleOrNull { it.requiredText("number") == number }
             ?: error("Issue #$number is not an eligible linked issue on the isolated server")
         assertEquals("Eligible issue must be open", "open", item.requiredText("state"))
+        val rawLinkedSessionCount = item.requiredText("linkedSessionCount")
+        val linkedSessionCount = rawLinkedSessionCount.toIntOrNull()
+            ?: error("linkedSessionCount is not an integer: $rawLinkedSessionCount")
+        assertTrue("Eligible issue must have a linked session: $linkedSessionCount", linkedSessionCount > 0)
         return LinkedIssue(
             number = number,
             repo = item.requiredText("repo"),
             title = item.requiredText("title"),
-            linkedSessionCount = item.requiredText("linkedSessionCount"),
+            linkedSessionCount = linkedSessionCount,
         )
     }
 

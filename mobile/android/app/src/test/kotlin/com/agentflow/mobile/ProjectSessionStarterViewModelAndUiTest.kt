@@ -75,6 +75,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -710,6 +711,7 @@ class ProjectSessionStarterViewModelAndUiTest {
         }
 
         scrollToStarterSection()
+        composeRule.onNodeWithTag("starter_issue_draft_43").performScrollTo().assertIsDisplayed().assertIsEnabled()
         composeRule.onNodeWithTag("starter_issue_view_42").performScrollTo().performClick()
         composeRule.onNode(hasText(hostileTitle) and hasAnyAncestor(hasTestTag("starter_issue_detail_sheet")))
             .performScrollTo()
@@ -724,7 +726,16 @@ class ProjectSessionStarterViewModelAndUiTest {
         composeRule.onNodeWithTag("composer-input").performTextInput("원인을 정리해 줘")
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("starter_selected_issue_banner").assertIsDisplayed()
+        assertEquals(listOf(issue, otherIssue), vm.state.value.starter.items)
+        scrollToStarterSection()
+        composeRule.onNodeWithTag("starter_collapsed_hint").performScrollTo().assertIsDisplayed()
         composeRule.onAllNodesWithTag("starter_issue_draft_43").assertCountEquals(0)
+        assertThrows("Full list traversal must not find #43", AssertionError::class.java) {
+            composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag("starter_issue_draft_43"))
+        }
+        scrollToStarterSection()
+        composeRule.onNodeWithTag("starter_collapsed_hint").performScrollTo().assertIsDisplayed()
 
         vm.selectStarterIssueForDraft(otherIssue)
         testDispatcher.scheduler.runCurrent()
