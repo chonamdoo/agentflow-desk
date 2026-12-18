@@ -144,13 +144,16 @@ test("a failed workflow load is not retried until the panel opens again", async 
       await loadsWhile(() => page.getByTestId("bot-run-prompt-input").pressSequentially("typing")),
     ).toEqual([]);
     expect(refused).toBe(2);
-    const alert = page.getByTestId("workflow-builder").getByRole("alert");
+    const section = page.getByTestId("inspector-disclosure-workflows");
+    const alert = section.getByRole("alert");
+    await section.locator("summary").click();
     await expect(alert).toHaveText(LOAD_FAILED);
     await cdp.send("Fetch.disable");
     await toggle.click();
     await expect(page.getByTestId("inspector-disclosure-workflows")).toHaveCount(0);
     expect(await loadsDuring(() => toggle.click())).toEqual(once(ids[0]));
-    await expect(page.getByTestId("workflow-builder")).toBeAttached();
+    await section.locator("summary").click();
+    await expect(page.getByTestId("workflow-create-btn")).toBeVisible();
     await expect(alert).toHaveCount(0);
   } finally {
     await server.stop();
