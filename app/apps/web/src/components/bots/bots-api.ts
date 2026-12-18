@@ -312,8 +312,8 @@ export interface BotDetailPayload {
     readonly connectorId: string;
   }>;
   readonly usageSummary?: {
-    readonly tokens24h: number;
-    readonly costUsd24h: number;
+    readonly tokens24h?: number | null;
+    readonly costUsd24h?: number | null;
     readonly detectorAlert?: string | null;
   };
 }
@@ -502,7 +502,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     routines: [],
     deliverables: [],
     vaultCredentialRefs: [],
-    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+    usageSummary: { tokens24h: null, costUsd24h: null },
   };
 }
 
@@ -618,8 +618,8 @@ export function mergeBotDetailIntoRosterItem(
       scopeHost: v.connectorId,
     })),
     usageSummary: {
-      tokens24h: detail.usageSummary?.tokens24h ?? 0,
-      costUsd24h: detail.usageSummary?.costUsd24h ?? 0,
+      tokens24h: detail.usageSummary?.tokens24h ?? null,
+      costUsd24h: detail.usageSummary?.costUsd24h ?? null,
       ...(detail.usageSummary?.detectorAlert
         ? { detectorAlert: detail.usageSummary.detectorAlert }
         : {}),

@@ -302,8 +302,8 @@ export interface BotRosterItem {
   }>;
   vaultCredentialRefs: Array<{ refId: string; label: string; scopeHost: string }>;
   usageSummary: {
-    tokens24h: number;
-    costUsd24h: number;
+    tokens24h: number | null;
+    costUsd24h: number | null;
     detectorAlert?: string | null;
   };
   skills?: ReadonlyArray<{
@@ -578,6 +578,10 @@ export function mapRoomStatusToFsm(status: BotRoomChainStatus, state?: string): 
   if (status === "running") return "TURN_ACTIVE";
   if (status === "halted" || status === "halted_loop") return "HALTED_LOOP";
   return "IDLE";
+}
+
+function usageCostLabel(costUsd: number | null): string {
+  return costUsd === null ? "—" : `$${costUsd.toFixed(2)}`;
 }
 
 function formatBotStatusKo(status: BotRosterItem["status"]): string {
@@ -6307,7 +6311,7 @@ export function BotWorkspace({
                   <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-[11.5px] font-semibold text-foreground">
                     <span>사용량</span>
                     <span className="font-mono text-[10.5px] text-muted-foreground tabular-nums">
-                      ${activeBot.usageSummary.costUsd24h.toFixed(2)}
+                      {usageCostLabel(activeBot.usageSummary.costUsd24h)}
                     </span>
                   </summary>
                   <div className="mt-2.5 flex flex-col gap-2.5">
@@ -6317,7 +6321,7 @@ export function BotWorkspace({
                           24시간 토큰
                         </div>
                         <div className="mt-1 font-mono text-[18px] font-bold tracking-tight text-foreground tabular-nums">
-                          {activeBot.usageSummary.tokens24h}
+                          {activeBot.usageSummary.tokens24h ?? "—"}
                         </div>
                       </div>
                       <div className={`${AF_SURFACE_WELL} p-2.5`}>
@@ -6325,7 +6329,7 @@ export function BotWorkspace({
                           24시간 추정 비용
                         </div>
                         <div className="mt-1 font-mono text-[18px] font-bold tracking-tight text-foreground tabular-nums">
-                          ${activeBot.usageSummary.costUsd24h.toFixed(2)}
+                          {usageCostLabel(activeBot.usageSummary.costUsd24h)}
                         </div>
                       </div>
                     </div>
