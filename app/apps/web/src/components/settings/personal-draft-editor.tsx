@@ -16,12 +16,16 @@ interface PersonalDraftEditorProps {
   owner: PersonalAssistContext;
 }
 
-export function PersonalDraftEditor({ draft, owner }: PersonalDraftEditorProps) {
+export function PersonalDraftEditor({
+  draft,
+  owner,
+  shown = true,
+}: PersonalDraftEditorProps & { shown?: boolean }) {
   const key = JSON.stringify([owner.accountId, owner.deviceId, draft.requestId]);
-  return <OwnedDraft key={key} draft={draft} owner={owner} />;
+  return <OwnedDraft key={key} draft={draft} owner={owner} shown={shown} />;
 }
 
-function OwnedDraft({ draft, owner }: PersonalDraftEditorProps) {
+function OwnedDraft({ draft, owner, shown }: PersonalDraftEditorProps & { shown: boolean }) {
   const { t } = useI18n();
   const scope = usePersonalAssistScope();
   const [source, setSource] = useState<PersonalDraftEditorProps | null>({ draft, owner });
@@ -29,11 +33,12 @@ function OwnedDraft({ draft, owner }: PersonalDraftEditorProps) {
   const [attempt, setAttempt] = useState(0);
   if (opened === null && scope !== null) setOpened(scope);
   if (opened !== null && scope !== opened && source) setSource(null);
-  if (!source) return <p role="status">{t("settings.personalDraft.ended")}</p>;
+  if (!source) return shown ? <p role="status">{t("settings.personalDraft.ended")}</p> : null;
   if (opened === null) return null;
   return (
     <DraftSession
       key={attempt}
+      shown={shown}
       source={source}
       setSource={setSource}
       retry={() => setAttempt((n) => n + 1)}
@@ -42,10 +47,12 @@ function OwnedDraft({ draft, owner }: PersonalDraftEditorProps) {
 }
 
 function DraftSession({
+  shown,
   source,
   setSource,
   retry,
 }: {
+  shown: boolean;
   source: PersonalDraftEditorProps;
   setSource: (source: null) => void;
   retry: () => void;
@@ -73,6 +80,7 @@ function DraftSession({
     return () => controller.abort();
   }, [source, setSource]);
 
+  if (!shown) return null;
   if (failed)
     return (
       <div className="flex flex-wrap items-center gap-[var(--s2u)]">
@@ -110,7 +118,13 @@ function noticeKey(notice: DraftNotice) {
 function DraftFields({ session }: { session: PersonalDraftSession }) {
   const { t } = useI18n();
   const state = useSyncExternalStore(session.subscribe, session.read, session.read);
+  const confirmed = useSyncExternalStore(
+    session.subscribeConfirmed,
+    session.isConfirmed,
+    session.isConfirmed,
+  );
   const input = useRef<HTMLTextAreaElement>(null);
+  if (!confirmed) return null;
   const pending = state.phase === "pending";
   return (
     <div className="space-y-[var(--s3u)]">

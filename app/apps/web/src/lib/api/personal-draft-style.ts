@@ -96,6 +96,13 @@ export async function openPersonalDraft(
         store.dispatch({ type: "recheckFailed", at: store.read().version });
     }
   }
+  let viewConfirmed = !document.hidden;
+  const confirmationListeners = new Set<() => void>();
+  function setConfirmed(next: boolean) {
+    if (viewConfirmed === next) return;
+    viewConfirmed = next;
+    for (const listener of [...confirmationListeners]) listener();
+  }
   let invalidations = 0;
   let checking = false;
   let queued = false;
@@ -112,9 +119,11 @@ export async function openPersonalDraft(
       }
     } finally {
       checking = false;
+      setConfirmed(!document.hidden);
     }
   }
   function visibilityChanged() {
+    setConfirmed(false);
     if (document.hidden) store.dispatch({ type: "cancel" });
     else void revalidate();
   }
@@ -147,6 +156,13 @@ export async function openPersonalDraft(
   return {
     read: store.read,
     subscribe: store.subscribe,
+    isConfirmed: () => viewConfirmed,
+    subscribeConfirmed(listener: () => void) {
+      confirmationListeners.add(listener);
+      return () => {
+        confirmationListeners.delete(listener);
+      };
+    },
     end,
     edit(at: DraftVersion, body: string) {
       if (checkAccess()) store.dispatch({ type: "edit", at, body });

@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useClientDisconnected } from "@/lib/offline-guard";
 import { useOptionalSnapshotData } from "@/lib/queries";
@@ -7,6 +7,23 @@ import { useConnectionStore } from "@/stores/connection";
 function watchVisibility(notify: () => void) {
   document.addEventListener("visibilitychange", notify);
   return () => document.removeEventListener("visibilitychange", notify);
+}
+
+function createViewStore() {
+  let view = 0;
+  return {
+    read: () => (document.hidden ? null : view),
+    subscribe: (notify: () => void) =>
+      watchVisibility(() => {
+        view += 1;
+        notify();
+      }),
+  };
+}
+
+export function usePersonalView(): number | null {
+  const [store] = useState(createViewStore);
+  return useSyncExternalStore(store.subscribe, store.read, () => null);
 }
 
 export function usePersonalStyleScope() {

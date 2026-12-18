@@ -5,7 +5,7 @@ import {
   type PersonalReplyStyle,
   PersonalStyleText,
 } from "@codeden/contracts";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { isPersonalAccessLost } from "@/lib/api/personal-draft-style";
@@ -16,7 +16,7 @@ import {
   StyleSessionEnded,
 } from "@/lib/api/personal-reply-style";
 import { useI18n } from "@/lib/i18n";
-import { usePersonalAssistScope, usePersonalStyleScope } from "./personal-assist-scope";
+import { usePersonalAssistScope, usePersonalView } from "./personal-assist-scope";
 import { PersonalDraftEntry } from "./personal-draft-entry";
 import { SettingRow } from "./settings-ui";
 
@@ -26,18 +26,26 @@ export function PersonalReplyStyleSettings() {
 }
 
 function PersonalReplySettings() {
-  const visible = usePersonalStyleScope() !== null;
-  const [owner, setOwner] = useState<PersonalAssistContext | null>(null);
+  const view = usePersonalView();
+  const [confirmed, setConfirmed] = useState<{
+    owner: PersonalAssistContext;
+    view: number | null;
+  } | null>(null);
   const [accessCheck, setAccessCheck] = useState(0);
+  const setOwner = useCallback(
+    (owner: PersonalAssistContext | null) => setConfirmed(owner && { owner, view }),
+    [view],
+  );
   return (
     <>
-      {visible && <PersonalStyleEditor key={accessCheck} setOwner={setOwner} />}
-      {owner && (
+      {view !== null && <PersonalStyleEditor key={`${view}:${accessCheck}`} setOwner={setOwner} />}
+      {confirmed && (
         <PersonalDraftEntry
-          key={JSON.stringify([owner.accountId, owner.deviceId])}
-          owner={owner}
+          key={JSON.stringify([confirmed.owner.accountId, confirmed.owner.deviceId])}
+          owner={confirmed.owner}
+          shown={view !== null && confirmed.view === view}
           onAccessLost={() => {
-            setOwner(null);
+            setConfirmed(null);
             setAccessCheck((n) => n + 1);
           }}
         />
@@ -85,9 +93,11 @@ function PersonalStyleEditor({
   const [failure, setFailure] = useState<"revokeFailed" | "unconfirmed" | null>(null);
   const [reload, setReload] = useState(0);
   const session = useRef<Session | null>(null);
+  const lifetime = useRef<AbortSignal | null>(null);
 
   useLayoutEffect(() => {
     const controller = new AbortController();
+    lifetime.current = controller.signal;
     void openPersonalStyle(controller.signal)
       .then((current) => {
         if (!controller.signal.aborted) {
@@ -112,6 +122,7 @@ function PersonalStyleEditor({
 
   async function submit(change: PersonalStyleChange) {
     const current = session.current;
+    const signal = lifetime.current;
     if (!current || pending) return;
     session.current = null;
     setPending(true);
@@ -127,7 +138,7 @@ function PersonalStyleEditor({
         session.current = current;
         setRejected(true);
       } else {
-        if (isPersonalAccessLost(error)) setOwner(null);
+        if (!signal?.aborted && isPersonalAccessLost(error)) setOwner(null);
         if (!(error instanceof StyleSessionEnded))
           setFailure(change.kind === "revoke" ? "revokeFailed" : "unconfirmed");
         setStyle(null);

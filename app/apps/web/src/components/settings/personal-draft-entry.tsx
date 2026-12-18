@@ -21,9 +21,11 @@ type RequestNotice = "requestRejected" | "requestFailed" | "requestUnconfirmed";
 
 export function PersonalDraftEntry({
   owner,
+  shown,
   onAccessLost,
 }: {
   owner: PersonalAssistContext;
+  shown: boolean;
   onAccessLost: () => void;
 }) {
   const { t } = useI18n();
@@ -38,7 +40,7 @@ export function PersonalDraftEntry({
   const attachField = useCallback((field: HTMLTextAreaElement) => {
     field.focus();
     function leave() {
-      if (!document.hidden || !run.current) return;
+      if (!run.current) return;
       run.current.abort();
       run.current = null;
       setPending(false);
@@ -96,65 +98,80 @@ export function PersonalDraftEntry({
     setPending(false);
   }
 
+  if (!shown && !draft) return null;
   const valid = PersonalStyleText.safeParse(input).success;
   return (
-    <SettingRow
-      label={t("settings.personalDraft.title")}
-      help={t("settings.personalDraft.requestHelp", { max: PERSONAL_TEXT_LIMIT })}
-      stacked
-    >
-      {draft ? (
-        <div className="space-y-[var(--s3u)]">
-          <PersonalDraftEditor draft={draft} owner={owner} />
-          <Button type="button" variant="outline" className="min-h-11" onClick={() => reset(true)}>
-            {t("settings.personalDraft.another")}
-          </Button>
-        </div>
-      ) : open ? (
-        <div className="space-y-[var(--s3u)]">
-          <Textarea
-            ref={attachField}
-            rows={3}
-            value={input}
-            disabled={pending}
-            autoComplete="off"
-            spellCheck={false}
-            aria-label={t("settings.personalDraft.request")}
-            placeholder={t("settings.personalDraft.request")}
-            aria-invalid={!!input && !valid}
-            onChange={(event) => {
-              requestId.current = null;
-              setInput(event.target.value);
-              setNotice(null);
-            }}
-          />
-          <div className="flex flex-wrap items-center gap-[var(--s2u)]">
-            <Button
-              type="button"
-              className="min-h-11"
-              pending={pending}
-              disabled={pending || !valid}
-              onClick={() => void create()}
-            >
-              {t("settings.personalDraft.create")}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              className="min-h-11"
-              onClick={() => reset(false)}
-            >
-              {t("settings.personalDraft.closeRequest")}
-            </Button>
+    <div hidden={!shown}>
+      <SettingRow
+        label={shown ? t("settings.personalDraft.title") : ""}
+        help={shown && t("settings.personalDraft.requestHelp", { max: PERSONAL_TEXT_LIMIT })}
+        stacked
+      >
+        {draft ? (
+          <div className="space-y-[var(--s3u)]">
+            <PersonalDraftEditor draft={draft} owner={owner} shown={shown} />
+            {shown && (
+              <Button
+                type="button"
+                variant="outline"
+                className="min-h-11"
+                onClick={() => reset(true)}
+              >
+                {t("settings.personalDraft.another")}
+              </Button>
+            )}
           </div>
-          {pending && <p role="status">{t("settings.personalDraft.creating")}</p>}
-          {notice && <p role="alert">{t(`settings.personalDraft.${notice}`)}</p>}
-        </div>
-      ) : (
-        <Button type="button" variant="outline" className="min-h-11" onClick={() => setOpen(true)}>
-          {t("settings.personalDraft.start")}
-        </Button>
-      )}
-    </SettingRow>
+        ) : open ? (
+          <div className="space-y-[var(--s3u)]">
+            <Textarea
+              ref={attachField}
+              rows={3}
+              value={input}
+              disabled={pending}
+              autoComplete="off"
+              spellCheck={false}
+              aria-label={t("settings.personalDraft.request")}
+              placeholder={t("settings.personalDraft.request")}
+              aria-invalid={!!input && !valid}
+              onChange={(event) => {
+                requestId.current = null;
+                setInput(event.target.value);
+                setNotice(null);
+              }}
+            />
+            <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+              <Button
+                type="button"
+                className="min-h-11"
+                pending={pending}
+                disabled={pending || !valid}
+                onClick={() => void create()}
+              >
+                {t("settings.personalDraft.create")}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                className="min-h-11"
+                onClick={() => reset(false)}
+              >
+                {t("settings.personalDraft.closeRequest")}
+              </Button>
+            </div>
+            {pending && <p role="status">{t("settings.personalDraft.creating")}</p>}
+            {notice && <p role="alert">{t(`settings.personalDraft.${notice}`)}</p>}
+          </div>
+        ) : (
+          <Button
+            type="button"
+            variant="outline"
+            className="min-h-11"
+            onClick={() => setOpen(true)}
+          >
+            {t("settings.personalDraft.start")}
+          </Button>
+        )}
+      </SettingRow>
+    </div>
   );
 }

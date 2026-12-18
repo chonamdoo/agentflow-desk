@@ -32,12 +32,21 @@ function setup({
   available?: boolean;
   create?: () => Response | Promise<Response>;
 } = {}) {
-  const server = { context: () => Response.json(owner), create };
+  const server = {
+    context: (): Response | Promise<Response> => Response.json(owner),
+    create,
+  };
   const request = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
     const path = String(url);
     if (path.endsWith("/personal-assist/context")) return server.context();
-    if (path.includes("/personal-assist/style?"))
-      return Response.json({ accountId: "mine", styleActive: true, examples: [example] });
+    if (path.includes("/personal-assist/style?")) {
+      const accountId = new URL(path, "http://localhost").searchParams.get("accountId");
+      return Response.json({
+        accountId,
+        styleActive: true,
+        examples: [{ ...example, accountId }],
+      });
+    }
     if (path.endsWith("/personal-assist/drafts")) return server.create();
     if (path.endsWith(`/personal-assist/drafts/${requestId}/apply-style`))
       return Response.json({ requestId, styledDraft });
@@ -257,10 +266,193 @@ it("stops waiting while hidden and checks the same request only by hand", async 
   await act(async () => {
     document.dispatchEvent(new Event("visibilitychange"));
   });
-  expect(requestField()).toHaveProperty("value", input);
+  await waitFor(() => expect(requestField()).toHaveProperty("value", input));
   expect(posts()).toHaveLength(1);
   server.create = () => Response.json({ requestId, draft });
   clickCreate();
   expect(await screen.findByRole("textbox", { name: "Personal reply draft" })).toBeTruthy();
   expect(bodies()[1]).toEqual(bodies()[0]);
+});
+
+function changeVisibility(hidden: boolean) {
+  vi.spyOn(document, "hidden", "get").mockReturnValue(hidden);
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+function expectNothingShown() {
+  expect(requestField()).toBeNull();
+  expect(draftField()).toBeNull();
+  expect(screen.queryByDisplayValue(input)).toBeNull();
+  expect(screen.queryByDisplayValue("edited")).toBeNull();
+  expect(screen.queryByText("Write a personal reply")).toBeNull();
+  for (const name of [
+    "Start a reply draft",
+    "Create draft",
+    "Close draft request",
+    "Discard and start a new draft",
+    "Apply once",
+    "Undo",
+  ])
+    expect(screen.queryByRole("button", { name, hidden: true })).toBeNull();
+}
+async function composeDraft() {
+  await compose();
+  clickCreate();
+  const editor = await screen.findByRole("textbox", { name: "Personal reply draft" });
+  fireEvent.change(editor, { target: { value: "edited" } });
+}
+const stages = ["request", "draft"] as const;
+
+it.each(stages)("shows the %s again only after the same owner is confirmed", async (stage) => {
+  const { server, posts } = setup();
+  await (stage === "request" ? compose() : composeDraft());
+  const sent = posts().length;
+  act(() => changeVisibility(true));
+  expectNothingShown();
+  const gate = Promise.withResolvers<void>();
+  const context = vi.fn(async () => {
+    await gate.promise;
+    return Response.json(owner);
+  });
+  server.context = context;
+  await act(async () => changeVisibility(false));
+  expect(context).toHaveBeenCalled();
+  expectNothingShown();
+  await act(async () => gate.resolve());
+  await waitFor(() =>
+    expect(stage === "request" ? requestField() : draftField()).toHaveProperty(
+      "value",
+      stage === "request" ? input : "edited",
+    ),
+  );
+  expect(posts()).toHaveLength(sent);
+});
+
+it.each(
+  stages.flatMap((stage) => [
+    { stage, next: { ...owner, accountId: "other" } },
+    { stage, next: { ...owner, deviceId: "next" } },
+  ]),
+)("discards the $stage when the owner became $next while hidden", async ({ stage, next }) => {
+  const { server, posts } = setup();
+  await (stage === "request" ? compose() : composeDraft());
+  const sent = posts().length;
+  act(() => changeVisibility(true));
+  const gate = Promise.withResolvers<void>();
+  server.context = async () => {
+    await gate.promise;
+    return Response.json(next);
+  };
+  await act(async () => changeVisibility(false));
+  expectNothingShown();
+  await act(async () => gate.resolve());
+  fireEvent.click(await screen.findByRole("button", { name: "Start a reply draft" }));
+  expect(requestField()).toHaveProperty("value", "");
+  expect(draftField()).toBeNull();
+  expect(posts()).toHaveLength(sent);
+});
+
+it("stays empty after a temporary failure and keeps the request ID for the same owner", async () => {
+  const { server, posts, bodies } = setup({
+    create: () => Promise.reject(new TypeError("network")),
+  });
+  await compose();
+  clickCreate();
+  await screen.findByRole("alert");
+  act(() => changeVisibility(true));
+  const failing = vi.fn(() => Promise.reject(new TypeError("network")));
+  server.context = failing;
+  await act(async () => changeVisibility(false));
+  await waitFor(() => expect(failing).toHaveBeenCalled());
+  await act(async () => {});
+  expectNothingShown();
+  act(() => changeVisibility(true));
+  server.context = () => Response.json(owner);
+  server.create = () => Response.json({ requestId, draft });
+  await act(async () => changeVisibility(false));
+  await waitFor(() => expect(requestField()).toHaveProperty("value", input));
+  expect(posts()).toHaveLength(1);
+  clickCreate();
+  await screen.findByRole("textbox", { name: "Personal reply draft" });
+  expect(bodies()[1]).toEqual(bodies()[0]);
+});
+
+it("discards the request for good when access was revoked while hidden", async () => {
+  const { server, posts } = setup();
+  await compose();
+  act(() => changeVisibility(true));
+  const refused = vi.fn(() => Response.json({}, { status: 403 }));
+  server.context = refused;
+  await act(async () => changeVisibility(false));
+  await waitFor(() => expect(refused).toHaveBeenCalled());
+  await act(async () => {});
+  expectNothingShown();
+  act(() => changeVisibility(true));
+  server.context = () => Response.json(owner);
+  await act(async () => changeVisibility(false));
+  fireEvent.click(await screen.findByRole("button", { name: "Start a reply draft" }));
+  expect(requestField()).toHaveProperty("value", "");
+  expect(posts()).toHaveLength(0);
+});
+
+it("ignores an older owner check after a rapid hide and return", async () => {
+  const { server, posts } = setup();
+  await compose();
+  const older = Promise.withResolvers<void>();
+  server.context = async () => {
+    await older.promise;
+    return Response.json(owner);
+  };
+  act(() => {
+    changeVisibility(true);
+    changeVisibility(false);
+  });
+  expectNothingShown();
+  const newer = Promise.withResolvers<void>();
+  server.context = async () => {
+    await newer.promise;
+    return Response.json({ ...owner, deviceId: "next" });
+  };
+  act(() => {
+    changeVisibility(true);
+    changeVisibility(false);
+  });
+  await act(async () => older.resolve());
+  expectNothingShown();
+  await act(async () => newer.resolve());
+  fireEvent.click(await screen.findByRole("button", { name: "Start a reply draft" }));
+  expect(requestField()).toHaveProperty("value", "");
+  expect(posts()).toHaveLength(0);
+});
+
+it("cancels a pending request on a rapid hide and return without sending it again", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const { posts } = setup({ create: () => pending.promise });
+  await compose();
+  clickCreate();
+  await waitFor(() => expect(posts()).toHaveLength(1));
+  act(() => {
+    changeVisibility(true);
+    changeVisibility(false);
+  });
+  expect(posts()[0]?.[1]?.signal?.aborted).toBe(true);
+  await act(async () => pending.resolve(Response.json({ requestId, draft })));
+  await waitFor(() => expect(requestField()).toHaveProperty("value", input));
+  expect(screen.getByRole("button", { name: "Create draft" })).toHaveProperty("disabled", false);
+  expect(draftField()).toBeNull();
+  expect(posts()).toHaveLength(1);
+});
+
+it.each([
+  { ...owner, accountId: "other" },
+  { ...owner, deviceId: "next" },
+])("sends nothing when the owner became %o before the click", async (next) => {
+  const { server, posts } = setup();
+  await compose();
+  server.context = () => Response.json(next);
+  clickCreate();
+  await waitFor(() => expect(requestField()).toBeNull());
+  expect(screen.queryByDisplayValue(input)).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: "Start a reply draft" }));
+  expect(requestField()).toHaveProperty("value", "");
+  expect(posts()).toHaveLength(0);
 });
