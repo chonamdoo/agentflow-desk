@@ -118,13 +118,19 @@ extension WorkspaceClient: PersonalDraftAccess {
             let styledDraft: String
         }
         return try await withDraftAccess { session in
-            let before = try await draftExamples(draft.identity, session)
+            let before = try await ownedExamples(draft.identity, session)
             try await verifyDraftOwner(draft.identity, session)
             let reply: Styled = try await postDraft(
                 draft.identity, session, path: "/api/personal-assist/drafts/\(draft.requestId)/apply-style", body: [:],
                 permit: permit
             )
-            let after = try await draftExamples(draft.identity, session)
+            let after: [String]
+            do {
+                after = try await ownedExamples(draft.identity, session)
+            } catch {
+                if Self.endsAccess(error) { throw error }
+                throw PersonalDraftFailure.unconfirmed
+            }
             guard after == before else {
                 try await rejectLostOwner(draft.identity, session)
                 throw PersonalDraftFailure.refused("style_changed")
@@ -139,7 +145,7 @@ extension WorkspaceClient: PersonalDraftAccess {
 
     package func personalExamples(_ settings: ReplyStyleSettings) async throws -> [String] {
         try await withDraftAccess { session in
-            let examples = try await draftExamples(settings.identity, session)
+            let examples = try await ownedExamples(settings.identity, session)
             try await verifyDraftOwner(settings.identity, session)
             return examples
         }
@@ -166,11 +172,13 @@ extension WorkspaceClient: PersonalDraftAccess {
             return error
         case DomainError.noActiveProfile, DomainError.unauthorized, DomainError.serverRefused:
             return PersonalDraftFailure.denied
-        case DomainError.networkFailure:
-            return PersonalDraftFailure.invalidReply
         default:
             return PersonalDraftFailure.unconfirmed
         }
+    }
+
+    private static func endsAccess(_ cause: any Error) -> Bool {
+        cause is CancellationError || (cause as? PersonalDraftFailure) == .denied
     }
 
     private func verifyDraftOwner(_ identity: ReplyStyleContext, _ session: HostRequestContext) async throws {
@@ -211,10 +219,25 @@ extension WorkspaceClient: PersonalDraftAccess {
                 baseURL: session.profile.baseURL, path: path, body: body,
                 bearerToken: session.token, classifyPersonalDraft: true
             )
-        } catch let failure as PersonalDraftFailure where failure != .denied {
-            try await rejectLostOwner(identity, session)
-            throw failure
+        } catch {
+            throw try await ownerCheckedCause(error, identity, session)
         }
+    }
+
+    private func ownedExamples(_ identity: ReplyStyleContext, _ session: HostRequestContext) async throws -> [String] {
+        do {
+            return try await draftExamples(identity, session)
+        } catch {
+            throw try await ownerCheckedCause(error, identity, session)
+        }
+    }
+
+    private func ownerCheckedCause(
+        _ error: any Error, _ identity: ReplyStyleContext, _ session: HostRequestContext
+    ) async throws -> any Error {
+        let cause = Self.draftCause(error)
+        if !Self.endsAccess(cause) { try await rejectLostOwner(identity, session) }
+        return cause
     }
 
     private func rejectLostOwner(_ identity: ReplyStyleContext, _ session: HostRequestContext) async throws {
@@ -222,9 +245,7 @@ extension WorkspaceClient: PersonalDraftAccess {
             try await verifyDraftOwner(identity, session)
         } catch {
             let cause = Self.draftCause(error)
-            if cause is CancellationError || (cause as? PersonalDraftFailure) == PersonalDraftFailure.denied {
-                throw cause
-            }
+            if Self.endsAccess(cause) { throw cause }
         }
     }
 }

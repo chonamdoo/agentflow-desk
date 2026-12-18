@@ -43,6 +43,7 @@ struct PersonalAssistGate: Equatable {
 
 struct PersonalAssistGrant {
     let generation: Int
+    let draftSerial: Int
     let settings: ReplyStyleSettings
 }
 
@@ -57,17 +58,18 @@ final class PersonalAssistAuthority {
     private(set) var exampleNotice: String?
     private(set) var work: Work?
     private var settings: ReplyStyleSettings?
+    private var draftSerial = 0
     @ObservationIgnored private(set) var task: Task<Void, Never>?
     @ObservationIgnored private var ticket = 0
     @ObservationIgnored private var permit: PersonalSendPermit?
-    @ObservationIgnored private var inputFloor = 0
+    @ObservationIgnored private var draftFloor = 0
     @ObservationIgnored private var exampleFloor = 0
     @ObservationIgnored private var suspended = false
     @ObservationIgnored private var access: (any PersonalDraftAccess)?
 
     var grant: PersonalAssistGrant? {
         guard gate.stage == .open, let settings else { return nil }
-        return PersonalAssistGrant(generation: gate.generation, settings: settings)
+        return PersonalAssistGrant(generation: gate.generation, draftSerial: draftSerial, settings: settings)
     }
 
     var failure: String? {
@@ -137,13 +139,24 @@ final class PersonalAssistAuthority {
         deny(at: gate.generation)
     }
 
-    func open(_ grant: PersonalAssistGrant) { replaceEditor(grant, opened: true) }
+    func open(_ grant: PersonalAssistGrant) {
+        guard !editor.opened else { return }
+        replaceEditor(grant, opened: true)
+    }
 
-    func close(_ grant: PersonalAssistGrant) { replaceEditor(grant, opened: false) }
+    func discard(_ grant: PersonalAssistGrant) {
+        guard editor.opened else { return }
+        replaceEditor(grant, opened: true)
+    }
+
+    func close(_ grant: PersonalAssistGrant) {
+        guard editor.opened else { return }
+        replaceEditor(grant, opened: false)
+    }
 
     func type(_ text: String, as grant: PersonalAssistGrant) {
-        guard owns(grant), grant.generation >= inputFloor else { return }
-        inputFloor = grant.generation
+        guard ownsDraft(grant) else { return }
+        draftFloor = grant.generation
         editor.type(text)
     }
 
@@ -155,14 +168,17 @@ final class PersonalAssistAuthority {
         exampleNotice = nil
     }
 
-    func edit(at: PersonalDraftVersion, _ text: String) {
+    func edit(_ text: String, as grant: PersonalAssistGrant, at: PersonalDraftVersion) {
+        guard ownsDraft(grant), editor.state?.acceptsEdit(at: at) == true else { return }
+        draftFloor = grant.generation
         guard editor.state?.edit(at: at, text) == true else { return }
         if work == .apply { stop() }
         pump()
     }
 
     func undo(_ grant: PersonalAssistGrant, at: PersonalDraftVersion) {
-        guard admits(grant) else { return }
+        guard admitsDraft(grant) else { return }
+        draftFloor = grant.generation
         editor.state?.undo(at: at)
     }
 
@@ -173,8 +189,9 @@ final class PersonalAssistAuthority {
     }
 
     func create(_ grant: PersonalAssistGrant) {
-        guard admits(grant), work == nil, let access, let settings,
+        guard admitsDraft(grant), work == nil, let access, let settings,
               let call = editor.beginCreate(settings) else { return }
+        draftFloor = grant.generation
         let generation = gate.generation
         let permit = PersonalSendPermit()
         run(.create, permit) {
@@ -187,8 +204,9 @@ final class PersonalAssistAuthority {
     }
 
     func apply(_ grant: PersonalAssistGrant, at: PersonalDraftVersion) {
-        guard admits(grant), work == nil, let access, let settings,
+        guard admitsDraft(grant), work == nil, let access, let settings,
               at.source.identity == settings.identity, editor.state?.start(at: at) == true else { return }
+        draftFloor = grant.generation
         let generation = gate.generation
         let permit = PersonalSendPermit()
         run(.apply, permit) {
@@ -201,7 +219,10 @@ final class PersonalAssistAuthority {
     func save(_ grant: PersonalAssistGrant) {
         guard let settings, settings.canSave(exampleText) else { return }
         let permit = PersonalSendPermit()
-        change(grant, .save(settings, exampleText, permit), permit, unconfirmed: "예문 저장 결과를 확인하지 못했어요.")
+        change(
+            grant, .save(settings, exampleText, permit), permit,
+            rejected: "예문을 저장하지 못했어요. 입력 내용을 확인하세요.", unconfirmed: "예문 저장 결과를 확인하지 못했어요."
+        )
     }
 
     func revokeExamples(_ grant: PersonalAssistGrant) {
@@ -218,16 +239,26 @@ final class PersonalAssistAuthority {
         grant.settings.identity == settings?.identity
     }
 
+    private func admitsDraft(_ grant: PersonalAssistGrant) -> Bool {
+        admits(grant) && grant.draftSerial == draftSerial
+    }
+
+    private func ownsDraft(_ grant: PersonalAssistGrant) -> Bool {
+        owns(grant) && grant.draftSerial == draftSerial && grant.generation >= draftFloor
+    }
+
     private func replaceEditor(_ grant: PersonalAssistGrant, opened: Bool) {
-        guard admits(grant) else { return }
+        guard admitsDraft(grant) else { return }
         if work == .create || work == .apply { stop() }
-        inputFloor = max(inputFloor, grant.generation)
+        draftFloor = max(draftFloor, grant.generation)
+        if editor.opened { draftSerial += 1 }
         editor = PersonalDraftEditor(opened: opened)
     }
 
     private func wipe(acceptingFrom generation: Int) {
-        inputFloor = max(inputFloor, generation)
+        draftFloor = max(draftFloor, generation)
         exampleFloor = max(exampleFloor, generation)
+        draftSerial += 1
         editor = PersonalDraftEditor()
         exampleText = ""
         exampleNotice = nil
@@ -255,7 +286,8 @@ final class PersonalAssistAuthority {
     }
 
     private func change(
-        _ grant: PersonalAssistGrant, _ action: ReplyStyleAction, _ permit: PersonalSendPermit, unconfirmed: String
+        _ grant: PersonalAssistGrant, _ action: ReplyStyleAction, _ permit: PersonalSendPermit,
+        rejected: String? = nil, unconfirmed: String
     ) {
         guard admits(grant), canChangeExamples, let access else { return }
         if work == .apply { dropApply() }
@@ -280,8 +312,8 @@ final class PersonalAssistAuthority {
                 let cause = error as? ReplyStyleFailure
                 if cause == .denied {
                     authority.deny(at: generation)
-                } else if cause == .rejected {
-                    authority.exampleNotice = "예문을 저장하지 못했어요. 입력 내용을 확인하세요."
+                } else if cause == .rejected, let rejected {
+                    authority.exampleNotice = rejected
                 } else {
                     authority.exampleNotice = unconfirmed
                     authority.editor.state?.examplesChanged()

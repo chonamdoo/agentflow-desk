@@ -10,13 +10,15 @@ private final class DraftServer: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var posts: [(path: String, body: String)] = []
 
     nonisolated(unsafe) private static var heldPath: String?
+    nonisolated(unsafe) private static var passesBeforeHold = 0
     nonisolated(unsafe) private static var held: DraftServer?
 
-    static func reset(_ next: [String: [(Int, String)]], holding path: String? = nil) {
+    static func reset(_ next: [String: [(Int, String)]], holding path: String? = nil, after passes: Int = 0) {
         lock.withLock {
             replies = next
             posts = []
             heldPath = path
+            passesBeforeHold = passes
             held = nil
         }
     }
@@ -34,6 +36,10 @@ private final class DraftServer: URLProtocol, @unchecked Sendable {
     private static func hold(_ server: DraftServer) -> Bool {
         lock.withLock {
             guard let heldPath, server.request.url?.path == heldPath else { return false }
+            guard passesBeforeHold == 0 else {
+                passesBeforeHold -= 1
+                return false
+            }
             self.heldPath = nil
             held = server
             return true
@@ -313,17 +319,17 @@ final class PersonalDraftTests: XCTestCase {
     @MainActor
     func testCancellationDuringTheAccessCheckNeverSendsApply() async throws {
         let access = ClientApplyAccess(client: try await Self.makeClient())
-        let interruptions: [(@MainActor (PersonalAssistAuthority, PersonalDraftVersion) -> Void)?] = [
+        let interruptions: [(@MainActor (PersonalAssistAuthority, PersonalAssistGrant, PersonalDraftVersion) -> Void)?] = [
             nil,
-            { $0.edit(at: $1, "직접 고친 글") },
-            { authority, _ in authority.stylesChanged() },
-            { authority, _ in
+            { $0.edit("직접 고친 글", as: $1, at: $2) },
+            { authority, _, _ in authority.stylesChanged() },
+            { authority, _, _ in
                 guard let operation = authority.applyOperation else { return XCTFail("apply is not running") }
                 authority.cancelApply(operation)
             },
-            { authority, _ in authority.refresh() },
-            { authority, _ in authority.suspend() },
-            { authority, _ in authority.revokeAccess() },
+            { authority, _, _ in authority.refresh() },
+            { authority, _, _ in authority.suspend() },
+            { authority, _, _ in authority.revokeAccess() },
         ]
         for interrupt in interruptions {
             let authority = PersonalAssistAuthority()
@@ -344,7 +350,7 @@ final class PersonalDraftTests: XCTestCase {
             let task = try XCTUnwrap(authority.task)
             for _ in 0..<500 where !DraftServer.holding { try await Task.sleep(for: .milliseconds(10)) }
             XCTAssertTrue(DraftServer.holding)
-            interrupt?(authority, at)
+            interrupt?(authority, grant, at)
             DraftServer.release()
             await task.value
             await finishWork(authority)
@@ -456,6 +462,130 @@ final class PersonalDraftTests: XCTestCase {
             }
             XCTAssertEqual(result, expected)
             XCTAssertEqual(DraftServer.received.count, 1)
+        }
+    }
+
+    private static let otherDevice = (200, #"{"accountId":"user:1","deviceId":"ios.3"}"#)
+    private static let missingExampleId = (
+        200, #"{"accountId":"user:1","styleActive":true,"examples":[{"accountId":"user:1"}]}"#
+    )
+
+    func testStyleFailuresBeforeApplyRecheckTheOwnerAndNeverPost() async throws {
+        let client = try await Self.makeClient()
+        let operations: [() async throws -> Void] = [
+            { _ = try await client.personalExamples(settings) },
+            { _ = try await client.applyPersonalStyle(settings, to: source(), permit: PersonalSendPermit()) },
+        ]
+        let failures: [((Int, String), PersonalDraftFailure)] = [
+            ((400, "{}"), .rejected),
+            ((422, "{}"), .rejected),
+            ((500, "{}"), .unconfirmed),
+            ((200, "broken"), .unconfirmed),
+            (Self.missingExampleId, .invalidReply),
+            ((403, "{}"), .denied),
+        ]
+        for operation in operations {
+            for (reply, kept) in failures {
+                let owners: [((Int, String), PersonalDraftFailure)] = [
+                    ((200, Self.context), kept), ((500, "{}"), kept),
+                    ((403, "{}"), .denied), (Self.otherDevice, .denied),
+                ]
+                for (owner, expected) in owners {
+                    var replies = Self.writeReplies()
+                    replies[Self.contextPath] = [owner]
+                    replies[Self.stylePath] = [reply]
+                    DraftServer.reset(replies)
+                    let result = await failure(operation)
+                    XCTAssertEqual(result, expected, "style \(reply), owner \(owner)")
+                    XCTAssertTrue(DraftServer.received.isEmpty)
+                }
+            }
+        }
+    }
+
+    func testStyleFailuresAfterApplyStayUnconfirmedUnlessAccessIsLost() async throws {
+        let client = try await Self.makeClient()
+        let failures: [((Int, String), PersonalDraftFailure)] = [
+            ((400, "{}"), .unconfirmed),
+            ((422, #"{"error":{"code":"style_facts_unverified"}}"#), .unconfirmed),
+            ((409, #"{"error":{"code":"style_unavailable"}}"#), .unconfirmed),
+            ((500, "{}"), .unconfirmed),
+            ((200, "broken"), .unconfirmed),
+            (Self.missingExampleId, .unconfirmed),
+            ((401, "{}"), .denied),
+            ((403, "{}"), .denied),
+        ]
+        for (reply, kept) in failures {
+            let owners: [((Int, String), PersonalDraftFailure)] = [
+                ((200, Self.context), kept), ((500, "{}"), kept), ((200, "broken"), kept),
+                ((403, "{}"), .denied), (Self.otherDevice, .denied),
+            ]
+            for (owner, expected) in owners {
+                var replies = Self.writeReplies()
+                replies[Self.contextPath] = [(200, Self.context), owner]
+                replies[Self.stylePath] = [Self.style("e1"), reply]
+                DraftServer.reset(replies)
+                let result = await failure {
+                    try await client.applyPersonalStyle(settings, to: source(), permit: PersonalSendPermit())
+                }
+                XCTAssertEqual(result, expected, "style \(reply), owner \(owner)")
+                XCTAssertEqual(DraftServer.received.map(\.path), [Self.applyPath])
+            }
+        }
+    }
+
+    func testUnreadablePostRepliesRecheckTheOwnerAndAreNeverApplied() async throws {
+        let client = try await Self.makeClient()
+        let operations: [(String, () async throws -> Void)] = [
+            (Self.createPath, {
+                _ = try await client.createPersonalDraft(
+                    settings, key: "key", input: "감사 인사", permit: PersonalSendPermit()
+                )
+            }),
+            (Self.applyPath, {
+                _ = try await client.applyPersonalStyle(settings, to: source(), permit: PersonalSendPermit())
+            }),
+        ]
+        let owners: [((Int, String), PersonalDraftFailure)] = [
+            ((200, Self.context), .unconfirmed), ((500, "{}"), .unconfirmed),
+            ((403, "{}"), .denied), (Self.otherDevice, .denied),
+        ]
+        for (path, operation) in operations {
+            for (owner, expected) in owners {
+                var replies = Self.writeReplies()
+                replies[Self.contextPath] = [(200, Self.context), owner]
+                replies[path] = [(200, "broken")]
+                DraftServer.reset(replies)
+                let result = await failure(operation)
+                XCTAssertEqual(result, expected, "\(path), owner \(owner)")
+                XCTAssertEqual(DraftServer.received.map(\.path), [path])
+            }
+        }
+
+        var state = PersonalDraftState(source())
+        XCTAssertTrue(state.start(at: state.version))
+        state.finish(at: state.version, .failure(.unconfirmed))
+        XCTAssertEqual(state.phase, .ready)
+        XCTAssertEqual(state.body, "감사합니다")
+    }
+
+    func testCancellationDuringStyleReadsIsNotReportedAsAFailure() async throws {
+        let client = try await Self.makeClient()
+        for passes in [0, 1] {
+            DraftServer.reset(Self.writeReplies(), holding: Self.stylePath, after: passes)
+            let task = Task {
+                try await client.applyPersonalStyle(settings, to: source(), permit: PersonalSendPermit())
+            }
+            for _ in 0..<500 where !DraftServer.holding { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(DraftServer.holding)
+            task.cancel()
+            do {
+                _ = try await task.value
+                XCTFail("cancelled apply returned a draft")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+            }
+            XCTAssertEqual(DraftServer.received.count, passes)
         }
     }
 

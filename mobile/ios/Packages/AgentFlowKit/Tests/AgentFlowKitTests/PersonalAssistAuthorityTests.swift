@@ -363,7 +363,7 @@ final class PersonalAssistAuthorityTests: XCTestCase {
             authority.open(current)
             authority.type("이전 입력", as: old)
             authority.typeExample("이전 예문", as: old)
-            authority.edit(at: version, "이전 초안")
+            authority.edit("이전 초안", as: old, at: version)
             authority.revokeExamples(old)
             authority.apply(current, at: version)
             XCTAssertEqual(authority.editor.input, "")
@@ -453,11 +453,16 @@ final class PersonalAssistAuthorityTests: XCTestCase {
             for editing in [false, true] {
                 let (authority, access) = try await drafted()
                 let at = try XCTUnwrap(authority.editor.state).version
-                authority.apply(try XCTUnwrap(authority.grant), at: at)
+                let grant = try XCTUnwrap(authority.grant)
+                authority.apply(grant, at: at)
                 let task = try XCTUnwrap(authority.task)
                 let write = await access.next()
                 if refreshing { authority.refresh() }
-                if editing { authority.edit(at: at, "직접 고친 글") } else { authority.cancelApply(try XCTUnwrap(authority.applyOperation)) }
+                if editing {
+                    authority.edit("직접 고친 글", as: grant, at: at)
+                } else {
+                    authority.cancelApply(try XCTUnwrap(authority.applyOperation))
+                }
                 write.succeed(.styled(Self.styled))
                 await task.value
                 if refreshing {
@@ -563,16 +568,189 @@ final class PersonalAssistAuthorityTests: XCTestCase {
     func testLateEditsWhileHiddenAreKeptWithoutOpening() async throws {
         let (authority, access) = try await drafted()
         let first = try XCTUnwrap(authority.editor.state).version
+        let old = try XCTUnwrap(authority.grant)
         authority.refresh()
-        authority.edit(at: first, "직접 고친 글")
+        for text in ["직접", "직접 고친 글"] {
+            authority.edit(text, as: old, at: first)
+            XCTAssertEqual(authority.editor.state?.body, text)
+        }
         XCTAssertNil(authority.grant)
         let second = try XCTUnwrap(authority.editor.state).version
-        authority.edit(at: second, "이어서 고친 글")
-        authority.edit(at: first, "늦은 입력")
+        authority.edit("이어서 고친 글", as: old, at: second)
+        authority.edit("늦은 입력", as: old, at: first)
         try await prove(authority, access)
         XCTAssertEqual(authority.editor.state?.body, "이어서 고친 글")
         authority.apply(try XCTUnwrap(authority.grant), at: first)
         XCTAssertNil(authority.work)
+    }
+
+    func testAnEditFromBeforeReauthCannotStopANewerApply() async throws {
+        let (authority, access) = try await drafted()
+        let old = try XCTUnwrap(authority.grant)
+        let at = try XCTUnwrap(authority.editor.state).version
+        authority.refresh()
+        try await prove(authority, access)
+        let current = try XCTUnwrap(authority.grant)
+        XCTAssertGreaterThan(current.generation, old.generation)
+
+        authority.apply(current, at: at)
+        let operation = try XCTUnwrap(authority.applyOperation)
+        let task = try XCTUnwrap(authority.task)
+        let write = await access.next()
+        XCTAssertEqual(write.name, "apply")
+        authority.edit("늦은 입력", as: old, at: at)
+        XCTAssertEqual(authority.applyOperation, operation)
+        XCTAssertEqual(authority.editor.state?.version, at)
+        XCTAssertEqual(authority.editor.state?.body, "감사합니다")
+        XCTAssertEqual(authority.editor.state?.phase, .pending)
+
+        authority.edit("새로 고친 글", as: current, at: at)
+        XCTAssertNil(authority.work)
+        XCTAssertEqual(authority.editor.state?.phase, .closed)
+        authority.edit("늦은 입력", as: old, at: at)
+        write.succeed(.styled(Self.styled))
+        await task.value
+        XCTAssertNil(authority.work)
+        XCTAssertNotNil(authority.grant)
+        XCTAssertEqual(authority.editor.state?.body, "새로 고친 글")
+        authority.edit("새로 고친 글!", as: current, at: at)
+        XCTAssertEqual(authority.editor.state?.body, "새로 고친 글!")
+    }
+
+    func testNewerDraftActivityRejectsEditsFromTheOldGrant() async throws {
+        for activity in ["edit", "cancel", "refused", "undo", "reopen"] {
+            let (authority, access) = try await (activity == "undo" ? applied() : drafted())
+            let old = try XCTUnwrap(authority.grant)
+            authority.refresh()
+            try await prove(authority, access)
+            let current = try XCTUnwrap(authority.grant)
+            let at = try XCTUnwrap(authority.editor.state).version
+            switch activity {
+            case "edit":
+                authority.edit("감사합니다", as: current, at: at)
+                XCTAssertEqual(authority.editor.state?.phase, .ready)
+            case "cancel":
+                authority.apply(current, at: at)
+                authority.cancelApply(try XCTUnwrap(authority.applyOperation))
+            case "refused":
+                authority.apply(current, at: at)
+                try await answer(
+                    authority, access, "apply", .failure(PersonalDraftFailure.refused("style_pending"))
+                )
+            case "undo":
+                authority.undo(current, at: at)
+            default:
+                authority.close(current)
+                let reopened = try XCTUnwrap(authority.grant)
+                authority.open(reopened)
+                authority.edit("늦은 입력", as: old, at: at)
+                XCTAssertNil(authority.editor.state)
+                authority.type("감사 인사", as: reopened)
+                authority.create(reopened)
+                try await answer(authority, access, "create", .success(.draft(Self.draft())))
+                authority.edit("늦은 입력", as: current, at: at)
+            }
+            let latest = try XCTUnwrap(authority.editor.state).version
+            authority.edit("늦은 입력", as: old, at: latest)
+            XCTAssertEqual(authority.editor.state?.body, "감사합니다", activity)
+            XCTAssertEqual(authority.editor.state?.version, latest, activity)
+            authority.edit("새로 고친 글", as: try XCTUnwrap(authority.grant), at: latest)
+            XCTAssertEqual(authority.editor.state?.body, "새로 고친 글", activity)
+        }
+    }
+
+    func testAReplacedComposerRejectsCallbacksFromTheSameGeneration() async throws {
+        for discarding in [false, true] {
+            for refreshing in [false, true] {
+                let (authority, access) = try await (discarding ? drafted() : typed())
+                let old = try XCTUnwrap(authority.grant)
+                let version = authority.editor.state?.version
+                if discarding {
+                    authority.discard(old)
+                } else {
+                    authority.close(old)
+                    authority.type("닫힌 뒤 입력", as: old)
+                    XCTAssertEqual(authority.editor.input, "")
+                    authority.open(old)
+                    XCTAssertFalse(authority.editor.opened)
+                    authority.open(try XCTUnwrap(authority.grant))
+                }
+                let current = try XCTUnwrap(authority.grant)
+                XCTAssertEqual(current.generation, old.generation)
+                XCTAssertGreaterThan(current.draftSerial, old.draftSerial)
+                XCTAssertTrue(authority.editor.opened)
+                for text in ["늦", "늦은", "늦은 입력"] { authority.type(text, as: old) }
+                XCTAssertEqual(authority.editor.input, "")
+
+                authority.type("새 입력", as: current)
+                if refreshing { authority.refresh() }
+                authority.type("늦은 입력", as: old)
+                authority.create(old)
+                authority.open(old)
+                authority.discard(old)
+                authority.close(old)
+                if let version {
+                    authority.edit("늦은 입력", as: old, at: version)
+                    authority.apply(old, at: version)
+                    authority.undo(old, at: version)
+                }
+                XCTAssertTrue(authority.editor.opened)
+                XCTAssertEqual(authority.editor.input, "새 입력")
+                XCTAssertNil(authority.editor.state)
+                XCTAssertEqual(authority.work, refreshing ? .load : nil)
+                if refreshing {
+                    for text in ["새 입력!", "새 입력!!"] { authority.type(text, as: current) }
+                    try await prove(authority, access)
+                    authority.type("늦은 입력", as: old)
+                    XCTAssertEqual(authority.editor.input, "새 입력!!")
+                }
+                authority.create(try XCTUnwrap(authority.grant))
+                try await answer(authority, access, "create", .success(.draft(Self.draft())))
+                XCTAssertEqual(authority.editor.state?.phase, .ready)
+            }
+        }
+    }
+
+    func testARepeatedOpenKeepsTheTextTypedSinceTheFirst() async throws {
+        let (authority, _) = try await ready()
+        let grant = try XCTUnwrap(authority.grant)
+        authority.open(grant)
+        authority.type("감사 인사", as: grant)
+        authority.open(grant)
+        XCTAssertEqual(authority.editor.input, "감사 인사")
+    }
+
+    func testReplacingTheComposerKeepsExampleInputValid() async throws {
+        let (authority, access) = try await typed()
+        let old = try XCTUnwrap(authority.grant)
+        authority.close(old)
+        authority.typeExample("예문", as: old)
+        XCTAssertEqual(authority.exampleText, "예문")
+        authority.save(old)
+        try await answer(authority, access, "save", .success(.settings(Self.settings)))
+        try await prove(authority, access)
+        XCTAssertEqual(authority.exampleText, "")
+    }
+
+    func testARejectedRevokeReconfirmsWithoutTheSaveMessage() async throws {
+        let (authority, access) = try await applied()
+        let old = try XCTUnwrap(authority.grant)
+        authority.typeExample("예문", as: old)
+        authority.revokeExamples(old)
+        try await answer(authority, access, "revoke", .failure(ReplyStyleFailure.rejected))
+        XCTAssertEqual(authority.exampleNotice, "예문 철회 결과를 확인하지 못했어요.")
+        XCTAssertNil(authority.grant)
+        XCTAssertEqual(authority.work, .load)
+        try await prove(authority, access)
+        XCTAssertEqual(authority.exampleNotice, "예문 철회 결과를 확인하지 못했어요.")
+        XCTAssertEqual(authority.exampleText, "예문")
+        XCTAssertEqual(authority.editor.state?.body, "감사합니다")
+        XCTAssertEqual(access.log.filter { $0 == "revoke" }.count, 1)
+
+        authority.save(try XCTUnwrap(authority.grant))
+        try await answer(authority, access, "save", .failure(ReplyStyleFailure.rejected))
+        XCTAssertNotNil(authority.grant)
+        XCTAssertEqual(authority.exampleNotice, "예문을 저장하지 못했어요. 입력 내용을 확인하세요.")
     }
 
     func testRefreshOrBackgroundWithdrawsWorkThatWasNotSent() async throws {

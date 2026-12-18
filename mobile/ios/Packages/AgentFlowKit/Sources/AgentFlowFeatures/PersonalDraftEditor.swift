@@ -54,11 +54,13 @@ struct PersonalDraftState {
         write(original, .closed, message)
     }
 
+    func acceptsEdit(at: PersonalDraftVersion) -> Bool {
+        at.source == version.source && (typingStart...version.revision).contains(at.revision)
+    }
+
     @discardableResult
     mutating func edit(at: PersonalDraftVersion, _ text: String) -> Bool {
-        guard at.source == version.source, (typingStart...version.revision).contains(at.revision) else {
-            return false
-        }
+        guard acceptsEdit(at: at) else { return false }
         let changed = !text.utf8.elementsEqual(body.utf8)
         if changed { write(text, .closed) }
         typingStart = at.revision

@@ -27,6 +27,11 @@ enum Action {
     Revoke,
 }
 
+struct Settled {
+    kept: bool,
+    reload: bool,
+}
+
 impl Editor {
     fn available(&self, tab: SettingsTab, caps: Option<&Capabilities>) -> bool {
         self.entered
@@ -107,6 +112,13 @@ impl Editor {
         self.reload = self.busy;
     }
 
+    fn examples_replaced(&self, next: Option<&PersonalStyle>) -> bool {
+        self.owner
+            .as_ref()
+            .zip(next)
+            .is_some_and(|(known, style)| !known.same_examples(style))
+    }
+
     fn complete(
         &mut self,
         generation: &Arc<()>,
@@ -118,13 +130,10 @@ impl Editor {
         }
         let connected = self.connected.take();
         let reload = self.reload;
+        let replaced = self.examples_replaced(result.as_ref());
         let mut draft = std::mem::take(&mut self.draft);
         let mut owner = self.owner.take();
-        let resized = matches!(
-            (&owner, &result),
-            (Some(known), Some(style)) if known.count() != style.count()
-        );
-        if mutation || resized {
+        if mutation || replaced {
             draft.examples_changed();
         } else if result.is_none() {
             draft.authority_uncertain();
@@ -153,6 +162,34 @@ impl Editor {
             self.draft.release_held();
         }
         kept
+    }
+
+    fn settle(
+        &mut self,
+        generation: &Arc<()>,
+        active: Option<&desk_protocol::SessionGate>,
+        available: bool,
+        result: Result<PersonalStyle, desk_protocol::DeskError>,
+        mutation: bool,
+    ) -> Option<Settled> {
+        if !self.busy
+            || !Arc::ptr_eq(&self.generation, generation)
+            || !active.is_some_and(|gate| self.matches_gate(gate))
+        {
+            return None;
+        }
+        if !available || matches!(result, Err(desk_protocol::DeskError::SessionRevoked)) {
+            let connected = self.connected.take();
+            self.reset();
+            self.connected = connected;
+            return Some(Settled {
+                kept: false,
+                reload: false,
+            });
+        }
+        let reload = self.reload && result.is_ok();
+        let kept = self.complete(generation, result.ok(), mutation);
+        Some(Settled { kept, reload })
     }
 }
 
@@ -259,7 +296,7 @@ impl SettingsPane {
         self.blur_locked_personal_field();
         cx.notify();
         let (tx, rx) = async_channel::bounded(1);
-        let worker = client.clone();
+        let worker = client;
         let task = runtime.spawn(async move {
             if cycle != worker.gate().connection_cycle() || worker.is_session_revoked() {
                 let _ = tx.send(Err(desk_protocol::DeskError::SessionRevoked)).await;
@@ -279,27 +316,24 @@ impl SettingsPane {
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
-                    if !Arc::ptr_eq(&view.personal.generation, &generation) {
-                        return;
-                    }
-                    let reload = view.personal.reload;
-                    let current = view
+                    let active = view
                         .backend_client_and_runtime()
-                        .is_some_and(|(active, _)| view.personal.matches_gate(active.gate()));
-                    if !matches!(result, Err(desk_protocol::DeskError::SessionRevoked))
-                        && view.personal_available()
-                        && current
-                    {
-                        if !view.personal.complete(&generation, result.ok(), mutation) {
+                        .map(|(active, _)| active.gate().clone());
+                    let available = view.personal_available();
+                    if let Some(settled) = view.personal.settle(
+                        &generation,
+                        active.as_ref(),
+                        available,
+                        result,
+                        mutation,
+                    ) {
+                        if !settled.kept {
                             view.blur_personal_fields();
                         }
                         view.blur_locked_personal_field();
-                    } else {
-                        view.reset_personal_style();
-                        view.personal.connected = Some((client.gate().clone(), cycle));
-                    }
-                    if reload && !view.personal.failed {
-                        view.run_personal_action(Action::Load, cx);
+                        if settled.reload {
+                            view.run_personal_action(Action::Load, cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -506,13 +540,25 @@ mod tests {
     }
 
     pub(super) fn style_with(account: &str, count: usize) -> PersonalStyle {
+        style_from(account, vec![json!({"accountId":account}); count])
+    }
+
+    fn style_ids(account: &str, ids: &[&str]) -> PersonalStyle {
+        let examples = ids
+            .iter()
+            .map(|id| json!({"accountId":account,"exampleId":id}))
+            .collect();
+        style_from(account, examples)
+    }
+
+    fn style_from(account: &str, examples: Vec<serde_json::Value>) -> PersonalStyle {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let context = json!({"accountId":account,"deviceId":"d"}).to_string();
-        let examples = vec![json!({"accountId":account}); count];
+        let active = !examples.is_empty();
         let style =
-            json!({"accountId":account,"styleActive":count > 0,"examples":examples}).to_string();
+            json!({"accountId":account,"styleActive":active,"examples":examples}).to_string();
         let server = std::thread::spawn(move || {
             for payload in [&context, &style, &context] {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -541,6 +587,25 @@ mod tests {
             .unwrap();
         server.join().unwrap();
         style
+    }
+
+    #[test]
+    fn a_refresh_detects_same_count_replacements_but_ignores_order() {
+        let mut editor = Editor::default();
+        let first = style_ids("a", &["e1", "e2"]);
+        assert!(!editor.examples_replaced(Some(&first)));
+        let load = editor.begin();
+        editor.complete(&load, Some(first), false);
+        assert!(!editor.examples_replaced(None));
+        assert!(!editor.examples_replaced(Some(&style_ids("a", &["e2", "e1"]))));
+        assert!(editor.examples_replaced(Some(&style_with("a", 2))));
+
+        let next = style_ids("a", &["e1", "e3"]);
+        assert!(editor.examples_replaced(Some(&next)));
+        let load = editor.begin();
+        assert!(editor.complete(&load, Some(next), false));
+        assert!(!editor.examples_replaced(Some(&style_ids("a", &["e3", "e1"]))));
+        assert!(editor.examples_replaced(Some(&style_ids("a", &["e1", "e2"]))));
     }
 
     #[test]
@@ -673,6 +738,131 @@ mod tests {
         editor.complete(&load, Some(style_for("a")), false);
         assert!(!editor.reload);
         assert_eq!(editor.input.text(), "작성 중");
+    }
+
+    fn saving(gate: &desk_protocol::SessionGate) -> (Editor, Arc<()>) {
+        let mut editor = typed("a", "작성 중");
+        editor.connected = Some((gate.clone(), gate.connection_cycle()));
+        let run = editor.begin();
+        editor.submitted = Some("작성 중".into());
+        editor.examples_changed();
+        (editor, run)
+    }
+
+    fn assert_untouched(editor: &Editor, run: &Arc<()>, gate: &desk_protocol::SessionGate) {
+        assert!(editor.busy);
+        assert!(editor.reload);
+        assert!(!editor.failed);
+        assert!(Arc::ptr_eq(&editor.generation, run));
+        assert_eq!(editor.submitted.as_deref(), Some("작성 중"));
+        assert_eq!(editor.input.text(), "작성 중");
+        assert!(editor.style.is_some());
+        assert!(editor.owner.as_ref().unwrap().same_owner(&style_for("a")));
+        assert!(editor.connected.as_ref().unwrap().0.same_connection(gate));
+    }
+
+    fn replies() -> [Result<PersonalStyle, desk_protocol::DeskError>; 3] {
+        [
+            Ok(style_for("b")),
+            Err(desk_protocol::DeskError::Transport("test".into())),
+            Err(desk_protocol::DeskError::SessionRevoked),
+        ]
+    }
+
+    #[test]
+    fn a_stale_reply_leaves_the_pending_refresh_to_the_active_run() {
+        let gate = desk_protocol::SessionGate::open();
+        for available in [true, false] {
+            for reply in replies() {
+                let (mut editor, active) = saving(&gate);
+                let stale = Arc::new(());
+                assert!(
+                    editor
+                        .settle(&stale, Some(&gate), available, reply, true)
+                        .is_none()
+                );
+                assert_untouched(&editor, &active, &gate);
+
+                let settled = editor
+                    .settle(&active, Some(&gate), true, Ok(style_for("a")), true)
+                    .unwrap();
+                assert!(settled.kept);
+                assert!(settled.reload);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_from_a_replaced_connection_changes_nothing() {
+        for case in ["swapped", "missing", "resumed", "revoked"] {
+            for reply in replies() {
+                let gate = desk_protocol::SessionGate::open();
+                let (mut editor, run) = saving(&gate);
+                let active = match case {
+                    "swapped" => Some(desk_protocol::SessionGate::open()),
+                    "missing" => None,
+                    "resumed" => {
+                        gate.advance_connection_cycle();
+                        Some(gate.clone())
+                    }
+                    _ => {
+                        gate.revoke();
+                        Some(gate.clone())
+                    }
+                };
+                assert!(
+                    editor
+                        .settle(&run, active.as_ref(), true, reply, true)
+                        .is_none(),
+                    "{case}"
+                );
+                assert_untouched(&editor, &run, &gate);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pending_refresh_is_consumed_once_after_success() {
+        let gate = desk_protocol::SessionGate::open();
+        let (mut editor, run) = saving(&gate);
+        let settled = editor
+            .settle(&run, Some(&gate), true, Ok(style_for("a")), true)
+            .unwrap();
+        assert!(settled.reload);
+        assert!(!editor.reload);
+        assert!(!editor.busy);
+        assert!(editor.matches_gate(&gate));
+        assert!(
+            editor
+                .settle(&run, Some(&gate), true, Ok(style_for("a")), true)
+                .is_none()
+        );
+
+        let load = editor.begin();
+        let settled = editor
+            .settle(&load, Some(&gate), true, Ok(style_for("a")), false)
+            .unwrap();
+        assert!(!settled.reload);
+    }
+
+    #[test]
+    fn an_unsuccessful_current_reply_does_not_start_the_pending_refresh() {
+        for (reply, failed) in [
+            (desk_protocol::DeskError::Transport("test".into()), true),
+            (desk_protocol::DeskError::SessionRevoked, false),
+        ] {
+            let gate = desk_protocol::SessionGate::open();
+            let (mut editor, run) = saving(&gate);
+            let settled = editor
+                .settle(&run, Some(&gate), true, Err(reply), true)
+                .unwrap();
+            assert!(!settled.reload);
+            assert!(!editor.busy);
+            assert!(!editor.reload);
+            assert_eq!(editor.failed, failed);
+            assert!(editor.style.is_none());
+            assert!(editor.matches_gate(&gate));
+        }
     }
 
     #[test]

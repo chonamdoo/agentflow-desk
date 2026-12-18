@@ -61,7 +61,7 @@ struct StyledReply {
     styled_draft: String,
 }
 
-fn valid_request_id(id: &str) -> bool {
+pub(super) fn valid_request_id(id: &str) -> bool {
     !matches!(id, "." | "..")
         && (1..=128).contains(&id.len())
         && id
@@ -363,6 +363,7 @@ mod tests {
             binding: Binding::capture(client.gate()),
             identity: identity(),
             count: 0,
+            example_ids: Some(Vec::new()),
         };
         assert_eq!(
             client
@@ -543,6 +544,7 @@ mod tests {
             binding: Binding::capture(client.gate()),
             identity: identity(),
             count: 0,
+            example_ids: Some(Vec::new()),
         };
         assert_eq!(
             client

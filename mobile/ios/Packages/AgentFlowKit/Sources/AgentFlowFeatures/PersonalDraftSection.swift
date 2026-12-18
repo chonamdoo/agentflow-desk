@@ -48,7 +48,10 @@ struct PersonalDraftSection: View {
             .font(.footnote)
         TextField(
             "개인 답장 초안",
-            text: Binding(get: { authority.editor.state?.body ?? "" }, set: { authority.edit(at: version, $0) }),
+            text: Binding(
+                get: { authority.editor.state?.body ?? "" },
+                set: { authority.edit($0, as: grant, at: version) }
+            ),
             axis: .vertical
         )
         .textFieldStyle(.roundedBorder)
@@ -62,7 +65,7 @@ struct PersonalDraftSection: View {
         if draft.phase == .applied {
             action("되돌리기") { authority.undo(grant, at: version) }.buttonStyle(.bordered)
         }
-        action("초안 버리고 새로 작성") { authority.open(grant) }.buttonStyle(.bordered)
+        action("초안 버리고 새로 작성") { authority.discard(grant) }.buttonStyle(.bordered)
     }
 
     private func action(_ title: String, perform: @escaping () -> Void) -> some View {
