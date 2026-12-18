@@ -7231,6 +7231,13 @@ impl BotsPane {
     }
 
     #[cfg(feature = "test-support")]
+    pub(crate) fn sends_started(&self) -> (u64, bool) {
+        let sending = !self.pending_bot_prompts.is_empty()
+            || self.room_deliveries.values().any(|room| room.sending);
+        (self.next_bot_prompt, sending)
+    }
+
+    #[cfg(feature = "test-support")]
     pub(crate) fn room_delivery_error(&self, room_id: &str) -> Option<&str> {
         self.room_deliveries.get(room_id)?.error.as_deref()
     }
