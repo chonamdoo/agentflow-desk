@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
-    ast::{AssignmentTarget, AssignmentTargetProperty, BindingPattern},
+    ast::{AssignmentTarget, AssignmentTargetProperty, BindingPattern, Expression},
 };
 use oxc_parser::Parser;
 use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
@@ -17,6 +17,7 @@ type Groups = BTreeMap<String, BTreeSet<String>>;
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Value<'a> {
     Client,
+    Property,
     Group(&'a str),
 }
 
@@ -75,7 +76,12 @@ pub(super) fn module_client_sites(
             }
         } else if let Some((_, Some(key))) = member(kind) {
             if client_name(key) {
-                walk.pending.push((node.id(), Value::Client));
+                let origin = if key == "api" {
+                    Value::Property
+                } else {
+                    Value::Client
+                };
+                walk.pending.push((node.id(), origin));
             } else if let Some((group, methods)) = groups.get_key_value(key)
                 && let Some((object, Some(method))) = member(nodes.parent_kind(node.id()))
                 && object == kind.span()
@@ -131,6 +137,7 @@ impl<'s> Walk<'_, 's> {
     fn destructured(&mut self, id: NodeId, key: Option<&str>) {
         match key {
             None => self.record(id, Value::Client, None),
+            Some(key) if client_name(key) => self.record(id, Value::Client, None),
             Some(key) => {
                 if let Some((group, _)) = self.groups.get_key_value(key) {
                     self.record(id, Value::Group(group), None);
@@ -155,23 +162,34 @@ impl<'s> Walk<'_, 's> {
         );
         let mut read = false;
         for reference in self.semantic.symbol_references(symbol) {
-            if !reference.is_read()
-                || reference.is_write()
-                || reference.is_type()
-                || reference.flags().is_value_as_type()
-            {
+            if !reference.is_read() || reference.is_type() || reference.flags().is_value_as_type() {
                 continue;
             }
             let at = reference.node_id();
-            if value == Value::Client
+            if !matches!(value, Value::Group(_))
                 && !self
                     .module
                     .contains(&(nodes.kind(at).span().start as usize))
             {
                 continue;
             }
-            read = true;
-            self.pending.push((at, value));
+            if reference.is_write()
+                && let AstKind::AssignmentExpression(expr) = nodes.parent_kind(at)
+                && expr.operator.is_logical()
+                && expr.left.span() == nodes.kind(at).span()
+            {
+                let assignment = nodes.parent_id(at);
+                if !matches!(
+                    nodes.parent_kind(assignment),
+                    AstKind::ExpressionStatement(_)
+                ) {
+                    self.pending.push((assignment, value));
+                    read = true;
+                }
+            } else {
+                read = true;
+                self.pending.push((at, value));
+            }
         }
         if matches!(value, Value::Group(_)) && ((!read && !result_used) || exported) {
             self.record(id, value, None);
@@ -187,7 +205,7 @@ impl<'s> Walk<'_, 's> {
             && object == span
         {
             match (value, key) {
-                (Value::Client, Some(key)) => {
+                (Value::Client | Value::Property, Some(key)) => {
                     if let Some((group, _)) = self.groups.get_key_value(key) {
                         self.pending.push((parent, Value::Group(group)));
                     }
@@ -221,11 +239,11 @@ impl<'s> Walk<'_, 's> {
                 }
             }
             AstKind::NewExpression(expr)
-                if value == Value::Client && expr.callee.span() == span => {}
+                if !matches!(value, Value::Group(_)) && expr.callee.span() == span => {}
             AstKind::CallExpression(expr)
-                if value == Value::Client && expr.callee.span() == span => {}
+                if !matches!(value, Value::Group(_)) && expr.callee.span() == span => {}
             AstKind::VariableDeclarator(var) => {
-                if value == Value::Client
+                if !matches!(value, Value::Group(_))
                     && let BindingPattern::ObjectPattern(pattern) = &var.id
                 {
                     for prop in &pattern.properties {
@@ -257,7 +275,9 @@ impl<'s> Walk<'_, 's> {
                             !matches!(nodes.parent_kind(parent), AstKind::ExpressionStatement(_)),
                         );
                     }
-                    AssignmentTarget::ObjectAssignmentTarget(pattern) if value == Value::Client => {
+                    AssignmentTarget::ObjectAssignmentTarget(pattern)
+                        if !matches!(value, Value::Group(_)) =>
+                    {
                         for prop in &pattern.properties {
                             match prop {
                                 AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
@@ -273,7 +293,9 @@ impl<'s> Walk<'_, 's> {
                         }
                     }
                     AssignmentTarget::StaticMemberExpression(dest)
-                        if value == Value::Client && client_name(&dest.property.name) => {}
+                        if value == Value::Property
+                            && matches!(dest.object, Expression::ThisExpression(_))
+                            && dest.property.name == "api" => {}
                     _ => self.record(id, value, None),
                 }
                 if matches!(nodes.parent_kind(parent), AstKind::ExpressionStatement(_)) {
