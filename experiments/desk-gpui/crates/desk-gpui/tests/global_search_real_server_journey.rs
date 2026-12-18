@@ -7,22 +7,25 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use desk_protocol::recall::{MemoryStatus, QuoteRef};
 use desk_protocol::{
-    DeskClient, DeskConfig, ServerTranscriptSearchHit, ServerTranscriptSearchQuery,
+    DeskClient, DeskConfig, DeskError, ServerTranscriptSearchHit, ServerTranscriptSearchQuery,
     StartSessionOutcome, StartSessionRequest, WhenBusy,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Application, Bounds, Entity, EntityInputHandler, Keystroke,
-    Modifiers, Window, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext, Application, AsyncApp, Bounds, Entity, EntityInputHandler,
+    Keystroke, Modifiers, Window, WindowBounds, WindowOptions, point, px, size,
 };
 
+use crate::backend::BackendController;
 use crate::global_search_modal::{
     GlobalSearchCallbacks, GlobalSearchClickProbe, GlobalSearchModal, SearchErrorKind,
     SearchSessionMeta,
 };
 use crate::theme::ThemeMode;
+use crate::thread_pane::ThreadPane;
 
 fn verify_project_picker(
     cx: &mut App,
@@ -316,7 +319,7 @@ fn spawn_guarded_server(
     }
 }
 
-fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
+fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<RecallStage, String> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir
         .ancestors()
@@ -378,7 +381,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         std::fs::create_dir_all(root.join(sub))
             .map_err(|e| format!("create temp dir {sub}: {e}"))?;
     }
-    let _dir_guard = TempDirGuard(root.clone());
+    let dir_guard = TempDirGuard(root.clone());
 
     let claude_bin = root.join("bin/claude");
     std::fs::write(
@@ -426,10 +429,12 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         .and_then(|s| s.trim_end_matches('/').parse().ok())
         .ok_or_else(|| format!("parse server port from {base_url}"))?;
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("build tokio runtime: {e}"))?;
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("build tokio runtime: {e}"))?,
+    );
     let client = DeskClient::new(
         DeskConfig::new(&base_url, token).map_err(|e| format!("desk config: {e}"))?,
     )
@@ -1084,7 +1089,7 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         ));
     }
 
-    let (_restarted_url, _restarted_guard) = spawn_guarded_server(
+    let (_, restarted_guard) = spawn_guarded_server(
         &server_bin,
         &root,
         &token_file,
@@ -1103,9 +1108,11 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         return Err("approved memory missing after restart".into());
     }
     let excluded = plan(std::slice::from_ref(&memory_id))?;
+    let after_exclusion = plan(&[])?;
     if !excluded.memory_ids.is_empty()
         || excluded.total_bytes != 0
-        || plan(&[])?.memory_ids != [memory_id.clone()]
+        || after_exclusion.memory_ids != restored.memory_ids
+        || after_exclusion.total_bytes != restored.total_bytes
     {
         return Err("one-shot exclusion changed persistent memory".into());
     }
@@ -1141,8 +1148,28 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
     if !revoked.memory_ids.is_empty() || revoked.total_bytes != 0 {
         return Err("revocation left memory in the next session".into());
     }
+    drop(restarted_guard);
+    let (_, second_restart_guard) = spawn_guarded_server(
+        &server_bin,
+        &root,
+        &token_file,
+        &migrations_dir,
+        bound_port,
+        "0.1.0-g21-e2e-second-restart",
+    )?;
+    let persisted = rt
+        .block_on(client.recall_memory(&memory_id))
+        .map_err(|e| format!("revoked memory after second restart: {e}"))?;
+    let next = plan(&[])?;
+    if persisted.status != MemoryStatus::Revoked
+        || !next.memory_ids.is_empty()
+        || next.total_bytes != 0
+    {
+        return Err("revocation did not survive the second restart".into());
+    }
     println!(
-        "CR4 approved=1 restarted=1 excluded_bytes=0 restored=1 remote_revoked=1 next_bytes=0"
+        "CR4 approved=1 restarted=2 excluded_bytes=0 restored_bytes={} remote_revoked=1 next_bytes=0",
+        restored.total_bytes
     );
     let _ = e2e_win.update(cx, |_, window, cx| {
         modal.update(cx, |m, cx| {
@@ -1326,15 +1353,334 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
         page2.hits.len(),
         expected_total
     );
+    Ok(RecallStage {
+        client,
+        session_id,
+        base_url,
+        token,
+        settings_file: root.join("data/settings.json"),
+        _server: second_restart_guard,
+        _dir: dir_guard,
+        rt,
+    })
+}
+
+struct RecallStage {
+    client: DeskClient,
+    session_id: String,
+    base_url: String,
+    token: &'static str,
+    settings_file: PathBuf,
+    _server: ChildGuard,
+    _dir: TempDirGuard,
+    rt: Arc<tokio::runtime::Runtime>,
+}
+
+impl RecallStage {
+    fn set_quote_access(&self, enabled: bool) -> Result<(), String> {
+        std::fs::write(
+            &self.settings_file,
+            serde_json::json!({"sessions":{"conversationQuote":enabled,"approvedRecall":true}})
+                .to_string(),
+        )
+        .map_err(|e| format!("write isolated recall settings: {e}"))
+    }
+}
+
+struct RecallUi {
+    window: AnyWindowHandle,
+    modal: Entity<GlobalSearchModal>,
+    pane: Entity<ThreadPane>,
+}
+
+fn open_hidden_recall(cx: &mut App, stage: &RecallStage) -> Result<RecallUi, String> {
+    super::composer_real_server_journey::http_post_json(
+        &stage.base_url,
+        stage.token,
+        &format!("/api/sessions/{}/unarchive", stage.session_id),
+        &serde_json::json!({}),
+    );
+    let capabilities = stage
+        .rt
+        .block_on(stage.client.get_snapshot())
+        .map_err(|e| format!("recall capabilities: {e}"))?
+        .capabilities;
+    let (ui_tx, _) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&stage.rt), ui_tx));
+    *backend.shared_client_slot().lock().expect("client slot") = Some(stage.client.clone());
+    let generation = backend.connection_generation();
+    let pane = cx.new(|cx| {
+        let mut pane = ThreadPane::new(
+            cx,
+            Arc::new(|_| panic!("recall selection sent a message")),
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+        );
+        pane.set_send_connection(generation, Arc::from(stage.base_url.as_str()));
+        pane.begin_session_load(&stage.session_id);
+        pane
+    });
+    let modal = cx.new(|cx| {
+        GlobalSearchModal::new(
+            cx,
+            GlobalSearchCallbacks {
+                on_search: Arc::new(|_, _, _| {}),
+                on_jump: Arc::new(|_, _, _| {}),
+                on_close: Arc::new(|| {}),
+            },
+        )
+    });
+    let root = modal.clone();
+    let window: AnyWindowHandle = cx
+        .open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(0.0), px(0.0)),
+                    size(px(1280.0), px(800.0)),
+                ))),
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            move |_, _| root,
+        )
+        .map_err(|e| format!("open hidden recall window: {e}"))?
+        .into();
+    window
+        .update(cx, |_, window, cx| {
+            modal.update(cx, |m, cx| {
+                m.open_recall_context(backend, pane.clone(), None, capabilities.as_ref(), cx);
+                m.open_and_focus(window, cx);
+                m.replace_text_in_range(None, RECALL_QUERY, window, cx);
+            });
+        })
+        .map_err(|e| format!("prepare hidden recall: {e}"))?;
+    Ok(RecallUi {
+        window,
+        modal,
+        pane,
+    })
+}
+
+const RECALL_QUERY: &str = "G21-E2E-MATCH";
+const RECALL_UNAVAILABLE_NOTICE: &str = "서버에서 이 기능을 사용할 수 없어요.";
+
+fn press_recall_key(window: &mut Window, cx: &mut App, key: &str, alt: bool) {
+    window.draw(cx).clear();
+    window.dispatch_keystroke(
+        Keystroke {
+            modifiers: Modifiers {
+                alt,
+                ..Default::default()
+            },
+            key: key.to_owned(),
+            key_char: None,
+        },
+        cx,
+    );
+    window.draw(cx).clear();
+}
+
+async fn wait_for_recall(
+    cx: &mut AsyncApp,
+    window: AnyWindowHandle,
+    description: &str,
+    mut step: impl FnMut(&mut Window, &mut App) -> bool,
+) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        if window
+            .update(cx, |_, window, cx| step(window, cx))
+            .map_err(|e| format!("{description}: {e}"))?
+        {
+            return Ok(());
+        }
+        if started.elapsed() > Duration::from_secs(10) {
+            return Err(format!("timed out waiting for {description}"));
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+}
+
+async fn open_owner_hits(cx: &mut AsyncApp, ui: &RecallUi) -> Result<(), String> {
+    ui.window
+        .update(cx, |_, window, cx| {
+            press_recall_key(window, cx, "enter", true);
+        })
+        .map_err(|e| format!("open owner search: {e}"))?;
+    wait_for_recall(cx, ui.window, "owner hits", |window, cx| {
+        press_recall_key(window, cx, "down", false);
+        let index = ui.modal.read(cx).selected_index();
+        if index > 1 {
+            press_recall_key(window, cx, "up", false);
+        }
+        ui.modal.read(cx).selected_index() == 1
+    })
+    .await
+}
+
+async fn quote_selected_source(
+    cx: &mut AsyncApp,
+    ui: &RecallUi,
+    expected: &QuoteRef,
+) -> Result<(), String> {
+    ui.window
+        .update(cx, |_, window, cx| {
+            press_recall_key(window, cx, "enter", false);
+        })
+        .map_err(|e| format!("open owner source: {e}"))?;
+    wait_for_recall(cx, ui.window, "one-time quote", |window, cx| {
+        press_recall_key(window, cx, "enter", true);
+        ui.pane.read(cx).recall_selection().is_some()
+    })
+    .await?;
+    let matches = ui
+        .window
+        .update(cx, |_, _, cx| {
+            ui.pane
+                .read(cx)
+                .recall_selection()
+                .is_some_and(|s| s.quotes() == std::slice::from_ref(expected))
+        })
+        .map_err(|e| format!("read one-time quote: {e}"))?;
+    if !matches {
+        return Err("hidden recall UI quoted a different original".into());
+    }
+    Ok(())
+}
+
+async fn verify_hidden_recall(
+    cx: &mut AsyncApp,
+    stage: &RecallStage,
+    ui: &RecallUi,
+) -> Result<(), String> {
+    let source = stage
+        .rt
+        .block_on(async {
+            let results = stage
+                .client
+                .search_owner_transcripts(&ServerTranscriptSearchQuery {
+                    include_archived: Some(false),
+                    ..ServerTranscriptSearchQuery::new(RECALL_QUERY)
+                })
+                .await?;
+            let hit = results
+                .hits
+                .get(1)
+                .ok_or_else(|| DeskError::Protocol("second owner hit missing".into()))?;
+            stage
+                .client
+                .owner_source(&hit.message.session_id, &hit.message.item_id)
+                .await
+        })
+        .map_err(|e| format!("expected original: {e}"))?;
+    let expected = source
+        .quote_ref()
+        .map_err(|e| format!("expected quote: {e}"))?;
+
+    open_owner_hits(cx, ui).await?;
+    quote_selected_source(cx, ui, &expected).await?;
+    ui.window
+        .update(cx, |_, _, cx| {
+            ui.pane
+                .update(cx, |pane, cx| pane.remove_revoked_recall(None, cx));
+        })
+        .map_err(|e| format!("clear one-time quote: {e}"))?;
+
+    open_owner_hits(cx, ui).await?;
+    stage.set_quote_access(false)?;
+    let stale_notice = ui
+        .window
+        .update(cx, |_, window, cx| {
+            let stale = ui.modal.read(cx).settled_recall_notice().is_some();
+            press_recall_key(window, cx, "enter", false);
+            stale
+        })
+        .map_err(|e| format!("request refused source: {e}"))?;
+    if stale_notice {
+        return Err("recall notice was already shown before the refused request".into());
+    }
+    match stage.rt.block_on(
+        stage
+            .client
+            .owner_source(&source.message.session_id, &source.message.item_id),
+    ) {
+        Err(DeskError::HttpStatus {
+            status: 503,
+            message,
+        }) if !message.contains(&source.text) => {}
+        Err(_) => return Err("unexpected refusal for the original".into()),
+        Ok(_) => return Err("refused original was still returned".into()),
+    }
+    let mut notice = None;
+    wait_for_recall(cx, ui.window, "refused original", |window, cx| {
+        window.draw(cx).clear();
+        notice = ui.modal.read(cx).settled_recall_notice();
+        notice.is_some()
+    })
+    .await?;
+    if notice != Some(RECALL_UNAVAILABLE_NOTICE) {
+        return Err(format!(
+            "unexpected notice for the refused original: {notice:?}"
+        ));
+    }
+    stage.set_quote_access(true)?;
+    for _ in 0..10 {
+        let retained = ui
+            .window
+            .update(cx, |_, window, cx| {
+                press_recall_key(window, cx, "down", false);
+                press_recall_key(window, cx, "enter", true);
+                ui.modal.read(cx).selected_index() != 0
+                    || ui.pane.read(cx).recall_selection().is_some()
+            })
+            .map_err(|e| format!("probe refused original: {e}"))?;
+        if retained {
+            return Err("refusal left an original in the hidden recall UI".into());
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+
+    ui.window
+        .update(cx, |_, window, cx| {
+            ui.modal.update(cx, |m, cx| {
+                m.replace_text_in_range(Some(0..RECALL_QUERY.len()), RECALL_QUERY, window, cx);
+            });
+        })
+        .map_err(|e| format!("reset refused recall: {e}"))?;
+    open_owner_hits(cx, ui).await?;
+    quote_selected_source(cx, ui, &expected).await?;
+    ui.window
+        .update(cx, |_, window, _| window.remove_window())
+        .map_err(|e| format!("close hidden recall: {e}"))?;
+    println!("CR4 hidden_ui_quote=1 refused_originals=0 recovered_quote=1");
     Ok(())
 }
 
 pub fn run() {
     Application::new().run(|cx: &mut App| {
-        if let Err(err) = verify_global_search_real_server_e2e(cx) {
-            eprintln!("FAIL: {err}");
-            std::process::exit(1);
-        }
-        std::process::exit(0);
+        let prepared = verify_global_search_real_server_e2e(cx)
+            .and_then(|stage| open_hidden_recall(cx, &stage).map(|ui| (stage, ui)));
+        let (stage, ui) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                eprintln!("FAIL: {err}");
+                std::process::exit(1);
+            }
+        };
+        cx.spawn(async move |cx| {
+            let result = verify_hidden_recall(cx, &stage, &ui).await;
+            drop(stage);
+            if let Err(err) = result {
+                eprintln!("FAIL: {err}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        })
+        .detach();
     });
 }
