@@ -219,6 +219,8 @@ pub enum RealtimeNotice {
         instance_id: Option<String>,
     },
     ProviderFailover(ProviderFailoverEvent),
+    PersonalStyleChanged,
+    PersonalAccessRevoked,
     ProvidersUpdated {
         provider: Option<String>,
         reason: Option<String>,
@@ -1181,6 +1183,8 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
             .map(RealtimeNotice::ProviderLimitReached)
             .into_iter()
             .collect(),
+        "personal_assist.style_changed" => vec![RealtimeNotice::PersonalStyleChanged],
+        "personal_assist.access_revoked" => vec![RealtimeNotice::PersonalAccessRevoked],
         "providers.updated" => vec![RealtimeNotice::ProvidersUpdated {
             provider: extract_non_empty_str(payload, &["provider", "providerId"]),
             reason: extract_non_empty_str(payload, &["reason"]),
@@ -1476,6 +1480,38 @@ fn initial_jitter_seed(base_url: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_private_personal_assist_notices() {
+        for (kind, revoked) in [
+            ("personal_assist.style_changed", false),
+            ("personal_assist.access_revoked", true),
+        ] {
+            let frame = serde_json::json!({
+                "type": "events",
+                "events": [{
+                    "seq": 1,
+                    "type": kind,
+                    "payload": {},
+                    "sessionId": null,
+                    "ts": 1_766_000_000_000_i64
+                }]
+            });
+            let WsServerMessage::Events { events } = serde_json::from_value(frame).unwrap() else {
+                panic!("expected an events frame");
+            };
+            let notices = classify_realtime_event_notices(&events[0]);
+            assert_eq!(notices.len(), 1);
+            assert_eq!(
+                matches!(notices[0], RealtimeNotice::PersonalAccessRevoked),
+                revoked
+            );
+            assert_eq!(
+                matches!(notices[0], RealtimeNotice::PersonalStyleChanged),
+                !revoked
+            );
+        }
+    }
 
     #[test]
     fn classifies_provider_limit_with_exact_retry_text_and_optional_metadata() {

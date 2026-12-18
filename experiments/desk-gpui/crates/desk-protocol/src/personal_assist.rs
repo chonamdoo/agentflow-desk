@@ -1,7 +1,11 @@
 use crate::{DeskClient, DeskError, SessionGate, client::decode_json_response};
-use reqwest::{Method, RequestBuilder};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
+
+mod drafts;
+
+pub use drafts::{PersonalDraft, PersonalDraftError};
 
 pub const EXAMPLE_LIMIT: usize = 10;
 pub const EXAMPLE_CHARS: usize = 1000;
@@ -66,18 +70,42 @@ pub struct PersonalStyle {
     binding: Binding,
     identity: Identity,
     count: usize,
+    example_ids: Option<Vec<String>>,
 }
 
 impl PersonalStyle {
     pub fn count(&self) -> usize {
         self.count
     }
+
+    pub fn same_owner(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+
+    pub fn same_examples(&self, other: &Self) -> bool {
+        self.same_owner(other)
+            && self.example_ids.is_some()
+            && self.example_ids == other.example_ids
+    }
+}
+
+fn comparable_ids(examples: &[Example]) -> Option<Vec<String>> {
+    let mut ids: Vec<String> = examples
+        .iter()
+        .map(|item| item.example_id.clone())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    (ids.len() == examples.len() && ids.iter().all(|id| drafts::valid_request_id(id)))
+        .then_some(ids)
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Example {
     account_id: String,
+    #[serde(default)]
+    example_id: String,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +133,7 @@ impl Style {
             binding,
             identity,
             count: self.examples.len(),
+            example_ids: comparable_ids(&self.examples),
         })
     }
 }
@@ -116,12 +145,16 @@ pub fn valid_example(text: &str) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
 }
 
+fn access_lost(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 401 | 403 | 503)
+}
+
 async fn read<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result<T, DeskError> {
     let response = request
         .send()
         .await
         .map_err(|_| DeskError::Transport("personal assist".into()))?;
-    if matches!(response.status().as_u16(), 401 | 403) {
+    if access_lost(response.status()) {
         return Err(DeskError::SessionRevoked);
     }
     decode_json_response(response)
@@ -227,6 +260,7 @@ impl DeskClient {
         Ok(PersonalStyle {
             identity,
             count: 0,
+            example_ids: Some(Vec::new()),
             binding: style.binding.clone(),
         })
     }
@@ -249,6 +283,7 @@ mod tests {
                 style_active: true,
                 examples: vec![Example {
                     account_id: item.into(),
+                    example_id: "e".into(),
                 }],
             };
             assert_eq!(
@@ -266,6 +301,53 @@ mod tests {
         }
     }
 
+    fn bound(device: &str, examples: serde_json::Value) -> PersonalStyle {
+        let active = examples.as_array().is_some_and(|items| !items.is_empty());
+        let reply = json!({"accountId":"a", "styleActive":active, "examples":examples});
+        let style: Style = serde_json::from_value(reply).unwrap();
+        let identity = Identity {
+            account_id: "a".into(),
+            device_id: device.into(),
+        };
+        style
+            .bind(identity, Binding::capture(&SessionGate::open()))
+            .unwrap()
+    }
+
+    fn with_ids(device: &str, ids: &[&str]) -> PersonalStyle {
+        let examples: Vec<_> = ids
+            .iter()
+            .map(|id| json!({"accountId":"a", "exampleId":id}))
+            .collect();
+        bound(device, json!(examples))
+    }
+
+    #[test]
+    fn examples_match_by_owner_and_id_set_regardless_of_order() {
+        let known = with_ids("d", &["e1", "e2"]);
+        assert!(known.same_examples(&with_ids("d", &["e2", "e1"])));
+        assert!(!known.same_examples(&with_ids("d", &["e1", "e3"])));
+        assert!(!known.same_examples(&with_ids("d", &["e1"])));
+        assert!(!known.same_examples(&with_ids("other", &["e1", "e2"])));
+        assert!(with_ids("d", &[]).same_examples(&with_ids("d", &[])));
+    }
+
+    #[test]
+    fn unusable_example_ids_are_accepted_but_never_match() {
+        for examples in [
+            json!([{"accountId":"a"}, {"accountId":"a"}]),
+            json!([{"accountId":"a","exampleId":"e1"}, {"accountId":"a"}]),
+            json!([{"accountId":"a","exampleId":"e1"}, {"accountId":"a","exampleId":"e1"}]),
+            json!([{"accountId":"a","exampleId":"e1"}, {"accountId":"a","exampleId":"e 2"}]),
+        ] {
+            let style = bound("d", examples);
+            assert_eq!(style.count(), 2);
+            assert!(!style.same_examples(&style.clone()));
+            assert!(!style.same_examples(&with_ids("d", &["e1", "e2"])));
+            assert!(!with_ids("d", &["e1", "e2"]).same_examples(&style));
+        }
+    }
+
     #[tokio::test]
     async fn reconnect_before_poll_rejects_both_mutations_without_sending() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -279,6 +361,7 @@ mod tests {
                 device_id: "d".into(),
             },
             count: 1,
+            example_ids: Some(vec!["e".into()]),
         };
         let save = client.save_personal_example(&style, "예문");
         let revoke = client.revoke_personal_style(&style);

@@ -330,6 +330,7 @@ impl BotWriteMode {
     }
 }
 
+pub const READ_ONLY_SEND_NOTICE: &str = "보기만 권한에서는 메시지를 보낼 수 없습니다.";
 pub const WRITE_SCOPE_ROW_LABEL: &str = "기본 1:1 대화 권한";
 pub const WRITE_SCOPE_NOTICE_REPO_TREE: &str = "프로젝트 저장소에 연결된 봇은 1:1 대화에서 읽기 전용으로 동작합니다. 저장소를 바꾸려면 코딩 작업으로 맡기세요.";
 pub const WRITE_SCOPE_NOTICE_UNAVAILABLE: &str = "이 프로바이더는 읽기 전용 실행을 지원하지 않아 이 봇의 1:1 대화를 시작할 수 없습니다. Claude나 Codex를 고르세요.";
@@ -415,6 +416,24 @@ pub fn inspector_width_px(viewport_width: f32) -> f32 {
     }
 }
 
+fn render_needs_notice(
+    id: &'static str,
+    text: &'static str,
+    palette: &ThemePalette,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w_full()
+        .p(px(space::S2U))
+        .rounded(px(radius::MD))
+        .bg(palette.tint_bg(palette.tone_hex(StatusTone::Needs)))
+        .border_1()
+        .border_color(palette.tint_border(palette.tone_hex(StatusTone::Needs)))
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.fg))
+        .child(text)
+}
+
 fn render_effective_write_scope(
     configured: BotWriteMode,
     scope: Option<&EffectiveWriteScopeView>,
@@ -461,19 +480,11 @@ fn render_effective_write_scope(
                 ),
         )
         .when_some(line.notice, |el, notice| {
-            el.child(
-                div()
-                    .id("bots-write-scope-notice")
-                    .w_full()
-                    .p(px(space::S2U))
-                    .rounded(px(radius::MD))
-                    .bg(palette.tint_bg(palette.tone_hex(StatusTone::Needs)))
-                    .border_1()
-                    .border_color(palette.tint_border(palette.tone_hex(StatusTone::Needs)))
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg))
-                    .child(notice),
-            )
+            el.child(render_needs_notice(
+                "bots-write-scope-notice",
+                notice,
+                palette,
+            ))
         });
     Some(
         div()
@@ -2744,6 +2755,7 @@ pub struct BotsPane {
     estop_active: bool,
     busy: bool,
     error_message: Option<String>,
+    read_only_send: bool,
     pub(crate) composer: ComposerBuffer,
     pub(crate) pending_attachments: Vec<ComposerAttachment>,
     composer_drafts: crate::project_home_starters::IsolatedDraftStore,
@@ -2945,6 +2957,7 @@ impl BotsPane {
             estop_active: false,
             busy: false,
             error_message: None,
+            read_only_send: false,
             composer: ComposerBuffer::new(),
             pending_attachments: Vec::new(),
             composer_drafts: crate::project_home_starters::IsolatedDraftStore::empty(),
@@ -6478,6 +6491,7 @@ impl BotsPane {
 
     pub(crate) fn release_connection_requests(&mut self, cx: &mut Context<Self>) {
         self.page_viewer = None;
+        self.read_only_send = false;
         self.inline_a2ui_submissions.release();
         self.busy = false;
         self.committing_room_card_ids.clear();
@@ -6741,7 +6755,9 @@ impl BotsPane {
         delivery.session = Some(scope);
         delivery.sending = false;
         delivery.suspended = false;
-        delivery.error = outcome.flatten();
+        delivery.error = outcome
+            .flatten()
+            .filter(|text| !self.read_only_send || text != READ_ONLY_SEND_NOTICE);
         match pending {
             Ok(preview) => delivery.pending = preview,
             Err(err) => {
@@ -6779,6 +6795,7 @@ impl BotsPane {
             || self.estop_active
             || self.busy
             || self.selection.active_room_id() != Some(room_id.as_str())
+            || (self.read_only_send && !matches!(action, crate::room_outbox::Action::Discard(_)))
         {
             return;
         }
@@ -7203,7 +7220,54 @@ impl BotsPane {
         .detach();
     }
 
+    pub(crate) fn lock_read_only_send(&mut self, cx: &mut Context<Self>) {
+        self.read_only_send = true;
+        self.error_message = None;
+        cx.notify();
+    }
+
+    pub(crate) fn read_only_send_reason(&self) -> Option<&'static str> {
+        (self.read_only_send && self.connected).then_some(READ_ONLY_SEND_NOTICE)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn sends_started(&self) -> (u64, bool) {
+        let sending = !self.pending_bot_prompts.is_empty()
+            || self.room_deliveries.values().any(|room| room.sending);
+        (self.next_bot_prompt, sending)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn room_delivery_error(&self, room_id: &str) -> Option<&str> {
+        self.room_deliveries.get(room_id)?.error.as_deref()
+    }
+
+    fn read_only_send_notice(&self, palette: &ThemePalette) -> Option<gpui::Div> {
+        let probe = self.layout_probe.clone();
+        let reason = self.read_only_send_reason()?;
+        (!self.composer.text().is_empty()).then(|| {
+            div()
+                .when_some(probe, |el, probe| {
+                    el.on_children_prepainted(move |children, _, _| {
+                        if let Ok(mut map) = probe.lock()
+                            && let Some(bounds) = children.first()
+                        {
+                            map.insert("bots-read-only-send-notice", *bounds);
+                        }
+                    })
+                })
+                .px(px(space::S3_5U))
+                .pt(px(space::S2U))
+                .child(render_needs_notice(
+                    "bots-read-only-send-notice",
+                    reason,
+                    palette,
+                ))
+        })
+    }
+
     pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        let error = error.filter(|text| !self.read_only_send || text != READ_ONLY_SEND_NOTICE);
         if let Some(ref err_text) = error
             && is_broken_stream(err_text)
             && let Some(bot) = self.active_bot().cloned()
@@ -7877,7 +7941,7 @@ impl BotsPane {
     }
 
     pub(crate) fn is_input_disabled(&self) -> bool {
-        if self.page_viewer.is_some() {
+        if self.page_viewer.is_some() || self.read_only_send {
             return true;
         }
         match self.resolved_composer_target() {
@@ -8222,8 +8286,8 @@ impl BotsPane {
         }
     }
 
-    fn retry_bot_working_turn(&mut self, bot_id: &str, cx: &mut Context<Self>) {
-        if self.scope_is_unverified() {
+    pub(crate) fn retry_bot_working_turn(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        if self.scope_is_unverified() || self.read_only_send {
             return;
         }
         let retry_key = self.bot_retry_key(bot_id);
@@ -13820,9 +13884,12 @@ impl BotsPane {
         let submit_style =
             room_submit_button_style(palette, can_submit, is_running, active_send_mode);
         let submit_tooltip = room_submit_button_tooltip(is_running, active_send_mode);
-        let placeholder: SharedString =
+        let placeholder: SharedString = if let Some(reason) = self.read_only_send_reason() {
+            reason.into()
+        } else {
             room_composer_placeholder(self.connected, self.host_mode, self.estop_active, room)
-                .into();
+                .into()
+        };
 
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
@@ -14423,6 +14490,7 @@ impl BotsPane {
             (!disabled).then(|| cx.listener(|this, _, _, cx| this.open_attachment_picker(cx))),
         );
         let composer_card = composer_card
+            .children(self.read_only_send_notice(palette))
             .child(
                 layout
                     .field()
@@ -14586,7 +14654,9 @@ impl BotsPane {
         let (submit_bg, submit_fg) = primary_action_style(palette, can_submit);
         let current_text = self.composer.text().to_string();
 
-        let placeholder: SharedString = if !self.connected {
+        let placeholder: SharedString = if let Some(reason) = self.read_only_send_reason() {
+            reason.into()
+        } else if !self.connected {
             "원격 연결이 끊겨 새 봇 요청이 잠겨 있습니다.".into()
         } else if self.host_mode == HostMode::BootHold {
             "재개 대기 중이라 새 봇 실행이 잠겨 있습니다. 상단에서 먼저 재개해 주세요.".into()
@@ -14881,6 +14951,7 @@ impl BotsPane {
         }
 
         let card = card
+            .children(self.read_only_send_notice(palette))
             .child(
                 layout
                     .field()

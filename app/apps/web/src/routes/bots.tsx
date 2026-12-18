@@ -93,6 +93,7 @@ import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ActionSheetDialog, Button, Textarea } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { isViewOnlyReason } from "@/lib/view-only";
 import { useViewport } from "@/lib/viewport";
 import {
   getComposerDraftAuthEpoch,
@@ -275,6 +276,12 @@ function ScopedBotsPage({
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const dispatchErrorRef = useRef<HTMLDivElement | null>(null);
   const [dispatchErrorOverflow, setDispatchErrorOverflow] = useState(false);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const [wasViewOnly, setWasViewOnly] = useState(viewOnly);
+  if (wasViewOnly !== viewOnly) {
+    setWasViewOnly(viewOnly);
+    if (!viewOnly && isViewOnlyReason(dispatchError)) setDispatchError(null);
+  }
   const [dispatchErrorOpen, setDispatchErrorOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
   const [createInitialDraft, setCreateInitialDraft] = useState<{
@@ -1401,10 +1408,15 @@ function ScopedBotsPage({
     [triggerRefresh],
   );
 
+  const genUiSubmitsRef = useRef(new Set<string>());
   const handleSubmitGenUiForm = useCallback(
     async (botId: string, blockId: string, values: Record<string, string>) => {
+      const submitKey = `${botId}:${blockId}`;
+      if (genUiSubmitsRef.current.has(submitKey)) return;
+      genUiSubmitsRef.current.add(submitKey);
       setDispatchError(null);
       const result = await submitBotGenUiForm(botId, blockId, values);
+      genUiSubmitsRef.current.delete(submitKey);
       if (!mountedRef.current) return;
       if (!result.ok) {
         setDispatchError(result.error);
@@ -1843,7 +1855,8 @@ function ScopedBotsPage({
       className="max-md:h-[var(--sz-control-lg)]"
       ref={stopButtonRef}
       data-testid="estop-toggle-btn"
-      aria-disabled={estopBusy}
+      disabled={viewOnly}
+      aria-disabled={viewOnly || estopBusy}
       pending={estopBusy}
       onKeyDown={(event) => {
         if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
