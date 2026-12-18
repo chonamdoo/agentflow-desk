@@ -843,6 +843,29 @@ final class PersonalAssistAuthorityTests: XCTestCase {
         }
     }
 
+    func testDelayedDraftEditAfterReauthIsKeptOnlyUntilTheNewGrantActs() async throws {
+        let (authority, access) = try await drafted()
+        let old = try XCTUnwrap(authority.grant)
+        let first = try XCTUnwrap(authority.editor.state).version
+        authority.refresh()
+        try await prove(authority, access)
+        let current = try XCTUnwrap(authority.grant)
+        XCTAssertGreaterThan(current.generation, old.generation)
+
+        authority.edit("재인증 직후 입력", as: old, at: first)
+        XCTAssertEqual(authority.editor.state?.body, "재인증 직후 입력")
+        XCTAssertEqual(authority.editor.state?.phase, .closed)
+
+        let second = try XCTUnwrap(authority.editor.state).version
+        authority.edit("새 권한 수정", as: current, at: second)
+        XCTAssertEqual(authority.editor.state?.body, "새 권한 수정")
+
+        let third = try XCTUnwrap(authority.editor.state).version
+        authority.edit("오래된 권한 후속 입력", as: old, at: third)
+        XCTAssertEqual(authority.editor.state?.body, "새 권한 수정")
+        XCTAssertEqual(authority.editor.state?.version, third)
+    }
+
     func testReturningOwnerNeverReceivesInputFromBeforeTheChange() async throws {
         for denied in [false, true] {
             let (authority, access) = try await typed()

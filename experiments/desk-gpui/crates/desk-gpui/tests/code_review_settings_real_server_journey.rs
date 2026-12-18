@@ -2,12 +2,13 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -307,7 +308,21 @@ fn forward_recorded(
     let _ = server.shutdown(Shutdown::Write);
 }
 
-fn start_recording_relay(base_url: &str) -> Result<(String, RelayLog), String> {
+struct RecordingRelay {
+    url: String,
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    log: RelayLog,
+}
+
+impl Drop for RecordingRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+fn start_recording_relay(base_url: &str) -> Result<RecordingRelay, String> {
     let target = base_url
         .trim_start_matches("http://")
         .trim_end_matches('/')
@@ -317,9 +332,14 @@ fn start_recording_relay(base_url: &str) -> Result<(String, RelayLog), String> {
         .local_addr()
         .map_err(|e| format!("relay addr: {e}"))?;
     let log: RelayLog = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
     let sink = Arc::clone(&log);
+    let stop_flag = Arc::clone(&stop);
     std::thread::spawn(move || {
         for client in listener.incoming().flatten() {
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
             let Ok(server) = TcpStream::connect(&target) else {
                 continue;
             };
@@ -341,7 +361,12 @@ fn start_recording_relay(base_url: &str) -> Result<(String, RelayLog), String> {
             });
         }
     });
-    Ok((format!("http://{addr}"), log))
+    Ok(RecordingRelay {
+        url: format!("http://{addr}"),
+        addr,
+        stop,
+        log,
+    })
 }
 
 fn relayed_request_lines(log: &RelayLog) -> Vec<String> {
@@ -395,12 +420,73 @@ fn request_json_sync(
     Ok((status, value))
 }
 
-fn verify_personal_routes_disabled(base_url: &str, token: &str) -> Result<(), String> {
+fn verify_reply_style_setting_value(
+    settings: &Value,
+    expect_explicit_false: bool,
+) -> Result<(), String> {
+    let Some(settings_obj) = settings.as_object() else {
+        return Err(format!("settings must be a JSON object: {settings}"));
+    };
+    match settings_obj.get("personalAssist") {
+        None if !expect_explicit_false => Ok(()),
+        Some(Value::Object(assist))
+            if expect_explicit_false
+                && assist.get("replyStyleEnabled") == Some(&Value::Bool(false)) =>
+        {
+            Ok(())
+        }
+        other => Err(format!(
+            "unexpected personalAssist setting (expect_explicit_false={expect_explicit_false}): {other:?} in {settings}"
+        )),
+    }
+}
+
+fn verify_personal_routes_disabled(
+    base_url: &str,
+    token: &str,
+    expect_explicit_false: bool,
+) -> Result<(), String> {
     let (status, settings) = request_json_sync(base_url, "GET", "/api/settings", token, None)?;
-    if status != 200 || settings["personalAssist"]["replyStyleEnabled"] == true {
+    if status != 200 {
+        return Err(format!("GET /api/settings failed: {status} {settings}"));
+    }
+    verify_reply_style_setting_value(&settings, expect_explicit_false)?;
+    let enable_patch = json!({ "personalAssist": { "replyStyleEnabled": true } });
+    let (patch_status, patch_reply) = request_json_sync(
+        base_url,
+        "PATCH",
+        "/api/settings",
+        token,
+        Some(&enable_patch),
+    )?;
+    if patch_status != 409 || patch_reply["error"]["code"] != "reply_style_unavailable" {
         return Err(format!(
-            "reply style must be off by default: {status} {settings}"
+            "PATCH replyStyleEnabled=true must be refused with 409 reply_style_unavailable, got {patch_status} {patch_reply}"
         ));
+    }
+    if !expect_explicit_false {
+        let disable_patch = json!({ "personalAssist": { "replyStyleEnabled": false } });
+        let (off_status, off_reply) = request_json_sync(
+            base_url,
+            "PATCH",
+            "/api/settings",
+            token,
+            Some(&disable_patch),
+        )?;
+        if off_status != 200 {
+            return Err(format!(
+                "PATCH replyStyleEnabled=false failed: {off_status} {off_reply}"
+            ));
+        }
+        verify_reply_style_setting_value(&off_reply, true)?;
+        let (recheck_status, recheck_settings) =
+            request_json_sync(base_url, "GET", "/api/settings", token, None)?;
+        if recheck_status != 200 {
+            return Err(format!(
+                "GET /api/settings after disable patch failed: {recheck_status} {recheck_settings}"
+            ));
+        }
+        verify_reply_style_setting_value(&recheck_settings, true)?;
     }
     let example = json!({ "accountId": "acct-a", "text": PERSONAL_DRAFT_INPUT });
     let revoke = json!({ "accountId": "acct-a" });
@@ -447,8 +533,8 @@ fn verify_personal_pane_stays_closed(
     window: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
-    let (relay_url, relay_log) = start_recording_relay(base_url)?;
-    let config = DeskConfig::new(&relay_url, token).map_err(|e| format!("relay config: {e}"))?;
+    let relay = start_recording_relay(base_url)?;
+    let config = DeskConfig::new(&relay.url, token).map_err(|e| format!("relay config: {e}"))?;
     let client = DeskClient::new(config).map_err(|e| format!("relay client: {e}"))?;
     let snapshot = rt
         .block_on(client.get_snapshot())
@@ -467,11 +553,21 @@ fn verify_personal_pane_stays_closed(
         ));
     }
 
+    let pane_rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("pane runtime: {e}"))?,
+    );
     let probe: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
     let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
     let pane = cx.new(|cx| SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default()));
     pane.update(cx, |p, cx| {
-        p.set_backend_context(Arc::new(Mutex::new(Some(client.clone()))), Arc::clone(rt));
+        p.set_backend_context(
+            Arc::new(Mutex::new(Some(client.clone()))),
+            Arc::clone(&pane_rt),
+        );
         p.set_capabilities(snapshot.capabilities.clone(), cx);
         p.sync_from_snapshot(
             &snapshot.settings,
@@ -518,8 +614,13 @@ fn verify_personal_pane_stays_closed(
         ));
     }
 
-    std::thread::sleep(Duration::from_millis(300));
-    let lines = relayed_request_lines(&relay_log);
+    pane.update(cx, |p, _| {
+        p.set_backend_context(Arc::new(Mutex::new(None)), Arc::clone(rt));
+    });
+    Arc::try_unwrap(pane_rt)
+        .map_err(|_| "pane runtime still held after detach".to_string())?
+        .shutdown_timeout(Duration::from_secs(5));
+    let lines = relayed_request_lines(&relay.log);
     if !lines.iter().any(|line| line.contains("/api/snapshot")) {
         return Err(format!(
             "relay did not record the snapshot request: {lines:?}"
@@ -542,7 +643,7 @@ fn verify_personal_pane_stays_closed(
     if client.is_session_revoked() {
         return Err("a disabled feature must not revoke the whole session".to_string());
     }
-    let personal: Vec<_> = relayed_request_lines(&relay_log)
+    let personal: Vec<_> = relayed_request_lines(&relay.log)
         .into_iter()
         .filter(|line| line.contains("/api/personal-assist"))
         .collect();
@@ -553,6 +654,15 @@ fn verify_personal_pane_stays_closed(
     }
     Ok(())
 }
+
+const ALLOWED_PROVIDER_PROBES: &[&str] = &[
+    "claude --version",
+    "claude auth status",
+    "claude --print --verbose --input-format stream-json --output-format stream-json --setting-sources  --no-session-persistence --tools  --strict-mcp-config",
+    "codex --version",
+    "codex login status",
+    "codex app-server",
+];
 
 fn verify_no_personal_side_effects(data_dir: &Path, provider_log: &Path) -> Result<(), String> {
     let output = Command::new("sqlite3")
@@ -569,15 +679,14 @@ fn verify_no_personal_side_effects(data_dir: &Path, provider_log: &Path) -> Resu
         ));
     }
     let calls = fs::read_to_string(provider_log).map_err(|e| format!("read provider log: {e}"))?;
-    if !calls.lines().any(|line| line == "claude --version") {
-        return Err(format!("provider log is not recording: {calls}"));
-    }
-    if calls.contains(PERSONAL_DRAFT_INPUT)
-        || calls
-            .split_whitespace()
-            .any(|arg| matches!(arg, "-p" | "exec"))
-    {
-        return Err(format!("a provider turn was launched: {calls}"));
+    let unexpected: Vec<&str> = calls
+        .lines()
+        .filter(|line| !line.is_empty() && !ALLOWED_PROVIDER_PROBES.contains(line))
+        .collect();
+    if !unexpected.is_empty() || calls.contains(PERSONAL_DRAFT_INPUT) {
+        return Err(format!(
+            "unexpected provider invocation recorded: {unexpected:?} (full log: {calls})"
+        ));
     }
     Ok(())
 }
@@ -611,13 +720,14 @@ fn verify_code_review_settings_real_server_journey(
     fs::write(&af_rev_path, "rev-1").map_err(|e| format!("write rev: {e}"))?;
 
     let provider_log = root.join("provider-invocations.log");
+    fs::write(&provider_log, "").map_err(|e| format!("init provider log: {e}"))?;
     let provider_script = |name: &str, body: &str| {
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >> '{}'\n{body}",
             provider_log.display()
         )
     };
-    let claude_bin = write_executable(
+    write_executable(
         &bin_dir,
         "claude",
         &provider_script(
@@ -633,14 +743,6 @@ fn verify_code_review_settings_real_server_journey(
             "if [ \"$1\" = \"--version\" ]; then\n  echo 'codex-cli 0.160.0'\n  exit 0\nfi\necho 'Logged in using ChatGPT'\n",
         ),
     );
-    let recorded = Command::new(&claude_bin)
-        .arg("--version")
-        .stdout(Stdio::null())
-        .status()
-        .map_err(|e| format!("run fixture claude: {e}"))?;
-    if !recorded.success() {
-        return Err(format!("fixture claude failed: {recorded}"));
-    }
     let af_bin = write_executable(
         &bin_dir,
         "af",
@@ -750,7 +852,7 @@ fn verify_code_review_settings_real_server_journey(
         .map_err(|e| format!("get_snapshot: {e}"))?;
 
     verify_personal_pane_stays_closed(&url1, token, &rt, window, cx)?;
-    verify_personal_routes_disabled(&url1, token)?;
+    verify_personal_routes_disabled(&url1, token, false)?;
     verify_no_personal_side_effects(&data_dir, &provider_log)?;
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
@@ -891,7 +993,8 @@ fn verify_code_review_settings_real_server_journey(
     let client2 =
         DeskClient::new(DeskConfig::new(&url2, token).map_err(|e| format!("DeskConfig 2: {e}"))?)
             .map_err(|e| format!("DeskClient 2: {e}"))?;
-    verify_personal_routes_disabled(&url2, token)?;
+    verify_personal_pane_stays_closed(&url2, token, &rt, window, cx)?;
+    verify_personal_routes_disabled(&url2, token, true)?;
 
     let remote_device_status = rt
         .block_on(client2.get_af_review_status(&project_id, true))
