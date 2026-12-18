@@ -170,6 +170,20 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.personalStyle.retryAccess": "권한 다시 확인",
   "settings.personalStyle.rejected":
     "예문을 저장하지 못했어요. 민감한 내용과 예문 개수 제한을 확인해 주세요.",
+  "settings.personalDraft.title": "개인 답장 작성",
+  "settings.personalDraft.requestHelp":
+    "초안 만들기를 누르면 여기에 입력한 내용만 AI 모델에 보내요. {max}자까지 쓸 수 있어요. 답장은 발송하지 않아요.",
+  "settings.personalDraft.start": "답장 초안 작성",
+  "settings.personalDraft.request": "답장에 담을 내용을 입력하세요",
+  "settings.personalDraft.create": "초안 만들기",
+  "settings.personalDraft.closeRequest": "작성 닫기",
+  "settings.personalDraft.creating": "초안을 만들고 있어요.",
+  "settings.personalDraft.another": "초안 버리고 새로 작성",
+  "settings.personalDraft.requestRejected":
+    "이 내용으로 초안을 만들 수 없어요. 민감한 내용과 글자 수를 확인해 주세요.",
+  "settings.personalDraft.requestFailed": "초안을 만들지 못했어요. 다시 시도해 주세요.",
+  "settings.personalDraft.requestUnconfirmed":
+    "초안 결과를 확인하지 못했어요. 초안 만들기를 누르면 같은 요청을 다시 확인해요.",
   "settings.personalDraft.input": "개인 답장 초안",
   "settings.personalDraft.help":
     "이번만 적용을 누르면 저장한 예문과 이 초안을 AI 모델에 보내요. 답장은 발송하지 않아요. 초안을 직접 고치면 말투를 적용할 수 없어요.",

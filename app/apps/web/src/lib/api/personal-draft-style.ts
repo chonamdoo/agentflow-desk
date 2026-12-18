@@ -7,6 +7,7 @@ import {
 import {
   openPersonalContext,
   StyleApplyRefused,
+  StyleChangeRejected,
   StyleSessionEnded,
   StyleUnavailable,
 } from "@/lib/api/personal-reply-style";
@@ -29,6 +30,26 @@ const MAX_RECONFIRMATIONS = 2;
 
 export function isPersonalAccessLost(error: unknown) {
   return error instanceof StyleSessionEnded || error instanceof StyleUnavailable;
+}
+
+export function isDraftRequestSettled(error: unknown) {
+  return (
+    error instanceof StyleChangeRejected ||
+    (error instanceof StyleApplyRefused && error.code !== "draft_pending")
+  );
+}
+
+export async function createPersonalDraft(
+  body: { clientRequestId: string; input: string },
+  owner: PersonalAssistContext,
+  signal: AbortSignal,
+): Promise<PersonalDraft> {
+  const session = await openPersonalContext(signal);
+  if (session.context.accountId !== owner.accountId || session.context.deviceId !== owner.deviceId)
+    throw new StyleSessionEnded("Draft request belongs to another session");
+  const reply = await session.request("drafts", "POST", body);
+  await session.verify();
+  return PersonalDraft.parse(reply);
 }
 
 export type PersonalDraftSession = Awaited<ReturnType<typeof openPersonalDraft>>;
@@ -75,6 +96,13 @@ export async function openPersonalDraft(
         store.dispatch({ type: "recheckFailed", at: store.read().version });
     }
   }
+  let viewConfirmed = !document.hidden;
+  const confirmationListeners = new Set<() => void>();
+  function setConfirmed(next: boolean) {
+    if (viewConfirmed === next) return;
+    viewConfirmed = next;
+    for (const listener of [...confirmationListeners]) listener();
+  }
   let invalidations = 0;
   let checking = false;
   let queued = false;
@@ -91,9 +119,11 @@ export async function openPersonalDraft(
       }
     } finally {
       checking = false;
+      setConfirmed(!document.hidden);
     }
   }
   function visibilityChanged() {
+    setConfirmed(false);
     if (document.hidden) store.dispatch({ type: "cancel" });
     else void revalidate();
   }
@@ -126,6 +156,13 @@ export async function openPersonalDraft(
   return {
     read: store.read,
     subscribe: store.subscribe,
+    isConfirmed: () => viewConfirmed,
+    subscribeConfirmed(listener: () => void) {
+      confirmationListeners.add(listener);
+      return () => {
+        confirmationListeners.delete(listener);
+      };
+    },
     end,
     edit(at: DraftVersion, body: string) {
       if (checkAccess()) store.dispatch({ type: "edit", at, body });

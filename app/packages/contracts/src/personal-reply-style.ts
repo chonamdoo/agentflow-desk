@@ -61,6 +61,7 @@ export const PersonalDraftStyleErrorCode = z.enum([
   "draft_not_found",
   "draft_expired",
   "draft_pending",
+  "draft_request_conflict",
   "draft_cancelled",
   "draft_failed",
   "draft_store_failed",

@@ -73,12 +73,12 @@ export async function openPersonalContext(signal: AbortSignal) {
       if (res.status === 404 && path.startsWith("devices/")) throw new DeviceMissing();
       if (res.status === 503) throw new StyleUnavailable();
       if (
-        path === "style/examples" &&
+        (path === "style/examples" || path === "drafts") &&
         method === "POST" &&
         (res.status === 400 || res.status === 422)
       )
         throw new StyleChangeRejected();
-      if (path.startsWith("drafts/")) {
+      if (path === "drafts" || path.startsWith("drafts/")) {
         const refusal = PersonalDraftStyleError.safeParse(await readJson(res));
         if (refusal.success) throw new StyleApplyRefused(refusal.data.error.code);
       }
@@ -108,12 +108,8 @@ export async function openPersonalContext(signal: AbortSignal) {
 }
 
 export async function openPersonalStyle(signal: AbortSignal) {
-  const {
-    context: { accountId },
-    request,
-    verify,
-    readStyle: read,
-  } = await openPersonalContext(signal);
+  const { context, request, verify, readStyle: read } = await openPersonalContext(signal);
+  const { accountId } = context;
   const query = new URLSearchParams({ accountId });
   async function changeExamples(path: string, method: string, body?: object) {
     let rejected = false;
@@ -129,6 +125,7 @@ export async function openPersonalStyle(signal: AbortSignal) {
   let style = await read();
   await verify();
   return {
+    context,
     get style() {
       return style;
     },
