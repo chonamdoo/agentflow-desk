@@ -21,7 +21,10 @@ const toast = vi.hoisted(() =>
 );
 vi.mock("sonner", () => ({ toast }));
 
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  vi.unstubAllGlobals();
+});
 
 const NOTICES = [
   "ib-pr",
@@ -53,6 +56,7 @@ describe("dismiss the inbox view (#407)", () => {
     ];
     vi.spyOn(client, "getSnapshot").mockResolvedValue({ ...snapshot, inbox });
     vi.spyOn(client, "listConflicts").mockResolvedValue([]);
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ approvals: [] })));
     renderWithClient(<InboxPage />, client, { withRouter: true });
     await tab(/^Reviews/);
     expect(document.getElementById("inbox-item-ib-pr")).toBeTruthy();

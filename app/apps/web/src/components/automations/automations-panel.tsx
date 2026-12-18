@@ -5,6 +5,7 @@ import { AlertTriangle, Plus, RefreshCw, Sparkles, Workflow } from "lucide-react
 import { useState } from "react";
 import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { automationKeys, useAutomations, useProjectAutomationSettings } from "@/lib/automations";
@@ -117,7 +118,10 @@ export function AutomationsPanel({
   const globalOn = useSnapshotData((s) => s.settings.automations.enabled, false);
   const projectSettings = useProjectAutomationSettings(projectId);
   const projectOn = projectSettings.data?.enabled ?? true;
-  const { data, isLoading } = useAutomations(projectId);
+  const { t } = useI18n();
+  const automationsQuery = useAutomations(projectId);
+  const { data } = automationsQuery;
+  const loadFailed = listQueryFailed(automationsQuery);
   const actions = useAutomationActions(projectId);
   const [triggerFilter, setTriggerFilter] = useState<AutomationTrigger["type"] | "all">("all");
   const starter = useMutation({
@@ -168,7 +172,21 @@ export function AutomationsPanel({
           onClose={() => actions.setConflict(null)}
         />
       )}
-      {!isLoading && items.length === 0 ? (
+      {loadFailed && (
+        <QueryErrorAlert
+          testId="automations-error"
+          title={t("automations.loadError")}
+          hint={t("automations.loadErrorHint")}
+          retryLabel={t("automations.retryList")}
+          retrying={automationsQuery.isFetching}
+          onRetry={() => void automationsQuery.refetch()}
+        />
+      )}
+      {items.length === 0 && loadFailed ? null : automationsQuery.isPending ? (
+        <p role="status" className="px-4 py-8 text-center t-2xs ink3">
+          {t("automations.loading")}
+        </p>
+      ) : items.length === 0 ? (
         <div className="card">
           <EmptyState
             icon={<Workflow />}

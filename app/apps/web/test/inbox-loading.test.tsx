@@ -1,6 +1,6 @@
 import type { ConflictRecord, Snapshot } from "@codeden/contracts";
 import { act, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createMockClient } from "@/lib/api/mock";
 import { InboxPage } from "@/routes/inbox";
 import { renderWithClient } from "./utils";
@@ -26,6 +26,8 @@ async function settle() {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
+
+afterEach(() => vi.unstubAllGlobals());
 
 describe("inbox while the snapshot is loading", () => {
   it("doesn't say you're all caught up before the snapshot has loaded", async () => {
@@ -53,6 +55,7 @@ describe("inbox while the snapshot is loading", () => {
     const base = createMockClient();
     const snapshot: Snapshot = { ...(await base.getSnapshot()), inbox: [] };
     const conflicts = held<ConflictRecord[]>();
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ approvals: [] })));
     const client = Object.assign(base, {
       getSnapshot: async () => snapshot,
       listConflicts: () => conflicts.promise,
