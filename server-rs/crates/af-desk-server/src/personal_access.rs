@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use af_desk_db::personal_assist::validate_opaque_id;
+use af_desk_db::personal_safety::PersonalViolation;
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode, header::CACHE_CONTROL};
@@ -13,6 +14,7 @@ use uuid::Uuid;
 
 use crate::auth::IngressMode;
 use crate::capability::{Capability, State, unavailable_response};
+use crate::personal_release::{ReleaseGate, unavailable};
 use crate::routes_batch2::Batch2State;
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
@@ -91,6 +93,7 @@ pub(crate) struct PersonalAccess {
     listeners: Mutex<Vec<Listener>>,
     binding: Mutex<Option<String>>,
     feature: Mutex<Option<Uuid>>,
+    release: ReleaseGate,
 }
 
 #[derive(Clone, Copy)]
@@ -126,6 +129,7 @@ impl PersonalAssistGrant {
         principal: Principal,
     ) -> Result<Self, DbError> {
         b2.with_remote_access_lock(|| {
+            b2.personal.ensure_released(db)?;
             if matches!(principal, Principal::Attach(_)) && principal.generation(b2, "").is_none() {
                 return Err(denied());
             }
@@ -151,6 +155,7 @@ impl PersonalAssistGrant {
 
     pub fn confirm<T>(&self, action: impl FnOnce() -> Result<T, DbError>) -> Result<T, DbError> {
         self.b2.with_remote_access_lock(|| {
+            self.b2.personal.ensure_released(&self.db)?;
             let account = &self.context.account_id;
             if self.b2.personal.identity(&self.db, &self.b2, false)?
                 != (account.clone(), self.binding.clone())
@@ -159,7 +164,9 @@ impl PersonalAssistGrant {
             {
                 return Err(denied());
             }
-            action()
+            let value = action()?;
+            self.b2.personal.ensure_released(&self.db)?;
+            Ok(value)
         })
     }
 
@@ -418,6 +425,19 @@ impl PersonalAccess {
         Ok(())
     }
 
+    fn ensure_released(&self, db: &DeskDb) -> Result<(), DbError> {
+        let verdict = self.release.check(db);
+        if verdict.is_err() {
+            self.retire_feature_generation()?;
+        }
+        verdict
+    }
+
+    fn stop(&self, db: &DeskDb, violation: Option<PersonalViolation>) -> DbError {
+        let reason = self.release.close(db, violation);
+        self.retire_feature_generation().err().unwrap_or(reason)
+    }
+
     fn identity(
         &self,
         db: &DeskDb,
@@ -511,7 +531,8 @@ impl PersonalSocket {
             let event = match notice {
                 Notice::Revoked => "personal_assist.access_revoked",
                 Notice::Changed(account, generation) => {
-                    if self.principal.generation(&self.b2, &account) != Some(generation)
+                    if self.b2.personal.ensure_released(db).is_err()
+                        || self.principal.generation(&self.b2, &account) != Some(generation)
                         || self
                             .b2
                             .personal
@@ -566,11 +587,8 @@ impl crate::personal_drafts::DraftAccess for DraftGrant {
         if missing {
             return Err(session_lost());
         }
-        if (self.capability)() != State::Available {
-            return Err(DbError::Conflict {
-                code: "capability_unavailable",
-                message: "Personal assist unavailable".into(),
-            });
+        if (self.capability)() != State::Available || !issued.b2.personal.release.is_open() {
+            return Err(unavailable());
         }
         if generation != Some(issued.generation)
             || issued.b2.personal.feature_generation()? != issued.feature
@@ -599,8 +617,27 @@ impl crate::personal_drafts::DraftAccess for DraftGrant {
             if owner != issued.context.account_id || binding != issued.binding {
                 return Err(denied());
             }
-            f()
+            let personal = &issued.b2.personal;
+            personal.ensure_released(&issued.db)?;
+            let saved = || {
+                issued
+                    .db
+                    .personal_style_example_ids(&owner)
+                    .map_err(|_| personal.stop(&issued.db, None))
+            };
+            let before = saved()?;
+            let result = f();
+            if saved()?.iter().any(|id| !before.contains(id)) {
+                return Err(self.violated_locked(PersonalViolation::UnrequestedSave));
+            }
+            personal.ensure_released(&issued.db)?;
+            result
         })
+    }
+
+    fn violated_locked(&self, violation: PersonalViolation) -> DbError {
+        let issued = &self.grant;
+        issued.b2.personal.stop(&issued.db, Some(violation))
     }
 }
 

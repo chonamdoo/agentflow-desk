@@ -32,6 +32,9 @@ impl DraftAccess for Access {
         self.scope()?;
         f()
     }
+    fn violated_locked(&self, violation: PersonalViolation) -> DbError {
+        panic!("unexpected violation {violation:?}")
+    }
 }
 
 fn test_db() -> Arc<DeskDb> {
@@ -300,6 +303,9 @@ impl DraftAccess for RevokeAfterCommit {
         }
         Ok(result)
     }
+    fn violated_locked(&self, violation: PersonalViolation) -> DbError {
+        self.0.violated_locked(violation)
+    }
 }
 
 #[tokio::test]
@@ -389,6 +395,10 @@ impl DraftAccess for LastReadFails {
             })?;
         }
         self.0.confirm(f)
+    }
+
+    fn violated_locked(&self, violation: PersonalViolation) -> DbError {
+        self.0.violated_locked(violation)
     }
 }
 

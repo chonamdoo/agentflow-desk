@@ -210,6 +210,7 @@ pub(crate) fn ensure_personal_assist_schema(conn: &Connection) -> Result<(), DbE
             ON personal_assist_style_examples (account_id, created_at_ms);",
     )?;
     crate::personal_drafts::ensure_schema(&tx)?;
+    crate::personal_safety::ensure_schema(&tx)?;
     let valid_receipts: bool = tx.query_row(
         "SELECT NOT EXISTS (SELECT 1 FROM pragma_foreign_key_check('personal_assist_server_receipts'))
          AND (SELECT COUNT(*) FROM pragma_table_info('personal_assist_server_receipts')

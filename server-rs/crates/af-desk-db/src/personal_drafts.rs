@@ -482,7 +482,7 @@ impl DeskDb {
         self.close_personal_assist_work("store_failed")
     }
 
-    pub(crate) fn disable_personal_assist_work(&self) -> Result<(), DbError> {
+    pub fn disable_personal_assist_work(&self) -> Result<(), DbError> {
         self.close_personal_assist_work("cancelled")
     }
 

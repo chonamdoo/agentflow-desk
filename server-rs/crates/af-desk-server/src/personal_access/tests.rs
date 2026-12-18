@@ -7,9 +7,201 @@ fn setup() -> (Arc<DeskDb>, Arc<Batch2State>, PersonalAssistGrant) {
     let db = Arc::new(
         DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap(),
     );
-    let state = Arc::new(Batch2State::default());
+    let mut state = Batch2State::default();
+    state.personal.release = ReleaseGate::from_manifest(
+        &crate::personal_release::tests::synthetic_manifest("deploy-a").to_string(),
+    );
+    let state = Arc::new(state);
     let grant = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
     (db, state, grant)
+}
+
+fn draft_grant(grant: &PersonalAssistGrant) -> DraftGrant {
+    let mut grant = grant.clone();
+    grant.connection = Some(PersonalConnection(Uuid::new_v4()));
+    DraftGrant {
+        grant,
+        capability: || State::Available,
+    }
+}
+
+async fn submit_draft(
+    grant: &PersonalAssistGrant,
+    during: impl FnOnce(&DeskDb, &af_desk_db::personal_drafts::DraftJob) + Send + 'static,
+) -> StatusCode {
+    let body =
+        serde_json::to_vec(&json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"답장"}))
+            .unwrap();
+    let req = PersonalAssistRequest {
+        db: &grant.db,
+        actor: LOCAL,
+        raw_query: None,
+        body: &body,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let db = Arc::clone(&grant.db);
+    crate::personal_drafts::submit(&req, draft_grant(grant), move |_, job, _, _| {
+        during(&db, &job);
+        af_desk_db::personal_drafts::DraftCompletion::Success("폐기할 초안".into())
+    })
+    .await
+    .status()
+}
+
+fn stored_draft_bodies(db: &DeskDb) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT count(draft) + count(input_mac) FROM personal_reply_drafts",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn personal_access_without_release_proof_refuses_even_the_owner() {
+    let db = Arc::new(
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap(),
+    );
+    let state = Arc::new(Batch2State::default());
+    assert!(matches!(
+        capture(&db, &state, &IngressMode::Local, LOCAL, None),
+        Err(DbError::Conflict {
+            code: "capability_unavailable",
+            ..
+        })
+    ));
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn personal_access_duplicate_execution_stops_and_keeps_only_saved_examples() {
+    use af_desk_db::personal_drafts::DraftCompletion;
+    let (db, state, owner) = setup();
+    let account = owner.context.account_id.clone();
+    let example = db
+        .add_personal_style_example(&account, "확인 후 답장드릴게요.", 1)
+        .unwrap();
+    assert_eq!(submit_draft(&owner, |_, _| {}).await, StatusCode::OK);
+    assert!(stored_draft_bodies(&db) > 0);
+    let status = submit_draft(&owner, |db, job| {
+        db.finish_personal_draft(
+            job,
+            DraftCompletion::Success("먼저 끝난 실행".into()),
+            job.created_at_ms,
+            || true,
+        )
+        .unwrap();
+    })
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let stops = db.personal_safety_stops().unwrap();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].deployment_id, "deploy-a");
+    assert_eq!(stops[0].kind, "duplicate_execution");
+    assert_eq!(stops[0].occurrences, 1);
+    assert_eq!(stored_draft_bodies(&db), 0);
+    assert_eq!(
+        db.list_personal_style_examples(&account).unwrap(),
+        [example]
+    );
+    assert!(owner.confirm::<()>(|| panic!("stopped write")).is_err());
+    assert!(capture(&db, &state, &IngressMode::Local, LOCAL, None).is_err());
+    assert_eq!(
+        submit_draft(&owner, |_, _| panic!("stopped execution")).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(db.personal_safety_stops().unwrap(), stops);
+}
+
+#[test]
+fn personal_access_example_saved_by_a_draft_is_an_actual_violation() {
+    use crate::personal_drafts::DraftAccess;
+    let (db, _, owner) = setup();
+    let account = owner.context.account_id.clone();
+    let result = draft_grant(&owner)
+        .confirm(|| db.add_personal_style_example(&account, "요청하지 않은 예문", 1));
+    assert!(matches!(
+        result,
+        Err(DbError::Conflict {
+            code: "capability_unavailable",
+            ..
+        })
+    ));
+    assert!(!owner.is_current());
+    let stops = db.personal_safety_stops().unwrap();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].kind, "unrequested_save");
+    assert_eq!(stops[0].occurrences, 1);
+}
+
+#[tokio::test]
+async fn personal_access_refused_attempts_are_not_recorded_as_violations() {
+    let (db, state, owner) = setup();
+    let phone = pair(&state, "mobile:standard");
+    assert!(
+        capture(
+            &db,
+            &state,
+            &IngressMode::Local,
+            "mobile:standard",
+            Some(&phone.session_token)
+        )
+        .is_err()
+    );
+    assert_eq!(
+        style(
+            &owner,
+            "/personal-assist/style/examples",
+            json!({"accountId":"other-account","text":"다른 계정"})
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+    assert!(owner.is_current());
+}
+
+#[tokio::test]
+async fn personal_access_stop_or_unreadable_state_during_draft_returns_no_body() {
+    use af_desk_db::personal_safety::PersonalViolation;
+    let (db, _, owner) = setup();
+    let status = submit_draft(&owner, |db, _| {
+        db.record_personal_safety_stop("deploy-old", PersonalViolation::RecipientChange)
+            .unwrap();
+    })
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(stored_draft_bodies(&db), 0);
+    assert_eq!(db.personal_safety_stops().unwrap()[0].occurrences, 1);
+
+    let (db, _, owner) = setup();
+    let rename = |db: &DeskDb, from: &str, to: &str| {
+        db.with_conn(
+            |conn| Ok(conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to};"))?),
+        )
+        .unwrap();
+    };
+    let status = submit_draft(&owner, move |db, _| {
+        rename(db, "personal_assist_safety_stops", "stops_offline");
+    })
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(stored_draft_bodies(&db), 0);
+    rename(&db, "stops_offline", "personal_assist_safety_stops");
+    assert!(!owner.is_current());
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+    assert_eq!(
+        style(
+            &owner,
+            "/personal-assist/style/examples",
+            json!({"accountId":owner.context.account_id,"text":"복구 뒤 요청"})
+        )
+        .await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 fn pair(state: &Batch2State, scope: &str) -> PairExchangeOutput {
