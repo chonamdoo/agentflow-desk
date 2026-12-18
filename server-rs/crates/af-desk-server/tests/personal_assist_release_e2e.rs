@@ -1,0 +1,261 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use af_desk_db::DeskDb;
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "personal-assist-1751-e2e-token-0123456789abcdef";
+const ACCOUNT: &str = "acct-a";
+
+struct TempRoot(PathBuf);
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl TempRoot {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "af-pa-1751-e2e-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        for sub in ["home", "data", "discovery-home", "discovery-bin"] {
+            fs::create_dir_all(dir.join(sub)).expect("mkdir");
+        }
+        Self(dir)
+    }
+
+    fn settings(&self) -> PathBuf {
+        self.0.join("data/settings.json")
+    }
+
+    fn db(&self) -> DeskDb {
+        DeskDb::open(
+            &self.0.join("data/agentflow.db"),
+            Some(&af_desk_db::test_support::migrations_dir()),
+        )
+        .expect("open db")
+    }
+}
+
+async fn start(root: &Path) -> RunningServer {
+    let config = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: root.join("home"),
+        data_dir: Some(root.join("data")),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.0.0-test".to_string(),
+        instance_id: "pa-1751-e2e-inst".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    spawn_server_with_isolated_discovery(
+        config,
+        root.join("discovery-home"),
+        root.join("discovery-bin"),
+        true,
+    )
+    .await
+    .expect("spawn server")
+}
+
+async fn request(port: u16, method: Method, path: &str, body: &Value) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let payload = if body.is_null() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(body).expect("encode")
+    };
+    let req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Full::new(bytes::Bytes::from(payload)))
+        .expect("request");
+    let resp = sender.send_request(req).await.expect("send");
+    let status = resp.status();
+    let raw = resp.into_body().collect().await.expect("body").to_bytes();
+    (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+}
+
+async fn assert_routes_blocked(port: u16) {
+    for (method, path, body) in [
+        (Method::GET, "/api/personal-assist/context", Value::Null),
+        (
+            Method::GET,
+            "/api/personal-assist/style?accountId=acct-a",
+            Value::Null,
+        ),
+        (
+            Method::POST,
+            "/api/personal-assist/style/examples",
+            json!({"accountId": ACCOUNT, "text": "새 예문입니다"}),
+        ),
+        (
+            Method::POST,
+            "/api/personal-assist/style/revoke",
+            json!({"accountId": ACCOUNT}),
+        ),
+        (
+            Method::POST,
+            "/api/personal-assist/drafts",
+            json!({"clientRequestId": "9af75cb2-27d8-4ad0-aa22-cc3dbc418e72", "input": "답장"}),
+        ),
+    ] {
+        let (status, resp) = request(port, method, path, &body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {resp}");
+        assert_eq!(resp["error"]["code"], "capability_unavailable", "{path}");
+        assert_eq!(resp["error"]["reason"], "disabled", "{path}");
+    }
+}
+
+async fn assert_enable_conflicts(port: u16, settings: &Path) {
+    let before = fs::read(settings).expect("settings before");
+    let (status, resp) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "reply_style_unavailable");
+    assert_eq!(fs::read(settings).expect("settings after"), before);
+}
+
+async fn assert_off(port: u16, settings: &Path) {
+    let (status, snapshot) = request(port, Method::GET, "/api/snapshot", &Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    assert_eq!(
+        snapshot["capabilities"]["items"]["personal_assist.reply_style"],
+        json!({"state": "unavailable", "reason": "disabled"})
+    );
+    let (status, view) = request(port, Method::GET, "/api/settings", &Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["personalAssist"]["replyStyleEnabled"], false, "{view}");
+    assert_routes_blocked(port).await;
+    assert_enable_conflicts(port, settings).await;
+}
+
+#[tokio::test]
+async fn forged_release_claims_stay_off_through_disable_and_restart() {
+    for forged in [
+        json!({"replyStyleEnabled": true}),
+        json!({
+            "replyStyleEnabled": true,
+            "release": {"deploymentId": "partial", "apps": {"web": "passed", "mac": "passed"}}
+        }),
+        json!({
+            "replyStyleEnabled": true,
+            "release": {
+                "deploymentId": "stopped",
+                "apps": {"web": "passed", "mac": "passed", "android": "passed", "ios": "passed"}
+            },
+            "safetyStop": {"deploymentId": "stopped", "kind": "duplicate_execution", "count": 1}
+        }),
+        json!(true),
+    ] {
+        let root = TempRoot::new();
+        fs::write(
+            root.settings(),
+            json!({"personalAssist": forged}).to_string(),
+        )
+        .expect("write settings");
+
+        let server = start(&root.0).await;
+        let port = server.local_addr.port();
+        assert_off(port, &root.settings()).await;
+        let (status, resp) = request(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            &json!({"theme": "dark"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        assert_off(port, &root.settings()).await;
+        server.shutdown().await;
+
+        let restarted = start(&root.0).await;
+        let port = restarted.local_addr.port();
+        assert_off(port, &root.settings()).await;
+        let (status, resp) = request(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            &json!({"personalAssist": {"replyStyleEnabled": false}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        restarted.shutdown().await;
+
+        let after_disable = start(&root.0).await;
+        assert_off(after_disable.local_addr.port(), &root.settings()).await;
+        after_disable.shutdown().await;
+        let persisted: Value =
+            serde_json::from_slice(&fs::read(root.settings()).expect("settings")).expect("json");
+        assert_eq!(persisted["personalAssist"]["replyStyleEnabled"], false);
+    }
+}
+
+#[tokio::test]
+async fn unreadable_settings_never_open_reply_style_or_touch_saved_examples() {
+    let root = TempRoot::new();
+    let enabled = json!({"personalAssist": {"replyStyleEnabled": true}}).to_string();
+    fs::write(root.settings(), &enabled).expect("write settings");
+    let db = root.db();
+    let saved = db
+        .add_personal_style_example(ACCOUNT, "좋아요, 목요일에 뵐게요!", 1)
+        .expect("seed example");
+    drop(db);
+
+    let server = start(&root.0).await;
+    let port = server.local_addr.port();
+    fs::write(root.settings(), "{").expect("corrupt settings");
+    assert_routes_blocked(port).await;
+    assert_enable_conflicts(port, &root.settings()).await;
+    fs::write(root.settings(), &enabled).expect("restore settings");
+    assert_off(port, &root.settings()).await;
+    server.shutdown().await;
+
+    let restarted = start(&root.0).await;
+    assert_off(restarted.local_addr.port(), &root.settings()).await;
+    restarted.shutdown().await;
+
+    let examples = root
+        .db()
+        .list_personal_style_examples(ACCOUNT)
+        .expect("examples");
+    assert_eq!(examples.len(), 1);
+    assert_eq!(examples[0].example_id, saved.example_id);
+    assert_eq!(examples[0].text, saved.text);
+}
