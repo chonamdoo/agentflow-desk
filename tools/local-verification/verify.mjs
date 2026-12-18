@@ -251,14 +251,64 @@ function checkCheckout(head) {
   check(git('rev-parse','HEAD')===head,'target_changed')
 }
 
-function merge(cfg, number, head) {
+function acquire(held, path, reason) {
+  const owner = process.pid+' '+nonce()
+  try { mkdirSync(path,{mode:0o700}) }
+  catch(e) {
+    if (e.code==='EEXIST') throw new Error(reason)
+    throw e
+  }
+  try { writeFileSync(join(path,'owner'),owner,{mode:0o600,flag:'wx'}) }
+  catch(e) {
+    rmSync(path,{recursive:true,force:true})
+    throw e
+  }
+  held.push({path,owner})
+}
+
+function release(held) {
+  for (const {path,owner} of held.splice(0).reverse()) {
+    try {
+      check(readFileSync(join(path,'owner'),'utf8')===owner,'foreign_lock')
+      rmSync(path,{recursive:true,force:true})
+    } catch { phase('Lock left in place: '+path) }
+  }
+}
+
+function merge(cfg, number, head, base) {
+  const repo = 'repos/'+cfg.repo
+  let pr
   try {
     run('gh',['pr','merge',String(number),'--squash','--match-head-commit',head],
       {env:{...process.env,GH_REPO:'github.com/'+cfg.repo}})
-  } catch { throw new Error('merge_failed') }
-  const pr = api('repos/'+cfg.repo+'/pulls/'+number)
-  check(pr.merged===true && pr.head?.sha===head && sha.test(pr.merge_commit_sha),'merge_not_confirmed')
-  return {merged:true,mergeCommit:pr.merge_commit_sha}
+  } catch { phase('GitHub CLI reported an error. Reading the PR to learn whether it merged.') }
+  try { pr = api(repo+'/pulls/'+number) }
+  catch { throw new Error('merge_not_confirmed') }
+  check(pr?.merged===true,'merge_not_confirmed')
+  const landed = pr.merge_commit_sha
+  try {
+    check(pr.number===number && pr.head.sha===head && pr.base.ref===cfg.branch && sha.test(landed),'wrong_merge')
+    const commit = api(repo+'/git/commits/'+landed)
+    check(commit.sha===landed && commit.parents.length===1 && commit.parents[0].sha===base,'wrong_parent')
+  } catch { throw new Error('merged_unverified_do_not_retry'+(sha.test(landed)?':'+landed:'')) }
+  return {merged:true,mergeCommit:landed}
+}
+
+function current(cfg, {number,head,task,file,stateFile,key}) {
+  const base = status(cfg,number,head)
+  const last = readHistory(stateFile,key,number).attempts.at(-1)
+  check(last?.outcome==='passed' && last.head===head && existsSync(file),'not_current')
+  const envelope = read(file)
+  check(authentic(envelope,key),'invalid_signature')
+  const proof = JSON.parse(envelope.payload)
+  const {target,regressions} = JSON.parse(proof.receipt)
+  const age = epoch()-proof.issued
+  check(proof.repo===cfg.repo && proof.branch===cfg.branch && proof.base===base && proof.pr===number &&
+    target.head===head && target.project===cfg.project && target.run===task && age>=0 && age<=86400,'not_current')
+  check(last.round===proof.round && last.receiptDigest===digest(envelope.payload),'not_current')
+  check(Number.isSafeInteger(regressions) && regressions>0,'missing_regressions')
+  checkCheckout(head)
+  return {base,regressions,round:proof.round,payload:envelope.payload}
 }
 
 async function execute(cfg, {action,provider,number,task}) {
@@ -268,18 +318,13 @@ async function execute(cfg, {action,provider,number,task}) {
   const head = git('rev-parse','HEAD')
   const file = targetFile(dir,cfg.project,task,head)
   const stateFile = join(binDir,'pr-'+number+'.json')
-  const lock = stateFile + '.lock'
-  try { mkdirSync(lock,{mode:0o700}) }
-  catch(e) {
-    if (e.code==='EEXIST') throw new Error('verification_in_progress')
-    throw e
-  }
+  const held = []
   let folder, isolation, pending=false, item
   const interrupt=()=>{
     try { isolation?.cleanup() }
     finally {
       if (folder) rmSync(folder,{recursive:true,force:true})
-      rmSync(lock,{recursive:true,force:true})
+      release(held)
       process.exit(130)
     }
   }
@@ -287,26 +332,22 @@ async function execute(cfg, {action,provider,number,task}) {
   process.once('SIGINT',interrupt)
   process.once('SIGTERM',interrupt)
   try {
-    if (!checkOnly) rmSync(file,{force:true})
-    const base = status(cfg,number,head)
+    acquire(held,stateFile+'.lock','verification_in_progress')
     if (checkOnly) {
-      const last = readHistory(stateFile,policy.key,number).attempts.at(-1)
-      check(last?.outcome==='passed' && last.head===head && existsSync(file),'not_current')
-      const envelope = read(file)
-      check(authentic(envelope,policy.key),'invalid_signature')
-      const proof = JSON.parse(envelope.payload)
-      const {target,regressions} = JSON.parse(proof.receipt)
-      const age = epoch()-proof.issued
-      check(proof.repo===cfg.repo && proof.branch===cfg.branch && proof.base===base && proof.pr===number &&
-        target.head===head && target.project===cfg.project && target.run===task && age>=0 && age<=86400,'not_current')
-      check(last.round===proof.round && last.receiptDigest===digest(envelope.payload),'not_current')
-      check(Number.isSafeInteger(regressions) && regressions>0,'missing_regressions')
-      checkCheckout(head)
-      const ready = {number,head,ready:true,round:proof.round}
+      if (action==='merge') acquire(held,join(binDir,'merge.lock'),'merge_in_progress')
+      const target = {number,head,task,file,stateFile,key:policy.key}
+      const {base,regressions,round,payload} = current(cfg,target)
+      const ready = {number,head,ready:true,round}
       if (action==='check') return ready
       const bound = {...ready,action,provider,repo:cfg.repo,branch:cfg.branch,project:cfg.project,task,base,regressions}
-      return action==='merge' ? {...bound,...merge(cfg,number,head)} : bound
+      if (action==='complete') return bound
+      check(current(cfg,target).payload===payload,'target_changed')
+      const again = trusted(cfg)
+      check(again.pins===pins && again.policy.key===policy.key,'integrity_mismatch')
+      return {...bound,...merge(cfg,number,head,base)}
     }
+    rmSync(file,{force:true})
+    const base = status(cfg,number,head)
     const report = (state, reason) => post(cfg.repo,head,state,'PR #'+number+' '+reason)
     report('pending','Independent reviews and regression checks')
     pending=true
@@ -383,8 +424,8 @@ async function execute(cfg, {action,provider,number,task}) {
     process.off('SIGTERM',interrupt)
     try { await isolation?.cleanup() }
     finally {
-      if (folder) rmSync(folder,{recursive:true,force:true})
-      rmSync(lock,{recursive:true,force:true})
+      try { if (folder) rmSync(folder,{recursive:true,force:true}) }
+      finally { release(held) }
     }
   }
 }

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -229,6 +229,26 @@ test('only the verifier installed for the project in this repository is run', t 
   }
 })
 
+test('an empty or repeated alias entry never counts as the installed verifier', t => {
+  const { root, git, alias, main, assign, run } = setup(t)
+  assign()
+  const tree = join(root, 'tree')
+  git(main.path, 'worktree', 'add', '-q', '--detach', tree)
+  git(main.path, 'config', 'extensions.worktreeConfig', 'true')
+  const rejected = checkout => {
+    const result = run(evidence(one + '@' + checkout))
+    incomplete(result, 'evidence', 'verifier_not_installed')
+    assert.deepEqual(result.calls, [])
+  }
+  for (const value of ['', '  ', '\n', alias(null, 'desk')]) {
+    git(tree, 'config', '--worktree', 'alias.af-verify', value)
+    rejected(tree)
+    assert.equal(run(evidence(one)).status, 0)
+  }
+  writeFileSync(join(root, '.gitconfig'), '[alias]\n\taf-verify =\n')
+  rejected(main.path)
+})
+
 test('a git-af-verify command on PATH or in the Git exec path never answers for the installed verifier', t => {
   const { root, env, alias, main, assign, state, run } = setup(t)
   const { proof } = assign()
@@ -265,6 +285,30 @@ test('the ledger tool must be an installed executable outside the repository', t
   copyFileSync(env.AF_BIN, local)
   for (const path of [undefined, '', 'af', link, local, join(root, 'absent'), join(root, 'af.cjs')])
     incomplete(run(done(one), { AF_BIN: path }), 'runDone', 'af_unavailable')
+})
+
+test('a ledger tool or checkout that cannot be opened blocks its own task and keeps the report', t => {
+  const { root, assign, run } = setup(t)
+  assign()
+  assign('codex', '8', 'run-b')
+  const closed = join(root, 'closed')
+  mkdirSync(closed)
+  const broken = join(root, 'broken-af')
+  writeFileSync(broken, Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]), { mode: 0o700 })
+  for (const [path, reason] of [['/dev/null/af', 'af_unavailable'], [join(closed, 'af'), 'af_unavailable'],
+    [join(root, 'a'.repeat(300)), 'af_unavailable'], [broken, 'ledger_unavailable']]) {
+    chmodSync(closed, 0o000)
+    const result = run(done(one, 'codex:8:run-b'), { AF_BIN: path })
+    chmodSync(closed, 0o700)
+    incomplete(result, 'runDone', reason)
+    assert.deepEqual(result.report.tasks.map(item => [item.evidence.state, item.runDone]),
+      Array(2).fill(['accepted', { state: 'blocked', reason }]))
+  }
+  for (const checkout of ['/dev/null/repo', broken]) {
+    const result = run(done(one + '@' + checkout, 'codex:8:run-b'))
+    incomplete(result, 'evidence', 'foreign_checkout')
+    assert.equal(result.report.tasks[1].complete, true)
+  }
 })
 
 test('a command that exits cleanly after its deadline is not accepted', async () => {

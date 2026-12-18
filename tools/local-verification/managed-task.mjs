@@ -11,6 +11,7 @@ const assignment = /^(claude|codex|agy):([1-9][0-9]{0,14}):([A-Za-z0-9_.:][A-Za-
 const limits = { git: 10000, ledger: 10000, evidence: 300000, grace: 2000 }
 const check = (ok, reason) => { if (!ok) throw new Error(reason) }
 const blocked = reason => ({ state: 'blocked', reason })
+const inode = path => { try { return lstatSync(path) } catch { return null } }
 const rowsFor = (rows, task) => Array.isArray(rows) ? rows.filter(row => row?.run === task) : []
 const parse = text => { try { return JSON.parse(text) } catch { return null } }
 
@@ -31,7 +32,7 @@ export function invoke(bin, args, options, limit) {
     const terminate = setTimeout(stop, limit, 'SIGTERM')
     const kill = setTimeout(stop, limit + limits.grace, 'SIGKILL')
     child.stdin?.end()
-  })
+  }).catch(() => ({ ok: false, expired: false, stdout: '', stderr: '' }))
 }
 
 export function parseRequest([mode, flag, project = '', ...rest], env, cwd) {
@@ -65,7 +66,7 @@ async function readEvidence(item, { project, env, repository }) {
   const store = join(homedir(), '.local', 'state', 'agent-flow', 'afdesk', createHash('sha256').update(project).digest('hex'))
   const entry = join(store, 'verify.mjs')
   const alias = await invoke('git', ['config', '--get-all', 'alias.af-verify'], { cwd, env }, limits.git)
-  if (alias.stdout.trim() !== `!'${process.execPath}' '${entry}'`) return blocked('verifier_not_installed')
+  if (!alias.ok || alias.stdout !== `!'${process.execPath}' '${entry}'\n`) return blocked('verifier_not_installed')
   const out = await invoke(process.execPath, [entry, 'complete', item.provider, item.pr, item.task],
     { cwd, env: { ...env, AF_VERIFY_PR: item.pr, AF_VERIFY_TASK: item.task, AF_VERIFY_PROJECT: project } }, limits.evidence)
   if (out.expired) return blocked('evidence_timeout')
@@ -79,7 +80,7 @@ async function readEvidence(item, { project, env, repository }) {
 
 async function trustedLedger(path, env, repository) {
   if (!path || !isAbsolute(path)) return false
-  const stat = lstatSync(path, { throwIfNoEntry: false })
+  const stat = inode(path)
   return Boolean(stat?.isFile() && stat.mode & 0o111) && (await locate(dirname(path), env))?.repository !== repository
 }
 

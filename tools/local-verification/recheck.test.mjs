@@ -1,16 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash, generateKeyPairSync } from 'node:crypto'
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { request, save, seal } from './verify.mjs'
 
 const digest = value=>createHash('sha256').update(value).digest('hex')
 const read = path=>JSON.parse(readFileSync(path,'utf8'))
 const tip = sha=>JSON.stringify({commit:{sha}})
+const squash = (parent,sha='e'.repeat(40))=>JSON.stringify({sha,parents:[{sha:parent}]})
 const newKeys = ()=>generateKeyPairSync('ec',{namedCurve:'prime256v1'})
 const providers = ['claude','codex','agy'], gates = ['complete','merge']
 const pinned = ['verify.mjs','isolation.mjs','metrics.mjs','af-desk-tools']
@@ -38,6 +40,7 @@ function setup(t) {
   const pull=(sha,extra)=>JSON.stringify({number:7,state:'open',head:{repo:remote,sha},base:{repo:remote,ref:branch,sha:base},...extra})
   options.env.SNAPSHOT=pull(head)
   options.env.MERGED=pull(head,{state:'closed',merged:true,merge_commit_sha:'e'.repeat(40)})
+  options.env.SQUASH=squash(base)
   options.env.OTHER=pull(head,{number:8})
   options.env.BRANCH=tip(base)
   const log=join(home,'calls')
@@ -46,15 +49,20 @@ function setup(t) {
 printf "%s|%s\\n" "$GH_REPO" "$*" >> "${log}"
 case "$*" in
   "api repos/example/project/pulls/7")
+    [ "$MERGE" != unreadable ] || [ ! -e "${home}/merged" ] || exit 1
     if [ -e "${home}/merged" ]; then printf "%s" "$MERGED"; else printf "%s" "$SNAPSHOT"; fi ;;
   "api repos/example/project/pulls/8") printf "%s" "$OTHER" ;;
-  "api repos/example/project/branches/main") printf "%s" "$BRANCH" ;;
+  "api repos/example/project/branches/main")
+    [ ! -e "${home}/before-status" ] || . "${home}/before-status"
+    printf "%s" "$BRANCH" ;;
+  "api repos/example/project/git/commits/${'e'.repeat(40)}") [ -n "$SQUASH" ] || exit 1; printf "%s" "$SQUASH" ;;
   "api --method POST repos/example/project/statuses/"*) exit 0 ;;
   "api repos/example/project") printf '{"default_branch":"main"}' ;;
   "repo view --json nameWithOwner --jq .nameWithOwner") printf "example/project" ;;
   "pr merge 7 --squash --match-head-commit ${head}")
     [ "$MERGE" != fail ] || exit 1
-    [ "$MERGE" = queued ] || : > "${home}/merged" ;;
+    [ "$MERGE" = queued ] || : > "${home}/merged"
+    [ "$MERGE" != lost ] || exit 1 ;;
   *) exit 2 ;;
 esac
 `,{mode:0o700})
@@ -95,7 +103,8 @@ esac
     for (const provider of providers) for (const gate of gates) refuse(reason,gate,provider,number,task)
   }
   const calls=()=>readFileSync(log,'utf8').split('\n').filter(line=>line && !/\|(api repos\/|repo view )/.test(line))
-  return {home,options,env:options.env,source,git,commit,pull,base,head,privateKey,pin,pins,proof,proofFor,history,
+  const locks=()=>readdirSync(home).filter(name=>name.endsWith('.lock'))
+  return {home,options,locks,env:options.env,source,git,commit,pull,base,head,privateKey,pin,pins,proof,proofFor,history,
     receipt,record,issue,check,accept,refuse,refuseGates,calls}
 }
 
@@ -209,23 +218,176 @@ test('no provider can use evidence issued for another target',t=>{
 })
 
 test('a merge is reported only after GitHub confirms it',t=>{
-  const {home,accept,refuse,calls,env,pull,head}=setup(t)
+  const {home,accept,refuse,calls,locks,env,pull,head}=setup(t)
   const target=['merge','claude','7','pr-7']
-  for (const [outcome,reason] of [['fail',/merge_failed/],['queued',/merge_not_confirmed/]]) {
+  for (const outcome of ['fail','queued','unreadable']) {
     env.MERGE=outcome
-    refuse(reason,...target)
+    refuse(/^(GitHub CLI reported an error\..*\n)?merge_not_confirmed\n$/,...target)
+    assert.deepEqual(locks(),[])
+    rmSync(join(home,'merged'),{force:true})
   }
-  assert.equal(calls().length,2)
+  assert.equal(calls().length,3)
   delete env.MERGE
   const confirmed={state:'closed',merged:true,merge_commit_sha:'e'.repeat(40)}
-  for (const [sha,change] of [[head,{merged:false}],[head,{merged:undefined}],[head,{merged:'true'}],['a'.repeat(40),{}],
-    [head,{merge_commit_sha:null}],[head,{merge_commit_sha:'e'.repeat(39)}]]) {
-    env.MERGED=pull(sha,{...confirmed,...change})
-    refuse(/merge_not_confirmed/,...target)
+  for (const merged of [false,undefined,'true']) {
+    env.MERGED=pull(head,{...confirmed,merged})
+    refuse(/^merge_not_confirmed\n$/,...target)
     rmSync(join(home,'merged'))
   }
   env.MERGED=pull(head,confirmed)
   assert.equal(accept(target).merged,true)
+})
+
+test('a lost merge response is settled by reading GitHub again',t=>{
+  const {accept,calls,locks,env}=setup(t)
+  env.MERGE='lost'
+  const result=accept(['merge','codex','7','pr-7'])
+  assert.deepEqual([result.ready,result.merged,result.mergeCommit],[true,true,'e'.repeat(40)])
+  assert.deepEqual([calls().length,locks()],[1,[]])
+})
+
+test('a merge without the verified head, branch and single parent is never ready and says not to retry',t=>{
+  const {home,refuse,locks,env,pull,base,head}=setup(t)
+  const target=['merge','agy','7','pr-7'], sha='e'.repeat(40), other='c'.repeat(40)
+  const confirmed={state:'closed',merged:true,merge_commit_sha:sha}
+  const unverified=reason=>{
+    for (const outcome of ['','lost']) {
+      env.MERGE=outcome
+      refuse(reason,...target)
+      assert.deepEqual(locks(),[])
+      refuse(/^pr_mismatch\n$/,...target)
+      rmSync(join(home,'merged'))
+    }
+  }
+  const named=new RegExp('(^|\n)merged_unverified_do_not_retry:'+sha+'\n$')
+  for (const commit of [squash(other),squash(base,other),'',JSON.stringify({sha}),JSON.stringify({sha,parents:[]}),
+    JSON.stringify({sha,parents:[{sha:base},{sha:head}]}),JSON.stringify({sha,parents:[{sha:other},{sha:base}]})]) {
+    env.SQUASH=commit
+    unverified(named)
+  }
+  env.SQUASH=squash(base)
+  for (const [tip,change] of [['a'.repeat(40),{}],[head,{number:8}],[head,{base:{ref:'release',sha:base}}]]) {
+    env.MERGED=pull(tip,{...confirmed,...change})
+    unverified(named)
+  }
+  for (const merge_commit_sha of [null,'e'.repeat(39)]) {
+    env.MERGED=pull(head,{...confirmed,merge_commit_sha})
+    unverified(/(^|\n)merged_unverified_do_not_retry\n$/)
+  }
+})
+
+test('evidence, checkout and base are checked again right before the merge',t=>{
+  const {home,refuse,accept,calls,locks,issue,record,source,proof,history,pins,pin}=setup(t)
+  const target=['merge','claude','7','pr-7'], hook=join(home,'before-status'), seen=join(home,'seen')
+  const keep=[proof,history,pins].map(file=>[file,readFileSync(file)])
+  const reset=()=>{
+    for (const [file,content] of keep) writeFileSync(file,content)
+    writeFileSync(source,'original')
+    rmSync(seen,{force:true})
+  }
+  const second=command=>writeFileSync(hook,`if [ -e "${seen}" ]; then ${command}; else : > "${seen}"; fi\n`)
+  const swap=join(home,'swap')
+  const prepared=(file,write)=>{
+    write()
+    copyFileSync(file,swap+'-'+digest(file))
+    reset()
+    return `cp "${swap}-${digest(file)}" "${file}"`
+  }
+  const renewed=()=>{
+    issue({issued:Math.floor(Date.now()/1000)-60})
+    copyFileSync(proof,swap+'-proof')
+    copyFileSync(history,swap+'-history')
+    reset()
+    return `cp "${swap}-proof" "${proof}"; cp "${swap}-history" "${history}"`
+  }
+  for (const [reason,command] of [
+    [/^dirty_checkout\n$/,`printf different > "${source}"`],
+    [/^not_current\n$/,`rm "${proof}"`],
+    [/^not_current\n$/,prepared(history,()=>record({outcome:'verification_failed'}))],
+    [/^target_changed\n$/,renewed()],
+    [/^missing_integrity_pin\n$/,`rm "${pins}"`],
+    [/^integrity_mismatch\n$/,prepared(pins,()=>pin(undefined,{extra:true}))],
+    [/^base_changed\n$/,`BRANCH='${tip('c'.repeat(40))}'`]
+  ]) {
+    reset()
+    second(command)
+    refuse(reason,...target)
+    assert.equal(existsSync(seen),true)
+    assert.deepEqual([calls(),locks()],[[],[]])
+  }
+  reset()
+  second(':')
+  assert.equal(accept(target).merged,true)
+})
+
+const github=home=>`#!/bin/sh
+printf "%s\\n" "$*" >> "${home}/calls"
+cd "${home}/github" || exit 2
+case "$*" in
+  "api repos/example/project/branches/main") printf '{"commit":{"sha":"%s"}}' "$(cat tip)" ;;
+  "api repos/example/project/pulls/"[78])
+    pr=\${2##*/}
+    if [ -e "landed-$pr" ]; then cat "landed-$pr"; else cat "open-$pr"; fi ;;
+  "api repos/example/project/git/commits/"*) cat "commit-\${2##*/}" ;;
+  "pr merge "[78]" --squash --match-head-commit "*)
+    : > "merging-$3"
+    while [ -e "hold-$3" ]; do sleep 0.02; done
+    sha=$(printf "$3%.0s" $(seq 40))
+    printf '{"sha":"%s","parents":[{"sha":"%s"}]}' "$sha" "$(cat tip)" > "commit-$sha"
+    printf "%s" "$sha" > tip
+    cp "merged-$3" "landed-$3" ;;
+  *) exit 2 ;;
+esac
+`
+
+test('sibling PRs verified on one base never merge at the same time',async t=>{
+  const {home,options,git,pull,base,head,privateKey,accept,locks}=setup(t)
+  const remote=join(home,'github'), sibling=join(home,'sibling'), file=name=>join(remote,name)
+  git('worktree','add','-q','--detach',sibling,base)
+  const tree={...options,cwd:sibling}
+  execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.invalid','commit','-q','--allow-empty','-m','sibling'],tree)
+  const other=execFileSync('git',['rev-parse','HEAD'],tree).trim()
+  const proof=seal({repo:'example/project',branch:'main',base,pr:8,round:1,issued:Math.floor(Date.now()/1000),
+    receipt:JSON.stringify({target:{project:'fixture',head:other,run:'pr-8'},regressions:2})},privateKey)
+  save(join(home,'.agentflow-desk','verified-projects',digest('fixture'),digest(['fixture','pr-8',other].join('\0'))+'.json'),proof)
+  save(join(home,'pr-8.json'),seal({number:8,attempts:[{head:other,round:1,outcome:'passed',receiptDigest:digest(proof.payload)}]},privateKey))
+  mkdirSync(remote)
+  writeFileSync(file('tip'),base)
+  for (const [number,sha] of [[7,head],[8,other]]) {
+    writeFileSync(file('open-'+number),pull(sha,{number}))
+    writeFileSync(file('merged-'+number),pull(sha,{number,state:'closed',merged:true,merge_commit_sha:String(number).repeat(40)}))
+  }
+  writeFileSync(join(home,'gh'),github(home),{mode:0o700})
+  const verifier=join(home,'verify.mjs')
+  const eight=action=>{
+    const {status,stdout,stderr}=spawnSync(process.execPath,[verifier,action,'codex','8','pr-8'],tree)
+    return [status,stdout && JSON.parse(stdout).ready,stderr]
+  }
+
+  writeFileSync(file('hold-7'),'')
+  const seven=spawn(process.execPath,[verifier,'merge','claude','7','pr-7'],options)
+  const output={stdout:'',stderr:''}
+  for (const name of ['stdout','stderr']) seven[name].on('data',data=>{ output[name]+=data })
+  const closed=new Promise(done=>seven.on('close',done))
+  try {
+    for (let i=0; !existsSync(file('merging-7')); i++) {
+      assert.ok(i<400 && seven.exitCode===null,'PR 7 never reached its merge: '+output.stderr)
+      await delay(20)
+    }
+    assert.deepEqual(locks().sort(),['merge.lock','pr-7.json.lock'])
+    const before=readFileSync(join(home,'calls'),'utf8')
+    assert.deepEqual(eight('merge'),[1,'','merge_in_progress\n'])
+    assert.equal(readFileSync(join(home,'calls'),'utf8'),before)
+    assert.deepEqual(locks().sort(),['merge.lock','pr-7.json.lock'])
+    assert.deepEqual(eight('complete'),[0,true,''])
+    assert.match(spawnSync(process.execPath,[verifier,'merge','claude','7','pr-7'],options).stderr,/^verification_in_progress\n$/)
+  } finally { rmSync(file('hold-7')) }
+  assert.equal(await closed,0,output.stderr)
+  assert.equal(JSON.parse(output.stdout).mergeCommit,'7'.repeat(40))
+  assert.equal(read(file('commit-'+'7'.repeat(40))).parents[0].sha,base)
+  assert.deepEqual(locks(),[])
+  assert.deepEqual(eight('merge'),[1,'','base_changed\n'])
+  assert.deepEqual([existsSync(file('merging-8')),locks()],[false,[]])
 })
 
 test('a lock left by another process blocks every path and is never removed',t=>{
@@ -237,6 +399,21 @@ test('a lock left by another process blocks every path and is never removed',t=>
   assert.equal(existsSync(lock),true)
   assert.equal(existsSync(join(home,'merged')),false)
   assert.deepEqual([snapshot(),calls()],[before,[]])
+})
+
+test('a merge removes only the locks it still owns',t=>{
+  const {home,accept,refuse,calls,locks}=setup(t)
+  const lock=join(home,'merge.lock'), target=['merge','claude','7','pr-7']
+  mkdirSync(lock)
+  refuse(/^merge_in_progress\n$/,...target)
+  assert.deepEqual([locks(),calls()],[['merge.lock'],[]])
+  accept(['check','7'])
+  accept(['complete','claude','7','pr-7'])
+  assert.deepEqual(locks(),['merge.lock'])
+  rmSync(lock,{recursive:true})
+  writeFileSync(join(home,'before-status'),`printf other > "${lock}/owner"\n`)
+  assert.equal(accept(target).merged,true)
+  assert.deepEqual([locks(),readFileSync(join(lock,'owner'),'utf8')],[['merge.lock'],'other'])
 })
 
 test('gates need an explicit provider, PR and task',()=>{
