@@ -709,6 +709,7 @@ impl LspManager {
     }
 
     pub async fn status(&self) -> LspManagerStatus {
+        let kotlin_starting = self.has_in_flight_kotlin().await;
         let instances_list: Vec<Arc<ManagedInstance>> =
             self.instances.lock().await.values().cloned().collect();
         let mut snapshots = Vec::with_capacity(instances_list.len());
@@ -776,7 +777,6 @@ impl LspManager {
             })
             .collect();
 
-        let kotlin_starting = self.has_in_flight_kotlin().await;
         let kotlin_active =
             kotlin_starting || snapshots.iter().any(|s| s.language == LspLanguage::Kotlin);
         let effective_global_rss_limit_bytes = self.config.global_rss_limit_for(kotlin_active);

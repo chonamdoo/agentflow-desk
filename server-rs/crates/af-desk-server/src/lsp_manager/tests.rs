@@ -4932,3 +4932,222 @@ async fn circuit_breaker_cooldown_single_probe_recovers_and_retrips_without_slee
 
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn circuit_breaker_probe_cancel_spawn_failure_and_query_error_retrip_without_wedging() {
+    let tmp = TempTestDir::new("cb-probe-failures");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let wt = tmp.create_worktree("wt-kt", &[("src/Main.kt", "fun main() {}\n")]);
+    let inner_wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let fail_marker = tmp.path().join("fail-spawn.marker");
+    let gated_wrapper = tmp.path().join("fake-lsp-gated.sh");
+    fs::write(
+        &gated_wrapper,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then exit 1; fi\nexec '{}' \"$@\"\n",
+            fail_marker.display(),
+            inner_wrapper.display()
+        ),
+    )
+    .expect("write gated wrapper");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&gated_wrapper, fs::Permissions::from_mode(0o755))
+            .expect("chmod gated wrapper");
+    }
+
+    let clock = ManualClock::new();
+    let sampler = Arc::new(MockRssSampler::new(150 * 1024 * 1024));
+    let mut cfg = config_with_all_fake_languages(&gated_wrapper);
+    cfg.per_language_rss_limits
+        .insert(LspLanguage::Kotlin, 100 * 1024 * 1024);
+    cfg.circuit_breaker_threshold = 2;
+    cfg.circuit_breaker_cooldown = Duration::from_secs(60);
+    cfg.clock = Some(clock.clone());
+
+    let (_tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        cfg,
+        sampler.clone(),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+
+    for _ in 0..2 {
+        let _ = manager
+            .query(lang_read_request(
+                LspLanguage::Kotlin,
+                &wt,
+                "src/Main.kt",
+                None,
+            ))
+            .await
+            .expect("initial OOM trip");
+    }
+    assert_eq!(manager.status().await.degraded_keys.len(), 1);
+
+    clock.advance(Duration::from_secs(60));
+    sampler.set_default_rss(50 * 1024 * 1024);
+
+    let mgr_cancel = Arc::clone(&manager);
+    let wt_cancel = wt.clone();
+    let cancelled_probe = tokio::spawn(async move {
+        mgr_cancel
+            .query(lang_read_request(
+                LspLanguage::Kotlin,
+                &wt_cancel,
+                "src/Main.kt",
+                Some("SLOW_600\n"),
+            ))
+            .await
+    });
+    let wait_started = Instant::now() + Duration::from_secs(3);
+    loop {
+        let st = manager.status().await;
+        if st.active_instances == 1
+            && st.instances[0].active_requests == 1
+            && st
+                .degraded_keys
+                .first()
+                .and_then(|k| k["probeInFlight"].as_bool())
+                == Some(true)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_started,
+            "probe to cancel did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cancelled_probe.abort();
+    let _ = cancelled_probe.await;
+
+    let st_after_cancel = manager.status().await;
+    assert_eq!(st_after_cancel.degraded_keys.len(), 1);
+    assert_eq!(st_after_cancel.degraded_keys[0]["probeInFlight"], false);
+    assert_eq!(
+        st_after_cancel.degraded_keys[0]["cooldownRemainingMs"],
+        60_000
+    );
+    let blocked_after_cancel = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("cancelled probe must re-trip 60s cooldown");
+    assert_eq!(blocked_after_cancel.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(59));
+    let still_blocked_after_cancel = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("cancelled probe cooldown must hold until 60s");
+    assert_eq!(still_blocked_after_cancel.code, "lsp_degraded_oom");
+
+    let _ = manager
+        .shutdown_instance(LspLanguage::Kotlin, &wt.display().to_string())
+        .await;
+    fs::write(&fail_marker, "1").expect("create fail marker");
+    clock.advance(Duration::from_secs(1));
+    let spawn_err = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("spawn failure probe must surface spawn/handshake error");
+    assert_ne!(spawn_err.code, "lsp_degraded_oom");
+    fs::remove_file(&fail_marker).expect("remove fail marker");
+
+    let st_after_spawn_err = manager.status().await;
+    assert_eq!(st_after_spawn_err.degraded_keys.len(), 1);
+    assert_eq!(st_after_spawn_err.degraded_keys[0]["probeInFlight"], false);
+    assert_eq!(
+        st_after_spawn_err.degraded_keys[0]["cooldownRemainingMs"],
+        60_000
+    );
+    let blocked_after_spawn_err = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("spawn failure probe must re-trip 60s cooldown");
+    assert_eq!(blocked_after_spawn_err.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(59));
+    let still_blocked_after_spawn_err = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err("spawn failure cooldown must hold until 60s");
+    assert_eq!(still_blocked_after_spawn_err.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(1));
+    let mut timeout_req =
+        lang_read_request(LspLanguage::Kotlin, &wt, "src/Main.kt", Some("SLOW_600\n"));
+    timeout_req.timeout_ms = Some(50);
+    let query_err = manager
+        .query(timeout_req)
+        .await
+        .expect_err("timed-out probe must return query error");
+    assert_eq!(query_err.code, "lsp_request_timeout");
+
+    let st_after_query_err = manager.status().await;
+    assert_eq!(st_after_query_err.active_instances, 1);
+    assert_eq!(st_after_query_err.degraded_keys.len(), 1);
+    assert_eq!(st_after_query_err.degraded_keys[0]["probeInFlight"], false);
+    assert_eq!(
+        st_after_query_err.degraded_keys[0]["cooldownRemainingMs"],
+        60_000
+    );
+    let blocked_after_query_err = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            None,
+        ))
+        .await
+        .expect_err(
+            "timed-out probe must re-trip cooldown even when instance stays alive within RSS",
+        );
+    assert_eq!(blocked_after_query_err.code, "lsp_degraded_oom");
+
+    clock.advance(Duration::from_secs(60));
+    let recovered = manager
+        .query(lang_read_request(
+            LspLanguage::Kotlin,
+            &wt,
+            "src/Main.kt",
+            Some("fun clean() {}\n"),
+        ))
+        .await
+        .expect("fresh probe after re-tripped cooldown must succeed and recover");
+    assert!(recovered.pid > 0);
+    assert!(manager.status().await.degraded_keys.is_empty());
+
+    manager.shutdown().await;
+}
