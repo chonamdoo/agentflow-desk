@@ -75,7 +75,7 @@ describe("DS2 Web spacing SSOT reference migration", () => {
     }
 
     expect(leftover).toEqual([]);
-    expect(totalVarRefs).toBe(169);
+    expect(totalVarRefs).toBe(176);
 
     const editorSource = readFileSync(
       resolve(WEB_ROOT, "src/components/editor/code-editor.tsx"),
@@ -89,7 +89,15 @@ describe("DS2 Web spacing SSOT reference migration", () => {
       resolve(WEB_ROOT, "src/components/settings/settings-ui.tsx"),
       "utf8",
     );
-    expect(settingsUiSource).toContain("mb-7");
+    expect(settingsUiSource).not.toContain("mb-7");
+    expect(settingsUiSource).toContain('"set-g"');
+
+    const indexCssSource = readFileSync(resolve(WEB_ROOT, "src/index.css"), "utf8");
+    expect(indexCssSource).toContain(".set-g {\n    margin-bottom: var(--set-section-gap);\n  }");
+    expect(indexCssSource).toContain(
+      "--set-section-gap: calc(var(--s6u) + var(--s1u) + var(--shell-stroke));",
+    );
+    expect(indexCssSource).toContain("--set-section-gap: var(--s6u);");
   });
 
   it("compiles all migrated var(--s*u) utilities to direct CSS variable references", async () => {
@@ -326,7 +334,8 @@ describe("DS2 Web spacing SSOT reference migration", () => {
     expect(AF_INPUT_CLASS).toContain("px-[var(--s2_5u)]");
 
     const section = container.querySelector("section.set-g");
-    expect(section?.className).toContain("mb-7");
+    expect(section?.className).toContain("set-g");
+    expect(section?.className).not.toContain("mb-7");
     const settingRow = section?.querySelector(".card > div");
     expect(settingRow?.className).toContain("gap-[var(--s3u)]");
     expect(settingRow?.className).toContain("sm:gap-[var(--s5u)]");

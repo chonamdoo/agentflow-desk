@@ -287,7 +287,7 @@ describe("Shell and page controls", () => {
     bar.unmount();
 
     renderWithClient(<InboxPage />, createMockClient(), { withRouter: true });
-    expect(await screen.findByRole("heading", { name: "확인" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "확인함" })).toBeTruthy();
     expect(screen.getByText("응답 필요")).toBeTruthy();
   });
 

@@ -3671,12 +3671,6 @@
     }
   }
 
-  @media (pointer: coarse) {
-    .message-shortcuts button {
-      min-height: var(--sz-control-lg);
-    }
-  }
-
   @variant short-phone {
     .message-box:has(.message-body[aria-expanded="true"]) + .message-footer {
       min-height: var(--lh-ui);
@@ -3837,13 +3831,6 @@
 
   .message-tools button[data-composer-picker] {
     border-width: 0;
-  }
-
-  @media (pointer: coarse) {
-    .message-tools button[data-composer-picker="context"] {
-      min-width: var(--sz-control-lg);
-      min-height: var(--sz-control-lg);
-    }
   }
 
   .message-tools button[data-composer-picker="model"] {
@@ -4156,14 +4143,6 @@
       font-size: var(--set-small-size);
     }
     .set-list .model-field {
-      min-height: var(--sz-control-lg);
-    }
-  }
-  @media (pointer: coarse) {
-    .button-field,
-    .set-list .set-rows > button,
-    .set-exit,
-    .set-footer .set-row {
       min-height: var(--sz-control-lg);
     }
   }
