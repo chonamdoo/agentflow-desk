@@ -123,6 +123,7 @@ internal fun ComposerTools(
     voice: (() -> Unit)?,
     listening: Boolean,
     additionalActions: (@Composable (() -> Unit) -> Unit)?,
+    enabled: Boolean = true,
 ) {
     val menu = LocalMobileMenu.current
     val scope = source?.let { ComposerUsageScope(it.hostId, it.baseUrl, it.pairedAt, sessionId) }
@@ -138,13 +139,15 @@ internal fun ComposerTools(
                 .verticalScroll(rememberScrollState()).padding(horizontal = AgentFlowSpacing.s3u),
         ) {
             SheetHeaderBar(title = "입력 도구", onClose = dismiss)
-            if (attach != null) MobileActionRow("파일 추가", Icons.Rounded.AttachFile) { dismiss(); attach() }
+            if (attach != null || !enabled) {
+                MobileActionRow("파일 추가", Icons.Rounded.AttachFile, enabled = enabled) { dismiss(); attach?.invoke() }
+            }
             if (voice != null) {
                 MobileActionRow(
                     if (listening) "음성 입력 중지" else "음성으로 입력",
                     if (listening) DsIcons.Stop else Icons.Outlined.Mic,
                     Modifier.testTag("composer-voice-mic"),
-                    enabled = !sending,
+                    enabled = enabled && !sending,
                 ) { dismiss(); voice() }
             }
             HorizontalDivider(color = AgentFlowTokens.colors.line)

@@ -182,6 +182,7 @@ fun FilterPill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
+    enabled: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
@@ -193,11 +194,15 @@ fun FilterPill(
         label = "filter-pill-scale",
     )
     val backgroundColorState = animateColorAsState(
-        targetValue = if (selected) tokens.action else tokens.s2,
+        targetValue = if (selected && enabled) tokens.action else tokens.s2,
         animationSpec = AgentFlowMotion.springSpec(),
         label = "filter-pill-bg",
     )
-    val contentColor = if (selected) tokens.actionInk else tokens.fg2
+    val contentColor = when {
+        !enabled -> tokens.fg4
+        selected -> tokens.actionInk
+        else -> tokens.fg2
+    }
     Box(
         modifier = modifier
             .graphicsLayer {
@@ -208,6 +213,7 @@ fun FilterPill(
             .heightIn(min = AgentFlowComponentSize.controlMd)
             .semantics(mergeDescendants = true) { contentDescription = label }
             .clickable(
+                enabled = enabled,
                 interactionSource = interactionSource,
                 indication = null,
                 role = Role.Button,
