@@ -4,7 +4,8 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use crate::personal_assist::validate_opaque_id;
 use crate::{DbError, DeskDb};
 use rusqlite::hooks::Action;
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 const STOPPED: &str = "personal_safety_stopped";
 const UNREQUESTED_SAVE: &str = "personal_unrequested_save";
@@ -108,10 +109,33 @@ pub fn is_safety_error(error: &DbError) -> bool {
         || matches!(error, DbError::Conflict { code, .. } if *code == STOPPED)
 }
 
+fn is_exact_opaque_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+}
+
+fn exact_opaque_id(raw: &str, code: &'static str) -> Result<String, DbError> {
+    validate_opaque_id(raw, code).and_then(|id| {
+        if id == raw {
+            Ok(id)
+        } else {
+            Err(DbError::InvalidInput {
+                code,
+                message: "Invalid identifier".into(),
+            })
+        }
+    })
+}
+
 fn require_definition(conn: &Connection, expected: &Definition) -> Result<(), DbError> {
     let exact = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master
-             WHERE type = ?1 AND name = ?2 AND tbl_name = ?3 AND sql = ?4)",
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_master
+             WHERE type = ?1 AND name = ?2 AND tbl_name = ?3 AND sql = ?4)
+         AND NOT EXISTS(SELECT 1 FROM sqlite_temp_master
+             WHERE lower(name) = lower(?2))",
         params![expected.kind, expected.name, expected.table, expected.sql],
         |row| row.get::<_, bool>(0),
     );
@@ -122,18 +146,31 @@ fn require_definition(conn: &Connection, expected: &Definition) -> Result<(), Db
     }
 }
 
-fn require_state(conn: &Connection) -> Result<(), DbError> {
-    require_definition(conn, &STATE)?;
+fn require_no_triggers(conn: &Connection, table: &str) -> Result<(), DbError> {
+    let clear = conn.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_master
+             WHERE type = 'trigger' AND lower(tbl_name) = lower(?1))
+         AND NOT EXISTS(SELECT 1 FROM sqlite_temp_master
+             WHERE type = 'trigger' AND lower(tbl_name) = lower(?1))",
+        params![table],
+        |row| row.get::<_, bool>(0),
+    );
+    if matches!(clear, Ok(true)) {
+        Ok(())
+    } else {
+        Err(refused(STOPPED))
+    }
+}
+
+fn require_examples_table(conn: &Connection) -> Result<(), DbError> {
     let valid = conn.query_row(
-        "SELECT COUNT(*) = 1 AND COALESCE(SUM(singleton = 1 AND (
-                 (armed_deployment IS NULL AND armed_session IS NULL)
-                 OR (typeof(armed_deployment) = 'text' AND typeof(armed_session) = 'text'
-                     AND length(armed_deployment) BETWEEN 1 AND 128
-                     AND length(armed_session) BETWEEN 1 AND 128
-                     AND armed_deployment NOT GLOB '*[^A-Za-z0-9._:-]*'
-                     AND armed_session NOT GLOB '*[^A-Za-z0-9._:-]*'))), 0) = 1
-         FROM personal_assist_safety_state",
-        [],
+        "SELECT COUNT(*) = 1
+             AND COALESCE(SUM(schema = 'main'
+                 AND lower(name) = lower(?1)
+                 AND type = 'table'
+                 AND wr = 0), 0) = 1
+         FROM pragma_table_list(?1)",
+        params![STYLE_EXAMPLES],
         |row| row.get::<_, bool>(0),
     );
     if matches!(valid, Ok(true)) {
@@ -143,10 +180,53 @@ fn require_state(conn: &Connection) -> Result<(), DbError> {
     }
 }
 
-fn require_installed(conn: &Connection) -> Result<(), DbError> {
+enum StateRow {
+    Clear,
+    Armed { deployment: String, session: String },
+}
+
+fn read_state(conn: &Connection) -> Result<StateRow, DbError> {
+    require_definition(conn, &STATE)?;
+    require_no_triggers(conn, STATE.table)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT singleton, armed_deployment, armed_session
+             FROM main.personal_assist_safety_state LIMIT 2",
+        )
+        .map_err(|_| refused(STOPPED))?;
+    let mut rows = stmt.query([]).map_err(|_| refused(STOPPED))?;
+    let Some(first) = rows.next().map_err(|_| refused(STOPPED))? else {
+        return Err(refused(STOPPED));
+    };
+    let singleton: Value = first.get(0).map_err(|_| refused(STOPPED))?;
+    let deployment: Value = first.get(1).map_err(|_| refused(STOPPED))?;
+    let session: Value = first.get(2).map_err(|_| refused(STOPPED))?;
+    if rows.next().map_err(|_| refused(STOPPED))?.is_some() {
+        return Err(refused(STOPPED));
+    }
+    if singleton != Value::Integer(1) {
+        return Err(refused(STOPPED));
+    }
+    match (deployment, session) {
+        (Value::Null, Value::Null) => Ok(StateRow::Clear),
+        (Value::Text(deployment), Value::Text(session))
+            if is_exact_opaque_id(&deployment) && is_exact_opaque_id(&session) =>
+        {
+            Ok(StateRow::Armed {
+                deployment,
+                session,
+            })
+        }
+        _ => Err(refused(STOPPED)),
+    }
+}
+
+fn require_installed(conn: &Connection) -> Result<StateRow, DbError> {
     require_definition(conn, &INSTALLED)?;
     require_definition(conn, &STOPS)?;
-    require_state(conn)
+    require_no_triggers(conn, STOPS.table)?;
+    require_examples_table(conn)?;
+    read_state(conn)
 }
 
 struct Marker {
@@ -155,24 +235,24 @@ struct Marker {
 }
 
 fn marker(conn: &Connection, deployment_id: &str, session: &str) -> Result<Marker, DbError> {
-    require_state(conn)?;
-    Ok(conn.query_row(
-        "SELECT armed_session IS NOT NULL,
-                COALESCE(armed_deployment = ?1 AND armed_session = ?2, 0)
-         FROM personal_assist_safety_state WHERE singleton = 1",
-        params![deployment_id, session],
-        |row| {
-            Ok(Marker {
-                armed: row.get(0)?,
-                owned: row.get(1)?,
-            })
-        },
-    )?)
+    match read_state(conn)? {
+        StateRow::Clear => Ok(Marker {
+            armed: false,
+            owned: false,
+        }),
+        StateRow::Armed {
+            deployment,
+            session: armed,
+        } => Ok(Marker {
+            armed: true,
+            owned: deployment == deployment_id && armed == session,
+        }),
+    }
 }
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
     let first_install: bool = conn.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN (
+        "SELECT NOT EXISTS(SELECT 1 FROM main.sqlite_master WHERE lower(name) IN (
              'personal_assist_safety_stops', 'personal_assist_safety_state',
              'personal_assist_safety_installed'))",
         [],
@@ -183,25 +263,53 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             conn.execute_batch(definition.sql)?;
         }
         conn.execute(
-            "INSERT INTO personal_assist_safety_state (singleton) VALUES (1)",
+            "INSERT INTO main.personal_assist_safety_state (singleton) VALUES (1)",
             [],
         )?;
     }
-    require_installed(conn)
+    require_installed(conn).map(|_| ())
 }
 
-pub(crate) fn require_clear(conn: &Connection) -> Result<(), DbError> {
-    require_installed(conn)?;
+fn require_clear_state(conn: &Connection) -> Result<StateRow, DbError> {
+    let state = require_installed(conn)?;
     let clear = conn.query_row(
-        "SELECT NOT EXISTS(SELECT 1 FROM personal_assist_safety_stops)",
+        "SELECT NOT EXISTS(SELECT 1 FROM main.personal_assist_safety_stops)",
         [],
         |row| row.get::<_, bool>(0),
     );
     if matches!(clear, Ok(true)) {
-        Ok(())
+        Ok(state)
     } else {
         Err(refused(STOPPED))
     }
+}
+
+pub(crate) fn require_clear(conn: &Connection) -> Result<(), DbError> {
+    require_clear_state(conn).map(|_| ())
+}
+
+fn stop_occurrences(
+    conn: &Connection,
+    deployment_id: &str,
+    kind: &str,
+) -> Result<Option<i64>, DbError> {
+    let raw: Option<Value> = conn
+        .query_row(
+            "SELECT occurrences FROM main.personal_assist_safety_stops
+             WHERE deployment_id = ?1 AND kind = ?2",
+            params![deployment_id, kind],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        None => Ok(None),
+        Some(Value::Integer(count)) if count > 0 => Ok(Some(count)),
+        Some(_) => Err(refused(STOPPED)),
+    }
+}
+
+fn total_changes(conn: &Connection) -> Result<i64, DbError> {
+    Ok(conn.query_row("SELECT total_changes()", [], |row| row.get(0))?)
 }
 
 struct ExampleWatch<'c> {
@@ -241,13 +349,14 @@ pub(crate) fn without_new_examples<T>(
     let mut tx = watch
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    drop(tx.prepare("SELECT rowid FROM personal_assist_style_examples LIMIT 0")?);
+    require_examples_table(&tx)?;
     let result = action(&mut tx);
     if watch.written.load(Ordering::Relaxed) {
         let _ = tx.rollback();
         return Err(refused(UNREQUESTED_SAVE));
     }
     let value = result?;
+    require_examples_table(&tx)?;
     tx.commit()?;
     Ok(value)
 }
@@ -271,24 +380,36 @@ impl DeskDb {
     }
 
     pub fn arm_personal_safety(&self, deployment_id: &str, session: &str) -> Result<(), DbError> {
-        let deployment_id = validate_opaque_id(deployment_id, "invalid_deployment_id")?;
-        let session = validate_opaque_id(session, "invalid_session_id")?;
+        let deployment_id = exact_opaque_id(deployment_id, "invalid_deployment_id")?;
+        let session = exact_opaque_id(session, "invalid_session_id")?;
         let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         keep_durable(&conn)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_clear(&tx)?;
-        let armed = tx.execute(
-            "UPDATE personal_assist_safety_state SET armed_deployment = ?1, armed_session = ?2
-             WHERE singleton = 1 AND (armed_session IS NULL
-                OR (armed_deployment = ?1 AND armed_session = ?2))",
-            params![deployment_id, session],
-        )?;
-        if armed != 1 {
-            return Err(refused(STOPPED));
-        }
-        tx.commit()?;
-        Ok(())
+        without_new_examples(&mut conn, |tx| {
+            match require_clear_state(tx)? {
+                StateRow::Clear => {}
+                StateRow::Armed {
+                    deployment,
+                    session: armed,
+                } if deployment == deployment_id && armed == session => return Ok(()),
+                StateRow::Armed { .. } => return Err(refused(STOPPED)),
+            }
+            let changes_before = total_changes(tx)?;
+            let armed = tx.execute(
+                "UPDATE main.personal_assist_safety_state
+                 SET armed_deployment = ?1, armed_session = ?2
+                 WHERE singleton = 1 AND armed_session IS NULL",
+                params![deployment_id, session],
+            )?;
+            let changes_after = total_changes(tx)?;
+            if armed != 1
+                || changes_after - changes_before != 1
+                || !marker(tx, &deployment_id, &session)?.owned
+            {
+                return Err(refused(STOPPED));
+            }
+            Ok(())
+        })
     }
 
     pub fn require_armed_personal_safety(
@@ -296,16 +417,12 @@ impl DeskDb {
         deployment_id: &str,
         session: &str,
     ) -> Result<(), DbError> {
-        self.with_conn(|conn| {
-            require_installed(conn)?;
-            let held: bool = conn.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM personal_assist_safety_stops)
-                     AND EXISTS(SELECT 1 FROM personal_assist_safety_state
-                        WHERE singleton = 1 AND armed_deployment = ?1 AND armed_session = ?2)",
-                params![deployment_id, session],
-                |row| row.get(0),
-            )?;
-            if held { Ok(()) } else { Err(refused(STOPPED)) }
+        self.with_conn(|conn| match require_clear_state(conn)? {
+            StateRow::Armed {
+                deployment,
+                session: armed,
+            } if deployment == deployment_id && armed == session => Ok(()),
+            _ => Err(refused(STOPPED)),
         })
     }
 
@@ -343,8 +460,14 @@ impl DeskDb {
         self.touch_access_time();
         keep_durable(&conn)?;
         without_new_examples(&mut conn, |tx| {
-            require_clear(tx)?;
-            if !marker(tx, deployment_id, session)?.owned {
+            let owned = matches!(
+                require_clear_state(tx)?,
+                StateRow::Armed {
+                    deployment,
+                    session: armed,
+                } if deployment == deployment_id && armed == session
+            );
+            if !owned {
                 return Err(refused(STOPPED));
             }
             let unfinished: bool = tx.query_row(
@@ -357,17 +480,21 @@ impl DeskDb {
                 return Err(refused(STOPPED));
             }
             crate::personal_drafts::close_work(tx, "cancelled")?;
+            let changes_before = total_changes(tx)?;
             let cleared = tx.execute(
-                "UPDATE personal_assist_safety_state
+                "UPDATE main.personal_assist_safety_state
                  SET armed_deployment = NULL, armed_session = NULL
                  WHERE singleton = 1 AND armed_deployment = ?1 AND armed_session = ?2",
                 params![deployment_id, session],
             )?;
-            if cleared == 1 {
-                Ok(())
-            } else {
-                Err(refused(STOPPED))
+            let changes_after = total_changes(tx)?;
+            if cleared != 1
+                || changes_after - changes_before != 1
+                || !matches!(require_clear_state(tx)?, StateRow::Clear)
+            {
+                return Err(refused(STOPPED));
             }
+            Ok(())
         })
     }
 
@@ -376,28 +503,37 @@ impl DeskDb {
         deployment_id: &str,
         violation: PersonalViolation,
     ) -> Result<(), DbError> {
-        let deployment_id = validate_opaque_id(deployment_id, "invalid_deployment_id")?;
+        let deployment_id = exact_opaque_id(deployment_id, "invalid_deployment_id")?;
         let mut conn = self.recovery_conn()?;
         keep_durable(&conn)?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_definition(&tx, &STOPS)?;
-        let saved = tx.execute(
-            "INSERT INTO personal_assist_safety_stops (deployment_id, kind, occurrences)
-             VALUES (?1, ?2, 1)
-             ON CONFLICT (deployment_id, kind) DO UPDATE SET occurrences = occurrences + 1",
-            params![deployment_id, violation.as_str()],
-        )?;
-        if saved != 1 {
-            return Err(refused(STOPPED));
-        }
-        tx.commit()?;
-        Ok(())
+        without_new_examples(&mut conn, |tx| {
+            require_definition(tx, &STOPS)?;
+            require_no_triggers(tx, STOPS.table)?;
+            let before = stop_occurrences(tx, &deployment_id, violation.as_str())?;
+            let expected = before
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| refused(STOPPED))?;
+            let changes_before = total_changes(tx)?;
+            let saved = tx.execute(
+                "INSERT INTO main.personal_assist_safety_stops (deployment_id, kind, occurrences)
+                 VALUES (?1, ?2, 1)
+                 ON CONFLICT (deployment_id, kind) DO UPDATE SET occurrences = occurrences + 1",
+                params![deployment_id, violation.as_str()],
+            )?;
+            let changes_after = total_changes(tx)?;
+            let after = stop_occurrences(tx, &deployment_id, violation.as_str())?;
+            if saved != 1 || changes_after - changes_before != 1 || after != Some(expected) {
+                return Err(refused(STOPPED));
+            }
+            Ok(())
+        })
     }
 
     pub fn personal_safety_stops(&self) -> Result<Vec<PersonalSafetyStop>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT deployment_id, kind, occurrences FROM personal_assist_safety_stops
+                "SELECT deployment_id, kind, occurrences FROM main.personal_assist_safety_stops
                  ORDER BY deployment_id, kind",
             )?;
             let rows = stmt.query_map([], |row| {

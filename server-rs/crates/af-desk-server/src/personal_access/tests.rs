@@ -1038,7 +1038,12 @@ fn personal_access_owner_switch_revokes_only_previously_approved_connections() {
     let mut socket = PersonalSocket::listen(&state, Principal::Mobile(id.clone())).unwrap();
     let mut unapproved =
         PersonalSocket::listen(&state, Principal::Mobile(other.session_id)).unwrap();
-    owner.confirm(|| Ok(owner.style_changed_locked())).unwrap();
+    owner
+        .confirm(|| {
+            owner.style_changed_locked();
+            Ok(())
+        })
+        .unwrap();
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE personal_assist_install_owner SET account_id=?1 WHERE singleton=1",
@@ -1075,7 +1080,11 @@ fn personal_access_owner_switch_revokes_only_previously_approved_connections() {
         );
         assert!(peer.rx.try_recv().is_err());
     }
-    next.confirm(|| Ok(next.style_changed_locked())).unwrap();
+    next.confirm(|| {
+        next.style_changed_locked();
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(
         delivered(&mut local, &db).as_deref(),
         Some("personal_assist.style_changed")
