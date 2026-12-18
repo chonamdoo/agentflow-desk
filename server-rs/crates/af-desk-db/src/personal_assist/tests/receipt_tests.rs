@@ -250,3 +250,95 @@ fn orphaned_receipt_disables_only_personal_assist_after_reopening() -> Result<()
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn third_success_after_reopen_excludes_replay_and_other_accounts() -> Result<(), DbError> {
+    use crate::personal_drafts::{DraftCompletion, DraftResult, DraftScope};
+
+    let dir = std::env::temp_dir().join(format!("af-personal-replay-{}", uuid::Uuid::new_v4()));
+    let path = dir.join("desk.db");
+    let open = || DeskDb::open(&path, Some(&crate::test_support::migrations_dir()));
+    let a = DraftScope {
+        account_id: "a".into(),
+        session_id: "desktop".into(),
+        account_generation: "first".into(),
+        feature_generation: "generation".into(),
+        grant_generation: "owner".into(),
+    };
+    let b = DraftScope {
+        account_id: "b".into(),
+        ..a.clone()
+    };
+    let create = |db: &DeskDb, scope: &DraftScope, key: &str, at| -> Result<String, DbError> {
+        let DraftResult::Start(job) =
+            db.reserve_personal_draft(scope, key, Some("hash"), at, |_| false)?
+        else {
+            panic!("expected a new reservation");
+        };
+        let result =
+            db.finish_personal_draft(&job, DraftCompletion::Success("draft".into()), at, || true)?;
+        assert!(
+            matches!(result, DraftResult::Success { request_id, .. } if request_id == job.request_id)
+        );
+        Ok(job.request_id)
+    };
+    let db = open()?;
+    create(&db, &a, "first", T0)?;
+    let second = create(&db, &a, "shared", T0 + 1)?;
+    assert_eq!(
+        quiet(db.evaluate_and_claim_reply_style("a", "web", &second, T0 + 2)?),
+        NONE_INSUFFICIENT_SIGNALS
+    );
+    drop(db);
+
+    let mut db = open()?;
+    db.start_personal_drafts();
+    assert!(matches!(
+        db.reserve_personal_draft(&a, "shared", Some("hash"), T0 + 3, |_| false)?,
+        DraftResult::Expired
+    ));
+    let replay = db.record_personal_assist_signal(
+        "a",
+        &second,
+        TASK_KIND_PERSONAL_REPLY,
+        "succeeded",
+        T0 + 3,
+        T0 + 3,
+    )?;
+    assert!(!replay.recorded && replay.duplicate);
+    let foreign = create(&db, &b, "shared", T0 + 4)?;
+    assert_ne!(foreign, second);
+    assert_eq!(
+        quiet(db.evaluate_and_claim_reply_style("b", "phone", &foreign, T0 + 5)?),
+        NONE_INSUFFICIENT_SIGNALS
+    );
+    assert_eq!(
+        quiet(db.evaluate_and_claim_reply_style("a", "web", &foreign, T0 + 5)?),
+        NONE_UNKNOWN_REQUEST
+    );
+    assert_eq!(
+        quiet(db.evaluate_and_claim_reply_style("a", "web", &second, T0 + 5)?),
+        NONE_INSUFFICIENT_SIGNALS
+    );
+    let before = db.with_conn(|conn| recent_successes_on_conn(conn, "a", &second, T0 + 1))?;
+    assert_eq!(before, (2, Some(T0 + 1)));
+    let third = create(&db, &a, "third", T0 + 6)?;
+    let decision = db.evaluate_and_claim_reply_style("a", "web", &third, T0 + 7)?;
+    let card = show(decision);
+    assert_eq!(card.completed_count, 3);
+    assert_eq!(card.request_id, third);
+    assert_eq!(
+        quiet(db.evaluate_and_claim_reply_style("a", "phone", &third, T0 + 7)?),
+        NONE_ALREADY_CLAIMED
+    );
+    assert_eq!(
+        show(db.evaluate_and_claim_reply_style("a", "web", &third, T0 + 8)?).suggestion_id,
+        card.suggestion_id
+    );
+    let query = "SELECT COUNT(*) FROM personal_assist_exposures WHERE account_id=?1";
+    assert_eq!(table_count(&db, query, "a"), 1);
+    assert_eq!(table_count(&db, query, "b"), 0);
+    drop(db);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
