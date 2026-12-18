@@ -66,10 +66,8 @@ export function HealthStudioPage({ initialTab = "health" }: HealthStudioPageProp
   const [prevReproAvailable, setPrevReproAvailable] = useState(reproAvailable);
   if (prevReproAvailable !== reproAvailable) {
     setPrevReproAvailable(reproAvailable);
-    if (!reproAvailable) {
-      setReproCreateError(null);
-      setReproDecisionError(null);
-    }
+    setReproCreateError(null);
+    setReproDecisionError(null);
   }
 
   const reproQuery = useQuery({
