@@ -288,8 +288,71 @@ test('an explicit request needs trusted delivery while an inactive skill is fine
   assert.deepEqual((await run(explicit,{session:wrong})).reasons,['qa_digest'])
   const inactive=await run(ordinary,{session:{provider:'claude',live:false,selected:false}})
   assert.equal(inactive.verdict,'green')
-  assert.deepEqual(inactive.qa,{requested:false,provider:'claude',live:false,selection:true,digest:null,procedure:null})
-  assert.equal((await run(ordinary)).qa.live,null)
+  assert.deepEqual(inactive.qa,{requested:false,provider:'claude',runId:null,live:false,turn:null,
+    selection:true,digest:null,procedure:null})
+  const {qa,verdict}=await run(ordinary)
+  assert.deepEqual([qa.live,qa.turn,qa.runId,verdict],[null,null,null,'green'])
+})
+
+const live=(provider,head,change={})=>{
+  const turn={provider,runId:`${provider}-run-1`,head,phase:'done',isFinal:true,statusCode:null,reasonCode:null}
+  return {...delivered(provider),runId:turn.runId,live:true,reported:'green',
+    turn:change===null ? undefined : {...turn,...change}}
+}
+
+for (const provider of ['claude','codex','agy']) test(`a live ${provider} run needs its own finished turn`,async t=>{
+  const {cwd,evidence,base,head,run}=setup(t)
+  const record=select({base,head,explicitQa:true},cwd)
+  const other=provider==='claude' ? 'codex' : 'claude'
+  const cases=[
+    [{},[]],
+    [null,['missing_turn']],
+    [{phase:'failed',reasonCode:'empty_cli_response'},['failed_turn']],
+    [{statusCode:500},['failed_turn']],
+    [{phase:'streaming',isFinal:false},['incomplete_turn']],
+    [{isFinal:'true'},['incomplete_turn']],
+    [{runId:`${provider}-run-2`},['turn_other_run']],
+    [{runId:undefined},['turn_other_run']],
+    [{provider:other},['turn_other_provider']],
+    [{head:base},['turn_other_head']],
+    [{head:undefined},['turn_other_head']],
+    [{head:base,phase:'failed'},['turn_other_head','failed_turn']]
+  ]
+  const reports=await Promise.all(cases.map(([change])=>run(record,{session:live(provider,head,change)})))
+  for (const [index,[,reasons]] of cases.entries()) {
+    const report=reports[index], green=reasons.length===0
+    assert.deepEqual([report.verdict,report.reasons,report.counts.passed],[green ? 'green' : 'blocked',reasons,5])
+    assert.deepEqual([report.qa.provider,report.qa.runId,report.qa.live,report.qa.turn],[provider,`${provider}-run-1`,true,green])
+    assert.deepEqual(report.selfReport,{verdict:'green',matches:green})
+  }
+  const unbound=live(provider,head)
+  delete unbound.runId
+  delete unbound.turn.runId
+  assert.deepEqual((await run(record,{session:unbound})).reasons,['turn_other_run'])
+  const offline=await run(record,{session:{...live(provider,head,{phase:'failed'}),live:false}})
+  assert.deepEqual([offline.verdict,offline.reasons,offline.qa.turn],['blocked',['failed_turn'],false])
+  for (const name of readdirSync(evidence).filter(name=>name.startsWith('qa-report-'))) {
+    const saved=readFileSync(join(evidence,name),'utf8')
+    assert.equal(/empty_cli_response|isFinal|statusCode|streaming/.test(saved),false)
+  }
+})
+
+test('a finished turn never replaces failed, missing or stale executions',async t=>{
+  const {cwd,base,head,commit,calls,handlers,run}=setup(t)
+  const record=select({base,head},cwd), session={...live('codex',head),selected:false}
+  delete session.delivered
+  delete session.loadedReceipt
+  const {pair:_,...rest}=handlers
+  const omitted=await run(record,{session,handlers:rest})
+  assert.deepEqual([omitted.verdict,omitted.reasons,omitted.qa.turn],['request-changes',['missing_evidence:pair'],true])
+  const failing=probe(handlers,'focused',{run:()=>({checks:{accept:1},failures:[{rule:'accept',kind:'lost_write'}]})})
+  const mixed=await run(record,{session:{...session,turn:{...session.turn,head:base}},handlers:failing})
+  assert.deepEqual([mixed.verdict,mixed.reasons],['request-changes',['turn_other_head','failed:focused']])
+  const before={...calls}
+  commit('docs/note.md','later\n')
+  const moved=await run(record,{session})
+  assert.deepEqual([moved.verdict,moved.reasons[0],ran(moved)],['blocked','other_head',0])
+  assert.deepEqual(calls,before)
 })
 
 test('invalid handlers, sessions and evidence folders are rejected before execution',async t=>{
@@ -297,7 +360,10 @@ test('invalid handlers, sessions and evidence folders are rejected before execut
   const record=select({base,head},cwd)
   for (const change of [{command:''},{tools:{}},{probes:[]},{probes:['npm test']}])
     await assert.rejects(run(record,{handlers:{...handlers,pair:{...handlers.pair,...change}}}),/invalid_handler:pair/)
-  for (const session of [{provider:'other'},{provider:'codex',executions:[{check:'pair',exit:0}]},{provider:'codex',reported:'PASS'}])
+  for (const session of [{provider:'other'},{provider:'codex',executions:[{check:'pair',exit:0}]},{provider:'codex',reported:'PASS'},
+    {provider:'codex',live:true,turn:'done'},{provider:'codex',live:true,turn:[]},{provider:'codex',runId:'spoken reply'},{provider:'codex',runId:['run-1']},
+    {provider:'codex',live:true,turn:{phase:'done',isFinal:true,content:'reply'}},
+    {provider:'codex',live:true,turn:{phase:'done',isFinal:true,executions:[{check:'pair',exit:0}]}}])
     await assert.rejects(run(record,{session}),/invalid_session/)
   mkdirSync(join(cwd,'proof'))
   await assert.rejects(run(record,{evidence:join(cwd,'proof')}),/evidence_inside_checkout/)

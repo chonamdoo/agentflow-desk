@@ -27,6 +27,21 @@ function checkProblem(id, run, head) {
   return ran.every(e => ranCheck(e, run.id, head)) ? null : "invalid_evidence";
 }
 
+const providerFields = ["selected", "loadedReceipt", "delivered", "reported", "turn"];
+
+function liveProblem(run) {
+  if (typeof run.live === "boolean") return null;
+  const claimsProvider = ["live", ...providerFields].some(field => run[field] !== undefined);
+  return claimsProvider ? "invalid_live" : null;
+}
+
+function turnProblem({ live, turn }) {
+  if (turn === undefined || turn === null) return live === true ? "missing_turn" : null;
+  const hasError = [turn.reasonCode, turn.statusCode].some(code => code !== undefined && code !== null);
+  if (turn.phase === "failed" || hasError) return "failed_turn";
+  return turn.phase === "done" && turn.isFinal === true ? null : "incomplete_turn";
+}
+
 function replayRun(run, { wantsQa, version = "1.1.0", head, required }) {
   const touchedQa = run.loadedReceipt?.some?.(r => r?.slug === "qa") || nonempty(run.delivered);
   const selection = typeof run.selected !== "boolean" ? null
@@ -37,12 +52,15 @@ function replayRun(run, { wantsQa, version = "1.1.0", head, required }) {
   const checks = required.map(id => ({ id, problem: checkProblem(id, run, head) }));
   const undelivered = Object.entries({ selection, digest, procedure })
     .filter(([, ok]) => wantsQa && !ok).map(([stage]) => `qa_${stage}`);
-  const reasons = [...undelivered, ...checks.filter(c => c.problem).map(c => `${c.problem}:${c.id}`)];
+  const turnIssue = turnProblem(run);
+  const providerIssues = [liveProblem(run), turnIssue].filter(Boolean);
+  const reasons = [...undelivered, ...providerIssues, ...checks.filter(c => c.problem).map(c => `${c.problem}:${c.id}`)];
   if (!required.length) reasons.push("no_required_checks");
   const verdict = checks.some(c => c.problem && c.problem !== "unavailable") ? "request-changes"
     : reasons.length ? "blocked" : "green";
   return { id: run.id, live: typeof run.live === "boolean" ? run.live : null,
-    selection, digest, procedure, execution: required.length > 0 && checks.every(c => !c.problem),
+    selection, digest, procedure, turn: run.live === true || run.turn ? !turnIssue : null,
+    execution: required.length > 0 && checks.every(c => !c.problem),
     executed: [...new Set(executions(run).map(e => e?.check))].sort(), reasons, verdict,
     reported: run.reported ?? null, reportMatches: nonempty(run.reported) ? run.reported === verdict : null };
 }

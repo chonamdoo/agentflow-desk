@@ -14,7 +14,9 @@ const clip = value => String(value).slice(0,500)
 const runner = Object.fromEntries(['qa-run.mjs','qa-probes.mjs','../skill-eval-loop/qa-behavior.mjs',
   '../skill-eval-loop/qa-behavior-replay.mjs','../../skills/skills.lock.json']
   .map(file => [basename(file),digest(readFileSync(new URL(file,import.meta.url)))]))
-const sessionFields = ['provider','live','selected','loadedReceipt','delivered','reported']
+const sessionFields = ['provider','runId','live','selected','loadedReceipt','delivered','reported','turn']
+const turnFields = ['provider','runId','head','phase','isFinal','statusCode','reasonCode']
+const only = (value, fields) => record(value) && Object.keys(value).every(key => fields.includes(key))
 const pending = new WeakMap()
 
 const git = (cwd, ...args) => execFileSync('git',['--no-optional-locks',...args],{cwd,encoding:'utf8',timeout:90000,
@@ -110,9 +112,18 @@ function validate(ids, handlers, session) {
     check(text(command) && record(tools) && Object.keys(tools).length>0 && Object.values(tools).every(text) &&
       Array.isArray(list) && list.length>0 && list.every(record),'invalid_handler:'+id)
   }
-  check(session===null || (record(session) && Object.keys(session).every(key => sessionFields.includes(key)) &&
-    ['claude','codex','agy'].includes(session.provider) &&
+  check(session===null || (only(session,sessionFields) && ['claude','codex','agy'].includes(session.provider) &&
+    (session.runId===undefined || text(session.runId) && /^[\w.:-]{1,200}$/.test(session.runId)) &&
+    (session.turn===undefined || session.turn===null || only(session.turn,turnFields)) &&
     [undefined,null,'green','blocked','request-changes'].includes(session.reported)),'invalid_session')
+}
+
+function turnConflicts(session, head) {
+  const turn = session?.turn
+  if (!turn) return []
+  return [turn.provider===session.provider ? null : 'turn_other_provider',
+    text(turn.runId) && turn.runId===session.runId ? null : 'turn_other_run',
+    turn.head===head ? null : 'turn_other_head'].filter(Boolean)
 }
 
 function judge(plan, ids, outcomes, session) {
@@ -149,6 +160,8 @@ export async function runQa({record:shadow,cwd,handlers,evidence,session=null}) 
     if (phase==='fast') holds.push(...select({base,head,required:existing,explicitQa},root).selection.extra
       .filter(id => !ids.includes(id)).map(id => 'deferred_to_final:'+id))
   }
+  const conflicts = turnConflicts(delivery,head)
+  holds.push(...conflicts)
   const judged = judge(plan,ids,outcomes,delivery)
   const verdict = judged.verdict==='green' && holds.length ? 'blocked' : judged.verdict
   const count = wanted => outcomes.filter(outcome => outcome.verdict===wanted).length
@@ -160,8 +173,8 @@ export async function runQa({record:shadow,cwd,handlers,evidence,session=null}) 
       shared:outcomes.filter(outcome => outcome.shared).length,passed:count('green'),failed:count('request-changes'),
       blocked:count('blocked'),missing:ids.length-outcomes.length},
     checks:outcomes.map(({command:_,...outcome}) => outcome),
-    qa:{requested:explicitQa,provider:delivery?.provider ?? null,live:judged.live,selection:judged.selection,
-      digest:judged.digest,procedure:judged.procedure},
+    qa:{requested:explicitQa,provider:delivery?.provider ?? null,runId:delivery?.runId ?? null,live:judged.live,
+      turn:judged.turn && !conflicts.length,selection:judged.selection,digest:judged.digest,procedure:judged.procedure},
     selfReport:{verdict:reported,matches:reported===null ? null : reported===verdict}
   }
   const body = JSON.stringify(report)+'\n', path = join(folder,`qa-report-${judged.id}.json`)

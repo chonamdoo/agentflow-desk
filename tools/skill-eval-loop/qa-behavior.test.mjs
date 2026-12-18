@@ -196,6 +196,73 @@ test("shared failures, absent providers and unrequested QA do not look clean", (
   assert.equal(replayQa([none])[0].runs.claude.verdict, "blocked");
 });
 
+const doneTurn = { phase: "done", isFinal: true, statusCode: null, reasonCode: null };
+const emptyTurn = { ...doneTurn, phase: "failed", reasonCode: "empty_cli_response" };
+
+function replayProvider(provider, patch) {
+  const item = replayCase("q", "이거 검증해줘", true);
+  Object.assign(item.runs[provider], patch);
+  return replayQa([item])[0].runs[provider];
+}
+
+test("a live replay is green only with a successful final turn from every provider", () => {
+  const cases = [
+    [doneTurn, "green", []],
+    [emptyTurn, "blocked", ["failed_turn"]],
+    [{ ...doneTurn, reasonCode: "empty_cli_response" }, "blocked", ["failed_turn"]],
+    [{ ...doneTurn, statusCode: 500 }, "blocked", ["failed_turn"]],
+    [{ ...doneTurn, isFinal: false }, "blocked", ["incomplete_turn"]],
+    [{ ...doneTurn, isFinal: "true" }, "blocked", ["incomplete_turn"]],
+    [{ ...doneTurn, phase: "streaming" }, "blocked", ["incomplete_turn"]],
+    [{}, "blocked", ["incomplete_turn"]],
+    ["done", "blocked", ["incomplete_turn"]],
+    [null, "blocked", ["missing_turn"]],
+    [undefined, "blocked", ["missing_turn"]]
+  ];
+  for (const provider of Object.keys(sources)) {
+    for (const [turn, verdict, reasons] of cases) {
+      const r = replayProvider(provider, { live: true, turn });
+      assert.deepEqual([r.live, r.turn, r.execution, r.verdict, r.reasons, r.reportMatches],
+        [true, verdict === "green", true, verdict, reasons, verdict === "green"]);
+    }
+  }
+});
+
+test("invalid live flags and failed turns recorded offline are not green", () => {
+  for (const provider of Object.keys(sources)) {
+    for (const live of [undefined, null, "true", 1]) {
+      const r = replayProvider(provider, { live, turn: doneTurn });
+      assert.deepEqual([r.live, r.verdict, r.reasons], [null, "blocked", ["invalid_live"]]);
+    }
+    const failed = replayProvider(provider, { live: false, turn: emptyTurn });
+    assert.deepEqual([failed.turn, failed.execution, failed.verdict, failed.reasons],
+      [false, true, "blocked", ["failed_turn"]]);
+    const offline = replayProvider(provider, {});
+    assert.deepEqual([offline.turn, offline.verdict], [null, "green"]);
+  }
+});
+
+test("a successful turn never replaces checks, and failed checks outrank a failed turn", () => {
+  for (const provider of Object.keys(sources)) {
+    const unchecked = replayProvider(provider, { live: true, turn: doneTurn, executions: [] });
+    assert.deepEqual([unchecked.turn, unchecked.execution, unchecked.verdict, unchecked.reasons],
+      [true, false, "request-changes", ["missing_evidence:focused"]]);
+    const item = replayCase("q", "이거 검증해줘", true);
+    Object.assign(item.runs[provider], { live: true, turn: emptyTurn });
+    item.runs[provider].executions[0].exit = 1;
+    const { verdict, reasons } = replayQa([item])[0].runs[provider];
+    assert.deepEqual([verdict, reasons], ["request-changes", ["failed_turn", "failed:focused"]]);
+  }
+});
+
+test("local checks without any provider record keep an unknown live flag", () => {
+  const item = replayCase("n", "이거 테스트 코드 작성해줘", false);
+  const { id, executions } = item.runs.claude;
+  item.runs.claude = { id, executions };
+  const { live, turn, verdict } = replayQa([item])[0].runs.claude;
+  assert.deepEqual([live, turn, verdict], [null, null, "green"]);
+});
+
 const measured = { uncachedInputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 5, modelCalls: 1,
   checks: 2, firstFeedbackMs: 1, waitMs: 50, checkMs: 20, reviewMs: 5, endToEndMs: 80 };
 

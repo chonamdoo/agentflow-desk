@@ -32,6 +32,15 @@ const simple = [
   ['style sheet',edit('app/apps/web/src/index.css','.lock { width: 4px }','.lock { width: 8px }'),focused],
   ['web class',edit(web+'ui/approval-card.tsx','<p className="p-2">','<p className="p-4">'),focused],
   ['pure function',edit('app/apps/web/src/lib/format.ts','return a + b','return a + b + 1'),focused],
+  ['command mentioned by name only',edit('README.md','git과 cargo를 씁니다.','git과 cargo를 사용합니다.'),none],
+  ['data sample in a document',edit('docs/launch/guide.md','a','b',{patch:hunk('{"a": 1}','{"a": 2}').replace(' shared\n',' ```json\n')}),none],
+  ['prose after a closed command block',edit('docs/launch/guide.md','a','b',{patch:hunk('글을 씁니다.','글을 적습니다.').replace(' shared\n',' ```sh\n npm test\n ```\n')}),none],
+  ['evidence picture beside tests',{path:'docs/evidence/12/tests/a.png',status:'M',patch:'diff --git a/a b/a\nindex 1..2 100644\nBinary files a/a and b/a differ\n'},none],
+  ['web copy split over lines',edit(web+'a.tsx','','',{patch:'@@ -1,4 +1,4 @@\n <Dialog\n-  title="삭제"\n+  title="지우기"\n   onConfirm={() => grant(id)}\n />\n'}),focused],
+  ['Mac copy split over lines',edit(gpui+'home.rs','','',{patch:'@@ -1,4 +1,4 @@\n .child(\n-    "저장",\n+    "보관",\n )\n .when(can_write, grant)\n'}),focused],
+  ['menu label beside its identifier',edit(web+'a.tsx','  { value: "admin", label: "관리자" },','  { value: "admin", label: "운영자" },'),focused],
+  ['import from a generated type',edit('app/apps/web/src/lib/a.ts','const a: Map<string, Gen> = b','const a: Map<string, Gen> = c'),focused],
+  ['plain use of a sorting order',edit(server+'a.rs','a.cmp(b) == Ordering::Less','b.cmp(a) == Ordering::Less'),focused],
   ['accessibility role',edit(web+'shell/logo.tsx','<div role="button" tabIndex={0}>','<div role="button" tabIndex={1}>'),focused]
 ]
 
@@ -44,6 +53,8 @@ const risk = [
   ['web parser',edit('app/apps/web/src/lib/link.ts','return parseLink(raw)','return parseLink(raw.trim())'),risky],
   ['Mac storage',edit(gpui+'drafts.rs','persist_draft(a)','persist_draft(b)'),risky],
   ['Android decoder',edit(android+'data/Dto.kt','decodeFromString(a)','decodeFromString(b)'),risky],
+  ['owner identity that is only parsed',edit(server+'a.rs','let owner_id = parse_bot(raw)?;','let owner_id = parse_bot(raw.trim())?;'),risky],
+  ['token claims that are only decoded',edit('app/apps/web/src/lib/a.ts','return decodeClaims(raw)','return decodeClaims(raw.trim())'),risky],
   ['iOS decoder',edit(ios+'AgentFlowData/Dto.swift','decoder.decode(A.self)','decoder.decode(B.self)'),risky],
   ['database write',edit('server-rs/crates/af-desk-db/src/rows.rs','UPDATE drafts SET a=1','UPDATE drafts SET a=2'),risky],
   ['web retry',edit('app/apps/web/src/lib/send.ts','retryCount + 1','retryCount + 2'),all],
@@ -52,6 +63,15 @@ const risk = [
   ['iOS dedup',edit(ios+'AgentFlowData/Feed.swift','deduplicate(a)','deduplicate(b)'),all],
   ['server lease',edit(server+'runner.rs','lease_until < now','lease_until <= now'),all],
   ['tool lock',edit('tools/dev-check.py','lock_file(a)','lock_file(b)'),all],
+  ['short generation name',edit('app/apps/web/src/lib/a.ts','if (gen !== this.gen) return','if (gen === this.gen) return'),all],
+  ['sequence order',edit(ios+'AgentFlowDomain/Feed.swift','guard event.seq > last.seq','guard event.seq >= last.seq'),all],
+  ['revision check',edit(android+'data/Draft.kt','if (draft.revision != saved.revision)','if (draft.revision == saved.revision)'),all],
+  ['Rust memory order',edit(server+'a.rs','flag.load(Ordering::Acquire)','flag.load(Ordering::Relaxed)'),all],
+  ['Rust counter',edit(server+'a.rs','next.fetch_add(1, SeqCst)','next.fetch_add(2, SeqCst)'),all],
+  ['Swift memory order',edit(ios+'AgentFlowData/A.swift','flag.load(ordering: .acquiring)','flag.load(ordering: .relaxed)'),all],
+  ['Android counter',edit(android+'data/A.kt','turn.incrementAndGet()','turn.getAndIncrement()'),all],
+  ['owner parsed and then handed over',edit(server+'a.rs','transfer(parse_owner_id(raw))','transfer(parse_owner_id(raw.trim()))'),all],
+  ['claimed work',edit(server+'a.rs','claim_job(a)','claim_job(b)'),all],
   ['state model',edit('design/model/src/bin/abort_model.rs','Step::A','Step::B'),all]
 ]
 
@@ -67,6 +87,21 @@ const policy = [
   ['iOS test',edit('mobile/ios/Packages/AgentFlowKit/Tests/AgentFlowKitTests/A.swift','XCTAssertEqual(a, 1)','XCTAssertEqual(a, 2)'),guard],
   ['test of a queue does not rerun the state model',edit('app/apps/web/test/room-outbox.test.ts','toBe(3)','toBe(4)'),guard],
   ['test inside Rust source',edit(server+'home.rs','1','2',{patch:hunk('assert_eq!(a, 1);','assert_eq!(a, 2);','mod tests {')}),guard],
+  ['verification readme',edit('tools/local-verification/README.md','a','b'),guard],
+  ['nested test readme',edit('app/apps/web/test/README.md','a','b'),guard],
+  ['nested policy readme',edit('app/docs/team/policies/README.md','a','b'),risky],
+  ['policy by file name',edit('docs/launch/branch-policy.md','a','b'),risky],
+  ['nested decision readme',edit('app/docs/team/adr/README.md','a','b'),guard],
+  ['runbook',edit('docs/launch/release-runbook.md','a','b'),guard],
+  ['rule written in a readme',edit('app/README.md','Reviews are helpful.','Never merge without a review.'),guard],
+  ['Korean rule written in a readme',edit('app/README.md','검증 결과를 봅니다.','검증 없이 병합하지 마세요.'),guard],
+  ['command in a block',edit('README.md','','',{patch:'@@ -40,4 +40,4 @@\n ```bash\n-first\n+second\n ```\n'}),guard],
+  ['command far below the block start',edit('docs/launch/guide.md','','',{patch:'@@ -1,30 +1,30 @@\n ~~~sh\n'+' a\n'.repeat(20)+'-b\n+c\n ~~~\n'}),guard],
+  ['command in a block without a language',edit('README.md','','',{patch:'@@ -1,4 +1,4 @@\n ```\n-./deploy.sh\n+./deploy.sh --force\n ```\n'}),guard],
+  ['inline command',edit('README.md','`npm test`로 확인합니다.','`npm test -- --bail`로 확인합니다.'),guard],
+  ['bare command line',edit('docs/launch/guide.md','cargo test','cargo test --all'),guard],
+  ['sentence that tells to run a command',edit('README.md','Run cargo test first.','Run cargo build first.'),guard],
+  ['removed command',{path:'README.md',status:'M',patch:hunk('$ npm ci',[])},guard],
   ['build settings',edit('app/apps/web/vitest.config.ts','include: a','include: b'),guard]
 ]
 
@@ -82,6 +117,14 @@ const tricks = [
   ['code inside an interpolated iOS label',edit(ios+'AgentFlowFeatures/Home.swift','Text("승인 \\(canEdit(a))")','Text("승인 \\(canEdit(b))")'),risky],
   ['typed role hidden as an option',edit(server+'a.rs','role: Option<String>','role: String'),risky],
   ['administrator beside an accessibility role',edit(web+'a.tsx','<Gate role="admin">','<Gate role="button">'),risky],
+  ['localized argument of a permission call',edit(web+'a.tsx','allow("관리자")','allow("손님")'),risky],
+  ['localized argument of an unknown call',edit(web+'a.tsx','submit("승인")','submit("거절")'),pair],
+  ['localized argument split over lines',edit(web+'a.tsx','','',{patch:'@@ -1,3 +1,3 @@\n submit(\n-  "승인",\n+  "거절",\n )\n'}),pair],
+  ['localized named argument',edit(android+'ui/A.kt','select(label = "승인")','select(label = "거절")'),pair],
+  ['localized argument between comparisons',edit(web+'a.tsx','if (a > 1 && matches("승인") && b <c) go()','if (a > 1 && matches("거절") && b <c) go()'),pair],
+  ['localized argument beside real copy',edit(ios+'AgentFlowFeatures/A.swift','Button("승인") { submit("승인") }','Button("확인") { submit("확인") }'),pair],
+  ['localized script inside markup',edit('app/apps/web/index.html','<script>submit("승인")</script>','<script>submit("거절")</script>'),pair],
+  ['permission name far above the change',edit(server+'a.rs','','',{patch:'@@ -1,20 +1,20 @@\n fn can_write(\n     level: u8,\n ) -> bool {\n'+'     step();\n'.repeat(9)+'-    level > 1\n+    level > 2\n }\n'}),risky],
   ['flipped guard without known words',edit('app/apps/web/src/lib/a.ts','if (!ready) return','if (ready) return'),pair],
   ['removed lock left only as context',edit(server+'a.rs','let a = next();','',{context:'state.lock().await'}),all],
   ['SQL comment line that looks like a header',edit('server-rs/crates/af-desk-db/src/a.rs','-- UPDATE drafts SET a=1','-- a'),risky],
@@ -101,6 +144,7 @@ const unsettled = [
   ['unknown status',edit('README.md','a','b',{status:undefined}),/^unresolved-status:/],
   ['rename without its source',edit('README.md','a','b',{status:'R100'}),/^missing-old-path:/],
   ['missing patch',edit('README.md','a','b',{patch:''}),/^missing-patch:/],
+  ['unreadable limits',edit('README.md','a','b',{limits:['a b']}),/^invalid-limits:/],
   ['unreadable context',edit('README.md','a','b',{context:['a']}),/^invalid-context:/],
   ['parent traversal',edit('docs/../server-rs/a.md','a','b'),/^invalid-path:0$/],
   ['absolute path',edit('/docs/a.md','a','b'),/^invalid-path:0$/],
@@ -183,9 +227,26 @@ test('an explicit request is kept for documents and an empty change is not a pas
   for (const changes of [undefined,null,'README.md',{}]) assert.equal(planQa({changes,explicitQa:true}).blocked,true)
 })
 
+test('an unknown block state is promoted and named instead of guessed',() => {
+  const patch = '@@ -500,3 +500,3 @@\n-first\n+second\n ```\n after\n'
+  const plan = planQa({changes:[edit('docs/launch/guide.md','','',{patch})]})
+  assert.deepEqual(plan.extra,guard)
+  assert.ok(plan.reasons.includes('fence-unresolved:docs/launch/guide.md'))
+  assert.equal(plan.blocked,false)
+})
+
+test('a name outside the enclosing function does not count',() => {
+  const patch = '@@ -1,12 +1,12 @@\n fn can_write() -> bool {\n     true\n }\n \n fn total() -> u8 {\n     a();\n     b();\n     c();\n-    1\n+    2\n }\n'
+  assert.deepEqual(planQa({changes:[edit(server+'a.rs','','',{patch})]}).extra,focused)
+})
+
+test('removing a whole screen is classified',() => {
+  assert.deepEqual(planQa({changes:[{path:web+'a.tsx',status:'D',patch:'@@ -1 +0,0 @@\n-<b>승인</b>\n'}]}).extra,focused)
+})
+
 test('long hostile lines are classified without a stall',() => {
   const started = performance.now()
-  for (const unit of ['a','A','>','"',"'a",'role ','className="','_','update a ','\n+a'])
+  for (const unit of ['a','A','>','"',"'a",'role ','className="','_','update a ','\n+a','\n+  a(','f("가",','<a ','>가<a','`a b` ','\n+```'])
     planQa({changes:[edit(web+'a.tsx','x',unit.repeat(2e5/unit.length))]})
   assert.ok(performance.now()-started<10000)
 })
@@ -295,4 +356,115 @@ test('only real commits are accepted as the range',t => {
     assert.throws(() => gitChanges(base,ref,root),String(ref))
   assert.throws(() => gitChanges('f'.repeat(40),base,root))
   assert.throws(() => readFileSync(join(root,'stolen')),/ENOENT/)
+})
+
+const body = 'fn compare_levels(a: u8, b: u8) -> bool {\n    a > b\n}\n'
+const helper = server+'helper.rs'
+
+test('a direct caller raises the risk of a plain helper',t => {
+  const {root,write,commit} = repository(t)
+  const filler = '    step();\n'.repeat(30)
+  const raised = (path, content) => {
+    write(helper,'pub '+body)
+    write(path,content)
+    const base = commit()
+    write(helper,'pub '+body.replace('a > b','a < b && a < 9'))
+    const changes = gitChanges(base,commit(),root)
+    rmSync(join(root,path))
+    assert.deepEqual(changes.map(change => change.path),[helper])
+    return planQa({changes}).extra
+  }
+  const caller = (name, call='compare_levels(1, 2)') => 'fn '+name+'() -> bool {\n'+filler+'    '+call+'\n}\n'
+  assert.deepEqual(raised(server+'other.rs',caller('can_write')),risky)
+  assert.deepEqual(raised(server+'other.rs',caller('renew_lease')),all)
+  assert.deepEqual(raised(server+'other.rs',caller('total')),focused)
+  assert.deepEqual(raised(server+'other.rs',caller('can_write','other_levels(1, 2)')),focused)
+  assert.deepEqual(raised(server+'other.rs',caller('can_write','log("compare_levels")')),focused)
+  assert.deepEqual(raised(server+'other.rs','mod tests {\n    '+caller('can_write')+'}\n'),focused)
+  assert.deepEqual(raised('server-rs/crates/af-desk-server/tests/can_write.rs',caller('can_write')),focused)
+  assert.deepEqual(raised('app/apps/web/src/lib/other.ts','function canWrite() {\n  return compare_levels(1, 2)\n}\n'),focused)
+})
+
+test('callers are found on every platform',t => {
+  const {root,write,commit} = repository(t)
+  const files = [
+    ['app/apps/web/src/lib/a.ts','export const pickLevel = (a: number) => {\n  return a + 1\n}\n','app/apps/web/src/lib/b.ts','class Gate {\n  canWrite(a: number): boolean {\n    return pickLevel(a) > 2\n  }\n}\n'],
+    [android+'data/A.kt','fun pickLevel(a: Int): Int {\n    return a + 1\n}\n',android+'data/B.kt','class Gate {\n    fun canWrite(a: Int): Boolean {\n        return pickLevel(a) > 2\n    }\n}\n'],
+    [ios+'AgentFlowDomain/A.swift','func pickLevel(_ a: Int) -> Int {\n    return a + 1\n}\n',ios+'AgentFlowDomain/B.swift','struct Gate {\n    var canWrite: Bool {\n        pickLevel(1) > 2\n    }\n}\n'],
+    [gpui+'a.rs','fn pick_level(a: u8) -> u8 {\n    return a + 1\n}\n',gpui+'b.rs','impl Gate {\n    fn can_write(&self) -> bool {\n        pick_level(1) > 2\n    }\n}\n']
+  ]
+  for (const [path,content,other,use] of files) {
+    write(path,content)
+    write(other,use)
+  }
+  const base = commit()
+  for (const [path,content] of files) write(path,content.replace('+ 1','+ 2'))
+  const changes = gitChanges(base,commit(),root)
+  assert.equal(changes.length,files.length)
+  for (const change of changes) assert.deepEqual(planQa({changes:[change]}).extra,risky,change.path)
+})
+
+test('callers that cannot be told apart are reported, not guessed',t => {
+  const {root,write,commit} = repository(t)
+  const plan = extra => {
+    write(helper,body)
+    for (const [path,content] of extra) write(path,content)
+    const base = commit()
+    write(helper,body.replace('a > b','a + 1 > b'))
+    const result = planQa({changes:gitChanges(base,commit(),root)})
+    for (const [path] of extra) rmSync(join(root,path))
+    return result
+  }
+  const use = 'fn can_write() {\n    compare_levels(1, 2);\n}\n'
+  const twin = plan([[server+'twin.rs',body],[server+'use.rs',use]])
+  assert.deepEqual([twin.extra,twin.blocked],[focused,false])
+  assert.ok(twin.reasons.includes('callers-ambiguous:'+helper))
+  const crowd = plan(Array.from({length:30},(_,i) => [server+'use'+i+'.rs',use]))
+  assert.deepEqual([crowd.extra,crowd.blocked],[focused,false])
+  assert.ok(crowd.reasons.includes('callers-limited:'+helper))
+  write(helper,'a += 1;\n')
+  const base = commit()
+  write(helper,'a += 2;\n')
+  assert.ok(planQa({changes:gitChanges(base,commit(),root)}).reasons.includes('symbols-unresolved:'+helper))
+})
+
+test('full commit names need one git call for documents and copy',t => {
+  const {root,write,commit} = repository(t)
+  const tools = realpathSync(mkdtempSync(join(tmpdir(),'af-qa-scope-bin-')))
+  t.after(() => rmSync(tools,{recursive:true,force:true}))
+  const path = process.env.PATH
+  const real = execFileSync('/usr/bin/which',['git'],{encoding:'utf8'}).trim()
+  writeFileSync(join(tools,'git'),'#!/bin/sh\nprintf "%s\\n" "$3" >>"'+join(tools,'calls')+'"\nexec "'+real+'" "$@"\n',{mode:0o755})
+  t.after(() => { process.env.PATH = path })
+  const calls = (...args) => {
+    process.env.PATH = tools+':'+path
+    rmSync(join(tools,'calls'),{force:true})
+    const changes = gitChanges(...args,root)
+    process.env.PATH = path
+    assert.ok(changes.length)
+    return readFileSync(join(tools,'calls'),'utf8').trim().split('\n')
+  }
+  const files = {'README.md':'글을 씁니다.\n',[web+'a.tsx']:'<b>닫기</b>\n',[helper]:body}
+  for (const [name,content] of Object.entries(files)) write(name,content)
+  let base = commit()
+  for (const [name,content,expected] of [['README.md','글을 적습니다.\n',['diff-tree']],[web+'a.tsx','<b>창 닫기</b>\n',['diff-tree']],[helper,body.replace('a > b','a < b'),['diff-tree','grep']]]) {
+    write(name,content)
+    const head = commit()
+    assert.deepEqual(calls(base,head),expected,name)
+    assert.deepEqual(calls('HEAD^',head),['rev-parse',...expected],name)
+    base = head
+  }
+})
+
+test('a file name cannot forge another change',t => {
+  const {root,write,commit} = repository(t)
+  write('README.md','a\n')
+  const base = commit()
+  const name = 'docs/a\ndiff --git b.md'
+  write(name,'a\n')
+  write('tools/z.sh','exit 1\n')
+  const changes = gitChanges(base,commit(),root)
+  assert.deepEqual(changes.map(change => change.path),[name,'tools/z.sh'])
+  assert.match(changes[1].patch,/exit 1/)
+  assert.equal(planQa({changes}).blocked,true)
 })
