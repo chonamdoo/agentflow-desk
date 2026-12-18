@@ -28,14 +28,35 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PersonalDraftEditorTest {
-    private class FakeSession(override val access: Any = "user:1/device:1") : ReplyStyleSession {
+    private val releases = mutableListOf<() -> Unit>()
+
+    private fun <T> hold(released: T): CompletableDeferred<T> {
+        val gate = CompletableDeferred<T>()
+        releases.add { gate.complete(released) }
+        return gate
+    }
+
+    private fun hold(): CompletableDeferred<Unit> = hold(Unit)
+
+    private fun authorityTest(body: suspend TestScope.() -> Unit) = runTest {
+        try {
+            body()
+        } finally {
+            releases.forEach { it() }
+            runCurrent()
+        }
+    }
+
+    private inner class FakeSession(override val access: Any = "user:1/device:1") : ReplyStyleSession {
         override val count = 1
         val keys = mutableListOf<String>()
         var createPosts = 0
         var applied = 0
         var stylePosts = 0
         var saves = 0
+        var revokes = 0
         var checks = 0
+        var writeCheckGate: CompletableDeferred<Unit>? = null
         var createGate: CompletableDeferred<Unit>? = null
         var applyGate: CompletableDeferred<Unit>? = null
         var checkGate: CompletableDeferred<Unit>? = null
@@ -43,15 +64,21 @@ class PersonalDraftEditorTest {
         var saved: ReplyStyleResult = ReplyStyleResult.Rejected
         var created: PersonalDraftOutcome<PersonalDraftSource> =
             PersonalDraftOutcome.Success(PersonalDraftSource("r:1", "감사합니다", access))
-        var styled = CompletableDeferred<PersonalDraftOutcome<StyledPersonalDraft>>()
+        var styled = hold<PersonalDraftOutcome<StyledPersonalDraft>>(PersonalDraftOutcome.Unconfirmed)
         var examples: PersonalDraftOutcome<List<String>> = PersonalDraftOutcome.Success(listOf("e1"))
 
-        override suspend fun save(text: String): ReplyStyleResult {
+        override suspend fun save(text: String, isCurrent: () -> Boolean): ReplyStyleResult {
+            withContext(NonCancellable) { writeCheckGate?.await() }
+            if (!isCurrent()) return ReplyStyleResult.Retry
             saves += 1
             withContext(NonCancellable) { saveGate?.await() }
             return saved
         }
-        override suspend fun revoke() = ReplyStyleResult.Retry
+        override suspend fun revoke(isCurrent: () -> Boolean): ReplyStyleResult {
+            withContext(NonCancellable) { writeCheckGate?.await() }
+            if (isCurrent()) revokes += 1
+            return ReplyStyleResult.Retry
+        }
         override suspend fun createDraft(
             key: String,
             input: String,
@@ -113,7 +140,7 @@ class PersonalDraftEditorTest {
     private fun TestScope.composing(server: Server): PersonalAuthority {
         val authority = ready(server)
         authority.reopen(authority.held, true)
-        authority.type("감사 인사")
+        authority.type(authority.held, "감사 인사")
         return authority
     }
 
@@ -132,7 +159,7 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun onlyTheApplyActionRequestsAStyleAndUndoRestoresTheDraft() = runTest {
+    fun onlyTheApplyActionRequestsAStyleAndUndoRestoresTheDraft() = authorityTest {
         val session = FakeSession()
         val authority = drafted(Server(session))
         assertEquals("감사합니다", authority.state?.body)
@@ -149,8 +176,8 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun theFirstGrantNeedsBothSettingsAndThePermissionCheck() = runTest {
-        val check = CompletableDeferred<Unit>()
+    fun theFirstGrantNeedsBothSettingsAndThePermissionCheck() = authorityTest {
+        val check = hold()
         val session = FakeSession().apply { checkGate = check }
         val authority = ready(Server(session))
         assertEquals(1, session.checks)
@@ -161,7 +188,7 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun reconnectForegroundAndAccountChangeCoverAtOnceAndBlockEveryAction() = runTest {
+    fun reconnectForegroundAndAccountChangeCoverAtOnceAndBlockEveryAction() = authorityTest {
         val covers = listOf<(PersonalAuthority) -> Unit>(
             { it.receive(reconnected) },
             { it.enterBackground(); it.enterForeground() },
@@ -175,7 +202,7 @@ class PersonalDraftEditorTest {
             val authority = drafted(server)
             val old = authority.held
             val at = requireNotNull(authority.state).version
-            server.gate = CompletableDeferred()
+            server.gate = hold()
             cover(authority)
             assertNull(authority.grant)
             authority.apply(old, at)
@@ -195,12 +222,12 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun anUncreatedEditorIsCoveredAndKeepsItsInput() = runTest {
+    fun anUncreatedEditorIsCoveredAndKeepsItsInput() = authorityTest {
         val session = FakeSession()
         val server = Server(session)
         val authority = composing(server)
         val old = authority.held
-        server.gate = CompletableDeferred()
+        server.gate = hold()
         authority.receive(reconnected)
         authority.create(old)
         runCurrent()
@@ -219,9 +246,9 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun aStalePermissionCheckCannotReopenTheContent() = runTest {
-        val old = CompletableDeferred<Unit>()
-        val fresh = CompletableDeferred<Unit>()
+    fun aStalePermissionCheckCannotReopenTheContent() = authorityTest {
+        val old = hold()
+        val fresh = hold()
         val session = FakeSession()
         val server = Server(session)
         val authority = drafted(server)
@@ -241,8 +268,8 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun repeatedRefreshesDuringALoadRunExactlyOnceMore() = runTest {
-        val gate = CompletableDeferred<Unit>()
+    fun repeatedRefreshesDuringALoadRunExactlyOnceMore() = authorityTest {
+        val gate = hold()
         val session = FakeSession()
         val server = Server(session).apply { this.gate = gate }
         val authority = ready(server)
@@ -259,8 +286,8 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun aRefreshQueuedDuringCreationFencesTheRequestAndStillRuns() = runTest {
-        val gate = CompletableDeferred<Unit>()
+    fun aRefreshQueuedDuringCreationFencesTheRequestAndStillRuns() = authorityTest {
+        val gate = hold()
         val session = FakeSession().apply { createGate = gate }
         val server = Server(session)
         val authority = drafted(server)
@@ -278,8 +305,8 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun aStyleAnswerFromBeforeAReconnectStaysCoveredUntilFreshProof() = runTest {
-        val fresh = CompletableDeferred<Unit>()
+    fun aStyleAnswerFromBeforeAReconnectStaysCoveredUntilFreshProof() = authorityTest {
+        val fresh = hold()
         val session = FakeSession()
         val server = Server(session)
         val authority = applying(server)
@@ -299,7 +326,7 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun anAppliedDraftIsRestoredWhenTheFreshCheckFindsOtherExamples() = runTest {
+    fun anAppliedDraftIsRestoredWhenTheFreshCheckFindsOtherExamples() = authorityTest {
         val session = FakeSession()
         val authority = applying(Server(session))
         authority.receive(reconnected)
@@ -311,15 +338,17 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun releasingAPendingApplyStartsTheQueuedRefresh() = runTest {
+    fun releasingAPendingApplyStartsTheQueuedRefresh() = authorityTest {
+        lateinit var shown: PersonalGrant
         val releases = listOf<(PersonalAuthority) -> Unit>(
-            { it.cancelApply() },
-            { it.edit(requireNotNull(it.state).version, "직접 고친 글") },
+            { it.cancelApply(requireNotNull(it.pendingApply)) },
+            { it.edit(shown, requireNotNull(it.state).version, "직접 고친 글") },
         )
         for (release in releases) {
             val session = FakeSession()
             val server = Server(session)
             val authority = applying(server)
+            shown = authority.held
             authority.receive(reconnected)
             release(authority)
             val body = authority.state?.body
@@ -334,18 +363,18 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun changesDuringTheOwnerCheckPreventTheStyleRequest() = runTest {
+    fun changesDuringTheOwnerCheckPreventTheStyleRequest() = authorityTest {
         val changes = listOf<(PersonalAuthority) -> Unit>(
-            { it.edit(requireNotNull(it.state).version, "직접 고친 글") },
+            { it.edit(it.held, requireNotNull(it.state).version, "직접 고친 글") },
             { it.receive(styleChanged) },
             { it.receive(reconnected) },
-            { it.cancelApply() },
+            { it.cancelApply(requireNotNull(it.pendingApply)) },
             { it.enterBackground() },
             { it.invalidate() },
             { it.typeExample(it.held, "새 예문"); it.save(it.held) },
         )
         for (change in changes) {
-            val gate = CompletableDeferred<Unit>()
+            val gate = hold()
             val session = FakeSession().apply { applyGate = gate }
             val authority = applying(Server(session))
             assertEquals(1, session.applied)
@@ -360,7 +389,7 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun failedRefreshesStayCoveredWithoutRepeatingAndKeepTheDraft() = runTest {
+    fun failedRefreshesStayCoveredWithoutRepeatingAndKeepTheDraft() = authorityTest {
         val failures = listOf<(Server) -> Unit>(
             { it.result = ReplyStyleResult.Retry },
             { it.failure = IOException() },
@@ -391,7 +420,7 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun denialClearsEverythingFromEitherProof() = runTest {
+    fun denialClearsEverythingFromEitherProof() = authorityTest {
         val denials = listOf<(Server) -> Unit>(
             { it.result = ReplyStyleResult.Denied },
             { it.session.examples = PersonalDraftOutcome.Denied },
@@ -412,7 +441,7 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun aDeniedApplyClearsTheDraft() = runTest {
+    fun aDeniedApplyClearsTheDraft() = authorityTest {
         val session = FakeSession()
         val authority = applying(Server(session))
         session.styled.complete(PersonalDraftOutcome.Denied)
@@ -422,7 +451,7 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun anotherIdentityNeverSeesTheOldContentAndOldGrantsCannotAct() = runTest {
+    fun anotherIdentityNeverSeesTheOldContentAndOldGrantsCannotAct() = authorityTest {
         for (access in listOf("user:2/device:1", "user:1/device:2")) {
             val old = FakeSession()
             val next = FakeSession(access)
@@ -439,12 +468,16 @@ class PersonalDraftEditorTest {
             assertNull(authority.state)
             assertFalse(authority.opened)
             authority.typeExample(stale, "늦은 예문")
-            authority.edit(version, "늦은 편집")
-            authority.type("늦은 입력")
+            authority.edit(stale, version, "늦은 편집")
+            authority.type(stale, "늦은 입력")
             assertEquals("", authority.exampleText)
             assertEquals("", authority.input)
             authority.reopen(authority.held, true)
-            authority.type("다른 계정 입력")
+            authority.type(stale, "늦은 입력")
+            assertEquals("", authority.input)
+            authority.type(authority.held, "다른 계정 입력")
+            authority.type(stale, "늦은 입력")
+            assertEquals("다른 계정 입력", authority.input)
             authority.create(stale)
             runCurrent()
             assertEquals(1, old.keys.size)
@@ -456,8 +489,8 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun invalidationDropsLateAnswersAndKeepsAnInterruptedLoadQueued() = runTest {
-        val gate = CompletableDeferred<Unit>()
+    fun invalidationDropsLateAnswersAndKeepsAnInterruptedLoadQueued() = authorityTest {
+        val gate = hold()
         val old = FakeSession()
         val next = FakeSession("user:2/device:1")
         val server = Server(old).apply { this.gate = gate }
@@ -474,7 +507,7 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun invalidationFromAnotherThreadTakesEffectBeforeItReturns() = runTest {
+    fun invalidationFromAnotherThreadTakesEffectBeforeItReturns() = authorityTest {
         val session = FakeSession()
         val authority = drafted(Server(session))
         val old = authority.held
@@ -488,8 +521,8 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun aBackgroundedCreationIsRetriedOnlyByTheUserWithTheSameKey() = runTest {
-        val gate = CompletableDeferred<Unit>()
+    fun aBackgroundedCreationIsRetriedOnlyByTheUserWithTheSameKey() = authorityTest {
+        val gate = hold()
         val session = FakeSession().apply { createGate = gate }
         val authority = drafted(Server(session))
         authority.enterBackground()
@@ -508,23 +541,23 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun anUnconfirmedCreationKeepsItsKeyUntilTheInputChanges() = runTest {
+    fun anUnconfirmedCreationKeepsItsKeyUntilTheInputChanges() = authorityTest {
         val session = FakeSession().apply { created = PersonalDraftOutcome.Unconfirmed }
         val authority = drafted(Server(session))
         authority.create(authority.held)
         runCurrent()
         assertEquals(2, session.keys.size)
         assertEquals(1, session.keys.toSet().size)
-        authority.type("다른 요청")
+        authority.type(authority.held, "다른 요청")
         authority.create(authority.held)
         runCurrent()
         assertEquals(2, session.keys.toSet().size)
     }
 
     @Test
-    fun aRejectedSaveKeepsItsReasonOnlyWhenTheQueuedOpenSucceeds() = runTest {
+    fun aRejectedSaveKeepsItsReasonOnlyWhenTheQueuedOpenSucceeds() = authorityTest {
         for (fails in listOf(false, true)) {
-            val gate = CompletableDeferred<Unit>()
+            val gate = hold()
             val session = FakeSession().apply { saveGate = gate }
             val server = Server(session)
             val authority = ready(server)
@@ -550,9 +583,9 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun aSuccessfulSaveFromBeforeAReconnectDoesNotReopen() = runTest {
-        val gate = CompletableDeferred<Unit>()
-        val fresh = CompletableDeferred<Unit>()
+    fun aSuccessfulSaveFromBeforeAReconnectDoesNotReopen() = authorityTest {
+        val gate = hold()
+        val fresh = hold()
         val session = FakeSession().apply { saveGate = gate }
         session.saved = ReplyStyleResult.Ready(session)
         val server = Server(session)
@@ -574,7 +607,7 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun anUnconfirmedSaveIsCoveredAndNeverRepeated() = runTest {
+    fun anUnconfirmedSaveIsCoveredAndNeverRepeated() = authorityTest {
         val session = FakeSession().apply { saved = ReplyStyleResult.Retry }
         val server = Server(session)
         val authority = ready(server)
@@ -592,7 +625,7 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun delayedEditsCannotOverwriteUndoExampleChangesOrRevocation() = runTest {
+    fun delayedEditsCannotOverwriteUndoExampleChangesOrRevocation() = authorityTest {
         val restores = listOf<(PersonalAuthority) -> Unit>(
             { it.undo(it.held, requireNotNull(it.state).version) },
             { it.receive(styleChanged) },
@@ -605,16 +638,17 @@ class PersonalDraftEditorTest {
             session.styled.complete(success)
             runCurrent()
             val applied = requireNotNull(authority.state).version
+            val shown = authority.held
             restore(authority)
-            authority.edit(first, "늦은 편집")
-            authority.edit(applied, "늦은 편집")
+            authority.edit(shown, first, "늦은 편집")
+            authority.edit(shown, applied, "늦은 편집")
             assertEquals("감사합니다", authority.state?.body)
-            authority.edit(requireNotNull(authority.state).version, "새 편집")
-            authority.edit(applied, "늦은 편집")
+            authority.edit(shown, requireNotNull(authority.state).version, "새 편집")
+            authority.edit(shown, applied, "늦은 편집")
             assertEquals("새 편집", authority.state?.body)
             authority.invalidate()
-            authority.edit(applied, "늦은 편집")
-            authority.type("늦은 입력")
+            authority.edit(shown, applied, "늦은 편집")
+            authority.type(shown, "늦은 입력")
             assertNull(authority.state)
             assertEquals("", authority.input)
             runCurrent()
@@ -622,43 +656,224 @@ class PersonalDraftEditorTest {
     }
 
     @Test
-    fun continuousTypingKeepsEveryEditBeforeAndAfterRecomposition() = runTest {
+    fun continuousTypingKeepsEveryEditBeforeAndAfterRecomposition() = authorityTest {
         val authority = drafted(Server(FakeSession()))
         var rendered = requireNotNull(authority.state).version
         var text = "감사합니다"
         repeat(30) { index ->
             text += index % 10
-            authority.edit(rendered, text)
+            authority.edit(authority.held, rendered, text)
             assertEquals(text, authority.state?.body)
             if (index % 3 == 2) rendered = requireNotNull(authority.state).version
         }
     }
 
     @Test
-    fun anEditFromANewerRenderRejectsDelayedEditsFromOlderRenders() = runTest {
+    fun anEditFromANewerRenderRejectsDelayedEditsFromOlderRenders() = authorityTest {
         val authority = drafted(Server(FakeSession()))
         val first = requireNotNull(authority.state).version
-        authority.edit(first, "첫 편집")
+        authority.edit(authority.held, first, "첫 편집")
         val second = requireNotNull(authority.state).version
-        authority.edit(first, "첫 편집 계속")
+        authority.edit(authority.held, first, "첫 편집 계속")
         assertEquals("첫 편집 계속", authority.state?.body)
-        authority.edit(second, "둘째 편집")
-        authority.edit(first, "늦은 편집")
+        authority.edit(authority.held, second, "둘째 편집")
+        authority.edit(authority.held, first, "늦은 편집")
         assertEquals("둘째 편집", authority.state?.body)
-        authority.edit(second, "둘째 편집 계속")
+        authority.edit(authority.held, second, "둘째 편집 계속")
         assertEquals("둘째 편집 계속", authority.state?.body)
     }
 
     @Test
-    fun anUnchangedEditFromANewerRenderAlsoRejectsOlderRenders() = runTest {
+    fun anUnchangedEditFromANewerRenderAlsoRejectsOlderRenders() = authorityTest {
         val authority = drafted(Server(FakeSession()))
         val first = requireNotNull(authority.state).version
-        authority.edit(first, "첫 편집")
+        authority.edit(authority.held, first, "첫 편집")
         val second = requireNotNull(authority.state).version
-        authority.edit(second, "첫 편집")
-        authority.edit(first, "늦은 편집")
+        authority.edit(authority.held, second, "첫 편집")
+        authority.edit(authority.held, first, "늦은 편집")
         assertEquals("첫 편집", authority.state?.body)
-        authority.edit(second, "새 편집")
+        authority.edit(authority.held, second, "새 편집")
         assertEquals("새 편집", authority.state?.body)
+    }
+
+    @Test
+    fun aCallbackFromAClosedEditorCannotFillTheReopenedOne() = authorityTest {
+        val authority = composing(Server(FakeSession()))
+        val old = authority.held
+        authority.reopen(old, false)
+        authority.reopen(authority.held, true)
+        authority.type(old, "늦은 입력")
+        assertEquals("", authority.input)
+        val shown = authority.held
+        authority.type(shown, "새")
+        authority.type(shown, "새 입력")
+        authority.type(old, "늦은 입력")
+        authority.reopen(old, true)
+        assertEquals("새 입력", authority.input)
+    }
+
+    @Test
+    fun hiddenTypingIsKeptUntilTheNewGrantStartsEditing() = authorityTest {
+        val covers = listOf<(PersonalAuthority) -> Unit>(
+            { it.receive(reconnected) },
+            { it.enterBackground(); it.enterForeground() },
+        )
+        for (cover in covers) {
+            val authority = composing(Server(FakeSession()))
+            val old = authority.held
+            cover(authority)
+            authority.type(old, "숨은 입력")
+            authority.typeExample(old, "숨은 예문")
+            runCurrent()
+            assertEquals("숨은 입력", authority.input)
+            assertEquals("숨은 예문", authority.exampleText)
+            authority.type(old, "이어 쓴 입력")
+            authority.typeExample(old, "이어 쓴 예문")
+            assertEquals("이어 쓴 입력", authority.input)
+            assertEquals("이어 쓴 예문", authority.exampleText)
+            authority.type(authority.held, "새 입력")
+            authority.typeExample(authority.held, "새 예문")
+            authority.type(old, "늦은 입력")
+            authority.typeExample(old, "늦은 예문")
+            assertEquals("새 입력", authority.input)
+            assertEquals("새 예문", authority.exampleText)
+        }
+    }
+
+    @Test
+    fun aDraftEditFromBeforeARefreshCannotOverwriteNewerWork() = authorityTest {
+        val session = FakeSession()
+        val authority = drafted(Server(session))
+        val old = authority.held
+        val at = requireNotNull(authority.state).version
+        authority.receive(reconnected)
+        runCurrent()
+        authority.apply(authority.held, at)
+        runCurrent()
+        authority.edit(old, at, "늦은 편집")
+        assertEquals(PersonalDraftPhase.PENDING, authority.state?.phase)
+        authority.edit(authority.held, at, "새 편집")
+        authority.edit(old, at, "늦은 편집")
+        assertEquals("새 편집", authority.state?.body)
+        assertEquals(1, session.stylePosts)
+        session.styled.complete(success)
+        runCurrent()
+        assertEquals("새 편집", authority.state?.body)
+        assertEquals(PersonalDraftPhase.CLOSED, authority.state?.phase)
+        assertNull(authority.pendingApply)
+    }
+
+    @Test
+    fun aSavedExampleCannotBeRestoredByAnOldCallback() = authorityTest {
+        val session = FakeSession()
+        session.saved = ReplyStyleResult.Ready(session)
+        val authority = ready(Server(session))
+        val old = authority.held
+        authority.typeExample(old, "감사 예문")
+        authority.save(old)
+        runCurrent()
+        assertEquals("", authority.exampleText)
+        authority.typeExample(old, "감사 예문")
+        assertEquals("", authority.exampleText)
+        authority.save(old)
+        runCurrent()
+        assertEquals(1, session.saves)
+        authority.typeExample(authority.held, "새 예문")
+        assertEquals("새 예문", authority.exampleText)
+    }
+
+    @Test
+    fun aRefreshDuringTheOwnerCheckWithholdsExampleWrites() = authorityTest {
+        val refreshes = listOf<(PersonalAuthority) -> Unit>(
+            { it.receive(reconnected) },
+            { it.receive(styleChanged) },
+            { it.enterBackground(); it.enterForeground() },
+        )
+        val writes = listOf<(PersonalAuthority) -> Unit>(
+            { it.save(it.held) },
+            { it.revokeExamples(it.held) },
+        )
+        for (refresh in refreshes) {
+            for (write in writes) {
+                val gate = hold()
+                val session = FakeSession().apply { writeCheckGate = gate }
+                val server = Server(session)
+                val authority = ready(server)
+                authority.typeExample(authority.held, "감사 예문")
+                write(authority)
+                runCurrent()
+                refresh(authority)
+                gate.complete(Unit)
+                runCurrent()
+                assertEquals(0, session.saves)
+                assertEquals(0, session.revokes)
+                assertEquals(2, server.opens)
+                assertNotNull(authority.grant)
+                assertNull(authority.loadFailure)
+                assertEquals("감사 예문", authority.exampleText)
+                assertEquals(
+                    "접근 권한을 다시 확인하느라 요청을 보내지 않았어요. 다시 시도해 주세요.",
+                    authority.exampleNotice,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun aStyleChangeDuringTheOwnerCheckWithholdsCreation() = authorityTest {
+        val gate = hold()
+        val session = FakeSession().apply { createGate = gate }
+        val authority = drafted(Server(session))
+        authority.receive(styleChanged)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(0, session.createPosts)
+        assertEquals("감사 인사", authority.input)
+        assertNotNull(authority.grant)
+    }
+
+    @Test
+    fun aWithheldRetryKeepsTheKeyOfAnUnconfirmedCreation() = authorityTest {
+        val gate = hold()
+        val session = FakeSession().apply { created = PersonalDraftOutcome.Unconfirmed }
+        val authority = drafted(Server(session))
+        session.createGate = gate
+        authority.create(authority.held)
+        runCurrent()
+        authority.receive(reconnected)
+        gate.complete(Unit)
+        runCurrent()
+        assertEquals(1, session.createPosts)
+        authority.create(authority.held)
+        runCurrent()
+        assertEquals(2, session.createPosts)
+        assertEquals(3, session.keys.size)
+        assertEquals(1, session.keys.toSet().size)
+    }
+
+    @Test
+    fun aStaleCancelCannotStopALaterApply() = authorityTest {
+        val session = FakeSession()
+        val authority = applying(Server(session))
+        val first = requireNotNull(authority.pendingApply)
+        session.styled.complete(PersonalDraftOutcome.Unconfirmed)
+        runCurrent()
+        assertNull(authority.pendingApply)
+        session.styled = hold(PersonalDraftOutcome.Unconfirmed)
+        authority.apply(authority.held, requireNotNull(authority.state).version)
+        runCurrent()
+        authority.cancelApply(first)
+        assertEquals(PersonalDraftPhase.PENDING, authority.state?.phase)
+        val second = requireNotNull(authority.pendingApply)
+        authority.reopen(authority.held, true)
+        authority.type(authority.held, "다음 요청")
+        authority.create(authority.held)
+        runCurrent()
+        authority.apply(authority.held, requireNotNull(authority.state).version)
+        authority.cancelApply(second)
+        assertEquals(PersonalDraftPhase.PENDING, authority.state?.phase)
+        session.styled.complete(success)
+        runCurrent()
+        assertEquals("고맙습니다", authority.state?.body)
     }
 }

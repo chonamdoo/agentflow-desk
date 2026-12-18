@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.domain.repository.PersonalDraftOutcome
-import com.agentflow.mobile.domain.repository.PersonalDraftPhase
 import com.agentflow.mobile.domain.repository.PersonalDraftRequest
 import com.agentflow.mobile.domain.repository.PersonalDraftSource
 import com.agentflow.mobile.domain.repository.PersonalDraftState
@@ -25,11 +24,14 @@ private const val CHECK_FAILED = "접근 권한을 확인하지 못해 초안을
 private const val SAVE_REJECTED = "예문을 저장하지 못했어요. 입력 내용을 확인하세요."
 private const val SAVE_UNCONFIRMED = "예문 저장 결과를 확인하지 못했어요."
 private const val REVOKE_UNCONFIRMED = "예문 철회 결과를 확인하지 못했어요."
-private const val REQUEST_REJECTED = "이 내용으로 초안을 만들 수 없어요. 민감한 내용과 글자 수를 확인해 주세요."
+private const val WRITE_WITHHELD = "접근 권한을 다시 확인하느라 요청을 보내지 않았어요. 다시 시도해 주세요."
+private const val REQUEST_REJECTED= "이 내용으로 초안을 만들 수 없어요. 민감한 내용과 글자 수를 확인해 주세요."
 private const val REQUEST_FAILED = "초안을 만들지 못했어요. 다시 시도해 주세요."
 private const val REQUEST_UNCONFIRMED = "초안 결과를 확인하지 못했어요. 초안 만들기를 누르면 같은 요청을 다시 확인해요."
 
-internal class PersonalGrant(val session: ReplyStyleSession, val tenure: Long)
+internal class PersonalGrant(val session: ReplyStyleSession, val tenure: Long, val serial: Long)
+
+internal interface PersonalApply
 
 @Stable
 internal class PersonalAuthority(
@@ -38,7 +40,7 @@ internal class PersonalAuthority(
 ) {
     private enum class Work { LOAD, WRITE, CREATE, APPLY }
 
-    private class Operation(val work: Work, val generation: Long) {
+    private class Operation(val work: Work, val generation: Long) : PersonalApply {
         var job: Job? = null
         var fenced = false
     }
@@ -46,6 +48,9 @@ internal class PersonalAuthority(
     private val lock = Any()
     private var generation = 0L
     private var tenure = 0L
+    private var serial = 0L
+    private var draftFloor = 0L
+    private var exampleFloor = 0L
     private var owner: Any? = null
     private var foreground = true
     private var request = newRequest()
@@ -74,9 +79,17 @@ internal class PersonalAuthority(
     val idle: Boolean get() = running == null && !refreshWanted
     val writable: Boolean get() = !refreshWanted && (running == null || running?.work == Work.APPLY)
     val creating: Boolean get() = running?.work == Work.CREATE
+    val pendingApply: PersonalApply? get() = running?.takeIf { it.work == Work.APPLY }
     val unavailable: Boolean get() = started && idle && grant == null && loadFailure == null
 
     private fun newRequest() = PersonalDraftRequest { UUID.randomUUID().toString() }
+
+    private fun issue(session: ReplyStyleSession) {
+        serial += 1
+        grant = PersonalGrant(session, tenure, serial)
+    }
+
+    private fun accepts(at: PersonalGrant, floor: Long) = at.tenure == tenure && at.serial >= floor
 
     private fun cover() {
         generation += 1
@@ -86,6 +99,7 @@ internal class PersonalAuthority(
     private fun clearDraft() {
         request = newRequest()
         typing = null
+        draftFloor = serial + 1
         opened = false
         input = ""
         requestNotice = null
@@ -131,7 +145,7 @@ internal class PersonalAuthority(
     }
 
     private fun permits(operation: Operation): Boolean = synchronized(lock) {
-        val current = running === operation && operation.generation == generation
+        val current = running === operation && isLatest(operation)
         if (!current) operation.fenced = true
         current
     }
@@ -180,7 +194,7 @@ internal class PersonalAuthority(
         state = state?.let { it.rechecked(it.version, check) }
         if (check is PersonalDraftOutcome.Success) {
             loadFailure = null
-            grant = PersonalGrant(session, tenure)
+            issue(session)
         } else {
             loadFailed(if (opened) CHECK_FAILED else OPEN_FAILED)
         }
@@ -253,7 +267,8 @@ internal class PersonalAuthority(
     }
 
     fun typeExample(at: PersonalGrant, text: String) = synchronized(lock) {
-        if (at.tenure == tenure && running?.work != Work.WRITE) {
+        if (accepts(at, exampleFloor) && running?.work != Work.WRITE) {
+            exampleFloor = at.serial
             exampleText = text
             exampleNotice = null
         }
@@ -261,24 +276,34 @@ internal class PersonalAuthority(
 
     fun save(at: PersonalGrant) = synchronized(lock) {
         val text = exampleText
-        if (at.session.canSave(text)) write(at, SAVE_UNCONFIRMED) { at.session.save(text) }
+        if (at.session.canSave(text)) write(at, SAVE_UNCONFIRMED) { isCurrent -> at.session.save(text, isCurrent) }
     }
 
     fun revokeExamples(at: PersonalGrant) = synchronized(lock) {
-        write(at, REVOKE_UNCONFIRMED) { at.session.revoke() }
+        write(at, REVOKE_UNCONFIRMED) { isCurrent -> at.session.revoke(isCurrent) }
     }
 
-    private fun write(at: PersonalGrant, unconfirmed: String, action: suspend () -> ReplyStyleResult) {
+    private fun write(
+        at: PersonalGrant,
+        unconfirmed: String,
+        action: suspend (isCurrent: () -> Boolean) -> ReplyStyleResult,
+    ) {
         if (!foreground || !writable || at !== grant) return
         if (running != null) dropStyle()
+        exampleFloor = at.serial
         exampleNotice = null
         launchWork(Work.WRITE) { operation ->
-            val result = attempt(ReplyStyleResult.Retry, action)
+            val result = attempt(ReplyStyleResult.Retry) { action { permits(operation) } }
             settle(operation) { wrote(operation, at, result, unconfirmed) }
         }
     }
 
     private fun wrote(operation: Operation, at: PersonalGrant, result: ReplyStyleResult, unconfirmed: String) {
+        if (operation.fenced && result != ReplyStyleResult.Denied) {
+            exampleNotice = WRITE_WITHHELD
+            return
+        }
+        if (result != ReplyStyleResult.Rejected) exampleFloor = serial + 1
         when (result) {
             is ReplyStyleResult.Ready -> if (result.session.access != at.session.access) {
                 purge()
@@ -286,7 +311,7 @@ internal class PersonalAuthority(
             } else {
                 dropStyle()
                 exampleText = ""
-                if (operation.generation == generation) grant = PersonalGrant(result.session, tenure)
+                if (operation.generation == generation) issue(result.session)
             }
             ReplyStyleResult.Rejected -> exampleNotice = SAVE_REJECTED
             ReplyStyleResult.Retry -> {
@@ -302,13 +327,15 @@ internal class PersonalAuthority(
         if (at === grant) {
             if (running?.work == Work.CREATE || running?.work == Work.APPLY) preempt()
             clearDraft()
+            issue(at.session)
             opened = open
             pump()
         }
     }
 
-    fun type(text: String) = synchronized(lock) {
-        if (opened && !creating && state == null) {
+    fun type(at: PersonalGrant, text: String) = synchronized(lock) {
+        if (accepts(at, draftFloor) && opened && !creating && state == null) {
+            draftFloor = at.serial
             input = text
             requestNotice = null
         }
@@ -317,13 +344,20 @@ internal class PersonalAuthority(
     fun create(at: PersonalGrant) = synchronized(lock) {
         val text = input
         if (canStart(at) && opened && state == null && at.session.canRequestDraft(text)) {
+            draftFloor = at.serial
             val key = request.keyFor(text)
             requestNotice = null
             launchWork(Work.CREATE) { operation ->
                 val outcome = attempt(PersonalDraftOutcome.Unconfirmed) {
                     at.session.createDraft(key, text) { permits(operation) }
                 }
-                settle(operation) { created(at, outcome) }
+                settle(operation) {
+                    if (operation.fenced && outcome != PersonalDraftOutcome.Denied) {
+                        requestNotice = WRITE_WITHHELD
+                    } else {
+                        created(at, outcome)
+                    }
+                }
             }
         }
     }
@@ -347,14 +381,15 @@ internal class PersonalAuthority(
         }
     }
 
-    fun edit(at: PersonalDraftVersion, text: String) = synchronized(lock) {
-        val current = state?.takeIf { it.version.source === at.source }
+    fun edit(at: PersonalGrant, version: PersonalDraftVersion, text: String) = synchronized(lock) {
+        val current = state?.takeIf { it.version.source === version.source && accepts(at, draftFloor) }
         if (current != null) {
             val revision = current.version.revision
             val accepted = typing?.takeIf { it.last == revision } ?: revision..revision
-            if (at.revision in accepted) {
+            if (version.revision in accepted) {
                 val edited = current.edit(current.version, text)
-                typing = at.revision..edited.version.revision
+                draftFloor = at.serial
+                typing = version.revision..edited.version.revision
                 if (edited !== current && running?.work == Work.APPLY) preempt()
                 state = edited
                 pump()
@@ -367,6 +402,7 @@ internal class PersonalAuthority(
         if (current != null && canStart(at) && version.source.access == at.session.access) {
             val pending = current.start(version)
             if (pending !== current) {
+                draftFloor = at.serial
                 state = pending
                 launchWork(Work.APPLY) { operation ->
                     val outcome = attempt(PersonalDraftOutcome.Unconfirmed) {
@@ -384,8 +420,8 @@ internal class PersonalAuthority(
         }
     }
 
-    fun cancelApply() = synchronized(lock) {
-        if (state?.phase == PersonalDraftPhase.PENDING) {
+    fun cancelApply(at: PersonalApply) = synchronized(lock) {
+        if (pendingApply === at) {
             preempt()
             state = state?.cancel()
             pump()
@@ -393,6 +429,9 @@ internal class PersonalAuthority(
     }
 
     fun undo(at: PersonalGrant, version: PersonalDraftVersion) = synchronized(lock) {
-        if (at === grant) state = state?.undo(version)
+        if (at === grant) {
+            draftFloor = at.serial
+            state = state?.undo(version)
+        }
     }
 }

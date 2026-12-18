@@ -1800,6 +1800,7 @@ impl SettingsPane {
                     SettingsTextField::PersonalDraftBody => {
                         if let Some(buf) = self.active_composer_mut() {
                             buf.insert_newline();
+                            self.personal.draft_edited();
                             cx.notify();
                         }
                     }

@@ -13,6 +13,8 @@ pub(super) struct Editor {
     owner: Option<PersonalStyle>,
     generation: Arc<()>,
     busy: bool,
+    reload: bool,
+    submitted: Option<String>,
     task: Option<tokio::task::AbortHandle>,
     failed: bool,
     confirming_revoke: bool,
@@ -33,8 +35,7 @@ impl Editor {
     }
 
     pub(super) fn editable(&self) -> bool {
-        !self.busy
-            && !self.confirming_revoke
+        !self.confirming_revoke
             && self
                 .style
                 .as_ref()
@@ -93,35 +94,65 @@ impl Editor {
         self.busy = true;
         self.confirming_revoke = false;
         self.failed = false;
+        self.submitted = None;
         self.generation.clone()
     }
 
-    fn complete(&mut self, generation: &Arc<()>, result: Option<PersonalStyle>, mutation: bool) {
+    fn needs_reset(&self, gate: &desk_protocol::SessionGate, mutation: bool) -> bool {
+        (mutation || self.connected.is_some()) && !self.matches_gate(gate)
+    }
+
+    fn examples_changed(&mut self) {
+        self.draft.examples_changed();
+        self.reload = self.busy;
+    }
+
+    fn complete(
+        &mut self,
+        generation: &Arc<()>,
+        result: Option<PersonalStyle>,
+        mutation: bool,
+    ) -> bool {
         if !Arc::ptr_eq(&self.generation, generation) || !self.busy {
-            return;
+            return true;
         }
         let connected = self.connected.take();
+        let reload = self.reload;
         let mut draft = std::mem::take(&mut self.draft);
-        if mutation {
-            draft.examples_changed();
-        }
         let mut owner = self.owner.take();
+        let resized = matches!(
+            (&owner, &result),
+            (Some(known), Some(style)) if known.count() != style.count()
+        );
+        if mutation || resized {
+            draft.examples_changed();
+        } else if result.is_none() {
+            draft.authority_uncertain();
+        }
+        let mut input = std::mem::take(&mut self.input);
+        let submitted = self.submitted.take();
+        let mut kept = true;
         if let Some(style) = &result {
-            if owner.as_ref().is_some_and(|known| !known.same_owner(style)) {
+            kept = owner.as_ref().is_some_and(|known| known.same_owner(style));
+            if !kept {
                 draft.reopen(false);
+            }
+            if !kept || submitted.as_deref() == Some(input.text()) {
+                input = ComposerBuffer::default();
             }
             owner = Some(style.clone());
         }
-        let input = std::mem::take(&mut self.input);
         self.reset();
-        if !mutation && result.is_some() {
-            self.input = input;
-        }
-        self.failed = result.is_none() && (mutation || draft.opened);
+        self.failed = result.is_none() && (mutation || draft.opened || !input.text().is_empty());
+        self.input = input;
         self.draft = draft;
         self.owner = owner;
         self.connected = connected;
         self.style = result;
+        if !reload && self.can_apply() {
+            self.draft.release_held();
+        }
+        kept
     }
 }
 
@@ -156,7 +187,7 @@ impl SettingsPane {
         if revoked {
             self.refresh_personal_style(cx);
         } else {
-            self.personal.draft.examples_changed();
+            self.personal.examples_changed();
             self.run_personal_action(Action::Load, cx);
         }
         cx.notify();
@@ -200,7 +231,7 @@ impl SettingsPane {
         let style = self.personal.style.clone();
         let mutation = !matches!(action, Action::Load);
         let cycle = client.gate().connection_cycle();
-        if mutation && !self.personal.matches_gate(client.gate()) {
+        if self.personal.needs_reset(client.gate(), mutation) {
             self.refresh_personal_style(cx);
             return;
         }
@@ -223,11 +254,9 @@ impl SettingsPane {
         let generation = self.personal.begin();
         if mutation {
             self.personal.draft.examples_changed();
-            self.personal.input = ComposerBuffer::default();
+            self.personal.submitted = text.clone();
         }
-        if self.active_field == Some(SettingsTextField::PersonalExample) {
-            self.active_field = None;
-        }
+        self.blur_locked_personal_field();
         cx.notify();
         let (tx, rx) = async_channel::bounded(1);
         let worker = client.clone();
@@ -253,18 +282,24 @@ impl SettingsPane {
                     if !Arc::ptr_eq(&view.personal.generation, &generation) {
                         return;
                     }
+                    let reload = view.personal.reload;
+                    let current = view
+                        .backend_client_and_runtime()
+                        .is_some_and(|(active, _)| view.personal.matches_gate(active.gate()));
                     if !matches!(result, Err(desk_protocol::DeskError::SessionRevoked))
                         && view.personal_available()
-                        && !client.is_session_revoked()
-                        && cycle == client.gate().connection_cycle()
+                        && current
                     {
-                        view.personal.complete(&generation, result.ok(), mutation);
-                        if view.personal.style.is_none() {
+                        if !view.personal.complete(&generation, result.ok(), mutation) {
                             view.blur_personal_fields();
                         }
+                        view.blur_locked_personal_field();
                     } else {
                         view.reset_personal_style();
                         view.personal.connected = Some((client.gate().clone(), cycle));
+                    }
+                    if reload && !view.personal.failed {
+                        view.run_personal_action(Action::Load, cx);
                     }
                     cx.notify();
                 });
@@ -313,7 +348,7 @@ impl SettingsPane {
             ),
         );
         if self.personal.busy {
-            return Some(card.child("처리 중…"));
+            card = card.child("처리 중…");
         }
         card = card.child(
             div()
@@ -377,7 +412,7 @@ impl SettingsPane {
                     .text_color(rgb(palette.fg3))
                     .child(format!("{len} / {EXAMPLE_CHARS}자")),
             );
-            if valid_example(text) {
+            if !self.personal.busy && valid_example(text) {
                 let current = self.personal.generation.clone();
                 row = row.child(Self::render_action_button(
                     "personal-save",
@@ -393,7 +428,7 @@ impl SettingsPane {
                 ));
             }
         }
-        if count > 0 {
+        if !self.personal.busy && count > 0 {
             let current = self.personal.generation.clone();
             row = row.child(Self::render_action_button(
                 "personal-revoke",
@@ -466,12 +501,18 @@ mod tests {
         assert!(!editor.matches_gate(&gate));
     }
 
-    fn style_for(account: &str) -> PersonalStyle {
+    pub(super) fn style_for(account: &str) -> PersonalStyle {
+        style_with(account, 0)
+    }
+
+    pub(super) fn style_with(account: &str, count: usize) -> PersonalStyle {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let context = json!({"accountId":account,"deviceId":"d"}).to_string();
-        let style = json!({"accountId":account,"styleActive":false,"examples":[]}).to_string();
+        let examples = vec![json!({"accountId":account}); count];
+        let style =
+            json!({"accountId":account,"styleActive":count > 0,"examples":examples}).to_string();
         let server = std::thread::spawn(move || {
             for payload in [&context, &style, &context] {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -530,6 +571,108 @@ mod tests {
                 if kept { "감사 인사" } else { "" }
             );
         }
+    }
+
+    fn typed(account: &str, text: &str) -> Editor {
+        let mut editor = Editor::default();
+        let load = editor.begin();
+        editor.complete(&load, Some(style_for(account)), false);
+        editor.input.replace_text_in_range(None, text);
+        editor
+    }
+
+    #[test]
+    fn a_transient_failure_hides_the_sample_and_returns_it_only_to_the_same_owner() {
+        for mutation in [false, true] {
+            for (next, expected) in [("a", "작성 중"), ("b", "")] {
+                let mut editor = typed("a", "작성 중");
+                let run = editor.begin();
+                if mutation {
+                    editor.submitted = Some("작성 중".into());
+                }
+                assert!(editor.complete(&run, None, mutation));
+                assert!(editor.failed);
+                assert!(!editor.editable());
+                assert_eq!(editor.input.text(), "작성 중");
+
+                let retry = editor.begin();
+                assert!(!editor.editable());
+                let kept = editor.complete(&retry, Some(style_for(next)), false);
+                assert_eq!(kept, next == "a");
+                assert!(editor.editable());
+                assert_eq!(editor.input.text(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn typing_during_a_refresh_is_kept_for_the_same_owner_only() {
+        for (next, expected) in [("a", "작성 중 계속"), ("b", "")] {
+            let mut editor = typed("a", "작성 중");
+            let load = editor.begin();
+            assert!(editor.editable());
+            editor.input.replace_text_in_range(None, " 계속");
+            let kept = editor.complete(&load, Some(style_for(next)), false);
+            assert_eq!(kept, next == "a");
+            assert_eq!(editor.input.text(), expected);
+        }
+    }
+
+    #[test]
+    fn a_successful_save_clears_only_the_submitted_text() {
+        for (added, expected) in [("", ""), (" 새 문장", "예문 새 문장")] {
+            let mut editor = typed("a", "예문");
+            let save = editor.begin();
+            editor.submitted = Some("예문".into());
+            editor.input.replace_text_in_range(None, added);
+            assert!(editor.complete(&save, Some(style_for("a")), true));
+            assert_eq!(editor.input.text(), expected);
+            assert!(editor.submitted.is_none());
+        }
+    }
+
+    #[test]
+    fn an_old_save_reply_never_touches_the_next_owner() {
+        let mut editor = typed("a", "이전 예문");
+        let save = editor.begin();
+        editor.submitted = Some("이전 예문".into());
+        editor.reset();
+        let load = editor.begin();
+        editor.complete(&load, Some(style_for("b")), false);
+        editor.input.replace_text_in_range(None, "이전 예문");
+        for result in [Some(style_for("a")), None] {
+            editor.complete(&save, result, true);
+            assert!(!editor.failed);
+            assert_eq!(editor.input.text(), "이전 예문");
+            assert!(editor.owner.as_ref().unwrap().same_owner(&style_for("b")));
+        }
+    }
+
+    #[test]
+    fn a_resumed_or_swapped_connection_discards_the_editor_before_loading() {
+        let gate = desk_protocol::SessionGate::open();
+        let mut editor = Editor::default();
+        assert!(!editor.needs_reset(&gate, false));
+        assert!(editor.needs_reset(&gate, true));
+        editor.connected = Some((gate.clone(), gate.connection_cycle()));
+        assert!(!editor.needs_reset(&gate, false));
+        assert!(!editor.needs_reset(&gate, true));
+        assert!(editor.needs_reset(&desk_protocol::SessionGate::open(), false));
+        gate.advance_connection_cycle();
+        assert!(editor.needs_reset(&gate, false));
+    }
+
+    #[test]
+    fn a_change_notice_during_work_requests_one_more_refresh() {
+        let mut editor = typed("a", "작성 중");
+        editor.examples_changed();
+        assert!(!editor.reload);
+        let load = editor.begin();
+        editor.examples_changed();
+        assert!(editor.reload);
+        editor.complete(&load, Some(style_for("a")), false);
+        assert!(!editor.reload);
+        assert_eq!(editor.input.text(), "작성 중");
     }
 
     #[test]

@@ -45,8 +45,8 @@ class ReplyStyleBoundaryTest {
                 server.enqueue(MockResponse().setBody(body))
             }
             val session = (repository.open(host) as ReplyStyleResult.Ready).session
-            assertEquals(ReplyStyleResult.Rejected, session.save("  "))
-            assertEquals(ReplyStyleResult.Denied, session.save("valid"))
+            assertEquals(ReplyStyleResult.Rejected, session.save("  ") { true })
+            assertEquals(ReplyStyleResult.Denied, session.save("valid") { true })
             assertEquals(9, server.requestCount)
             repeat(server.requestCount) { assertEquals("GET", server.takeRequest().method) }
         }

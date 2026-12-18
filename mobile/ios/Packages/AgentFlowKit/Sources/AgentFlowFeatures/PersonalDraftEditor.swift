@@ -10,7 +10,7 @@ struct PersonalDraftState {
     enum Phase { case ready, pending, applied, closed }
 
     enum Notice {
-        case noExamples, examplesChanged, unconfirmed, expired, unverified, cancelled, failed
+        case noExamples, examplesChanged, unconfirmed, expired, unverified, cancelled, unsent, failed
 
         var text: String {
             switch self {
@@ -20,6 +20,7 @@ struct PersonalDraftState {
             case .expired: "이 초안에는 더 이상 말투를 적용할 수 없어요."
             case .unverified: "내용이 그대로인지 확인하지 못해 적용하지 않았어요. 원래 초안을 유지해요."
             case .cancelled: "적용을 취소했어요. 원래 초안을 유지해요."
+            case .unsent: "접근 권한을 다시 확인하느라 적용을 요청하지 않았어요. 다시 적용해 주세요."
             case .failed: "말투를 적용하지 못했어요. 원래 초안을 유지해요."
             }
         }
@@ -55,11 +56,13 @@ struct PersonalDraftState {
 
     @discardableResult
     mutating func edit(at: PersonalDraftVersion, _ text: String) -> Bool {
-        guard at.source == version.source, (typingStart...version.revision).contains(at.revision),
-              !text.utf8.elementsEqual(body.utf8) else { return false }
-        write(text, .closed)
+        guard at.source == version.source, (typingStart...version.revision).contains(at.revision) else {
+            return false
+        }
+        let changed = !text.utf8.elementsEqual(body.utf8)
+        if changed { write(text, .closed) }
         typingStart = at.revision
-        return true
+        return changed
     }
 
     mutating func start(at: PersonalDraftVersion) -> Bool {
@@ -102,6 +105,12 @@ struct PersonalDraftState {
         notice = .cancelled
     }
 
+    mutating func withdraw() {
+        guard phase == .pending else { return }
+        phase = .ready
+        notice = .unsent
+    }
+
     mutating func examplesChanged() {
         if phase == .pending {
             phase = .closed
@@ -137,6 +146,8 @@ struct PersonalDraftRequest {
 struct PersonalDraftEditor {
     static let unconfirmedRequest = "초안 결과를 확인하지 못했어요. 초안 만들기를 누르면 같은 요청을 다시 확인해요."
 
+    static let unsentRequest = "접근 권한을 다시 확인하느라 초안을 요청하지 않았어요. 초안 만들기를 다시 눌러 주세요."
+
     let opened: Bool
     private(set) var input = ""
     private(set) var creating = false
@@ -168,10 +179,10 @@ struct PersonalDraftEditor {
         return (request.key(for: input), input)
     }
 
-    mutating func interruptCreate() {
+    mutating func interruptCreate(sent: Bool) {
         guard creating else { return }
         creating = false
-        requestNotice = Self.unconfirmedRequest
+        requestNotice = sent ? Self.unconfirmedRequest : Self.unsentRequest
     }
 
     mutating func finishCreate(_ result: Result<PersonalDraftSource, PersonalDraftFailure>) {

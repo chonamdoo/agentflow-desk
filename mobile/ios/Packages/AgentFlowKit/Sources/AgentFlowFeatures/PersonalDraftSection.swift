@@ -56,8 +56,8 @@ struct PersonalDraftSection: View {
         action("이번만 적용") { authority.apply(grant, at: version) }
             .buttonStyle(.borderedProminent)
             .disabled(!authority.canRequest || draft.phase != .ready)
-        if draft.phase == .pending {
-            action("적용 취소") { authority.cancelApply() }.buttonStyle(.bordered)
+        if draft.phase == .pending, let operation = authority.applyOperation {
+            action("적용 취소") { authority.cancelApply(operation) }.buttonStyle(.bordered)
         }
         if draft.phase == .applied {
             action("되돌리기") { authority.undo(grant, at: version) }.buttonStyle(.bordered)

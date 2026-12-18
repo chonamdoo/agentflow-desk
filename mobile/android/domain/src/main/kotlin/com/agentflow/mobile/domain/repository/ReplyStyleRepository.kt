@@ -24,8 +24,8 @@ interface ReplyStyleSession {
     val count: Int
     val access: Any
     fun canSave(text: String): Boolean = count < 10 && validPersonalText(text)
-    suspend fun save(text: String): ReplyStyleResult
-    suspend fun revoke(): ReplyStyleResult
+    suspend fun save(text: String, isCurrent: () -> Boolean): ReplyStyleResult
+    suspend fun revoke(isCurrent: () -> Boolean): ReplyStyleResult
     fun canRequestDraft(input: String): Boolean = validPersonalText(input)
     suspend fun createDraft(
         key: String,

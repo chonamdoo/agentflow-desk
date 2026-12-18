@@ -4,6 +4,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -55,12 +58,14 @@ class ReplyStyleSettingsTest {
         var saved: ReplyStyleResult = ReplyStyleResult.Retry
         var saveGate: CompletableDeferred<Unit>? = null
 
-        override suspend fun save(text: String): ReplyStyleResult {
+        override suspend fun save(text: String, isCurrent: () -> Boolean): ReplyStyleResult {
+            if (!isCurrent()) return ReplyStyleResult.Retry
             posts += 1
             saveGate?.await()
             return saved
         }
-        override suspend fun revoke(): ReplyStyleResult {
+        override suspend fun revoke(isCurrent: () -> Boolean): ReplyStyleResult {
+            if (!isCurrent()) return ReplyStyleResult.Retry
             posts += 1
             return ReplyStyleResult.Retry
         }
@@ -106,22 +111,27 @@ class ReplyStyleSettingsTest {
     private val events = MutableSharedFlow<DeskRealtimeEvent>(extraBufferCapacity = 8)
     private val session = FakeSession()
     private val ready = ReplyStyleResult.Ready(session)
-    private val host = HostProfile(
-        id = "host",
-        displayName = "호스트",
-        baseUrl = "https://host.example",
-        transportKind = TailscaleTransportKind.entries.first(),
+    private var host by mutableStateOf(
+        HostProfile(
+            id = "host",
+            displayName = "호스트",
+            baseUrl = "https://host.example",
+            transportKind = TailscaleTransportKind.entries.first(),
+        ),
     )
-    private lateinit var owner: FakeOwner
+    private var owner by mutableStateOf(FakeOwner())
+    private var model by mutableStateOf(modelFor(FakeRepository(ready)))
+
+    private fun modelFor(repository: FakeRepository) = ReplyStyleViewModel(
+        repository,
+        object : DeskRealtimeRepository {
+            override fun observeEvents(): Flow<DeskRealtimeEvent> = events
+        },
+    )
 
     private fun launch(repository: FakeRepository) {
-        val model = ReplyStyleViewModel(
-            repository,
-            object : DeskRealtimeRepository {
-                override fun observeEvents(): Flow<DeskRealtimeEvent> = events
-            },
-        )
         compose.runOnUiThread {
+            model = modelFor(repository)
             owner = FakeOwner()
             owner.registry.currentState = Lifecycle.State.CREATED
         }
@@ -155,6 +165,53 @@ class ReplyStyleSettingsTest {
         compose.onNodeWithText("답장 초안 작성").performScrollTo().performClick()
         compose.onNodeWithText("답장에 담을 내용을 입력하세요").performScrollTo().performTextInput("감사 인사")
         compose.waitForIdle()
+    }
+
+    @Test
+    fun aHostChangeAndReturnNeverRestoresThePreviousComposer() {
+        val repository = FakeRepository(ready)
+        launch(repository)
+        openComposer()
+        val first = host
+        for ((index, next) in listOf(first.copy(id = "next"), first).withIndex()) {
+            compose.runOnIdle { host = next }
+            compose.onNodeWithText("개인 답장 예문").assertExists()
+            compose.onNodeWithText("감사 인사").assertDoesNotExist()
+            assertEquals(index + 2, repository.opens)
+        }
+        assertEquals(0, session.posts)
+    }
+
+    @Test
+    fun aReplacedModelForTheSameHostDropsThePreviousLoad() {
+        val gate = CompletableDeferred<Unit>()
+        val previous = FakeRepository(ready).apply { this.gate = gate }
+        launch(previous)
+        val next = FakeRepository(ReplyStyleResult.Denied)
+        compose.runOnIdle { model = modelFor(next) }
+        compose.waitForIdle()
+        compose.runOnIdle { gate.complete(Unit) }
+        compose.onNodeWithTag("reply-style-unavailable").assertExists()
+        compose.onNodeWithText("개인 답장 예문").assertDoesNotExist()
+        assertEquals(1, previous.opens)
+        assertEquals(1, next.opens)
+    }
+
+    @Test
+    fun aReplacedLifecycleClearsTheComposerAndWaitsForItsForeground() {
+        val repository = FakeRepository(ready)
+        launch(repository)
+        openComposer()
+        compose.runOnIdle {
+            owner = FakeOwner().apply { registry.currentState = Lifecycle.State.CREATED }
+        }
+        compose.onNodeWithText("개인 답장 예문").assertDoesNotExist()
+        assertEquals(1, repository.opens)
+        move(Lifecycle.State.RESUMED)
+        compose.onNodeWithText("개인 답장 예문").assertExists()
+        compose.onNodeWithText("감사 인사").assertDoesNotExist()
+        assertEquals(2, repository.opens)
+        assertEquals(0, session.posts)
     }
 
     @Test

@@ -80,8 +80,8 @@ package enum ReplyStyleFailure: Error, Equatable {
 
 package enum ReplyStyleAction: Sendable {
     case load
-    case save(ReplyStyleSettings, String)
-    case revoke(ReplyStyleSettings)
+    case save(ReplyStyleSettings, String, PersonalSendPermit)
+    case revoke(ReplyStyleSettings, PersonalSendPermit)
 }
 
 extension WorkspaceClient {
@@ -120,11 +120,12 @@ extension WorkspaceClient {
             switch action {
             case .load:
                 break
-            case let .save(settings, text):
+            case let .save(settings, text, permit):
                 guard settings.identity == identity else { throw DomainError.noActiveProfile }
                 guard settings.canSave(text) else { throw ReplyStyleFailure.rejected }
                 struct Saved: Decodable { let example: ReplyStyleResponse.Example }
                 let saved: Saved
+                try permit.claim()
                 do {
                     saved = try await api.post(
                         baseURL: url, path: path + "/examples",
@@ -140,9 +141,10 @@ extension WorkspaceClient {
                     throw ReplyStyleFailure.rejected
                 }
                 guard saved.example.accountId == identity.accountId else { throw DomainError.noActiveProfile }
-            case let .revoke(settings):
+            case let .revoke(settings, permit):
                 guard settings.identity == identity else { throw DomainError.noActiveProfile }
                 struct Revoked: Decodable { let revoked: Bool }
+                try permit.claim()
                 let result: Revoked = try await api.post(
                     baseURL: url, path: path + "/revoke", body: ["accountId": identity.accountId], bearerToken: session.token, classifyReplyStyle: true
                 )

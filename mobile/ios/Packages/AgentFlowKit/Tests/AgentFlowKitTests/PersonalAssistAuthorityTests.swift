@@ -48,6 +48,10 @@ private final class ScriptedAccess: PersonalDraftAccess {
         case .save: "save"
         case .revoke: "revoke"
         }
+        switch action {
+        case .load: break
+        case let .save(_, _, permit), let .revoke(_, permit): try permit.claim()
+        }
         guard case let .settings(value) = try await receive(name) else { throw ReplyStyleFailure.retry }
         return value
     }
@@ -59,13 +63,19 @@ private final class ScriptedAccess: PersonalDraftAccess {
         return value
     }
 
-    func createPersonalDraft(_ settings: ReplyStyleSettings, key: String, input: String) async throws -> PersonalDraftSource {
+    func createPersonalDraft(
+        _ settings: ReplyStyleSettings, key: String, input: String, permit: PersonalSendPermit
+    ) async throws -> PersonalDraftSource {
+        try permit.claim()
         keys.append(key)
         guard case let .draft(value) = try await receive("create") else { throw PersonalDraftFailure.unconfirmed }
         return value
     }
 
-    func applyPersonalStyle(_ settings: ReplyStyleSettings, to draft: PersonalDraftSource) async throws -> StyledPersonalDraft {
+    func applyPersonalStyle(
+        _ settings: ReplyStyleSettings, to draft: PersonalDraftSource, permit: PersonalSendPermit
+    ) async throws -> StyledPersonalDraft {
+        try permit.claim()
         guard case let .styled(value) = try await receive("apply") else { throw PersonalDraftFailure.unconfirmed }
         return value
     }
@@ -319,8 +329,12 @@ final class PersonalAssistAuthorityTests: XCTestCase {
         for queued in [false, true] {
             let (authority, access) = try await drafted()
             authority.apply(try XCTUnwrap(authority.grant), at: try XCTUnwrap(authority.editor.state).version)
+            let task = try XCTUnwrap(authority.task)
+            let write = await access.next()
+            XCTAssertEqual(write.name, "apply")
             if queued { authority.refresh() }
-            try await answer(authority, access, "apply", .failure(PersonalDraftFailure.denied))
+            write.continuation.resume(throwing: PersonalDraftFailure.denied)
+            await task.value
             XCTAssertNil(authority.grant)
             XCTAssertNil(authority.editor.state)
             if queued {
@@ -411,8 +425,12 @@ final class PersonalAssistAuthorityTests: XCTestCase {
         let grant = try XCTUnwrap(authority.grant)
         authority.typeExample("예문", as: grant)
         authority.save(grant)
+        let saving = try XCTUnwrap(authority.task)
+        let write = await access.next()
         authority.suspend()
-        try await answer(authority, access, "save", .success(.settings(Self.settings)))
+        XCTAssertEqual(authority.work, .examples)
+        write.succeed(.settings(Self.settings))
+        await saving.value
         XCTAssertNil(authority.work)
         XCTAssertNil(authority.grant)
         XCTAssertEqual(authority.exampleText, "")
@@ -439,7 +457,7 @@ final class PersonalAssistAuthorityTests: XCTestCase {
                 let task = try XCTUnwrap(authority.task)
                 let write = await access.next()
                 if refreshing { authority.refresh() }
-                if editing { authority.edit(at: at, "직접 고친 글") } else { authority.cancelApply() }
+                if editing { authority.edit(at: at, "직접 고친 글") } else { authority.cancelApply(try XCTUnwrap(authority.applyOperation)) }
                 write.succeed(.styled(Self.styled))
                 await task.value
                 if refreshing {
@@ -498,6 +516,8 @@ final class PersonalAssistAuthorityTests: XCTestCase {
         try await answer(
             authority, access, "save", .success(.settings(ReplyStyleSettings(identity: Self.owner, count: 2)))
         )
+        authority.typeExample("늦은 예문", as: grant)
+        try await prove(authority, access, ReplyStyleSettings(identity: Self.owner, count: 2))
         XCTAssertEqual(authority.grant?.settings.count, 2)
         XCTAssertEqual(authority.exampleText, "")
         XCTAssertNil(authority.exampleNotice)
@@ -520,10 +540,14 @@ final class PersonalAssistAuthorityTests: XCTestCase {
         creating.create(grant)
         creating.revokeExamples(grant)
         XCTAssertEqual(creating.work, .create)
+        let creation = try XCTUnwrap(creating.task)
+        let request = await other.next()
+        XCTAssertEqual(request.name, "create")
         creating.stylesChanged()
         creating.revokeExamples(grant)
         XCTAssertEqual(creating.work, .create)
-        try await answer(creating, other, "create", .success(.draft(Self.draft())))
+        request.succeed(.draft(Self.draft()))
+        await creation.value
         try await prove(creating, other)
         XCTAssertEqual(creating.editor.state?.phase, .ready)
     }
@@ -551,13 +575,159 @@ final class PersonalAssistAuthorityTests: XCTestCase {
         XCTAssertNil(authority.work)
     }
 
+    func testRefreshOrBackgroundWithdrawsWorkThatWasNotSent() async throws {
+        for suspending in [false, true] {
+            for work in ["create", "apply", "save", "revoke"] {
+                let (authority, access) = try await (work == "apply" ? drafted() : typed())
+                let grant = try XCTUnwrap(authority.grant)
+                authority.typeExample("예문", as: grant)
+                switch work {
+                case "create": authority.create(grant)
+                case "apply": authority.apply(grant, at: try XCTUnwrap(authority.editor.state).version)
+                case "save": authority.save(grant)
+                default: authority.revokeExamples(grant)
+                }
+                let withdrawn = try XCTUnwrap(authority.task)
+                if suspending { authority.suspend() } else { authority.refresh() }
+                XCTAssertEqual(authority.work, suspending ? nil : .load)
+                await withdrawn.value
+                if suspending { authority.resume() }
+                try await prove(authority, access)
+                XCTAssertEqual(access.log.suffix(2), ["load", "check:user:1"])
+                XCTAssertEqual(access.log.filter { $0 == work }.count, 0)
+                XCTAssertEqual(authority.exampleText, "예문")
+                switch work {
+                case "create":
+                    XCTAssertEqual(authority.editor.input, "감사 인사")
+                    XCTAssertEqual(authority.editor.requestNotice, PersonalDraftEditor.unsentRequest)
+                    XCTAssertFalse(authority.editor.creating)
+                case "apply":
+                    XCTAssertEqual(authority.editor.state?.phase, .ready)
+                    XCTAssertEqual(authority.editor.state?.notice, .unsent)
+                default:
+                    XCTAssertNotNil(authority.exampleNotice)
+                }
+            }
+        }
+    }
+
+    func testExampleMutationExpiresTheOldGrant() async throws {
+        for revoking in [false, true] {
+            let (authority, access) = try await applied()
+            let old = try XCTUnwrap(authority.grant)
+            authority.typeExample("예문", as: old)
+            if revoking { authority.revokeExamples(old) } else { authority.save(old) }
+            let latest = ReplyStyleSettings(identity: Self.owner, count: revoking ? 0 : 2)
+            try await answer(authority, access, revoking ? "revoke" : "save", .success(.settings(latest)))
+            XCTAssertNil(authority.grant)
+            XCTAssertEqual(authority.work, .load)
+            authority.typeExample("늦은 예문", as: old)
+            authority.save(old)
+            authority.revokeExamples(old)
+            try await prove(authority, access, latest, examples: revoking ? [] : ["e1", "e2"])
+            authority.typeExample("늦은 예문", as: old)
+            authority.revokeExamples(old)
+            XCTAssertNil(authority.work)
+            XCTAssertEqual(authority.exampleText, "")
+            XCTAssertEqual(authority.grant?.settings.count, latest.count)
+            XCTAssertEqual(authority.editor.state?.body, "감사합니다")
+        }
+    }
+
+    func testDelayedTypingIsKeptOnlyUntilTheNewGrantStartsEditing() async throws {
+        for repeated in [false, true] {
+            let (authority, access) = try await typed()
+            let old = try XCTUnwrap(authority.grant)
+            authority.refresh()
+            for text in ["가", "가나"] {
+                authority.type(text, as: old)
+                authority.typeExample(text, as: old)
+            }
+            XCTAssertNil(authority.grant)
+            try await prove(authority, access)
+            authority.type("가나다", as: old)
+            authority.typeExample("가나다", as: old)
+            XCTAssertEqual(authority.editor.input, "가나다")
+            XCTAssertEqual(authority.exampleText, "가나다")
+
+            let current = try XCTUnwrap(authority.grant)
+            let text = repeated ? "가나다" : "새 입력"
+            authority.type(text, as: current)
+            authority.typeExample(text, as: current)
+            authority.type("늦은 입력", as: old)
+            authority.typeExample("늦은 입력", as: old)
+            XCTAssertEqual(authority.editor.input, text)
+            XCTAssertEqual(authority.exampleText, text)
+            authority.type(text + "!", as: current)
+            authority.typeExample(text + "!", as: current)
+            XCTAssertEqual(authority.editor.input, text + "!")
+            XCTAssertEqual(authority.exampleText, text + "!")
+        }
+    }
+
+    func testReturningOwnerNeverReceivesInputFromBeforeTheChange() async throws {
+        for denied in [false, true] {
+            let (authority, access) = try await typed()
+            let old = try XCTUnwrap(authority.grant)
+            if denied {
+                authority.revokeAccess()
+            } else {
+                authority.refresh()
+                let other = ReplyStyleContext(accountId: "user:2", deviceId: "ios.2")
+                try await prove(authority, access, ReplyStyleSettings(identity: other, count: 1))
+            }
+            authority.refresh()
+            try await prove(authority, access)
+            let current = try XCTUnwrap(authority.grant)
+            authority.typeExample("이전 예문", as: old)
+            authority.open(current)
+            authority.type("이전 입력", as: old)
+            XCTAssertEqual(authority.exampleText, "")
+            XCTAssertEqual(authority.editor.input, "")
+            authority.type("새 입력", as: current)
+            XCTAssertEqual(authority.editor.input, "새 입력")
+        }
+    }
+
+    func testAStaleCancelCannotStopANewerApply() async throws {
+        let (authority, access) = try await drafted()
+        let at = try XCTUnwrap(authority.editor.state).version
+        authority.apply(try XCTUnwrap(authority.grant), at: at)
+        let old = try XCTUnwrap(authority.applyOperation)
+        try await answer(authority, access, "apply", .failure(PersonalDraftFailure.refused("style_pending")))
+        XCTAssertNil(authority.applyOperation)
+        authority.cancelApply(old)
+        XCTAssertEqual(authority.editor.state?.phase, .ready)
+
+        authority.apply(try XCTUnwrap(authority.grant), at: at)
+        authority.cancelApply(old)
+        XCTAssertEqual(authority.work, .apply)
+        XCTAssertEqual(authority.editor.state?.phase, .pending)
+        try await answer(authority, access, "apply", .success(.styled(Self.styled)))
+        XCTAssertEqual(authority.editor.state?.body, "고맙습니다")
+    }
+
+    func testARefreshErrorIsNotHiddenByAnEarlierExampleNotice() async throws {
+        let (authority, access) = try await ready()
+        authority.typeExample("예문", as: try XCTUnwrap(authority.grant))
+        authority.save(try XCTUnwrap(authority.grant))
+        try await answer(authority, access, "save", .failure(ReplyStyleFailure.rejected))
+        let notice = try XCTUnwrap(authority.exampleNotice)
+        authority.refresh()
+        try await answer(authority, access, "load", .failure(ReplyStyleFailure.retry))
+        XCTAssertEqual(authority.failure, "예문 설정을 확인하지 못했어요.")
+        authority.retry()
+        try await prove(authority, access)
+        XCTAssertEqual(authority.exampleNotice, notice)
+    }
+
     func testRevokedOrDetachedScreensIgnoreLateSuccess() async throws {
         for detached in [false, true] {
             let (authority, access) = try await typed()
             authority.create(try XCTUnwrap(authority.grant))
-            authority.refresh()
             let task = try XCTUnwrap(authority.task)
             let write = await access.next()
+            authority.refresh()
             if detached { authority.detach() } else { authority.revokeAccess() }
             write.succeed(.draft(Self.draft()))
             await task.value

@@ -34,7 +34,7 @@ import com.agentflow.mobile.viewmodel.ReplyStyleViewModel
 internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = hiltViewModel()) {
     key(host, model) {
         val scope = rememberCoroutineScope()
-        val authority = remember { model.authority(host, scope) }
+        val authority = remember(host, model) { model.authority(host, scope) }
         DisposableEffect(authority) {
             val unsubscribe = model.onInvalidation { authority.invalidate() }
             onDispose { unsubscribe() }
@@ -42,7 +42,7 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
         LaunchedEffect(authority) { model.events().collect { authority.receive(it) } }
         LaunchedEffect(authority) { authority.start() }
         val lifecycle = LocalLifecycleOwner.current.lifecycle
-        DisposableEffect(lifecycle) {
+        DisposableEffect(lifecycle, authority) {
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_STOP) {
                     authority.enterBackground()
@@ -51,7 +51,11 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
                 }
             }
             lifecycle.addObserver(observer)
-            onDispose { lifecycle.removeObserver(observer) }
+            onDispose {
+                lifecycle.removeObserver(observer)
+                authority.enterBackground()
+                authority.invalidate()
+            }
         }
         val grant = authority.grant
         Column(if (authority.unavailable) Modifier.testTag("reply-style-unavailable") else Modifier) {

@@ -167,12 +167,12 @@ impl OpenDraft {
         true
     }
 
-    fn examples_changed(&mut self) {
+    fn invalidate(&mut self, notice: Notice) {
         if self.phase == Phase::Pending {
             self.phase = Phase::Closed;
-            self.notice = Some(Notice::ExamplesChanged);
+            self.notice = Some(notice);
         } else {
-            self.restore(Some(Notice::ExamplesChanged));
+            self.restore(Some(notice));
         }
     }
 }
@@ -211,6 +211,7 @@ pub(super) struct Drafting {
     draft: Option<OpenDraft>,
     run: Arc<AtomicBool>,
     task: Option<tokio::task::AbortHandle>,
+    held: Option<Box<dyn FnOnce(&mut Drafting)>>,
 }
 
 impl Drafting {
@@ -244,7 +245,17 @@ impl Drafting {
     }
 
     pub(super) fn examples_changed(&mut self) {
-        self.change(OpenDraft::examples_changed);
+        self.change(|draft| draft.invalidate(Notice::ExamplesChanged));
+    }
+
+    pub(super) fn authority_uncertain(&mut self) {
+        self.change(|draft| draft.invalidate(Notice::Unverified));
+    }
+
+    pub(super) fn release_held(&mut self) {
+        if let Some(finish) = self.held.take() {
+            finish(self);
+        }
     }
 
     pub(super) fn reopen(&mut self, opened: bool) {
@@ -311,12 +322,18 @@ impl Drafting {
 }
 
 impl Editor {
-    fn settle_draft<T>(
+    fn can_create(&self) -> bool {
+        self.can_apply()
+            && self.draft.request_editable()
+            && valid_example(self.draft.request.text())
+    }
+
+    fn settle_draft<T: 'static>(
         &mut self,
         current: Option<&desk_protocol::SessionGate>,
         origin: (desk_protocol::SessionGate, u64),
         result: Result<T, PersonalDraftError>,
-        finish: impl FnOnce(&mut Drafting, Result<T, PersonalDraftError>),
+        finish: impl FnOnce(&mut Drafting, Result<T, PersonalDraftError>) + 'static,
     ) {
         self.draft.task = None;
         let (gate, cycle) = &origin;
@@ -332,14 +349,18 @@ impl Editor {
         } else if denied || !self.matches_gate(gate) {
             self.reset();
             self.connected = Some(origin);
-        } else {
+        } else if self.can_apply() || result.is_err() {
             finish(&mut self.draft, result);
+        } else if self.draft.draft.is_some() {
+            self.draft.authority_uncertain();
+        } else {
+            self.draft.held = Some(Box::new(move |drafting| finish(drafting, result)));
         }
     }
 }
 
 impl SettingsPane {
-    fn blur_locked_personal_field(&mut self) {
+    pub(super) fn blur_locked_personal_field(&mut self) {
         let Some(field) = self.active_field else {
             return;
         };
@@ -409,7 +430,7 @@ impl SettingsPane {
 
     fn create_personal_draft(&mut self, cx: &mut Context<Self>) {
         let input = self.personal.draft.request.text().to_owned();
-        if !self.personal.draft.request_editable() || !valid_example(&input) {
+        if !self.personal.can_create() {
             return;
         }
         let Some((client, runtime)) = self.personal_connection() else {
@@ -511,7 +532,7 @@ impl SettingsPane {
                     caret_visible,
                     cx,
                 ));
-                if valid_example(drafting.request.text()) {
+                if self.personal.can_create() {
                     row = row.child(Self::render_action_button(
                         "personal-draft-create",
                         "초안 만들기",
@@ -621,6 +642,7 @@ impl SettingsPane {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{style_for, style_with};
     use super::*;
 
     const ORIGINAL: &str = "목요일 오후 2시에 뵙겠습니다\r\n";
@@ -798,6 +820,8 @@ mod tests {
     fn pending_on(gate: &desk_protocol::SessionGate) -> (Editor, Version) {
         let mut editor = Editor {
             draft: opened(),
+            style: Some(style_for("a")),
+            owner: Some(style_for("a")),
             connected: Some((gate.clone(), gate.connection_cycle())),
             ..Default::default()
         };
@@ -813,9 +837,166 @@ mod tests {
         at: &Version,
         result: Result<String, PersonalDraftError>,
     ) {
-        editor.settle_draft(current, origin, result, |drafting, result| {
-            drafting.change(|d| d.finish(at, result));
+        let at = at.clone();
+        editor.settle_draft(current, origin, result, move |drafting, result| {
+            drafting.change(|d| d.finish(&at, result));
         });
+    }
+
+    fn settle_created(editor: &mut Editor, gate: &desk_protocol::SessionGate) {
+        let origin = (gate.clone(), gate.connection_cycle());
+        let result = Ok(ORIGINAL.to_owned());
+        editor.settle_draft(Some(gate), origin, result, |drafting, result| {
+            drafting.creating = false;
+            drafting.open("r:2", &result.unwrap());
+        });
+    }
+
+    fn creating_on(gate: &desk_protocol::SessionGate) -> Editor {
+        Editor {
+            draft: Drafting {
+                opened: true,
+                creating: true,
+                ..Default::default()
+            },
+            style: Some(style_for("a")),
+            owner: Some(style_for("a")),
+            connected: Some((gate.clone(), gate.connection_cycle())),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn creation_requires_a_settled_style() {
+        let gate = desk_protocol::SessionGate::open();
+        let mut editor = creating_on(&gate);
+        editor.draft.creating = false;
+        editor.draft.request = filled("감사 인사");
+        assert!(editor.can_create());
+        let load = editor.begin();
+        assert!(!editor.can_create());
+        editor.complete(&load, None, false);
+        assert!(!editor.can_create());
+        let load = editor.begin();
+        editor.complete(&load, Some(style_for("a")), false);
+        assert!(editor.can_create());
+        assert_eq!(editor.draft.request.text(), "감사 인사");
+    }
+
+    #[test]
+    fn an_apply_reply_during_uncertain_authority_keeps_the_original() {
+        let gate = desk_protocol::SessionGate::open();
+        let uncertain: [fn(&mut Editor); 3] = [
+            |editor| editor.busy = true,
+            |editor| editor.failed = true,
+            |editor| editor.style = None,
+        ];
+        for make_uncertain in uncertain {
+            let (mut editor, at) = pending_on(&gate);
+            make_uncertain(&mut editor);
+            let origin = (gate.clone(), gate.connection_cycle());
+            settle(&mut editor, Some(&gate), origin, &at, Ok(STYLED.into()));
+            assert_eq!(editor.draft.body.text(), ORIGINAL);
+            assert_eq!(phase(&editor.draft), Phase::Closed);
+
+            let load = editor.begin();
+            editor.complete(&load, Some(style_for("a")), false);
+            assert_eq!(editor.draft.body.text(), ORIGINAL);
+            assert_eq!(phase(&editor.draft), Phase::Closed);
+        }
+    }
+
+    #[test]
+    fn a_created_draft_waits_for_the_same_owner_through_a_failed_refresh() {
+        let gate = desk_protocol::SessionGate::open();
+        for (next, kept) in [("a", true), ("b", false)] {
+            let mut editor = creating_on(&gate);
+            let load = editor.begin();
+            settle_created(&mut editor, &gate);
+            assert!(editor.draft.draft.is_none());
+            assert!(editor.draft.creating);
+            editor.complete(&load, None, false);
+            assert!(editor.failed);
+            assert!(editor.draft.draft.is_none());
+
+            let load = editor.begin();
+            editor.complete(&load, Some(style_for(next)), false);
+            assert_eq!(editor.draft.draft.is_some(), kept);
+            assert_eq!(editor.draft.body.text(), if kept { ORIGINAL } else { "" });
+            assert!(editor.draft.held.is_none());
+            assert!(!editor.draft.creating);
+        }
+    }
+
+    #[test]
+    fn a_created_draft_waits_for_the_requested_second_refresh() {
+        let gate = desk_protocol::SessionGate::open();
+        let mut editor = creating_on(&gate);
+        let load = editor.begin();
+        settle_created(&mut editor, &gate);
+        editor.examples_changed();
+        editor.complete(&load, Some(style_for("a")), false);
+        assert!(editor.draft.draft.is_none());
+        let load = editor.begin();
+        editor.complete(&load, Some(style_for("a")), false);
+        assert_eq!(editor.draft.body.text(), ORIGINAL);
+        assert_eq!(phase(&editor.draft), Phase::Ready);
+    }
+
+    #[test]
+    fn closing_the_form_discards_a_held_draft() {
+        let gate = desk_protocol::SessionGate::open();
+        let mut editor = creating_on(&gate);
+        let load = editor.begin();
+        settle_created(&mut editor, &gate);
+        editor.draft.reopen(false);
+        editor.complete(&load, Some(style_for("a")), false);
+        assert!(editor.draft.draft.is_none());
+        assert!(!editor.draft.opened);
+    }
+
+    #[test]
+    fn an_uncertain_or_resized_refresh_restores_only_an_untouched_result() {
+        for next in [None, Some(style_with("a", 1))] {
+            for edit in [None, Some("적용 뒤 고친 글")] {
+                let mut editor = Editor {
+                    draft: applied(),
+                    style: Some(style_for("a")),
+                    owner: Some(style_for("a")),
+                    ..Default::default()
+                };
+                if let Some(text) = edit {
+                    editor.draft.body = filled(text);
+                }
+                let load = editor.begin();
+                editor.complete(&load, next.clone(), false);
+                assert_eq!(editor.draft.body.text(), edit.unwrap_or(ORIGINAL));
+                assert_eq!(phase(&editor.draft), Phase::Closed);
+
+                let load = editor.begin();
+                editor.complete(&load, Some(style_with("a", 1)), false);
+                assert_eq!(editor.draft.body.text(), edit.unwrap_or(ORIGINAL));
+                assert_eq!(phase(&editor.draft), Phase::Closed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_newline_immediately_ends_pending_work() {
+        let gate = desk_protocol::SessionGate::open();
+        let (mut editor, at) = pending_on(&gate);
+        let run = editor.draft.begin_run();
+        editor
+            .draft_buffer_mut(SettingsTextField::PersonalDraftBody)
+            .unwrap()
+            .insert_newline();
+        let edited = editor.draft.body.text().to_owned();
+        assert_ne!(edited, ORIGINAL);
+        editor.draft_edited();
+        assert!(run.load(Ordering::SeqCst));
+        assert_eq!(phase(&editor.draft), Phase::Closed);
+        editor.draft.change(|d| d.finish(&at, Ok(STYLED.into())));
+        assert_eq!(editor.draft.body.text(), edited);
     }
 
     #[test]
@@ -898,10 +1079,12 @@ mod tests {
     fn saved_examples_keep_the_draft_but_invalidate_its_result() {
         let mut editor = Editor {
             draft: applied(),
+            style: Some(style_for("a")),
+            owner: Some(style_for("a")),
             ..Default::default()
         };
         let load = editor.begin();
-        editor.complete(&load, None, false);
+        editor.complete(&load, Some(style_for("a")), false);
         assert_eq!(editor.draft.body.text(), STYLED);
         let save = editor.begin();
         editor.complete(&save, None, true);

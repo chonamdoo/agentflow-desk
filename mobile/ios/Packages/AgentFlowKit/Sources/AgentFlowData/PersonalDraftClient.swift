@@ -1,6 +1,7 @@
 import AgentFlowAGUI
 import AgentFlowDomain
 import Foundation
+import os
 
 package struct PersonalDraftSource: Sendable, Equatable {
     let id: UUID
@@ -42,10 +43,39 @@ package enum PersonalDraftFailure: Error, Equatable {
     }
 }
 
+package final class PersonalSendPermit: Sendable {
+    private enum State { case waiting, sent, withdrawn }
+
+    private let state = OSAllocatedUnfairLock(initialState: State.waiting)
+
+    package init() {}
+
+    package func claim() throws {
+        let claimed = state.withLock { current in
+            guard current == .waiting else { return false }
+            current = .sent
+            return true
+        }
+        guard claimed else { throw CancellationError() }
+    }
+
+    package func withdraw() -> Bool {
+        state.withLock { current in
+            guard current != .sent else { return false }
+            current = .withdrawn
+            return true
+        }
+    }
+}
+
 package protocol PersonalDraftAccess: Sendable {
     func replyStyle(_ action: ReplyStyleAction) async throws -> ReplyStyleSettings
-    func createPersonalDraft(_ settings: ReplyStyleSettings, key: String, input: String) async throws -> PersonalDraftSource
-    func applyPersonalStyle(_ settings: ReplyStyleSettings, to draft: PersonalDraftSource) async throws -> StyledPersonalDraft
+    func createPersonalDraft(
+        _ settings: ReplyStyleSettings, key: String, input: String, permit: PersonalSendPermit
+    ) async throws -> PersonalDraftSource
+    func applyPersonalStyle(
+        _ settings: ReplyStyleSettings, to draft: PersonalDraftSource, permit: PersonalSendPermit
+    ) async throws -> StyledPersonalDraft
     func personalExamples(_ settings: ReplyStyleSettings) async throws -> [String]
 }
 
@@ -57,7 +87,7 @@ extension WorkspaceClient: PersonalDraftAccess {
     }
 
     package func createPersonalDraft(
-        _ settings: ReplyStyleSettings, key: String, input: String
+        _ settings: ReplyStyleSettings, key: String, input: String, permit: PersonalSendPermit
     ) async throws -> PersonalDraftSource {
         guard settings.canRequestDraft(input) else { throw PersonalDraftFailure.rejected }
         struct Created: Decodable, Sendable {
@@ -68,7 +98,7 @@ extension WorkspaceClient: PersonalDraftAccess {
             try await verifyDraftOwner(settings.identity, session)
             let reply: Created = try await postDraft(
                 settings.identity, session, path: "/api/personal-assist/drafts",
-                body: ["clientRequestId": key, "input": input]
+                body: ["clientRequestId": key, "input": input], permit: permit
             )
             try await verifyDraftOwner(settings.identity, session)
             guard ReplyStyleContext.validPathId(reply.requestId),!Self.blank(reply.draft) else {
@@ -79,7 +109,7 @@ extension WorkspaceClient: PersonalDraftAccess {
     }
 
     package func applyPersonalStyle(
-        _ settings: ReplyStyleSettings, to draft: PersonalDraftSource
+        _ settings: ReplyStyleSettings, to draft: PersonalDraftSource, permit: PersonalSendPermit
     ) async throws -> StyledPersonalDraft {
         guard settings.identity == draft.identity else { throw PersonalDraftFailure.denied }
         guard ReplyStyleContext.validPathId(draft.requestId) else { throw PersonalDraftFailure.invalidReply }
@@ -91,14 +121,18 @@ extension WorkspaceClient: PersonalDraftAccess {
             let before = try await draftExamples(draft.identity, session)
             try await verifyDraftOwner(draft.identity, session)
             let reply: Styled = try await postDraft(
-                draft.identity, session, path: "/api/personal-assist/drafts/\(draft.requestId)/apply-style", body: [:]
+                draft.identity, session, path: "/api/personal-assist/drafts/\(draft.requestId)/apply-style", body: [:],
+                permit: permit
             )
             let after = try await draftExamples(draft.identity, session)
+            guard after == before else {
+                try await rejectLostOwner(draft.identity, session)
+                throw PersonalDraftFailure.refused("style_changed")
+            }
             try await verifyDraftOwner(draft.identity, session)
             guard reply.requestId == draft.requestId, !Self.blank(reply.styledDraft), reply.styledDraft != draft.body else {
                 throw PersonalDraftFailure.invalidReply
             }
-            guard after == before else { throw PersonalDraftFailure.refused("style_changed") }
             return StyledPersonalDraft(body: reply.styledDraft, examples: before)
         }
     }
@@ -167,24 +201,30 @@ extension WorkspaceClient: PersonalDraftAccess {
     }
 
     private func postDraft<Response: Decodable & Sendable>(
-        _ identity: ReplyStyleContext, _ session: HostRequestContext, path: String, body: [String: String]
+        _ identity: ReplyStyleContext, _ session: HostRequestContext, path: String, body: [String: String],
+        permit: PersonalSendPermit
     ) async throws -> Response {
         try Task.checkCancellation()
+        try permit.claim()
         do {
             return try await api.post(
                 baseURL: session.profile.baseURL, path: path, body: body,
                 bearerToken: session.token, classifyPersonalDraft: true
             )
         } catch let failure as PersonalDraftFailure where failure != .denied {
-            do {
-                try await verifyDraftOwner(identity, session)
-            } catch {
-                let cause = Self.draftCause(error)
-                if cause is CancellationError || (cause as? PersonalDraftFailure) == PersonalDraftFailure.denied {
-                    throw cause
-                }
-            }
+            try await rejectLostOwner(identity, session)
             throw failure
+        }
+    }
+
+    private func rejectLostOwner(_ identity: ReplyStyleContext, _ session: HostRequestContext) async throws {
+        do {
+            try await verifyDraftOwner(identity, session)
+        } catch {
+            let cause = Self.draftCause(error)
+            if cause is CancellationError || (cause as? PersonalDraftFailure) == PersonalDraftFailure.denied {
+                throw cause
+            }
         }
     }
 }

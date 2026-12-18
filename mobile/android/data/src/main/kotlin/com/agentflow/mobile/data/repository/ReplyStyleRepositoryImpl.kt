@@ -36,8 +36,10 @@ internal fun styleFailure(status: Int, saving: Boolean): ReplyStyleResult = when
     else -> ReplyStyleResult.Retry
 }
 
+private val deniedDraftStatuses = setOf(401, 403, 503)
+
 internal fun personalDraftFailure(status: Int, body: String?): PersonalDraftOutcome<Nothing> {
-    if (status in setOf(401, 403, 503)) return PersonalDraftOutcome.Denied
+    if (status in deniedDraftStatuses) return PersonalDraftOutcome.Denied
     val code = runCatching {
         Json.parseToJsonElement(body.orEmpty()).jsonObject["error"]?.jsonObject?.get("code")?.jsonPrimitive?.contentOrNull
     }.getOrNull().orEmpty()
@@ -90,6 +92,10 @@ class ReplyStyleRepositoryImpl @Inject constructor(
             val response = request()
             ensureHost(host, binding)
             if (response.code() == 401) expiry.expire(host)
+            if (response.code() in deniedDraftStatuses) {
+                response.errorBody()?.close()
+                throw PersonalDraftFailure(PersonalDraftOutcome.Denied)
+            }
             if (!response.isSuccessful) {
                 throw PersonalDraftFailure(personalDraftFailure(response.code(), response.errorBody()?.string()))
             }
@@ -112,11 +118,29 @@ class ReplyStyleRepositoryImpl @Inject constructor(
             }
         }
 
+        private fun requireCurrent(isCurrent: () -> Boolean, refusal: String) {
+            if (!isCurrent()) throw PersonalDraftFailure(PersonalDraftOutcome.Refused(refusal))
+        }
+
         private suspend fun <T> post(request: suspend () -> Response<T>): T = try {
             call(request)
         } catch (failure: PersonalDraftFailure) {
             if (failure.outcome != PersonalDraftOutcome.Denied) denyChangedOwner()
             throw failure
+        }
+
+        private suspend fun examplesAfterApply(): List<String> {
+            try {
+                return examples()
+            } catch (failure: PersonalDraftFailure) {
+                if (failure.outcome == PersonalDraftOutcome.Denied) throw failure
+            } catch (_: IOException) {
+                ensureHost(host, binding)
+            } catch (_: SerializationException) {
+                ensureHost(host, binding)
+            }
+            denyChangedOwner()
+            throw PersonalDraftFailure(PersonalDraftOutcome.Unconfirmed)
         }
 
         private suspend fun examples(): List<String> {
@@ -145,8 +169,9 @@ class ReplyStyleRepositoryImpl @Inject constructor(
             isCurrent: () -> Boolean,
         ): PersonalDraftOutcome<PersonalDraftSource> = outcome {
             verifyOwner()
+            requireCurrent(isCurrent, "draft_cancelled")
             val reply = post {
-                if (!isCurrent()) throw PersonalDraftFailure(PersonalDraftOutcome.Refused("draft_cancelled"))
+                requireCurrent(isCurrent, "draft_cancelled")
                 api.createDraft(binding, CreatePersonalDraft(key, input))
             }
             verifyOwner()
@@ -163,16 +188,19 @@ class ReplyStyleRepositoryImpl @Inject constructor(
             if (draft.access != owner) throw PersonalDraftFailure(PersonalDraftOutcome.Denied)
             val before = examples()
             verifyOwner()
+            requireCurrent(isCurrent, "style_changed")
             val reply = post {
-                if (!isCurrent()) throw PersonalDraftFailure(PersonalDraftOutcome.Refused("style_changed"))
+                requireCurrent(isCurrent, "style_changed")
                 api.applyStyle(binding, draft.requestId, ApplyPersonalStyle())
             }
-            val after = examples()
+            if (examplesAfterApply() != before) {
+                denyChangedOwner()
+                throw PersonalDraftFailure(PersonalDraftOutcome.Refused("style_changed"))
+            }
             verifyOwner()
             if (reply.requestId != draft.requestId || reply.styledDraft.isBlank() || reply.styledDraft == draft.body) {
                 throw PersonalDraftFailure(PersonalDraftOutcome.InvalidReply)
             }
-            if (after != before) throw PersonalDraftFailure(PersonalDraftOutcome.Refused("style_changed"))
             StyledPersonalDraft(reply.styledDraft, before)
         }
 
@@ -225,12 +253,14 @@ class ReplyStyleRepositoryImpl @Inject constructor(
                 override suspend fun applyStyle(draft: PersonalDraftSource, isCurrent: () -> Boolean) =
                     drafts.apply(draft, isCurrent)
                 override suspend fun checkExamples() = drafts.check()
-                override suspend fun save(text: String) = access(host, binding, identity) { account ->
+                override suspend fun save(text: String, isCurrent: () -> Boolean) = access(host, binding, identity) { account ->
                     if (!canSave(text)) throw ReplyStyleFailure(ReplyStyleResult.Rejected)
+                    if (!isCurrent()) throw ReplyStyleFailure(ReplyStyleResult.Retry)
                     api.save(binding, SaveReplyStyleExample(account, text.trim()))
                         .verified(saving = true).example.accountId == account
                 }
-                override suspend fun revoke() = access(host, binding, identity) { account ->
+                override suspend fun revoke(isCurrent: () -> Boolean) = access(host, binding, identity) { account ->
+                    if (!isCurrent()) throw ReplyStyleFailure(ReplyStyleResult.Retry)
                     if (!api.revoke(binding, ReplyStyleAccount(account)).verified().revoked) throw IOException()
                     true
                 }

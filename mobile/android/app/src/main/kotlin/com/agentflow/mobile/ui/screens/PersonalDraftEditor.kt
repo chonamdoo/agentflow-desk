@@ -48,7 +48,7 @@ internal fun PersonalDraftSection(authority: PersonalAuthority, grant: PersonalG
                 Text("초안 만들기를 누르면 여기에 입력한 내용만 AI 모델에 보내요. 1000자까지 쓸 수 있어요. 답장은 발송하지 않아요.")
                 OutlinedTextField(
                     value = authority.input,
-                    onValueChange = { authority.type(it) },
+                    onValueChange = { authority.type(grant, it) },
                     label = { Text("답장에 담을 내용을 입력하세요") },
                     enabled = !authority.creating,
                     modifier = Modifier.fillMaxWidth(),
@@ -71,7 +71,7 @@ private fun DraftFields(authority: PersonalAuthority, grant: PersonalGrant, draf
     Text("이번만 적용을 누르면 저장한 예문과 이 초안을 AI 모델에 보내요. 답장은 발송하지 않아요. 초안을 직접 고치면 말투를 적용할 수 없어요.")
     OutlinedTextField(
         value = draft.body,
-        onValueChange = { authority.edit(draft.version, it) },
+        onValueChange = { authority.edit(grant, draft.version, it) },
         label = { Text("개인 답장 초안") },
         modifier = Modifier.fillMaxWidth(),
     )
@@ -82,7 +82,9 @@ private fun DraftFields(authority: PersonalAuthority, grant: PersonalGrant, draf
     )
     when (draft.phase) {
         PersonalDraftPhase.PENDING -> {
-            SecondaryActionButton("적용 취소", { authority.cancelApply() })
+            authority.pendingApply?.let { pending ->
+                SecondaryActionButton("적용 취소", { authority.cancelApply(pending) })
+            }
             DraftStatus("말투를 적용하고 있어요.")
         }
         PersonalDraftPhase.APPLIED -> {
