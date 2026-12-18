@@ -34,7 +34,7 @@ import {
   upsertLocalBotMessages,
 } from "@/components/bots/bot-chat-state";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
-import type { FindBotMessageResult } from "@/components/bots/bot-original-message";
+import type { FindBotMessage } from "@/components/bots/bot-original-message";
 import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
 import {
@@ -803,8 +803,17 @@ function ScopedBotsPage({
     }
   }, [commitTranscript]);
 
-  const handleFindBotMessage = useCallback(
-    async (messageId: string): Promise<FindBotMessageResult> => {
+  const olderLoadRef = useRef<Promise<void> | null>(null);
+  const loadOlderOnce = useCallback(async () => {
+    const transcript = botTranscriptsRef.current[effectiveSelectedBotIdRef.current ?? ""];
+    if (!transcript || !isLoadingOlderBotMessages(transcript)) {
+      olderLoadRef.current = handleLoadOlderMessages();
+    }
+    await olderLoadRef.current;
+  }, [handleLoadOlderMessages]);
+
+  const handleFindBotMessage = useCallback<FindBotMessage>(
+    async (messageId, signal) => {
       const botId = effectiveSelectedBotIdRef.current;
       if (!botId) return "failed";
       for (let page = 0; ; page += 1) {
@@ -812,9 +821,10 @@ function ScopedBotsPage({
         if (before.rows.some((row) => row.messageId === messageId)) return "found";
         if (!hasOlderBotMessages(before)) return "missing";
         if (page === FIND_MESSAGE_PAGES) return "unfinished";
-        await handleLoadOlderMessages();
+        await loadOlderOnce();
         const after = botTranscriptsRef.current[botId];
         if (
+          signal.aborted ||
           !mountedRef.current ||
           effectiveSelectedBotIdRef.current !== botId ||
           after?.olderCursor === before.olderCursor
@@ -823,7 +833,7 @@ function ScopedBotsPage({
         }
       }
     },
-    [handleLoadOlderMessages],
+    [loadOlderOnce],
   );
 
   const triggerRefresh = useCallback(() => {
@@ -2101,7 +2111,7 @@ function ScopedBotsPage({
                 : false
             }
             onLoadOlderMessages={() => {
-              void handleLoadOlderMessages();
+              void loadOlderOnce();
             }}
             onFindBotMessage={handleFindBotMessage}
             streamingChatMessage={

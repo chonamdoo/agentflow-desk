@@ -1,7 +1,12 @@
-import { type ReactNode, useRef, useState } from "react";
+import { type ReactNode, useCallback, useRef, useState } from "react";
 import { OriginalMessageContext } from "@/components/ui/decision-card";
 
 export type FindBotMessageResult = "found" | "missing" | "unfinished" | "failed";
+
+export type FindBotMessage = (
+  messageId: string,
+  signal: AbortSignal,
+) => Promise<FindBotMessageResult>;
 
 const NOTICES: Record<Exclude<FindBotMessageResult, "found">, string> = {
   missing: "원래 메시지가 이 대화에 없습니다. 삭제됐거나 다른 대화의 메시지일 수 있습니다.",
@@ -11,7 +16,9 @@ const NOTICES: Record<Exclude<FindBotMessageResult, "found">, string> = {
 
 const HIGHLIGHT_MS = 2400;
 
-function showMessage(messageId: string): void {
+function showMessage(marker: HTMLElement | null): void {
+  const messageId = marker?.dataset.messageId;
+  if (!messageId) return;
   const row = document.querySelector<HTMLElement>(
     `[data-testid="${CSS.escape(`bot-chat-msg-${messageId}`)}"]`,
   );
@@ -32,10 +39,11 @@ export function BotDecisionCards({
   onFind,
   children,
 }: {
-  readonly onFind: ((messageId: string) => Promise<FindBotMessageResult>) | undefined;
+  readonly onFind: FindBotMessage | undefined;
   readonly children: ReactNode;
 }) {
-  const searching = useRef(false);
+  const search = useRef<AbortController | null>(null);
+  const cancelOnUnmount = useCallback(() => () => search.current?.abort(), []);
   const [pending, setPending] = useState(false);
   const [outcome, setOutcome] = useState<{
     readonly id: number;
@@ -44,27 +52,27 @@ export function BotDecisionCards({
   } | null>(null);
 
   const open = async (messageId: string) => {
-    if (!onFind || searching.current) return;
-    searching.current = true;
+    if (!onFind || search.current) return;
+    const current = new AbortController();
+    search.current = current;
     setPending(true);
-    const result = await onFind(messageId);
-    searching.current = false;
+    const result = await onFind(messageId, current.signal).catch(() => "failed" as const);
+    if (current.signal.aborted) return;
+    search.current = null;
     setPending(false);
     setOutcome((prev) => ({ id: (prev?.id ?? 0) + 1, messageId, result }));
   };
 
   return (
     <OriginalMessageContext value={onFind ? { open, pending } : null}>
-      <div data-testid="bot-genui-mount" className="flex flex-col gap-2.5 pt-1">
+      <div
+        ref={cancelOnUnmount}
+        data-testid="bot-genui-mount"
+        className="flex flex-col gap-2.5 pt-1"
+      >
         {children}
         {outcome?.result === "found" ? (
-          <span
-            key={outcome.id}
-            hidden
-            ref={(node) => {
-              if (node) showMessage(outcome.messageId);
-            }}
-          />
+          <span key={outcome.id} hidden data-message-id={outcome.messageId} ref={showMessage} />
         ) : null}
         <p role="status" data-testid="bot-original-message-notice" className="t-2xs text-fg3">
           {pending
