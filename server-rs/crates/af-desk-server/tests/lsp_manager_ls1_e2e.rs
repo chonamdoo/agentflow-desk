@@ -1748,7 +1748,7 @@ process.stdin.on("data", (chunk) => {
 });
 "#;
 
-fn collect_relative_paths(root: &Path, current: &Path, out: &mut Vec<String>) {
+fn collect_tree_digest(root: &Path, current: &Path, out: &mut Vec<(String, Option<String>)>) {
     let mut entries: Vec<_> = fs::read_dir(current)
         .expect("read dir")
         .map(|entry| entry.expect("dir entry"))
@@ -1761,17 +1761,21 @@ fn collect_relative_paths(root: &Path, current: &Path, out: &mut Vec<String>) {
             .expect("strip prefix")
             .to_string_lossy()
             .into_owned();
-        out.push(rel);
         if path.is_dir() {
-            collect_relative_paths(root, &path, out);
+            out.push((rel, None));
+            collect_tree_digest(root, &path, out);
+        } else {
+            let bytes = fs::read(&path).expect("read snapshot file");
+            let hash = format!("{:x}", Sha256::digest(&bytes));
+            out.push((rel, Some(hash)));
         }
     }
 }
 
-fn snapshot_tree(root: &Path) -> Vec<String> {
-    let mut paths = Vec::new();
-    collect_relative_paths(root, root, &mut paths);
-    paths
+fn snapshot_tree(root: &Path) -> Vec<(String, Option<String>)> {
+    let mut entries = Vec::new();
+    collect_tree_digest(root, root, &mut entries);
+    entries
 }
 
 struct SwiftLspTestServer {
@@ -1992,4 +1996,18 @@ async fn swift_lsp_queries_isolate_scratch_path_and_leave_zero_files_in_worktree
         .mode()
         & 0o777;
     assert_eq!(mode, 0o700);
+    let cache_dir = scratch_path.parent().expect("cache dir").to_path_buf();
+
+    let (shut_status, shut_body) = server
+        .owner(
+            Method::POST,
+            "/api/lsp/shutdown",
+            Some(json!({ "language": "swift", "worktreeRoot": worktree_str })),
+        )
+        .await;
+    assert_eq!(shut_status, StatusCode::OK, "shutdown: {shut_body}");
+    assert_eq!(shut_body["stopped"], true);
+    assert!(!scratch_path.exists(), "scratch dir must be reclaimed");
+    assert!(!cache_dir.exists(), "isolated cache dir must be reclaimed");
+    assert_eq!(before, snapshot_tree(&worktree));
 }

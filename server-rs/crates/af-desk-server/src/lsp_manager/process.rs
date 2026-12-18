@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -8,6 +8,7 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use uuid::Uuid;
 
 use super::LspError;
 use super::path_guard::CanonicalWorktreeRoot;
@@ -245,6 +246,7 @@ impl LspChildProcess {
         language_tag: &str,
     ) -> Result<(Self, ChildStdin, ChildStdout), LspError> {
         let cache_dir = prepare_isolated_cache_dir(data_dir, language_tag, worktree_root.path())?;
+        let mut cache_cleanup = CacheDirCleanupGuard::new(cache_dir.clone());
         let tmp_dir = cache_dir.join("tmp");
         create_private_dir(&tmp_dir).map_err(|_| {
             LspError::new(
@@ -312,6 +314,7 @@ impl LspChildProcess {
                 "Language server stdout pipe unavailable",
             )
         })?;
+        cache_cleanup.disarm();
 
         Ok((
             Self {
@@ -350,13 +353,46 @@ impl LspChildProcess {
             let _ = self.child.kill().await;
             let _ = tokio::time::timeout(REAP_GRACE_TIMEOUT, self.child.wait()).await;
         }
+        reclaim_isolated_cache_dir(self.cache_dir).await;
     }
 
     pub async fn force_reap(mut self) {
         reap_child_process_group(self.pgid, REAP_GRACE_TIMEOUT).await;
         let _ = self.child.kill().await;
         let _ = tokio::time::timeout(REAP_GRACE_TIMEOUT, self.child.wait()).await;
+        reclaim_isolated_cache_dir(self.cache_dir).await;
     }
+}
+
+struct CacheDirCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl CacheDirCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for CacheDirCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+async fn reclaim_isolated_cache_dir(cache_dir: PathBuf) {
+    let _ = tokio::task::spawn_blocking(move || match fs::remove_dir_all(&cache_dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {}
+    })
+    .await;
 }
 
 fn prepare_isolated_cache_dir(
@@ -373,7 +409,24 @@ fn prepare_isolated_cache_dir(
     for b in &digest[..8] {
         key.push_str(&format!("{b:02x}"));
     }
-    let root = data_dir.join("lsp-cache");
+    let needs_canonical = !data_dir.is_absolute()
+        || data_dir
+            .components()
+            .any(|component| matches!(component, Component::ParentDir));
+    let resolved_data_dir = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else {
+        env::current_dir()
+            .map(|cwd| cwd.join(data_dir))
+            .map_err(|_| {
+                LspError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "lsp_cache_dir_failed",
+                    "Could not resolve absolute LSP cache directory",
+                )
+            })?
+    };
+    let root = resolved_data_dir.join("lsp-cache");
     create_private_dir(&root).map_err(|_| {
         LspError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -381,7 +434,19 @@ fn prepare_isolated_cache_dir(
             "Could not create root LSP cache directory",
         )
     })?;
-    let isolated = root.join(format!("{language_tag}-{key}"));
+    let root = if needs_canonical {
+        fs::canonicalize(&root).map_err(|_| {
+            LspError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lsp_cache_dir_failed",
+                "Could not canonicalize root LSP cache directory",
+            )
+        })?
+    } else {
+        root
+    };
+    let nonce = Uuid::new_v4().simple().to_string();
+    let isolated = root.join(format!("{language_tag}-{key}-{}", &nonce[..16]));
     create_private_dir(&isolated).map_err(|_| {
         LspError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -415,7 +480,6 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
-    use uuid::Uuid;
 
     struct ScopedTempDir {
         root: PathBuf,
@@ -472,13 +536,7 @@ mod tests {
             .await
             .expect("read stdout");
         let cache_dir = child.cache_dir().to_path_buf();
-        child.wait_or_reap().await;
-
-        let args: Vec<&str> = output.lines().collect();
         let expected_scratch = cache_dir.join("scratch");
-        assert_eq!(args.len(), 2, "unexpected swift args: {args:?}");
-        assert_eq!(args[0], "--scratch-path");
-        assert_eq!(Path::new(args[1]), expected_scratch.as_path());
         assert!(expected_scratch.is_dir());
         assert!(!expected_scratch.starts_with(root.path()));
         let mode = fs::metadata(&expected_scratch)
@@ -487,12 +545,88 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700);
+
+        child.wait_or_reap().await;
+
+        let args: Vec<&str> = output.lines().collect();
+        assert_eq!(args.len(), 2, "unexpected swift args: {args:?}");
+        assert_eq!(args[0], "--scratch-path");
+        assert_eq!(Path::new(args[1]), expected_scratch.as_path());
+        assert!(!expected_scratch.exists());
+        assert!(!cache_dir.exists());
         assert!(
             fs::read_dir(root.path())
                 .expect("read worktree")
                 .next()
                 .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn swift_spawn_resolves_relative_data_dir_and_reclaims_unique_cache_dir_on_force_reap() {
+        let tmp = ScopedTempDir::new("swift-relative-reclaim");
+        let data_dir = tmp.root.join("data");
+        let worktree = tmp.root.join("swift-pkg");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        fs::create_dir_all(&worktree).expect("mkdir worktree");
+        let canonical_data = fs::canonicalize(&data_dir).expect("canonical data");
+        let cwd = env::current_dir().expect("cwd");
+        let mut relative_data = PathBuf::new();
+        for component in cwd.components() {
+            if matches!(component, Component::Normal(_)) {
+                relative_data.push("..");
+            }
+        }
+        for component in canonical_data.components() {
+            if let Component::Normal(part) = component {
+                relative_data.push(part);
+            }
+        }
+        assert!(!relative_data.is_absolute());
+
+        let root =
+            CanonicalWorktreeRoot::parse(&worktree.display().to_string()).expect("canonical root");
+        let script = write_arg_echo_script(&tmp.root);
+
+        let (child_a, stdin_a, mut stdout_a) =
+            LspChildProcess::spawn(&script, &[], &root, &relative_data, "swift")
+                .expect("spawn first swift");
+        drop(stdin_a);
+        let mut out_a = String::new();
+        stdout_a.read_to_string(&mut out_a).await.expect("read a");
+        let cache_a = child_a.cache_dir().to_path_buf();
+        let scratch_a = cache_a.join("scratch");
+
+        let (child_b, stdin_b, mut stdout_b) =
+            LspChildProcess::spawn(&script, &[], &root, &relative_data, "swift")
+                .expect("spawn second swift");
+        drop(stdin_b);
+        let mut out_b = String::new();
+        stdout_b.read_to_string(&mut out_b).await.expect("read b");
+        let cache_b = child_b.cache_dir().to_path_buf();
+        let scratch_b = cache_b.join("scratch");
+
+        let args_a: Vec<&str> = out_a.lines().collect();
+        assert_eq!(args_a.len(), 2);
+        assert_eq!(args_a[0], "--scratch-path");
+        assert!(Path::new(args_a[1]).is_absolute());
+        assert_eq!(Path::new(args_a[1]), scratch_a.as_path());
+        assert!(scratch_a.starts_with(canonical_data.join("lsp-cache")));
+        assert!(!scratch_a.starts_with(root.path()));
+        assert_ne!(cache_a, cache_b);
+        assert!(scratch_a.is_dir());
+        assert!(scratch_b.is_dir());
+
+        child_a.force_reap().await;
+        assert!(!cache_a.exists());
+        assert!(!scratch_a.exists());
+        assert!(cache_b.is_dir());
+        assert!(scratch_b.is_dir());
+
+        child_b.force_reap().await;
+        assert!(!cache_b.exists());
+        assert!(!scratch_b.exists());
     }
 
     #[cfg(unix)]
