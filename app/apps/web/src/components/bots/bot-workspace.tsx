@@ -4650,6 +4650,7 @@ export function BotWorkspace({
                     <ComposerContext
                       key={activeBot.botId}
                       usageSessionId={`bot:${activeBot.botId}`}
+                      conversationId={activeBotConversationId ?? `conv-${activeBot.botId}`}
                       refreshKey={lastFinishedAnswerId ?? ""}
                     />
                   )}

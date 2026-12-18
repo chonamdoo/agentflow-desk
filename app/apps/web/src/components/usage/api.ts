@@ -20,7 +20,7 @@ import { mockUsageApi } from "./mock-data";
 export interface UsageApi {
   report(q: UsageQuery): Promise<UsageReport>;
   breakdown(q: UsageBreakdownQuery): Promise<UsageBreakdownResponse>;
-  session(sessionId: string): Promise<SessionUsage>;
+  session(sessionId: string, conversationId?: string | null): Promise<SessionUsage>;
   project(projectId: string): Promise<ProjectSpend>;
   limits(): Promise<RateLimitsResponse>;
   budgets(): Promise<BudgetsResponse>;
@@ -86,14 +86,17 @@ export function createHttpUsageApi(origin: string): UsageApi {
       http.get(`/usage/breakdown?${breakdownQueryString(q)}`, (v) =>
         UsageBreakdownResponse.parse(v),
       ),
-    session: (id) =>
-      http.get(`/usage/sessions/${enc(id).replaceAll("%3A", ":")}`, (v) => {
+    session: (id, conversationId) => {
+      const conv = conversationId?.trim();
+      const suffix = conv ? `?conversationId=${enc(conv)}` : "";
+      return http.get(`/usage/sessions/${enc(id).replaceAll("%3A", ":")}${suffix}`, (v) => {
         const usage = SessionUsage.parse(
           isRecord(v) && v.contextUsage === null ? { ...v, contextUsage: undefined } : v,
         );
         if (usage.sessionId !== id) throw new Error("session_usage_id_mismatch");
         return usage;
-      }),
+      });
+    },
     project: (id) => http.get(`/usage/projects/${enc(id)}`, (v) => ProjectSpend.parse(v)),
     limits: () =>
       http.get("/usage/limits", (v) => RateLimitsResponse.parse(normalizeRateLimitsResponse(v))),
@@ -119,7 +122,10 @@ export const usageKeys = {
   all: ["usage"] as const,
   report: (q: UsageQuery) => ["usage", "report", q] as const,
   breakdown: (q: UsageBreakdownQuery) => ["usage", "breakdown", q] as const,
-  session: (id: string) => ["usage", "session", id] as const,
+  session: (id: string, conversationId?: string | null) => {
+    const conv = conversationId?.trim();
+    return conv ? (["usage", "session", id, conv] as const) : (["usage", "session", id] as const);
+  },
   project: (id: string) => ["usage", "project", id] as const,
   limits: providerUsageLimitsKey,
   budgets: ["usage", "budgets"] as const,
@@ -150,12 +156,12 @@ export function useUsageBreakdown(q: UsageBreakdownQuery | null) {
 
 type SessionUsageReading = SessionUsage & { contextStale?: true };
 
-export function useSessionUsage(sessionId: string | undefined) {
+export function useSessionUsage(sessionId: string | undefined, conversationId?: string | null) {
   const api = useUsageApi();
   return useQuery<SessionUsageReading>({
-    queryKey: usageKeys.session(sessionId ?? ""),
+    queryKey: usageKeys.session(sessionId ?? "", conversationId),
     queryFn: async ({ client, queryKey }) => {
-      const current = await api.session(sessionId ?? "");
+      const current = await api.session(sessionId ?? "", conversationId);
       if (current.sessionId !== sessionId) throw new Error("session_usage_id_mismatch");
       if (current.contextUsage != null) return current;
       const previous = client.getQueryData<SessionUsage>(queryKey);

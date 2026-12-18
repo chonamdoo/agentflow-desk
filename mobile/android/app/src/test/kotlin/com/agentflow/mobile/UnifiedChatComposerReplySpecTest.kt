@@ -290,7 +290,12 @@ class UnifiedChatComposerReplySpecTest {
     @Test
     fun contextSheetShowsModelAndCompactionOwnerAndMarksMissingValuesUnknown() {
         var session by mutableStateOf("bot:provider")
-        val owners = mapOf("bot:provider" to "provider", "bot:session" to "session", "bot:user" to "user")
+        val owners = mapOf(
+            "bot:provider" to "provider",
+            "bot:session" to "session",
+            "bot:user" to "user",
+            "bot:desk" to "desk",
+        )
         val source = ComposerUsageSource("host", "local", 1L) { id ->
             val usage = ComposerUsage(50000, 150000, 200000, 25.0)
             Result.success(owners[id]?.let { usage.copy(model = "model-a", compactionOwner = it) } ?: usage)
@@ -304,6 +309,7 @@ class UnifiedChatComposerReplySpecTest {
             "bot:provider" to "제공자 기본 정책",
             "bot:session" to "이 세션",
             "bot:user" to "전역 사용자 설정",
+            "bot:desk" to "Desk 직접 관리",
         )
         for ((id, label) in labels) {
             session = id

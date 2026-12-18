@@ -8,7 +8,11 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { usageKeys, useSessionUsage } from "./api";
 import { money, percent, tokens, totalTokens } from "./format";
 
-export function useLiveSessionUsage(sessionId: string, refreshKey?: string) {
+export function useLiveSessionUsage(
+  sessionId: string,
+  refreshKey?: string,
+  conversationId?: string | null,
+) {
   const queryClient = useQueryClient();
   const live = useTranscriptsStore((s) => s.byId[sessionId]?.usage);
   const marker = `${live?.inputTokens ?? ""}:${live?.outputTokens ?? ""}:${live?.costUsd ?? ""}:${live?.contextTokens ?? ""}:${live?.contextWindow ?? ""}:${refreshKey ?? ""}`;
@@ -16,9 +20,11 @@ export function useLiveSessionUsage(sessionId: string, refreshKey?: string) {
   useEffect(() => {
     if (prevMarkerRef.current === marker) return;
     prevMarkerRef.current = marker;
-    void queryClient.invalidateQueries({ queryKey: usageKeys.session(sessionId) });
-  }, [marker, queryClient, sessionId]);
-  return useSessionUsage(sessionId);
+    void queryClient.invalidateQueries({
+      queryKey: usageKeys.session(sessionId, conversationId),
+    });
+  }, [conversationId, marker, queryClient, sessionId]);
+  return useSessionUsage(sessionId, conversationId);
 }
 
 const NOT_PRICED = "Not priced";

@@ -22,11 +22,15 @@ use crate::models::{
     UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
 };
 use crate::settings::{
-    normalize_provider_id, parse_session_auto_compact_override,
-    read_global_auto_compact_threshold_percent, read_usage_settings_json,
-    resolve_effective_compaction_threshold, resolve_known_model_context_window,
+    DefaultProviderKind, normalize_provider_id, parse_session_auto_compact_override,
+    read_global_auto_compact_threshold_percent, read_settings_json, read_usage_settings_json,
+    resolve_default_provider_for_kind, resolve_effective_compaction_threshold,
+    resolve_known_model_context_window,
 };
-use crate::write_sessions::read_session_compaction_counts_on_conn;
+use crate::write_sessions::{
+    bot_conv_compact_counts_key, read_compaction_counts_by_key_on_conn,
+    read_session_compaction_counts_on_conn,
+};
 
 pub const DEFAULT_USAGE_PRICES_AS_OF: &str = "2026-11-26";
 const SNAPSHOT_ARCHIVED_DAYS: i64 = 7;
@@ -2504,8 +2508,20 @@ impl DeskDb {
         to: Option<&str>,
         tz_offset_minutes: i32,
     ) -> Result<UsageSessionSummary, DbError> {
+        self.usage_session_in_range_for_conversation(session_id, None, from, to, tz_offset_minutes)
+    }
+
+    pub fn usage_session_in_range_for_conversation(
+        &self,
+        session_id: &str,
+        conversation_id: Option<&str>,
+        from: Option<&str>,
+        to: Option<&str>,
+        tz_offset_minutes: i32,
+    ) -> Result<UsageSessionSummary, DbError> {
         let range =
             resolve_usage_date_range(from.unwrap_or(""), to.unwrap_or(""), tz_offset_minutes)?;
+        let conv_filter = conversation_id.map(str::trim).filter(|s| !s.is_empty());
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
             struct SessionUsageRow {
@@ -2522,6 +2538,40 @@ impl DeskDb {
                 cw1h: i64,
                 last_ctx: i64,
                 tokens_observed: bool,
+                thread_id: String,
+            }
+            let bot_context = session_id
+                .strip_prefix("bot:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw_bot_id| {
+                    let bot_row = crate::read_bots::get_bot_on_conn(conn, raw_bot_id).ok();
+                    let canonical_bot_id = bot_row
+                        .as_ref()
+                        .and_then(|v| v["botId"].as_str())
+                        .unwrap_or(raw_bot_id)
+                        .to_string();
+                    (canonical_bot_id, bot_row)
+                });
+            if let (Some((canonical_bot_id, _)), Some(cid)) = (bot_context.as_ref(), conv_filter) {
+                let owner_bot: Option<String> = conn
+                    .query_row(
+                        "SELECT bot_id FROM bot_conversations WHERE conversation_id = ?1 LIMIT 1",
+                        [cid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                if let Some(owner_id) = owner_bot
+                    && owner_id != *canonical_bot_id
+                {
+                    return Err(DbError::NotFound {
+                        code: "conversation_not_found",
+                        message: format!(
+                            "Conversation {cid} does not belong to bot {canonical_bot_id}"
+                        ),
+                    });
+                }
             }
             let mut totals = empty_totals();
             let mut latest_turn_context_tokens: Option<u64> = None;
@@ -2529,12 +2579,8 @@ impl DeskDb {
             let mut checked_latest_turn = false;
             let mut latest_turn_model: Option<String> = None;
             let mut latest_turn_provider: Option<String> = None;
-            let mut stmt = conn.prepare(
-                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1)
-                 FROM usage_ledger WHERE session_id = ?1
-                 ORDER BY updated_at DESC, ts DESC, rowid DESC",
-            )?;
-            let rows = stmt.query_map([session_id], |r| {
+            let mut latest_turn_thread_id: Option<String> = None;
+            let map_usage_row = |r: &Row<'_>| -> rusqlite::Result<SessionUsageRow> {
                 Ok(SessionUsageRow {
                     provider: r.get(0)?,
                     model: r.get(1)?,
@@ -2549,10 +2595,48 @@ impl DeskDb {
                     cw1h: r.get(10)?,
                     last_ctx: r.get(11)?,
                     tokens_observed: r.get::<_, i64>(12)? != 0,
+                    thread_id: r.get(13)?,
                 })
-            })?;
-            for row in rows {
-                let row = row?;
+            };
+            let collected_rows: Vec<SessionUsageRow> = match (bot_context.as_ref(), conv_filter) {
+                (Some((canonical_bot_id, _)), Some(cid)) => {
+                    let canonical_sid = format!("bot:{canonical_bot_id}");
+                    let legacy_conv_sid = format!("bot:{canonical_bot_id}:{cid}");
+                    let mut stmt = conn.prepare(
+                        "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, '')
+                         FROM usage_ledger
+                         WHERE ((session_id = ?1 OR session_id = ?2) AND thread_id = ?3)
+                            OR session_id = ?4
+                         ORDER BY updated_at DESC, ts DESC, rowid DESC",
+                    )?;
+                    stmt.query_map(
+                        params![canonical_sid, session_id, cid, legacy_conv_sid],
+                        map_usage_row,
+                    )?
+                    .collect::<Result<Vec<_>, _>>()?
+                }
+                (Some((canonical_bot_id, _)), None) => {
+                    let canonical_sid = format!("bot:{canonical_bot_id}");
+                    let mut stmt = conn.prepare(
+                        "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, '')
+                         FROM usage_ledger
+                         WHERE session_id = ?1 OR session_id = ?2
+                         ORDER BY updated_at DESC, ts DESC, rowid DESC",
+                    )?;
+                    stmt.query_map(params![canonical_sid, session_id], map_usage_row)?
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+                (None, _) => {
+                    let mut stmt = conn.prepare(
+                        "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, '')
+                         FROM usage_ledger WHERE session_id = ?1
+                         ORDER BY updated_at DESC, ts DESC, rowid DESC",
+                    )?;
+                    stmt.query_map([session_id], map_usage_row)?
+                        .collect::<Result<Vec<_>, _>>()?
+                }
+            };
+            for row in collected_rows {
                 if range.has_bounds() {
                     let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
                         continue;
@@ -2563,6 +2647,12 @@ impl DeskDb {
                 }
                 if latest_turn_context_tokens.is_none() && row.tokens_observed && row.last_ctx > 0 {
                     latest_turn_context_tokens = Some(row.last_ctx as u64);
+                }
+                if latest_turn_thread_id.is_none() {
+                    let trimmed_thread = row.thread_id.trim();
+                    if !trimmed_thread.is_empty() {
+                        latest_turn_thread_id = Some(trimmed_thread.to_string());
+                    }
                 }
                 let inp = uncached_ledger_input(&row.provider, row.inp, row.cw);
                 if latest_turn_provider.is_none() {
@@ -2616,77 +2706,230 @@ impl DeskDb {
             }
             let turns = totals.turns;
             finalize_summary(&mut totals, usize::from(turns > 0));
-            let session_meta: Option<(String, Option<String>, String, Option<String>)> = conn
-                .query_row(
-                    "SELECT provider, model, role, start_meta FROM sessions WHERE id = ?1 LIMIT 1",
-                    [session_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()?;
-            let (eff_provider, session_model, eff_role, start_meta) = session_meta
-                .unwrap_or_else(|| {
+            let context_usage = if let Some((canonical_bot_id, bot_row)) = bot_context {
+                let pref = crate::read_bots::bot_provider_preference_on_conn(conn, &canonical_bot_id)
+                    .ok()
+                    .flatten();
+                let pref_provider = pref
+                    .as_ref()
+                    .and_then(|p| p.harness.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| normalize_provider_id(&s.to_ascii_lowercase()).to_string())
+                    .or_else(|| {
+                        let aid = pref.as_ref()?.account_id.as_deref()?.trim();
+                        if aid.is_empty() {
+                            return None;
+                        }
+                        let kind: Option<String> = conn
+                            .query_row(
+                                "SELECT provider_kind FROM provider_accounts WHERE id = ?1 LIMIT 1",
+                                [aid],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .unwrap_or(None);
+                        kind.map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
+                    });
+                let eff_provider = pref_provider
+                    .or(latest_turn_provider)
+                    .or_else(|| {
+                        self.data_dir().map(|dir| {
+                            let settings = read_settings_json(dir);
+                            resolve_default_provider_for_kind(DefaultProviderKind::Bot, &settings)
+                        })
+                    })
+                    .unwrap_or_default();
+                let eff_model = latest_turn_model;
+                let context_window_tokens =
+                    resolve_known_model_context_window(&eff_provider, eff_model.as_deref());
+                let remaining_tokens = match (context_window_tokens, latest_turn_used_tokens) {
+                    (Some(window), Some(used)) => Some((window - used).max(0)),
+                    _ => None,
+                };
+                let used_percent = match (context_window_tokens, latest_turn_used_tokens) {
+                    (Some(window), Some(used)) if window > 0 => {
+                        Some((((used as f64) / (window as f64)) * 100.0 * 100.0).round() / 100.0)
+                    }
+                    _ => None,
+                };
+                let scoped_conv_id = match conv_filter {
+                    Some(cid) => cid.to_string(),
+                    None => {
+                        let latest_conv: Option<String> = conn
+                            .query_row(
+                                "SELECT conversation_id FROM bot_conversations
+                                 WHERE bot_id = ?1 AND archived_at IS NULL
+                                 ORDER BY updated_at DESC, rowid DESC
+                                 LIMIT 1",
+                                [&canonical_bot_id],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .unwrap_or(None);
+                        latest_conv
+                            .or(latest_turn_thread_id)
+                            .unwrap_or_else(|| format!("conv-{canonical_bot_id}"))
+                    }
+                };
+                let is_deep_drill = bot_row
+                    .as_ref()
+                    .and_then(|v| v["executionMode"].as_str())
+                    .is_some_and(|m| m.eq_ignore_ascii_case("rewrite_and_execute"));
+                let uses_threshold =
+                    af_protocol::usage::provider_supports_isolated_bot_resume(&eff_provider)
+                        && !is_deep_drill;
+                let (source, threshold_percent, threshold_tokens, would_trigger) = if uses_threshold
+                {
+                    let eff_window = context_window_tokens
+                        .filter(|&w| w > 0)
+                        .unwrap_or(af_protocol::usage::DEFAULT_BOT_CONTEXT_WINDOW_TOKENS);
+                    let limit =
+                        af_protocol::usage::bot_compaction_token_threshold_for_window(eff_window);
+                    let triggered = latest_turn_used_tokens.map(|used| used >= limit);
                     (
-                        latest_turn_provider.unwrap_or_default(),
-                        None,
-                        "worker".to_string(),
-                        None,
+                        "desk_bot_threshold",
+                        Some(af_protocol::usage::BOT_COMPACTION_THRESHOLD_PERCENT),
+                        Some(limit),
+                        triggered,
                     )
-                });
-            let eff_model = session_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-                .map(ToString::to_string)
-                .or(latest_turn_model);
-            let context_window_tokens =
-                resolve_known_model_context_window(&eff_provider, eff_model.as_deref());
-            let remaining_tokens = match (context_window_tokens, latest_turn_used_tokens) {
-                (Some(window), Some(used)) => Some((window - used).max(0)),
-                _ => None,
-            };
-            let used_percent = match (context_window_tokens, latest_turn_used_tokens) {
-                (Some(window), Some(used)) if window > 0 => {
-                    Some((((used as f64) / (window as f64)) * 100.0 * 100.0).round() / 100.0)
-                }
-                _ => None,
-            };
-            let session_override = parse_session_auto_compact_override(start_meta.as_deref());
-            let global_pct = read_global_auto_compact_threshold_percent(self.data_dir());
-            let resolved = resolve_effective_compaction_threshold(
-                &eff_role,
-                context_window_tokens,
-                session_override,
-                global_pct,
-            );
-            let would_trigger = match (resolved.threshold_tokens, latest_turn_used_tokens) {
-                (Some(limit), Some(used)) if limit > 0 => Some(used >= limit),
-                _ => None,
-            };
-            let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
-            let context_usage = SessionContextUsageSummary {
-                model: eff_model,
-                usage_status: if latest_turn_used_tokens.is_some() {
-                    "observed".to_string()
                 } else {
-                    "unknown".to_string()
-                },
-                used_tokens: latest_turn_used_tokens,
-                remaining_tokens,
-                context_window_tokens,
-                used_percent,
-                compaction: SessionCompactionPolicySummary {
-                    owner: resolved.owner.to_string(),
-                    source: resolved.source.to_string(),
-                    inherited_from: resolved.inherited_from.map(ToString::to_string),
-                    threshold_percent: resolved.threshold_percent,
-                    threshold_tokens: resolved.threshold_tokens,
-                    would_trigger,
-                    auto_compact_count: counts.auto_compact_count,
-                    manual_compact_count: counts.manual_compact_count,
-                    total_compact_count: counts
-                        .auto_compact_count
-                        .saturating_add(counts.manual_compact_count),
-                },
+                    ("desk_bot_window", None, None, None)
+                };
+                let counts_key = bot_conv_compact_counts_key(&canonical_bot_id, &scoped_conv_id);
+                let counts = read_compaction_counts_by_key_on_conn(conn, &counts_key)
+                    .unwrap_or_default();
+                let checkpoint_through_seq: Option<i64> = conn
+                    .query_row(
+                        "SELECT through_seq FROM prompt_checkpoint WHERE kind = 'conversation' AND scope_id = ?1 LIMIT 1",
+                        [&scoped_conv_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                let has_unrecorded_history = counts.has_unrecorded_history
+                    || (counts.desk_compact_count == 0
+                        && checkpoint_through_seq.unwrap_or(0) > 0);
+                let total_compact_count = counts
+                    .auto_compact_count
+                    .saturating_add(counts.manual_compact_count);
+                let count_status = if !has_unrecorded_history {
+                    "exact"
+                } else if total_compact_count == 0 {
+                    "unknown"
+                } else {
+                    "partial"
+                };
+                SessionContextUsageSummary {
+                    model: eff_model,
+                    usage_status: if latest_turn_used_tokens.is_some() {
+                        "observed".to_string()
+                    } else {
+                        "unknown".to_string()
+                    },
+                    used_tokens: latest_turn_used_tokens,
+                    remaining_tokens,
+                    context_window_tokens,
+                    used_percent,
+                    compaction: SessionCompactionPolicySummary {
+                        owner: "desk".to_string(),
+                        source: source.to_string(),
+                        inherited_from: None,
+                        threshold_percent,
+                        threshold_tokens,
+                        would_trigger,
+                        recent_messages_window: Some(
+                            af_protocol::usage::BOT_COMPACTION_RECENT_MESSAGES as u32,
+                        ),
+                        scope: Some("conversation".to_string()),
+                        conversation_id: Some(scoped_conv_id),
+                        auto_compact_count: counts.auto_compact_count,
+                        manual_compact_count: counts.manual_compact_count,
+                        total_compact_count,
+                        desk_compact_count: counts.desk_compact_count,
+                        provider_compact_count: counts.provider_compact_count,
+                        count_status: Some(count_status.to_string()),
+                    },
+                }
+            } else {
+                let session_meta: Option<(String, Option<String>, String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT provider, model, role, start_meta FROM sessions WHERE id = ?1 LIMIT 1",
+                        [session_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                let (eff_provider, session_model, eff_role, start_meta) = session_meta
+                    .unwrap_or_else(|| {
+                        (
+                            latest_turn_provider.unwrap_or_default(),
+                            None,
+                            "worker".to_string(),
+                            None,
+                        )
+                    });
+                let eff_model = session_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                    .map(ToString::to_string)
+                    .or(latest_turn_model);
+                let context_window_tokens =
+                    resolve_known_model_context_window(&eff_provider, eff_model.as_deref());
+                let remaining_tokens = match (context_window_tokens, latest_turn_used_tokens) {
+                    (Some(window), Some(used)) => Some((window - used).max(0)),
+                    _ => None,
+                };
+                let used_percent = match (context_window_tokens, latest_turn_used_tokens) {
+                    (Some(window), Some(used)) if window > 0 => {
+                        Some((((used as f64) / (window as f64)) * 100.0 * 100.0).round() / 100.0)
+                    }
+                    _ => None,
+                };
+                let session_override = parse_session_auto_compact_override(start_meta.as_deref());
+                let global_pct = read_global_auto_compact_threshold_percent(self.data_dir());
+                let resolved = resolve_effective_compaction_threshold(
+                    &eff_role,
+                    context_window_tokens,
+                    session_override,
+                    global_pct,
+                );
+                let would_trigger = match (resolved.threshold_tokens, latest_turn_used_tokens) {
+                    (Some(limit), Some(used)) if limit > 0 => Some(used >= limit),
+                    _ => None,
+                };
+                let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
+                SessionContextUsageSummary {
+                    model: eff_model,
+                    usage_status: if latest_turn_used_tokens.is_some() {
+                        "observed".to_string()
+                    } else {
+                        "unknown".to_string()
+                    },
+                    used_tokens: latest_turn_used_tokens,
+                    remaining_tokens,
+                    context_window_tokens,
+                    used_percent,
+                    compaction: SessionCompactionPolicySummary {
+                        owner: resolved.owner.to_string(),
+                        source: resolved.source.to_string(),
+                        inherited_from: resolved.inherited_from.map(ToString::to_string),
+                        threshold_percent: resolved.threshold_percent,
+                        threshold_tokens: resolved.threshold_tokens,
+                        would_trigger,
+                        recent_messages_window: None,
+                        scope: Some("session".to_string()),
+                        conversation_id: None,
+                        auto_compact_count: counts.auto_compact_count,
+                        manual_compact_count: counts.manual_compact_count,
+                        total_compact_count: counts
+                            .auto_compact_count
+                            .saturating_add(counts.manual_compact_count),
+                        desk_compact_count: counts.desk_compact_count,
+                        provider_compact_count: counts.provider_compact_count,
+                        count_status: Some("exact".to_string()),
+                    },
+                }
             };
             Ok(UsageSessionSummary {
                 session_id: session_id.to_string(),

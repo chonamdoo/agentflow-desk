@@ -131,7 +131,7 @@ export type UsageDataStatus = z.infer<typeof UsageDataStatus>;
 export const ContextUsageStatus = z.enum(["unknown", "observed"]);
 export type ContextUsageStatus = z.infer<typeof ContextUsageStatus>;
 
-export const CompactionOwner = z.enum(["session", "user", "provider"]);
+export const CompactionOwner = z.enum(["session", "user", "provider", "desk"]);
 export type CompactionOwner = z.infer<typeof CompactionOwner>;
 
 export const CompactionSource = z.enum([
@@ -139,11 +139,19 @@ export const CompactionSource = z.enum([
   "session_provider_delegation",
   "user_setting",
   "provider_default",
+  "desk_bot_window",
+  "desk_bot_threshold",
 ]);
 export type CompactionSource = z.infer<typeof CompactionSource>;
 
 export const CompactionInheritedFrom = z.enum(["global", "provider"]);
 export type CompactionInheritedFrom = z.infer<typeof CompactionInheritedFrom>;
+
+export const CompactionScope = z.enum(["session", "conversation"]);
+export type CompactionScope = z.infer<typeof CompactionScope>;
+
+export const CompactionCountStatus = z.enum(["exact", "partial", "unknown"]);
+export type CompactionCountStatus = z.infer<typeof CompactionCountStatus>;
 
 export const UsageTotals = z.object({
   ...TokenCounts.shape,
@@ -295,9 +303,15 @@ export const SessionCompactionPolicy = z.object({
   thresholdPercent: z.int().min(1).max(100).nullable(),
   thresholdTokens: z.int().nonnegative().nullable(),
   wouldTrigger: z.boolean().nullable(),
+  recentMessagesWindow: z.int().positive().nullable().optional(),
+  scope: CompactionScope.nullable().optional(),
+  conversationId: z.string().min(1).nullable().optional(),
   autoCompactCount: z.int().nonnegative(),
   manualCompactCount: z.int().nonnegative(),
   totalCompactCount: z.int().nonnegative(),
+  deskCompactCount: z.int().nonnegative().optional(),
+  providerCompactCount: z.int().nonnegative().optional(),
+  countStatus: CompactionCountStatus.nullable().optional(),
 });
 export type SessionCompactionPolicy = z.infer<typeof SessionCompactionPolicy>;
 

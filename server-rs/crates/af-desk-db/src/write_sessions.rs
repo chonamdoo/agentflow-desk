@@ -20,6 +20,8 @@ use crate::worktree_claims::{
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
 use crate::write_usage::UsageInitiatorKind;
 
+const MAX_RECORDED_PROVIDER_TURN_IDS: usize = 256;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCompactionCounts {
@@ -27,6 +29,16 @@ pub struct SessionCompactionCounts {
     pub auto_compact_count: u64,
     #[serde(default)]
     pub manual_compact_count: u64,
+    #[serde(default)]
+    pub desk_compact_count: u64,
+    #[serde(default)]
+    pub provider_compact_count: u64,
+    #[serde(default)]
+    pub has_unrecorded_history: bool,
+    #[serde(default)]
+    pub last_through_seq: Option<i64>,
+    #[serde(default)]
+    pub recorded_provider_turn_ids: Vec<String>,
     #[serde(default)]
     pub last_reason: Option<String>,
     #[serde(default)]
@@ -37,11 +49,42 @@ pub struct SessionCompactionCounts {
     pub last_context_tokens: Option<i64>,
 }
 
-pub(crate) fn read_session_compaction_counts_on_conn(
+pub(crate) fn bot_conv_compact_counts_key(bot_id: &str, conversation_id: &str) -> String {
+    format!(
+        "bot_conv_compact_counts:{}:{}",
+        bot_id.trim(),
+        conversation_id.trim()
+    )
+}
+
+pub(crate) fn bot_routine_compact_counts_key(bot_id: &str, conversation_id: &str) -> String {
+    format!(
+        "bot_routine_compact_counts:{}:{}",
+        bot_id.trim(),
+        conversation_id.trim()
+    )
+}
+
+pub(crate) fn canonical_bot_id_on_conn(conn: &Connection, bot_id: &str) -> Result<String, DbError> {
+    let trimmed = bot_id.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let found: Option<String> = conn
+        .query_row(
+            "SELECT bot_id FROM bots WHERE bot_id = ?1 OR slug = ?1 ORDER BY bot_id = ?1 DESC LIMIT 1",
+            [trimmed],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap_or(None);
+    Ok(found.unwrap_or_else(|| trimmed.to_string()))
+}
+
+pub(crate) fn read_compaction_counts_by_key_on_conn(
     conn: &Connection,
-    session_id: &str,
+    key: &str,
 ) -> Result<SessionCompactionCounts, DbError> {
-    let key = format!("session_compact_counts:{}", session_id.trim());
     let raw: Option<String> = conn
         .query_row(
             "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
@@ -52,6 +95,49 @@ pub(crate) fn read_session_compaction_counts_on_conn(
     Ok(raw
         .and_then(|s| serde_json::from_str::<SessionCompactionCounts>(&s).ok())
         .unwrap_or_default())
+}
+
+pub(crate) fn write_compaction_counts_by_key_on_conn(
+    tx: &Connection,
+    key: &str,
+    counts: &SessionCompactionCounts,
+    now_ms: i64,
+) -> Result<(), DbError> {
+    let encoded = serde_json::to_string(counts)?;
+    tx.execute(
+        "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![key, encoded, now_ms],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn read_session_compaction_counts_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<SessionCompactionCounts, DbError> {
+    let key = format!("session_compact_counts:{}", session_id.trim());
+    read_compaction_counts_by_key_on_conn(conn, &key)
+}
+
+fn push_recorded_provider_turn_id(counts: &mut SessionCompactionCounts, turn_id: &str) -> bool {
+    let trimmed = turn_id.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if counts
+        .recorded_provider_turn_ids
+        .iter()
+        .any(|existing| existing == trimmed)
+    {
+        return false;
+    }
+    counts.recorded_provider_turn_ids.push(trimmed.to_string());
+    if counts.recorded_provider_turn_ids.len() > MAX_RECORDED_PROVIDER_TURN_IDS {
+        let excess = counts.recorded_provider_turn_ids.len() - MAX_RECORDED_PROVIDER_TURN_IDS;
+        counts.recorded_provider_turn_ids.drain(0..excess);
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2375,24 +2461,96 @@ impl DeskDb {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let mut counts = read_session_compaction_counts_on_conn(tx, &sid)?;
+                let key = format!("session_compact_counts:{sid}");
+                let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
                 if is_manual {
                     counts.manual_compact_count = counts.manual_compact_count.saturating_add(1);
                 } else {
                     counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
+                    if owner_str.eq_ignore_ascii_case("provider") {
+                        counts.provider_compact_count =
+                            counts.provider_compact_count.saturating_add(1);
+                    } else {
+                        counts.desk_compact_count = counts.desk_compact_count.saturating_add(1);
+                    }
                 }
                 counts.last_reason = (!reason_str.is_empty()).then_some(reason_str.clone());
                 counts.last_threshold_owner = (!owner_str.is_empty()).then_some(owner_str.clone());
                 counts.last_threshold_tokens = threshold_tokens;
                 counts.last_context_tokens = context_tokens;
-                let key = format!("session_compact_counts:{sid}");
-                let encoded = serde_json::to_string(&counts)?;
-                tx.execute(
-                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                    params![key, encoded, now_ms],
-                )?;
+                write_compaction_counts_by_key_on_conn(tx, &key, &counts, now_ms)?;
                 Ok(counts)
+            })
+        })
+    }
+
+    pub fn record_bot_provider_compaction_event(
+        &self,
+        bot_id: &str,
+        conversation_id: &str,
+        turn_id: &str,
+        is_routine: bool,
+        reason: &str,
+        context_tokens: Option<i64>,
+    ) -> Result<(SessionCompactionCounts, bool), DbError> {
+        let raw_bot_id = bot_id.trim().to_string();
+        let conv_id = conversation_id.trim().to_string();
+        let tid = turn_id.trim().to_string();
+        let reason_str = reason.trim().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let canonical_bot = canonical_bot_id_on_conn(tx, &raw_bot_id)?;
+                let effective_conv = if conv_id.is_empty() {
+                    format!("conv-{canonical_bot}")
+                } else {
+                    conv_id.clone()
+                };
+                let key = if is_routine {
+                    bot_routine_compact_counts_key(&canonical_bot, &effective_conv)
+                } else {
+                    bot_conv_compact_counts_key(&canonical_bot, &effective_conv)
+                };
+                let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
+                if !push_recorded_provider_turn_id(&mut counts, &tid) {
+                    return Ok((counts, false));
+                }
+                counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
+                counts.provider_compact_count = counts.provider_compact_count.saturating_add(1);
+                counts.last_reason = (!reason_str.is_empty()).then_some(reason_str.clone());
+                counts.last_threshold_owner = Some("provider".to_string());
+                counts.last_context_tokens = context_tokens;
+                write_compaction_counts_by_key_on_conn(tx, &key, &counts, now_ms)?;
+                Ok((counts, true))
+            })
+        })
+    }
+
+    pub fn record_session_provider_compaction_event_dedup(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        reason: &str,
+        context_tokens: Option<i64>,
+    ) -> Result<(SessionCompactionCounts, bool), DbError> {
+        let sid = session_id.trim().to_string();
+        let tid = turn_id.trim().to_string();
+        let reason_str = reason.trim().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let key = format!("session_compact_counts:{sid}");
+                let mut counts = read_compaction_counts_by_key_on_conn(tx, &key)?;
+                if !push_recorded_provider_turn_id(&mut counts, &tid) {
+                    return Ok((counts, false));
+                }
+                counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
+                counts.provider_compact_count = counts.provider_compact_count.saturating_add(1);
+                counts.last_reason = (!reason_str.is_empty()).then_some(reason_str.clone());
+                counts.last_threshold_owner = Some("provider".to_string());
+                counts.last_context_tokens = context_tokens;
+                write_compaction_counts_by_key_on_conn(tx, &key, &counts, now_ms)?;
+                Ok((counts, true))
             })
         })
     }

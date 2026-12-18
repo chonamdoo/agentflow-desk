@@ -160,9 +160,20 @@ pub async fn handle(
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let conversation_id = q
+            .get("conversationId")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let sid = session_id.to_string();
         let res = run_db(ctx.db, move |db| {
-            db.usage_session_in_range(&sid, from.as_deref(), to.as_deref(), tz_offset)
+            db.usage_session_in_range_for_conversation(
+                &sid,
+                conversation_id.as_deref(),
+                from.as_deref(),
+                to.as_deref(),
+                tz_offset,
+            )
         })
         .await;
         return Some(match res {

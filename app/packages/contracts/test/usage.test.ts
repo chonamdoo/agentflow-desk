@@ -256,6 +256,58 @@ describe("usage contracts", () => {
     expect(parsedPositive.latestTurnContextTokens).toBe(150_000);
     expect(parsedPositive.contextUsage?.usedTokens).toBe(150_000);
     expect(parsedPositive.contextUsage?.compaction.wouldTrigger).toBe(true);
+
+    const botDeskWindowWire = {
+      ...observedPositiveWire,
+      sessionId: "bot:assistant-1",
+      contextUsage: {
+        ...observedPositiveWire.contextUsage,
+        compaction: {
+          owner: "desk",
+          source: "desk_bot_window",
+          inheritedFrom: null,
+          thresholdPercent: null,
+          thresholdTokens: null,
+          wouldTrigger: null,
+          recentMessagesWindow: 20,
+          scope: "conversation",
+          conversationId: "conv-assistant-1",
+          autoCompactCount: 3,
+          manualCompactCount: 0,
+          totalCompactCount: 3,
+          deskCompactCount: 2,
+          providerCompactCount: 1,
+          countStatus: "exact",
+        },
+      },
+    };
+    const parsedBotWindow = SessionUsage.parse(botDeskWindowWire);
+    expect(parsedBotWindow.contextUsage?.compaction.owner).toBe("desk");
+    expect(parsedBotWindow.contextUsage?.compaction.source).toBe("desk_bot_window");
+    expect(parsedBotWindow.contextUsage?.compaction.thresholdPercent).toBeNull();
+    expect(parsedBotWindow.contextUsage?.compaction.recentMessagesWindow).toBe(20);
+    expect(parsedBotWindow.contextUsage?.compaction.deskCompactCount).toBe(2);
+    expect(parsedBotWindow.contextUsage?.compaction.providerCompactCount).toBe(1);
+    expect(parsedBotWindow.contextUsage?.compaction.countStatus).toBe("exact");
+
+    const botDeskThresholdWire = {
+      ...botDeskWindowWire,
+      contextUsage: {
+        ...botDeskWindowWire.contextUsage,
+        compaction: {
+          ...botDeskWindowWire.contextUsage.compaction,
+          source: "desk_bot_threshold",
+          thresholdPercent: 75,
+          thresholdTokens: 150_000,
+          wouldTrigger: true,
+          countStatus: "partial",
+        },
+      },
+    };
+    const parsedBotThreshold = SessionUsage.parse(botDeskThresholdWire);
+    expect(parsedBotThreshold.contextUsage?.compaction.source).toBe("desk_bot_threshold");
+    expect(parsedBotThreshold.contextUsage?.compaction.thresholdPercent).toBe(75);
+    expect(parsedBotThreshold.contextUsage?.compaction.countStatus).toBe("partial");
   });
 
   it("rejects malformed or contradictory session usage wire payloads", () => {
