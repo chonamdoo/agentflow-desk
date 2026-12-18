@@ -54,6 +54,7 @@ struct ComposerActionRow<Reply: View, Primary: View>: View {
                     ComposerModelPicker(
                         repository: model.repository,
                         target: target,
+                        currentProvider: model.currentProvider,
                         currentModel: model.currentModel,
                         selection: model.selection,
                         compact: compact,

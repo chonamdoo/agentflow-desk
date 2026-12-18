@@ -4,13 +4,49 @@ import SwiftUI
 
 enum ComposerModelFormatters {
     static func chipTitle(selection: ComposerModel?, current: String?) -> String {
-        let values = [selection?.label, selection?.model, current]
+        if selection?.isDefaultReset == true {
+            return "기본 모델"
+        }
+        let normalizedCurrent: String? = {
+            guard let trimmed = current?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  !ComposerModel.isDefaultModelName(trimmed) else {
+                return nil
+            }
+            return trimmed
+        }()
+        let values = [selection?.label, selection?.model, normalizedCurrent]
         return values.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first { !$0.isEmpty } ?? "기본 모델"
     }
 
+    static func defaultOptionSubtitle(currentModel: String?) -> String {
+        guard let trimmed = currentModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              !ComposerModel.isDefaultModelName(trimmed) else {
+            return "호스트 기본 설정"
+        }
+        return "호스트 기본 설정 · \(trimmed)"
+    }
+
+    static func defaultOptionSelection(
+        target: ComposerModelTarget,
+        currentProvider: String?
+    ) -> ComposerModel? {
+        switch target {
+        case .session:
+            guard let provider = currentProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !provider.isEmpty else {
+                return nil
+            }
+            return ComposerModel.defaultReset(provider: provider)
+        case .bot:
+            return nil
+        }
+    }
+
     static func activeModelWithEfforts(selection: ComposerModel?, models: [ComposerModel]?) -> ComposerModel? {
-        guard let selection else { return nil }
+        guard let selection, !selection.isDefaultReset else { return nil }
         if let matched = models?.first(where: { ComposerModelFormatters.matchesModel(selection, $0) }) {
             let validEffort = selection.effort.flatMap { candidate in
                 matched.efforts.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame })
@@ -125,7 +161,7 @@ enum ComposerModelFormatters {
     }
 
     static func reconcileSelection(_ selection: ComposerModel?, catalog: [ComposerModel]) -> ComposerModel? {
-        guard let selection else { return nil }
+        guard let selection, !selection.isDefaultReset else { return nil }
         guard let matched = catalog.first(where: { matchesModel(selection, $0) }) else {
             return nil
         }
@@ -150,7 +186,7 @@ enum ComposerModelFormatters {
     }
 
     static func matchesModel(_ lhs: ComposerModel?, _ rhs: ComposerModel) -> Bool {
-        guard let lhs else { return false }
+        guard let lhs, !lhs.isDefaultReset else { return false }
         return lhs.accountId == rhs.accountId && lhs.model == rhs.model
     }
 }
@@ -240,6 +276,7 @@ struct ComposerModelControlLabel: View {
 struct ComposerModelPicker: View {
     let repository: any ComposerModelRepository
     let target: ComposerModelTarget
+    var currentProvider: String? = nil
     let currentModel: String?
     @Binding var selection: ComposerModel?
     var compact = false
@@ -268,7 +305,7 @@ struct ComposerModelPicker: View {
             .accessibilityHint(!showEffort && selection?.efforts.isEmpty == false ? "모델과 추론 강도를 선택합니다" : "모델을 선택합니다")
             .accessibilityIdentifier("composer-model-chip")
 
-            if showEffort, let activeSelection = selection, !activeSelection.efforts.isEmpty {
+            if showEffort, let activeSelection = selection, !activeSelection.isDefaultReset, !activeSelection.efforts.isEmpty {
                 let effortTitle = ComposerModelFormatters.effortLabelKo(activeSelection.effort)
                 Button {
                     effortPresented = true
@@ -289,6 +326,8 @@ struct ComposerModelPicker: View {
         }
         .sheet(isPresented: $presented) {
             ComposerModelSheet(
+                target: target,
+                currentProvider: currentProvider,
                 currentModel: currentModel,
                 selection: $selection,
                 models: models,
@@ -336,6 +375,8 @@ struct ComposerModelPicker: View {
 
 private struct ComposerModelSheet: View {
     @Environment(\.colorScheme) private var colorScheme
+    let target: ComposerModelTarget
+    let currentProvider: String?
     let currentModel: String?
     @Binding var selection: ComposerModel?
     let models: [ComposerModel]?
@@ -358,11 +399,14 @@ private struct ComposerModelSheet: View {
 
                     optionCard(
                         title: "기본 모델",
-                        subtitle: currentModel.map { "호스트 기본 설정 · \($0)" } ?? "호스트 기본 설정",
-                        isSelected: selection == nil,
+                        subtitle: ComposerModelFormatters.defaultOptionSubtitle(currentModel: currentModel),
+                        isSelected: selection == nil || selection?.isDefaultReset == true,
                         palette: palette
                     ) {
-                        selection = nil
+                        selection = ComposerModelFormatters.defaultOptionSelection(
+                            target: target,
+                            currentProvider: currentProvider
+                        )
                         onClose()
                     }
 

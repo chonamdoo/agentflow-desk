@@ -1486,6 +1486,7 @@ public struct PendingOrchestratorPrompt: Sendable, Equatable {
 public struct OrchestratorState: Sendable, Equatable {
     public var sessionId: String?
     public var sessionStatus: String?
+    public var currentProvider: String?
     public var currentModel: String?
     public var selectedModel: ComposerModel?
     public var selectedProjectId: String?
@@ -1524,6 +1525,7 @@ public struct OrchestratorState: Sendable, Equatable {
     public init(
         sessionId: String? = nil,
         sessionStatus: String? = nil,
+        currentProvider: String? = nil,
         currentModel: String? = nil,
         selectedModel: ComposerModel? = nil,
         selectedProjectId: String? = nil,
@@ -1560,6 +1562,7 @@ public struct OrchestratorState: Sendable, Equatable {
     ) {
         self.sessionId = sessionId
         self.sessionStatus = sessionStatus
+        self.currentProvider = currentProvider
         self.currentModel = currentModel
         self.selectedModel = selectedModel
         self.selectedProjectId = selectedProjectId
@@ -1717,6 +1720,7 @@ public struct OrchestratorReducer: MviReducer {
             next.errorMessage = nil
             next.sessionId = detail.session.id
             next.sessionStatus = detail.session.status
+            next.currentProvider = detail.session.provider
             next.currentModel = detail.session.model
 
             let persisted = detail.messages.map { message in
@@ -2132,6 +2136,10 @@ public struct OrchestratorReducer: MviReducer {
             next.activeSendIsChoice = false
             next.isSending = false
             next.errorMessage = nil
+            if next.selectedModel?.isDefaultReset == true {
+                next.selectedModel = nil
+                next.currentModel = ComposerModel.defaultModelId
+            }
             if let sessionId, !sessionId.isEmpty {
                 next.sessionId = sessionId
             }
@@ -3232,6 +3240,12 @@ public struct ProjectSessionReducer: MviReducer {
             }
             next.activeSendToken = nil
             next.isSending = false
+            if next.selectedModel?.isDefaultReset == true {
+                next.selectedModel = nil
+                if let currentSession = next.session {
+                    next.session = currentSession.withModel(ComposerModel.defaultModelId)
+                }
+            }
             next.isAwaitingReply = true
             next.awaitingReplyBaselineCount = next.messages.count
             next.awaitingReplyIdlePolls = 0

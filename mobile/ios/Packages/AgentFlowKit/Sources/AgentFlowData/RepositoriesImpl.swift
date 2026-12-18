@@ -1347,7 +1347,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
                 content: prompt,
                 conversationId: normalizedConversationId,
                 clientMessageId: UUID().uuidString,
-                modelSelection: model.map(ComposerSelectionDTO.init),
+                modelSelection: model.flatMap { $0.isDefaultReset ? nil : ComposerSelectionDTO($0) },
                 attachments: encodedAttachments,
                 deepDrill: deepDrill,
                 materialRef: materialRef
