@@ -229,7 +229,8 @@ pub async fn handle(
             ));
         }
         if let Some(ssh_attach) = ctx.ssh_attach {
-            ssh_attach.revoke_all_sessions();
+            ctx.state
+                .with_remote_access_lock(|| ssh_attach.revoke_all_sessions());
         }
         let _ = run_db(ctx.db, |db| db.revoke_all_qa_nodes()).await;
         return Some(json_response_opts(
@@ -4361,9 +4362,10 @@ async fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Fu
     let _ = run_db(ctx.db, move |db| db.revoke_qa_node_by_session_id(&sid_db)).await;
     let sid_push = did.to_string();
     let _ = run_db(ctx.db, move |db| db.delete_mobile_push_token(&sid_push)).await;
-    let attach_revoked = ctx
-        .ssh_attach
-        .is_some_and(|manager| manager.revoke_session(did));
+    let attach_revoked = ctx.ssh_attach.is_some_and(|manager| {
+        ctx.state
+            .with_remote_access_lock(|| manager.revoke_session(did))
+    });
     let revoked = mobile_revoked || attach_revoked;
     json_response_opts(
         StatusCode::OK,
@@ -4554,7 +4556,8 @@ async fn handle_sign_out(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     if let Some(session) = ctx.attach_session
         && let Some(manager) = ctx.ssh_attach
     {
-        manager.revoke_session(&session.session_id);
+        ctx.state
+            .with_remote_access_lock(|| manager.revoke_session(&session.session_id));
         if let Some(clear_cookie) = manager.format_clear_cookie()
             && let Ok(val) = HeaderValue::from_str(&clear_cookie)
         {
