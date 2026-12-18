@@ -45,8 +45,12 @@ public enum GenUiActivityMapper {
         }
     }
 
+    static func blockId(ofMessage messageId: String) -> String? {
+        A2UiIdentity(text: messageBlockId(messageId)).value
+    }
+
     static func namesABlock(_ messageId: String) -> Bool {
-        A2UiIdentity(text: messageBlockId(messageId)).value != nil
+        blockId(ofMessage: messageId) != nil
     }
 
     static func rejectedSurfaceContent(of content: [String: JsonValue], blockId: String) -> [String: JsonValue]? {
@@ -125,6 +129,16 @@ public enum GenUiActivityMapper {
                 return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
             }
             if isStoredChoice(content) { content = withoutSurface(content) }
+            if isFlatForm(content, blockId: blockId) {
+                guard let fields = agreedFields(in: content) else {
+                    var prose = content
+                    prose["fallback"] = [content["fallback"], content["title"]].compactMap { $0 }
+                        .first { string($0).map { !UnicodeWhiteSpace.trimmed($0).isEmpty } ?? false }
+                    let block = rejectedStoredBlock(id: blockId, code: "invalid_form_fields", content: prose, agentName: agentName)
+                    return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
+                }
+                content = withFields(fields, in: content)
+            }
             content["blockId"] = .string(blockId)
             content["status"] = .string("submitted")
             let item = AgUiActivityItem(id: "\(activityType):\(blockId)", activityType: activityType, content: content, timestamp: 0)
@@ -167,6 +181,39 @@ public enum GenUiActivityMapper {
         return containers.compactMap { $0 }.contains {
             $0["options"]?.arrayValue != nil || $0["items"]?.arrayValue != nil
         }
+    }
+
+    private static func isFlatForm(_ block: [String: JsonValue], blockId: String) -> Bool {
+        let kind = string(block["kind"])?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard kind == GenUiAllowedKind.form.rawValue else { return false }
+        if case .absent = A2UiSurfaceReader.read(block, blockId: blockId) { return true }
+        return false
+    }
+
+    static func hasReadableFields(_ block: [String: JsonValue], blockId: String) -> Bool {
+        !isFlatForm(block, blockId: blockId) || agreedFields(in: block) != nil
+    }
+
+    private static func agreedFields(in block: [String: JsonValue]) -> JsonValue? {
+        let nested = block["content"]?.objectValue
+        let containers = [block, block["payload"]?.objectValue, nested, nested?["payload"]?.objectValue]
+        let declared = containers.compactMap { $0?["fields"] }.filter { $0 != .null && $0 != .array([]) }
+        guard let first = declared.first, declared.allSatisfy({ $0 == first }), let fields = first.arrayValue else { return nil }
+        let isReadable = fields.allSatisfy {
+            string($0.objectValue?["id"]) != nil && string($0.objectValue?["label"]) != nil
+        }
+        return isReadable ? first : nil
+    }
+
+    private static func withFields(_ fields: JsonValue, in block: [String: JsonValue]) -> [String: JsonValue] {
+        var result = block
+        if var nested = block["content"]?.objectValue {
+            nested["fields"] = fields
+            result["content"] = .object(nested)
+        } else {
+            result["fields"] = fields
+        }
+        return result
     }
 
     static func withoutSurface(_ block: [String: JsonValue]) -> [String: JsonValue] {

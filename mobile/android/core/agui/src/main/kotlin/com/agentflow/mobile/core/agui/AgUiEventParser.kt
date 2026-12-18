@@ -20,20 +20,28 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
-class AgUiParseException(message: String) : IllegalArgumentException(message)
+open class AgUiParseException(message: String) : IllegalArgumentException(message)
+
+class AgUiAmbiguousGenUiException : AgUiParseException(UNTRUSTED_FRAME_MESSAGE)
+
+private const val UNTRUSTED_FRAME_MESSAGE = "Untrusted AG-UI genui frame"
 
 object AgUiEventParser {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun parse(rawJson: String, streamBotId: String? = null): AgUiEvent =
         when (val frame = A2UiRawJson.classifyFrame(rawJson)) {
-            GenUiFrame.Ordinary -> decode(parseRoot(rawJson)).also { if (isGenUiEvent(it)) throw untrustedFrame() }
-            GenUiFrame.Untrusted -> throw untrustedFrame()
+            GenUiFrame.Ordinary -> decode(parseRoot(rawJson)).also { if (isGenUiEvent(it)) throw AgUiAmbiguousGenUiException() }
+            GenUiFrame.Untrusted -> throw AgUiAmbiguousGenUiException()
             is GenUiFrame.Routed -> routedEvent(rawJson, frame, streamBotId)
         }
 
     private fun routedEvent(rawJson: String, frame: GenUiFrame.Routed, streamBotId: String?): AgUiEvent {
-        if (frame.botId != null && streamBotId != null && frame.botId != streamBotId) throw untrustedFrame()
+        if (frame.botId != null && streamBotId != null && frame.botId != streamBotId) {
+            throw AgUiParseException(UNTRUSTED_FRAME_MESSAGE)
+        }
+        val owner = frame.resolveOwner(streamBotId)
+        if (streamBotId != null && owner == A2UiRawJson.GenUiOwner.Unreadable) throw AgUiAmbiguousGenUiException()
         val botId = frame.botId ?: streamBotId
         val timestamp = frame.timestamp ?: System.currentTimeMillis()
         val event = when (frame.envelope) {
@@ -46,14 +54,12 @@ object AgUiEventParser {
             else -> AgUiEvent.GenUiRejected(
                 messageId = frame.messageId,
                 activityType = frame.activityType,
-                owner = frame.resolveOwner(streamBotId),
+                owner = owner,
                 isTrustedSnapshot = frame.isFullSnapshot && frame.envelope != GenUiEnvelope.MALFORMED,
                 timestamp = timestamp,
             )
         }
     }
-
-    private fun untrustedFrame() = AgUiParseException("Untrusted AG-UI genui frame")
 
     private fun parseRoot(rawJson: String): JsonObject =
         runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrElse {

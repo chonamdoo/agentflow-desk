@@ -196,4 +196,7 @@ class ObserveBotLiveRunUseCase @Inject constructor(
 ) {
     operator fun invoke(botId: String, runId: String? = null): Flow<AgUiStreamSignal> =
         botStreamRepository.observeBotStream(botId, runId)
+
+    operator fun invoke(thread: GenUiThread, runId: String?): Flow<AgUiStreamSignal> =
+        botStreamRepository.observeBotStream(thread, runId)
 }

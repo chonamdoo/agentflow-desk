@@ -1100,11 +1100,7 @@ fun AgentFlowAppShell(
                             req.involvesBot(key.botId) || (bot?.activeRunId != null && req.afRun == bot.activeRunId)
                         }.toImmutableList()
                     }
-                    val onSubmitForm = remember(botLiveViewModel, key.botId) {
-                        { block: com.agentflow.mobile.core.model.GenUiGateResult.Allowed, values: Map<String, String> ->
-                            botLiveViewModel.submitForm(key.botId, block, values)
-                        }
-                    }
+                    val onSubmitForm = rememberBotFormSubmit(botLiveViewModel, botLiveState, key.botId)
                     val onSendChatMessage = remember(botLiveViewModel, key.botId) {
                         { botLiveViewModel.sendChatMessage(key.botId) }
                     }

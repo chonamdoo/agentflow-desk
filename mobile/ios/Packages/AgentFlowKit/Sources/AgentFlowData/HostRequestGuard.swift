@@ -23,13 +23,17 @@ extension RemoteProfileStore {
         return HostRequestContext(profile: profile, token: token)
     }
 
-    func boundRequestContext(for host: RemoteHostProfile, requireWrite: Bool) async throws -> HostRequestContext {
+    func boundRequestContext(
+        for host: RemoteHostProfile, requireWrite: Bool, requireToken: Bool = true
+    ) async throws -> HostRequestContext {
         guard let current = await activeProfile(),
               current.id == host.id,
               current.baseURL == host.baseURL,
-              current.environmentId == host.environmentId,
-              let token = bearerToken(for: host.id),
-              !token.isEmpty else {
+              current.environmentId == host.environmentId else {
+            throw DomainError.noActiveProfile
+        }
+        let token = bearerToken(for: host.id)
+        guard !requireToken || token?.isEmpty == false else {
             throw DomainError.noActiveProfile
         }
         if requireWrite && (current.scope != .standard || host.scope != .standard) {

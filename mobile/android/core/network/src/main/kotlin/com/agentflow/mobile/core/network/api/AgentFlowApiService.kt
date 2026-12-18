@@ -381,9 +381,11 @@ interface AgentFlowApiService {
     @GET("/api/af/incidents")
     suspend fun getIncidents(): Response<IncidentsOverviewDto>
 
+    @Headers("Cache-Control: no-cache")
     @GET("/api/bots/{botId}/genui")
     suspend fun getBotGenUiBlocks(
         @Path("botId") botId: String,
+        @Tag binding: HostBinding? = null,
     ): Response<BotGenUiBlocksResponseDto>
 
     @POST("/api/bots/{botId}/genui/{blockId}/submit")
@@ -391,6 +393,7 @@ interface AgentFlowApiService {
         @Path("botId") botId: String,
         @Path("blockId") blockId: String,
         @Body request: GenUiSubmitRequestDto,
+        @Tag binding: HostBinding? = null,
     ): Response<GenUiSubmitResponseDto>
 
     @GET("/api/bots/{botId}/messages")

@@ -202,13 +202,16 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     let profileStore: RemoteProfileStore
     private let signer: any BiometricSigner
     private let assetGate: BoundedConcurrencyGate
+    private let genUiAuthority: GenUiSubmissionAuthority
 
     public init(
         apiClient: AgentFlowAPIClient,
         profileStore: RemoteProfileStore,
         signer: any BiometricSigner,
-        assetGate: BoundedConcurrencyGate = BoundedConcurrencyGate()
+        assetGate: BoundedConcurrencyGate = BoundedConcurrencyGate(),
+        genUiAuthority: GenUiSubmissionAuthority = GenUiSubmissionAuthority()
     ) {
+        self.genUiAuthority = genUiAuthority
         self.apiClient = apiClient
         self.profileStore = profileStore
         self.signer = signer
@@ -1643,16 +1646,39 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission {
-        let (profile, token) = try await activeContext()
+        try await submitGenUi(host: activeContext().profile, botId: botId, blockId: blockId, values: values)
+    }
+
+    public func submitGenUi(
+        host: RemoteHostProfile, botId: String, blockId: String, values: [String: String]
+    ) async throws -> GenUiSubmission {
+        let context = try await profileStore.boundRequestContext(for: host, requireWrite: true, requireToken: false)
+        return try await submitGenUi((context.profile, context.token), botId: botId, blockId: blockId, values: values)
+    }
+
+    private func submitGenUi(
+        _ context: (profile: RemoteHostProfile, token: String?), botId: String, blockId: String, values: [String: String]
+    ) async throws -> GenUiSubmission {
+        let (profile, token) = context
         let encodedBot = try encodedSegment(botId, field: "botId")
         let encodedBlock = try encodedSegment(blockId, field: "blockId")
-        let response: GenUiSubmitResponseDTO = try await apiClient.post(
-            baseURL: profile.baseURL,
-            path: "/api/bots/\(encodedBot)/genui/\(encodedBlock)/submit",
-            body: GenUiSubmitRequestDTO(values: values),
-            bearerToken: token
-        )
-        return GenUiSubmission(blockId: response.blockId, approvalId: response.approvalId, cardId: response.cardId)
+        let thread = GenUiThread(hostId: profile.id, botId: botId)
+        guard await genUiAuthority.beginSubmission(thread, blockId: blockId) else {
+            throw DomainError.invalidInput("카드 상태를 다시 확인하고 있어 아직 보낼 수 없습니다.")
+        }
+        do {
+            let response: GenUiSubmitResponseDTO = try await apiClient.post(
+                baseURL: profile.baseURL,
+                path: "/api/bots/\(encodedBot)/genui/\(encodedBlock)/submit",
+                body: GenUiSubmitRequestDTO(values: values),
+                bearerToken: token
+            )
+            await genUiAuthority.finishSubmission(thread, blockId: blockId, accepted: true)
+            return GenUiSubmission(blockId: response.blockId, approvalId: response.approvalId, cardId: response.cardId)
+        } catch {
+            await genUiAuthority.finishSubmission(thread, blockId: blockId, accepted: false)
+            throw error
+        }
     }
 
     private func mapTicketRefusalOutcome(
@@ -2233,12 +2259,21 @@ public extension Container {
         self { self.remoteProfileStore() }.singleton
     }
 
+    var genUiSubmissionAuthority: Factory<GenUiSubmissionAuthority> {
+        self { GenUiSubmissionAuthority(archive: GenUiHoldArchive()) }.singleton
+    }
+
+    var genUiCardClient: Factory<any GenUiCardClient> {
+        self { LiveGenUiCardClient(apiClient: self.apiClient(), profileStore: self.remoteProfileStore()) }.singleton
+    }
+
     var liveRepository: Factory<LiveAgentFlowRepository> {
         self {
             LiveAgentFlowRepository(
                 apiClient: self.apiClient(),
                 profileStore: self.remoteProfileStore(),
-                signer: self.biometricSigner()
+                signer: self.biometricSigner(),
+                genUiAuthority: self.genUiSubmissionAuthority()
             )
         }.singleton
     }

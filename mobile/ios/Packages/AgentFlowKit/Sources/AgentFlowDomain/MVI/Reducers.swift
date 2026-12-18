@@ -303,7 +303,6 @@ public struct BotsState: Sendable, Equatable {
     public var sentPromptCounts: [String: Int] = [:]
     public var botModels: [String: String] = [:]
     public var queuedRunIds: [String: String]
-    /// Form submissions (keyed by GenUI block id) the server accepted, with the approval id it created.
     public var acceptedSubmissions: [String: String]
     /// Form submissions the server refused or that failed in transit, with the reason.
     public var failedSubmissions: [String: String]
@@ -511,8 +510,9 @@ public enum BotsIntent: Sendable, Equatable {
     case promptAccepted(botId: String, result: BotChatSendResult)
     case promptFailed(botId: String, message: String, refusal: MaterialSendRefusalKind? = nil)
     case submitGenUi(botId: String, blockId: String, values: [String: String])
-    case genUiSubmitted(GenUiSubmission)
-    case genUiFailed(blockId: String, message: String)
+    case submitGenUiOnHost(host: RemoteHostProfile, botId: String, blockId: String, values: [String: String])
+    case genUiSubmitted(GenUiSubmission, key: String? = nil)
+    case genUiFailed(blockId: String, message: String, key: String? = nil)
     case loadResultChecklist(botId: String, blockId: String)
     case resultChecklistLoaded(BotResultChecklistSnapshot)
     case resultChecklistFailed(botId: String, blockId: String, message: String)
@@ -608,6 +608,7 @@ public enum BotsEffect: Sendable, Equatable {
         materialRef: MaterialRef
     )
     case submitGenUi(botId: String, blockId: String, values: [String: String])
+    case submitGenUiOnHost(host: RemoteHostProfile, botId: String, blockId: String, values: [String: String])
     case fetchResultChecklist(botId: String, blockId: String)
     case patchResultChecklistItem(
         botId: String,
@@ -876,14 +877,28 @@ public struct BotsReducer: MviReducer {
             next.failedSubmissions[blockId] = nil
             return ReduceResult(state: next, effects: [.submitGenUi(botId: botId, blockId: blockId, values: values)])
 
-        case .genUiSubmitted(let submission):
-            next.pendingSubmissions.remove(submission.blockId)
-            next.acceptedSubmissions[submission.blockId] = submission.approvalId
+        case .submitGenUiOnHost(let host, let botId, let blockId, let values):
+            let key = GenUiSubmission.storageKey(hostId: host.id, botId: botId, blockId: blockId)
+            guard !next.pendingSubmissions.contains(key), next.acceptedSubmissions[key] == nil else {
+                return ReduceResult(state: next)
+            }
+            next.pendingSubmissions.insert(key)
+            next.failedSubmissions[key] = nil
+            return ReduceResult(
+                state: next,
+                effects: [.submitGenUiOnHost(host: host, botId: botId, blockId: blockId, values: values)]
+            )
+
+        case .genUiSubmitted(let submission, let target):
+            let key = target ?? submission.blockId
+            next.pendingSubmissions.remove(key)
+            next.acceptedSubmissions[key] = submission.approvalId
             return ReduceResult(state: next, effects: [.fetchBots])
 
-        case .genUiFailed(let blockId, let message):
-            next.pendingSubmissions.remove(blockId)
-            next.failedSubmissions[blockId] = message
+        case .genUiFailed(let blockId, let message, let target):
+            let key = target ?? blockId
+            next.pendingSubmissions.remove(key)
+            next.failedSubmissions[key] = message
             return ReduceResult(state: next)
 
         case .loadResultChecklist(let botId, let blockId):

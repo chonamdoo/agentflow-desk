@@ -12,7 +12,9 @@ import kotlinx.collections.immutable.ImmutableSet
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ApprovalDispatchMetrics
 import com.agentflow.mobile.core.model.ApprovalOutcome
@@ -45,6 +47,8 @@ import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.domain.repository.PairingFailedException
 import com.agentflow.mobile.domain.repository.PairingFailureReason
+import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
+import com.agentflow.mobile.domain.usecase.GenUiHold
 
 data class Reduction<S, E>(
     val state: S,
@@ -379,6 +383,7 @@ data class BotLiveUiState(
     val bot: BotSummary? = null,
     val streamState: AgUiStreamState = AgUiStreamState(),
     val genUiBlocks: ImmutableList<GenUiGateResult> = persistentListOf(),
+    val genUiHold: GenUiHold = GenUiHold(),
     val isLiveAttached: Boolean = false,
     val conversationId: String? = null,
     val chatMessages: ImmutableList<BotChatMessage> = persistentListOf(),
@@ -415,6 +420,8 @@ sealed interface BotLiveUiIntent {
     @Immutable data class BotLoaded(val bot: BotSummary) : BotLiveUiIntent
     @Immutable data class StreamUpdated(val signal: AgUiStreamSignal) : BotLiveUiIntent
     @Immutable data class GenUiEvaluated(val results: List<GenUiGateResult>) : BotLiveUiIntent
+    @Immutable data class GenUiHoldChanged(val hold: GenUiHold) : BotLiveUiIntent
+    @Immutable data class GenUiRecovered(val blockIds: Set<String>) : BotLiveUiIntent
     @Immutable data object HistoryLoading : BotLiveUiIntent
     @Immutable data class HistoryLoaded(
         val conversationId: String?,
@@ -484,12 +491,15 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                     is AgUiStreamSignal.StreamError -> state.streamState.copy(
                         connectionStatus = if (signal.willRetry) AgUiConnectionStatus.RECONNECTING else AgUiConnectionStatus.FAILED,
                     )
+                    AgUiStreamSignal.GenUiAmbiguous -> state.streamState
                 }
                 Reduction(state.copy(streamState = stream, isLiveAttached = true))
             }
             is BotLiveUiIntent.GenUiEvaluated -> Reduction(
                 state.copy(genUiBlocks = intent.results.toImmutableList()),
             )
+            is BotLiveUiIntent.GenUiHoldChanged -> Reduction(state.copy(genUiHold = intent.hold))
+            is BotLiveUiIntent.GenUiRecovered -> reduceGenUiRecovered(state, intent.blockIds)
             BotLiveUiIntent.HistoryLoading -> Reduction(state.copy(isLoadingHistory = true, historyError = null))
             is BotLiveUiIntent.HistoryLoaded -> reduceHistoryLoaded(state, intent)
             is BotLiveUiIntent.HistoryFailed -> Reduction(
@@ -649,6 +659,26 @@ object BotLiveReducer : MviReducer<BotLiveUiState, BotLiveUiIntent, BotLiveUiEff
                 state.copy(isDeletingBot = false, detailError = intent.message),
             )
         }
+
+    private fun reduceGenUiRecovered(
+        state: BotLiveUiState,
+        blockIds: Set<String>,
+    ): Reduction<BotLiveUiState, BotLiveUiEffect> {
+        val activities = state.streamState.activities.filterNot { (messageId, activity) ->
+            A2UiRawJson.isGenUiActivity(activity.activityType) &&
+                GenUiActivityMapper.boundBlockId(messageId, activity) in blockIds
+        }
+        val cards = state.genUiBlocks.filterNot { card ->
+            val isFinished = card is GenUiGateResult.Allowed && !card.isOpen
+            !isFinished && GenUiActivityMapper.cardKey(card) in blockIds
+        }
+        return Reduction(
+            state.copy(
+                streamState = state.streamState.copy(activities = activities.toImmutableMap()),
+                genUiBlocks = cards.toImmutableList(),
+            ),
+        )
+    }
 
     private fun reduceHistoryLoaded(
         state: BotLiveUiState,

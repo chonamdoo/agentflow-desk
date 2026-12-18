@@ -35,6 +35,7 @@ import com.agentflow.mobile.data.repository.HostConnectionRepositoryImpl
 import com.agentflow.mobile.data.repository.HostModeRepositoryImpl
 import com.agentflow.mobile.data.repository.QaRepositoryImpl
 import com.agentflow.mobile.data.repository.RoomRepositoryImpl
+import com.agentflow.mobile.data.repository.SharedPrefsGenUiHoldArchive
 import com.agentflow.mobile.data.repository.SharedPrefsQaResumeStore
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import com.agentflow.mobile.domain.repository.AfActionRepository
@@ -66,6 +67,7 @@ import com.agentflow.mobile.domain.repository.RoomRepository
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import com.agentflow.mobile.domain.repository.SessionWorkItemsRepository
 import com.agentflow.mobile.domain.repository.UpdatesRepository
+import com.agentflow.mobile.domain.usecase.GenUiHoldArchive
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -151,6 +153,10 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindGenUiRepository(impl: GenUiRepositoryImpl): GenUiRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindGenUiHoldArchive(impl: SharedPrefsGenUiHoldArchive): GenUiHoldArchive
 
     @Binds
     @Singleton

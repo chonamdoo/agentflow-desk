@@ -177,9 +177,9 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun signOut(): Response<SignOutResponseDto> = unused()
     override suspend fun requestBiometricChallenge(request: BiometricChallengeRequestDto): Response<BiometricChallengeResponseDto> = unused()
     override suspend fun requestEstopReleaseChallenge(): Response<EstopReleaseChallengeResponseDto> = unused()
-    override suspend fun getBotGenUiBlocks(botId: String): Response<BotGenUiBlocksResponseDto> =
+    override suspend fun getBotGenUiBlocks(botId: String, binding: HostBinding?): Response<BotGenUiBlocksResponseDto> =
         Response.success(BotGenUiBlocksResponseDto())
-    override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto): Response<GenUiSubmitResponseDto> = unused()
+    override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto, binding: HostBinding?): Response<GenUiSubmitResponseDto> = unused()
     override suspend fun getBotChatModels(botId: String): Response<ChatModelsResponseDto> = unused()
     override suspend fun getSessionChatModels(sessionId: String): Response<ChatModelsResponseDto> = unused()
     override suspend fun getBotMessages(botId: String, conversationId: String?, afterSeq: Int?, limit: Int?): Response<BotChatMessagesResponseDto> = unused()

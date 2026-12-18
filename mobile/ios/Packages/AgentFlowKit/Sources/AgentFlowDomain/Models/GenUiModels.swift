@@ -156,6 +156,10 @@ public enum GenUiGateEvaluator {
             )
         }
 
+        if allowed == .form, block.fields.isEmpty {
+            return .fallbackToPlainText(reason: "form_without_fields", text: block.plainTextFallback)
+        }
+
         return .allowed(allowed)
     }
 }
@@ -170,6 +174,10 @@ public struct GenUiSubmission: Sendable, Equatable {
         self.blockId = blockId
         self.approvalId = approvalId
         self.cardId = cardId
+    }
+
+    public static func storageKey(hostId: String, botId: String, blockId: String) -> String {
+        [hostId, botId].map { "\($0.utf8.count):\($0)" }.joined() + blockId
     }
 }
 

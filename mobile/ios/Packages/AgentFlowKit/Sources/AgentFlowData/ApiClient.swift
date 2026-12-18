@@ -76,7 +76,8 @@ public final class AgentFlowAPIClient: Sendable {
         queryItems: [URLQueryItem] = [],
         bearerToken: String? = nil,
         accept: String,
-        classifyApprovalRead: Bool = false
+        classifyApprovalRead: Bool = false,
+        cachePolicy: URLRequest.CachePolicy? = nil
     ) async throws -> (data: Data, response: HTTPURLResponse) {
         var request = try buildRequest(
             baseURL: baseURL,
@@ -84,7 +85,8 @@ public final class AgentFlowAPIClient: Sendable {
             method: "GET",
             queryItems: queryItems,
             bearerToken: bearerToken,
-            bodyData: nil
+            bodyData: nil,
+            cachePolicy: cachePolicy
         )
         request.setValue(accept, forHTTPHeaderField: "Accept")
         return try await sendRaw(request, classifyApprovalRead: classifyApprovalRead)

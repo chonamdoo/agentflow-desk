@@ -16,6 +16,7 @@ public struct GenUiFrameView: View {
     private let block: GenUiBlock
     private let isSubmitted: Bool
     private let isSending: Bool
+    private let isHeld: Bool
     private let onSubmitForReview: ([String: String]) -> Void
     private let onSelectChoice: ((String) -> Void)?
     private let checklistCheckedOverrides: [String: Bool]?
@@ -34,6 +35,7 @@ public struct GenUiFrameView: View {
         block: GenUiBlock,
         isSubmitted: Bool = false,
         isSending: Bool = false,
+        isHeld: Bool = false,
         checklistCheckedOverrides: [String: Bool]? = nil,
         checklistBusy: Bool = false,
         checklistSupported: Bool = false,
@@ -53,21 +55,45 @@ public struct GenUiFrameView: View {
         self.block = block
         self.isSubmitted = isSubmitted
         self.isSending = isSending
+        self.isHeld = isHeld
         self.onSubmitForReview = onSubmitForReview
         self._fieldValues = State(initialValue: Dictionary(uniqueKeysWithValues: block.fields.map { ($0.id, $0.value) }))
         self._selectedOptionIds = State(initialValue: Set(block.options.filter(\.selected).map(\.id)))
     }
 
+    static func values(_ current: [String: String], from old: [GenUiField], to new: [GenUiField]) -> [String: String] {
+        let defaults = Dictionary(old.map { ($0.id, $0.value) }, uniquingKeysWith: { first, _ in first })
+        return Dictionary(new.map { field in
+            guard let before = defaults[field.id], let draft = current[field.id], draft != before else {
+                return (field.id, field.value)
+            }
+            return (field.id, draft)
+        }, uniquingKeysWith: { first, _ in first })
+    }
+
+    static func selection(_ current: Set<String>, from old: [GenUiOption], to new: [GenUiOption]) -> Set<String> {
+        let kept = Set(new.filter { current.contains($0.id) && old.contains($0) }.map(\.id))
+        return kept.isEmpty ? Set(new.filter(\.selected).map(\.id)) : kept
+    }
+
     public var body: some View {
-        switch GenUiGateEvaluator.evaluate(block) {
-        case .fallbackToPlainText(_, let plainText):
-            BotProseCard(
-                agentName: block.agentName,
-                text: plainText,
-                fallbackNotice: "허용되지 않는 구성이라 일반 텍스트로 표시합니다."
-            )
-        case .allowed(let kind):
-            allowedFrame(kind: kind)
+        Group {
+            switch GenUiGateEvaluator.evaluate(block) {
+            case .fallbackToPlainText(_, let plainText):
+                BotProseCard(
+                    agentName: block.agentName,
+                    text: plainText,
+                    fallbackNotice: "허용되지 않는 구성이라 일반 텍스트로 표시합니다."
+                )
+            case .allowed(let kind):
+                allowedFrame(kind: kind)
+            }
+        }
+        .onChange(of: block.fields) { old, new in
+            fieldValues = Self.values(fieldValues, from: old, to: new)
+        }
+        .onChange(of: block.options) { old, new in
+            selectedOptionIds = Self.selection(selectedOptionIds, from: old, to: new)
         }
     }
 
@@ -128,7 +154,7 @@ public struct GenUiFrameView: View {
                         onSubmitForReview(fieldValues)
                     }
                     .font(AgentFlowFont.ui.weight(.bold))
-                    .disabled(isSubmitted || isSending)
+                    .disabled(isSubmitted || isSending || isHeld)
                 }
             }
         }
@@ -219,6 +245,7 @@ public struct GenUiFrameView: View {
             isSheetPresented = false
             onSubmitForReview(fieldValues)
         }
+        .disabled(isHeld)
     }
 
     private func fieldList(palette: AgentFlowPalette) -> some View {
@@ -349,7 +376,7 @@ public struct GenUiFrameView: View {
                             onSelectChoice(chosen.id)
                         }
                     }
-                    .disabled(Self.isChoiceConfirmDisabled(isSubmitted: isSubmitted, isSending: isSending, hasSelection: !selectedOptionIds.isEmpty))
+                    .disabled(isHeld || Self.isChoiceConfirmDisabled(isSubmitted: isSubmitted, isSending: isSending, hasSelection: !selectedOptionIds.isEmpty))
                     .accessibilityIdentifier("choice-submit")
                 }
             }

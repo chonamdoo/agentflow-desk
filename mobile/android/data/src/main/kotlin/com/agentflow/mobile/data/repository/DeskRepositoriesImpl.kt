@@ -43,6 +43,7 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.usecase.GenUiThread
 import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -732,6 +733,16 @@ class BotStreamRepositoryImpl @Inject constructor(
     )
 
     override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> =
+        observeBotStream(botId, runId) { true }
+
+    override fun observeBotStream(thread: GenUiThread, runId: String?): Flow<AgUiStreamSignal> =
+        observeBotStream(thread.botId, runId) { it.toSessionKey() == thread.host }
+
+    private fun observeBotStream(
+        botId: String,
+        runId: String?,
+        isExpectedHost: (HostProfile) -> Boolean,
+    ): Flow<AgUiStreamSignal> =
         combine(hostRepository.activeProfile, sessionExpiry.epochs) { profile, _ ->
             profile?.let {
                 StreamSessionKey(
@@ -753,6 +764,10 @@ class BotStreamRepositoryImpl @Inject constructor(
                                 willRetry = false,
                             ),
                         )
+                        emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
+                        return@flow
+                    }
+                    if (!isExpectedHost(profile)) {
                         emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
                         return@flow
                     }
