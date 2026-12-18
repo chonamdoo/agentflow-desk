@@ -27,6 +27,17 @@ async fn send_http(
     headers: &[(&str, &str)],
     body: Option<Value>,
 ) -> (StatusCode, HeaderMap, Value) {
+    let body = body.map(|value| Bytes::from(value.to_string()));
+    send_http_bytes(port, method, path, headers, body).await
+}
+
+async fn send_http_bytes(
+    port: u16,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Bytes>,
+) -> (StatusCode, HeaderMap, Value) {
     let io = TokioIo::new(
         TcpStream::connect(("127.0.0.1", port))
             .await
@@ -50,9 +61,9 @@ async fn send_http(
     if !has_host {
         builder = builder.header("host", format!("127.0.0.1:{port}"));
     }
-    let payload = if let Some(val) = body {
+    let payload = if let Some(bytes) = body {
         builder = builder.header("content-type", "application/json");
-        Bytes::from(serde_json::to_vec(&val).expect("serialize body"))
+        bytes
     } else {
         Bytes::new()
     };
@@ -878,6 +889,33 @@ async fn real_server_verifies_only_the_document_its_language_server_holds() {
             )
             .await;
         assert!(!body.to_string().contains("draft-marker"), "{body}");
+    }
+    let positional = json!([
+        first["language"],
+        first["worktreeRoot"],
+        first["path"],
+        first["pid"],
+        first["documentVersion"],
+        first["contentSha256"],
+    ])
+    .to_string();
+    let object = first.to_string();
+    let duplicated = object.replacen('{', &format!("{{\"pid\":{pid},"), 1);
+    let auth = format!("Bearer {TOKEN}");
+    let owner = [("authorization", auth.as_str())];
+    for (raw, expected) in [
+        (format!(" \r\n\t{object}"), StatusCode::OK),
+        (format!(" \r\n\t{positional}"), StatusCode::BAD_REQUEST),
+        (positional, StatusCode::BAD_REQUEST),
+        (duplicated, StatusCode::BAD_REQUEST),
+    ] {
+        let payload = Some(Bytes::from(raw.clone()));
+        let (status, _, body) =
+            send_http_bytes(server.port, Method::POST, VERIFY, &owner, payload).await;
+        assert_eq!(status, expected, "{raw}: {body}");
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(body["error"]["code"], "invalid_lsp_request", "{raw}");
+        }
     }
     for (path, status, code) in [
         (

@@ -136,7 +136,12 @@ pub async fn try_handle_lsp(
             if matches!(ctx.host_mode, HostMode::BootHold) {
                 return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
             }
-            let Ok(expected) = serde_json::from_slice::<LspDocumentIdentity>(ctx.body) else {
+            let expected = ctx
+                .body
+                .trim_ascii_start()
+                .starts_with(b"{")
+                .then(|| serde_json::from_slice::<LspDocumentIdentity>(ctx.body));
+            let Some(Ok(expected)) = expected else {
                 return Some(json_error_opts(
                     StatusCode::BAD_REQUEST,
                     "invalid_lsp_request",

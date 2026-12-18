@@ -590,9 +590,18 @@ impl Jump {
             .is_some_and(|text| fingerprint(&text) == self.preview)
     }
 
+    fn check_connection(&self, client: &DeskClient) -> Result<(), &'static str> {
+        if connected(client, self.source.cycle) {
+            Ok(())
+        } else {
+            Err(CHANGED)
+        }
+    }
+
     async fn check_source(&self, client: &DeskClient) -> Result<(), &'static str> {
         self.source.check_file(client).await?;
         let paths = self.source.project_files(client).await?;
+        self.check_connection(client)?;
         if !paths.contains(&self.path) {
             return Err(CHANGED);
         }
@@ -608,6 +617,7 @@ impl Jump {
             .read_text(client, &self.path)
             .await
             .ok_or(UNVERIFIABLE)?;
+        self.check_connection(client)?;
         if self.shows_expected(&file, &self.source.drafts) {
             Ok(file)
         } else {
@@ -634,8 +644,9 @@ impl Jump {
         if !proven {
             return Err(UNVERIFIABLE);
         }
-        self.check_source(client).await?;
+        self.check_connection(client)?;
         let file = self.target(client).await?;
+        self.check_source(client).await?;
         client
             .verify_lsp_document(HeldDocument {
                 worktree_root: root,
@@ -646,6 +657,7 @@ impl Jump {
             })
             .await
             .map_err(unverified)?;
+        self.check_connection(client)?;
         if self.target(client).await? != file {
             return Err(CHANGED);
         }
@@ -1437,13 +1449,21 @@ mod tests {
 
         fn answer_source(&self, project: &str) {
             self.answer_file();
-            self.answer(
-                "files",
-                &json!({"root":"/project","entries":[
-                    {"path":"a.rs","kind":"file"},{"path":"b.rs","kind":"file"}
-                ]}),
-            );
+            self.answer("files", &Self::source_files("/project"));
             self.answer_binding(project);
+        }
+
+        fn source_files(root: &str) -> Value {
+            json!({"root":root,"entries":[
+                {"path":"a.rs","kind":"file"},{"path":"b.rs","kind":"file"}
+            ]})
+        }
+
+        fn diagnose_target(&self, version: i64) {
+            let asked = self.ask_in(1, "b.rs", "one\n", Operation::Diagnostics);
+            let body = reply(7, version, version.unsigned_abs()).to_string();
+            respond(self.receive("one\n"), "200 OK", &body);
+            assert!(self.trusted(asked));
         }
 
         fn answer_target(&self, content: &str) {
@@ -1453,10 +1473,10 @@ mod tests {
             );
         }
 
-        fn answer_verify(&self, status: &str, held_version: i64) {
+        fn receive_verify(&self) -> (TcpStream, Value) {
             let (socket, request, body) = accept_request(&self.listener);
             assert_eq!(request, "POST /api/lsp/document/verify HTTP/1.1");
-            let mut body: Value = serde_json::from_slice(&body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(
                 body,
                 json!({
@@ -1465,14 +1485,23 @@ mod tests {
                     "contentSha256":hex(&fingerprint("one\n"))
                 })
             );
+            (socket, body)
+        }
+
+        fn answer_verify(&self, status: &str, held_version: i64) {
+            let (socket, mut body) = self.receive_verify();
             body["documentVersion"] = json!(held_version);
             respond(socket, status, &body.to_string());
         }
 
-        fn answer(&self, path: &str, body: &Value) {
+        fn receive_read(&self, path: &str) -> TcpStream {
             let (socket, request, _) = accept_request(&self.listener);
             assert_eq!(request, format!("GET /api/sessions/s/{path} HTTP/1.1"));
-            respond(socket, "200 OK", &body.to_string());
+            socket
+        }
+
+        fn answer(&self, path: &str, body: &Value) {
+            respond(self.receive_read(path), "200 OK", &body.to_string());
         }
 
         fn answer_file(&self) {
@@ -1777,18 +1806,12 @@ mod tests {
     #[test]
     fn code_analysis_jump_needs_server_confirmation_and_unchanged_context() {
         let wire = Wire::new();
-        let diagnose = |version: i64| {
-            let asked = wire.ask_in(1, "b.rs", "one\n", Operation::Diagnostics);
-            let body = reply(7, version, version.unsigned_abs()).to_string();
-            respond(wire.receive("one\n"), "200 OK", &body);
-            assert!(wire.trusted(asked));
-        };
         assert_eq!(wire.jumped(wire.jump()), Err(UNVERIFIABLE));
-        diagnose(4);
+        wire.diagnose_target(4);
         let ask = || {
             let jumped = wire.jump();
-            wire.answer_source("project");
             wire.answer_target("one\n");
+            wire.answer_source("project");
             jumped
         };
 
@@ -1805,7 +1828,6 @@ mod tests {
         }
 
         let jumped = wire.jump();
-        wire.answer_source("project");
         wire.answer_target("new\none\n");
         assert_eq!(wire.jumped(jumped), Err(MISMATCH));
 
@@ -1821,14 +1843,53 @@ mod tests {
         assert_eq!(wire.jumped(jumped), Err(CHANGED));
 
         let jumped = ask();
+        let (socket, body) = wire.receive_verify();
         wire.client.gate().advance_connection_cycle();
-        wire.answer_verify("200 OK", 4);
-        wire.answer_target("one\n");
-        wire.answer_file();
+        respond(socket, "200 OK", &body.to_string());
         assert_eq!(wire.jumped(jumped), Err(CHANGED));
 
-        diagnose(5);
+        wire.diagnose_target(5);
         assert_eq!(wire.jumped(wire.jump()), Err(UNVERIFIABLE));
+    }
+
+    #[test]
+    fn code_analysis_jump_never_sends_proof_after_context_changes() {
+        let wire = Wire::new();
+        wire.diagnose_target(4);
+        let assert_unsent = |jumped: Jumped| {
+            assert_eq!(wire.jumped(jumped), Err(CHANGED));
+            wire.assert_idle();
+        };
+
+        let reconnected = wire.jump();
+        let socket = wire.receive_read("files/content?path=b.rs");
+        wire.client.gate().advance_connection_cycle();
+        let body = json!({"path":"b.rs","content":"one\n"});
+        respond(socket, "200 OK", &body.to_string());
+        assert_unsent(reconnected);
+
+        let reconnected = wire.jump();
+        wire.answer_target("one\n");
+        wire.answer_file();
+        let socket = wire.receive_read("files");
+        wire.client.gate().advance_connection_cycle();
+        respond(
+            socket,
+            "200 OK",
+            &Wire::source_files("/project").to_string(),
+        );
+        assert_unsent(reconnected);
+
+        let moved = wire.jump();
+        wire.answer_target("one\n");
+        wire.answer_source("other");
+        assert_unsent(moved);
+
+        let rerooted = wire.jump();
+        wire.answer_target("one\n");
+        wire.answer_file();
+        wire.answer("files", &Wire::source_files("/other"));
+        assert_unsent(rerooted);
     }
 
     #[test]
