@@ -100,6 +100,7 @@ if (ask === "FAIL") {
     await call("POST", `/bots/context/conversations/${conversation}/stop`);
     await refreshed(4);
     expect(await lastRow()).toMatchObject({ role: "assistant", phase: "failed" });
+    await contextShows(/^컨텍스트 3\.3K \//);
 
     await ask("ASK-COMPACT");
     await refreshed(5);
