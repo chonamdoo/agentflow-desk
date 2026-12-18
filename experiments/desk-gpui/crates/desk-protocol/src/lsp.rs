@@ -144,24 +144,60 @@ impl DeskClient {
         }
         let url = self.config().http_url("api/lsp/query")?;
         let result: ReadResult = self.post_url_json(url, &body).await?;
-        if result.source != "afdesk_lsp_manager"
-            || result.worktree_root != request.worktree_root
-            || result.operation != request.operation
-            || result.language != language
-            || result.pid == 0
-            || (request.operation == Operation::Diagnostics
-                && (result.document_version.is_none_or(|v| v < 1)
-                    || result.diagnostics_generation.is_none()))
-            || result.diagnostics.iter().any(|item| {
+        result.check_response(&request, language)?;
+        Ok(result)
+    }
+}
+
+impl ReadResult {
+    fn check_response(&self, request: &ReadQuery<'_>, language: &str) -> Result<(), DeskError> {
+        if self.source != "afdesk_lsp_manager"
+            || self.worktree_root != request.worktree_root
+            || self.operation != request.operation
+            || self.language != language
+            || self.pid == 0
+            || (self.supported
+                && request.operation == Operation::Diagnostics
+                && (self.document_version.is_none_or(|v| v < 1)
+                    || self.diagnostics_generation.is_none()))
+            || self.diagnostics.iter().any(|item| {
                 item.location.path != request.path
-                    || item.document_version != result.document_version
-                    || Some(item.generation) != result.diagnostics_generation
+                    || item.document_version != self.document_version
+                    || Some(item.generation) != self.diagnostics_generation
             })
         {
             return Err(DeskError::InvalidConfig(
                 "stale language server result".into(),
             ));
         }
-        Ok(result)
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_analysis_unsupported_diagnostics_need_no_revision() {
+        let mut result: ReadResult = serde_json::from_value(serde_json::json!({
+            "source":"afdesk_lsp_manager","worktreeRoot":"/project","operation":"diagnostics",
+            "language":"rust","supported":false,"pid":42,"locations":[],"diagnostics":[]
+        }))
+        .unwrap();
+        let request = ReadQuery {
+            worktree_root: "/project",
+            operation: Operation::Diagnostics,
+            path: "src/lib.rs",
+            line: 0,
+            character: 0,
+            buffer_text: "fn main() {}",
+        };
+        assert!(result.check_response(&request, "rust").is_ok());
+        result.supported = true;
+        assert!(result.check_response(&request, "rust").is_err());
+        result.document_version = Some(1);
+        result.diagnostics_generation = Some(1);
+        assert!(result.check_response(&request, "rust").is_ok());
     }
 }

@@ -352,7 +352,7 @@ impl DiffPane {
         let changed = self.session_id.as_deref() != Some(sid);
         self.session_id = Some(sid.to_string());
         if changed {
-            self.reset_analysis();
+            self.clear_analysis();
             self.cancel_live();
             self.displayed_session_id = None;
             self.files.clear();
@@ -409,7 +409,7 @@ impl DiffPane {
             desk_protocol::CapabilityId::LspManager,
         );
         if !self.analysis.available {
-            self.reset_analysis();
+            self.clear_analysis();
         }
         self.browser.update(cx, |browser, cx| {
             browser.set_capabilities(capabilities, cx);
@@ -417,7 +417,7 @@ impl DiffPane {
     }
 
     pub fn clear_session(&mut self) {
-        self.reset_analysis();
+        self.clear_analysis();
         self.cancel_live();
         self.session_id = None;
         self.displayed_session_id = None;
@@ -473,7 +473,7 @@ impl DiffPane {
         self.repo_label = repo_label;
         self.session_branch = session_branch;
         if self.worktree_path != worktree_path {
-            self.reset_analysis();
+            self.clear_analysis();
         }
         self.worktree_path = worktree_path;
     }
@@ -484,7 +484,7 @@ impl DiffPane {
             .as_ref()
             .is_some_and(|old| old.root != list.root)
         {
-            self.reset_analysis();
+            self.clear_analysis();
         }
         for entry in &list.entries {
             if entry.kind == "dir" {
@@ -727,7 +727,7 @@ impl DiffPane {
             .zip(client.as_ref())
             .is_some_and(|(old, new)| old.gate().same_connection(new.gate()))
         {
-            self.reset_analysis();
+            self.clear_analysis();
             self.cancel_live();
         }
         self.workbench_client = client;
@@ -746,6 +746,7 @@ impl DiffPane {
         }
         self.inspector_visible = visible;
         if self.browser_project.as_deref() != project {
+            self.clear_analysis();
             self.browser_project = project.map(str::to_owned);
         }
         self.sync_browser(cx);

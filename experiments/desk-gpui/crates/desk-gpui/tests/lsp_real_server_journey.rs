@@ -89,7 +89,7 @@ impl Drop for Fixture {
     }
 }
 
-const SOURCE: &str = "한😀target\n";
+const SOURCE: &str = "한😀target\nsecond\n";
 const FILE: &str = "example.rs";
 const MISSING_SERVER_FILE: &str = "other.ts";
 
@@ -285,7 +285,13 @@ async fn check_analysis(
     pane.update(cx, |view, cx| {
         let result = view.analysis.result.as_ref().unwrap().as_ref().unwrap();
         assert_eq!(result.locations[0].range.start_character, 7);
-        assert_eq!(display_column(SOURCE, 0, 7), Some(3));
+        assert_eq!(column_in_line(SOURCE, 7), Some(3));
+        view.start_analysis(Operation::References, cx);
+        let stale = view.analysis.generation;
+        view.select_analysis_line(0, 0);
+        assert!(!view.analysis.accepts(stale));
+        assert!(view.analysis.result.is_none());
+        view.select_analysis_line(0, 7);
         view.start_analysis(Operation::References, cx);
     })
     .unwrap();
@@ -331,9 +337,31 @@ async fn check_analysis(
         let draft = view.analysis.draft.as_mut().unwrap();
         draft.set_selection_utf8(0, draft.text().len());
         draft.replace_text_in_range(None, "x");
+        view.follow_location(FILE.into(), 1, 0, cx);
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "second");
+        assert_eq!(
+            view.analysis_request(Operation::Diagnostics)
+                .unwrap()
+                .preview,
+            "x\nsecond\n"
+        );
+        view.follow_location(FILE.into(), 0, 1, cx);
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
+        view.reset_analysis();
+        view.select_analysis_line(0, 1);
         view.select_analysis_line(0, 7);
         view.select_analysis_line(4, 0);
         assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
+        view.follow_location(MISSING_SERVER_FILE.to_string(), 0, 7, cx);
+        view.file_loading = true;
+    })
+    .unwrap();
+    settled(&pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert!(!view.analysis.pending && view.analysis.task.is_none());
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+        view.file_loading = false;
+        view.select_analysis_line(0, 1);
         view.follow_location(MISSING_SERVER_FILE.to_string(), 0, 5, cx);
     })
     .unwrap();
@@ -351,6 +379,22 @@ async fn check_analysis(
             Some(MISSING_SERVER_FILE)
         );
         assert_eq!(view.loaded_file.as_ref(), Some(&other));
+        view.follow_location(FILE.into(), 0, 1, cx);
+    })
+    .unwrap();
+    settled(&pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
+        view.follow_location(MISSING_SERVER_FILE.into(), 0, 7, cx);
+    })
+    .unwrap();
+    settled(&pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(
+            view.selected_file_path.as_deref(),
+            Some(MISSING_SERVER_FILE)
+        );
         view.reset_analysis();
         assert!(view.analysis.result.is_none() && view.analysis.draft.is_none());
         view.select_analysis_line(0, 7);
@@ -375,6 +419,7 @@ async fn check_analysis(
                     SOURCE
                 );
                 view.set_inspector_context(true, Some("other"), cx);
+                assert!(view.analysis.edits.is_empty() && view.analysis.revisions.is_empty());
                 assert!(view.analysis.result.is_none() && view.analysis.draft.is_none());
                 view.select_analysis_line(0, 7);
                 view.start_analysis(Operation::Definition, cx);

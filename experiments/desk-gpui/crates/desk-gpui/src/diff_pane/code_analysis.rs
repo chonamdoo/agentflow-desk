@@ -2,7 +2,7 @@ use super::{DiffPane, FileFilterHook, InspectorTab};
 use crate::composer::ComposerBuffer;
 use crate::theme::{ThemePalette, radius, space, type_scale};
 use desk_protocol::lsp::{
-    InstallState, Operation, ReadQuery, ReadResult, ServerStatus, language_for,
+    InstallState, Location, Operation, ReadQuery, ReadResult, ServerStatus, language_for,
 };
 use desk_protocol::{DeskClient, DeskError};
 use gpui::{
@@ -10,11 +10,71 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
+use desk_protocol::types::SessionFileContentResponse;
 use ring::digest::{SHA256, digest};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::oneshot;
+
+type Submission = (String, [u8; 32]);
+
+#[derive(Clone)]
+struct Edits {
+    base: [u8; 32],
+    lines: HashMap<usize, String>,
+}
+
+impl Edits {
+    fn matching<'a>(
+        saved: &'a HashMap<String, Self>,
+        file: &SessionFileContentResponse,
+    ) -> Option<&'a Self> {
+        saved
+            .get(&file.path)
+            .filter(|doc| doc.base == preview_hash(&file.content))
+    }
+
+    fn line<'a>(
+        saved: &'a HashMap<String, Self>,
+        file: &'a SessionFileContentResponse,
+        line: usize,
+    ) -> Option<&'a str> {
+        Self::matching(saved, file)
+            .and_then(|doc| doc.lines.get(&line))
+            .map(String::as_str)
+            .or_else(|| file.content.lines().nth(line))
+    }
+}
+
+type Columns = HashMap<String, HashMap<(u32, u32), usize>>;
+
+fn verify_positions(
+    positions: &mut Columns,
+    path: &str,
+    source: &str,
+    edits: Option<&Edits>,
+    locations: &[&Location],
+) {
+    let lines = source.lines().collect::<Vec<_>>();
+    let columns = positions.entry(path.into()).or_default();
+    for loc in locations {
+        let line = loc.range.start_line as usize;
+        let byte = loc.range.start_character as usize;
+        if let Some(text) = edits
+            .and_then(|doc| doc.lines.get(&line))
+            .map(String::as_str)
+            .or_else(|| lines.get(line).copied())
+            && let Some(col) = column_in_line(text, byte)
+        {
+            columns.insert((loc.range.start_line, loc.range.start_character), col);
+        }
+    }
+}
 
 struct DiagnosticRevision {
     preview: [u8; 32],
-    pid: u32,
+    submitted: [u8; 32],
+    minimum_version: i64,
     version: i64,
     generation: u64,
 }
@@ -33,7 +93,11 @@ pub(super) struct Analysis {
     cycle: Option<u64>,
     pending: bool,
     task: Option<tokio::task::AbortHandle>,
-    revision: Option<DiagnosticRevision>,
+    submission: Option<oneshot::Receiver<Submission>>,
+    revisions: HashMap<(String, u32), DiagnosticRevision>,
+    edits: Arc<HashMap<String, Edits>>,
+    columns: Columns,
+    history_cycle: Option<u64>,
     line: usize,
     pub(super) draft: Option<ComposerBuffer>,
     result: Option<Result<ReadResult, &'static str>>,
@@ -42,14 +106,21 @@ pub(super) struct Analysis {
 impl Analysis {
     pub(super) fn reset(&mut self) {
         self.invalidate();
-        *self = Self {
-            available: self.available,
-            generation: self.generation,
-            ..Default::default()
-        };
+        self.draft = None;
+        self.cycle = None;
+        self.line = 0;
     }
 
-    fn accept_diagnostics(&mut self, preview: [u8; 32], result: &ReadResult) -> bool {
+    fn record_submission(&mut self, path: &str, preview: [u8; 32]) {
+        for ((document, _), last) in &mut self.revisions {
+            if document == path && last.submitted != preview {
+                last.minimum_version = last.minimum_version.saturating_add(1);
+                last.submitted = preview;
+            }
+        }
+    }
+
+    fn accept_diagnostics(&mut self, path: &str, preview: [u8; 32], result: &ReadResult) -> bool {
         let (Some(version), Some(generation)) =
             (result.document_version, result.diagnostics_generation)
         else {
@@ -58,21 +129,25 @@ impl Analysis {
         if version < 1 || generation == 0 {
             return false;
         }
-        if let Some(last) = &self.revision
-            && result.pid == last.pid
-            && (version < last.version
+        let key = (path.to_owned(), result.pid);
+        if let Some(last) = self.revisions.get(&key)
+            && (version < last.minimum_version
                 || generation < last.generation
                 || (last.preview != preview
                     && (version == last.version || generation == last.generation)))
         {
             return false;
         }
-        self.revision = Some(DiagnosticRevision {
-            preview,
-            pid: result.pid,
-            version,
-            generation,
-        });
+        self.revisions.insert(
+            key,
+            DiagnosticRevision {
+                preview,
+                submitted: preview,
+                minimum_version: version,
+                version,
+                generation,
+            },
+        );
         true
     }
 
@@ -86,12 +161,32 @@ impl Analysis {
         self.pending && self.generation == generation
     }
 
+    fn collect_submission(&mut self) {
+        if let Some(mut submission) = self.submission.take()
+            && let Ok((path, preview)) = submission.try_recv()
+        {
+            self.record_submission(&path, preview);
+        }
+    }
+
+    fn finish(&mut self, serial: u64) -> bool {
+        if !self.accepts(serial) {
+            return false;
+        }
+        self.collect_submission();
+        self.pending = false;
+        self.task = None;
+        true
+    }
+
     pub(super) fn invalidate(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        self.collect_submission();
         self.pending = false;
         self.result = None;
+        self.columns.clear();
         self.generation = self.generation.wrapping_add(1);
     }
 }
@@ -100,22 +195,11 @@ fn column_in_line(text: &str, byte: usize) -> Option<usize> {
     Some(text.get(..byte)?.chars().count() + 1)
 }
 
-fn display_column(text: &str, line: usize, byte: usize) -> Option<usize> {
-    column_in_line(text.lines().nth(line)?, byte)
-}
-
 fn visible_results<'a>(
     result: &'a ReadResult,
-    files: &std::collections::HashSet<&str>,
-    path: &str,
-    original: &str,
-    line: usize,
-    draft: &str,
-) -> (
-    usize,
-    Vec<(&'a desk_protocol::lsp::Location, &'a str, Option<usize>)>,
-) {
-    let lines = original.lines().collect::<Vec<_>>();
+    files: &HashSet<&str>,
+    columns: &Columns,
+) -> (usize, Vec<(&'a Location, &'a str, usize)>) {
     let entries = result
         .diagnostics
         .iter()
@@ -130,21 +214,11 @@ fn visible_results<'a>(
         {
             continue;
         }
-        let col = if location.path == path {
-            let target = location.range.start_line as usize;
-            let Some(text) = (if line == target {
-                Some(draft)
-            } else {
-                lines.get(target).copied()
-            }) else {
-                continue;
-            };
-            let Some(column) = column_in_line(text, location.range.start_character as usize) else {
-                continue;
-            };
-            Some(column)
-        } else {
-            None
+        let Some(&col) = columns
+            .get(&location.path)
+            .and_then(|doc| doc.get(&(location.range.start_line, location.range.start_character)))
+        else {
+            continue;
         };
         count += 1;
         if visible.len() < 100 {
@@ -154,19 +228,38 @@ fn visible_results<'a>(
     (count, visible)
 }
 
-fn replace_line(text: &str, line: usize, replacement: &str) -> Option<String> {
-    if replacement.contains(['\r', '\n', '\0']) {
+fn preview_text(
+    text: &str,
+    line: usize,
+    replacement: &str,
+    edits: Option<&Edits>,
+) -> Option<String> {
+    if replacement.contains(['\n', '\0'])
+        || (replacement.contains('\r') && text.lines().nth(line) != Some(replacement))
+    {
         return None;
     }
-    let old = text.lines().nth(line)?;
-    let start = text
-        .split_inclusive('\n')
-        .take(line)
-        .map(str::len)
-        .sum::<usize>();
-    let mut preview = text.to_owned();
-    preview.replace_range(start..start + old.len(), replacement);
-    Some(preview)
+    let mut found = false;
+    let mut preview = String::with_capacity(text.len());
+    for (ix, part) in text.split_inclusive('\n').enumerate() {
+        let value = if ix == line {
+            found = true;
+            Some(replacement)
+        } else {
+            edits.and_then(|doc| doc.lines.get(&ix)).map(String::as_str)
+        };
+        if let Some(value) = value {
+            preview.push_str(value);
+            if part.ends_with("\r\n") {
+                preview.push_str("\r\n");
+            } else if part.ends_with('\n') {
+                preview.push('\n');
+            }
+        } else {
+            preview.push_str(part);
+        }
+    }
+    found.then_some(preview)
 }
 
 fn failure(error: DeskError) -> &'static str {
@@ -214,10 +307,15 @@ struct AnalysisRequest {
     character: u32,
     operation: Operation,
     cycle: u64,
+    edits: Arc<HashMap<String, Edits>>,
 }
 
 impl AnalysisRequest {
-    async fn execute(&self, client: &DeskClient) -> Result<ReadResult, &'static str> {
+    async fn execute(
+        &self,
+        client: &DeskClient,
+        submitted: oneshot::Sender<Submission>,
+    ) -> Result<(ReadResult, Columns), &'static str> {
         let changed = "프로젝트나 파일이 바뀌었습니다. 파일을 다시 여세요.";
         let valid =
             || !client.gate().is_revoked() && client.gate().connection_cycle() == self.cycle;
@@ -262,6 +360,9 @@ impl AnalysisRequest {
             Ok(())
         };
         check_version().await?;
+        submitted
+            .send((self.path.clone(), preview_hash(&self.preview)))
+            .map_err(|_| changed)?;
         let result = client
             .query_lsp(ReadQuery {
                 worktree_root: &self.root,
@@ -272,20 +373,108 @@ impl AnalysisRequest {
                 buffer_text: &self.preview,
             })
             .await;
-        check_version().await?;
-        match result {
-            Err(ref error) if missing_server(error) => Err(client
-                .lsp_status(&self.path)
-                .await
-                .map(unavailable_message)
-                .map_err(failure)?),
-            result => result.map_err(failure),
+        let reply = match result {
+            Err(ref error) if missing_server(error) && valid() => {
+                return Err(client
+                    .lsp_status(&self.path)
+                    .await
+                    .map(unavailable_message)
+                    .map_err(failure)?);
+            }
+            other => other.map_err(failure)?,
+        };
+        let files: HashSet<_> = files
+            .entries
+            .iter()
+            .filter(|f| f.kind == "file")
+            .map(|f| f.path.as_str())
+            .collect();
+        let mut by_file = HashMap::<&str, Vec<&Location>>::new();
+        for loc in reply
+            .locations
+            .iter()
+            .chain(reply.diagnostics.iter().map(|d| &d.location))
+        {
+            if loc.range.encoding == "utf-8"
+                && files.contains(loc.path.as_str())
+                && language_for(&loc.path).is_some()
+            {
+                by_file.entry(&loc.path).or_default().push(loc);
+            }
         }
+        let mut columns = Columns::new();
+        for (path, locations) in by_file {
+            if !valid() {
+                return Err(changed);
+            }
+            if path == self.path {
+                verify_positions(
+                    &mut columns,
+                    path,
+                    &self.original,
+                    self.edits.get(path),
+                    &locations,
+                );
+            } else if let Ok(file) = client.read_session_file(&self.session, path).await
+                && file.path == path
+                && !file.binary
+                && !file.truncated
+            {
+                verify_positions(
+                    &mut columns,
+                    path,
+                    &file.content,
+                    Edits::matching(&self.edits, &file),
+                    &locations,
+                );
+            }
+        }
+        check_version().await?;
+        Ok((reply, columns))
     }
 }
 
 impl DiffPane {
+    fn remember_draft(&mut self) {
+        let (Some(file), Some(draft)) = (&self.loaded_file, &self.analysis.draft) else {
+            return;
+        };
+        let line = self.analysis.line;
+        let Some(original) = file.content.lines().nth(line) else {
+            return;
+        };
+        let docs = Arc::make_mut(&mut self.analysis.edits);
+        let base = preview_hash(&file.content);
+        if docs.get(&file.path).is_some_and(|doc| doc.base != base) {
+            docs.remove(&file.path);
+        }
+        if draft.text() == original {
+            if let Some(doc) = docs.get_mut(&file.path) {
+                doc.lines.remove(&line);
+                if doc.lines.is_empty() {
+                    docs.remove(&file.path);
+                }
+            }
+        } else {
+            docs.entry(file.path.clone())
+                .or_insert_with(|| Edits {
+                    base,
+                    lines: HashMap::new(),
+                })
+                .lines
+                .insert(line, draft.text().to_owned());
+        }
+    }
+
+    pub(super) fn clear_analysis(&mut self) {
+        self.reset_analysis();
+        self.analysis.revisions.clear();
+        self.analysis.edits = Arc::default();
+        self.analysis.history_cycle = None;
+    }
+
     pub(super) fn reset_analysis(&mut self) {
+        self.remember_draft();
         if self.analysis.draft.is_some() {
             self.filter_focused = false;
         }
@@ -328,18 +517,27 @@ impl DiffPane {
         if !self.analysis_enabled() {
             return;
         }
+        let cycle = self
+            .workbench_client
+            .as_ref()
+            .map(|client| client.gate().connection_cycle());
+        if self.analysis.history_cycle != cycle {
+            self.clear_analysis();
+            self.analysis.history_cycle = cycle;
+        }
         if let Some(draft) = self.analysis.draft.as_mut()
             && self.analysis.line == line
         {
-            if draft.text().is_char_boundary(column) {
+            if draft.text().is_char_boundary(column) && draft.cursor_utf8() != column {
                 draft.set_selection_utf8(column, column);
+                self.analysis.invalidate();
             }
             return;
         }
         let Some(original) = self
             .loaded_file
             .as_ref()
-            .and_then(|f| f.content.lines().nth(line))
+            .and_then(|f| Edits::line(&self.analysis.edits, f, line))
         else {
             return;
         };
@@ -349,6 +547,7 @@ impl DiffPane {
         let mut draft = ComposerBuffer::with_max_bytes(original.len().max(8192));
         draft.replace_text_in_range(None, original);
         draft.set_selection_utf8(column, column);
+        self.remember_draft();
         self.analysis.invalidate();
         self.analysis.cycle = self
             .workbench_client
@@ -369,7 +568,12 @@ impl DiffPane {
             return None;
         }
         let file = self.loaded_file.as_ref()?;
-        let preview = replace_line(&file.content, self.analysis.line, draft.text())?;
+        let preview = preview_text(
+            &file.content,
+            self.analysis.line,
+            draft.text(),
+            Edits::matching(&self.analysis.edits, file),
+        )?;
         Some(AnalysisRequest {
             project: self.browser_project.clone()?,
             session: self.session_id.clone()?,
@@ -380,12 +584,19 @@ impl DiffPane {
             line: self.analysis.line.try_into().ok()?,
             character: draft.cursor_utf8().try_into().ok()?,
             operation,
+            edits: self.analysis.edits.clone(),
             cycle: self.workbench_client.as_ref()?.gate().connection_cycle(),
         })
     }
 
     fn start_analysis(&mut self, operation: Operation, cx: &mut Context<Self>) {
+        self.remember_draft();
         let Some(request) = self.analysis_request(operation) else {
+            if self.analysis_enabled() && self.analysis.draft.is_some() {
+                self.analysis.invalidate();
+                self.analysis.result = Some(Err("입력을 마치고 줄바꿈 없이 한 줄씩 분석하세요."));
+                cx.notify();
+            }
             return;
         };
         let (Some(runtime), Some(client)) =
@@ -396,35 +607,41 @@ impl DiffPane {
         let serial = self.analysis.begin();
         let cycle = request.cycle;
         let submitted = preview_hash(&request.preview);
-        let task = runtime.spawn(async move { request.execute(&client).await });
+        let (tx, rx) = oneshot::channel();
+        self.analysis.submission = Some(rx);
+        let position = (request.line, request.character);
+        let task = runtime.spawn(async move { request.execute(&client, tx).await });
         self.analysis.task = Some(task.abort_handle());
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or(Err("분석이 중단됐습니다."));
             let _ = this.update(cx, |pane, cx| {
-                if pane.analysis.accepts(serial) {
-                    pane.analysis.task = None;
-                    pane.analysis.pending = false;
-                    if pane.analysis_enabled()
-                        && pane
-                            .workbench_client
-                            .as_ref()
-                            .is_some_and(|c| c.gate().connection_cycle() == cycle)
-                    {
-                        let current = pane.analysis_request(operation);
-                        if current.as_ref().is_some_and(|request| preview_hash(&request.preview) == submitted) {
-                            pane.analysis.result = Some(result.and_then(|reply| {
-                                if operation == Operation::Diagnostics
-                                    && reply.supported
-                                    && !pane.analysis.accept_diagnostics(submitted, &reply) {
-                                    Err("현재 미리보기의 진단을 확인할 수 없습니다. 다시 시도하세요.")
-                                } else {
-                                    Ok(reply)
-                                }
-                            }));
-                        }
-                    }
-                    cx.notify();
+                if !pane.analysis.accepts(serial) {
+                    return;
                 }
+                if result.as_ref().is_ok_and(|(reply, _)| !reply.supported) {
+                    pane.analysis.submission = None;
+                }
+                pane.analysis.finish(serial);
+                if let Some(current) = pane.analysis_request(operation)
+                    && current.cycle == cycle
+                    && (current.line, current.character) == position
+                    && preview_hash(&current.preview) == submitted
+                {
+                    pane.analysis.result = Some(result.and_then(|(reply, columns)| {
+                        if operation == Operation::Diagnostics
+                            && reply.supported
+                            && !pane
+                                .analysis
+                                .accept_diagnostics(&current.path, submitted, &reply)
+                        {
+                            Err("현재 미리보기의 진단을 확인할 수 없습니다. 다시 시도하세요.")
+                        } else {
+                            pane.analysis.columns = columns;
+                            Ok(reply)
+                        }
+                    }));
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -451,16 +668,19 @@ impl DiffPane {
         cx.spawn(async move |this, cx| {
             let file = task.await.ok().and_then(Result::ok);
             let _ = this.update(cx, |pane, cx| {
-                if !pane.analysis.accepts(serial) || !pane.analysis_enabled() {
+                if !pane.analysis.finish(serial) {
                     return;
                 }
-                pane.analysis.pending = false;
-                pane.analysis.task = None;
+                if !pane.analysis_enabled() {
+                    cx.notify();
+                    return;
+                }
                 if let Some(file) = file
                     && file.path == path
                     && !file.truncated
                     && !file.binary
-                    && display_column(&file.content, line, byte).is_some()
+                    && Edits::line(&pane.analysis.edits, &file, line)
+                        .is_some_and(|text| text.is_char_boundary(byte))
                     && pane.file_list.as_ref().is_some_and(|files| {
                         files
                             .entries
@@ -576,6 +796,19 @@ impl DiffPane {
                     },
                 )));
         }
+        if self.analysis.edits.contains_key(&file.path)
+            || file.content.lines().nth(line) != Some(draft.text())
+        {
+            actions = actions.child(button("lsp-discard", "이 파일 변경 버리기").on_click(
+                cx.listener(|pane, _, _, cx| {
+                    pane.reset_analysis();
+                    if let Some(path) = pane.selected_file_path.as_ref() {
+                        Arc::make_mut(&mut pane.analysis.edits).remove(path);
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
         panel = panel.child(
             actions.child(
                 button("lsp-close", "닫기").on_click(cx.listener(|pane, _, _, cx| {
@@ -599,14 +832,7 @@ impl DiffPane {
             .filter(|entry| entry.kind == "file")
             .map(|entry| entry.path.as_str())
             .collect();
-        let (total, entries) = visible_results(
-            result,
-            &files,
-            &file.path,
-            &file.content,
-            line,
-            draft.text(),
-        );
+        let (total, entries) = visible_results(result, &files, &self.analysis.columns);
         if total == 0 {
             return panel.child("표시할 조회 결과가 없습니다.");
         }
@@ -618,7 +844,7 @@ impl DiffPane {
             let target_line = loc.range.start_line as usize;
             let byte = loc.range.start_character as usize;
             let path = loc.path.clone();
-            let col_text = col.map(|value| format!(" {value}열")).unwrap_or_default();
+            let col_text = format!(" {col}열");
             let generation = self.analysis.generation;
             rows = rows.child(
                 div()
@@ -658,11 +884,14 @@ mod tests {
     fn code_analysis_preview_preserves_other_lines_and_rejects_multiline_edits() {
         let source = "가😀\r\nsecond\r\n";
         assert_eq!(
-            replace_line(source, 1, "변경").as_deref(),
+            preview_text(source, 1, "변경", None).as_deref(),
             Some("가😀\r\n변경\r\n")
         );
-        assert_eq!(replace_line(source, 2, "missing"), None);
-        assert_eq!(replace_line(source, 0, "extra\nline"), None);
+        assert_eq!(preview_text(source, 2, "missing", None), None);
+        assert_eq!(preview_text(source, 0, "extra\nline", None), None);
+        let cr = "let a = 1;\rlet b = 2;";
+        assert_eq!(preview_text(cr, 0, cr, None).as_deref(), Some(cr));
+        assert_eq!(preview_text(cr, 0, "a\rb", None), None);
         assert_eq!(language_for("../secret.rs"), None);
         assert_eq!(language_for("/tmp/x.rs"), None);
         assert_eq!(language_for("src/a.tsx"), Some("type_script"));
@@ -671,9 +900,9 @@ mod tests {
     #[test]
     fn code_analysis_uses_utf8_bytes_and_rejects_invalid_locations() {
         let source = "가😀let target = 3;\n";
-        assert_eq!(display_column(source, 0, 7), Some(3));
-        assert_eq!(display_column(source, 0, 5), None);
-        assert_eq!(display_column(source, 1, 99), None);
+        assert_eq!(column_in_line(source, 7), Some(3));
+        assert_eq!(column_in_line(source, 5), None);
+        assert_eq!(column_in_line(source, 99), None);
     }
 
     #[test]
@@ -690,15 +919,29 @@ mod tests {
         let mut state = Analysis::default();
         let original = preview_hash("한😀원본");
         let edited = preview_hash("한😀변경");
-        assert!(!state.accept_diagnostics(original, &reply(None, 1)));
-        assert!(state.accept_diagnostics(original, &reply(Some(3), 5)));
+        assert!(state.accept_diagnostics("a.rs", original, &reply(Some(1), 1)));
+        let (tx, rx) = oneshot::channel();
+        state.submission = Some(rx);
         state.invalidate();
-        assert!(!state.accept_diagnostics(edited, &reply(Some(3), 5)));
-        assert!(!state.accept_diagnostics(edited, &reply(Some(3), 6)));
-        assert!(!state.accept_diagnostics(edited, &reply(Some(4), 5)));
-        assert!(state.accept_diagnostics(edited, &reply(Some(4), 6)));
-        assert!(state.accept_diagnostics(edited, &reply(Some(4), 6)));
-        assert!(!state.accept_diagnostics(edited, &reply(Some(3), 5)));
+        assert!(tx.send(("a.rs".into(), edited)).is_err());
+        let (tx, rx) = oneshot::channel();
+        state.submission = Some(rx);
+        tx.send(("a.rs".into(), edited)).unwrap();
+        state.invalidate();
+        state.reset();
+        state.record_submission("a.rs", original);
+        assert!(!state.accept_diagnostics("a.rs", original, &reply(Some(2), 2)));
+        assert!(state.accept_diagnostics("a.rs", original, &reply(Some(3), 3)));
+        assert!(!state.accept_diagnostics("src/lib.rs", original, &reply(None, 1)));
+        assert!(state.accept_diagnostics("src/lib.rs", original, &reply(Some(3), 5)));
+        state.reset();
+        assert!(state.accept_diagnostics("other.rs", edited, &reply(Some(3), 5)));
+        assert!(!state.accept_diagnostics("src/lib.rs", edited, &reply(Some(3), 5)));
+        assert!(!state.accept_diagnostics("src/lib.rs", edited, &reply(Some(3), 6)));
+        assert!(!state.accept_diagnostics("src/lib.rs", edited, &reply(Some(4), 5)));
+        assert!(state.accept_diagnostics("src/lib.rs", edited, &reply(Some(4), 6)));
+        assert!(state.accept_diagnostics("src/lib.rs", edited, &reply(Some(4), 6)));
+        assert!(!state.accept_diagnostics("src/lib.rs", edited, &reply(Some(3), 5)));
     }
 
     #[test]
@@ -715,8 +958,24 @@ mod tests {
             "locations":vec![entry("external.rs",0,0,"utf-8");100],"diagnostics":[]
         }))
         .unwrap();
-        let files = std::collections::HashSet::from(["a.rs"]);
-        let filtered = |result| visible_results(result, &files, "a.rs", "원본\n😀", 0, "").0;
+        let files = HashSet::from(["a.rs", "b.rs"]);
+        let mut columns = Columns::new();
+        for _ in 0..100 {
+            result
+                .locations
+                .push(serde_json::from_value(entry("b.rs", 0, 1, "utf-8")).unwrap());
+        }
+        verify_positions(
+            &mut columns,
+            "b.rs",
+            "😀\n",
+            None,
+            &result
+                .locations
+                .iter()
+                .filter(|l| l.path == "b.rs")
+                .collect::<Vec<_>>(),
+        );
         for l in [
             entry("a.rs", 0, 0, "utf-16"),
             entry("a.rs", 0, 3, "utf-8"),
@@ -725,16 +984,27 @@ mod tests {
         ] {
             result.locations.push(serde_json::from_value(l).unwrap());
         }
-        assert_eq!(filtered(&result), 0);
+        assert_eq!(visible_results(&result, &files, &columns).0, 0);
         for _ in 0..101 {
             result
                 .locations
                 .push(serde_json::from_value(entry("a.rs", 0, 0, "utf-8")).unwrap());
         }
-        let (count, rows) = visible_results(&result, &files, "a.rs", "원본\n😀", 0, "");
+        verify_positions(
+            &mut columns,
+            "a.rs",
+            "\n😀",
+            None,
+            &result
+                .locations
+                .iter()
+                .filter(|l| l.path == "a.rs")
+                .collect::<Vec<_>>(),
+        );
+        let (count, rows) = visible_results(&result, &files, &columns);
         assert_eq!(count, 101);
         assert_eq!(rows.len(), 100);
-        assert_eq!(rows[0].2, Some(1));
+        assert_eq!(rows[0].2, 1);
         assert_eq!(
             crate::diff_pane::single_line_input("가\r\n나\r다\n라"),
             "가 나 다 라"
@@ -749,6 +1019,10 @@ mod tests {
         assert!(!state.accepts(generation));
         let fresh = state.begin();
         assert!(state.accepts(fresh));
+        assert!(!state.finish(generation));
+        assert!(state.pending);
+        assert!(state.finish(fresh));
+        assert!(!state.pending && state.task.is_none());
         assert!(!state.accepts(generation));
     }
 }
