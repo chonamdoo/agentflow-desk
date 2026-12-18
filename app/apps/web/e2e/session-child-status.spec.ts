@@ -14,6 +14,8 @@ setInterval(() => {
 }, 50);
 `;
 
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
 function providerScript(base: string) {
   return `
 import { existsSync, writeFileSync } from "node:fs";
@@ -23,6 +25,7 @@ const started = Date.now();
 const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
 const gate = async (name) => {
   while (!existsSync(base + "/gate-" + name)) {
+    if (existsSync(base + "/gate-end-all")) process.exit(0);
     if (Date.now() - started > 80_000) process.exit(1);
     await new Promise((done) => setTimeout(done, 50));
   }
@@ -67,9 +70,13 @@ for (const { end, label } of [
         writeFileSync(script, providerScript(base));
         writeFileSync(join(base, "child.mjs"), childScript);
         const bin = join(base, "af-bin", "children");
-        writeFileSync(bin, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, {
-          mode: 0o755,
-        });
+        writeFileSync(
+          bin,
+          `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(script)} "$@"\n`,
+          {
+            mode: 0o755,
+          },
+        );
         return {
           ...env,
           AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
@@ -137,12 +144,29 @@ for (const { end, label } of [
       await page.reload();
       await expect(second).toContainText(label);
     } finally {
-      try {
-        writeFileSync(join(dir, "gate-end-all"), "");
-      } finally {
-        await server.stop();
-      }
+      const cleanup = async () => {
+        try {
+          writeFileSync(join(dir, "gate-end-all"), "");
+        } finally {
+          await server.stop();
+        }
+      };
+      const softly = expect.configure({ soft: true });
+      softly(
+        await cleanup().then(
+          () => null,
+          (error) => String(error),
+        ),
+      ).toBeNull();
+      await softly
+        .poll(
+          () => ({
+            left: processesMentioning(dir),
+            listed: processesMentioning("playwright").length > 0,
+          }),
+          { timeout: 10_000 },
+        )
+        .toEqual({ left: [], listed: true });
     }
-    expect(processesMentioning(dir)).toEqual([]);
   });
 }
