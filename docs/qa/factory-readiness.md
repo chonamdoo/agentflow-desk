@@ -22,6 +22,42 @@ git af-verify check "$PR_NUMBER" "$RUN_ID"
 - 검증 도구와 서명 키는 사용자 홈의 `.local/state/agent-flow/afdesk/<프로젝트 해시>`에 둔다. 공개키와 결과는 `.agentflow-desk/verified-projects/<프로젝트 해시>`에 둔다. 이 디렉터리가 존재하면 새 서버의 해당 프로젝트는 서명 확인을 우선한다. 같은 계정의 임의 코드 실행을 방어하지 못한다. 다른 서버나 데이터 폴더에는 자동 적용되지 않는다.
 - 해제하려면 해당 프로젝트의 공개키 폴더를 검증 경로 밖으로 옮기고 `git config --local --unset alias.af-verify`를 실행한다. 개인키는 외부에 공유하지 않는다. 저장소 단위 설정이라 다른 프로젝트와 서버의 전역 설정은 유지된다.
 
+## 완료 확인과 병합
+
+깨끗한 PR 작업 사본에서 실행한다. 작업 ID는 생략할 수 없고 검증 때와 같아야 한다. 공급자는 작업을 맡은 `claude`, `codex`, `agy` 중 하나다.
+
+```sh
+git af-verify complete codex "$PR_NUMBER" "$RUN_ID"
+git af-verify merge codex "$PR_NUMBER" "$RUN_ID"
+```
+
+- `complete`는 `check`와 같은 검사에 공급자와 작업 ID를 묶는다. 종료 코드 0만 통과다. `merge`는 다시 검사한 뒤 그 커밋만 스쿼시 병합한다. 둘 다 원장의 `run.done`을 확인하지 않는다.
+- 설치는 `verify.mjs`, `isolation.mjs`, `metrics.mjs`, `af-desk-tools`의 해시를 서명해 고정한다. 누락(`missing_integrity_pin`)이나 불일치(`integrity_mismatch`)면 집계를 포함해 `install`을 뺀 모든 명령을 거절한다. 이전 설치본이거나 네 파일이 바뀌었으면 검토를 마치고 병합된 커밋에서 재설치한다. 설치는 원본의 검토 여부를 확인하지 않으므로 검토 중인 PR에서 설치하지 않는다. `TOOLS_BIN`은 같은 커밋에서 `cargo build --locked --release --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-desk-tools`로 만든다.
+- `complete.sh`, `managed-task.mjs`, 종료 훅은 고정하지 않는다. 이 파일을 바꾸는 PR은 위 명령으로 직접 확인한다.
+- 검증은 임시 폴더, 빌드와 캐시 경로, 접속 포트를 실행마다 나눈다. 충돌을 줄이는 설정이며 샌드박스가 아니다.
+
+### 관리 대상 작업
+
+감독자는 `AF_VERIFY_PROJECT`(설치할 때 쓴 프로젝트 ID), `AF_VERIFY_PR`, `AF_VERIFY_TASK`를 해당 작업의 실행 환경에만 둔다. 하나라도 있거나 `AF_VERIFY_REQUIRED=1`이면 관리 대상이다. 종료 훅과 `complete.sh`에는 세 값이 모두 필요하다. `git af-verify`는 PR이나 작업 ID가 없으면 `missing_managed_context`, 주어진 값이 명령의 대상이나 설치된 프로젝트와 다르면 `managed_target_mismatch`로 거절한다. 셸 프로필, IDE 설정, `.claude/settings.json`, 리뷰나 다른 작업의 세션에는 넣지 않는다.
+
+세션 안에서는 `sh tools/local-verification/complete.sh codex`로 확인한다. 저장소의 `alias.af-verify`는 작업 사본끼리 공유하는 값이라 믿거나 실행하지 않는다. 값이 `AF_VERIFY_PROJECT`의 설치 경로와 현재 `node` 경로로 만든 값과 정확히 같을 때만 그 경로의 검증기를 직접 실행한다. 다른 프로젝트, 바뀐 별칭, 설치 때와 다른 `node`는 실행 전에 거절한다. `node` 경로가 바뀌었으면 위 기준대로 재설치한다. 세션의 `HOME`과 `PATH`는 감독자가 정한 값으로 믿는다.
+
+감독자는 여러 작업을 한 번에 확인한다. 항목은 `공급자:PR:작업 ID@작업 사본의 절대 경로`다. `AF_BIN`은 이 저장소 밖의 `af` 실행 파일이다.
+
+```sh
+AF_BIN=/absolute/path/to/af node tools/local-verification/managed-task.mjs done --project "$PROJECT_ID" \
+  "claude:123:run-a@/work/pr-123" "codex:124:run-b@/work/pr-124"
+```
+
+- `evidence.state: accepted`는 서명된 로컬 결과가 현재 커밋과 맞는다는 뜻이다. 작업 완료는 아니다.
+- `runDone.state: confirmed`는 원장의 실행이 완료됐고 공급자와 커밋이 같으며 요약의 검증이 모두 `green`이라는 뜻이다. 원장에 PR이 있으면 그 주소도 대조한다.
+- 둘 다 맞아야 `complete: true`다. 확인할 수 없는 값은 통과시키지 않고 `blocked`와 `reason`으로 알린다. 예를 들어 `af_unavailable`, `provider_unbound`, `summary_unverified`가 있다. 아직 실행 중이면 `pending`이다.
+- 모든 작업이 통과하면 종료 코드 0, 하나라도 아니면 1, 요청이 잘못됐으면 2다. `done` 대신 `evidence`를 쓰면 로컬 결과만 본다. 열린 PR만 받으므로 병합 전에 실행한다. 원장에는 쓰지 않는다.
+
+Claude 종료 훅은 두 경우에만 동작한다. `AF_DESK_DEV_HOOKS=1`을 선택하면 스테이징 린트와 지침 안내를 실행한다. 관리 대상 세션에서는 이 선택과 관계없이 완료를 확인한다. 실패하면 종료를 한 번 막고, 다시 실패하면 미검증으로 세션을 놓아준다. 세션 종료는 완료가 아니다. 공급자와 관계없이 감독자가 위 명령으로 확인한다.
+
+화면이나 API의 동작 확인은 [QA 스킬](../../skills/desk/qa/1.1.0/SKILL.md)을, 집계와 개입 기록은 [로컬 검증 결과 읽기](../../tools/local-verification/README.md)를 따른다. 둘 다 서명된 결과를 대신하지 않는다.
+
 ## 서버 전체에 적용하는 수동 검증
 
 1. 신뢰한 커밋을 별도 작업 사본에 체크아웃한다. 프로젝트 루트에서 실행한다. 다른 작업과 빌드 디렉터리를 공유하지 않는다.

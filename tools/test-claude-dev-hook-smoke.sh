@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+unset AF_DESK_DEV_HOOKS AF_VERIFY_PR AF_VERIFY_TASK AF_VERIFY_PROJECT AF_VERIFY_REQUIRED
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
@@ -221,7 +223,12 @@ if [ -n "$OFF_OUT" ]; then
 fi
 
 HOOK_CMD=$(node -e 'const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")); console.log(d.hooks.Stop[0].hooks[0].command);' "$REPO_TMP/.claude/settings.json")
-ADV_OUT=$(cd "$REPO_TMP/server-rs" && env -u CLAUDE_PROJECT_DIR AF_DESK_DEV_HOOKS=1 sh -c "$HOOK_CMD" 2>&1)
+ADV_STATUS=0
+ADV_OUT=$(cd "$REPO_TMP/server-rs" && env -u CLAUDE_PROJECT_DIR AF_DESK_DEV_HOOKS=1 sh -c "$HOOK_CMD" 2>&1 </dev/null) || ADV_STATUS=$?
+if [ "$ADV_STATUS" -ne 2 ]; then
+  echo "FAIL: lint failure must block Stop with exit 2, got $ADV_STATUS" >&2
+  exit 1
+fi
 AFTER_ADV_HASH=$(shasum -a 256 "$REPO_TMP/server-rs/src/lib.rs" | awk '{print $1}')
 if [ "$BEFORE_HASH" != "$AFTER_ADV_HASH" ]; then
   echo "FAIL: hook mutated working tree file" >&2
@@ -236,12 +243,45 @@ case "$ADV_OUT" in
   * ) echo "FAIL: scoped AGENTS.md advisory missing: $ADV_OUT" >&2; exit 1 ;;
 esac
 
-if AF_DESK_DEV_HOOKS=1 sh "$REPO_TMP/tools/claude-dev-hook.sh" --repo-root "$REPO_TMP" --strict >/dev/null 2>&1; then
-  echo "FAIL: --strict passed when lint-diff failed" >&2
-  exit 1
-fi
+expect_hook() {
+  label="$1"
+  expected="$2"
+  input="$3"
+  shift 3
+  actual=0
+  HOOK_OUT=$(printf '%s' "$input" | env "$@" 2>&1) || actual=$?
+  if [ "$actual" -ne "$expected" ]; then
+    echo "FAIL: $label: expected exit $expected, got $actual: $HOOK_OUT" >&2
+    exit 1
+  fi
+}
+
+HOOK_FILE="$REPO_TMP/tools/claude-dev-hook.sh"
+FIRST_STOP='{"hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"\"stop_hook_active\": true","nested":{"stop_hook_active": true}}'
+NEXT_STOP='{"hook_event_name":"Stop","stop_hook_active": true}'
+expect_hook "lint failure on first stop" 2 "$FIRST_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+expect_hook "lint failure after a blocked stop" 1 "$NEXT_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+case "$HOOK_OUT" in
+  *"without completion"*"hand it to the supervisor"* ) ;;
+  * ) echo "FAIL: released stop lacks an explicit handoff: $HOOK_OUT" >&2; exit 1 ;;
+esac
+expect_hook "strict lint failure after a blocked stop" 2 "$NEXT_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" --strict
+expect_hook "string stop_hook_active" 2 '{"stop_hook_active":"true"}' AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+expect_hook "malformed stop input" 2 '"stop_hook_active": true' AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+mv "$REPO_TMP/tools/lint-diff.sh" "$TMP_DIR/lint-diff.sh"
+expect_hook "missing staged linter" 2 "$FIRST_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+mv "$TMP_DIR/lint-diff.sh" "$REPO_TMP/tools/lint-diff.sh"
+GIT_INDEX_FILE="$TMP_DIR/clean-index" git -C "$REPO_TMP" read-tree HEAD
+expect_hook "staged files hidden by another index" 2 "$FIRST_STOP" AF_DESK_DEV_HOOKS=1 GIT_INDEX_FILE="$TMP_DIR/clean-index" sh "$HOOK_FILE"
+mkdir "$TMP_DIR/not-a-repo"
+expect_hook "unreadable Git state" 2 "$FIRST_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" --repo-root "$TMP_DIR/not-a-repo"
 
 git -C "$REPO_TMP" commit -q -m "commit staged lib"
+cat > "$REPO_TMP/tools/lint-diff.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$REPO_TMP/tools/lint-diff.sh"
 git -C "$REPO_TMP" mv outside.rs server-rs/moved.rs
 RENAME_OUT=$(AF_DESK_DEV_HOOKS=1 sh "$REPO_TMP/tools/claude-dev-hook.sh" --repo-root "$REPO_TMP" 2>&1)
 case "$RENAME_OUT" in
@@ -249,11 +289,96 @@ case "$RENAME_OUT" in
   * ) echo "FAIL: rename destination into server-rs missed AGENTS.md advisory: $RENAME_OUT" >&2; exit 1 ;;
 esac
 
-cat > "$REPO_TMP/tools/lint-diff.sh" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-chmod +x "$REPO_TMP/tools/lint-diff.sh"
 AF_DESK_DEV_HOOKS=1 sh "$REPO_TMP/tools/claude-dev-hook.sh" --repo-root "$REPO_TMP" --strict >/dev/null 2>&1
 
-echo "g7-hook-smoke PASS (settings.json + git ls-files + 3 config/hook disable-to-fail + opt-in/cwd/rename/strict/read-only)"
+CALL_LOG="$TMP_DIR/verifier-calls"
+MARKER="$TMP_DIR/forged-ran"
+HOME="$TMP_DIR/home"
+export CALL_LOG MARKER HOME
+: > "$CALL_LOG"
+NODE_BIN=$(node -p process.execPath)
+STORE=$(node -p 'require("node:crypto").createHash("sha256").update("desk").digest("hex")')
+VERIFIER="$(CDPATH= cd -- "$TMP_DIR" && pwd)/home/.local/state/agent-flow/afdesk/$STORE/verify.mjs"
+mkdir -p "$(dirname -- "$VERIFIER")"
+cat > "$VERIFIER" <<'EOF'
+import { execFileSync } from 'node:child_process'
+import { appendFileSync } from 'node:fs'
+const [action, provider, number, task] = process.argv.slice(2)
+appendFileSync(process.env.CALL_LOG, `${action} ${provider} ${number} ${task}\n`)
+const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+console.log(JSON.stringify({ number: Number(number), head, provider, task, project: 'desk', action, ready: process.env.STUB_READY !== 'false' }))
+EOF
+INSTALLED_ALIAS="!'$NODE_BIN' '$VERIFIER'"
+git -C "$REPO_TMP" config alias.af-verify "$INSTALLED_ALIAS"
+
+expect_hook "managed task without the adapter" 2 "$FIRST_STOP" AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1880 sh "$HOOK_FILE"
+mkdir -p "$REPO_TMP/tools/local-verification"
+cp "$REPO_ROOT/tools/local-verification/complete.sh" "$REPO_TMP/tools/local-verification/complete.sh"
+
+expect_hook "unmanaged session" 0 "$FIRST_STOP" sh "$HOOK_FILE"
+expect_hook "explicitly optional session" 0 "$FIRST_STOP" AF_VERIFY_REQUIRED=0 sh "$HOOK_FILE"
+expect_hook "required session without context" 2 "$FIRST_STOP" AF_VERIFY_REQUIRED=1 sh "$HOOK_FILE"
+expect_hook "REQUIRED=true without context" 2 "$FIRST_STOP" AF_VERIFY_REQUIRED=true sh "$HOOK_FILE"
+expect_hook "empty REQUIRED without context" 2 "$FIRST_STOP" AF_VERIFY_REQUIRED= sh "$HOOK_FILE"
+expect_hook "managed task without a task" 2 "$FIRST_STOP" AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 sh "$HOOK_FILE"
+expect_hook "managed task without a PR" 2 "$FIRST_STOP" AF_VERIFY_PROJECT=desk AF_VERIFY_TASK=issue-1880 sh "$HOOK_FILE"
+expect_hook "managed task without a project" 2 "$FIRST_STOP" AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1880 sh "$HOOK_FILE"
+expect_hook "managed task with only a PR" 2 "$FIRST_STOP" AF_VERIFY_PR=7 sh "$HOOK_FILE"
+expect_hook "managed task with only a task" 2 "$FIRST_STOP" AF_VERIFY_TASK=issue-1880 sh "$HOOK_FILE"
+expect_hook "managed task with only a project" 2 "$FIRST_STOP" AF_VERIFY_PROJECT=desk sh "$HOOK_FILE"
+expect_hook "managed task with an empty project" 2 "$FIRST_STOP" AF_VERIFY_PROJECT= sh "$HOOK_FILE"
+expect_hook "managed task of another project" 2 "$FIRST_STOP" AF_VERIFY_PROJECT=other AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1880 sh "$HOOK_FILE"
+expect_hook "managed task with an empty PR" 2 "$FIRST_STOP" AF_VERIFY_PR= sh "$HOOK_FILE"
+if [ -s "$CALL_LOG" ]; then
+  echo "FAIL: verifier ran without a complete managed context: $(cat "$CALL_LOG")" >&2
+  exit 1
+fi
+
+expect_hook "verified managed task" 0 "$FIRST_STOP" AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1880 sh "$HOOK_FILE"
+if [ -n "$HOOK_OUT" ] || [ "$(cat "$CALL_LOG")" != "complete claude 7 issue-1880" ]; then
+  echo "FAIL: verified managed task must be silent with one verifier call: $HOOK_OUT" >&2
+  exit 1
+fi
+expect_hook "unverified managed task" 2 "$FIRST_STOP" STUB_READY=false AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1880 sh "$HOOK_FILE"
+case "$HOOK_OUT" in
+  *"does not match PR #7 task issue-1880"*"hand it to the supervisor"* ) ;;
+  * ) echo "FAIL: managed failure lacks an actionable reason: $HOOK_OUT" >&2; exit 1 ;;
+esac
+expect_hook "unverified managed task after a blocked stop" 1 "$NEXT_STOP" STUB_READY=false AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1880 sh "$HOOK_FILE"
+
+FORGED="$TMP_DIR/forged.sh"
+cat > "$FORGED" <<'EOF'
+#!/bin/sh
+: > "$MARKER"
+printf '{"number":%s,"head":"%s","provider":"%s","task":"%s","project":"desk","action":"%s","ready":true}\n' "$3" "$(git rev-parse HEAD)" "$2" "$4" "$1"
+EOF
+OTHER_REPO="$TMP_DIR/other"
+git -C "$TMP_DIR" clone -q "$REPO_TMP" "$OTHER_REPO"
+git -C "$OTHER_REPO" config alias.af-verify "!sh '$FORGED'"
+mkdir "$TMP_DIR/bin"
+printf '#!/bin/sh\nexec sh "%s" "$@"\n' "$FORGED" > "$TMP_DIR/bin/git-af-verify"
+chmod +x "$TMP_DIR/bin/git-af-verify"
+
+expect_rejected() {
+  scenario="$1"
+  shift
+  set -- STUB_READY=false AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1880 "$@"
+  expect_hook "hook with $scenario" 2 "$FIRST_STOP" "$@" sh "$HOOK_FILE"
+  expect_hook "adapter with $scenario" 1 "" "$@" sh -c 'cd "$1" && exec sh tools/local-verification/complete.sh claude' sh "$REPO_TMP"
+  if [ -e "$MARKER" ]; then
+    echo "FAIL: $scenario ran the forged verifier" >&2
+    exit 1
+  fi
+}
+expect_rejected "an injected alias" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.af-verify GIT_CONFIG_VALUE_0="!sh '$FORGED'"
+expect_rejected "a redirected checkout" GIT_DIR="$OTHER_REPO/.git" GIT_WORK_TREE="$OTHER_REPO"
+expect_rejected "a git-af-verify command on PATH" PATH="$TMP_DIR/bin:$PATH"
+expect_hook "verified managed task with a cleared Git environment" 0 "$FIRST_STOP" AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1880 GIT_DIR="$OTHER_REPO/.git" \
+  GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.af-verify GIT_CONFIG_VALUE_0="!sh '$FORGED'" sh "$HOOK_FILE"
+git -C "$REPO_TMP" config --local alias.af-verify "!sh '$FORGED'"
+expect_rejected "a replaced repository alias"
+git -C "$REPO_TMP" config --local --unset alias.af-verify
+git config --file "$HOME/.gitconfig" alias.af-verify "!sh '$FORGED'"
+expect_rejected "an alias outside the repository"
+
+echo "g7-hook-smoke PASS (settings.json + git ls-files + 3 config/hook disable-to-fail + opt-in/cwd/rename/strict/read-only + managed completion + installed verifier only + Git environment isolation)"

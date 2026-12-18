@@ -2,7 +2,7 @@ import { execFile, execFileSync } from 'node:child_process'
 import { createPublicKey, createHash, generateKeyPairSync, randomUUID, sign, verify } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join, dirname } from 'node:path'
+import { basename, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -37,10 +37,39 @@ function privateDir(path) {
 function evidence(project) {
   return join(homedir(), '.agentflow-desk', 'verified-projects', digest(project))
 }
+const pinned = ['verify.mjs','isolation.mjs','metrics.mjs','af-desk-tools']
+const ambient = /^(GIT_|AF_VERIFY_|AF_DESK_DEV_HOOKS$|CODEX_(?!HOME$|API_KEY$)|CLAUDE(CODE|_EFFORT|_PID|_PROJECT_DIR|_ENV_FILE)$|CLAUDE_CODE_(CHILD|ENTRYPOINT|EXECPATH|MESSAGING|SESSION|STARTER))/
+export function detach(env) {
+  const context = {...env}
+  for (const name of Object.keys(env)) if (ambient.test(name)) delete env[name]
+  return context
+}
+function integrity(cfg, key) {
+  const path = join(evidence(cfg.project),'integrity.json')
+  check(existsSync(path),'missing_integrity_pin')
+  const envelope = read(path)
+  check(typeof envelope?.payload==='string' && typeof envelope.signature==='string' &&
+    authentic(envelope,key),'invalid_integrity_signature')
+  const {project,files} = JSON.parse(envelope.payload)
+  check(project===cfg.project && pinned.every(name => {
+    const file = join(binDir,name)
+    return existsSync(file) && lstatSync(file).isFile() && files?.[name]===digest(readFileSync(file))
+  }),'integrity_mismatch')
+  return envelope.payload
+}
+function trusted(cfg) {
+  const policy = read(join(evidence(cfg.project),'policy.json'))
+  check(cfg.repo === policy.repo && cfg.branch === policy.branch, 'wrong_policy')
+  return {policy,pins:integrity(cfg,policy.key)}
+}
 function assertOrigin(repo) {
   check(/^[\w.-]+\/[\w.-]+$/.test(repo), 'invalid_repository')
   const origin = git('remote','get-url','origin').replace(/\.git$/,'')
   check(['https://github.com/', 'git@github.com:', 'ssh://git@github.com/'].some(p => origin === p + repo), 'wrong_origin')
+}
+function replaceable(prior, node, entry) {
+  const [,old,target] = prior.match(/^!'([^'\r\n]+)' '([^'\r\n]+)'$/) ?? []
+  return target===entry && isAbsolute(old) && basename(old)===basename(node)
 }
 function install(project, binary) {
   check(/^[\w.-]{1,128}$/.test(project) && binary, 'install_arguments')
@@ -54,9 +83,9 @@ function install(project, binary) {
   check(![process.execPath,entry].some(p => p.includes("'")), 'invalid_path')
   const alias = "!'" + process.execPath + "' '" + entry + "'"
   let prior
-  try { prior = git('config','--local','--get','alias.af-verify') }
+  try { prior = git('config','--local','--get-all','alias.af-verify') }
   catch(e) { if (e.status!==1) throw e }
-  check(!prior || prior === alias, 'alias_already_in_use')
+  check(!prior || replaceable(prior,process.execPath,entry), 'alias_already_in_use')
   privateDir(store)
   const keyPath = join(store,'signing.pem')
   if (!existsSync(keyPath)) {
@@ -71,19 +100,24 @@ function install(project, binary) {
     check(policy.repo === repo && policy.branch === branch && policy.key === key,'different_policy')
     check(read(join(store,'config.json')).common === common,'different_checkout')
   }
-  for (const [source,name] of [[here,'verify.mjs'], [binary,'af-desk-tools'],[join(binDir,'metrics.mjs'),'metrics.mjs']]) {
-    if (name === 'metrics.mjs' && !existsSync(source)) continue
+  const files = {}
+  for (const [source,name] of [[here,'verify.mjs'],[join(binDir,'isolation.mjs'),'isolation.mjs'],
+    [binary,'af-desk-tools'],[join(binDir,'metrics.mjs'),'metrics.mjs']]) {
     const temp = join(store,nonce())
     copyFileSync(source,temp)
     chmodSync(temp,0o700)
+    files[name] = digest(readFileSync(temp))
     renameSync(temp,join(store,name))
   }
   save(join(store,'config.json'),{repo,branch,project,common})
   git('config','--local','alias.af-verify',alias)
-  if (!existsSync(dir)) {
+  const pins = seal({project,files},readFileSync(keyPath))
+  if (existsSync(dir)) save(join(dir,'integrity.json'),pins)
+  else {
     const temp = dir + '.' + nonce()
     privateDir(temp)
     save(join(temp,'policy.json'),{repo,branch,key})
+    save(join(temp,'integrity.json'),pins)
     renameSync(temp,dir)
   }
   return {repo,branch,project,enabled:true}
@@ -112,7 +146,7 @@ export function decision(raw, plan, changed) {
   return { approved: data.verdict === 'approve' && data.findings.every(f => f.severity === 'minor'), findings:data.findings }
 }
 
-async function reviewer([provider,model,args], plan, changed, diff, folder, prior) {
+async function reviewer([provider,model,args], plan, changed, diff, folder, prior, env) {
   const session = nonce()
   const cwd = join(folder,session)
   privateDir(cwd)
@@ -128,7 +162,7 @@ async function reviewer([provider,model,args], plan, changed, diff, folder, prio
   ].join('\n')
   check(Buffer.byteLength(prompt)<110000,'review_too_large')
   const { stdout } = await call(provider,['--model',model,...args,'-p',prompt],
-    {cwd,timeout:540000,maxBuffer:512*1024})
+    {cwd,timeout:540000,maxBuffer:512*1024,env:{...process.env,...env}})
   const result = decision(stdout,plan,changed)
   return {...result,reviewer:{provider,model,session},digest:digest(stdout)}
 }
@@ -164,10 +198,10 @@ function targetFile(dir, project, task, head) {
 
 function phase(message) { process.stderr.write(message + '\n') }
 
-function tool(args, folder) {
+function tool(args, folder, env) {
   try {
     return JSON.parse(run(join(binDir,'af-desk-tools'), ['verify-change', ...args], {
-      env:{...process.env,AFDESK_FACTORY_EVIDENCE_DIR:folder}, timeout:3600000
+      env:{...process.env,...env,AFDESK_FACTORY_EVIDENCE_DIR:folder}, timeout:3600000
     }))
   } catch (error) {
     const reason = String(error.stderr ?? '').match(/^verify-change: ([a-z_]+|journey:[\w./-]+)(?: failed|\s*$)/)
@@ -185,7 +219,7 @@ export function scope(plan, from, paths, previous) {
   return {delta,unresolved}
 }
 
-async function collect(plan, from, folder, previous, reserve) {
+async function collect(plan, from, folder, previous, env, reserve) {
   const paths = git('diff','--no-renames','--name-only','-z',from,plan.head_sha,'--').split('\0').filter(Boolean)
   const {delta,unresolved}=scope(plan,from,paths,previous)
   const changed=[...delta,...unresolved]
@@ -193,7 +227,7 @@ async function collect(plan, from, folder, previous, reserve) {
   const diff=patch(from,delta)+(unresolved.length?'\nPrior findings still in scope:\n'+patch(plan.base_sha,unresolved):'')
   check(diff && !/^Binary files /m.test(diff) && Buffer.byteLength(diff)<96000,'manual_diff_required')
   reserve()
-  const results = await Promise.allSettled(models.map((model,i) => reviewer(model,plan,changed,diff,folder,previous?.findings?.[i])))
+  const results = await Promise.allSettled(models.map((model,i) => reviewer(model,plan,changed,diff,folder,previous?.findings?.[i],env)))
   for (const [i,r] of results.entries()) {
     if (r.status === 'rejected') phase(models[i][0] + ' review unavailable or malformed')
     else phase(JSON.stringify({model:models[i][1],approved:r.value.approved,findings:r.value.findings}))
@@ -217,10 +251,20 @@ function checkCheckout(head) {
   check(git('rev-parse','HEAD')===head,'target_changed')
 }
 
-async function execute(cfg, number, task, checkOnly) {
+function merge(cfg, number, head) {
+  try {
+    run('gh',['pr','merge',String(number),'--squash','--match-head-commit',head],
+      {env:{...process.env,GH_REPO:'github.com/'+cfg.repo}})
+  } catch { throw new Error('merge_failed') }
+  const pr = api('repos/'+cfg.repo+'/pulls/'+number)
+  check(pr.merged===true && pr.head?.sha===head && sha.test(pr.merge_commit_sha),'merge_not_confirmed')
+  return {merged:true,mergeCommit:pr.merge_commit_sha}
+}
+
+async function execute(cfg, {action,provider,number,task}) {
+  const checkOnly = action!=='verify'
   const dir = evidence(cfg.project)
-  const policy = read(join(dir,'policy.json'))
-  check(cfg.repo === policy.repo && cfg.branch === policy.branch, 'wrong_policy')
+  const {policy,pins} = trusted(cfg)
   const head = git('rev-parse','HEAD')
   const file = targetFile(dir,cfg.project,task,head)
   const stateFile = join(binDir,'pr-'+number+'.json')
@@ -230,11 +274,14 @@ async function execute(cfg, number, task, checkOnly) {
     if (e.code==='EEXIST') throw new Error('verification_in_progress')
     throw e
   }
-  let folder, pending=false, item
+  let folder, isolation, pending=false, item
   const interrupt=()=>{
-    if (folder) rmSync(folder,{recursive:true,force:true})
-    rmSync(lock,{recursive:true,force:true})
-    process.exit(130)
+    try { isolation?.cleanup() }
+    finally {
+      if (folder) rmSync(folder,{recursive:true,force:true})
+      rmSync(lock,{recursive:true,force:true})
+      process.exit(130)
+    }
   }
   process.once('SIGHUP',interrupt)
   process.once('SIGINT',interrupt)
@@ -248,13 +295,17 @@ async function execute(cfg, number, task, checkOnly) {
       const envelope = read(file)
       check(authentic(envelope,policy.key),'invalid_signature')
       const proof = JSON.parse(envelope.payload)
-      const target = JSON.parse(proof.receipt).target
+      const {target,regressions} = JSON.parse(proof.receipt)
       const age = epoch()-proof.issued
       check(proof.repo===cfg.repo && proof.branch===cfg.branch && proof.base===base && proof.pr===number &&
         target.head===head && target.project===cfg.project && target.run===task && age>=0 && age<=86400,'not_current')
       check(last.round===proof.round && last.receiptDigest===digest(envelope.payload),'not_current')
+      check(Number.isSafeInteger(regressions) && regressions>0,'missing_regressions')
       checkCheckout(head)
-      return {number,head,ready:true,round:proof.round}
+      const ready = {number,head,ready:true,round:proof.round}
+      if (action==='check') return ready
+      const bound = {...ready,action,provider,repo:cfg.repo,branch:cfg.branch,project:cfg.project,task,base,regressions}
+      return action==='merge' ? {...bound,...merge(cfg,number,head)} : bound
     }
     const report = (state, reason) => post(cfg.repo,head,state,'PR #'+number+' '+reason)
     report('pending','Independent reviews and regression checks')
@@ -268,7 +319,9 @@ async function execute(cfg, number, task, checkOnly) {
     const round = String(next.round)
     folder = mkdtempSync(join(tmpdir(),'af-local-review-'))
     chmodSync(folder,0o700)
-    const plan = tool(['--round',round,'--plan',base],folder)
+    const {createIsolation} = await import('./isolation.mjs')
+    isolation = await createIsolation(folder)
+    const plan = tool(['--round',round,'--plan',base],folder,isolation.env)
     check(plan.head_sha===head && plan.base_sha===mergeBase && plan.round===next.round,'plan_changed')
     if (next.approvals) {
       item = record.attempts.at(-1)
@@ -276,7 +329,7 @@ async function execute(cfg, number, task, checkOnly) {
     } else {
       item = {round:next.round,head,mergeBase,paths:plan.paths,manifest:plan.manifest_sha256,started:epoch(),outcome:'incomplete'}
       phase('Review round '+round+' of 3')
-      const pair = await collect(plan,next.from,folder,record.attempts.findLast(a=>a.reviewed || a.approvals),()=>{
+      const pair = await collect(plan,next.from,folder,record.attempts.findLast(a=>a.reviewed || a.approvals),isolation.env,()=>{
         record.attempts.push(item)
         persist()
       })
@@ -298,12 +351,13 @@ async function execute(cfg, number, task, checkOnly) {
       return path
     })
     phase('Building and checking regression journeys')
-    const execution = tool(['--round',round,base,cfg.project,task,...files],folder)
+    const execution = tool(['--round',round,base,cfg.project,task,...files],folder,isolation.env)
     check(execution.head_sha===head && execution.base_sha===mergeBase && execution.regressions>0,'wrong_execution')
     const receipt = readFileSync(targetFile(folder,cfg.project,task,head),'utf8')
     check(JSON.parse(receipt).report===execution.report_sha256,'wrong_report')
     check(status(cfg,number,head)===base,'target_changed')
     checkCheckout(head)
+    check(integrity(cfg,policy.key)===pins,'integrity_mismatch')
     const envelope = seal({repo:cfg.repo,branch:cfg.branch,base,pr:number,issued:epoch(),round:item.round,receipt},
       readFileSync(join(binDir,'signing.pem')))
     check(authentic(envelope,policy.key),'key_mismatch')
@@ -327,24 +381,44 @@ async function execute(cfg, number, task, checkOnly) {
     process.off('SIGHUP',interrupt)
     process.off('SIGINT',interrupt)
     process.off('SIGTERM',interrupt)
-    if (folder) rmSync(folder,{recursive:true,force:true})
-    rmSync(lock,{recursive:true,force:true})
+    try { await isolation?.cleanup() }
+    finally {
+      if (folder) rmSync(folder,{recursive:true,force:true})
+      rmSync(lock,{recursive:true,force:true})
+    }
   }
+}
+
+export function request(args, env, project) {
+  const action = ['check','complete','merge'].includes(args[0]) ? args[0] : 'verify'
+  const rest = args.slice(action==='verify' ? 0 : 1)
+  const gated = action==='complete' || action==='merge'
+  const provider = gated ? rest.shift() : undefined
+  check(gated ? ['claude','codex','agy'].includes(provider) && rest.length===2 : rest.length<=2,'invalid_arguments')
+  const decimal = /^[1-9]\d*$/
+  const name = /^[A-Za-z0-9_.:-]{1,256}$/
+  const [pr='',task='pr-'+pr] = rest
+  check(decimal.test(pr) && Number.isSafeInteger(Number(pr)) && name.test(task),'invalid_arguments')
+  const {AF_VERIFY_PR:managedPr,AF_VERIFY_TASK:managedTask,AF_VERIFY_PROJECT:managedProject,AF_VERIFY_REQUIRED:required='0'} = env
+  if (required!=='0' || [managedPr,managedTask,managedProject].some(value=>value!==undefined)) {
+    check(decimal.test(managedPr ?? '') && name.test(managedTask ?? '') && managedProject!=='','missing_managed_context')
+    check(managedPr===pr && managedTask===task && (managedProject===undefined || managedProject===project),'managed_target_mismatch')
+  }
+  return {action,provider,number:Number(pr),task}
 }
 
 async function main(args) {
   check(!process.env.CI,'local_only')
+  const context = detach(process.env)
   if (args[0]==='install') return install(args[1],args[2])
   const cfg = read(join(binDir,'config.json'))
   check(realpathSync(git('rev-parse','--git-common-dir'))===cfg.common,'different_checkout')
   assertOrigin(cfg.repo)
-  if (args[0]==='metrics') return (await import('./metrics.mjs')).metrics(binDir,read(join(evidence(cfg.project),'policy.json')).key,args.slice(1),{authentic,save,seal})
-  const checkOnly = args[0]==='check'
-  if (checkOnly) args.shift()
-  const number = Number(args[0])
-  const task = args[1] ?? 'pr-'+number
-  check(Number.isSafeInteger(number) && number>0 && args.length<=2 && /^[A-Za-z0-9_.:-]{1,256}$/.test(task),'invalid_arguments')
-  return execute(cfg,number,task,checkOnly)
+  if (args[0]==='metrics') {
+    const {policy} = trusted(cfg)
+    return (await import('./metrics.mjs')).metrics(binDir,policy.key,args.slice(1),{authentic,save,seal})
+  }
+  return execute(cfg,request(args,context,cfg.project))
 }
 
 if (process.argv[1] && realpathSync(process.argv[1])===here) {

@@ -16,6 +16,7 @@ import {
 } from "node:http";
 import { type AddressInfo, createServer, connect as netConnect, type Socket } from "node:net";
 import { delimiter, join } from "node:path";
+import { LspReadResponseSchema } from "@codeden/contracts";
 import {
   type Browser,
   type BrowserContext,
@@ -498,13 +499,36 @@ test.describe("LS6 web code analysis on a real Desk server", () => {
       await expect(page.getByText("요청을 취소했습니다.")).toBeVisible();
       await expect(run).toBeEnabled();
 
-      const diag = page.getByRole("button", { name: /4행 27열 · 오류 · .*없는함수/ });
+      const diag = page
+        .getByRole("button", { name: /^4행 27열 · 오류 · / })
+        .filter({ hasText: "(E0425)" });
+      let reply: unknown;
       await retryUntilVisible(diag, async () => {
         const before = queries.length;
+        const response = page.waitForResponse((res) => res.url().endsWith("/api/lsp/query"));
         await run.dblclick();
+        reply = await (await response).json();
         await expect(run).toBeEnabled({ timeout: 30_000 });
         expect(queries.length - before).toBe(1);
       });
+      const sourceLine = Buffer.from(MAIN_RS.split("\n")[3] ?? "", "utf8");
+      const startCharacter = sourceLine.indexOf("없는함수");
+      const unresolved = LspReadResponseSchema.parse(reply).diagnostics.filter(
+        (d) => d.code === "E0425",
+      );
+      expect(unresolved).toMatchObject([
+        {
+          path: "src/main.rs",
+          severity: 1,
+          range: {
+            startLine: 3,
+            startCharacter,
+            endLine: 3,
+            endCharacter: startCharacter + Buffer.byteLength("없는함수", "utf8"),
+            encoding: "utf-8",
+          },
+        },
+      ]);
       expect(JSON.parse(queries.at(-1) ?? "{}")).toMatchObject({
         language: "rust",
         operation: "diagnostics",

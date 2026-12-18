@@ -96,7 +96,7 @@ async fn spawn_test_server_on_port(
     let cfg = Config {
         host: "127.0.0.1".to_string(),
         port,
-        attach_port: None,
+        attach_port: Some(0),
         token: TEST_TOKEN.to_string(),
         host_mode: HostMode::Normal,
         headless_host: true,
