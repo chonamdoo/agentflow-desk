@@ -1,0 +1,212 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { save, seal } from './verify.mjs'
+
+const adapter = fileURLToPath(new URL('complete.sh', import.meta.url))
+const providers = ['claude', 'codex', 'agy']
+
+const digest = value => createHash('sha256').update(value).digest('hex')
+const stub = `import { appendFileSync } from 'node:fs'
+appendFileSync(process.env.CALL_LOG, process.argv.slice(2).join(' ') + '\\n')
+process.stdout.write(process.env.STUB_OUTPUT)
+process.exitCode = Number(process.env.STUB_STATUS)
+`
+
+function sandbox(t) {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'af-complete-')))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const cwd = join(home, 'repo')
+  const bin = join(home, 'bin')
+  for (const path of [cwd, bin]) mkdirSync(path)
+  const base = {
+    HOME: home, PATH: [bin, dirname(process.execPath), '/usr/bin', '/bin'].join(':'),
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    AF_VERIFY_PR: '7', AF_VERIFY_TASK: 'issue-1880', AF_VERIFY_PROJECT: 'desk'
+  }
+  const options = { cwd, env: base, encoding: 'utf8', timeout: 60000 }
+  const git = (...args) => execFileSync('git', args, options).trim()
+  const commit = () => {
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'fixture')
+    return git('rev-parse', 'HEAD')
+  }
+  const spawn = (command, args, context) => spawnSync(command, args, { ...options, env: { ...base, ...context } })
+  const complete = (args, context) => spawn('sh', [adapter, ...args], context)
+  const refuse = (reason, args, context) => {
+    const run = complete(args, context)
+    assert.deepEqual([run.status, run.stdout], [1, ''], run.stderr)
+    assert.match(run.stderr, reason)
+  }
+  const store = project => join(home, '.local/state/agent-flow/afdesk', digest(project))
+  const alias = path => git('config', '--local', 'alias.af-verify', `!'${process.execPath}' '${path}'`)
+  git('init', '-q')
+  return { home, cwd, bin, git, commit, spawn, complete, refuse, store, alias, head: commit() }
+}
+
+function setup(t) {
+  const box = sandbox(t)
+  const { home, head, store, alias } = box
+  const log = join(home, 'calls')
+  writeFileSync(log, '')
+  for (const project of ['desk', 'other']) {
+    mkdirSync(store(project), { recursive: true })
+    writeFileSync(join(store(project), 'verify.mjs'), stub)
+  }
+  alias(join(store('desk'), 'verify.mjs'))
+  const result = (provider, extra) =>
+    ({ number: 7, head, provider, task: 'issue-1880', project: 'desk', action: 'complete', ready: true, ...extra })
+  const context = ({ args = ['claude'], output = JSON.stringify(result(args[0])), status = 0, context } = {}) =>
+    [args, { CALL_LOG: log, STUB_OUTPUT: output, STUB_STATUS: String(status), ...context }]
+  const accept = (expected, input) => {
+    const run = box.complete(...context(input))
+    assert.equal(run.status, 0, run.stderr)
+    assert.deepEqual(JSON.parse(run.stdout), expected)
+  }
+  const reject = (reason, input) => box.refuse(reason, ...context(input))
+  return { ...box, result, accept, reject, calls: () => readFileSync(log, 'utf8') }
+}
+
+test('every provider completes through one read-only verifier call', t => {
+  const { accept, result, calls } = setup(t)
+  for (const provider of providers)
+    accept(result(provider), { args: [provider], output: JSON.stringify(result(provider, { round: 1 })) })
+  assert.equal(calls(), providers.map(provider => `complete ${provider} 7 issue-1880\n`).join(''))
+})
+
+test('every provider is rejected when the verifier fails, skips or is not installed despite a ready payload', t => {
+  const { git, reject } = setup(t)
+  const rejectAll = status => {
+    for (const provider of providers) reject(/no accepted evidence/, { args: [provider], status })
+  }
+  for (const status of [1, 2, 77]) rejectAll(status)
+  git('config', '--unset', 'alias.af-verify')
+  rejectAll(0)
+})
+
+test('empty, malformed, skipped and mismatched results are rejected', t => {
+  const { reject, result } = setup(t)
+  const ready = JSON.stringify(result('claude'))
+  const mismatched = [
+    { ready: false }, { ready: 'true' }, { ready: undefined, skipped: true },
+    { number: 8 }, { number: '7' }, { head: 'a'.repeat(40) }, { head: undefined },
+    { provider: 'codex' }, { provider: undefined }, { task: 'issue-1881' }, { task: undefined },
+    { project: 'other' }, { project: undefined }, { action: 'check' }, { action: undefined }
+  ].map(extra => JSON.stringify(result('claude', extra)))
+  for (const output of ['', 'ok', 'null', 'true', '[]', '{}', ready.slice(0, -1), ready + '\n' + ready, ...mismatched])
+    reject(/does not match/, { output })
+})
+
+test('evidence for a previous commit is rejected after HEAD moves', t => {
+  const { accept, reject, commit, result } = setup(t)
+  accept(result('claude'))
+  commit()
+  reject(/does not match/)
+})
+
+test('invalid context never reaches the verifier', t => {
+  const { reject, calls } = setup(t)
+  for (const pr of [undefined, '', '0', '07', '-7', '7.0', '7x', ' 7', '7\n', '9'.repeat(16)])
+    reject(/AF_VERIFY_PR/, { context: { AF_VERIFY_PR: pr } })
+  for (const task of [undefined, '', 'a b', 'a/b', '$(id)', 'a\nb', 'a'.repeat(257)])
+    reject(/AF_VERIFY_TASK/, { context: { AF_VERIFY_TASK: task } })
+  for (const project of [undefined, '', '-desk', 'a b', '../desk', 'desk\n', 'a'.repeat(129)])
+    reject(/AF_VERIFY_PROJECT/, { context: { AF_VERIFY_PROJECT: project } })
+  for (const args of [[], ['unknown'], ['Claude'], ['claude', 'codex']]) reject(/usage|unsupported provider/, { args })
+  assert.equal(calls(), '')
+})
+
+test('a task that resembles an option stays an argument', t => {
+  const { accept, result } = setup(t)
+  const expected = result('claude', { task: '--version' })
+  accept(expected, { output: JSON.stringify(expected), context: { AF_VERIFY_TASK: '--version' } })
+})
+
+test('only the alias installed for the supervised project and this Node reaches a verifier', t => {
+  const { home, bin, git, accept, reject, alias, store, result, calls } = setup(t)
+  const marker = join(home, 'marker')
+  const forged = join(home, 'forged.mjs')
+  const installed = join(store('desk'), 'verify.mjs')
+  writeFileSync(forged, `import { writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(marker)}, '')
+console.log(${JSON.stringify(JSON.stringify(result('claude')))})
+`)
+  const unexecuted = input => {
+    reject(/alias\.af-verify is not the verifier installed/, input)
+    assert.deepEqual([existsSync(marker), calls()], [false, ''])
+  }
+  unexecuted({ context: { AF_VERIFY_PROJECT: 'other' } })
+  alias(join(store('other'), 'verify.mjs'))
+  unexecuted()
+  alias(forged)
+  unexecuted()
+  for (const value of [`!'/old/node' '${installed}'`, `!'${process.execPath}' '${installed}' ; '${process.execPath}' '${forged}'`]) {
+    git('config', '--local', 'alias.af-verify', value)
+    unexecuted()
+  }
+  alias(installed)
+  git('config', 'extensions.worktreeConfig', 'true')
+  git('config', '--worktree', 'alias.af-verify', `!'${process.execPath}' '${forged}'`)
+  unexecuted()
+  git('config', '--worktree', '--unset', 'alias.af-verify')
+
+  writeFileSync(join(bin, 'git-af-verify'), `#!/bin/sh\nexec '${process.execPath}' '${forged}'\n`, { mode: 0o700 })
+  const injected = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'alias.af-verify', GIT_CONFIG_VALUE_0: `!'${process.execPath}' '${forged}'` }
+  accept(result('claude'), { context: injected })
+  assert.deepEqual([existsSync(marker), calls()], [false, 'complete claude 7 issue-1880\n'])
+})
+
+test('a real isolated install accepts signed evidence and rejects a replaced alias, missing task and other project', t => {
+  const { home, cwd, bin, git, spawn, complete, refuse, store, alias, head } = sandbox(t)
+  const remote = { full_name: 'example/project' }
+  git('remote', 'add', 'origin', 'https://github.com/example/project.git')
+  const pull = { number: 7, state: 'open', head: { repo: remote, sha: head }, base: { repo: remote, ref: 'main', sha: head } }
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh
+case "$*" in
+  repo*) printf example/project ;;
+  *pulls/7) printf '%s' '${JSON.stringify(pull)}' ;;
+  *branches/main) printf '%s' '${JSON.stringify({ commit: { sha: head } })}' ;;
+  *) printf '{"default_branch":"main"}' ;;
+esac
+`, { mode: 0o700 })
+  const tools = join(home, 'tools')
+  writeFileSync(tools, '#!/bin/sh\nexit 1\n', { mode: 0o700 })
+  const install = spawn(process.execPath, [fileURLToPath(new URL('verify.mjs', import.meta.url)), 'install', 'desk', tools],
+    { AF_VERIFY_PR: undefined, AF_VERIFY_TASK: undefined, AF_VERIFY_PROJECT: undefined, CI: undefined })
+  assert.equal(install.status, 0, install.stderr)
+
+  const key = readFileSync(join(store('desk'), 'signing.pem'))
+  const envelope = seal({
+    repo: 'example/project', branch: 'main', base: head, pr: 7, issued: Math.floor(Date.now() / 1000), round: 1,
+    receipt: JSON.stringify({ target: { project: 'desk', head, run: 'issue-1880' }, regressions: 1 })
+  }, key)
+  save(join(home, '.agentflow-desk/verified-projects', digest('desk'), digest(['desk', 'issue-1880', head].join('\0')) + '.json'), envelope)
+  save(join(store('desk'), 'pr-7.json'),
+    seal({ number: 7, attempts: [{ head, round: 1, outcome: 'passed', reviewed: true, receiptDigest: digest(envelope.payload) }] }, key))
+
+  const local = { CI: undefined }
+  for (const provider of providers) {
+    const run = complete([provider], local)
+    assert.equal(run.status, 0, run.stderr)
+    assert.deepEqual(JSON.parse(run.stdout),
+      { number: 7, head, provider, task: 'issue-1880', project: 'desk', action: 'complete', ready: true })
+  }
+  refuse(/not_current[^]*no accepted evidence/, ['claude'], { ...local, AF_VERIFY_TASK: 'never-verified' })
+  refuse(/not the verifier installed/, ['claude'], { ...local, AF_VERIFY_PROJECT: 'other' })
+  refuse(/AF_VERIFY_PROJECT/, ['claude'], { ...local, AF_VERIFY_PROJECT: undefined })
+
+  const marker = join(cwd, 'marker')
+  const forged = join(home, 'forged.mjs')
+  writeFileSync(forged, `import { writeFileSync } from 'node:fs'
+writeFileSync(${JSON.stringify(marker)}, '')
+const [action, provider, number, task] = process.argv.slice(2)
+console.log(JSON.stringify({ number: Number(number), head: '${head}', provider, task, project: 'desk', action, ready: true }))
+`)
+  alias(forged)
+  refuse(/not the verifier installed/, ['claude'], { ...local, AF_VERIFY_TASK: 'never-verified' })
+  assert.equal(existsSync(marker), false)
+})
