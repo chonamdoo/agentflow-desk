@@ -1827,7 +1827,7 @@ fn is_claude_sidechain_event(val: &Value) -> bool {
         })
 }
 
-fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot) {
+fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot, saw_result: bool) {
     if val.get("type").and_then(Value::as_str) != Some("assistant") {
         return;
     }
@@ -1867,42 +1867,96 @@ fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot) {
     )
     .unwrap_or(0)
     .max(0);
+    let reas = json_i64(
+        usage,
+        &[
+            "thinking_tokens",
+            "thinkingTokens",
+            "reasoning_tokens",
+            "reasoningTokens",
+        ],
+    )
+    .unwrap_or(0)
+    .max(0);
     let (w5m, w1h, has_granular) = extract_claude_cache_creation_split(usage, cw);
     let effective_cw = cw.max(w5m + w1h);
-    if inp + out + cr + effective_cw == 0 {
+    if inp + out + cr + effective_cw + reas == 0 {
         return;
     }
     let is_sidechain = is_claude_sidechain_event(val);
     let msg_id = non_empty_trimmed(message.get("id"));
-    let metrics = snapshot.cache_metrics_mut();
-    let is_new_message = match msg_id {
-        Some(id) => metrics.seen_message_ids.insert(id),
-        None => true,
-    };
-    let step_context = inp + cr + effective_cw;
-    if !is_sidechain && step_context > 0 {
-        metrics.last_context_tokens = Some(step_context);
-        metrics.peak_context_tokens = Some(
-            metrics
-                .peak_context_tokens
-                .map_or(step_context, |prev| prev.max(step_context)),
-        );
-    }
-    if is_new_message {
-        metrics.api_request_count = Some(metrics.api_request_count.unwrap_or(0) + 1);
-        if has_granular || effective_cw > 0 {
-            metrics.cache_write_5m_tokens = Some(metrics.cache_write_5m_tokens.unwrap_or(0) + w5m);
-            metrics.cache_write_1h_tokens = Some(metrics.cache_write_1h_tokens.unwrap_or(0) + w1h);
+    let (delta_inp, delta_out, delta_cr, delta_cw, delta_reas) = {
+        let metrics = snapshot.cache_metrics_mut();
+        let is_new_message = match msg_id.as_ref() {
+            Some(id) => metrics.seen_message_ids.insert(id.clone()),
+            None => true,
+        };
+        let step_context = inp + cr + effective_cw;
+        if !is_sidechain && step_context > 0 {
+            metrics.last_context_tokens = Some(step_context);
+            metrics.peak_context_tokens = Some(
+                metrics
+                    .peak_context_tokens
+                    .map_or(step_context, |prev| prev.max(step_context)),
+            );
         }
+        if is_new_message {
+            metrics.api_request_count = Some(metrics.api_request_count.unwrap_or(0) + 1);
+            if has_granular || effective_cw > 0 {
+                metrics.cache_write_5m_tokens =
+                    Some(metrics.cache_write_5m_tokens.unwrap_or(0) + w5m);
+                metrics.cache_write_1h_tokens =
+                    Some(metrics.cache_write_1h_tokens.unwrap_or(0) + w1h);
+            }
+        }
+        if saw_result {
+            (0, 0, 0, 0, 0)
+        } else if let Some(id) = msg_id {
+            let prev = metrics
+                .assistant_message_usage
+                .get(&id)
+                .copied()
+                .unwrap_or([0; 5]);
+            let next = [
+                prev[0].max(inp),
+                prev[1].max(out),
+                prev[2].max(cr),
+                prev[3].max(effective_cw),
+                prev[4].max(reas),
+            ];
+            metrics.assistant_message_usage.insert(id, next);
+            (
+                next[0] - prev[0],
+                next[1] - prev[1],
+                next[2] - prev[2],
+                next[3] - prev[3],
+                next[4] - prev[4],
+            )
+        } else {
+            (inp, out, cr, effective_cw, reas)
+        }
+    };
+    if !saw_result {
+        snapshot.input_tokens = snapshot.input_tokens.saturating_add(delta_inp);
+        snapshot.output_tokens = snapshot.output_tokens.saturating_add(delta_out);
+        snapshot.cache_read_tokens = snapshot.cache_read_tokens.saturating_add(delta_cr);
+        snapshot.cache_write_tokens = snapshot.cache_write_tokens.saturating_add(delta_cw);
+        snapshot.reasoning_tokens = snapshot.reasoning_tokens.saturating_add(delta_reas);
+        snapshot.usage_observed = true;
     }
 }
 
 fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
-    snapshot.input_tokens = 0;
-    snapshot.output_tokens = 0;
-    snapshot.cache_read_tokens = 0;
-    snapshot.cache_write_tokens = 0;
-    snapshot.reasoning_tokens = 0;
+    let has_result_tokens = res.get("usage").is_some_and(Value::is_object)
+        || res.get("modelUsage").is_some_and(Value::is_object);
+    if has_result_tokens {
+        snapshot.input_tokens = 0;
+        snapshot.output_tokens = 0;
+        snapshot.cache_read_tokens = 0;
+        snapshot.cache_write_tokens = 0;
+        snapshot.reasoning_tokens = 0;
+        snapshot.usage_observed = false;
+    }
     snapshot.reported_cost_usd = None;
 
     if let Some(m) = non_empty_trimmed(res.get("model")) {
@@ -2000,7 +2054,7 @@ pub(crate) fn ingest_claude_value(
     {
         snapshot.cache_metrics_mut().compact_boundary_seen = true;
     }
-    apply_claude_assistant_usage(val, snapshot);
+    apply_claude_assistant_usage(val, snapshot, *saw_result);
     let is_result = val.get("type").and_then(Value::as_str) == Some("result");
     let has_usage_fields = val.get("usage").is_some()
         || val.get("modelUsage").is_some()
@@ -3463,5 +3517,113 @@ mod tests {
             &claude_cli_version_key(&fixture.cli),
             Some(fixture.model),
         );
+    }
+
+    #[test]
+    fn claude_assistant_message_usage_is_tracked_without_result_and_deduplicates_message_id() {
+        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut saw_result = false;
+        super::ingest_claude_value(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg_1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 4400,
+                        "output_tokens": 10,
+                        "cache_read_input_tokens": 200
+                    }
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        assert!(snapshot.has_usage());
+        assert!(snapshot.usage_observed);
+        assert_eq!(snapshot.input_tokens, 4400);
+        assert_eq!(snapshot.output_tokens, 10);
+        assert_eq!(snapshot.cache_read_tokens, 200);
+        assert_eq!(snapshot.last_context_tokens(), Some(4600));
+        assert_eq!(snapshot.api_request_count(), Some(1));
+
+        super::ingest_claude_value(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg_1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 4400,
+                        "output_tokens": 55,
+                        "cache_read_input_tokens": 200
+                    }
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        assert_eq!(snapshot.input_tokens, 4400);
+        assert_eq!(snapshot.output_tokens, 55);
+        assert_eq!(snapshot.cache_read_tokens, 200);
+        assert_eq!(snapshot.api_request_count(), Some(1));
+
+        super::ingest_claude_value(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg_2",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 1000,
+                        "output_tokens": 45
+                    }
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        assert_eq!(snapshot.input_tokens, 5400);
+        assert_eq!(snapshot.output_tokens, 100);
+        assert_eq!(snapshot.api_request_count(), Some(2));
+
+        super::ingest_claude_value(
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "usage": {
+                    "input_tokens": 5400,
+                    "output_tokens": 105,
+                    "cache_read_input_tokens": 200
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        assert!(saw_result);
+        assert!(snapshot.usage_observed);
+        assert_eq!(snapshot.input_tokens, 5400);
+        assert_eq!(snapshot.output_tokens, 105);
+        assert_eq!(snapshot.cache_read_tokens, 200);
+    }
+
+    #[test]
+    fn claude_cost_only_result_without_assistant_usage_keeps_usage_observed_false() {
+        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut saw_result = false;
+        super::ingest_claude_value(
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.04
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        assert!(saw_result);
+        assert!(!snapshot.usage_observed);
+        assert!(!snapshot.has_tokens());
+        assert_eq!(snapshot.reported_cost_usd, Some(0.04));
+        assert!(snapshot.has_usage());
     }
 }

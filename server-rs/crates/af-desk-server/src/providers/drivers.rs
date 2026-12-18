@@ -726,52 +726,26 @@ where
     tracker.activity_sink = handles.activity_sink.clone();
     tracker.evidence_sink = evidence_sink;
     tracker.live_progress_tx = live_progress_tx;
-    enum CollectRaceOutcome {
-        Cancelled,
-        Collected(
-            Box<Result<Result<CollectedChildOutput, std::io::Error>, tokio::time::error::Elapsed>>,
+    let collected = tokio::time::timeout(
+        timeout,
+        collect_child_output_with_limits_and_control(
+            &mut child,
+            ChildCollectConfig {
+                child_pgid,
+                reap_grace,
+                stdout_cap: MAX_CLI_STDOUT_BYTES,
+                stderr_cap: MAX_CLI_STDERR_BYTES,
+                heartbeat_interval: handles.heartbeat_interval,
+                startup_timeout,
+                inactivity_timeout: Some(inactivity_timeout),
+            },
+            tracker,
+            control,
+            handles.cancel_rx,
+            on_progress,
         ),
-    }
-    let approval_for_cancel = control.tool_approval.clone();
-    let race_outcome = tokio::select! {
-        biased;
-        _ = wait_cancel_opt(handles.cancel_rx) => CollectRaceOutcome::Cancelled,
-        outcome = tokio::time::timeout(
-            timeout,
-            collect_child_output_with_limits_and_control(
-                &mut child,
-                ChildCollectConfig {
-                    child_pgid,
-                    reap_grace,
-                    stdout_cap: MAX_CLI_STDOUT_BYTES,
-                    stderr_cap: MAX_CLI_STDERR_BYTES,
-                    heartbeat_interval: handles.heartbeat_interval,
-                    startup_timeout,
-                    inactivity_timeout: Some(inactivity_timeout),
-                },
-                tracker,
-                control,
-                on_progress,
-            ),
-        ) => CollectRaceOutcome::Collected(Box::new(outcome)),
-    };
-
-    let collected = match race_outcome {
-        CollectRaceOutcome::Cancelled => {
-            if let Some(ctx) = &approval_for_cancel {
-                ctx.expire_all_pending_for_turn("turn_cancelled").await;
-            }
-            let wait_limit = reap_grace + Duration::from_secs(1);
-            tokio::join!(reap_child_process_group(child_pgid, reap_grace), async {
-                let _ = tokio::time::timeout(wait_limit, child.wait()).await;
-            });
-            pgid_guard.disarm();
-            let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
-            cli_err.usage = usage_sink.lock().ok().and_then(|g| g.clone()).map(Box::new);
-            return Err(cli_err);
-        }
-        CollectRaceOutcome::Collected(outcome) => *outcome,
-    };
+    )
+    .await;
 
     let CollectedChildOutput {
         status,
@@ -782,9 +756,19 @@ where
         claude_terminal,
         stream_terminal,
     } = match collected {
-        Ok(Ok(output)) => {
+        Ok(Ok(ChildCollectOutcome::Completed(output))) => {
             pgid_guard.disarm();
             output
+        }
+        Ok(Ok(ChildCollectOutcome::Cancelled { usage })) => {
+            #[cfg(not(unix))]
+            let _ = child.start_kill();
+            pgid_guard.disarm();
+            let mut cli_err = CliTurnError::new("turn_cancelled", "Turn was cancelled");
+            cli_err.usage = usage
+                .or_else(|| usage_sink.lock().ok().and_then(|g| g.clone()))
+                .map(Box::new);
+            return Err(cli_err);
         }
         Ok(Err(err)) => {
             let wait_limit = reap_grace + Duration::from_secs(1);
@@ -2385,15 +2369,11 @@ pub fn is_safe_child_pgid(pgid: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn signal_process_group(pgid: u32, signal: &str) -> bool {
-    if !is_safe_child_pgid(pgid) {
-        return false;
-    }
+fn signal_process_target(target: &str, signal: &str) -> bool {
     let sig_arg = format!("-{signal}");
-    let target = format!("-{pgid}");
     for kill_bin in ["/bin/kill", "/usr/bin/kill"] {
         match std::process::Command::new(kill_bin)
-            .args([sig_arg.as_str(), "--", target.as_str()])
+            .args([sig_arg.as_str(), "--", target])
             .env("LC_ALL", "C")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2409,6 +2389,24 @@ fn signal_process_group(pgid: u32, signal: &str) -> bool {
         }
     }
     false
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) -> bool {
+    if !is_safe_child_pgid(pgid) {
+        return false;
+    }
+    let target = format!("-{pgid}");
+    signal_process_target(&target, signal)
+}
+
+#[cfg(unix)]
+fn signal_process(pid: u32, signal: &str) -> bool {
+    if !is_safe_child_pgid(pid) {
+        return false;
+    }
+    let target = pid.to_string();
+    signal_process_target(&target, signal)
 }
 
 #[cfg(unix)]
@@ -2760,12 +2758,37 @@ pub(crate) struct CollectedChildOutput {
     pub(crate) stream_terminal: StreamTerminal,
 }
 
-async fn wait_cancel_opt(cancel_rx: Option<oneshot::Receiver<()>>) {
+pub(crate) enum ChildCollectOutcome {
+    Completed(CollectedChildOutput),
+    Cancelled { usage: Option<CliUsageSnapshot> },
+}
+
+async fn wait_cancel_opt_mut(cancel_rx: &mut Option<oneshot::Receiver<()>>) {
     match cancel_rx {
         Some(rx) => {
             let _ = rx.await;
         }
         None => std::future::pending().await,
+    }
+}
+
+fn signal_child_cancel(child_pid: Option<u32>, child_pgid: Option<u32>, signal: &str) -> bool {
+    #[cfg(unix)]
+    {
+        if let Some(pgid) = child_pgid
+            && signal_process_group(pgid, signal)
+        {
+            return true;
+        }
+        if let Some(pid) = child_pid {
+            return signal_process(pid, signal);
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (child_pid, child_pgid, signal);
+        false
     }
 }
 
@@ -2803,7 +2826,7 @@ pub(crate) async fn collect_child_output_with_limits<F>(
 where
     F: FnMut(CliProgressSignal),
 {
-    collect_child_output_with_limits_and_control(
+    match collect_child_output_with_limits_and_control(
         child,
         cfg,
         tracker,
@@ -2813,9 +2836,17 @@ where
             tool_approval: None,
             live_progress: None,
         },
+        None,
         on_progress,
     )
-    .await
+    .await?
+    {
+        ChildCollectOutcome::Completed(output) => Ok(output),
+        ChildCollectOutcome::Cancelled { .. } => Err(std::io::Error::new(
+            ErrorKind::Interrupted,
+            "turn_cancelled",
+        )),
+    }
 }
 
 pub(crate) async fn collect_child_output_with_limits_and_control<F>(
@@ -2823,8 +2854,9 @@ pub(crate) async fn collect_child_output_with_limits_and_control<F>(
     cfg: ChildCollectConfig,
     mut tracker: StreamingUsageTracker,
     control: OneShotControlOptions<'_>,
+    mut cancel_rx: Option<oneshot::Receiver<()>>,
     mut on_progress: F,
-) -> Result<CollectedChildOutput, std::io::Error>
+) -> Result<ChildCollectOutcome, std::io::Error>
 where
     F: FnMut(CliProgressSignal),
 {
@@ -2873,21 +2905,65 @@ where
     let mut startup_deadline = startup_timeout.map(|d| tokio::time::Instant::now() + d);
     let mut inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
 
+    let child_pid = child.id();
     let mut wait_fut = std::pin::pin!(child.wait());
     let mut exit_status: Option<std::process::ExitStatus> = None;
     let mut post_exit_deadline: Option<tokio::time::Instant> = None;
     let mut reaped_after_exit = false;
+    let mut cancelled = false;
+    let mut cancel_kill_deadline: Option<tokio::time::Instant> = None;
+    let mut cancel_sigkill_sent = false;
 
-    while exit_status.is_none() || stdout_reader.is_some() || stderr_reader.is_some() {
+    while exit_status.is_none()
+        || stdout_reader.is_some()
+        || (!cancelled && stderr_reader.is_some())
+    {
         tokio::select! {
-            res = &mut wait_fut, if exit_status.is_none() => {
-                exit_status = Some(res?);
+            biased;
+            _ = wait_cancel_opt_mut(&mut cancel_rx), if !cancelled && cancel_rx.is_some() => {
+                cancelled = true;
+                cancel_rx = None;
                 child_stdin = None;
                 startup_deadline = None;
                 inactivity_deadline = None;
-                post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                if !pending_approvals.is_empty() {
+                    pending_approvals.clear();
+                }
+                if let Some(ctx) = &tool_approval {
+                    ctx.expire_all_pending_for_turn("turn_cancelled").await;
+                }
+                if exit_status.is_none() {
+                    if signal_child_cancel(child_pid, child_pgid, "TERM") {
+                        cancel_kill_deadline = Some(tokio::time::Instant::now() + reap_grace);
+                    } else {
+                        #[cfg(unix)]
+                        {
+                            cancel_kill_deadline =
+                                Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                        }
+                        #[cfg(not(unix))]
+                        break;
+                    }
+                }
             }
-            Some((req_id, tool_input, verdict)) = pending_approvals.next(), if !pending_approvals.is_empty() => {
+            res = &mut wait_fut, if exit_status.is_none() => {
+                match res {
+                    Ok(status) => {
+                        exit_status = Some(status);
+                        child_stdin = None;
+                        startup_deadline = None;
+                        inactivity_deadline = None;
+                        cancel_kill_deadline = None;
+                        post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                    }
+                    Err(err) if cancelled => {
+                        let _ = err;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Some((req_id, tool_input, verdict)) = pending_approvals.next(), if !pending_approvals.is_empty() && !cancelled => {
                 let response_line = crate::tool_approvals::build_claude_control_response(
                     &req_id,
                     &tool_input,
@@ -2902,9 +2978,9 @@ where
                 }
             }
             res = read_opt_pipe(&mut stdout_reader, &mut stdout_chunk), if stdout_reader.is_some() => {
-                match res? {
-                    0 => stdout_reader = None,
-                    n => {
+                match res {
+                    Ok(0) => stdout_reader = None,
+                    Ok(n) => {
                         let bytes = &stdout_chunk[..n];
                         tracker.feed_bytes(bytes);
                         stdout_retainer.push(bytes);
@@ -2956,12 +3032,12 @@ where
                         }
                         saw_output = true;
                         startup_deadline = None;
-                        if exit_status.is_none() {
+                        if exit_status.is_none() && !cancelled {
                             inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
                         }
                         if exit_status.is_some() {
                             post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
-                        } else if tracker.take_activity_changed() || last_progress.elapsed() >= stdout_throttle {
+                        } else if !cancelled && (tracker.take_activity_changed() || last_progress.elapsed() >= stdout_throttle) {
                             on_progress(CliProgressSignal {
                                 heartbeat: false,
                                 has_output: true,
@@ -2969,39 +3045,58 @@ where
                             last_progress = tokio::time::Instant::now();
                         }
                     }
+                    Err(err) if cancelled => {
+                        let _ = err;
+                        stdout_reader = None;
+                    }
+                    Err(err) => return Err(err),
                 }
             }
             res = read_opt_pipe(&mut stderr_reader, &mut stderr_chunk), if stderr_reader.is_some() => {
-                match res? {
-                    0 => stderr_reader = None,
-                    n => {
+                match res {
+                    Ok(0) => stderr_reader = None,
+                    Ok(n) => {
                         append_capped_chunk(
                             &mut stderr_kept,
                             &mut stderr_truncated,
                             stderr_cap,
                             &stderr_chunk[..n],
                         );
-                        if exit_status.is_none() {
+                        if exit_status.is_none() && !cancelled {
                             inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
                         }
                         if exit_status.is_some() {
                             post_exit_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
                         }
                     }
+                    Err(err) if cancelled => {
+                        let _ = err;
+                        stderr_reader = None;
+                    }
+                    Err(err) => return Err(err),
                 }
             }
-            _ = heartbeat.tick(), if exit_status.is_none() => {
+            _ = heartbeat.tick(), if exit_status.is_none() && !cancelled => {
                 on_progress(CliProgressSignal {
                     heartbeat: true,
                     has_output: saw_output,
                 });
                 last_progress = tokio::time::Instant::now();
             }
-            _ = sleep_until_opt(startup_deadline), if startup_deadline.is_some() && !saw_output && exit_status.is_none() => {
+            _ = sleep_until_opt(startup_deadline), if startup_deadline.is_some() && !saw_output && exit_status.is_none() && !cancelled => {
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_startup_timeout"));
             }
-            _ = sleep_until_opt(inactivity_deadline), if inactivity_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() => {
+            _ = sleep_until_opt(inactivity_deadline), if inactivity_deadline.is_some() && exit_status.is_none() && pending_approvals.is_empty() && !cancelled => {
                 return Err(std::io::Error::new(ErrorKind::TimedOut, "cli_inactivity_timeout"));
+            }
+            _ = sleep_until_opt(cancel_kill_deadline), if cancel_kill_deadline.is_some() && exit_status.is_none() => {
+                if !cancel_sigkill_sent {
+                    cancel_sigkill_sent = true;
+                    let _ = signal_child_cancel(child_pid, child_pgid, "KILL");
+                    cancel_kill_deadline = Some(tokio::time::Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                } else {
+                    break;
+                }
             }
             _ = sleep_until_opt(post_exit_deadline), if post_exit_deadline.is_some() && (stdout_reader.is_some() || stderr_reader.is_some()) => {
                 if !reaped_after_exit {
@@ -3025,7 +3120,11 @@ where
 
     #[cfg(unix)]
     if !reaped_after_exit && let Some(pgid) = child_pgid {
-        reap_process_group_async(pgid, reap_grace).await;
+        if cancelled && cancel_sigkill_sent {
+            let _ = signal_process_group(pgid, "KILL");
+        } else {
+            reap_process_group_async(pgid, reap_grace).await;
+        }
     }
 
     if !pending_approvals.is_empty() {
@@ -3036,6 +3135,10 @@ where
     }
 
     tracker.flush_remaining();
+    if cancelled {
+        let usage = tracker.finish();
+        return Ok(ChildCollectOutcome::Cancelled { usage });
+    }
     let claude_terminal = tracker.claude_terminal.take();
     let stream_terminal = std::mem::take(&mut tracker.stream_terminal);
     let usage = tracker.finish();
@@ -3045,7 +3148,7 @@ where
     let stderr_bytes =
         finalize_capped_stream_bytes(&stderr_kept, stderr_cap, stderr_truncated, "stderr")
             .into_bytes();
-    Ok(CollectedChildOutput {
+    Ok(ChildCollectOutcome::Completed(CollectedChildOutput {
         status: exit_status.expect("child process exited before collection finished"),
         stdout: stdout_text,
         stdout_truncated,
@@ -3053,7 +3156,7 @@ where
         usage,
         claude_terminal,
         stream_terminal,
-    })
+    }))
 }
 
 fn is_image_path(path: &str) -> bool {
@@ -4037,5 +4140,239 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
             framed_cleared.ends_with("[User Message]\ncontinue cleared"),
             "{framed_cleared}"
         );
+    }
+
+    #[cfg(unix)]
+    fn test_cli_for_script(script: PathBuf, cwd: PathBuf) -> ProviderCli {
+        ProviderCli {
+            binary: script,
+            path: std::env::var("PATH").unwrap_or_default(),
+            cwd,
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            clear_inherited_env: false,
+            test_exec_env: None,
+        }
+    }
+
+    #[cfg(unix)]
+    fn empty_process_spec() -> ProcessSpec {
+        ProcessSpec {
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            env_remove: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_shot_cancel_drains_sigterm_usage_and_updates_sink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-cancel-usage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ready = dir.join("ready");
+        let script = dir.join("fake-claude.sh");
+        let body = format!(
+            "#!/bin/sh\ntrap 'printf \"%s\\n\" '\\''{{\"type\":\"result\",\"subtype\":\"success\",\"usage\":{{\"input_tokens\":7777,\"output_tokens\":33}}}}'\\''; exit 0' TERM\nprintf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-sonnet-4-6\"}}'\ntouch \"{}\"\nwhile true; do sleep 1; done\n",
+            ready.display()
+        );
+        std::fs::write(&script, body).expect("write script");
+        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+
+        let cli = test_cli_for_script(script, dir.clone());
+        let spec = empty_process_spec();
+        let usage_sink = Arc::new(std::sync::Mutex::new(None));
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let ready_poll = ready.clone();
+        let cancel_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if ready_poll.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = cancel_tx.send(());
+        });
+
+        let res = run_one_shot_with_evidence_and_approval(
+            &cli,
+            &spec,
+            StreamDialect::ClaudeStreamJson,
+            StartupTimeout::Standard,
+            TurnHandles {
+                provider_label: "claude",
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: None,
+                activity_sink: None,
+                launch_gate: None,
+                cancel_rx: Some(cancel_rx),
+            },
+            OneShotControlOptions {
+                evidence_sink: None,
+                interactive_control: None,
+                tool_approval: None,
+                live_progress: None,
+            },
+            |_| {},
+        )
+        .await;
+        let _ = cancel_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let Err(err) = res else {
+            panic!("cancelled turn must return error");
+        };
+        assert_eq!(err.code, "turn_cancelled");
+        let err_usage = err
+            .usage
+            .as_deref()
+            .expect("error must carry drained usage");
+        assert_eq!(err_usage.input_tokens, 7777);
+        assert_eq!(err_usage.output_tokens, 33);
+        assert!(err_usage.usage_observed);
+        let sink_usage = usage_sink
+            .lock()
+            .expect("lock sink")
+            .clone()
+            .expect("sink must carry drained usage");
+        assert_eq!(sink_usage.input_tokens, 7777);
+        assert_eq!(sink_usage.output_tokens, 33);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_shot_cancel_without_emitted_usage_leaves_usage_none() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-cancel-silent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ready = dir.join("ready");
+        let script = dir.join("fake-claude-silent.sh");
+        let body = format!(
+            "#!/bin/sh\ntrap 'exit 0' TERM\ntouch \"{}\"\nwhile true; do sleep 1; done\n",
+            ready.display()
+        );
+        std::fs::write(&script, body).expect("write script");
+        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+
+        let cli = test_cli_for_script(script, dir.clone());
+        let spec = empty_process_spec();
+        let usage_sink = Arc::new(std::sync::Mutex::new(None));
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let ready_poll = ready.clone();
+        let cancel_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if ready_poll.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = cancel_tx.send(());
+        });
+
+        let res = run_one_shot_with_evidence_and_approval(
+            &cli,
+            &spec,
+            StreamDialect::ClaudeStreamJson,
+            StartupTimeout::Standard,
+            TurnHandles {
+                provider_label: "claude",
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: None,
+                activity_sink: None,
+                launch_gate: None,
+                cancel_rx: Some(cancel_rx),
+            },
+            OneShotControlOptions {
+                evidence_sink: None,
+                interactive_control: None,
+                tool_approval: None,
+                live_progress: None,
+            },
+            |_| {},
+        )
+        .await;
+        let _ = cancel_task.await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let Err(err) = res else {
+            panic!("cancelled silent turn must return error");
+        };
+        assert_eq!(err.code, "turn_cancelled");
+        assert!(
+            err.usage.is_none(),
+            "silent cancel must not fabricate usage"
+        );
+        assert!(
+            usage_sink.lock().expect("lock sink").is_none(),
+            "sink must stay None when no usage was emitted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_shot_killed_after_claude_assistant_usage_preserves_usage() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-kill-usage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let script = dir.join("fake-claude-kill.sh");
+        let body = "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"id\":\"m-kill\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":4400,\"output_tokens\":20}}}'\nexit 137\n";
+        std::fs::write(&script, body).expect("write script");
+        let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).expect("chmod");
+
+        let cli = test_cli_for_script(script, dir.clone());
+        let spec = empty_process_spec();
+        let usage_sink = Arc::new(std::sync::Mutex::new(None));
+        let res = run_one_shot_with_evidence_and_approval(
+            &cli,
+            &spec,
+            StreamDialect::ClaudeStreamJson,
+            StartupTimeout::Standard,
+            TurnHandles {
+                provider_label: "claude",
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: Some(Arc::clone(&usage_sink)),
+                file_sink: None,
+                activity_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+            },
+            OneShotControlOptions {
+                evidence_sink: None,
+                interactive_control: None,
+                tool_approval: None,
+                live_progress: None,
+            },
+            |_| {},
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let Err(err) = res else {
+            panic!("non-zero exit must return error");
+        };
+        let err_usage = err
+            .usage
+            .as_deref()
+            .expect("error must preserve assistant usage");
+        assert_eq!(err_usage.input_tokens, 4400);
+        assert_eq!(err_usage.output_tokens, 20);
+        assert!(err_usage.usage_observed);
+        let sink_usage = usage_sink
+            .lock()
+            .expect("lock sink")
+            .clone()
+            .expect("sink must preserve assistant usage");
+        assert_eq!(sink_usage.input_tokens, 4400);
+        assert_eq!(sink_usage.output_tokens, 20);
     }
 }

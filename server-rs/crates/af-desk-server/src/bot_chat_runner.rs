@@ -3465,14 +3465,6 @@ impl BotCliTurn {
                 harness: LegacySubagentHarness,
             },
         }
-        impl BotPassTransport {
-            fn is_acp(&self) -> bool {
-                match self {
-                    Self::Official(t) => t.is_acp(),
-                    Self::LegacyOneShot { .. } => false,
-                }
-            }
-        }
         let mut turn = crate::providers::resolve_bot_turn_permission(
             crate::providers::BotTurnPermissionInput {
                 profile: tool_profile,
@@ -3707,7 +3699,7 @@ impl BotCliTurn {
         {
             return Err((err, snapshot_evidence(&evidence_sink)));
         }
-        let is_acp = exec_transport.is_acp();
+        let cancel_timeout = crate::session_runner::cancel_timeout_duration();
         let usage_sink: UsageSnapshotSink = Arc::new(std::sync::Mutex::new(None));
         let started_at_ms = chrono::Utc::now().timestamp_millis();
         let target =
@@ -3977,9 +3969,7 @@ impl BotCliTurn {
                     if let Some(tx) = acp_cancel_tx.take() {
                         let _ = tx.send(());
                     }
-                    if is_acp {
-                        let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
-                    }
+                    let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
                     BotPassOutcome::Cancelled
                 }
                 error = wait_for_bots_stop(
@@ -3990,9 +3980,7 @@ impl BotCliTurn {
                     if let Some(tx) = acp_cancel_tx.take() {
                         let _ = tx.send(());
                     }
-                    if is_acp {
-                        let _ = tokio::time::timeout(Duration::from_millis(600), &mut cli_fut).await;
-                    }
+                    let _ = tokio::time::timeout(cancel_timeout, &mut cli_fut).await;
                     BotPassOutcome::Stopped(error)
                 }
                 result = &mut cli_fut => BotPassOutcome::Finished(result),
