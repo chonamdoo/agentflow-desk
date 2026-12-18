@@ -152,7 +152,6 @@ test("a failed workflow load is not retried until the panel opens again", async 
     await toggle.click();
     await expect(page.getByTestId("inspector-disclosure-workflows")).toHaveCount(0);
     expect(await loadsDuring(() => toggle.click())).toEqual(once(ids[0]));
-    await section.locator("summary").click();
     await expect(page.getByTestId("workflow-create-btn")).toBeVisible();
     await expect(alert).toHaveCount(0);
   } finally {
