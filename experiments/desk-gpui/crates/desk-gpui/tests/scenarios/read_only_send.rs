@@ -248,6 +248,9 @@ async fn open(cx: &mut AsyncApp, win: &LiveGpuiWindow, target: BackendMsg) -> Re
         .map_err(|e| e.to_string())?;
     let mut seen = String::new();
     wait_for_condition(cx, LIMIT, "composer ready", |cx| {
+        win.handle
+            .update(cx, |_, window, cx| window.draw(cx).clear())
+            .map_err(|e| e.to_string())?;
         win.app
             .read_with(cx, |app, cx| {
                 let pane = app.bots_pane.read(cx);
