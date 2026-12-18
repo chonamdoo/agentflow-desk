@@ -1818,6 +1818,31 @@ pub fn resolve_effective_compaction_threshold(
     }
 }
 
+pub fn accepts_reply_style_disable(patch: &Value, is_owner: bool) -> Result<bool, DbError> {
+    if patch.get("personalAssist").is_none() {
+        return Ok(false);
+    }
+    if !is_owner {
+        return Err(DbError::Forbidden {
+            code: "owner_required",
+            message: "Only the installation owner can change reply style settings.".into(),
+        });
+    }
+    if patch == &json!({"personalAssist":{"replyStyleEnabled":true}}) {
+        return Err(DbError::Conflict {
+            code: "reply_style_unavailable",
+            message: "Reply style is not available in this release.".into(),
+        });
+    }
+    if patch != &json!({"personalAssist":{"replyStyleEnabled":false}}) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_settings_patch",
+            message: "Set only personalAssist.replyStyleEnabled to a boolean.".into(),
+        });
+    }
+    Ok(true)
+}
+
 pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     if !patch.is_object()
         || patch.get("factory").is_some_and(|factory| {

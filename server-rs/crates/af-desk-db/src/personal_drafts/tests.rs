@@ -459,6 +459,97 @@ fn disabling_stays_off_after_cleanup_failure_and_repeating_it_finishes_cleanup()
 }
 
 #[test]
+fn disabling_after_failed_startup_cleanup_reports_failure_then_retries_without_reopening() {
+    let dir = std::env::temp_dir().join(format!("af-personal-startup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("settings.json");
+    std::fs::write(
+        &settings,
+        r#"{"personalAssist":{"replyStyleEnabled":true}}"#,
+    )
+    .unwrap();
+    let (mut db, scope) = fixture();
+    let card = open_card_with_drafts(&db, &scope);
+    let off = serde_json::json!({"personalAssist":{"replyStyleEnabled":false}});
+    block_suggestion_cleanup(&db);
+    db.start_personal_drafts();
+    assert!(!db.personal_assist_ready());
+
+    for _ in 0..2 {
+        let error = db
+            .patch_settings_json_for_actor(&dir, &off, true)
+            .unwrap_err();
+        assert!(error.to_string().contains("cleanup"), "{error}");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(saved["personalAssist"]["replyStyleEnabled"], false);
+        assert_eq!(counts(&db), (3, 4, 3, 3));
+    }
+
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER fail_cleanup")?))
+        .unwrap();
+    db.patch_settings_json_for_actor(&dir, &off, true).unwrap();
+    assert_eq!(counts(&db), (0, 0, 3, 3));
+    let status: String = db
+        .with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT status FROM personal_assist_exposures WHERE suggestion_id=?1",
+                [&card],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status, "invalidated");
+    assert!(!db.personal_assist_ready());
+    assert!(
+        db.reserve_personal_draft(&scope, "new", Some("hash"), NOW, |_| false)
+            .is_err()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_settings_save_keeps_drafts_and_suggestions_and_returns_the_save_error() {
+    let dir = std::env::temp_dir().join(format!("af-personal-save-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("settings.json");
+    let enabled = r#"{"personalAssist":{"replyStyleEnabled":true}}"#;
+    std::fs::write(&settings, enabled).unwrap();
+    let (db, scope) = fixture();
+    let card = open_card_with_drafts(&db, &scope);
+    let off = serde_json::json!({"personalAssist":{"replyStyleEnabled":false}});
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER fail_save BEFORE INSERT ON events
+             BEGIN SELECT RAISE(ABORT,'settings save'); END;",
+        )?)
+    })
+    .unwrap();
+
+    let assert_save_fails = || {
+        let error = db
+            .patch_settings_json_for_actor(&dir, &off, true)
+            .unwrap_err();
+        assert!(error.to_string().contains("settings save"), "{error}");
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), enabled);
+        assert_eq!(counts(&db), (3, 4, 3, 3));
+    };
+    assert_save_fails();
+    db.mark_personal_assist_suggestion_shown(&scope.account_id, &card, "device", NOW)
+        .unwrap();
+    block_suggestion_cleanup(&db);
+    assert_save_fails();
+
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch("DROP TRIGGER fail_save; DROP TRIGGER fail_cleanup;")?)
+    })
+    .unwrap();
+    db.patch_settings_json_for_actor(&dir, &off, true).unwrap();
+    assert_eq!(counts(&db), (0, 0, 3, 3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn restart_blocks_personal_assist_when_open_suggestions_cannot_be_closed() {
     let (mut db, scope) = fixture();
     let card = open_card_with_drafts(&db, &scope);

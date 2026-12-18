@@ -224,12 +224,13 @@ pub(crate) fn change_owner_settings(
     b2: &Batch2State,
     data_dir: &std::path::Path,
     patch: &serde_json::Value,
+    is_owner: bool,
 ) -> Result<serde_json::Value, DbError> {
     b2.with_remote_access_lock(|| {
-        if patch == &json!({"personalAssist": {"replyStyleEnabled": false}}) {
+        if af_desk_db::settings::accepts_reply_style_disable(patch, is_owner)? {
             b2.personal.retire_feature_generation()?;
         }
-        db.patch_settings_json_for_actor(data_dir, patch, true)
+        db.patch_settings_json_for_actor(data_dir, patch, is_owner)
     })
 }
 

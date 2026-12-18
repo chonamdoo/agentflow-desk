@@ -144,6 +144,13 @@ impl DeskDb {
         if !self.personal_assist_ready() {
             return Err(store_error());
         }
+        self.storage_transaction(action)
+    }
+
+    fn storage_transaction<T>(
+        &self,
+        action: impl FnOnce(&mut rusqlite::Transaction<'_>) -> Result<T, DbError>,
+    ) -> Result<T, DbError> {
         let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -476,15 +483,12 @@ impl DeskDb {
     }
 
     pub(crate) fn disable_personal_assist_work(&self) -> Result<(), DbError> {
-        if !self.personal_assist_ready() {
-            return Ok(());
-        }
         self.close_personal_assist_work("cancelled")
     }
 
     fn close_personal_assist_work(&self, pending_status: &str) -> Result<(), DbError> {
         let now = chrono::Utc::now().timestamp_millis();
-        self.draft_transaction(|tx| {
+        self.storage_transaction(|tx| {
             tx.execute("UPDATE personal_styled_drafts SET status='store_failed',generation=NULL WHERE status='pending'", [])?;
             tx.execute(EXPIRE, [])?;
             tx.execute("UPDATE personal_reply_drafts SET status=?1,input_mac=NULL,closed_at_ms=?2 WHERE status='pending'", params![pending_status, now])?;

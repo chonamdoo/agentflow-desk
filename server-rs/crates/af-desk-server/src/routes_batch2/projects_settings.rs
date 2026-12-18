@@ -463,9 +463,9 @@ pub async fn handle(
         let data_dir = ctx.data_dir.to_path_buf();
         let personal_state = changes_reply_style.then(|| std::sync::Arc::clone(ctx.state));
         let res = run_db(ctx.db, move |db| match personal_state {
-            Some(state) => {
-                crate::personal_access::change_owner_settings(db, &state, &data_dir, &body)
-            }
+            Some(state) => crate::personal_access::change_owner_settings(
+                db, &state, &data_dir, &body, is_owner,
+            ),
             None => db.patch_settings_json_for_actor(&data_dir, &body, is_owner),
         })
         .await;

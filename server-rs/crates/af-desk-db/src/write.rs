@@ -683,25 +683,7 @@ impl DeskDb {
         patch: &Value,
         is_owner: bool,
     ) -> Result<Value, DbError> {
-        if patch.get("personalAssist").is_some() {
-            if !is_owner {
-                return Err(DbError::Forbidden {
-                    code: "owner_required",
-                    message: "Only the installation owner can change reply style settings.".into(),
-                });
-            }
-            if patch == &json!({"personalAssist":{"replyStyleEnabled":true}}) {
-                return Err(DbError::Conflict {
-                    code: "reply_style_unavailable",
-                    message: "Reply style is not available in this release.".into(),
-                });
-            }
-            if patch != &json!({"personalAssist":{"replyStyleEnabled":false}}) {
-                return Err(DbError::InvalidInput {
-                    code: "invalid_settings_patch",
-                    message: "Set only personalAssist.replyStyleEnabled to a boolean.".into(),
-                });
-            }
+        if crate::settings::accepts_reply_style_disable(patch, is_owner)? {
             let saved = self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
                     let mut current = try_read_persisted_settings_json(data_dir)?;
@@ -711,9 +693,9 @@ impl DeskDb {
                     }
                     Ok(project_settings_for_read(&current))
                 })
-            });
+            })?;
             self.disable_personal_assist_work()?;
-            return saved;
+            return Ok(saved);
         }
         if !is_owner
             && patch
