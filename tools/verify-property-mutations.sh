@@ -1,6 +1,19 @@
 #!/bin/sh
 set -eu
 
+selection=
+expected=0
+for id in "$@"; do
+    case "$id" in
+        M0[1-9]|M10) ;;
+        *) echo "usage: $0 [M01 ... M10]; unknown mutation: $id" >&2; exit 2 ;;
+    esac
+    case " $selection " in *" $id "*) continue ;; esac
+    selection="$selection $id"
+    expected=$((expected + 1))
+done
+[ "$expected" -gt 0 ] || expected=10
+
 root=$(git rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/af-property-mutations.XXXXXX")
 tree=$tmp/tree
@@ -50,6 +63,9 @@ mutation() {
     id=$1 file=$2 anchor=$3 replacement=$4 manifest=$5 package=$6 test_target=$7 test_name=$8
     property=P-${id#M}
     control=${9:-}
+    if [ -n "$selection" ]; then
+        case " $selection " in *" $id "*) ;; *) return 0 ;; esac
+    fi
     log=$tmp/$id.log
     if ! run_case > "$log" 2>&1 || ! grep -Fqx "test $test_name ... ok" "$log"; then
         cat "$log" >&2
@@ -89,6 +105,11 @@ mutation() {
         exit 1
     fi
     cp "$tmp/original" "$file"
+    if [ -n "$selection" ] && { ! run_case > "$log" 2>&1 || ! grep -Fqx "test $test_name ... ok" "$log"; }; then
+        cat "$log" >&2
+        echo "$id restored original failed" >&2
+        exit 1
+    fi
 }
 
 mutation M01 "server-rs/crates/af-policy/src/policy_scalars.rs" \
@@ -140,5 +161,5 @@ mutation M10 "$gallery/registry.rs" \
     '        entries: fixtures::thread_composer::ENTRIES,' \
     "$server" af-desk-server property_suite wiring::property_p10_repository_readers
 
-printf '%s/10 KILLED (%s SURVIVORS)\n' "$killed" "$survived"
-[ "$killed" -eq 10 ]
+printf '%s/%s KILLED (%s SURVIVORS)\n' "$killed" "$expected" "$survived"
+[ "$killed" -eq "$expected" ]

@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 
 const lock = JSON.parse(readFileSync(new URL("../../skills/skills.lock.json", import.meta.url)));
 const releases = lock.skills.find(skill => skill.id === "qa").releases;
-const nonempty = value => typeof value === "string" && value.trim().length > 0;
+export const nonempty = value => typeof value === "string" && value.trim().length > 0;
 const actions = new Set(["redirect", "approval", "choice", "recovery"]);
 
 const mcpLoads = new Set([
@@ -11,37 +11,87 @@ const mcpLoads = new Set([
 ]);
 const hostLoads = new Set(["owner_pin", "host_pre_turn_injection"]);
 
-function observe(run, version) {
-  const digest = releases.find(r => r.version === version && !r.revoked)?.tree.sha256;
+export function verifiedRelease(version) {
+  const release = releases.find(r => r.version === version && !r.revoked);
+  if (!release) throw Error(`unverified_version:${version}`);
+  return release;
+}
+
+export function claimRun(seen, run) {
+  if (!nonempty(run?.id) || seen.has(run.id)) throw Error("duplicate_or_missing_run");
+  seen.add(run.id);
+}
+
+export const ranCheck = (check, id, build) => Boolean(check && check.runId === id && check.build === build &&
+  nonempty(check.command) && Number.isInteger(check.exit) && Number.isSafeInteger(check.executed) &&
+  check.executed > 0 && nonempty(check.artifact));
+
+export const countRedirects = history => Array.isArray(history) && history.every(a => actions.has(a))
+  ? history.filter(a => a === "redirect").length : null;
+
+export function sameConditions(baseline, candidate, arms = {}) {
+  const expected = [arms.baseline?.policy, arms.candidate?.policy];
+  const policies = expected.every(p => p === undefined)
+    ? baseline.policy === candidate.policy
+    : baseline.policy === expected[0] && candidate.policy === expected[1];
+  return policies && ["task", "build", "input", "tools", "model"].every(key =>
+    nonempty(baseline[key]) && baseline[key] === candidate[key]);
+}
+
+export function loadedQa(run, version) {
+  const digest = verifiedRelease(version).tree.sha256;
   const receipts = Array.isArray(run.loadedReceipt) ? run.loadedReceipt.filter(r => r?.slug === "qa") : [];
-  const loaded = Boolean(digest && receipts.length && receipts.every(receipt => {
+  return Boolean(receipts.length && receipts.every(receipt => {
     const mcp = mcpLoads.has(receipt.source);
     const matchesVersion = receipt.version === version || (mcp && receipt.version === "");
     return (mcp || hostLoads.has(receipt.source)) && matchesVersion &&
       receipt.sha256 === digest && receipt.pinnedRef === `qa@sha256:${digest}`;
   }));
-  const check = run.execution;
-  const executed = Boolean(check && check.runId === run.id && check.build === run.build &&
-    nonempty(check.command) && Number.isInteger(check.exit) && Number.isSafeInteger(check.executed) &&
-    check.executed > 0 && nonempty(check.artifact));
-  const history = run.humanActions;
-  const redirects = Array.isArray(history) && history.every(a => actions.has(a))
-    ? history.filter(a => a === "redirect").length : null;
-  return { loaded, executed, redirects };
 }
 
-export function compareQa(pairs) {
+function observe(run, version) {
+  return { loaded: loadedQa(run, version), executed: ranCheck(run.execution, run.id, run.build),
+    redirects: countRedirects(run.humanActions) };
+}
+
+function armSides(declared) {
+  const arms = declared ?? {};
+  const sides = { baseline: arms.baseline ?? {}, candidate: arms.candidate ?? {} };
+  if ([arms, ...Object.values(sides)].some(value => typeof value !== "object" || Array.isArray(value))) {
+    throw Error("invalid_arms");
+  }
+  return sides;
+}
+
+function checkSides(sides) {
+  for (const { version, policy } of Object.values(sides)) {
+    if (version !== undefined) verifiedRelease(version);
+    if (policy !== undefined && !nonempty(policy)) throw Error("invalid_policy");
+  }
+  const { baseline, candidate } = sides;
+  if ((baseline.version ?? baseline.policy) !== undefined && baseline.version === candidate.version &&
+    baseline.policy === candidate.policy) throw Error("identical_arms");
+  return sides;
+}
+
+export const declaredArms = declared => checkSides(armSides(declared));
+
+function resolveArms(declared) {
+  const { baseline, candidate } = armSides(declared);
+  const sides = { baseline: { version: "1.0.0", ...baseline }, candidate: { version: "1.1.0", ...candidate } };
+  for (const { version } of Object.values(sides)) verifiedRelease(version);
+  return checkSides(sides);
+}
+
+export function compareQa(pairs, options) {
+  const arms = resolveArms(options);
   const seen = new Set();
   let before = 0, after = 0, compared = 0;
   const cases = pairs.map(({ baseline, candidate }) => {
-    for (const run of [baseline, candidate]) {
-      if (!nonempty(run.id) || seen.has(run.id)) throw Error("duplicate_or_missing_run");
-      seen.add(run.id);
-    }
-    const matches = ["task", "build", "input", "tools", "model"].every(key =>
-      nonempty(baseline[key]) && baseline[key] === candidate[key]);
-    const a = observe(baseline, "1.0.0");
-    const b = observe(candidate, "1.1.0");
+    for (const run of [baseline, candidate]) claimRun(seen, run);
+    const matches = sameConditions(baseline, candidate, arms);
+    const a = observe(baseline, arms.baseline.version);
+    const b = observe(candidate, arms.candidate.version);
     const comparable = matches && [a, b].every(r => r.loaded && r.executed && r.redirects !== null);
     if (comparable) {
       compared++;
@@ -50,11 +100,15 @@ export function compareQa(pairs) {
     }
     return { baselineId: baseline.id, candidateId: candidate.id, matches, comparable, baseline: a, candidate: b };
   });
-  return { cases, compared, excluded: cases.length - compared,
+  return { arms, cases, compared, excluded: cases.length - compared,
     before: compared ? before : null, after: compared ? after : null,
     reduction: before ? (before - after) / before : null };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  console.log(JSON.stringify(compareQa(JSON.parse(readFileSync(process.argv[2], "utf8"))), null, 2));
+export function runCli(url, evaluate) {
+  if (process.argv[1] && url === pathToFileURL(process.argv[1]).href) {
+    console.log(JSON.stringify(evaluate(JSON.parse(readFileSync(process.argv[2], "utf8"))), null, 2));
+  }
 }
+
+runCli(import.meta.url, input => compareQa(input.pairs ?? input, input.arms));

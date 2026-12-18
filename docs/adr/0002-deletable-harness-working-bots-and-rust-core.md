@@ -34,6 +34,7 @@ Phase 5(`design/SPEC/P5-DELETABLE-HARNESS-RUST.md`) 구현에 앞서 Fable 5.2 �
 - **신뢰된 내장 확장 경계 (Class B → `NoStaticExtensionImport` 영구 가드 유지):** `extensions/ext-mcp-{tasks,skills,files}/` 폴더 삭제 후에도 코어(`app/`, `server-rs/`)가 `ext-mcp-*`를 정적 import/require/`mod` 하지 못하도록 `NoStaticExtensionImport` 영구 가드는 `af-adr-lint`에 그대로 유지한다. `From a link` 및 가져온 스킬은 절대 실행 코드로 로드하지 않고 데이터로만 처리한다.
 
 ### 2.3 Ship & Unship 적합성 (삭제를 전제한 설계)
+- **변경 범위별 추가 QA (#1928)**. `tools/local-verification/qa-shadow.mjs`가 검사 선택을 비교한다. `qa-run.mjs`는 지정한 로컬 검사만 실행한다. 두 도구는 Class B다. 검증 기록과 필수 검사, 독립 승인 권한은 기존 경로에 둔다. 기존 검증기가 같은 범위의 선택과 증거 대조를 맡고, 정상·실패 대조와 소규모 변경 비용 기준을 충족하면 중복 도구만 제거한다. 회귀 입력은 보존한다.
 - `tools/verify-guard-mutations.sh`는 격리된 작업 트리에서 가짜 프로바이더 여정으로 안전 가드 변이를 검사하는 Class B 야간 도구다. `AFDESK_B_OFF=1`이면 건너뛴다. 모델에서 생성한 시험이 정책의 모든 거부 분기를 덮고 세 달 연속 변이 생존이 0건이면 수동 변이 목록을 삭제한다.
 - **QA 재생과 MCP 어댑터 (#754).** 화면 관측, 대상 찾기, 결과 검증과 기록 재생은 `af-journey-runner`가 맡는다(Class A). 세션별 `afdesk_qa` 연결은 `server-rs/crates/af-desk-server/src/qa_mcp.rs`와 그 하위 모듈(Class B)에 둔다. 세 프로바이더는 세션의 쓰기 권한이 허용할 때 같은 `af-desk-server qa-mcp` 프로세스에 표준 입출력으로 연결한다. `AFDESK_QA_MCP_OFF=1` 또는 `AFDESK_B_OFF=1`이면 이 연결을 끈다. **삭제 조건(Unship Trigger)** 세 프로바이더가 같은 `journey.v1`을 직접 기록하고 실행하며 재생 검사에 통과하면 `qa_mcp`와 연결 코드를 함께 삭제한다. 삭제 후에는 저장한 여정을 `--strict-replay`로 검증한다.
 - CLI(`app/apps/cli/scripts/copy-assets.mjs`)와 Desktop(`app/apps/desktop/scripts/copy-assets.mjs`) 패키징 모두에 `af-provider-exec`와 `extensions/ext-mcp-*`를 포함한다.
