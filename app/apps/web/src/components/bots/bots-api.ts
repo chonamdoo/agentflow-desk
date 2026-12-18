@@ -27,7 +27,7 @@ import type {
 import type { BotEffectiveWriteScope } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
-import { explainDeviceRefusal } from "@/lib/view-only";
+import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 import type { BotCardItem, CardTicketDispatch } from "./bot-cards";
 import type { CreateBotFormValues } from "./bot-create-modal";
 import type {

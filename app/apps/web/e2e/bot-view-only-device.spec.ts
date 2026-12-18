@@ -98,13 +98,28 @@ async function openDevice(
   });
   const page = await context.newPage();
   const writes: string[] = [];
+  const sent: string[] = [];
+  page.on("request", (outgoing) => {
+    const method = outgoing.method();
+    if (method === "GET" || method === "HEAD") return;
+    sent.push(`${method} ${new URL(outgoing.url()).pathname}`);
+  });
   page.on("response", (response) => {
     const method = response.request().method();
     if (method === "GET" || method === "HEAD") return;
     writes.push(`${method} ${new URL(response.url()).pathname} ${response.status()}`);
   });
   let dropSocket = async () => {};
-  await page.routeWebSocket(/\/ws(\?|$)/, (socket) => {
+  let socketGate = Promise.resolve();
+  const holdSocket = () => {
+    let release = () => {};
+    socketGate = new Promise((resolve) => {
+      release = resolve;
+    });
+    return release;
+  };
+  await page.routeWebSocket(/\/ws(\?|$)/, async (socket) => {
+    await socketGate;
     socket.connectToServer();
     dropSocket = () => socket.close({ code: 1012 });
   });
@@ -112,8 +127,9 @@ async function openDevice(
     await page.goto(`http://${device.boundHost}/bots/${botId}`);
     await expect(composer(page)).toBeVisible();
     writes.length = 0;
+    sent.length = 0;
   };
-  return { context, page, writes, open, reconnect: () => dropSocket() };
+  return { context, page, writes, sent, open, holdSocket, reconnect: () => dropSocket() };
 }
 
 const composer = (page: Page) => page.getByTestId("bot-run-prompt-input");
@@ -159,7 +175,7 @@ for (const width of [1440, 390]) {
     const setupResult = await setup(request);
     try {
       const device = await openDevice(browser, request, setupResult, "mobile:readonly", width);
-      const { page, writes } = device;
+      const { page, writes, sent } = device;
       await device.open("idle");
       await openSettings(page);
       await composer(page).fill("keep this text");
@@ -168,6 +184,7 @@ for (const width of [1440, 390]) {
       await expectLocked(page);
       await expect(composer(page)).toHaveValue("keep this text");
       expect(writes).toEqual(["POST /api/bots/idle/messages 403"]);
+      expect(sent).toEqual(["POST /api/bots/idle/messages"]);
       expect(setupResult.runCount()).toBe(0);
 
       await device.reconnect();
@@ -193,56 +210,68 @@ test("every refused bot action locks the page with a Korean reason", async ({
   const setupResult = await setup(request);
   try {
     const device = await openDevice(browser, request, setupResult, "mobile:readonly");
-    const { page, writes } = device;
+    const { page, writes, sent } = device;
     const stored = async () => ({
       bot: (await setupResult.api("GET", "/bots/idle")).bot,
       routines: (await setupResult.api("GET", "/bots/idle/routines")).routines,
       cards: (await setupResult.api("GET", "/bots/idle/genui")).blocks,
     });
     const before = await stored();
+    const routinePath = `/api/bots/idle/routines/${encodeURIComponent(before.routines[0].routineId)}`;
     const routine = (action: string) => page.locator(`[data-testid^="routine-${action}-"]`).first();
-    const actions: Array<[string, () => Promise<void>]> = [
+    const actions: Array<[string, () => Promise<void>, (() => Promise<void>)?]> = [
       [
-        "POST /api/bots/idle/genui/details/submit 403",
+        "POST /api/bots/idle/genui/details/submit",
         async () => {
           const form = page.locator('[data-slot="genui-form"]');
           await form.locator("input").fill("v");
           await form.locator('button[type="submit"]').click();
         },
       ],
-      ["DELETE /api/bots/idle 403", () => page.getByTestId("inspector-archive-bot").click()],
+      ["DELETE /api/bots/idle", () => page.getByTestId("inspector-archive-bot").click()],
       [
-        "PATCH /api/bots/idle 403",
+        "PATCH /api/bots/idle",
         async () => {
           await page.getByTestId("inspector-toggle-bot-state").click();
           await page.getByRole("dialog").getByRole("button", { name: "멈추기" }).click();
         },
       ],
-      ["PATCH /api/bots/idle/routines/ID 403", () => routine("toggle").click()],
+      [`PATCH ${routinePath}`, () => routine("toggle").click()],
       [
-        "DELETE /api/bots/idle/routines/ID 403",
+        `DELETE ${routinePath}`,
         async () => {
           await routine("delete-btn").click();
           await routine("confirm-delete").click();
         },
+        async () => {
+          await expect(routine("confirm-delete")).toBeDisabled();
+          await page.getByRole("button", { name: "취소", exact: true }).click();
+          await expect(routine("confirm-delete")).toHaveCount(0);
+        },
       ],
       [
-        "PATCH /api/bots/idle/routines/ID 403",
+        `PATCH ${routinePath}`,
         async () => {
           await routine("edit-btn").click();
           await page.getByTestId("routine-save-btn").click();
         },
+        async () => {
+          await expect(page.getByTestId("routine-save-btn")).toBeDisabled();
+          await expect(page.getByTestId("routine-title-input")).toBeDisabled();
+          await page.getByRole("button", { name: "취소", exact: true }).click();
+          await expect(page.getByTestId("routine-save-btn")).toHaveCount(0);
+        },
       ],
     ];
-    for (const [expected, act] of actions) {
+    for (const [expected, act, closeForm] of actions) {
       await device.open("idle");
       await openSettings(page);
       await act();
       await expect(notice(page)).toBeVisible();
+      await closeForm?.();
       await expectLocked(page);
-      expect(writes.map((line) => line.replace(/routines\/\S+/, "routines/ID"))).toEqual([
-        expected,
-      ]);
+      expect(sent).toEqual([expected]);
+      expect(writes).toEqual([`${expected} 403`]);
     }
     const after = await stored();
     expect(after).toEqual(before);
@@ -273,6 +302,71 @@ test("an action closed to every device does not lock a standard device", async (
     await composer(page).press("Enter");
     await expect(page.getByTestId("bot-runs-list")).toContainText("REPLY");
     expect(setupResult.runCount()).toBe(1);
+    await device.context.close();
+  } finally {
+    await setupResult.server.stop();
+  }
+});
+
+test("a refusal before the first socket opens keeps the page locked", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const setupResult = await setup(request);
+  try {
+    const device = await openDevice(browser, request, setupResult, "mobile:readonly");
+    const { page } = device;
+    const releaseSocket = device.holdSocket();
+    await device.open("idle");
+    await openSettings(page);
+    await page.getByTestId("inspector-archive-bot").click();
+    await expect(notice(page)).toBeVisible();
+    await expect(page.getByText("연결됨", { exact: true })).toHaveCount(0);
+    releaseSocket();
+    await expect(page.getByText("연결됨", { exact: true })).toBeVisible();
+    await expectLocked(page);
+    await device.context.close();
+  } finally {
+    await setupResult.server.stop();
+  }
+});
+
+test("a late refusal of the lost connection does not lock the new one", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(90_000);
+  const setupResult = await setup(request);
+  try {
+    const device = await openDevice(browser, request, setupResult, "mobile:readonly");
+    const { page } = device;
+    let releaseAnswer = () => {};
+    const answerGate = new Promise<void>((resolve) => {
+      releaseAnswer = resolve;
+    });
+    let refused = false;
+    await page.route("**/api/bots/idle", async (route) => {
+      if (route.request().method() !== "DELETE") return route.fallback();
+      const response = await route.fetch();
+      refused = response.status() === 403;
+      await answerGate;
+      await route.fulfill({ response });
+    });
+    await device.open("idle");
+    await openSettings(page);
+    await expect(page.getByText("연결됨", { exact: true })).toBeVisible();
+    await page.getByTestId("inspector-archive-bot").click();
+    await expect.poll(() => refused).toBe(true);
+    await device.reconnect();
+    await expect(page.getByText("연결됨", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("연결됨", { exact: true })).toBeVisible({ timeout: 30_000 });
+    const answered = page.waitForResponse((response) => response.request().method() === "DELETE");
+    releaseAnswer();
+    await (await answered).finished();
+    await page.waitForTimeout(1_000);
+    await expect(notice(page)).toHaveCount(0);
+    await expect(composer(page)).toBeEnabled();
     await device.context.close();
   } finally {
     await setupResult.server.stop();

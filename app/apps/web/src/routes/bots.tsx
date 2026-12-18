@@ -273,11 +273,15 @@ function ScopedBotsPage({
   const [pendingPackFiles, setPendingPackFiles] = useState<ImportBundleFile[] | null>(null);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
-  const [lastDispatchError, setDispatchError] = useState<string | null>(null);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
   const dispatchErrorRef = useRef<HTMLDivElement | null>(null);
   const [dispatchErrorOverflow, setDispatchErrorOverflow] = useState(false);
   const viewOnly = useConnectionStore((s) => s.viewOnly);
-  const dispatchError = !viewOnly && isViewOnlyReason(lastDispatchError) ? null : lastDispatchError;
+  const [wasViewOnly, setWasViewOnly] = useState(viewOnly);
+  if (wasViewOnly !== viewOnly) {
+    setWasViewOnly(viewOnly);
+    if (!viewOnly && isViewOnlyReason(dispatchError)) setDispatchError(null);
+  }
   const [dispatchErrorOpen, setDispatchErrorOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
   const [createInitialDraft, setCreateInitialDraft] = useState<{
@@ -1847,7 +1851,7 @@ function ScopedBotsPage({
       ref={stopButtonRef}
       data-testid="estop-toggle-btn"
       disabled={viewOnly}
-      aria-disabled={estopBusy}
+      aria-disabled={viewOnly || estopBusy}
       pending={estopBusy}
       onKeyDown={(event) => {
         if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();

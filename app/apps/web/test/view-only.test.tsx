@@ -1,5 +1,6 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { saveBotToneFile } from "@/components/bots/bot-c10-chat-api";
 import { type BotCardItem, BotCardView } from "@/components/bots/bot-cards";
 import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspace";
 import { patchBot, postBotMessage } from "@/components/bots/bots-api";
@@ -49,16 +50,37 @@ const card: BotCardItem = {
 };
 const viewOnly = () => useConnectionStore.getState().viewOnly;
 
-function refuse(path: string, status: number, code: string, message: string) {
+function refusal(path: string, status: number, code: string, message?: string) {
   const response = new Response(JSON.stringify({ error: { code, message } }), { status });
   Object.defineProperty(response, "url", { value: `http://127.0.0.1:1${path}` });
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response));
+  return response;
+}
+function refuse(path: string, status: number, code: string, message?: string) {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(refusal(path, status, code, message)));
+}
+function holdRefusal(path: string) {
+  let answer = () => {};
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          answer = () => resolve(refusal(path, 403, "forbidden", DEVICE));
+        }),
+    ),
+  );
+  return () => answer();
 }
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  useConnectionStore.setState({ viewOnly: false, socket: "connecting" });
+  useConnectionStore.setState({
+    viewOnly: false,
+    viewOnlyPeriod: 0,
+    connectionPeriod: 0,
+    socket: "connecting",
+  });
 });
 
 describe("view-only device", () => {
@@ -84,20 +106,91 @@ describe("view-only device", () => {
     ["another forbidden reason", "/api/bots/a", 403, "forbidden", "Local owner only."],
     ["another status", "/api/bots/a", 409, "forbidden", DEVICE],
     ["an action closed to every device", "/api/bots/packs/preview", 403, "forbidden", DEVICE],
+    ["a path that only starts like a bot path", "/api/bots-extra", 403, "forbidden", DEVICE],
   ])("does not lock after %s", async (_name, path, status, code, message) => {
     refuse(path, status, code, message);
     expect(await patchBot("a", { state: "paused" })).toMatchObject({ ok: false });
     expect(viewOnly()).toBe(false);
   });
 
-  it("is cleared by a new connection and not by the end of the old one", () => {
-    const { setSocket, setViewOnly } = useConnectionStore.getState();
+  it.each([
+    ["with its message", "Read-only mobile sessions cannot modify bot result checklists."],
+    ["without a message", undefined],
+  ])("locks after readonly_forbidden %s on any path", async (_name, message) => {
+    refuse("/api/bots/packs/preview", 403, "readonly_forbidden", message);
+    expect(await patchBot("a", { state: "paused" })).toEqual({
+      ok: false,
+      error: VIEW_ONLY_CHANGE_REASON,
+    });
+    expect(viewOnly()).toBe(true);
+
+    useConnectionStore.setState({ viewOnly: false });
+    refuse("/api/projects/p/materials", 403, "readonly_forbidden", message);
+    expect(await saveBotToneFile("a", { fileName: "tone.md", content: "x" })).toMatchObject({
+      ok: false,
+      error: VIEW_ONLY_CHANGE_REASON,
+    });
+    expect(viewOnly()).toBe(true);
+  });
+
+  it("uses the message reason only for the message path of a bot", async () => {
+    refuse("/api/bots/messages", 403, "forbidden", DEVICE);
+    expect(await patchBot("messages", { state: "paused" })).toEqual({
+      ok: false,
+      error: VIEW_ONLY_CHANGE_REASON,
+    });
+  });
+
+  it("is cleared by a new connection and not by the end of the old one", async () => {
+    const { setSocket } = useConnectionStore.getState();
     setSocket("open");
-    setViewOnly();
+    refuse("/api/bots/a", 403, "forbidden", DEVICE);
+    await patchBot("a", { state: "paused" });
     setSocket("open");
     setSocket("connecting");
     expect(viewOnly()).toBe(true);
     setSocket("open");
+    expect(viewOnly()).toBe(false);
+  });
+
+  it("stays locked when the refusal arrives before the first socket opens", async () => {
+    refuse("/api/bots/a", 403, "forbidden", DEVICE);
+    await patchBot("a", { state: "paused" });
+    useConnectionStore.getState().setSocket("open");
+    expect(viewOnly()).toBe(true);
+  });
+
+  it.each([
+    ["after the new socket opened", true],
+    ["while the new socket is opening", false],
+  ])("does not lock for a request of the lost connection answered %s", async (_name, opened) => {
+    const { setSocket } = useConnectionStore.getState();
+    setSocket("open");
+    const answer = holdRefusal("/api/bots/a/messages");
+    const sent = postBotMessage("a", { content: "x", clientMessageId: "1" });
+    setSocket("connecting");
+    if (opened) setSocket("open");
+    answer();
+    expect(await sent).toMatchObject({ ok: false, error: VIEW_ONLY_SEND_REASON });
+    expect(viewOnly()).toBe(false);
+  });
+
+  it("keeps a lock from a request sent while reconnecting", async () => {
+    const { setSocket } = useConnectionStore.getState();
+    setSocket("open");
+    setSocket("connecting");
+    refuse("/api/bots/a", 403, "forbidden", DEVICE);
+    await patchBot("a", { state: "paused" });
+    setSocket("open");
+    expect(viewOnly()).toBe(true);
+  });
+
+  it("does not lock another host for a request of the previous one", async () => {
+    const answer = holdRefusal("/api/bots/a/messages");
+    const sent = postBotMessage("a", { content: "x", clientMessageId: "1" });
+    useConnectionStore.getState().resetHostConnection();
+    answer();
+    await sent;
     expect(viewOnly()).toBe(false);
   });
 

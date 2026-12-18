@@ -11,7 +11,7 @@ import {
   BotTonePutResponseSchema,
 } from "@codeden/contracts";
 import { serverOrigin } from "@/lib/api";
-import { explainDeviceRefusal } from "@/lib/view-only";
+import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 
 export type { BotPersonaPatchBot, BotPersonaPatchRequest, BotToneFile, BotTonePutRequest };
 
@@ -37,15 +37,16 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
   if (typeof payload?.error === "string" && payload.error.trim().length > 0) {
     return payload.error;
   }
+  const error = typeof payload?.error === "object" ? payload.error : null;
+  const refusal = explainDeviceRefusal(res, error?.code, error?.message);
+  if (refusal) return refusal;
   if (
     payload?.error &&
     typeof payload.error === "object" &&
     typeof payload.error.message === "string" &&
     payload.error.message.trim().length > 0
   ) {
-    return (
-      explainDeviceRefusal(res, payload.error.code, payload.error.message) ?? payload.error.message
-    );
+    return payload.error.message;
   }
   if (typeof payload?.message === "string" && payload.message.trim().length > 0) {
     return payload.message;

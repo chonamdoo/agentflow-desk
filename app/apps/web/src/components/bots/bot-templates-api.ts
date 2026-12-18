@@ -22,7 +22,7 @@ import type {
   PackInstallPreview,
 } from "@codeden/contracts/bots";
 import { serverOrigin } from "@/lib/api";
-import { explainDeviceRefusal } from "@/lib/view-only";
+import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 import { toPackInstallPreview } from "./bots-api";
 
 export interface BotTemplateCategoryCount {
