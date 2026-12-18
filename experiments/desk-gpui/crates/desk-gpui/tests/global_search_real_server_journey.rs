@@ -1463,6 +1463,7 @@ fn open_hidden_recall(cx: &mut App, stage: &RecallStage) -> Result<RecallUi, Str
 }
 
 const RECALL_QUERY: &str = "G21-E2E-MATCH";
+const RECALL_UNAVAILABLE_NOTICE: &str = "서버에서 이 기능을 사용할 수 없어요.";
 
 fn press_recall_key(window: &mut Window, cx: &mut App, key: &str, alt: bool) {
     window.draw(cx).clear();
@@ -1590,11 +1591,17 @@ async fn verify_hidden_recall(
 
     open_owner_hits(cx, ui).await?;
     stage.set_quote_access(false)?;
-    ui.window
+    let stale_notice = ui
+        .window
         .update(cx, |_, window, cx| {
+            let stale = ui.modal.read(cx).settled_recall_notice().is_some();
             press_recall_key(window, cx, "enter", false);
+            stale
         })
         .map_err(|e| format!("request refused source: {e}"))?;
+    if stale_notice {
+        return Err("recall notice was already shown before the refused request".into());
+    }
     match stage.rt.block_on(
         stage
             .client
@@ -1607,11 +1614,18 @@ async fn verify_hidden_recall(
         Err(_) => return Err("unexpected refusal for the original".into()),
         Ok(_) => return Err("refused original was still returned".into()),
     }
-    let refused_at = Instant::now();
-    wait_for_recall(cx, ui.window, "refused original", |_, _| {
-        refused_at.elapsed() >= Duration::from_secs(1)
+    let mut notice = None;
+    wait_for_recall(cx, ui.window, "refused original", |window, cx| {
+        window.draw(cx).clear();
+        notice = ui.modal.read(cx).settled_recall_notice();
+        notice.is_some()
     })
     .await?;
+    if notice != Some(RECALL_UNAVAILABLE_NOTICE) {
+        return Err(format!(
+            "unexpected notice for the refused original: {notice:?}"
+        ));
+    }
     stage.set_quote_access(true)?;
     for _ in 0..10 {
         let retained = ui

@@ -221,6 +221,14 @@ fn capabilities(caps: Option<&Capabilities>) -> (bool, bool) {
 }
 
 impl GlobalSearchModal {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn settled_recall_notice(&self) -> Option<&'static str> {
+        match (&self.recall.request, &self.recall.page) {
+            (None, Some(Page::Notice(message))) => Some(*message),
+            _ => None,
+        }
+    }
+
     pub(crate) fn open_recall_context(
         &mut self,
         backend: Arc<BackendController>,
