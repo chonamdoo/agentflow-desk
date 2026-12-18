@@ -14,10 +14,12 @@ import {
 import type { CSSProperties } from "react";
 import { toast } from "sonner";
 import { SectionLabel } from "@/components/common/bits";
+import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
 import { useClient } from "@/lib/api";
 import { automationKeys, useUpcomingRuns } from "@/lib/automations";
 import { formatAt } from "@/lib/cron";
 import { ageShort, until } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 const starterIcon = { user: User, orchestrator: Bot, pm: Bot, automation: Workflow };
@@ -163,15 +165,25 @@ function NextRow({ run }: { run: ScheduledRun }) {
 }
 
 export function NextRuns({ projectId, limit = 6 }: { projectId: string; limit?: number }) {
-  const { data, isLoading } = useUpcomingRuns(projectId);
-  const runs = data ?? [];
+  const { t } = useI18n();
+  const upcoming = useUpcomingRuns(projectId);
+  const failed = listQueryFailed(upcoming);
+  const runs = upcoming.data ?? [];
   return (
     <div className="lst" data-testid="next-runs">
-      {runs.length === 0 ? (
+      {failed && (
+        <QueryErrorAlert
+          testId="upcoming-error"
+          title={t("automations.upcomingError")}
+          hint={t("automations.upcomingHint")}
+          retryLabel={t("automations.retryUpcoming")}
+          retrying={upcoming.isFetching}
+          onRetry={() => void upcoming.refetch()}
+        />
+      )}
+      {runs.length === 0 && failed ? null : runs.length === 0 ? (
         <p className="px-4 py-5 text-center text-xs text-[var(--fg3)]">
-          {isLoading
-            ? "Loading the schedule…"
-            : "No scheduled runs. Enabled scheduled automations show their next runs here."}
+          {upcoming.isPending ? t("automations.upcomingLoading") : t("automations.upcomingEmpty")}
         </p>
       ) : (
         runs.slice(0, limit).map((r) => <NextRow key={`${r.automationId}-${r.at}`} run={r} />)

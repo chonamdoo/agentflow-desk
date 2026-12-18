@@ -6,6 +6,7 @@ import {
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AutomationsPanel } from "@/components/automations/automations-panel";
+import { NextRuns } from "@/components/project/now-next";
 import {
   pendingToolApprovalsKey,
   SessionToolApprovalsList,
@@ -13,6 +14,7 @@ import {
 } from "@/components/thread/session-tool-approvals";
 import { createMockClient } from "@/lib/api/mock";
 import { automationKeys } from "@/lib/automations";
+import { AutomationsPage } from "@/routes/automations";
 import { InboxPage } from "@/routes/inbox";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -264,5 +266,35 @@ describe("the automation list (#1042 D3)", () => {
     expect(await screen.findByTestId("automations-error")).toBeTruthy();
     expect(screen.queryByText("No automations yet")).toBeNull();
     expect(screen.queryByRole("button", { name: /starter set/ })).toBeNull();
+  });
+});
+
+describe("automation counts and upcoming runs", () => {
+  it("only reports a zero count once the list is available", async () => {
+    const client = createMockClient();
+    vi.spyOn(client.automations, "list")
+      .mockRejectedValueOnce(new Error("unavailable"))
+      .mockResolvedValue({ automations: [], errors: [] });
+    renderWithClient(<AutomationsPage projectId={PROJECT_ID} tab="automations" />, client, {
+      withRouter: true,
+    });
+    const retry = await screen.findByTestId("automations-error-retry");
+    expect(screen.queryByText("0 of 0 on")).toBeNull();
+    fireEvent.click(retry);
+    expect(await screen.findByText("0 of 0 on")).toBeTruthy();
+  });
+
+  it("distinguishes an unavailable schedule from a successfully loaded empty one", async () => {
+    const client = createMockClient();
+    const upcoming = vi
+      .spyOn(client.automations, "upcoming")
+      .mockRejectedValueOnce(new Error("unavailable"))
+      .mockResolvedValue([]);
+    renderWithClient(<NextRuns projectId={PROJECT_ID} />, client, { withRouter: true });
+    const retry = await screen.findByTestId("upcoming-error-retry");
+    expect(screen.queryByText(/No scheduled runs/)).toBeNull();
+    fireEvent.click(retry);
+    expect(await screen.findByText(/No scheduled runs/)).toBeTruthy();
+    expect(upcoming).toHaveBeenCalledTimes(2);
   });
 });
