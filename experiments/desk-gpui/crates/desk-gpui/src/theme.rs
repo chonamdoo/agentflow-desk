@@ -485,9 +485,9 @@ pub mod composer_layout {
 pub mod spacing {
     pub const SUBAGENT_LIST_FRACTION: f32 = 0.6;
     pub const THREAD_ACTIONS_FRACTION: f32 = 0.45;
-    pub const CHAT_TAIL_BREATHING_PX: f32 = 28.0;
-    pub const COMPOSER_TOP_GAP_PX: f32 = 16.0;
-    pub const COMPOSER_BOTTOM_PAD_PX: f32 = 24.0;
+    pub const CHAT_TAIL_BREATHING_PX: f32 = super::space::legacy::PX28;
+    pub const COMPOSER_TOP_GAP_PX: f32 = super::space::S4U;
+    pub const COMPOSER_BOTTOM_PAD_PX: f32 = super::space::S6U;
 }
 
 pub mod sidebar_scroll {
@@ -1381,9 +1381,9 @@ pub fn neutral_chip(palette: &ThemePalette, label: impl Into<SharedString>) -> D
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(5.0))
-        .px(px(10.0))
-        .py(px(4.0))
+        .gap(px(space::legacy::PX5))
+        .px(px(space::S2_5U))
+        .py(px(space::S1U))
         .rounded(px(radius::PILL))
         .bg(bg)
         .border_1()
@@ -1402,7 +1402,7 @@ pub fn kbd_chip(palette: &ThemePalette, key: impl Into<SharedString>) -> Div {
         .flex()
         .items_center()
         .min_h(px(19.0))
-        .px(px(6.0))
+        .px(px(space::S1_5U))
         .rounded(px(radius::XS))
         .bg(rgb(palette.surface_elevated))
         .border_1()
@@ -1415,6 +1415,18 @@ pub fn kbd_chip(palette: &ThemePalette, key: impl Into<SharedString>) -> Div {
         .child(key.into())
 }
 
+fn status_pill_frame() -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(space::legacy::PX5))
+        .pl(px(space::legacy::PX7))
+        .pr(px(space::legacy::PX9))
+        .py(px(space::legacy::PX3))
+        .rounded(px(radius::PILL))
+}
+
 pub fn status_pill_element(
     palette: &ThemePalette,
     leading: impl IntoElement,
@@ -1422,15 +1434,7 @@ pub fn status_pill_element(
     tone: StatusTone,
 ) -> Div {
     let (fg, bg, border) = palette.badge_colors(tone);
-    div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .pl(px(7.0))
-        .pr(px(9.0))
-        .py(px(3.0))
-        .rounded(px(radius::PILL))
+    status_pill_frame()
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -1462,15 +1466,7 @@ pub fn dashed_unfilled_pill(
     glyph: &'static str,
     label: impl Into<SharedString>,
 ) -> Div {
-    div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .pl(px(7.0))
-        .pr(px(9.0))
-        .py(px(3.0))
-        .rounded(px(radius::PILL))
+    status_pill_frame()
         .bg(transparent())
         .border_1()
         .border_dashed()
@@ -2142,6 +2138,27 @@ mod tests {
         let lb = rel_luminance(b);
         let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn chip_and_pill_spacing_tracks_the_theme_in_both_modes() {
+        for p in [DARK_PALETTE, LIGHT_PALETTE] {
+            let mut chip = neutral_chip(&p, "기본");
+            let chip = chip.style();
+            assert_eq!(chip.padding.left, Some(px(space::S2_5U).into()));
+            assert_eq!(chip.padding.right, chip.padding.left);
+            assert_eq!(chip.padding.top, Some(px(space::S1U).into()));
+            assert_eq!(chip.padding.bottom, chip.padding.top);
+            let mut key = kbd_chip(&p, "Esc");
+            assert_eq!(key.style().padding.left, Some(px(space::S1_5U).into()));
+            let mut solid = status_pill(&p, "●", "실행 중", StatusTone::Running);
+            let mut dashed = dashed_unfilled_pill(&p, "○", "실행 미확인");
+            let solid = solid.style();
+            let dashed = dashed.style();
+            assert_eq!(solid.padding, dashed.padding);
+            assert_eq!(solid.gap, dashed.gap);
+            assert_eq!(solid.padding.top, solid.padding.bottom);
+        }
     }
 
     #[test]
