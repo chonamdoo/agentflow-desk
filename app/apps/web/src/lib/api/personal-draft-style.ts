@@ -81,13 +81,17 @@ export async function openPersonalDraftStyle(
     return is("pending") && current ? null : close();
   }
   function unchanged(expected: PersonalDraftSnapshot | null) {
-    const current = editor.read();
-    return (
-      !!expected &&
-      current?.requestId === expected.requestId &&
-      current.revision === expected.revision &&
-      current.body === expected.body
-    );
+    if (!expected) return false;
+    try {
+      const current = editor.read();
+      return (
+        current?.requestId === expected.requestId &&
+        current.revision === expected.revision &&
+        current.body === expected.body
+      );
+    } catch {
+      return false;
+    }
   }
   function release() {
     original = null;
@@ -107,17 +111,30 @@ export async function openPersonalDraftStyle(
   }
   function end() {
     if (is("ended")) return;
+    if (signal.aborted) {
+      dispose();
+      return;
+    }
     release();
     revoked = true;
     phase = "ended";
-    erase();
-    editor.phaseChanged("ended");
+    try {
+      erase();
+    } finally {
+      if (!signal.aborted) editor.phaseChanged("ended");
+    }
   }
-  function write(body: string) {
-    if (is("ended")) return null;
-    const snapshot = editor.replace(body);
-    if (revoked) erase();
-    return is("ended") ? null : snapshot;
+  function write(body: string): PersonalDraftSnapshot | null {
+    try {
+      return editor.replace(body);
+    } catch (error) {
+      const snapshot = editor.read();
+      if (snapshot?.requestId === requestId && snapshot.body === body) return snapshot;
+      if (!is("ended")) throw error;
+      return null;
+    } finally {
+      if (revoked) erase();
+    }
   }
   function checkAccess() {
     if (is("ended")) return false;
@@ -125,17 +142,21 @@ export async function openPersonalDraftStyle(
       session.checkSession();
       return true;
     } catch {
-      if (signal.aborted) dispose();
-      else end();
+      end();
       return false;
     }
   }
   function restore() {
     const body = original?.body;
-    const restorable = body !== undefined && unchanged(applied);
+    const styled = applied;
+    if (body === undefined || !styled) return false;
     applied = null;
-    const restored = restorable && write(body) !== null;
-    move("closed");
+    let restored = false;
+    try {
+      restored = unchanged(styled) && is("applied") && write(body) !== null;
+    } finally {
+      if (checkAccess()) move("closed");
+    }
     return restored && !is("ended");
   }
   const unsubscribe = useConnectionStore.subscribe(checkAccess);
@@ -150,11 +171,13 @@ export async function openPersonalDraftStyle(
       const source = original;
       if (!is("ready") || !source || !unchanged(source)) return "ignored";
       if (!checkAccess()) return "ended";
-      move("pending");
-      let stopped = interrupted();
-      if (stopped) return stopped;
+      if (!is("ready")) return "ignored";
+      let stopped: PersonalDraftOutcome | null;
       let posting = false;
       try {
+        move("pending");
+        stopped = interrupted();
+        if (stopped) return stopped;
         await session.verify();
         stopped = interrupted();
         if (stopped) return stopped;
@@ -175,9 +198,12 @@ export async function openPersonalDraftStyle(
         )
           return close();
         const snapshot = write(reply.data.styledDraft);
-        if (!checkAccess()) return "ended";
+        checkAccess();
         if (!is("pending")) {
-          if (unchanged(snapshot)) write(source.body);
+          if (unchanged(snapshot) && !revoked) {
+            write(source.body);
+            checkAccess();
+          }
           return close();
         }
         applied = snapshot;
@@ -186,6 +212,7 @@ export async function openPersonalDraftStyle(
         return is("applied") ? "applied" : "discarded";
       } catch (error) {
         if (accessLost(error)) end();
+        if (is("applied") && checkAccess()) restore();
         stopped = interrupted();
         if (stopped) return stopped;
         if (posting) {

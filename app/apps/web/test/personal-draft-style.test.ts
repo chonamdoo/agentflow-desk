@@ -35,6 +35,8 @@ async function setup(reply: () => Response | Promise<Response>) {
     return current;
   };
   const replace = vi.fn(edit);
+  const clear = vi.fn(() => void edit(""));
+  const onRead = vi.fn<() => void>();
   const onPhase = vi.fn<(phase: PersonalDraftPhase) => void>();
   const identity = vi.fn((): Response | Promise<Response> => Response.json(context));
   const fetch = vi
@@ -45,9 +47,13 @@ async function setup(reply: () => Response | Promise<Response>) {
   const style = await openPersonalDraftStyle(
     { requestId, draft },
     {
-      read: () => current,
+      read: () => {
+        const snapshot = current;
+        onRead();
+        return snapshot;
+      },
       replace,
-      clear: () => void edit(""),
+      clear,
       phaseChanged: (phase) => {
         phases.push(phase);
         onPhase(phase);
@@ -59,6 +65,8 @@ async function setup(reply: () => Response | Promise<Response>) {
     style,
     edit,
     onPhase,
+    onRead,
+    clear,
     replace,
     identity,
     phases,
@@ -471,6 +479,311 @@ it.each(["undo", "examplesChanged"] as const)(
     expect(t.phases).toEqual(["pending", "applied", "ended"]);
   },
 );
+
+it.each(["apply", "undo", "examplesChanged"] as const)(
+  "erases text when %s is revoked, writes and then throws",
+  async (action) => {
+    const t = await setup(ok);
+    if (action !== "apply") await t.style.apply();
+    t.replace.mockImplementationOnce((body) => {
+      t.style.accessRevoked();
+      t.edit(body);
+      throw new Error("editor failed");
+    });
+    const outcomes = { apply: "ended", undo: false, examplesChanged: undefined };
+    expect(await t.style[action]()).toBe(outcomes[action]);
+    expect(t.body()).toBe("");
+    expect(t.style.phase).toBe("ended");
+    expect(t.phases.filter((phase) => phase === "ended")).toHaveLength(1);
+  },
+);
+
+it("sends one request when reading the draft applies again", async () => {
+  const t = await setup(ok);
+  let inner: Promise<unknown> | undefined;
+  t.onRead.mockImplementationOnce(() => {
+    inner = t.style.apply();
+  });
+  expect(await t.style.apply()).toBe("ignored");
+  expect(await inner).toBe("applied");
+  expect(t.posts()).toHaveLength(1);
+  expect(t.phases).toEqual(["pending", "applied"]);
+});
+
+it("restores once when reading the draft restores again", async () => {
+  const t = await setup(ok);
+  await t.style.apply();
+  t.onRead.mockImplementationOnce(() => t.style.examplesChanged());
+  t.style.examplesChanged();
+  expect(t.replace).toHaveBeenCalledTimes(2);
+  expect(t.body()).toBe(draft);
+  expect(t.phases).toEqual(["pending", "applied", "closed"]);
+});
+
+it("keeps undo available when the editor writes and then throws", async () => {
+  const t = await setup(ok);
+  t.replace.mockImplementationOnce((body) => {
+    t.edit(body);
+    throw new Error("editor failed");
+  });
+  expect(await t.style.apply()).toBe("applied");
+  expect(t.body()).toBe(styledDraft);
+  expect(t.style.undo()).toBe(true);
+  expect(t.body()).toBe(draft);
+});
+
+it("closes when the editor fails to restore the original", async () => {
+  const t = await setup(ok);
+  await t.style.apply();
+  t.replace.mockImplementationOnce(() => {
+    throw new Error("editor failed");
+  });
+  expect(() => t.style.undo()).toThrow("editor failed");
+  expect(t.body()).toBe(styledDraft);
+  expect(t.style.phase).toBe("closed");
+});
+
+it.each([
+  ["pending", "unconfirmed", "ready", 0],
+  ["applied", "discarded", "closed", 1],
+] as const)("recovers when the %s notice throws", async (notice, outcome, phase, posts) => {
+  const t = await setup(ok);
+  t.onPhase.mockImplementation((next) => {
+    if (next === notice) throw new Error("view failed");
+  });
+  expect(await t.style.apply()).toBe(outcome);
+  expect(t.style.phase).toBe(phase);
+  expect(t.body()).toBe(draft);
+  expect(t.posts()).toHaveLength(posts);
+});
+
+it("closes when the draft cannot be read after the reply", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const t = await setup(() => pending.promise);
+  const result = t.style.apply();
+  await vi.waitFor(() => expect(t.posts()).toHaveLength(1));
+  t.onRead.mockImplementation(() => {
+    throw new Error("editor failed");
+  });
+  pending.resolve(ok());
+  expect(await result).toBe("discarded");
+  expect(t.style.phase).toBe("closed");
+  expect(t.replace).not.toHaveBeenCalled();
+});
+
+it("reports ended even when clearing the draft throws", async () => {
+  const t = await setup(ok);
+  t.clear.mockImplementationOnce(() => {
+    throw new Error("editor failed");
+  });
+  expect(() => t.style.accessRevoked()).toThrow("editor failed");
+  expect(t.style.phase).toBe("ended");
+  expect(t.phases).toEqual(["ended"]);
+});
+
+it.each(["before writing", "after writing", "before throwing"])(
+  "rolls back the styled text when the view leaves %s",
+  async (when) => {
+    const t = await setup(ok);
+    t.replace.mockImplementationOnce((body) => {
+      if (when === "before writing") view.abort();
+      const snapshot = t.edit(body);
+      view.abort();
+      if (when === "before throwing") throw new Error("editor failed");
+      return snapshot;
+    });
+    expect(await t.style.apply()).toBe("ended");
+    expect(t.body()).toBe(draft);
+    expect(t.replace).toHaveBeenCalledTimes(2);
+    expect(t.clear).not.toHaveBeenCalled();
+    expect(t.style.phase).toBe("ended");
+    expect(t.style.undo()).toBe(false);
+    expect(t.phases).toEqual(["pending"]);
+  },
+);
+
+it("does not write again when the view leaves and nothing was written", async () => {
+  const t = await setup(ok);
+  t.replace.mockImplementationOnce(() => {
+    view.abort();
+    throw new Error("editor failed");
+  });
+  expect(await t.style.apply()).toBe("ended");
+  expect(t.body()).toBe(draft);
+  expect(t.replace).toHaveBeenCalledTimes(1);
+  expect(t.phases).toEqual(["pending"]);
+});
+
+it.each([
+  { requestId, revision: 9, body: "edited" },
+  { requestId: "reply-2", revision: 1, body: styledDraft },
+])("keeps a newer draft when the view leaves while applying %o", async (next) => {
+  const t = await setup(ok);
+  t.replace.mockImplementationOnce((body) => {
+    const snapshot = t.edit(body);
+    t.select(next);
+    view.abort();
+    return snapshot;
+  });
+  expect(await t.style.apply()).toBe("ended");
+  expect(t.body()).toBe(next.body);
+  expect(t.replace).toHaveBeenCalledTimes(1);
+  expect(t.clear).not.toHaveBeenCalled();
+});
+
+it("finishes the rollback when the view leaves while a cancelled write is checked", async () => {
+  const t = await setup(ok);
+  t.replace.mockImplementationOnce((body) => {
+    t.style.cancel();
+    t.onRead.mockImplementationOnce(() => view.abort());
+    return t.edit(body);
+  });
+  expect(await t.style.apply()).toBe("ended");
+  expect(t.body()).toBe(draft);
+  expect(t.phases).toEqual(["pending", "closed"]);
+});
+
+it("checks access after rolling back a cancelled write", async () => {
+  const t = await setup(ok);
+  t.replace
+    .mockImplementationOnce((body) => {
+      t.style.cancel();
+      return t.edit(body);
+    })
+    .mockImplementationOnce((body) => {
+      vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      return t.edit(body);
+    });
+  expect(await t.style.apply()).toBe("ended");
+  expect(t.body()).toBe("");
+  expect(t.phases).toEqual(["pending", "closed", "ended"]);
+});
+
+it.each([
+  ["undo", false],
+  ["undo", true],
+  ["examplesChanged", false],
+  ["examplesChanged", true],
+] as const)(
+  "keeps the original when the view leaves during %s (throws: %s)",
+  async (action, throws) => {
+    const t = await setup(ok);
+    await t.style.apply();
+    t.replace.mockImplementationOnce((body) => {
+      view.abort();
+      const snapshot = t.edit(body);
+      if (throws) throw new Error("editor failed");
+      return snapshot;
+    });
+    expect(t.style[action]()).toBe(action === "undo" ? false : undefined);
+    expect(t.body()).toBe(draft);
+    expect(t.style.phase).toBe("ended");
+    expect(t.replace).toHaveBeenCalledTimes(2);
+    expect(t.clear).not.toHaveBeenCalled();
+    expect(t.phases).toEqual(["pending", "applied"]);
+  },
+);
+
+it.each(["before", "after"])("restores once when actions nest %s writing", async (when) => {
+  const t = await setup(ok);
+  await t.style.apply();
+  let inner: Promise<unknown> | undefined;
+  const nest = () => {
+    expect(t.style.undo()).toBe(false);
+    t.style.examplesChanged();
+    t.style.cancel();
+    inner = t.style.apply();
+    expect(t.style.phase).toBe("applied");
+  };
+  t.replace.mockImplementationOnce((body) => {
+    if (when === "before") nest();
+    const snapshot = t.edit(body);
+    if (when === "after") nest();
+    return snapshot;
+  });
+  expect(t.style.undo()).toBe(true);
+  expect(await inner).toBe("ignored");
+  expect(t.body()).toBe(draft);
+  expect(t.replace).toHaveBeenCalledTimes(2);
+  expect(t.posts()).toHaveLength(1);
+  expect(t.phases).toEqual(["pending", "applied", "closed"]);
+});
+
+it.each(["undo", "examplesChanged"] as const)(
+  "checks access after %s restores the original",
+  async (action) => {
+    const t = await setup(ok);
+    await t.style.apply();
+    t.replace.mockImplementationOnce((body) => {
+      vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      return t.edit(body);
+    });
+    expect(t.style[action]()).toBe(action === "undo" ? false : undefined);
+    expect(t.body()).toBe("");
+    expect(t.phases).toEqual(["pending", "applied", "ended"]);
+  },
+);
+
+it.each([
+  ["success", ok],
+  ["401", () => refuse(401, "owner_required")],
+  ["403", () => refuse(403, "owner_required")],
+  ["503", () => refuse(503, "style_unavailable")],
+  ["network failure", () => Promise.reject(new TypeError("network"))],
+])("never touches the editor after the view left before a late %s", async (_, reply) => {
+  const pending = Promise.withResolvers<void>();
+  const t = await setup(() => pending.promise.then(reply));
+  const result = t.style.apply();
+  await vi.waitFor(() => expect(t.posts()).toHaveLength(1));
+  view.abort();
+  t.onRead.mockClear();
+  t.style.accessRevoked();
+  pending.resolve();
+  expect(await result).toBe("ended");
+  expect(t.onRead).not.toHaveBeenCalled();
+  expect(t.replace).not.toHaveBeenCalled();
+  expect(t.clear).not.toHaveBeenCalled();
+  expect(t.body()).toBe(draft);
+  expect(t.phases).toEqual(["pending"]);
+});
+
+it("treats a revocation reported by an earlier abort listener as leaving", async () => {
+  const onAbort = vi.fn<() => void>();
+  view.signal.addEventListener("abort", onAbort);
+  const t = await setup(ok);
+  onAbort.mockImplementation(() => t.style.accessRevoked());
+  view.abort();
+  expect(onAbort).toHaveBeenCalledTimes(1);
+  expect(t.style.phase).toBe("ended");
+  expect(t.body()).toBe(draft);
+  expect(t.clear).not.toHaveBeenCalled();
+  expect(t.phases).toEqual([]);
+});
+
+it("still erases text when access is revoked before the view leaves", async () => {
+  const t = await setup(ok);
+  t.replace.mockImplementationOnce((body) => {
+    t.style.accessRevoked();
+    view.abort();
+    return t.edit(body);
+  });
+  expect(await t.style.apply()).toBe("ended");
+  expect(t.body()).toBe("");
+  expect(t.replace).toHaveBeenCalledTimes(1);
+  expect(t.phases).toEqual(["pending", "ended"]);
+});
+
+it("sends no ended notice when the view leaves while text is erased", async () => {
+  const t = await setup(ok);
+  t.clear.mockImplementationOnce(() => {
+    t.edit("");
+    view.abort();
+  });
+  t.style.accessRevoked();
+  expect(t.body()).toBe("");
+  expect(t.style.phase).toBe("ended");
+  expect(t.phases).toEqual([]);
+});
 
 it("clears applied text and the undo copy on an account change", async () => {
   const t = await setup(ok);
