@@ -480,6 +480,12 @@ sealed interface DeskRealtimeEvent {
     ) : DeskRealtimeEvent
 
     @Immutable
+    data class PersonalStyleChanged(override val timestampEpochMs: Long) : DeskRealtimeEvent
+
+    @Immutable
+    data class PersonalAccessRevoked(override val timestampEpochMs: Long) : DeskRealtimeEvent
+
+    @Immutable
     data class ProviderFailover(
         val scope: String,
         val reason: String,
