@@ -1,16 +1,17 @@
 package com.agentflow.mobile
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
@@ -27,8 +28,11 @@ import com.agentflow.mobile.core.model.GenUiPayload
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.FormSubmitState
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.ui.screens.BotThreadScreen
+import com.agentflow.mobile.ui.screens.GenUiSubmitAction
+import com.agentflow.mobile.ui.screens.botComposerLockReason
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.collections.immutable.toImmutableList
@@ -112,7 +116,7 @@ class BotFormReadOnlyTest {
     fun inlineSubmitIsVisibleButLockedOnReadOnlyDevice() {
         show(fieldCount = 1, grantedScope = readOnly)
         compose.onNodeWithText("제출").assertIsDisplayed().assertIsNotEnabled().performTouchInput { click() }
-        compose.onAllNodesWithText(readOnlyNotice).assertCountEquals(2)
+        compose.onNodeWithTag("genui-lock-notice").assertIsDisplayed().assertTextEquals(readOnlyNotice)
         compose.runOnIdle { assertEquals(emptyList<String>(), submitted) }
     }
 
@@ -120,7 +124,7 @@ class BotFormReadOnlyTest {
     fun inlineSubmitFollowsTheGrantedScope() {
         show(fieldCount = 1, grantedScope = null)
         compose.onNodeWithText("제출").assertIsNotEnabled().performTouchInput { click() }
-        compose.onAllNodesWithText(checkingNotice).assertCountEquals(2)
+        compose.onNodeWithTag("genui-lock-notice").assertIsDisplayed().assertTextEquals(checkingNotice)
         compose.runOnIdle { granted = owner }
         compose.onNodeWithText(checkingNotice).assertDoesNotExist()
         compose.onNodeWithText("제출").assertIsEnabled().performTouchInput { click() }
@@ -135,7 +139,8 @@ class BotFormReadOnlyTest {
         compose.runOnIdle { granted = readOnly }
         compose.onNodeWithText("제출").performScrollTo().assertIsNotEnabled()
             .performSemanticsAction(SemanticsActions.OnClick)
-        compose.onAllNodesWithText(readOnlyNotice).assertCountEquals(2)
+        compose.onNodeWithTag("genui-lock-notice").performScrollTo().assertIsDisplayed()
+            .assertTextEquals(readOnlyNotice)
         compose.runOnIdle { assertEquals(emptyList<String>(), submitted) }
     }
 
@@ -146,5 +151,47 @@ class BotFormReadOnlyTest {
         compose.onNodeWithText("제출").performScrollTo().assertIsEnabled()
             .performSemanticsAction(SemanticsActions.OnClick)
         compose.runOnIdle { assertEquals(listOf("b1"), submitted) }
+    }
+
+    private fun showAction(state: FormSubmitState, values: Map<String, String>) {
+        compose.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Column {
+                    GenUiSubmitAction(
+                        form = form(1),
+                        values = values,
+                        formState = state,
+                        lockReason = botComposerLockReason(granted),
+                        onSubmit = { submitted += "b1" },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun assertProgressSurvivesLock(state: FormSubmitState, progress: String) {
+        granted = owner
+        showAction(state, mapOf("f0" to ""))
+        compose.onNodeWithText(progress).assertIsDisplayed().assertIsNotEnabled()
+        compose.runOnIdle { granted = readOnly }
+        compose.onNodeWithText(progress).assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText("제출").assertDoesNotExist()
+        compose.onNodeWithTag("genui-lock-notice").assertDoesNotExist()
+    }
+
+    @Test
+    fun submittingProgressSurvivesLockAndEmptiedField() =
+        assertProgressSurvivesLock(FormSubmitState.Submitting, "보내는 중")
+
+    @Test
+    fun acceptedProgressSurvivesLockAndEmptiedField() =
+        assertProgressSurvivesLock(FormSubmitState.Accepted("approval-1"), "다음 스냅샷 대기")
+
+    @Test
+    fun missingFieldKeepsTheFormLabel() {
+        granted = owner
+        showAction(FormSubmitState.Idle, mapOf("f0" to ""))
+        compose.onNodeWithText("제출").assertIsDisplayed().assertIsNotEnabled().performTouchInput { click() }
+        compose.runOnIdle { assertEquals(emptyList<String>(), submitted) }
     }
 }

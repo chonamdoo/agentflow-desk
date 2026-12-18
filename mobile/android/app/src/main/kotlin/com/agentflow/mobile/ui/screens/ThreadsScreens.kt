@@ -1786,7 +1786,7 @@ private fun InlineGenUiSubmitBar(
 }
 
 @Composable
-private fun GenUiSubmitAction(
+internal fun GenUiSubmitAction(
     form: GenUiGateResult.Allowed,
     values: Map<String, String>,
     formState: FormSubmitState,
@@ -1800,23 +1800,28 @@ private fun GenUiSubmitAction(
         else -> ButtonPhase.IDLE
     }
     when {
-        phase == ButtonPhase.IDLE && lockReason != null -> {
+        phase != ButtonPhase.IDLE ->
+            PhasedActionButton(label = label, phase = phase, onClick = {}, modifier = Modifier.fillMaxWidth())
+        lockReason != null -> {
             PrimaryActionButton(label, {}, Modifier.fillMaxWidth(), enabled = false)
-            ComposerLockNotice(lockReason)
+            ComposerLockNotice(lockReason, Modifier.testTag("genui-lock-notice"))
         }
-        GenUiLayout.missingRequired(form.payload.fields, values).isEmpty() ->
-            PhasedActionButton(label = label, phase = phase, onClick = onSubmit, modifier = Modifier.fillMaxWidth())
-        else -> PrimaryActionButton("보내기", {}, Modifier.fillMaxWidth(), enabled = false)
+        else -> PrimaryActionButton(
+            label = label,
+            onClick = onSubmit,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = GenUiLayout.missingRequired(form.payload.fields, values).isEmpty(),
+        )
     }
 }
 
 @Composable
-private fun ComposerLockNotice(reason: ProjectSessionComposerLockReason) {
+private fun ComposerLockNotice(reason: ProjectSessionComposerLockReason, modifier: Modifier = Modifier) {
     Text(
         text = projectSessionLockNoticeText(reason),
         style = MaterialTheme.typography.bodySmall,
         color = AgentFlowTokens.colors.fg3,
-        modifier = Modifier.fillMaxWidth().padding(horizontal = AgentFlowSpacing.s2u),
+        modifier = modifier.fillMaxWidth().padding(horizontal = AgentFlowSpacing.s2u),
     )
 }
 
@@ -1961,7 +1966,7 @@ private fun BotChatComposerSlot(
         placeholder = placeholder,
         canSend = canSend,
         isSending = composer.isSending,
-        onEdit = { if (enabled) onEdit(it) },
+        onEdit = onEdit,
         onSend = onSend,
         enabled = enabled,
         isRunning = isRunning,

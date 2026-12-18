@@ -43,6 +43,7 @@ import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -150,7 +151,9 @@ internal fun UnifiedChatComposer(
     val activeVoice = voiceController ?: rememberVoiceInputController(
         currentText = value,
         onEdit = onEdit,
+        enabled = enabled,
     )
+    SideEffect { activeVoice.setLocked(!enabled) }
     val cardShape = RoundedCornerShape(AgentFlowComponentSize.composerRadius)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -219,9 +222,6 @@ internal fun UnifiedChatComposer(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "unified-send-scale",
     )
-    LaunchedEffect(enabled, activeVoice, activeVoice.state.isListening) {
-        if (!enabled) activeVoice.stopListening()
-    }
     val handleSend = {
         activeVoice.stopListening()
         onSend()
@@ -319,7 +319,7 @@ internal fun UnifiedChatComposer(
                     attachments.forEach { attachment ->
                         ComposerAttachmentChip(
                             attachment = attachment,
-                            onRemove = onRemoveAttachment?.let { remove -> { remove(attachment.id) } },
+                            onRemove = onRemoveAttachment?.let { remove -> { if (enabled) remove(attachment.id) } },
                             enabled = enabled,
                         )
                     }

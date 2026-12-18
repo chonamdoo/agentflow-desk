@@ -3,6 +3,7 @@ package com.agentflow.mobile
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -11,6 +12,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AgentHueSlot
@@ -145,6 +147,7 @@ class BotComposerGrantedScopeTest {
         compose.onNodeWithText(readOnlyNotice).assertIsDisplayed()
         press("보내기")
         press("첨부 삭제")
+        compose.onNodeWithContentDescription("첨부 삭제").performSemanticsAction(SemanticsActions.OnClick)
         compose.runOnIdle {
             assertEquals(emptyList<String>(), calls)
             assertEquals(draft, composer.value)
