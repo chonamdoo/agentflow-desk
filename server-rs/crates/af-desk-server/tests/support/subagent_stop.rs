@@ -65,7 +65,7 @@ async fn wait_for(port: u16, id: &str, state: &str) -> Value {
             let current = snapshot(port, id).await;
             if child(&current, "first").is_some_and(|c| c["status"] == state)
                 && child(&current, "sibling").is_some()
-                && (state != "completed" || current["session"]["status"] == "idle")
+                && (state == "in_progress" || current["session"]["status"] == "idle")
             {
                 return current;
             }
@@ -211,6 +211,122 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
         rejection(port, absent, readonly, json!({})).await,
         (401, "unauthorized".to_owned())
     );
+    assert_eq!(
+        fs::read_to_string(cli.with_extension("calls")).unwrap(),
+        "invoked\n"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn supervised_claude_siblings_stay_observe_only_without_stdin_control() {
+    let server = TestServer::start("subagent-claude").await;
+    let port = server.port();
+    let cli = server.root.join("fake-claude");
+    let script = r#"#!/bin/sh
+case " $* " in
+    *" --permission-prompt-tool "*) ;;
+    *) exit 0 ;;
+esac
+echo invoked >> "$0.calls"
+exec 3<&0
+cat <&3 > "$0.stdin" &
+exec 3<&-
+for child in first sibling; do
+    printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"%s","name":"Agent","input":{"description":"%s"}}]}}\n' "$child" "$child"
+    printf '{"type":"system","subtype":"task_started","task_id":"task-%s","tool_use_id":"%s","task_type":"local_agent"}\n' "$child" "$child"
+done
+ticks=0
+while [ ! -f "$(dirname "$0")/release" ] && [ "$ticks" -lt 300 ]; do
+    sleep 0.05
+    ticks=$((ticks + 1))
+done
+printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"task-first","tool_use_id":"first","status":"stopped"}'
+printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"task-sibling","tool_use_id":"sibling","status":"completed"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"claude-root"}'
+wait
+"#;
+    fs::write(&cli, script).unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    server.srv.set_test_provider_bin(Some(cli.clone()));
+    let writer = pair_device_with_scope(port, "writer", None, "mobile:standard").await;
+    let revoked = pair_device_with_scope(port, "revoked", None, "mobile:standard").await;
+    let viewer = pair_device_with_scope(port, "viewer", None, "mobile:readonly").await;
+    let claude = json!({"provider":"claude", "autonomy":"supervised"});
+    let other = create_parent(&server, claude.clone()).await;
+    let mut started = claude;
+    started["text"] = json!("start");
+    let id = create_parent(&server, started).await;
+    let path = format!("/api/sessions/{id}/subagents/stop");
+    let other_path = format!("/api/sessions/{other}/subagents/stop");
+    let before = wait_for(port, &id, "in_progress").await;
+    let requests = ["first", "sibling"].map(|name| {
+        let item = child(&before, name).unwrap();
+        assert_eq!(item["status"], "in_progress");
+        assert!(item.get("controlId").is_none() && item.get("controllable").is_none());
+        json!({"itemId":item["id"], "controlId":"unissued"})
+    });
+    for request in &requests {
+        for (target, bearer, expected) in [
+            (&path, TEST_TOKEN, (409, "subagent_not_controllable")),
+            (
+                &path,
+                writer.token.as_str(),
+                (409, "subagent_not_controllable"),
+            ),
+            (
+                &path,
+                revoked.token.as_str(),
+                (409, "subagent_not_controllable"),
+            ),
+            (&path, viewer.token.as_str(), (403, "forbidden")),
+            (
+                &other_path,
+                writer.token.as_str(),
+                (404, "subagent_not_found"),
+            ),
+        ] {
+            assert_eq!(
+                rejection(port, target, Some(bearer), request.clone()).await,
+                (expected.0, expected.1.to_owned())
+            );
+        }
+    }
+    let (status, reply) = send_http(
+        port,
+        "DELETE",
+        &format!("/api/mobile/devices/{}", revoked.session_id),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    for request in &requests {
+        assert_eq!(
+            rejection(port, &path, Some(&revoked.token), request.clone()).await,
+            (401, "unauthorized".to_owned())
+        );
+    }
+    let after = snapshot(port, &id).await;
+    for key in ["items", "threads", "turns"] {
+        assert_eq!(after[key], before[key]);
+    }
+    fs::write(server.root.join("release"), "").unwrap();
+    let settled = wait_for(port, &id, "cancelled").await;
+    assert_eq!(child(&settled, "sibling").unwrap()["status"], "completed");
+    for request in &requests {
+        assert_eq!(
+            rejection(port, &path, Some(&writer.token), request.clone()).await,
+            (409, "subagent_stale".to_owned())
+        );
+    }
+    assert_eq!(snapshot(port, &id).await["items"], settled["items"]);
+    let input = fs::read_to_string(cli.with_extension("stdin")).unwrap();
+    let kinds: Vec<Value> = input
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["type"].clone())
+        .collect();
+    assert_eq!(kinds, [json!("user")]);
     assert_eq!(
         fs::read_to_string(cli.with_extension("calls")).unwrap(),
         "invoked\n"

@@ -1695,9 +1695,14 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
         &format!(
             "#!/bin/sh\n\
              set -eu\n\
-                 case \"$*\" in\n\
+             prompt=\"$*\"\n\
+             case \"$*\" in\n\
+               *\"--input-format stream-json\"*) IFS= read -r prompt ;;\n\
+             esac\n\
+             case \"$prompt\" in\n\
                *\"클로드 하위\"*) ;;\n\
-               *c56-detached*)\n\
+               *\"c56-detached independent work\"*)\n\
+                 printf '%s\\n' \"$prompt\" > \"{detached}.prompt\"\n\
                  printf '%s\\n' \"$$\" >> \"{detached}.launches\"\n\
                  printf '%s\\n' \"$$\" > \"{detached}.tmp\"\n\
                  mv \"{detached}.tmp\" \"{detached}\"\n\
@@ -1818,6 +1823,24 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
         .into_iter()
         .next()
         .expect("detached pid");
+    let detached_prompt = fs::read_to_string(fx.root.join("detached.pid.prompt"))
+        .expect("detached handoff prompt evidence");
+    let detached_frame: Value = serde_json::from_str(detached_prompt.trim())
+        .expect("supervised handoff must arrive as one stdin JSON frame");
+    assert_eq!(detached_frame["type"], "user", "{detached_frame}");
+    assert_eq!(
+        detached_frame["message"]["role"], "user",
+        "{detached_frame}"
+    );
+    assert!(
+        detached_frame["message"]["content"]
+            .as_str()
+            .expect("handoff frame content")
+            .contains(
+                "## What to do next (from the user)\n\nc56-detached independent work\n\nCheck the code's current state"
+            ),
+        "{detached_frame}"
+    );
 
     let (st, _) = fx
         .api(
