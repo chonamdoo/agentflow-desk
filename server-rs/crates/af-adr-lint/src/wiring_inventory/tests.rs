@@ -2231,6 +2231,136 @@ fn web_client_resolves_module_bindings_per_http_method() {
     }"#;
     let mut failures = Vec::new();
     for (source, get, post) in [
+        (
+            "let c = client; export const get = () => c ??= fallback;",
+            false,
+            false,
+        ),
+        (
+            "let c = client; export const get = () => { return c ??= fallback; };",
+            false,
+            false,
+        ),
+        (
+            "let c = client; const get = () => { c ??= fallback; };",
+            true,
+            true,
+        ),
+        (
+            "let c = client; const get = () => { return c; };",
+            false,
+            false,
+        ),
+        ("let c = client; const get = () => c;", false, false),
+        ("let c = client; const x = {c};", false, false),
+        (
+            "let c = client; const get = () => c.notes.add();",
+            true,
+            false,
+        ),
+        (
+            "const c = client; function get() { return c; }",
+            false,
+            false,
+        ),
+        ("const c = client; forward(c);", false, false),
+        ("const c = client; c[which].list();", false, false),
+        (
+            "let g = client.notes; g.list(); const get = () => g ??= fallback; get().add();",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => g ??= fallback; get().list();",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => { return g ??= fallback; }; get().list();",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => { g ??= fallback; };",
+            true,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => (g ||= fallback);",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => (log(), g &&= fallback);",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => (g ??= fallback, 0);",
+            true,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => (g = client.notes);",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.add(); const get = () => (g ??= fallback).add();",
+            true,
+            false,
+        ),
+        (
+            "const g = client.notes; g.add(); function use(){return g;}",
+            false,
+            false,
+        ),
+        (
+            "const g = client.notes; g.add(); const h = [g];",
+            false,
+            false,
+        ),
+        (
+            "const g = client.notes; g.add(); const h = {g};",
+            false,
+            false,
+        ),
+        (
+            "const g = client.notes; g.add(); const h = () => g;",
+            false,
+            false,
+        ),
+        ("const c = client; startRealtime(c);", false, false),
+        (
+            "import {startRealtime as start} from '@/lib/realtime'; const c = client; start(c, queryClient);",
+            true,
+            true,
+        ),
+        (
+            "import {startRealtime as start} from '@/lib/realtime'; const c = client; start(c.notes, queryClient);",
+            false,
+            false,
+        ),
+        (
+            "import {startRealtime as start} from '@/lib/realtime'; const c = client; function other(start){ start(c); }",
+            false,
+            false,
+        ),
+        (
+            "import {QueryClient} from '@tanstack/react-query'; const q = new QueryClient(); send(q);",
+            true,
+            true,
+        ),
+        (
+            "const c = client; const layout = <ClientProvider client={c} />;",
+            false,
+            false,
+        ),
+        (
+            "let g = client.notes; g.list(); const get = () => {return g = client.notes;};",
+            false,
+            false,
+        ),
         ("", true, true),
         (
             "const g = (initialize(), client).notes; g.list();",

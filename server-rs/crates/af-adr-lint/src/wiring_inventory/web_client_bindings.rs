@@ -3,7 +3,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
-    ast::{AssignmentTarget, AssignmentTargetProperty, BindingPattern, Expression},
+    ast::{
+        AssignmentTarget, AssignmentTargetProperty, BindingPattern, Expression,
+        IdentifierReference, JSXAttributeName, JSXElementName,
+    },
 };
 use oxc_parser::Parser;
 use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
@@ -19,6 +22,13 @@ enum Value<'a> {
     Client,
     Property,
     Group(&'a str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Forward,
+    Discard,
+    Escape,
 }
 
 fn client_name(name: &str) -> bool {
@@ -71,10 +81,22 @@ pub(super) fn module_client_sites(
             continue;
         }
         if let AstKind::IdentifierReference(id) = kind {
-            if client_name(&id.name) {
+            if client_name(&id.name)
+                && !walk.imported(id, "@tanstack/react-query", "QueryClient")
+                && id.reference_id.get().is_some_and(|r| {
+                    let reference = semantic.scoping().get_reference(r);
+                    reference.is_read()
+                        && !reference.is_type()
+                        && !reference.flags().is_value_as_type()
+                })
+            {
                 walk.pending.push((node.id(), Value::Client));
             }
         } else if let Some((_, Some(key))) = member(kind) {
+            if matches!(nodes.parent_kind(node.id()), AstKind::AssignmentExpression(a) if a.left.span() == kind.span() && !a.operator.is_logical())
+            {
+                continue;
+            }
             if client_name(key) {
                 let origin = if key == "api" {
                     Value::Property
@@ -146,6 +168,80 @@ impl<'s> Walk<'_, 's> {
         }
     }
 
+    fn imported(&self, ident: &IdentifierReference<'_>, source: &str, name: &str) -> bool {
+        let scope = self.semantic.scoping();
+        let Some(symbol) = ident
+            .reference_id
+            .get()
+            .and_then(|r| scope.get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        let nodes = self.semantic.nodes();
+        let decl = scope.symbol_declaration(symbol);
+        matches!(nodes.kind(decl), AstKind::ImportSpecifier(spec) if spec.imported.name() == name)
+            && matches!(nodes.parent_kind(decl), AstKind::ImportDeclaration(import) if import.source.value == source)
+    }
+
+    fn injected(&self, id: NodeId) -> bool {
+        let nodes = self.semantic.nodes();
+        let parent = nodes.parent_id(id);
+        match nodes.kind(parent) {
+            AstKind::CallExpression(call) => {
+                matches!(&call.callee, Expression::Identifier(f) if self.imported(f, "@/lib/realtime", "startRealtime"))
+            }
+            AstKind::JSXExpressionContainer(_) => {
+                let attr = nodes.parent_id(parent);
+                matches!(nodes.kind(attr), AstKind::JSXAttribute(a) if matches!(&a.name, JSXAttributeName::Identifier(key) if key.name == "client"))
+                    && matches!(nodes.parent_kind(attr), AstKind::JSXOpeningElement(tag)
+                        if matches!(&tag.name, JSXElementName::IdentifierReference(f)
+                            if self.imported(f,"@/lib/api","ClientProvider") || self.imported(f,"@tanstack/react-query","QueryClientProvider")))
+            }
+            _ => false,
+        }
+    }
+
+    fn usage(&self, id: NodeId) -> Use {
+        let nodes = self.semantic.nodes();
+        let span = nodes.kind(id).span();
+        let parent = nodes.parent_id(id);
+        match nodes.kind(parent) {
+            AstKind::ParenthesizedExpression(_)
+            | AstKind::TSAsExpression(_)
+            | AstKind::TSNonNullExpression(_)
+            | AstKind::TSSatisfiesExpression(_)
+            | AstKind::TSTypeAssertion(_)
+            | AstKind::TSInstantiationExpression(_)
+            | AstKind::ChainExpression(_)
+            | AstKind::AwaitExpression(_)
+            | AstKind::LogicalExpression(_) => Use::Forward,
+            AstKind::SequenceExpression(expr) => {
+                if expr
+                    .expressions
+                    .last()
+                    .is_some_and(|last| last.span() == span)
+                {
+                    Use::Forward
+                } else {
+                    Use::Discard
+                }
+            }
+            AstKind::ConditionalExpression(expr) if expr.test.span() == span => Use::Discard,
+            AstKind::ConditionalExpression(_) => Use::Forward,
+            AstKind::ExpressionStatement(_) => {
+                let body = nodes.parent_id(parent);
+                if matches!(nodes.kind(body), AstKind::FunctionBody(_))
+                    && matches!(nodes.parent_kind(body), AstKind::ArrowFunctionExpression(f) if f.expression)
+                {
+                    Use::Escape
+                } else {
+                    Use::Discard
+                }
+            }
+            _ => Use::Escape,
+        }
+    }
+
     fn bind(&mut self, id: NodeId, value: Value<'s>, symbol: Option<SymbolId>, result_used: bool) {
         let Some(symbol) = symbol else {
             self.record(id, value, None);
@@ -162,36 +258,39 @@ impl<'s> Walk<'_, 's> {
         );
         let mut read = false;
         for reference in self.semantic.symbol_references(symbol) {
-            if !reference.is_read() || reference.is_type() || reference.flags().is_value_as_type() {
+            if reference.is_type() || reference.flags().is_value_as_type() {
                 continue;
             }
             let at = reference.node_id();
+            if reference.is_write() {
+                let assignment = nodes.parent_id(at);
+                if matches!(nodes.kind(assignment), AstKind::AssignmentExpression(expr) if expr.left.span() == nodes.kind(at).span())
+                {
+                    if self.usage(assignment) != Use::Discard {
+                        self.pending.push((assignment, value));
+                        read = true;
+                    }
+                } else {
+                    self.record(at, value, None);
+                }
+                continue;
+            }
             if !matches!(value, Value::Group(_))
                 && !self
                     .module
                     .contains(&(nodes.kind(at).span().start as usize))
+                && matches!(
+                    self.semantic.scoping().symbol_name(symbol),
+                    "client" | "api"
+                )
+                && matches!(member(nodes.parent_kind(at)), Some((object, Some(_))) if object == nodes.kind(at).span())
             {
                 continue;
             }
-            if reference.is_write()
-                && let AstKind::AssignmentExpression(expr) = nodes.parent_kind(at)
-                && expr.operator.is_logical()
-                && expr.left.span() == nodes.kind(at).span()
-            {
-                let assignment = nodes.parent_id(at);
-                if !matches!(
-                    nodes.parent_kind(assignment),
-                    AstKind::ExpressionStatement(_)
-                ) {
-                    self.pending.push((assignment, value));
-                    read = true;
-                }
-            } else {
-                read = true;
-                self.pending.push((at, value));
-            }
+            read = true;
+            self.pending.push((at, value));
         }
-        if matches!(value, Value::Group(_)) && ((!read && !result_used) || exported) {
+        if exported || (matches!(value, Value::Group(_)) && !read && !result_used) {
             self.record(id, value, None);
         }
     }
@@ -215,33 +314,16 @@ impl<'s> Walk<'_, 's> {
             return;
         }
         match kind {
-            AstKind::ParenthesizedExpression(_)
-            | AstKind::TSAsExpression(_)
-            | AstKind::TSNonNullExpression(_)
-            | AstKind::TSSatisfiesExpression(_)
-            | AstKind::TSTypeAssertion(_)
-            | AstKind::TSInstantiationExpression(_)
-            | AstKind::ChainExpression(_)
-            | AstKind::AwaitExpression(_)
-            | AstKind::LogicalExpression(_) => {}
-            AstKind::SequenceExpression(expr) => {
-                if expr
-                    .expressions
-                    .last()
-                    .is_none_or(|last| last.span() != span)
-                {
-                    return;
-                }
-            }
-            AstKind::ConditionalExpression(expr) => {
-                if expr.test.span() == span {
-                    return;
-                }
-            }
             AstKind::NewExpression(expr)
-                if !matches!(value, Value::Group(_)) && expr.callee.span() == span => {}
+                if !matches!(value, Value::Group(_)) && expr.callee.span() == span =>
+            {
+                self.pending.push((parent, value));
+            }
             AstKind::CallExpression(expr)
-                if !matches!(value, Value::Group(_)) && expr.callee.span() == span => {}
+                if !matches!(value, Value::Group(_)) && expr.callee.span() == span =>
+            {
+                self.pending.push((parent, value));
+            }
             AstKind::VariableDeclarator(var) => {
                 if !matches!(value, Value::Group(_))
                     && let BindingPattern::ObjectPattern(pattern) = &var.id
@@ -259,7 +341,6 @@ impl<'s> Walk<'_, 's> {
                     .get_binding_identifier()
                     .and_then(|b| b.symbol_id.get());
                 self.bind(id, value, symbol, false);
-                return;
             }
             AstKind::AssignmentExpression(expr) if expr.right.span() == span => {
                 match &expr.left {
@@ -268,12 +349,7 @@ impl<'s> Walk<'_, 's> {
                             .reference_id
                             .get()
                             .and_then(|r| self.semantic.scoping().get_reference(r).symbol_id());
-                        self.bind(
-                            id,
-                            value,
-                            symbol,
-                            !matches!(nodes.parent_kind(parent), AstKind::ExpressionStatement(_)),
-                        );
+                        self.bind(id, value, symbol, self.usage(parent) != Use::Discard);
                     }
                     AssignmentTarget::ObjectAssignmentTarget(pattern)
                         if !matches!(value, Value::Group(_)) =>
@@ -298,17 +374,14 @@ impl<'s> Walk<'_, 's> {
                             && dest.property.name == "api" => {}
                     _ => self.record(id, value, None),
                 }
-                if matches!(nodes.parent_kind(parent), AstKind::ExpressionStatement(_)) {
-                    return;
-                }
+                self.pending.push((parent, value));
             }
-            _ => {
-                if matches!(value, Value::Group(_)) {
-                    self.record(id, value, None);
-                }
-                return;
-            }
+            _ => match self.usage(id) {
+                Use::Forward => self.pending.push((parent, value)),
+                Use::Discard => {}
+                Use::Escape if !matches!(value, Value::Group(_)) && self.injected(id) => {}
+                Use::Escape => self.record(id, value, None),
+            },
         }
-        self.pending.push((parent, value));
     }
 }
