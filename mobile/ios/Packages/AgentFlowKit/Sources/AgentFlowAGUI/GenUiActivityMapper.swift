@@ -43,12 +43,15 @@ public enum GenUiActivityMapper {
         let kind = string(c["kind"]) ?? ""
 
         let embedded = c["a2ui"]?.objectValue
-        let nestedMessages = embedded?["messages"] ?? c["a2ui"]?.arrayValue.map(JsonValue.array)
-        guard nestedMessages == nil || c["messages"] == nil else { return nil }
-        let messages = nestedMessages ?? c["messages"]
+        let sources = [
+            c["messages"], messageSource(in: c["a2ui"]), messageSource(in: c["content"]),
+            messageSource(in: c["content"]?.objectValue?["a2ui"])
+        ].compactMap { $0 }
+        guard sources.count <= 1 else { return nil }
+        let messages = sources.first
         let surface: A2UiSurface?
         if let messages {
-            guard let reduced = A2UiMessageReducer.reduce(messages, blockId: string(c["blockId"])) else { return nil }
+            guard let reduced = A2UiMessageReducer.reduce(messages) else { return nil }
             surface = reduced
         } else if let embedded {
             surface = parseA2UiSurface(embedded, fallbackSurfaceId: blockId)
@@ -70,7 +73,14 @@ public enum GenUiActivityMapper {
                     isSubmitted: isSubmitted
                 )
             case .valid(let validatedBlock):
-                if messages != nil || kind.isEmpty {
+                if messages != nil {
+                    for value in [c["componentType"], c["kind"]].compactMap({ $0 }) {
+                        guard let declared = value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              declared.isEmpty || declared.lowercased() == validatedBlock.rawKind else { return nil }
+                    }
+                    return attachDecisionEvidence(to: validatedBlock, content: c, blockId: blockId)
+                }
+                if kind.isEmpty {
                     return attachDecisionEvidence(to: validatedBlock, content: c)
                 }
             }
@@ -169,7 +179,9 @@ public enum GenUiActivityMapper {
         return opts.isEmpty ? objects(container["items"]) : opts
     }
 
-    private static func attachDecisionEvidence(to block: GenUiBlock, content: [String: JsonValue]) -> GenUiBlock {
+    private static func attachDecisionEvidence(
+        to block: GenUiBlock, content: [String: JsonValue], blockId: String? = nil
+    ) -> GenUiBlock {
         let normalizedKind = block.rawKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let allowOptions = allowsOptions(for: normalizedKind)
         guard let container = resolveDecisionContainer(content: content, allowOptions: allowOptions) else { return block }
@@ -210,12 +222,17 @@ public enum GenUiActivityMapper {
             }
         }
         return GenUiBlock(
-            id: block.id, rawKind: block.rawKind, agentName: block.agentName, title: block.title,
+            id: blockId ?? block.id, rawKind: block.rawKind, agentName: block.agentName, title: block.title,
             subtitle: block.subtitle, submitLabel: block.submitLabel, fields: block.fields,
             options: mergedOptions, progressItems: block.progressItems, columns: block.columns,
             rows: block.rows, plainTextFallback: block.plainTextFallback, isSubmitted: block.isSubmitted,
             blockClaims: normalized.blockClaims, decisionEvidence: normalized.evidence
         )
+    }
+
+    private static func messageSource(in value: JsonValue?) -> JsonValue? {
+        if case .array? = value { return value }
+        return value?.objectValue?["messages"]
     }
 
     private static func parseA2UiSurface(_ obj: [String: JsonValue], fallbackSurfaceId: String) -> A2UiSurface {

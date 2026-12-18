@@ -26,13 +26,34 @@ internal object A2UiSurfaceReader {
         var model = JsonObject(emptyMap())
     }
 
-    fun source(block: JsonObject): JsonObject? {
+    class Card(val surface: A2UiSurface, val fromMessages: Boolean)
+
+    fun read(block: JsonObject, blockId: String): Card? {
         val nested = embedded(block["content"])
         val direct = embedded(block["a2ui"])
         val sources = listOfNotNull(block, nested, direct, embedded(nested?.get("a2ui")))
-        return sources.firstOrNull { "messages" in it }
-            ?: direct
-            ?: sources.firstOrNull { it["components"] is JsonArray }
+        val histories = sources.filter { "messages" in it }
+        if (histories.isNotEmpty()) {
+            val messages = histories.singleOrNull()?.get("messages") as? JsonArray
+            val state = messages?.let(::reduce)
+            val surface = A2UiSurface(
+                surfaceId = state?.id ?: blockId,
+                root = state?.root ?: "root",
+                kindHint = state?.kind,
+                components = state?.components?.values.orEmpty().toList(),
+                dataModel = state?.model?.let(::toPlainMap).orEmpty(),
+            )
+            return Card(surface, fromMessages = true)
+        }
+        val source = direct ?: sources.firstOrNull { it["components"] is JsonArray } ?: return null
+        val surface = A2UiSurface(
+            surfaceId = source.text("surfaceId") ?: blockId,
+            root = source.text("root") ?: source.text("rootId") ?: "root",
+            kindHint = source.text("kindHint") ?: source.text("kind"),
+            components = (source["components"] as? JsonArray).orEmpty().mapNotNull(::parseNode),
+            dataModel = (source["dataModel"] as? JsonObject)?.let(::toPlainMap).orEmpty(),
+        )
+        return Card(surface, fromMessages = false)
     }
 
     private fun embedded(raw: JsonElement?): JsonObject? = when (raw) {
@@ -41,99 +62,77 @@ internal object A2UiSurfaceReader {
         else -> null
     }
 
-    fun read(source: JsonObject, blockId: String): A2UiSurface {
-        if ("messages" in source) {
-            val state = reduce(source["messages"] as? JsonArray)
-            return A2UiSurface(
-                surfaceId = state?.id ?: blockId,
-                root = state?.root ?: "root",
-                kindHint = state?.kind,
-                components = state?.components?.values.orEmpty().toList(),
-                dataModel = state?.model?.let(::toPlainMap).orEmpty(),
-            )
-        }
-        return A2UiSurface(
-            surfaceId = source.text("surfaceId") ?: blockId,
-            root = source.text("root") ?: source.text("rootId") ?: "root",
-            kindHint = source.text("kindHint") ?: source.text("kind"),
-            components = (source["components"] as? JsonArray).orEmpty().mapNotNull(::parseNode),
-            dataModel = (source["dataModel"] as? JsonObject)?.let(::toPlainMap).orEmpty(),
-        )
-    }
-
-    private fun reduce(messages: JsonArray?): Surface? {
-        val surfaces = linkedMapOf<String, Surface>()
-        val rejected = mutableSetOf<String>()
-        for (raw in messages.orEmpty()) {
-            val message = raw as? JsonObject ?: continue
-            val key = (message.keys - "version").singleOrNull() ?: continue
-            val body = message[key] as? JsonObject ?: continue
+    private fun reduce(messages: JsonArray): Surface? {
+        var surfaceId: String? = null
+        var state: Surface? = null
+        var seenCreate = false
+        for (raw in messages) {
+            val message = raw as? JsonObject ?: return null
+            val key = (message.keys - "version").singleOrNull() ?: return null
+            val body = message[key] as? JsonObject ?: return null
+            val id = body.text("surfaceId") ?: return null
+            if (surfaceId != null && surfaceId != id) return null
+            surfaceId = id
             val action = when (key) {
                 "beginRendering" -> "createSurface"
                 "surfaceUpdate" -> "updateComponents"
                 "dataModelUpdate" -> "updateDataModel"
-                in A2UiSpec.SERVER_MESSAGE_TYPES -> key
-                else -> continue
+                "createSurface", "updateComponents", "updateDataModel", "deleteSurface" -> key
+                else -> return null
             }
-            val id = body.text("surfaceId") ?: "default"
-            if (action == "deleteSurface" || ("version" in message && message.text("version") !in versions)) {
-                surfaces.remove(id)
-                rejected.add(id)
+            if (action == "createSurface") seenCreate = true
+            if (!seenCreate && action != "deleteSurface") return null
+            val version = (message["version"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            if ("version" in message && version !in versions) {
+                state = null
                 continue
             }
-            if (action == "createSurface") {
-                val state = surfaces.getOrPut(id) { Surface(id) }
-                if (state.create(body)) {
-                    rejected.remove(id)
-                } else {
-                    surfaces.remove(id)
-                    rejected.add(id)
-                }
-                continue
-            }
-            if (id in rejected) continue
-            when (action) {
-                "updateComponents" -> {
-                    val nodes = body["components"] as? JsonArray ?: continue
-                    val state = surfaces.getOrPut(id) { Surface(id) }
-                    nodes.mapNotNull(::parseNode).forEach { node ->
-                        if (safeId.matches(node.id)) state.components[node.id] = node
-                    }
-                }
-                "updateDataModel" -> {
-                    val state = surfaces.getOrPut(id) { Surface(id) }
-                    state.model = updateModel(state.model, body)
-                }
+            state = when (action) {
+                "createSurface" -> Surface(id).takeIf { it.create(body) }
+                "updateComponents" -> state?.takeIf { it.updateNodes(body["components"], legacy = version == "0.9.1") }
+                "updateDataModel" -> state?.takeIf { it.updateModel(body) }
+                else -> null
             }
         }
-        return surfaces.values.firstOrNull()
+        return state
     }
 
     private fun Surface.create(body: JsonObject): Boolean {
-        val batch = linkedMapOf<String, A2UiComponentNode>()
-        if ("components" in body) {
-            val nodes = body["components"] as? JsonArray ?: return false
-            for (raw in nodes) {
-                val node = parseNode(raw) ?: return false
-                if (!safeId.matches(node.id) || batch.put(node.id, node) != null) return false
-            }
-        }
         if ("dataModel" in body) model = body["dataModel"] as? JsonObject ?: return false
-        components.putAll(batch)
-        root = body.text("root") ?: body.text("rootId") ?: root
-        kind = body.text("kind") ?: kind
+        root = body.text("root") ?: body.text("rootId") ?: "root"
+        kind = body.text("kindHint") ?: body.text("kind")
+        return "components" !in body || updateNodes(body["components"], legacy = false)
+    }
+
+    private fun Surface.updateNodes(raw: JsonElement?, legacy: Boolean): Boolean {
+        val nodes = raw as? JsonArray ?: return false
+        val seen = mutableSetOf<String>()
+        for (entry in nodes) {
+            val node = parseNode(entry)
+            if (node == null || !safeId.matches(node.id)) {
+                if (legacy) continue
+                return false
+            }
+            if (!legacy && !seen.add(node.id)) return false
+            components[node.id] = node
+        }
         return true
     }
 
-    private fun updateModel(model: JsonObject, body: JsonObject): JsonObject {
-        val path = (body["path"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        if (path.isNullOrEmpty()) {
-            val patch = body["value"] as? JsonObject ?: body["contents"] as? JsonObject ?: return model
-            return JsonObject(model + patch)
+    private fun Surface.updateModel(body: JsonObject): Boolean {
+        val path = if ("path" in body) {
+            (body["path"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
+        } else {
+            ""
         }
-        if (path.length > MAX_POINTER_LENGTH || invalidEscape.containsMatchIn(path)) return model
-        val segments = A2UiJsonPointer.decodeSegments(path) ?: return model
-        var value = body["value"] ?: return model
+        if (path.isEmpty()) {
+            val patch = body["value"] as? JsonObject ?: body["contents"] as? JsonObject ?: return false
+            model = JsonObject(model + patch)
+            return true
+        }
+        if (path.length > MAX_POINTER_LENGTH || invalidEscape.containsMatchIn(path)) return false
+        val segments = A2UiJsonPointer.decodeSegments(path) ?: return false
+        var value = body["value"] ?: return false
         val parents = mutableListOf<JsonObject>()
         var current = model
         for (key in segments) {
@@ -143,7 +142,8 @@ internal object A2UiSurfaceReader {
         for (index in segments.indices.reversed()) {
             value = JsonObject(parents[index] + (segments[index] to value))
         }
-        return value as? JsonObject ?: model
+        model = value as? JsonObject ?: return false
+        return true
     }
 
     private fun JsonObject.text(key: String): String? =

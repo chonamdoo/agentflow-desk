@@ -1,4 +1,4 @@
-import AgentFlowAGUI
+@testable import AgentFlowAGUI
 import AgentFlowDomain
 import Foundation
 import XCTest
@@ -112,5 +112,89 @@ final class GenUiMessageReplayTests: XCTestCase {
         XCTAssertEqual(block.rawKind, "a2ui_rejected:rejected_catalog_component")
         XCTAssertTrue(block.fields.isEmpty)
         XCTAssertNil(try map(#"{"messages":[\#(bundled)],"a2ui":{"messages":[\#(split)]}}"#))
+    }
+
+    func testNestedHistoryWinsOverFlatDataAndDuplicateSourcesAreRejected() throws {
+        let removed = #"{"deleteSurface":{"surfaceId":"bot-form"}}"#
+        let expected = try XCTUnwrap(map("{\(flat)}"))
+        for wrapper in [
+            #"{"messages":HISTORY}"#, "HISTORY", #"{"a2ui":{"messages":HISTORY}}"#, #"{"a2ui":HISTORY}"#
+        ] {
+            let active = wrapper.replacingOccurrences(of: "HISTORY", with: "[\(bundled)]")
+            let deleted = wrapper.replacingOccurrences(of: "HISTORY", with: "[\(bundled),\(removed)]")
+            XCTAssertEqual(try map(#"{"content":\#(active)}"#), expected)
+            XCTAssertNil(try map(#"{\#(flat),"content":\#(deleted)}"#))
+            XCTAssertNil(try map(#"{"messages":[\#(bundled)],"content":\#(deleted)}"#))
+        }
+        XCTAssertNil(try map(#"{\#(flat),"content":{"messages":null}}"#))
+        XCTAssertNil(try map(#"{"messages":[\#(bundled)],"kind":"table"}"#))
+        XCTAssertNil(try map(#"{"messages":[\#(bundled)],"componentType":"table"}"#))
+    }
+
+    func testLegacyAliasesPreserveEscapedValuesAndSiblings() throws {
+        let aliases = split.replacingOccurrences(of: "createSurface", with: "beginRendering")
+            .replacingOccurrences(of: "updateComponents", with: "surfaceUpdate")
+            .replacingOccurrences(of: "updateDataModel", with: "dataModelUpdate")
+            .replacingOccurrences(of: "/topic", with: "/form/to~1pic~0")
+        let raw = """
+        {"messages":[\(aliases),
+          {"dataModelUpdate":{"surfaceId":"bot-form","path":"/form/to~1pic~0","value":"새 안건"}},
+          {"dataModelUpdate":{"surfaceId":"bot-form","path":"/form/other","value":"다른 값"}}]}
+        """
+        XCTAssertEqual(try map(raw)?.fields.first?.value, "새 안건")
+    }
+
+    func testInitialUpdatesFailAndRecreationDoesNotInheritNodesOrValues() throws {
+        let update = #"{"updateComponents":{"surfaceId":"bot-form","components":\#(components)}}"#
+        let model = #"{"updateDataModel":{"surfaceId":"bot-form","value":{"topic":"이전"}}}"#
+        let removed = #"{"deleteSurface":{"surfaceId":"bot-form"}}"#
+        let unknown = #"{"version":"2.0","unknown":{"surfaceId":"bot-form"}}"#
+        for first in [update, model, "\(removed),\(model)", unknown] {
+            XCTAssertNil(try map(#"{"messages":[\#(first),\#(bundled)]}"#))
+        }
+        let fresh = #"{"createSurface":{"surfaceId":"bot-form"}}"#
+        XCTAssertNotEqual(try map(#"{"messages":[\#(bundled),\#(fresh)]}"#)?.rawKind, "form")
+        XCTAssertEqual(try map(#"{"messages":[\#(bundled),\#(fresh),\#(update)]}"#)?.fields.first?.value, "")
+    }
+
+    func testMalformedOperationsIdsAndPathsFailClosed() throws {
+        for event in [
+            "null", #"{"unknown":{"surfaceId":"bot-form"}}"#, #"{"updateComponents":{}}"#,
+            #"{"deleteSurface":{"surfaceId":" "}}"#, #"{"updateDataModel":{"surfaceId":"bot-form","path":[],"value":{}}}"#,
+            #"{"updateDataModel":{"surfaceId":"bot-form","path":"topic","value":"무효"}}"#,
+            #"{"updateDataModel":{"surfaceId":"bot-form","path":"/topic"}}"#,
+            #"{"updateComponents":{"surfaceId":"bot-form","components":[{"id":"title","component":"Text"},{"id":"title","component":"Text"}]}}"#
+        ] {
+            XCTAssertNil(try map(#"{\#(flat),"messages":[\#(bundled),\#(event)]}"#))
+        }
+    }
+
+    func testDeclaredKindsAndTrimmedRootAreCheckedAgainstTheRebuiltCard() throws {
+        let history = bundled.replacingOccurrences(of: #""surfaceId":"#, with: #""root":" ","rootId":" root ","surfaceId":"#)
+        let block = try XCTUnwrap(map(#"{"blockId":"saved","kind":" form ","messages":[\#(history)]}"#))
+        XCTAssertEqual(block.rawKind, "form")
+        XCTAssertEqual(block.id, "saved")
+        for fields in [#""kind":"table","componentType":"form""#, #""kind":0"#, #""componentType":{}"#] {
+            XCTAssertNil(try map(#"{\#(fields),"messages":[\#(bundled)]}"#))
+        }
+    }
+
+    func testSurfaceIdentityAndTrimmedHintAreIndependentOfTheSubmitId() throws {
+        let history = bundled.replacingOccurrences(
+            of: #""surfaceId":"#, with: #""kindHint":"  ","kind":" form ","surfaceId":"#
+        )
+        let messages = try JSONDecoder().decode(JsonValue.self, from: Data("[\(history)]".utf8))
+        let surface = try XCTUnwrap(A2UiMessageReducer.reduce(messages))
+        XCTAssertEqual(surface.surfaceId, "bot-form")
+        XCTAssertEqual(surface.kindHint, "form")
+        XCTAssertEqual(try map(#"{"blockId":"saved","messages":[\#(history)]}"#)?.id, "saved")
+    }
+
+    func testWrappedLegacyComponentsHaveTheSameIdentityAndChildOrder() throws {
+        let wrapped = split.replacingOccurrences(
+            of: #""id":"col","component":"Column","children":["title","topic","send"]"#,
+            with: #""id":" col ","component":{"Column":{"children":{"explicitList":["title","topic","send"]}}}"#
+        )
+        XCTAssertEqual(try map(#"{"messages":[\#(wrapped)]}"#), try XCTUnwrap(map("{\(flat)}")))
     }
 }

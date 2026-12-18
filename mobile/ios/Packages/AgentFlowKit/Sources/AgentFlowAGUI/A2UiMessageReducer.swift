@@ -8,10 +8,11 @@ struct A2UiMessageReducer {
     private var positions: [String: Int] = [:]
     private var model: [String: A2UiValue] = [:]
 
-    static func reduce(_ messages: JsonValue, blockId: String?) -> A2UiSurface? {
+    static func reduce(_ messages: JsonValue) -> A2UiSurface? {
         guard case .array(let history) = messages else { return nil }
         var surfaceId: String?
         var state: Self?
+        var seenCreate = false
         for message in history {
             guard var envelope = message.objectValue else { return nil }
             let version = envelope.removeValue(forKey: "version")
@@ -20,20 +21,22 @@ struct A2UiMessageReducer {
                   let id = body["surfaceId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !id.isEmpty, surfaceId == nil || surfaceId == id else { return nil }
             surfaceId = id
-            if let version, version != .string(A2UiSpec.version), version != .string("0.9.1") {
-                state = nil
-                continue
-            }
+            let legacy = version == .string("0.9.1")
+            let supported = version == nil || version == .string(A2UiSpec.version) || legacy
+            if !supported { state = nil }
             switch operation {
-            case "createSurface":
-                state = Self(body)
+            case "createSurface", "beginRendering":
+                seenCreate = true
+                if supported { state = Self(body) }
             case "deleteSurface":
                 state = nil
-            case "updateComponents":
-                if state?.updateNodes(body["components"], legacy: version == .string("0.9.1")) == false {
+            case "updateComponents", "surfaceUpdate":
+                guard seenCreate else { return nil }
+                if state?.updateNodes(body["components"], legacy: legacy) == false {
                     state = nil
                 }
-            case "updateDataModel":
+            case "updateDataModel", "dataModelUpdate":
+                guard seenCreate else { return nil }
                 if state?.updateModel(body) == false { state = nil }
             default:
                 return nil
@@ -41,14 +44,19 @@ struct A2UiMessageReducer {
         }
         guard let state, let surfaceId else { return nil }
         return A2UiSurface(
-            surfaceId: blockId ?? surfaceId, root: state.root, kindHint: state.kindHint,
+            surfaceId: surfaceId, root: state.root, kindHint: state.kindHint,
             components: state.nodes, dataModel: state.model
         )
     }
 
     private init?(_ body: [String: JsonValue]) {
-        root = body["root"]?.stringValue ?? body["rootId"]?.stringValue ?? "root"
-        kindHint = body["kindHint"]?.stringValue ?? body["kind"]?.stringValue
+        func text(_ key: String) -> String? {
+            guard let value = body[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty else { return nil }
+            return value
+        }
+        root = text("root") ?? text("rootId") ?? "root"
+        kindHint = text("kindHint") ?? text("kind")
         if let initial = body["dataModel"] {
             guard case .object(let values) = initial else { return nil }
             model = values.mapValues(GenUiActivityMapper.toA2UiValue)
@@ -60,8 +68,7 @@ struct A2UiMessageReducer {
         guard case .array(let entries)? = batch else { return false }
         var seen: Set<String> = []
         for entry in entries {
-            guard let object = entry.objectValue, let node = GenUiActivityMapper.parseNode(object),
-                  node.id.range(of: #"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"#, options: .regularExpression) != nil else {
+            guard let node = Self.messageNode(entry) else {
                 if legacy { continue }
                 return false
             }
@@ -76,13 +83,31 @@ struct A2UiMessageReducer {
         return true
     }
 
+    private static func messageNode(_ entry: JsonValue) -> A2UiComponentNode? {
+        guard var object = entry.objectValue,
+              let id = object["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              id.range(of: #"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$"#, options: .regularExpression) != nil else { return nil }
+        object["id"] = .string(id)
+        if case .object(let wrapped)? = object["component"] {
+            guard wrapped.count == 1, let (name, props) = wrapped.first, case .object = props else { return nil }
+            object["component"] = .string(name)
+            object["props"] = props
+        }
+        guard let name = (object["component"] ?? object["type"])?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else { return nil }
+        object["component"] = .string(name)
+        let children = object["children"] ?? object["props"]?.objectValue?["children"]
+        if let list = children?.objectValue?["explicitList"] { object["children"] = list }
+        return GenUiActivityMapper.parseNode(object)
+    }
+
     private mutating func updateModel(_ body: [String: JsonValue]) -> Bool {
         guard let path = (body["path"] ?? .string("")).stringValue else { return false }
         if path.isEmpty {
             guard let values = body["value"]?.objectValue ?? body["contents"]?.objectValue else { return false }
             model.merge(values.mapValues(GenUiActivityMapper.toA2UiValue)) { _, next in next }
         } else {
-            guard let value = body["value"], path.count <= 256,
+            guard let value = body["value"], path.utf16.count <= 256,
                   path.range(of: #"~(?![01])"#, options: .regularExpression) == nil,
                   let segments = A2UiJsonPointer.decodeSegments(path) else { return false }
             Self.set(GenUiActivityMapper.toA2UiValue(value), at: segments[...], in: &model)
