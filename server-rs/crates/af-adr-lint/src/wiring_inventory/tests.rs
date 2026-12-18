@@ -2258,6 +2258,33 @@ fn web_client_resolves_module_bindings_per_http_method() {
             true,
         ),
         ("const g = (client, other).notes; g.add();", true, true),
+        ("const g = new HttpClient().notes; g.list();", false, true),
+        ("new HttpClient().notes[key]();", false, false),
+        ("let g; g ??= client.notes; g.add();", true, false),
+        ("let g; (g = client.notes).add();", true, false),
+        ("const g = (ctx?.client)?.notes; g.add();", true, false),
+        (
+            "const c = ctx.client; const g = c.notes; g[key]();",
+            false,
+            false,
+        ),
+        (
+            "const c = ctx.api; const g = c.notes; g.list();",
+            false,
+            true,
+        ),
+        ("const {users} = client; users.list();", true, true),
+        ("let u; ({users:u} = client); u.list();", true, true),
+        (
+            "const { [key]: group } = client; group.add();",
+            false,
+            false,
+        ),
+        (
+            "const { users, ...rest } = client; rest.notes.list();",
+            false,
+            false,
+        ),
         (
             "class Cache { constructor(opts) { this.api = opts?.api ?? {}; } }",
             true,

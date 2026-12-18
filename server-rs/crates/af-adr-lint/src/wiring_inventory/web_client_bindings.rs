@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use oxc_allocator::Allocator;
-use oxc_ast::{AstKind, ast::AssignmentTarget};
+use oxc_ast::{
+    AstKind,
+    ast::{AssignmentTarget, AssignmentTargetProperty, BindingPattern},
+};
 use oxc_parser::Parser;
 use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, SourceType, Span};
@@ -71,9 +74,7 @@ pub(super) fn module_client_sites(
                 walk.pending.push((node.id(), Value::Client));
             }
         } else if let Some((_, Some(key))) = member(kind) {
-            if key.ends_with("Client")
-                || (client_name(key) && member(nodes.parent_kind(node.id())).is_some())
-            {
+            if client_name(key) {
                 walk.pending.push((node.id(), Value::Client));
             } else if let Some((group, methods)) = groups.get_key_value(key)
                 && let Some((object, Some(method))) = member(nodes.parent_kind(node.id()))
@@ -127,7 +128,18 @@ impl<'s> Walk<'_, 's> {
         }
     }
 
-    fn bind(&mut self, id: NodeId, value: Value<'s>, symbol: Option<SymbolId>) {
+    fn destructured(&mut self, id: NodeId, key: Option<&str>) {
+        match key {
+            None => self.record(id, Value::Client, None),
+            Some(key) => {
+                if let Some((group, _)) = self.groups.get_key_value(key) {
+                    self.record(id, Value::Group(group), None);
+                }
+            }
+        }
+    }
+
+    fn bind(&mut self, id: NodeId, value: Value<'s>, symbol: Option<SymbolId>, result_used: bool) {
         let Some(symbol) = symbol else {
             self.record(id, value, None);
             return;
@@ -143,7 +155,11 @@ impl<'s> Walk<'_, 's> {
         );
         let mut read = false;
         for reference in self.semantic.symbol_references(symbol) {
-            if !reference.is_read() || reference.is_type() || reference.flags().is_value_as_type() {
+            if !reference.is_read()
+                || reference.is_write()
+                || reference.is_type()
+                || reference.flags().is_value_as_type()
+            {
                 continue;
             }
             let at = reference.node_id();
@@ -157,7 +173,7 @@ impl<'s> Walk<'_, 's> {
             read = true;
             self.pending.push((at, value));
         }
-        if matches!(value, Value::Group(_)) && (!read || exported) {
+        if matches!(value, Value::Group(_)) && ((!read && !result_used) || exported) {
             self.record(id, value, None);
         }
     }
@@ -204,25 +220,62 @@ impl<'s> Walk<'_, 's> {
                     return;
                 }
             }
+            AstKind::NewExpression(expr)
+                if value == Value::Client && expr.callee.span() == span => {}
             AstKind::CallExpression(expr)
                 if value == Value::Client && expr.callee.span() == span => {}
             AstKind::VariableDeclarator(var) => {
+                if value == Value::Client
+                    && let BindingPattern::ObjectPattern(pattern) = &var.id
+                {
+                    for prop in &pattern.properties {
+                        self.destructured(id, prop.key.static_name().as_deref());
+                    }
+                    if pattern.rest.is_some() {
+                        self.record(id, value, None);
+                    }
+                    return;
+                }
                 let symbol = var
                     .id
                     .get_binding_identifier()
                     .and_then(|b| b.symbol_id.get());
-                self.bind(id, value, symbol);
+                self.bind(id, value, symbol, false);
                 return;
             }
             AstKind::AssignmentExpression(expr) if expr.right.span() == span => {
-                let symbol = match &expr.left {
-                    AssignmentTarget::AssignmentTargetIdentifier(ident) => ident
-                        .reference_id
-                        .get()
-                        .and_then(|r| self.semantic.scoping().get_reference(r).symbol_id()),
-                    _ => None,
-                };
-                self.bind(id, value, symbol);
+                match &expr.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(ident) => {
+                        let symbol = ident
+                            .reference_id
+                            .get()
+                            .and_then(|r| self.semantic.scoping().get_reference(r).symbol_id());
+                        self.bind(
+                            id,
+                            value,
+                            symbol,
+                            !matches!(nodes.parent_kind(parent), AstKind::ExpressionStatement(_)),
+                        );
+                    }
+                    AssignmentTarget::ObjectAssignmentTarget(pattern) if value == Value::Client => {
+                        for prop in &pattern.properties {
+                            match prop {
+                                AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(p) => {
+                                    self.destructured(id, Some(&p.binding.name))
+                                }
+                                AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                                    self.destructured(id, p.name.static_name().as_deref())
+                                }
+                            }
+                        }
+                        if pattern.rest.is_some() {
+                            self.record(id, value, None);
+                        }
+                    }
+                    AssignmentTarget::StaticMemberExpression(dest)
+                        if value == Value::Client && client_name(&dest.property.name) => {}
+                    _ => self.record(id, value, None),
+                }
                 if matches!(nodes.parent_kind(parent), AstKind::ExpressionStatement(_)) {
                     return;
                 }
