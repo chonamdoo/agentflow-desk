@@ -6,6 +6,7 @@ use gpui::{
     WindowOptions,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -24,12 +25,40 @@ const FILES: [(&str, &str); 3] = [
     (LINKED_FILE, LINKED_SOURCE),
 ];
 
-fn hold_changed_reply() {
-    let bin = std::env::current_exe()
+type Documents = BTreeMap<String, (String, i64)>;
+
+fn fixture_bin() -> PathBuf {
+    std::env::current_exe()
         .unwrap()
         .parent()
         .unwrap()
-        .to_owned();
+        .to_owned()
+}
+
+fn record_document(documents: &mut Documents, document: &Value, text: &Value) {
+    let uri = document["uri"].as_str().unwrap();
+    let text = text.as_str().unwrap();
+    let version = document["version"].as_i64().unwrap();
+    documents.insert(uri.to_owned(), (text.to_owned(), version));
+    fs::write(
+        fixture_bin().join("documents"),
+        serde_json::to_vec(documents).unwrap(),
+    )
+    .unwrap();
+}
+
+fn server_document(bin: &Path, path: &str) -> Option<(String, i64)> {
+    let documents: Documents =
+        serde_json::from_slice(&fs::read(bin.join("documents")).unwrap()).unwrap();
+    let suffix = format!("/repo/{path}");
+    documents
+        .into_iter()
+        .find(|(uri, _)| uri.ends_with(&suffix))
+        .map(|(_, document)| document)
+}
+
+fn hold_changed_reply() {
+    let bin = fixture_bin();
     if !bin.join("hold").exists() {
         return;
     }
@@ -48,7 +77,7 @@ fn fixture_server() {
     }
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
-    let mut text = String::new();
+    let mut documents = Documents::new();
     loop {
         let mut header = String::new();
         if input.read_line(&mut header).unwrap() == 0 {
@@ -74,14 +103,17 @@ fn fixture_server() {
                 "diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false}
             }}),
             "textDocument/didOpen" => {
-                text = params["textDocument"]["text"].as_str().unwrap().to_owned();
+                let document = &params["textDocument"];
+                assert!(!documents.contains_key(document["uri"].as_str().unwrap()));
+                record_document(&mut documents, document, &document["text"]);
                 continue;
             }
             "textDocument/didChange" => {
-                text = params["contentChanges"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
+                let document = &params["textDocument"];
+                let (_, version) = &documents[document["uri"].as_str().unwrap()];
+                assert!(document["version"].as_i64().unwrap() > *version);
+                let text = &params["contentChanges"][0]["text"];
+                record_document(&mut documents, document, text);
                 continue;
             }
             "textDocument/definition" | "textDocument/references" => {
@@ -97,6 +129,7 @@ fn fixture_server() {
                 Value::Array(locations)
             }
             "textDocument/diagnostic" => {
+                let (text, _) = &documents[params["textDocument"]["uri"].as_str().unwrap()];
                 let message = if text.contains("수정") {
                     hold_changed_reply();
                     "changed"
@@ -276,16 +309,18 @@ fn read(view: &DiffPane, path: &str) -> SessionFileContentResponse {
 }
 
 fn open(cx: &mut AsyncApp, pane: &Entity<DiffPane>, path: &str, byte: usize) {
-    pane.update(cx, |view, _| {
+    pane.update(cx, |view, cx| {
         let file = read(view, path);
-        let text = view.analysis.drafts.text(&file).unwrap();
-        view.open_location(path, file, 0, byte, &fingerprint(&text));
+        view.open_file(path.into(), cx);
+        view.apply_file_content(path, file);
+        view.select_analysis_line(0, byte);
         assert_eq!(view.selected_file_path.as_deref(), Some(path));
+        assert!(view.analysis.draft.is_some());
     })
     .unwrap();
 }
 
-fn overshadow(cx: &mut AsyncApp, pane: &Entity<DiffPane>, path: &str) {
+fn overshadow(cx: &mut AsyncApp, pane: &Entity<DiffPane>, path: &str) -> i64 {
     pane.update(cx, |view, _| {
         let root = &view.file_list.as_ref().unwrap().root;
         let client = view.workbench_client.as_ref().unwrap();
@@ -300,9 +335,11 @@ fn overshadow(cx: &mut AsyncApp, pane: &Entity<DiffPane>, path: &str) {
                 buffer_text: "other\n",
             }))
             .unwrap();
-        assert!(reply.document_version > Some(proofs(view)[path].version));
+        let version = reply.document_version.unwrap();
+        assert!(version > proofs(view)[path].version);
+        version
     })
-    .unwrap();
+    .unwrap()
 }
 
 fn replace_line(view: &mut DiffPane, text: &str) {
@@ -393,7 +430,7 @@ pub fn run() {
             check_lost_reply_and_revert(cx, &pane, &bin).await;
             check_late_reply(cx, &pane, &bin).await;
             let linked = fixture.root.join("repo").join(LINKED_FILE);
-            check_linked_draft(cx, &pane, &linked).await;
+            check_linked_draft(cx, &pane, &linked, &bin).await;
             check_drafts_and_navigation(cx, &pane).await;
             check_editing_without_server(cx, &pane, window).await;
             check_connection(cx, &pane, &client);
@@ -402,7 +439,7 @@ pub fn run() {
             }
             drop(fixture);
             println!(
-                "lsp_real_server_journey: PASSED (hidden GPUI, real server, external LSP fixture, UTF-8/16, server-confirmed versions, abort before request, lost reply after didChange, hidden draft input guard, late reply, shortened line click, unsynced draft navigation guard, unproven target guard, outdated server revision guard, external target change guard, revert, edit+move, line break guard, drafts across files, source unchanged, no-server editing, project and connection guard)"
+                "lsp_real_server_journey: PASSED (hidden GPUI, real server, external LSP fixture, UTF-8/16, server-confirmed versions, abort before request, lost reply after didChange, hidden draft input guard, late reply, shortened line click, unsynced draft navigation guard, unproven target guard, newer server text kept after stale navigation, external target change guard, revert, edit+move, line break guard, drafts across files, source unchanged, no-server editing, project and connection guard)"
             );
             std::process::exit(0);
         })
@@ -546,6 +583,8 @@ async fn check_lost_reply_and_revert(cx: &mut AsyncApp, pane: &Entity<DiffPane>,
             assert_eq!(report(view).rows[0].message, "changed");
             let changed = confirmed(view);
             assert!(changed > first);
+            let edited = "한😀target수정\nsecond\n".to_owned();
+            assert_eq!(server_document(bin, FILE), Some((edited, changed)));
             replace_line(view, "한😀target");
             view.start_analysis(Operation::Diagnostics, cx);
             changed
@@ -586,32 +625,18 @@ async fn check_late_reply(cx: &mut AsyncApp, pane: &Entity<DiffPane>, bin: &Path
         assert_eq!(report(view).rows[0].message, "original");
         assert_eq!(confirmed(view), before + 2);
         assert_eq!(proofs(view)[FILE].preview, fingerprint(SOURCE));
+        assert_eq!(
+            server_document(bin, FILE),
+            Some((SOURCE.to_owned(), before + 2))
+        );
     })
     .unwrap();
 }
 
-async fn follow(
-    cx: &mut AsyncApp,
-    pane: &Entity<DiffPane>,
-    target: &str,
-    byte: usize,
-    proof: Proof,
-) {
+fn assert_blocked(cx: &mut AsyncApp, pane: &Entity<DiffPane>, proof: Proof, reason: &'static str) {
     pane.update(cx, |view, cx| {
-        view.follow_location(target.into(), 0, byte, proof, cx);
-    })
-    .unwrap();
-    settled(pane, cx).await;
-}
-
-async fn assert_blocked(
-    cx: &mut AsyncApp,
-    pane: &Entity<DiffPane>,
-    proof: Proof,
-    reason: &'static str,
-) {
-    follow(cx, pane, LINKED_FILE, 3, proof).await;
-    pane.read_with(cx, |view, _| {
+        view.follow_location(LINKED_FILE.into(), 0, 3, proof, cx);
+        assert!(!view.analysis.pending && view.analysis.task.is_none());
         assert_eq!(error(view), reason);
         assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
     })
@@ -648,36 +673,43 @@ async fn linked_reference(cx: &mut AsyncApp, pane: &Entity<DiffPane>) -> Proof {
     .unwrap()
 }
 
-async fn check_linked_draft(cx: &mut AsyncApp, pane: &Entity<DiffPane>, linked: &Path) {
+async fn check_linked_draft(cx: &mut AsyncApp, pane: &Entity<DiffPane>, linked: &Path, bin: &Path) {
     let edited = "  edit\nsecond\n";
     let shifted = "new line\n    target\nsecond\n";
     let proof = linked_reference(cx, pane).await;
     assert_eq!(proof, Err(UNPROVEN));
-    assert_blocked(cx, pane, proof, UNPROVEN).await;
+    assert_blocked(cx, pane, proof, UNPROVEN);
 
-    assert_blocked(cx, pane, local(LINKED_SOURCE), UNPROVEN).await;
+    assert_blocked(cx, pane, local(LINKED_SOURCE), UNVERIFIABLE);
+    assert_eq!(server_document(bin, LINKED_FILE), None);
 
     open(cx, pane, LINKED_FILE, 3);
     diagnose_linked(cx, pane).await;
+    assert_eq!(
+        server_document(bin, LINKED_FILE),
+        Some((LINKED_SOURCE.to_owned(), 1))
+    );
     open(cx, pane, FILE, 7);
     let proof = linked_reference(cx, pane).await;
     assert_eq!(preview(&proof), fingerprint(LINKED_SOURCE));
-    overshadow(cx, pane, LINKED_FILE);
-    assert_blocked(cx, pane, proof, OUTDATED).await;
+    let newer = overshadow(cx, pane, LINKED_FILE);
+    let held = Some(("other\n".to_owned(), newer));
+    assert_eq!(server_document(bin, LINKED_FILE), held);
+    assert_blocked(cx, pane, proof, UNVERIFIABLE);
     let proof = linked_reference(cx, pane).await;
+    assert_eq!(server_document(bin, LINKED_FILE), held);
+    assert_eq!(overshadow(cx, pane, LINKED_FILE), newer);
+    assert_eq!(server_document(bin, LINKED_FILE), held);
     assert_eq!(preview(&proof), fingerprint(LINKED_SOURCE));
     fs::write(linked, shifted).unwrap();
-    assert_blocked(cx, pane, proof, MISMATCH).await;
+    assert_blocked(cx, pane, proof, UNVERIFIABLE);
     let proof = linked_reference(cx, pane).await;
     assert_eq!(proof, Err(MISMATCH));
-    assert_blocked(cx, pane, proof, MISMATCH).await;
+    assert_blocked(cx, pane, proof, MISMATCH);
     fs::write(linked, LINKED_SOURCE).unwrap();
 
-    let proof = linked_reference(cx, pane).await;
-    assert_eq!(preview(&proof), fingerprint(LINKED_SOURCE));
-    follow(cx, pane, LINKED_FILE, 3, proof).await;
+    open(cx, pane, LINKED_FILE, 3);
     pane.update(cx, |view, _| {
-        assert_eq!(view.selected_file_path.as_deref(), Some(LINKED_FILE));
         let cursor = |view: &DiffPane| {
             let draft = view.analysis.draft.as_ref().unwrap();
             (view.analysis.line, draft.cursor_utf8())
@@ -702,16 +734,20 @@ async fn check_linked_draft(cx: &mut AsyncApp, pane: &Entity<DiffPane>, linked: 
     open(cx, pane, FILE, 7);
     let proof = linked_reference(cx, pane).await;
     assert_eq!(proof, Err(MISMATCH));
-    assert_blocked(cx, pane, proof, MISMATCH).await;
+    assert_blocked(cx, pane, proof, MISMATCH);
 
     open(cx, pane, LINKED_FILE, 3);
     diagnose_linked(cx, pane).await;
+    assert_eq!(
+        server_document(bin, LINKED_FILE),
+        Some((edited.to_owned(), newer + 1))
+    );
     open(cx, pane, FILE, 7);
     let proof = linked_reference(cx, pane).await;
     assert_eq!(preview(&proof), fingerprint(edited));
-    follow(cx, pane, LINKED_FILE, 3, proof).await;
-    pane.update(cx, |view, _| {
-        assert_eq!(view.selected_file_path.as_deref(), Some(LINKED_FILE));
+    assert_blocked(cx, pane, proof, UNVERIFIABLE);
+    open(cx, pane, LINKED_FILE, 3);
+    pane.read_with(cx, |view, _| {
         let draft = view.analysis.draft.as_ref().unwrap();
         assert_eq!((draft.text(), draft.cursor_utf8()), ("  edit", 3));
     })
@@ -759,24 +795,16 @@ async fn check_drafts_and_navigation(cx: &mut AsyncApp, pane: &Entity<DiffPane>)
         view.select_analysis_line(0, 1);
         assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
 
-        let source = fingerprint(SOURCE);
-        let missing = read(view, MISSING_SERVER_FILE);
-        view.open_location(MISSING_SERVER_FILE, missing.clone(), 0, 5, &source);
-        assert_eq!(error(view), UNREACHABLE);
+        view.follow_location(MISSING_SERVER_FILE.into(), 0, 7, original.clone(), cx);
+        assert!(!view.analysis.pending);
+        assert_eq!(error(view), UNVERIFIABLE);
         assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
-        view.open_location(MISSING_SERVER_FILE, missing, 0, 7, &source);
-        assert_eq!(
-            view.selected_file_path.as_deref(),
-            Some(MISSING_SERVER_FILE)
-        );
+    })
+    .unwrap();
+    open(cx, pane, MISSING_SERVER_FILE, 7);
+    pane.read_with(cx, |view, _| {
         assert!(view.analysis.outcome.is_none());
         assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "한😀target");
-        view.open_location(FILE, file, 0, 0, &source);
-        assert_eq!(error(view), MISMATCH);
-        assert_eq!(
-            view.selected_file_path.as_deref(),
-            Some(MISSING_SERVER_FILE)
-        );
     })
     .unwrap();
     open(cx, pane, FILE, 1);

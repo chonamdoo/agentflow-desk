@@ -23,12 +23,12 @@ const LINE_BREAK: &str =
 const CHANGED: &str = "프로젝트나 파일이 바뀌었습니다. 파일을 다시 여세요.";
 const INTERRUPTED: &str = "분석이 중단됐습니다. 다시 시도하세요.";
 const UNCONFIRMED: &str = "현재 미리보기의 진단을 확인할 수 없습니다. 다시 시도하세요.";
-const UNREACHABLE: &str = "이 위치로 이동할 수 없습니다.";
 const MISMATCH: &str =
     "미리보기가 서버가 분석한 내용과 달라 이동할 수 없습니다. 그 파일을 열어 다시 분석하세요.";
 const UNPROVEN: &str =
-    "서버가 분석한 내용을 알 수 없어 이동할 수 없습니다. 그 파일을 먼저 진단하세요.";
-const OUTDATED: &str = "서버의 분석 내용이 바뀌어 이동할 수 없습니다. 다시 조회하세요.";
+    "서버가 분석한 내용을 알 수 없어 이동할 수 없습니다. 그 파일을 열어 진단하세요.";
+const UNVERIFIABLE: &str =
+    "서버의 현재 내용을 확인할 수 없어 이동할 수 없습니다. 파일 목록에서 직접 여세요.";
 const NO_SERVER: &str = "언어 서버가 없습니다. 설치 없이 편집을 계속할 수 있습니다.";
 
 type Lines = BTreeMap<usize, String>;
@@ -156,31 +156,31 @@ impl Revision {
 #[derive(Clone, Copy)]
 struct Before {
     held: bool,
-    unsettled: bool,
+    unsettled: Option<u64>,
 }
 
 #[derive(Default)]
 struct Doc {
     last: Option<Revision>,
     held: bool,
-    unsettled: bool,
+    unsettled: Option<u64>,
 }
 
 impl Doc {
-    fn begin(&mut self) -> Before {
+    fn begin(&mut self, epoch: u64) -> Before {
         let before = Before {
             held: self.held,
-            unsettled: self.unsettled,
+            unsettled: self.unsettled.filter(|failed| *failed == epoch),
         };
         self.held = false;
-        self.unsettled = true;
+        self.unsettled = Some(epoch);
         before
     }
 
     fn settle(&mut self, before: Before, sent: &Target, epoch: u64, reply: &ReadResult) -> bool {
         if sent.operation == Operation::Diagnostics && reply.supported {
             self.held = self.confirm(sent, epoch, reply);
-            self.unsettled = !self.held;
+            self.unsettled = (!self.held).then_some(epoch);
             return self.held;
         }
         self.unsettled = before.unsettled;
@@ -188,7 +188,7 @@ impl Doc {
             && self.last.as_ref().is_some_and(|last| {
                 last.epoch == epoch && last.pid == reply.pid && last.preview == sent.preview
             });
-        !self.unsettled
+        self.unsettled.is_none()
     }
 
     fn confirm(&mut self, sent: &Target, epoch: u64, reply: &ReadResult) -> bool {
@@ -243,16 +243,26 @@ impl Ledger {
     }
 }
 
+fn connected(client: &DeskClient, cycle: u64) -> bool {
+    !client.config().is_remote_attach()
+        && !client.gate().is_revoked()
+        && client.gate().connection_cycle() == cycle
+}
+
 async fn send(
     client: &DeskClient,
     mut doc: OwnedMutexGuard<Doc>,
     target: Target,
     text: String,
     epoch: u64,
-) -> Option<(bool, Result<ReadResult, DeskError>)> {
-    let before = doc.begin();
+    cycle: u64,
+) -> Result<(bool, Result<ReadResult, DeskError>), &'static str> {
     let client = client.clone();
     tokio::spawn(async move {
+        if !connected(&client, cycle) {
+            return Err(CHANGED);
+        }
+        let before = doc.begin(epoch);
         let result = client
             .query_lsp(ReadQuery {
                 worktree_root: &target.root,
@@ -267,10 +277,10 @@ async fn send(
             .as_ref()
             .is_ok_and(|reply| doc.settle(before, &target, epoch, reply));
         drop(doc);
-        (trusted, result)
+        Ok((trusted, result))
     })
     .await
-    .ok()
+    .unwrap_or(Err(INTERRUPTED))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -552,27 +562,18 @@ struct AnalysisRequest {
 }
 
 impl AnalysisRequest {
-    fn connected(&self, client: &DeskClient) -> bool {
-        !client.config().is_remote_attach()
-            && !client.gate().is_revoked()
-            && client.gate().connection_cycle() == self.cycle
-    }
-
     async fn check_file(&self, client: &DeskClient) -> Result<(), &'static str> {
         let file = client
             .read_session_file(&self.target.session, &self.target.path)
             .await
             .map_err(failure)?;
-        if file != self.file || !self.connected(client) {
+        if file != self.file || !connected(client, self.cycle) {
             return Err(CHANGED);
         }
         Ok(())
     }
 
-    async fn check_project(&self, client: &DeskClient) -> Result<HashSet<String>, &'static str> {
-        if !self.connected(client) {
-            return Err(CHANGED);
-        }
+    async fn check_binding(&self, client: &DeskClient) -> Result<(), &'static str> {
         let snapshot = client
             .get_session_snapshot(&self.target.session, Some(1))
             .await
@@ -580,9 +581,14 @@ impl AnalysisRequest {
         if snapshot.session.id != self.target.session
             || snapshot.session.project_id.as_ref() != Some(&self.project)
             || snapshot.project_archived
+            || !connected(client, self.cycle)
         {
             return Err(CHANGED);
         }
+        Ok(())
+    }
+
+    async fn project_files(&self, client: &DeskClient) -> Result<HashSet<String>, &'static str> {
         let list = client
             .list_session_files(&self.target.session)
             .await
@@ -627,56 +633,12 @@ impl AnalysisRequest {
             .filter(|file| file.path == path && !file.binary && !file.truncated)
     }
 
-    async fn follow(
-        &self,
-        client: &DeskClient,
-        path: &str,
-        held: &Held,
-    ) -> Result<SessionFileContentResponse, &'static str> {
-        let (pid, version) = held.revision.ok_or(UNPROVEN)?;
-        let slot = self.ledger.slot(&self.target.root, path);
-        let doc = slot.lock_owned().await;
-        if !self.check_project(client).await?.contains(path) {
-            return Err(UNREACHABLE);
-        }
-        self.check_file(client).await?;
-        let file = self.read_text(client, path).await.ok_or(UNREACHABLE)?;
-        let text = self
-            .drafts
-            .text(&file)
-            .filter(|text| fingerprint(text) == held.preview)
-            .ok_or(MISMATCH)?;
-        let target = Target {
-            path: path.to_owned(),
-            preview: held.preview.clone(),
-            line: 0,
-            character: 0,
-            operation: Operation::Diagnostics,
-            ..self.target.clone()
-        };
-        let (confirmed, result) = send(client, doc, target, text, self.epoch)
-            .await
-            .ok_or(INTERRUPTED)?;
-        let reply = result.map_err(failure)?;
-        if !confirmed
-            || !reply.supported
-            || (reply.pid, reply.document_version) != (pid, Some(version))
-        {
-            return Err(OUTDATED);
-        }
-        self.check_project(client).await?;
-        self.check_file(client).await?;
-        if self.read_text(client, path).await.as_ref() != Some(&file) {
-            return Err(CHANGED);
-        }
-        Ok(file)
-    }
-
     async fn execute(&self, client: &DeskClient) -> Outcome {
         let slot = self.ledger.slot(&self.target.root, &self.target.path);
         let doc = slot.lock_owned().await;
-        let paths = self.check_project(client).await?;
         self.check_file(client).await?;
+        let paths = self.project_files(client).await?;
+        self.check_binding(client).await?;
         let proofs = self.ledger.proofs(&self.target.root, self.epoch);
         let (trusted, result) = send(
             client,
@@ -684,9 +646,9 @@ impl AnalysisRequest {
             self.target.clone(),
             self.preview.clone(),
             self.epoch,
+            self.cycle,
         )
-        .await
-        .ok_or(INTERRUPTED)?;
+        .await?;
         let reply = match result {
             Ok(reply) => reply,
             Err(error) if missing_server(&error) => {
@@ -703,6 +665,7 @@ impl AnalysisRequest {
         }
         let sources = self.sources(client, result_paths(&reply, &paths)).await;
         self.check_file(client).await?;
+        self.check_binding(client).await?;
         let (total, rows) = locate(
             &reply,
             &sources,
@@ -955,89 +918,19 @@ impl DiffPane {
                 return;
             }
         };
-        if self.selected_file_path.as_ref() == Some(&path) {
-            let shown = self
-                .loaded_file
-                .as_ref()
-                .and_then(|file| self.analysis.preview(file).ok());
-            if shown.is_some_and(|text| fingerprint(&text) == expected.preview) {
-                self.select_analysis_line(line, byte);
-            } else {
-                self.analysis.fail(MISMATCH);
-            }
+        if expected.revision.is_some() || self.selected_file_path.as_ref() != Some(&path) {
+            self.analysis.fail(UNVERIFIABLE);
             return;
         }
-        let request = match self.analysis_request(Operation::Diagnostics) {
-            Ok(request) => request,
-            Err(message) => {
-                self.analysis.fail(message);
-                return;
-            }
-        };
-        let (Some(runtime), Some(client)) =
-            (self.live_runtime.clone(), self.workbench_client.clone())
-        else {
-            return;
-        };
-        let serial = self.analysis.begin();
-        let source = request.target.clone();
-        let (wanted, held) = (path.clone(), expected.clone());
-        let task = runtime.spawn(async move { request.follow(&client, &wanted, &held).await });
-        self.analysis.task = Some(task.abort_handle());
-        cx.spawn(async move |this, cx| {
-            let outcome = task.await.unwrap_or(Err(INTERRUPTED));
-            let _ = this.update(cx, |pane, cx| {
-                pane.sync_analysis_connection();
-                let unchanged = pane
-                    .analysis_request(Operation::Diagnostics)
-                    .is_ok_and(|request| request.target == source);
-                if pane.analysis.finish(serial) && unchanged {
-                    match outcome {
-                        Ok(file) => {
-                            pane.open_location(&path, file, line, byte, &expected.preview);
-                        }
-                        Err(message) => pane.analysis.fail(message),
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn open_location(
-        &mut self,
-        path: &str,
-        file: SessionFileContentResponse,
-        line: usize,
-        byte: usize,
-        expected: &[u8],
-    ) {
-        if file.path != path || file.truncated || file.binary || !self.lists_file(path) {
-            self.analysis.fail(UNREACHABLE);
-            return;
-        }
-        let local = self.analysis.drafts.text(&file);
-        if local.is_none_or(|text| fingerprint(&text) != expected) {
+        let shown = self
+            .loaded_file
+            .as_ref()
+            .and_then(|file| self.analysis.preview(file).ok());
+        if shown.is_some_and(|text| fingerprint(&text) == expected.preview) {
+            self.select_analysis_line(line, byte);
+        } else {
             self.analysis.fail(MISMATCH);
-            return;
         }
-        if !self
-            .analysis
-            .drafts
-            .line(&file, line)
-            .is_some_and(|text| text.is_char_boundary(byte))
-        {
-            self.analysis.fail(UNREACHABLE);
-            return;
-        }
-        if !self.commit_analysis_draft() {
-            return;
-        }
-        self.reset_analysis();
-        self.selected_file_path = Some(path.to_owned());
-        self.apply_file_content(path, file);
-        self.select_analysis_line(line, byte);
     }
 
     pub(super) fn render_analysis(
@@ -1170,7 +1063,8 @@ impl DiffPane {
             let (path, line, byte) = (row.path.clone(), row.line, row.byte);
             let proof = row.proof.clone();
             let place = match proof {
-                Ok(_) => format!("{}열", row.column),
+                Ok(Held { revision: None, .. }) => format!("{}열", row.column),
+                Ok(_) => "이동 불가(서버의 현재 내용 미확인)".to_owned(),
                 Err(UNPROVEN) => "이동 불가(서버 분석 내용 미확인)".to_owned(),
                 Err(_) => "이동 불가(미리보기 불일치)".to_owned(),
             };
@@ -1231,6 +1125,14 @@ mod tests {
         })
     }
 
+    fn definition_reply() -> String {
+        let mut definition = reply(7, 1, 1);
+        definition["operation"] = json!("definition");
+        definition["documentVersion"] = Value::Null;
+        definition["diagnosticsGeneration"] = Value::Null;
+        definition.to_string()
+    }
+
     fn report(pid: u32, version: i64, generation: u64) -> Report {
         Report {
             reply: serde_json::from_value(reply(pid, version, generation)).unwrap(),
@@ -1239,14 +1141,14 @@ mod tests {
         }
     }
 
-    fn accept_query(listener: &TcpListener) -> (TcpStream, String) {
+    fn accept_request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
         let (socket, _) = listener.accept().unwrap();
         let timeout = Some(Duration::from_secs(5));
         socket.set_read_timeout(timeout).unwrap();
         let mut reader = BufReader::new(socket);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert_eq!(line.trim_end(), "POST /api/lsp/query HTTP/1.1");
+        let request = line.trim_end().to_owned();
         let mut size = 0;
         loop {
             line.clear();
@@ -1262,9 +1164,14 @@ mod tests {
         }
         let mut body = vec![0; size];
         reader.read_exact(&mut body).unwrap();
+        (reader.into_inner(), request, body)
+    }
+
+    fn accept_query(listener: &TcpListener) -> (TcpStream, String) {
+        let (socket, request, body) = accept_request(listener);
+        assert_eq!(request, "POST /api/lsp/query HTTP/1.1");
         let body: Value = serde_json::from_slice(&body).unwrap();
-        let text = body["bufferText"].as_str().unwrap().to_owned();
-        (reader.into_inner(), text)
+        (socket, body["bufferText"].as_str().unwrap().to_owned())
     }
 
     fn respond(mut socket: TcpStream, status: &str, body: &str) {
@@ -1276,7 +1183,8 @@ mod tests {
         .unwrap();
     }
 
-    type Asked = tokio::task::JoinHandle<Option<(bool, Result<ReadResult, DeskError>)>>;
+    type Sent = Result<(bool, Result<ReadResult, DeskError>), &'static str>;
+    type Asked = tokio::task::JoinHandle<Sent>;
 
     struct Wire {
         listener: TcpListener,
@@ -1302,17 +1210,79 @@ mod tests {
         }
 
         fn ask(&self, text: &str, operation: Operation) -> Asked {
+            self.ask_in(1, "a.rs", text, operation)
+        }
+
+        fn ask_in(&self, epoch: u64, path: &str, text: &str, operation: Operation) -> Asked {
             let client = self.client.clone();
-            let slot = self.ledger.slot("/project", "a.rs");
+            let cycle = client.gate().connection_cycle();
+            let slot = self.ledger.slot("/project", path);
             let sent = Target {
+                path: path.to_owned(),
                 operation,
                 ..target(text, 0, 0)
             };
             let text = text.to_owned();
             self.runtime.spawn(async move {
                 let doc = slot.lock_owned().await;
-                send(&client, doc, sent, text, 1).await
+                send(&client, doc, sent, text, epoch, cycle).await
             })
+        }
+
+        fn define(&self, epoch: u64, path: &str, text: &str) -> bool {
+            let asked = self.ask_in(epoch, path, text, Operation::Definition);
+            respond(self.receive(text), "200 OK", &definition_reply());
+            self.trusted(asked)
+        }
+
+        fn execute(&self) -> tokio::task::JoinHandle<Outcome> {
+            let client = self.client.clone();
+            let request = AnalysisRequest {
+                project: "project".into(),
+                file: file("a.rs", "c"),
+                preview: "c".into(),
+                target: target("c", 0, 0),
+                cycle: client.gate().connection_cycle(),
+                epoch: 1,
+                drafts: Drafts::default(),
+                ledger: self.ledger.clone(),
+            };
+            self.runtime
+                .spawn(async move { request.execute(&client).await })
+        }
+
+        fn answer(&self, path: &str, body: &Value) {
+            let (socket, request, _) = accept_request(&self.listener);
+            assert_eq!(request, format!("GET /api/sessions/s/{path} HTTP/1.1"));
+            respond(socket, "200 OK", &body.to_string());
+        }
+
+        fn answer_file(&self) {
+            self.answer(
+                "files/content?path=a.rs",
+                &json!({"path":"a.rs","content":"c"}),
+            );
+        }
+
+        fn answer_binding(&self, project: &str) {
+            self.answer(
+                "snapshot?turns=1",
+                &json!({"seq":1,"session":{"id":"s","projectId":project,"status":"idle"}}),
+            );
+        }
+
+        fn answer_before_binding(&self) {
+            self.answer_file();
+            self.answer(
+                "files",
+                &json!({"root":"/project","entries":[{"path":"a.rs","kind":"file"}]}),
+            );
+        }
+
+        fn assert_changed(&self, executed: tokio::task::JoinHandle<Outcome>) {
+            self.assert_idle();
+            let outcome = self.runtime.block_on(executed).unwrap();
+            assert!(matches!(outcome, Err(CHANGED)), "{outcome:?}");
         }
 
         fn receive(&self, expected: &str) -> TcpStream {
@@ -1370,8 +1340,8 @@ mod tests {
     }
 
     fn settle(doc: &mut Doc, sent: &Target, epoch: u64, reply: Value) -> bool {
-        let before = doc.begin();
-        assert!(!doc.held && doc.unsettled);
+        let before = doc.begin(epoch);
+        assert!(!doc.held && doc.unsettled == Some(epoch));
         doc.settle(before, sent, epoch, &serde_json::from_value(reply).unwrap())
     }
 
@@ -1479,11 +1449,11 @@ mod tests {
             (&edited, reply(7, 3, 0)),
         ] {
             assert!(!settle(&mut doc, sent, 1, stale));
-            assert!(!doc.held && doc.unsettled);
+            assert!(!doc.held && doc.unsettled == Some(1));
             assert_eq!(version(&doc), Some(2));
         }
         assert!(settle(&mut doc, &original, 1, reply(7, 2, 5)));
-        assert!(doc.held && !doc.unsettled);
+        assert!(doc.held && doc.unsettled.is_none());
         assert!(settle(&mut doc, &edited, 1, reply(7, 3, 6)));
         assert!(settle(&mut doc, &edited, 1, reply(8, 1, 1)));
         assert!(settle(&mut doc, &edited, 2, reply(8, 1, 1)));
@@ -1518,9 +1488,72 @@ mod tests {
             assert!(settle(&mut doc, &sent, epoch, unversioned(pid)));
             assert_eq!(doc.held, kept, "{text} {pid} {epoch}");
         }
-        doc.begin();
+        doc.begin(1);
         assert!(!settle(&mut doc, &definition("a"), 1, unversioned(7)));
-        assert!(!doc.held && doc.unsettled);
+        assert!(!doc.held && doc.unsettled == Some(1));
+        assert!(settle(&mut doc, &definition("a"), 2, unversioned(7)));
+        assert!(!doc.held && doc.unsettled.is_none());
+    }
+
+    #[test]
+    fn code_analysis_failure_only_distrusts_its_document_and_connection() {
+        let wire = Wire::new();
+        let failed = wire.ask("b", Operation::Diagnostics);
+        drop(wire.receive("b"));
+        assert!(!wire.trusted(failed));
+        assert!(!wire.define(1, "a.rs", "c"));
+        assert!(wire.define(1, "b.rs", "c"));
+
+        let lost = wire.ask("b", Operation::Diagnostics);
+        let socket = wire.receive("b");
+        wire.client.gate().advance_connection_cycle();
+        let reconnected = wire.ask_in(2, "a.rs", "c", Operation::Definition);
+        wire.assert_idle();
+        drop(socket);
+        assert!(!wire.trusted(lost));
+        respond(wire.receive("c"), "200 OK", &definition_reply());
+        assert!(wire.trusted(reconnected));
+        assert!(wire.define(2, "a.rs", "c"));
+        assert!(wire.ledger.proofs("/project", 2).is_empty());
+    }
+
+    #[test]
+    fn code_analysis_waiter_from_an_old_connection_is_never_sent() {
+        let wire = Wire::new();
+        let first = wire.ask("c", Operation::Diagnostics);
+        let socket = wire.receive("c");
+        let waiter = wire.ask("b", Operation::Diagnostics);
+        wire.assert_idle();
+        wire.client.gate().advance_connection_cycle();
+        respond(socket, "200 OK", &reply(7, 1, 1).to_string());
+        assert!(wire.trusted(first));
+        let refused = wire.runtime.block_on(waiter).unwrap();
+        assert!(matches!(refused, Err(CHANGED)));
+        wire.assert_idle();
+        assert_eq!(wire.held(), Some((1, fingerprint("c"))));
+    }
+
+    #[test]
+    fn code_analysis_rechecks_project_and_connection_before_dispatch() {
+        let wire = Wire::new();
+        let moved = wire.execute();
+        wire.answer_before_binding();
+        wire.answer_binding("other");
+        wire.assert_changed(moved);
+
+        let reconnected = wire.execute();
+        wire.answer_before_binding();
+        wire.client.gate().advance_connection_cycle();
+        wire.answer_binding("project");
+        wire.assert_changed(reconnected);
+
+        let moved_after_reply = wire.execute();
+        wire.answer_before_binding();
+        wire.answer_binding("project");
+        respond(wire.receive("c"), "200 OK", &reply(7, 1, 1).to_string());
+        wire.answer_file();
+        wire.answer_binding("other");
+        wire.assert_changed(moved_after_reply);
     }
 
     #[test]
