@@ -77,12 +77,21 @@ pub(super) fn module_client_sites(
     };
     for node in nodes.iter() {
         let kind = node.kind();
-        if !module.contains(&(kind.span().start as usize)) {
+        if !matches!(
+            kind,
+            AstKind::IdentifierReference(_)
+                | AstKind::StaticMemberExpression(_)
+                | AstKind::ComputedMemberExpression(_)
+        ) {
+            continue;
+        }
+        if !module.contains(&(kind.span().start as usize)) && !walk.writes_module_binding(node.id())
+        {
             continue;
         }
         if let AstKind::IdentifierReference(id) = kind {
             if client_name(&id.name)
-                && !walk.imported(id, "@tanstack/react-query", "QueryClient")
+                && !walk.cache_client(id)
                 && id.reference_id.get().is_some_and(|r| {
                     let reference = semantic.scoping().get_reference(r);
                     reference.is_read()
@@ -183,6 +192,57 @@ impl<'s> Walk<'_, 's> {
             && matches!(nodes.parent_kind(decl), AstKind::ImportDeclaration(import) if import.source.value == source)
     }
 
+    fn cache_client(&self, id: &IdentifierReference<'_>) -> bool {
+        let scope = self.semantic.scoping();
+        let Some(symbol) = id
+            .reference_id
+            .get()
+            .and_then(|r| scope.get_reference(r).symbol_id())
+        else {
+            return false;
+        };
+        let decl = self.semantic.nodes().kind(scope.symbol_declaration(symbol));
+        let ctor = match decl {
+            AstKind::VariableDeclarator(var) if !scope.symbol_is_mutated(symbol) => {
+                let Some(Expression::NewExpression(new)) = &var.init else {
+                    return false;
+                };
+                let Expression::Identifier(ctor) = &new.callee else {
+                    return false;
+                };
+                ctor
+            }
+            AstKind::ImportSpecifier(_) => id,
+            _ => return false,
+        };
+        self.imported(ctor, "@tanstack/react-query", "QueryClient")
+    }
+
+    fn writes_module_binding(&self, id: NodeId) -> bool {
+        let nodes = self.semantic.nodes();
+        let scope = self.semantic.scoping();
+        for parent in nodes.ancestor_kinds(id) {
+            match parent {
+                AstKind::AssignmentExpression(expr) => {
+                    if let AssignmentTarget::AssignmentTargetIdentifier(lhs) = &expr.left
+                        && let Some(symbol) = lhs
+                            .reference_id
+                            .get()
+                            .and_then(|r| scope.get_reference(r).symbol_id())
+                        && self.module.contains(
+                            &(nodes.kind(scope.symbol_declaration(symbol)).span().start as usize),
+                        )
+                    {
+                        return true;
+                    }
+                }
+                AstKind::FunctionBody(_) | AstKind::Program(_) => break,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn injected(&self, id: NodeId) -> bool {
         let nodes = self.semantic.nodes();
         let parent = nodes.parent_id(id);
@@ -206,6 +266,16 @@ impl<'s> Walk<'_, 's> {
         let span = nodes.kind(id).span();
         let parent = nodes.parent_id(id);
         match nodes.kind(parent) {
+            AstKind::LogicalExpression(expr)
+                if expr.operator.is_and() && expr.left.span() == span =>
+            {
+                Use::Discard
+            }
+            AstKind::AssignmentExpression(expr)
+                if expr.left.span() == span && expr.operator.is_logical() =>
+            {
+                Use::Forward
+            }
             AstKind::ParenthesizedExpression(_)
             | AstKind::TSAsExpression(_)
             | AstKind::TSNonNullExpression(_)
@@ -226,6 +296,22 @@ impl<'s> Walk<'_, 's> {
                     Use::Discard
                 }
             }
+            AstKind::IfStatement(stmt) if stmt.test.span() == span => Use::Discard,
+            AstKind::WhileStatement(stmt) if stmt.test.span() == span => Use::Discard,
+            AstKind::DoWhileStatement(stmt) if stmt.test.span() == span => Use::Discard,
+            AstKind::ForStatement(stmt)
+                if stmt.test.as_ref().is_some_and(|test| test.span() == span) =>
+            {
+                Use::Discard
+            }
+            AstKind::UnaryExpression(expr)
+                if expr.operator.is_not()
+                    || expr.operator.is_typeof()
+                    || expr.operator.is_void() =>
+            {
+                Use::Discard
+            }
+            AstKind::BinaryExpression(expr) if expr.operator.is_equality() => Use::Discard,
             AstKind::ConditionalExpression(expr) if expr.test.span() == span => Use::Discard,
             AstKind::ConditionalExpression(_) => Use::Forward,
             AstKind::ExpressionStatement(_) => {
@@ -263,6 +349,9 @@ impl<'s> Walk<'_, 's> {
             }
             let at = reference.node_id();
             if reference.is_write() {
+                if !reference.is_read() {
+                    continue;
+                }
                 let assignment = nodes.parent_id(at);
                 if matches!(nodes.kind(assignment), AstKind::AssignmentExpression(expr) if expr.left.span() == nodes.kind(at).span())
                 {
@@ -279,6 +368,7 @@ impl<'s> Walk<'_, 's> {
                 && !self
                     .module
                     .contains(&(nodes.kind(at).span().start as usize))
+                && !self.writes_module_binding(at)
                 && matches!(
                     self.semantic.scoping().symbol_name(symbol),
                     "client" | "api"

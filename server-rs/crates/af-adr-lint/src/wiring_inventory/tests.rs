@@ -2361,6 +2361,53 @@ fn web_client_resolves_module_bindings_per_http_method() {
             false,
             false,
         ),
+        (
+            "import { QueryClient } from '@tanstack/react-query'; const queryClient = new QueryClient(); send(queryClient);",
+            true,
+            true,
+        ),
+        (
+            "import { QueryClient } from './other'; const queryClient = new QueryClient(); send(queryClient);",
+            false,
+            false,
+        ),
+        ("const c = client; if (c) c.notes.add();", true, false),
+        (
+            "const c = client; if (!c) log(); c.notes.list();",
+            false,
+            true,
+        ),
+        (
+            "const c = client; if (c !== undefined) c.notes.list();",
+            false,
+            true,
+        ),
+        (
+            "let g = client.notes; g.add(); const clear = () => (g = null);",
+            true,
+            false,
+        ),
+        (
+            "let g; const f = () => (g = client.notes); f().list();",
+            false,
+            false,
+        ),
+        (
+            "const c = client; const f = () => c && c.notes.add();",
+            true,
+            false,
+        ),
+        (
+            "const c = client; const f = () => c || fallback;",
+            false,
+            false,
+        ),
+        ("client ??= fallback;", true, true),
+        ("holder.api ??= fallback;", true, true),
+        ("(client ??= fallback).notes.add();", true, false),
+        ("(client.notes ??= fallback).add();", true, false),
+        ("(holder.api ??= fallback).notes.list();", false, true),
+        ("(holder.api ??= fallback).notes.add();", true, false),
         ("", true, true),
         (
             "const g = (initialize(), client).notes; g.list();",
