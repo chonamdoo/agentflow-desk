@@ -177,6 +177,7 @@ SERVER_TEST_TARGETS=(
   "direct_api_binding_gate_e2e"
   "c48_project_agents_hooks_compaction_e2e"
   "lsp_manager_ls1_e2e"
+  "lsp_worktree_lifetime_e2e"
   "lsp_manager_ls2_e2e"
   "lsp_manager_ls3_e2e"
   "lsp_manager_ls4_e2e"

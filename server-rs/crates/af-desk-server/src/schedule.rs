@@ -3479,7 +3479,12 @@ pub async fn run_routine_scheduler_tick(
     }
 }
 
-pub async fn run_worktree_cleanup_tick(db: &Arc<DeskDb>, data_dir: &Path, now_ms: i64) -> usize {
+pub async fn run_worktree_cleanup_tick(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    now_ms: i64,
+    lsp_manager: Option<&crate::lsp_manager::LspManager>,
+) -> usize {
     let wt_cfg = read_worktrees_settings(&read_settings_json(data_dir));
     if !wt_cfg.cleanup {
         return 0;
@@ -3524,6 +3529,7 @@ pub async fn run_worktree_cleanup_tick(db: &Arc<DeskDb>, data_dir: &Path, now_ms
             continue;
         }
         let outcome = crate::routes_batch3::sessions_inbox_orch::remove_session_worktree_safely(
+            lsp_manager,
             approved_repo.as_deref(),
             Path::new(&wt_path),
         )
@@ -3576,7 +3582,14 @@ pub fn spawn_routine_scheduler(
                     run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, tick_now, &shutdown_rx).await;
                     if tick_now.saturating_sub(last_worktree_cleanup_ms) >= WORKTREE_CLEANUP_INTERVAL_MS {
                         last_worktree_cleanup_ms = tick_now;
-                        let _ = run_worktree_cleanup_tick(&runtime.db, &runtime.data_dir, tick_now).await;
+                        let lsp_manager = runtime.state.lsp_manager();
+                        let _ = run_worktree_cleanup_tick(
+                            &runtime.db,
+                            &runtime.data_dir,
+                            tick_now,
+                            lsp_manager.as_deref(),
+                        )
+                        .await;
                     }
                 }
                 ev_res = event_rx.recv(), if events_open => {

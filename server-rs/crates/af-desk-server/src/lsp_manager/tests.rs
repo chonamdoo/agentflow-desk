@@ -3717,3 +3717,225 @@ async fn push_only_server_exit_mid_wait_wakes_diagnostics_with_connection_closed
 async fn server_exit_during_diagnostic_pull_returns_connection_closed_immediately() {
     assert_diagnostics_fail_fast_on_server_exit("pull-crash", "CRASH_ON_PULL\n").await;
 }
+
+fn start_worktree_lifetime_manager(
+    tmp: &TempTestDir,
+    cfg: LspManagerConfig,
+) -> (Arc<LspManager>, watch::Sender<bool>) {
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let (tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        cfg,
+        Arc::new(MockRssSampler::new(1024 * 1024)),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+    (manager, tx)
+}
+
+async fn warm_worktree(manager: &Arc<LspManager>, root: &Path, language: LspLanguage) -> u32 {
+    let mut req = read_request(root, ReadQueryKind::DocumentSymbols, "src/lib.rs", "warm\n");
+    req.language = language;
+    manager.query(req).await.expect("warm LSP instance").pid
+}
+
+#[tokio::test]
+async fn removed_worktree_retires_every_language_of_exact_root_only() {
+    let tmp = TempTestDir::new("retire-exact");
+    let files = [("src/lib.rs", "warm\n")];
+    let wt = tmp.create_worktree("wt", &files);
+    let nested = tmp.create_worktree("wt/nested", &files);
+    let sibling = tmp.create_worktree("wt-sibling", &files);
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let mut cfg = config_with_fake_rust(wrapper.clone());
+    cfg.binary_overrides.insert(
+        LspLanguage::TypeScript,
+        BinarySpec {
+            binary: wrapper,
+            args: Vec::new(),
+        },
+    );
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, cfg);
+
+    let rust_pid = warm_worktree(&manager, &wt, LspLanguage::Rust).await;
+    let ts_pid = warm_worktree(&manager, &wt, LspLanguage::TypeScript).await;
+    let nested_pid = warm_worktree(&manager, &nested, LspLanguage::Rust).await;
+    let sibling_pid = warm_worktree(&manager, &sibling, LspLanguage::Rust).await;
+
+    let parent = fs::canonicalize(tmp.path()).unwrap();
+    assert_eq!(manager.retire_removed_worktree(&parent).await, 0);
+    assert_eq!(manager.status().await.active_instances, 4);
+
+    let canonical = fs::canonicalize(&wt).unwrap();
+    assert_eq!(manager.retire_removed_worktree(&canonical).await, 2);
+    assert!(!is_process_group_alive(rust_pid));
+    assert!(!is_process_group_alive(ts_pid));
+    assert!(is_process_group_alive(nested_pid));
+    assert!(is_process_group_alive(sibling_pid));
+    assert_eq!(manager.status().await.active_instances, 2);
+    assert_eq!(manager.retire_removed_worktree(&canonical).await, 0);
+    assert_eq!(
+        warm_worktree(&manager, &sibling, LspLanguage::Rust).await,
+        sibling_pid
+    );
+
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn removed_worktree_cancels_in_flight_spawn_and_recreated_path_starts_fresh() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempTestDir::new("retire-in-flight");
+    let files = [("src/lib.rs", "warm\n")];
+    let wt = tmp.create_worktree("wt", &files);
+    let canonical = fs::canonicalize(&wt).unwrap();
+    let spawn_log = tmp.path().join("spawns.log");
+    let real = tmp.write_fake_lsp_wrapper(&spawn_log, "utf-16");
+    let hung_pid_file = tmp.path().join("hung.pid");
+    let hang_once = tmp.path().join("hang-once.sh");
+    fs::write(
+        &hang_once,
+        format!(
+            "#!/bin/sh\nif [ ! -e '{pid}' ]; then\n  echo $$ > '{pid}.tmp'\n  mv '{pid}.tmp' '{pid}'\n  exec sleep 30\nfi\nexec '{real}'\n",
+            pid = hung_pid_file.display(),
+            real = real.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&hang_once, fs::Permissions::from_mode(0o755)).unwrap();
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(hang_once));
+
+    let pending = {
+        let manager = Arc::clone(&manager);
+        let req = read_request(&wt, ReadQueryKind::DocumentSymbols, "src/lib.rs", "warm\n");
+        tokio::spawn(async move { manager.query(req).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !hung_pid_file.exists() {
+        assert!(Instant::now() < deadline, "hung LSP never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let hung_pid: u32 = fs::read_to_string(&hung_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    fs::remove_dir_all(&wt).unwrap();
+    assert_eq!(manager.retire_removed_worktree(&canonical).await, 0);
+    tmp.create_worktree("wt", &files);
+    let fresh_pid = warm_worktree(&manager, &wt, LspLanguage::Rust).await;
+
+    let err = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("removed worktree must not wait for the 15s init timeout")
+        .unwrap()
+        .expect_err("in-flight spawn of a removed worktree must be rejected");
+    assert_eq!(err.code, "worktree_removed");
+    assert!(!is_process_group_alive(hung_pid));
+    assert!(is_process_group_alive(fresh_pid));
+    let status = manager.status().await;
+    assert_eq!(status.total_spawns, 1);
+    assert_eq!(status.active_instances, 1);
+    assert_eq!(status.instances[0].pid, fresh_pid);
+
+    manager.shutdown().await;
+}
+
+fn run_fixture_git(dir: &Path, args: &[&str]) {
+    let out = crate::git_env::git_std_command()
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn scheduled_worktree_cleanup_retires_only_lsp_of_removed_worktree() {
+    let tmp = TempTestDir::new("retire-cleanup");
+    let repo = tmp.create_worktree("repo", &[("src/lib.rs", "warm\n")]);
+    run_fixture_git(&repo, &["init"]);
+    run_fixture_git(&repo, &["add", "."]);
+    run_fixture_git(&repo, &["commit", "-m", "init"]);
+    let clean = tmp.path().join("wt-clean");
+    let dirty = tmp.path().join("wt-dirty");
+    for (path, branch) in [(&clean, "br-clean"), (&dirty, "br-dirty")] {
+        run_fixture_git(
+            &repo,
+            &["worktree", "add", "-b", branch, path.to_str().unwrap()],
+        );
+    }
+    fs::write(dirty.join("draft.txt"), "draft\n").unwrap();
+
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(wrapper));
+    let data_dir = tmp.path().join("data");
+    let migrations = af_desk_db::test_support::migrations_dir();
+    let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).unwrap());
+    let (project, _) = db
+        .create_project(&json!({ "name": "cleanup", "path": repo.display().to_string() }))
+        .unwrap();
+    for path in [&clean, &dirty] {
+        db.create_session(
+            &json!({
+                "projectId": project.id,
+                "provider": "claude",
+                "role": "agent",
+                "cwd": path.display().to_string(),
+                "worktreePath": path.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .unwrap();
+    }
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET status = 'done', updated_at = '2020-01-01T00:00:00+00:00'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.patch_settings_json(
+        &data_dir,
+        &json!({ "worktrees": { "cleanup": true, "afterDays": 3 } }),
+    )
+    .unwrap();
+
+    let clean_pid = warm_worktree(&manager, &clean, LspLanguage::Rust).await;
+    let dirty_pid = warm_worktree(&manager, &dirty, LspLanguage::Rust).await;
+    let removed = crate::schedule::run_worktree_cleanup_tick(
+        &db,
+        &data_dir,
+        af_desk_db::write::now_millis(),
+        Some(&*manager),
+    )
+    .await;
+
+    assert_eq!(removed, 1);
+    assert!(!clean.exists());
+    assert!(dirty.join("draft.txt").exists());
+    assert!(!is_process_group_alive(clean_pid));
+    assert!(is_process_group_alive(dirty_pid));
+    let status = manager.status().await;
+    assert_eq!(status.active_instances, 1);
+    assert_eq!(status.instances[0].pid, dirty_pid);
+
+    manager.shutdown().await;
+}

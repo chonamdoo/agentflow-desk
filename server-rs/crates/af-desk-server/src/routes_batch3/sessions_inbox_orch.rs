@@ -2890,7 +2890,9 @@ pub async fn handle(
                             ),
                         }
                     } else {
+                        let lsp_manager = ctx.state.lsp_manager();
                         let outcome = remove_session_worktree_safely(
+                            lsp_manager.as_deref(),
                             approved_repo.as_deref(),
                             Path::new(wt_path),
                         )
@@ -4266,6 +4268,7 @@ async fn resolve_git_path(dir: &Path, flag: &str) -> Option<PathBuf> {
 }
 
 pub(crate) async fn remove_session_worktree_safely(
+    lsp_manager: Option<&crate::lsp_manager::LspManager>,
     approved_repo_root: Option<&Path>,
     worktree_path: &Path,
 ) -> WorktreeRemovalOutcome {
@@ -4373,10 +4376,15 @@ pub(crate) async fn remove_session_worktree_safely(
         .output()
         .await;
     match remove_out {
-        Ok(out) if out.status.success() => WorktreeRemovalOutcome {
-            status: "removed",
-            message: None,
-        },
+        Ok(out) if out.status.success() => {
+            if let Some(manager) = lsp_manager {
+                manager.retire_removed_worktree(&canon_wt).await;
+            }
+            WorktreeRemovalOutcome {
+                status: "removed",
+                message: None,
+            }
+        }
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let msg = if stderr.is_empty() {
@@ -4408,9 +4416,16 @@ mod tests {
 
     use super::{
         EnvRoleWakePort, RoleTarget, RoleWakePort, TurnOrigin, WakeOrigin, WakeProvenance,
-        remove_session_worktree_safely, wake_turn_origin,
+        WorktreeRemovalOutcome, wake_turn_origin,
     };
     use crate::orchestration::role_wake::authorize_role_wake;
+
+    async fn remove_session_worktree_safely(
+        approved_repo_root: Option<&Path>,
+        worktree_path: &Path,
+    ) -> WorktreeRemovalOutcome {
+        super::remove_session_worktree_safely(None, approved_repo_root, worktree_path).await
+    }
 
     fn run_git_sync(dir: &Path, args: &[&str]) {
         let out = crate::git_env::git_std_command()

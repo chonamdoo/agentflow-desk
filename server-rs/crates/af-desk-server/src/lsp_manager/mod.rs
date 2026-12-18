@@ -337,7 +337,27 @@ impl Drop for ActiveRequestGuard {
     }
 }
 
-type InFlightSpawnCell = Arc<OnceCell<Result<Arc<ManagedInstance>, LspError>>>;
+struct InFlightSpawn {
+    cell: OnceCell<Result<Arc<ManagedInstance>, LspError>>,
+    worktree_removed: watch::Sender<bool>,
+}
+
+impl InFlightSpawn {
+    fn new() -> Self {
+        Self {
+            cell: OnceCell::new(),
+            worktree_removed: watch::Sender::new(false),
+        }
+    }
+}
+
+fn worktree_removed_error() -> LspError {
+    LspError::new(
+        StatusCode::CONFLICT,
+        "worktree_removed",
+        "Worktree was removed during LSP spawn; child reaped",
+    )
+}
 
 pub struct LspManager {
     data_dir: PathBuf,
@@ -349,7 +369,7 @@ pub struct LspManager {
     installs: Arc<LspInstallCoordinator>,
     db: Option<Arc<DeskDb>>,
     instances: Mutex<BTreeMap<InstanceKey, Arc<ManagedInstance>>>,
-    in_flight_spawns: Mutex<HashMap<InstanceKey, InFlightSpawnCell>>,
+    in_flight_spawns: Mutex<HashMap<InstanceKey, Arc<InFlightSpawn>>>,
     spawn_budget_lock: Mutex<()>,
     oom_trips: std::sync::Mutex<HashMap<InstanceKey, u32>>,
     lifecycle: RwLock<()>,
@@ -1051,6 +1071,35 @@ impl LspManager {
         Ok(false)
     }
 
+    pub async fn retire_removed_worktree(&self, canonical_root: &std::path::Path) -> usize {
+        let retired: Vec<Arc<ManagedInstance>> = {
+            let mut in_flight = self.in_flight_spawns.lock().await;
+            in_flight.retain(|key, spawn| {
+                if key.worktree_root != canonical_root {
+                    return true;
+                }
+                spawn.worktree_removed.send_replace(true);
+                false
+            });
+            let mut instances = self.instances.lock().await;
+            let keys: Vec<InstanceKey> = instances
+                .keys()
+                .filter(|key| key.worktree_root == canonical_root)
+                .cloned()
+                .collect();
+            keys.iter()
+                .filter_map(|key| instances.remove(key))
+                .collect()
+        };
+        let count = retired.len();
+        futures_util::future::join_all(retired.into_iter().map(|inst| async move {
+            self.record_retired_metrics(&inst);
+            inst.close_gracefully().await;
+        }))
+        .await;
+        count
+    }
+
     pub async fn shutdown(&self) {
         let _lifecycle = self.lifecycle.write().await;
         self.installs.cancel_all_active();
@@ -1168,17 +1217,21 @@ impl LspManager {
 
         self.check_circuit_breaker(key)?;
 
-        let cell = {
+        let spawn = {
             let mut in_flight = self.in_flight_spawns.lock().await;
             Arc::clone(
                 in_flight
                     .entry(key.clone())
-                    .or_insert_with(|| Arc::new(OnceCell::new())),
+                    .or_insert_with(|| Arc::new(InFlightSpawn::new())),
             )
         };
 
-        let result = cell
-            .get_or_init(|| async { self.spawn_instance_with_budget(key, root).await })
+        let result = spawn
+            .cell
+            .get_or_init(|| async {
+                self.spawn_instance_with_budget(key, root, spawn.worktree_removed.subscribe())
+                    .await
+            })
             .await
             .clone();
 
@@ -1186,7 +1239,7 @@ impl LspManager {
             let mut in_flight = self.in_flight_spawns.lock().await;
             if in_flight
                 .get(key)
-                .is_some_and(|current| Arc::ptr_eq(current, &cell))
+                .is_some_and(|current| Arc::ptr_eq(current, &spawn))
             {
                 in_flight.remove(key);
             }
@@ -1201,8 +1254,12 @@ impl LspManager {
         &self,
         key: &InstanceKey,
         root: &CanonicalWorktreeRoot,
+        mut worktree_removed: watch::Receiver<bool>,
     ) -> Result<Arc<ManagedInstance>, LspError> {
         let _budget_guard = self.spawn_budget_lock.lock().await;
+        if *worktree_removed.borrow() {
+            return Err(worktree_removed_error());
+        }
         if self.check_estop_active() {
             return Err(LspError::new(
                 StatusCode::FORBIDDEN,
@@ -1232,16 +1289,21 @@ impl LspManager {
         let pgid = child.pgid();
         let cache_dir = child.cache_dir().to_path_buf();
 
-        let connection = match LspConnection::handshake(
-            root.clone(),
-            key.language,
-            stdin,
-            stdout,
-            self.config.init_timeout,
-            self.config.push_diagnostics_wait,
-        )
-        .await
-        {
+        let handshake = tokio::select! {
+            biased;
+            _ = async { let _ = worktree_removed.wait_for(|removed| *removed).await; } => {
+                Err(worktree_removed_error())
+            }
+            connected = LspConnection::handshake(
+                root.clone(),
+                key.language,
+                stdin,
+                stdout,
+                self.config.init_timeout,
+                self.config.push_diagnostics_wait,
+            ) => connected,
+        };
+        let connection = match handshake {
             Ok(conn) => conn,
             Err(err) => {
                 child.force_reap().await;
@@ -1283,6 +1345,11 @@ impl LspManager {
                 "shutting_down",
                 "Desk server shutting down during LSP spawn; child reaped",
             ));
+        }
+        if *worktree_removed.borrow() {
+            drop(map);
+            instance.close_forcefully().await;
+            return Err(worktree_removed_error());
         }
 
         self.total_spawns.fetch_add(1, Ordering::Relaxed);
