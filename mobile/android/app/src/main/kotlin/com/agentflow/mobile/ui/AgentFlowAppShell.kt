@@ -62,6 +62,7 @@ import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.CreateRoomSheet
 import com.agentflow.mobile.ui.screens.EvidenceDetailScreen
 import com.agentflow.mobile.ui.screens.EvidenceListScreen
+import com.agentflow.mobile.ui.screens.ExpiredBotThreadScreen
 import com.agentflow.mobile.ui.screens.FailoverToastBanner
 import com.agentflow.mobile.ui.screens.GlobalHaltScreen
 import com.agentflow.mobile.ui.screens.HealthStudioScreen
@@ -1059,6 +1060,10 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.BotThread> { key ->
+                    if (homeState.authExpired) {
+                        ExpiredBotThreadScreen(onBack = ::pop, onReconnect = { push(AppDestination.Pairing) })
+                        return@entry
+                    }
                     val bot = snapshot?.bots?.firstOrNull { it.botId == key.botId }
                     LaunchedEffect(bot?.botId, bot?.activeRunId) {
                         bot?.let { botLiveViewModel.attach(it) }
