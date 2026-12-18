@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import {
@@ -193,25 +193,29 @@ export function WorkflowBuilder({
 
   const blockedByGuard = estopActive || bootHold;
 
-  const reload = useCallback(async () => {
+  const latestLoad = useRef(0);
+  const reload = async (targetBotId = botId) => {
+    const load = ++latestLoad.current;
     try {
       const [defs, runList] = await Promise.all([
-        listBotWorkflowDefinitions(botId),
-        listBotWorkflowRuns(botId),
+        listBotWorkflowDefinitions(targetBotId),
+        listBotWorkflowRuns(targetBotId),
       ]);
+      if (load !== latestLoad.current) return;
       const nextDefs = Array.isArray(defs) ? defs : [];
       const nextRuns = Array.isArray(runList) ? runList : [];
       setDefinitions(nextDefs);
       setRuns(nextRuns);
       onDefinitionsChanged?.(nextDefs);
     } catch {
-      setDefinitions([]);
+      if (load === latestLoad.current) setDefinitions([]);
     }
-  }, [botId, onDefinitionsChanged]);
+  };
+  const loadBot = useEffectEvent(reload);
 
   useEffect(() => {
-    void reload();
-  }, [reload]);
+    void loadBot(botId);
+  }, [botId]);
 
   const openCreator = () => {
     setEditingId(null);

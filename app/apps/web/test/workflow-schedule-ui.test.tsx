@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RoutineEditor } from "@/components/bots/routine-editor";
 import { WorkflowBuilder } from "@/components/bots/workflow-builder";
@@ -498,5 +498,68 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
     expect(screen.getByTestId("routine-dry-run-result-rt-2").textContent).toContain(
       "안전 테스트 실패",
     );
+  });
+
+  it("loads once per bot however often the parent renders, and drops the answer of an earlier bot", async () => {
+    const paths: string[] = [];
+    const pending = new Map<string, (response: Response) => void>();
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const { pathname } = new URL(String(input), "http://localhost");
+      paths.push(pathname);
+      if (pathname === "/api/bots/workflows") {
+        return Promise.resolve(Response.json({ workflows: [] }));
+      }
+      return new Promise((resolve) => {
+        pending.set(pathname, resolve);
+      });
+    });
+    const answer = (botId: string) =>
+      act(async () => {
+        pending.get(`/api/bots/${botId}/workflows`)?.(
+          Response.json({
+            workflows: [
+              {
+                workflowId: `wf-${botId}`,
+                name: `Flow ${botId}`,
+                description: "",
+                enabled: false,
+                version: 1,
+                trigger: { type: "manual" },
+                skillIds: [],
+                definition: { steps: [] },
+              },
+            ],
+          }),
+        );
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    const reports: string[] = [];
+    const ui = (botId: string) => (
+      <WorkflowBuilder
+        botId={botId}
+        onDefinitionsChanged={(workflows) =>
+          reports.push(workflows.map((workflow) => workflow.name).join())
+        }
+      />
+    );
+    const { rerender } = render(ui("bot-1"));
+    rerender(ui("bot-1"));
+    await answer("bot-1");
+    rerender(ui("bot-1"));
+    expect(paths.sort()).toEqual(["/api/bots/bot-1/workflows", "/api/bots/workflows"]);
+    expect(reports).toEqual(["Flow bot-1"]);
+
+    paths.length = 0;
+    rerender(ui("bot-2"));
+    rerender(ui("bot-3"));
+    await answer("bot-3");
+    await answer("bot-2");
+    expect(reports).toEqual(["Flow bot-1", "Flow bot-3"]);
+    expect(screen.getByText("Flow bot-3")).toBeTruthy();
+    expect(screen.queryByText("Flow bot-2")).toBeNull();
+    expect(paths.filter((path) => path !== "/api/bots/workflows")).toEqual([
+      "/api/bots/bot-2/workflows",
+      "/api/bots/bot-3/workflows",
+    ]);
   });
 });
