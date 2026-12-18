@@ -22,6 +22,7 @@ import type {
   PackInstallPreview,
 } from "@codeden/contracts/bots";
 import { serverOrigin } from "@/lib/api";
+import { explainDeviceRefusal } from "@/lib/view-only";
 import { toPackInstallPreview } from "./bots-api";
 
 export interface BotTemplateCategoryCount {
@@ -69,6 +70,8 @@ async function readJsonPayload<T>(res: Response): Promise<T> {
     | null;
   if (!res.ok) {
     const code = payload?.error?.code;
+    const refusal = explainDeviceRefusal(res, code, payload?.error?.message);
+    if (refusal) throw new Error(refusal);
     const message = payload?.error?.message ?? `HTTP ${res.status}`;
     throw new Error(code ? `${code}: ${message}` : message);
   }

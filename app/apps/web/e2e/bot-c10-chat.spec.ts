@@ -217,7 +217,13 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
       expect((await roToneResp).status()).toBe(403);
       await expect(roPage.getByTestId("bot-c10-tone-error")).toBeVisible();
       await expect(roPage.getByTestId("bot-c10-tone-saved")).toBeHidden();
+      await expect(roPage.getByTestId("bot-c10-tone-save-btn")).toBeDisabled();
+      await expect(roPage.getByTestId("bot-c10-role-input")).toBeDisabled();
+      await expect(roPage.getByTestId("bot-c10-persona-save-btn")).toBeDisabled();
 
+      await roPage.reload();
+      await expect(roPage.getByTestId("bot-thread-view")).toBeVisible({ timeout: 15_000 });
+      await roPage.getByTestId("toggle-inspector-btn").click();
       await roPage.getByTestId("bot-c10-role-input").fill("무권한 역할 변경 시도");
       const roPatchResp = roPage.waitForResponse(
         (res) => res.request().method() === "PATCH" && res.url().endsWith(`/api/bots/${botId}`),

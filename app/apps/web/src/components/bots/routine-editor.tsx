@@ -3,6 +3,7 @@ import { useMemo, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { localTimezone, nextRuns } from "@/lib/cron";
 import { useOptionalSnapshotData } from "@/lib/queries";
+import { useConnectionStore } from "@/stores/connection";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -245,6 +246,7 @@ export function RoutineEditor({
   };
 
   const blockedByGuard = estopActive || bootHold;
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
 
   const previewCron = computePreviewCron({
     scheduleMode,
@@ -717,7 +719,7 @@ export function RoutineEditor({
   );
 
   return (
-    <div className="flex flex-col gap-2.5 text-xs">
+    <fieldset disabled={viewOnly} className="flex min-w-0 flex-col gap-2.5 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-semibold text-muted-foreground">
           예약 스케줄 ({routines.length})
@@ -921,6 +923,6 @@ export function RoutineEditor({
           </div>
         );
       })}
-    </div>
+    </fieldset>
   );
 }

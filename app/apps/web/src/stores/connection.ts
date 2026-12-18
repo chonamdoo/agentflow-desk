@@ -29,6 +29,8 @@ interface ConnectionState {
   draftScope: DraftScope | null;
   checkingDrafts: boolean;
   accountScope: string | null;
+  viewOnly: boolean;
+  setViewOnly: () => void;
   setSocket: (socket: SocketState) => void;
   setAuth: (auth: AuthState) => void;
   setAccountScope: (accountScope: string | null) => void;
@@ -63,7 +65,13 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   draftScope: null,
   checkingDrafts: false,
   accountScope: null,
-  setSocket: (socket) => set({ socket }),
+  viewOnly: false,
+  setViewOnly: () => set({ viewOnly: true }),
+  setSocket: (socket) =>
+    set((state) => ({
+      socket,
+      viewOnly: state.viewOnly && !(socket === "open" && state.socket !== "open"),
+    })),
   setAuth: (auth) =>
     set((state) => ({
       auth,
@@ -136,5 +144,6 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       draftScope: null,
       checkingDrafts: false,
       accountScope: null,
+      viewOnly: false,
     }),
 }));

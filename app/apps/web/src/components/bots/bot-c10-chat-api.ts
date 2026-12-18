@@ -11,6 +11,7 @@ import {
   BotTonePutResponseSchema,
 } from "@codeden/contracts";
 import { serverOrigin } from "@/lib/api";
+import { explainDeviceRefusal } from "@/lib/view-only";
 
 export type { BotPersonaPatchBot, BotPersonaPatchRequest, BotToneFile, BotTonePutRequest };
 
@@ -30,7 +31,7 @@ const UNREACHABLE_ERROR = "Failed to reach AgentFlow server";
 
 async function readErrorMessage(res: Response, fallback: string): Promise<string> {
   const payload = (await res.json().catch(() => null)) as {
-    error?: string | { message?: string };
+    error?: string | { code?: string; message?: string };
     message?: string;
   } | null;
   if (typeof payload?.error === "string" && payload.error.trim().length > 0) {
@@ -42,7 +43,9 @@ async function readErrorMessage(res: Response, fallback: string): Promise<string
     typeof payload.error.message === "string" &&
     payload.error.message.trim().length > 0
   ) {
-    return payload.error.message;
+    return (
+      explainDeviceRefusal(res, payload.error.code, payload.error.message) ?? payload.error.message
+    );
   }
   if (typeof payload?.message === "string" && payload.message.trim().length > 0) {
     return payload.message;
