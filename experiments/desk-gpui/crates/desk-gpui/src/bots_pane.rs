@@ -2819,6 +2819,7 @@ pub struct BotsPane {
     auth_needed_providers: HashSet<String>,
     model_picker_open: bool,
     usage: crate::composer_usage::SessionUsageReading,
+    usage_conversation_id: Option<String>,
     pub(crate) context_toggle_bounds: crate::composer::ContextToggleBounds,
     context_panel_for: Option<String>,
     model_picker_tab_provider: Option<String>,
@@ -3021,6 +3022,7 @@ impl BotsPane {
             auth_needed_providers: HashSet::new(),
             model_picker_open: false,
             usage: Default::default(),
+            usage_conversation_id: None,
             context_toggle_bounds: Default::default(),
             context_panel_for: None,
             model_picker_tab_provider: None,
@@ -3096,6 +3098,7 @@ impl BotsPane {
             self.remote_destination = remote_destination;
             self.host_mode = host_mode;
             self.usage = Default::default();
+            self.usage_conversation_id = None;
             self.composer_tools_open = false;
             self.context_panel_for = None;
             self.connected = connected;
@@ -5238,6 +5241,22 @@ impl BotsPane {
         }
     }
 
+    pub(crate) fn usage_conversation_id(&self) -> Option<String> {
+        if !self.connected {
+            return None;
+        }
+        match self.resolved_composer_target() {
+            ResolvedBotsComposerTarget::Bot(bot) => Some(
+                self.active_conversation_id(&bot.bot_id)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("conv-{}", bot.bot_id)),
+            ),
+            _ => None,
+        }
+    }
+
     pub(crate) fn settled_reply_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
         match self.active_room_and_messages_ref() {
             Some((_, messages)) => Box::new(settled_room_reply_ids(messages)),
@@ -5245,24 +5264,41 @@ impl BotsPane {
         }
     }
 
-    pub(crate) fn apply_usage_result(
+    pub(crate) fn apply_usage_result_for_conversation(
         &mut self,
         id: &str,
+        conversation_id: Option<&str>,
         result: Option<desk_protocol::UsageSessionSummary>,
         cx: &mut Context<Self>,
     ) {
         if self.usage_id().as_deref() != Some(id) {
             return;
         }
+        let active_conv = self.usage_conversation_id();
+        if let Some(req_conv) = conversation_id
+            && active_conv.as_deref() != Some(req_conv)
+        {
+            return;
+        }
         let previous = self.usage.clone();
+        let previous_conv = self.usage_conversation_id.clone();
+        if self.usage_conversation_id != active_conv {
+            self.usage = Default::default();
+            self.usage_conversation_id = active_conv;
+        }
         self.usage.refresh(id, result);
-        if self.usage != previous {
+        if self.usage != previous || self.usage_conversation_id != previous_conv {
             cx.notify();
         }
     }
 
     pub(crate) fn usage_display(&self) -> Option<crate::thread_pane::SessionContextDisplayModel> {
         let id = self.usage_id()?;
+        if let Some(active_conv) = self.usage_conversation_id()
+            && self.usage_conversation_id.as_deref() != Some(active_conv.as_str())
+        {
+            return None;
+        }
         let summary = self.usage.get(&id)?;
         let usage = summary.context_usage.as_ref()?;
         Some(
@@ -5413,6 +5449,7 @@ impl BotsPane {
         if reset {
             self.page_viewer = None;
             self.usage = Default::default();
+            self.usage_conversation_id = None;
             self.context_panel_for = None;
             for bot in std::mem::take(&mut self.bots) {
                 self.prune_bot_caches(&bot.bot_id);
@@ -6657,6 +6694,7 @@ impl BotsPane {
         self.invalidate_reply_progress();
         self.composer_tools_open = false;
         self.usage = Default::default();
+        self.usage_conversation_id = None;
         self.context_panel_for = None;
         self.room_deliveries.retain(|_, delivery| {
             delivery.holds.clear();

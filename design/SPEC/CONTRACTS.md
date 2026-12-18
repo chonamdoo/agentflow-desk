@@ -2727,7 +2727,49 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
+## 48. 세션·봇 대화 압축 주체·기준·횟수 집계 계약 (`#1896`, C58)
+
+`GET /api/usage/sessions/:sessionId`가 반환하는 `contextUsage.compaction`은 실제 실행 경로의 압축 주체·적용 기준·집계 범위를 그대로 보고한다.
+
+### 48.1 주체(`owner`)와 출처(`source`)
+
+| 대상 | 실제 동작 | `owner` | `source` | `inheritedFrom` | `thresholdPercent` / `thresholdTokens` | `recentMessagesWindow` |
+|---|---|---|---|---|---|---|
+| 일반 세션(세션 임계값 지정) | 세션 지정 비율 도달 시 Desk 재시드 | `session` | `session_override` | `null` | 지정 `%` / 창 기준 계산 토큰 | `null` |
+| 일반 세션(세션 제공자 위임) | 제공자 자체 압축에 위임 | `provider` | `session_provider_delegation` | `null` | `null` / `null` | `null` |
+| 일반 세션(전역 설정 상속) | 전역 `compaction.autoCompactThresholdPercent` 적용 | `user` | `user_setting` | `"global"` | 전역 `%` / 창 기준 계산 토큰 | `null` |
+| 일반 세션(기본값) | 제공자 기본 위임(PM·오케스트레이터는 75%) | `provider` | `provider_default` | `"provider"` | 기본 `%` 또는 `null` | `null` |
+| 봇 대화(격리 재개 미지원 또는 `rewrite_and_execute`) | 최근 20개 메시지를 유지하고 이전 메시지를 Desk가 직접 요약 | `desk` | `desk_bot_window` | `null` | `null` / `null` (`wouldTrigger: null`) | `20` |
+| 봇 대화(격리 재개 지원, `single_pass`) | 최근 20개 유지 + 문맥 창 75% 도달 시 Desk가 재시드·요약 | `desk` | `desk_bot_threshold` | `null` | `75` / `window - window / 4` (기본 창 `200,000` 기준 `150,000`) | `20` |
+
+- 봇 대화(`bot:{botId}`)는 전역 `compaction.autoCompactThresholdPercent`(예: `50%`, `90%`)를 적용하지 않는다. 따라서 봇 응답은 전역 `user_setting`이나 `provider_default`로 내려앉지 않는다.
+- `desk_bot_window` 경로의 봇 대화는 최근 20개 메시지 창(`BOT_COMPACTION_RECENT_MESSAGES = 20`)을 유지하며, 토큰 사용량이 `149,999`이든 `150,000`이든 전역 사용자 임계값에 따라 동작이 바뀌지 않는다.
+- `desk_bot_threshold` 경로의 봇 대화는 `149,999` 토큰에서는 `wouldTrigger: false`이고 `150,000` 토큰(기본 200K 창 75%)에서 `wouldTrigger: true`다.
+
+### 48.2 횟수 분리와 중복 방지
+
+- `deskCompactCount`: Desk가 실제로 수행한 자동 요약·압축 횟수다. 봇 대화에서는 `prompt_checkpoint`의 `through_seq`가 실제로 전진한 저장(`excluded.through_seq > prompt_checkpoint.through_seq`)만 한 트랜잭션 안에서 1회로 집계한다. 기존 요약 캐시 재사용, `estop` 활성, Class B 비활성 경로는 횟수를 늘리지 않는다.
+- `providerCompactCount`: 제공자가 반환한 압축 신호(`compact_boundary` 등)의 횟수다. 봇 실행에서는 `(botId, conversationId, turnId)` 단위로 중복을 제거해 같은 턴의 재전송·중복 신호를 1회만 기록한다.
+- `autoCompactCount`는 `deskCompactCount + providerCompactCount`이며, `totalCompactCount`는 `autoCompactCount + manualCompactCount`다.
+- **과거 미기록 데이터 정직 표기(`countStatus`)**:
+  - `exact`: 범위 내 모든 요약·압축이 추적된 상태다(`0`은 실제 0회).
+  - `unknown`: 해당 대화에 `through_seq > 0`인 기존 `prompt_checkpoint`가 있으나 추적된 `deskCompactCount`와 `totalCompactCount`가 `0`인 상태다. 과거 횟수를 임의로 추산하거나 `0`을 확정값으로 꾸미지 않는다.
+  - `partial`: 과거 미기록 `prompt_checkpoint` 위에 추적 이후 새 요약·압축이 1회 이상 누적된 상태다.
+
+### 48.3 봇 대화별 집계 범위(`scope`, `conversationId`)
+
+- 직접 봇 대화의 압축 횟수는 `(botId, conversationId)`별로 저장한다. 같은 봇의 다른 대화(`conv-a`와 `conv-b`)는 횟수를 섞지 않는다.
+- 예약 루틴 실행(`BotChatOrigin::Routine`)에서 발생한 제공자 압축 신호는 직접 대화 저장 키와 분리된 루틴 키에 기록해 직접 대화 횟수로 번지지 않게 한다.
+- `GET /api/usage/sessions/bot:{botId}?conversationId={convId}`는 사용량 원장과 압축 횟수를 모두 해당 `(botId, convId)`로 한정하고 `scope: "conversation"`, `conversationId: convId`를 반환한다. 다른 봇이 소유한 `conversationId`는 `404 conversation_not_found`로 거절한다.
+- `conversationId`를 생략한 `GET /api/usage/sessions/bot:{botId}`는 기존 봇 총 사용량 집계를 유지하되, `contextUsage.compaction`은 해당 봇의 최근 비보관 대화(없으면 기본 `conv-{botId}`)에 범위 지정해 `scope: "conversation"`과 `conversationId`를 함께 반환한다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-18 · #1896 봇 대화 압축 주체·기준·대화별 횟수 계약
+
+§48에 일반 세션과 봇 대화(`bot:{botId}`)의 압축 주체(`desk`), 출처(`desk_bot_window`·`desk_bot_threshold`), 전역 임계값 미적용 표기(`thresholdPercent: null`, `inheritedFrom: null`), `through_seq` 전진 저장만 세는 Desk 요약 횟수와 `turnId` 중복 방지 제공자 압축 횟수 분리, 과거 미기록 상태(`countStatus`), 대화별·루틴별 격리 규칙을 추가한다. 소유자가 2026-12-18 추천안을 승인했다. 영향 범위는 af-protocol, af-desk-db, af-desk-server, app/packages/contracts, 웹·Mac GPUI·iOS·Android 사용량 표시다.
 
 ### 2026-12-18 · #1883 Kotlin LSP 메모리 예산과 서킷 브레이커 복구
 

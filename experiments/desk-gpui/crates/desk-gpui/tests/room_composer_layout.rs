@@ -336,8 +336,9 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                 pane.set_rooms(vec![room], cx);
                 pane.set_room_detail(detail, cx);
                 pane.select_room(Some("room-ux-p2".to_string()), cx);
-                pane.apply_usage_result(
+                pane.apply_usage_result_for_conversation(
                     "room:room-ux-p2",
+                    None,
                     Some(desk_protocol::UsageSessionSummary {
                         session_id: "room:room-ux-p2".to_string(),
                         context_usage: Some(Default::default()),
@@ -345,8 +346,9 @@ fn measure_room_composer_matrix(window: &mut Window, cx: &mut App, failures: &mu
                     }),
                     cx,
                 );
-                pane.apply_usage_result(
+                pane.apply_usage_result_for_conversation(
                     "bot:bot-long-kr",
+                    None,
                     Some(desk_protocol::UsageSessionSummary {
                         session_id: "bot:bot-long-kr".to_string(),
                         ..Default::default()

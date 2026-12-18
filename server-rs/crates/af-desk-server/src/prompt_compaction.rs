@@ -572,6 +572,22 @@ pub fn compact_bot_conversation_checkpoint_structured(
     db: &DeskDb,
     request: &BotCompactionRequest<'_>,
 ) -> Result<Option<PromptCheckpointRecord>, DbError> {
+    compact_bot_conversation_checkpoint_structured_with_meta(
+        db,
+        request,
+        "desk_bot_window",
+        None,
+        None,
+    )
+}
+
+pub fn compact_bot_conversation_checkpoint_structured_with_meta(
+    db: &DeskDb,
+    request: &BotCompactionRequest<'_>,
+    reason: &str,
+    threshold_tokens: Option<i64>,
+    context_tokens: Option<i64>,
+) -> Result<Option<PromptCheckpointRecord>, DbError> {
     let existing = db.get_prompt_checkpoint("conversation", request.conversation_id)?;
     if request.estop_active || crate::mcp_schema_compat::is_class_b_off() {
         return Ok(existing);
@@ -618,13 +634,18 @@ pub fn compact_bot_conversation_checkpoint_structured(
     );
     let redacted_summary = structured.render_bounded_redacted(CONVERSATION_SUMMARY_MAX_BYTES);
     let source_hash = sha256_hex(redacted_summary.as_str().as_bytes());
-    db.upsert_prompt_checkpoint(
-        "conversation",
+    let _ = db.upsert_bot_conversation_checkpoint_with_count(
         request.conversation_id,
         max_seq,
         &source_hash,
         1,
         &redacted_summary,
+        af_desk_db::history_paging::BotCheckpointCompactionMeta {
+            bot_id: request.bot_id,
+            reason,
+            threshold_tokens,
+            context_tokens,
+        },
     )?;
     db.get_prompt_checkpoint("conversation", request.conversation_id)
 }

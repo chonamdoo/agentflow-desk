@@ -741,3 +741,70 @@ it.each(["room:demo", "bot:demo"])(
     await expect(api.session(id)).resolves.toMatchObject({ sessionId: id });
   },
 );
+
+it("renders Desk bot window policy, split counts, and scopes query by conversationId (#1896)", async () => {
+  const botUsage = SessionUsage.parse({
+    sessionId: "bot:demo",
+    totals: {
+      inputTokens: 12_000,
+      outputTokens: 400,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      reasoningTokens: 0,
+      totalTokens: 12_400,
+      costUsd: 0.05,
+      resolvedCostUsd: 0.05,
+      costStatus: "estimated",
+      usageStatus: "observed",
+      estimatedCostUsd: 0.05,
+      unpricedTurns: 0,
+      turns: 12,
+      sessions: 1,
+      cacheHitRate: null,
+    },
+    turns: 12,
+    latestTurnContextTokens: 12_000,
+    contextUsage: {
+      model: "claude-sonnet-4-6",
+      usageStatus: "observed",
+      usedTokens: 12_000,
+      remainingTokens: 188_000,
+      contextWindowTokens: 200_000,
+      usedPercent: 6,
+      compaction: {
+        owner: "desk",
+        source: "desk_bot_window",
+        inheritedFrom: null,
+        thresholdPercent: null,
+        thresholdTokens: null,
+        wouldTrigger: null,
+        recentMessagesWindow: 20,
+        scope: "conversation",
+        conversationId: "conv-a",
+        autoCompactCount: 3,
+        manualCompactCount: 0,
+        totalCompactCount: 3,
+        deskCompactCount: 2,
+        providerCompactCount: 1,
+        countStatus: "exact",
+      },
+    },
+  });
+  const spy = vi.spyOn(mockUsageApi, "session").mockResolvedValue(botUsage);
+  renderWithClient(
+    <ComposerContext usageSessionId="bot:demo" conversationId="conv-a" refreshKey="m-12" />,
+  );
+  const meter = await screen.findByRole("button", { name: /Context .*6%/ });
+  expect(spy).toHaveBeenCalledWith("bot:demo", "conv-a");
+  fireEvent.click(meter);
+  expect((await screen.findByTestId("context-compaction-policy")).textContent).toBe(
+    "Last 20 messages · Global user threshold not applied",
+  );
+  expect(screen.getByTestId("context-compaction-source").textContent).toBe(
+    "Desk direct summary (last 20 messages)",
+  );
+  expect(screen.getByTestId("context-compaction-counts").textContent).toBe(
+    "Compactions · Desk 2 · Provider 1 · Total 3",
+  );
+  expect(screen.queryByTestId("session-compaction-controls")).toBeNull();
+});

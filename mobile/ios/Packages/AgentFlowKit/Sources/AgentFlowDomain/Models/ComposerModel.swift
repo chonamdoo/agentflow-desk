@@ -145,9 +145,15 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
     public let thresholdPercent: Int?
     public let thresholdTokens: Int?
     public let wouldTrigger: Bool?
+    public let recentMessagesWindow: Int?
+    public let scope: String?
+    public let conversationId: String?
     public let autoCompactCount: Int
     public let manualCompactCount: Int
     public let totalCompactCount: Int
+    public let deskCompactCount: Int
+    public let providerCompactCount: Int
+    public let countStatus: String?
 
     public init(
         owner: String = "provider",
@@ -156,9 +162,15 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         thresholdPercent: Int? = nil,
         thresholdTokens: Int? = nil,
         wouldTrigger: Bool? = nil,
+        recentMessagesWindow: Int? = nil,
+        scope: String? = nil,
+        conversationId: String? = nil,
         autoCompactCount: Int = 0,
         manualCompactCount: Int = 0,
-        totalCompactCount: Int = 0
+        totalCompactCount: Int = 0,
+        deskCompactCount: Int = 0,
+        providerCompactCount: Int = 0,
+        countStatus: String? = nil
     ) {
         self.owner = owner
         self.source = source
@@ -166,9 +178,15 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         self.thresholdPercent = thresholdPercent
         self.thresholdTokens = thresholdTokens
         self.wouldTrigger = wouldTrigger
+        self.recentMessagesWindow = recentMessagesWindow
+        self.scope = scope
+        self.conversationId = conversationId
         self.autoCompactCount = autoCompactCount
         self.manualCompactCount = manualCompactCount
         self.totalCompactCount = totalCompactCount
+        self.deskCompactCount = deskCompactCount
+        self.providerCompactCount = providerCompactCount
+        self.countStatus = countStatus
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -178,9 +196,15 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         case thresholdPercent
         case thresholdTokens
         case wouldTrigger
+        case recentMessagesWindow
+        case scope
+        case conversationId
         case autoCompactCount
         case manualCompactCount
         case totalCompactCount
+        case deskCompactCount
+        case providerCompactCount
+        case countStatus
     }
 
     public init(from decoder: Decoder) throws {
@@ -191,10 +215,16 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         self.thresholdPercent = try container.decodeIfPresent(Int.self, forKey: .thresholdPercent)
         self.thresholdTokens = try container.decodeIfPresent(Int.self, forKey: .thresholdTokens)
         self.wouldTrigger = try container.decodeIfPresent(Bool.self, forKey: .wouldTrigger)
+        self.recentMessagesWindow = try container.decodeIfPresent(Int.self, forKey: .recentMessagesWindow)
+        self.scope = try container.decodeIfPresent(String.self, forKey: .scope)
+        self.conversationId = try container.decodeIfPresent(String.self, forKey: .conversationId)
         self.autoCompactCount = try container.decodeIfPresent(Int.self, forKey: .autoCompactCount) ?? 0
         self.manualCompactCount = try container.decodeIfPresent(Int.self, forKey: .manualCompactCount) ?? 0
         self.totalCompactCount = try container.decodeIfPresent(Int.self, forKey: .totalCompactCount)
             ?? (self.autoCompactCount + self.manualCompactCount)
+        self.deskCompactCount = try container.decodeIfPresent(Int.self, forKey: .deskCompactCount) ?? 0
+        self.providerCompactCount = try container.decodeIfPresent(Int.self, forKey: .providerCompactCount) ?? 0
+        self.countStatus = try container.decodeIfPresent(String.self, forKey: .countStatus)
     }
 
     public var hasSessionOverride: Bool {
@@ -211,6 +241,10 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
             return "전역 설정 상속"
         case "provider_default":
             return "제공자 기본 위임"
+        case "desk_bot_window":
+            return "Desk 직접 요약 (최근 \(recentMessagesWindow ?? 20)개)"
+        case "desk_bot_threshold":
+            return "Desk 봇 문맥 임계값"
         default:
             return source
         }
@@ -220,8 +254,10 @@ public struct SessionCompactionPolicy: Codable, Equatable, Hashable, Sendable {
         switch owner.lowercased() {
         case "session":
             return "이 세션"
-        case "user", "global", "desk":
+        case "user", "global":
             return "전역 사용자 설정"
+        case "desk":
+            return "Desk 직접 관리"
         case "provider":
             return "제공자 기본 정책"
         default:

@@ -10887,6 +10887,7 @@ pub fn compaction_owner_label_ko(owner: &str) -> &'static str {
         "session" => "세션",
         "user" => "전역 사용자",
         "provider" => "프로바이더",
+        "desk" => "Desk",
         _ => "미상",
     }
 }
@@ -10897,6 +10898,8 @@ pub fn compaction_source_label_ko(source: &str) -> &'static str {
         "session_provider_delegation" => "세션 · 프로바이더 위임",
         "user_setting" => "전역 설정 상속",
         "provider_default" => "프로바이더 기본 위임",
+        "desk_bot_window" => "Desk 직접 요약 (최근 20개)",
+        "desk_bot_threshold" => "Desk 봇 문맥 임계값",
         _ => "알 수 없음",
     }
 }
@@ -10956,14 +10959,35 @@ pub fn build_session_context_display(
             };
             format!("설정 기준 · 자동 압축 {pct}%{tokens_part}{trigger_part}")
         }
+        None if compaction.source == "desk_bot_window" => format!(
+            "설정 기준 · 최근 {}개 유지 (전역 임계값 미적용)",
+            compaction.recent_messages_window.unwrap_or(20)
+        ),
         None => "설정 기준 · 프로바이더 기본 위임".to_string(),
     };
-    let counts_summary = format!(
-        "실제 압축 · 자동 {} · 수동 {} · 합계 {}",
-        compaction.auto_compact_count,
-        compaction.manual_compact_count,
-        compaction.total_compact_count
-    );
+    let counts_summary = if compaction.count_status.as_deref() == Some("unknown") {
+        "실제 압축 · 미확인 (과거 요약 미기록)".to_string()
+    } else if compaction.owner == "desk" {
+        let partial_part = if compaction.count_status.as_deref() == Some("partial") {
+            " · 이전 미기록"
+        } else {
+            ""
+        };
+        format!(
+            "실제 압축 · Desk {} · 프로바이더 {} · 합계 {}{}",
+            compaction.desk_compact_count,
+            compaction.provider_compact_count,
+            compaction.total_compact_count,
+            partial_part
+        )
+    } else {
+        format!(
+            "실제 압축 · 자동 {} · 수동 {} · 합계 {}",
+            compaction.auto_compact_count,
+            compaction.manual_compact_count,
+            compaction.total_compact_count
+        )
+    };
 
     SessionContextDisplayModel {
         model_label: usage
@@ -13047,6 +13071,7 @@ mod tests {
                 auto_compact_count: 0,
                 manual_compact_count: 0,
                 total_compact_count: 0,
+                ..Default::default()
             },
         };
         let d_unknown = build_session_context_display(&unknown);
@@ -13080,6 +13105,7 @@ mod tests {
                 auto_compact_count: 1,
                 manual_compact_count: 2,
                 total_compact_count: 3,
+                ..Default::default()
             },
         };
         let d_zero = build_session_context_display(&observed_zero);
@@ -13126,6 +13152,7 @@ mod tests {
                 auto_compact_count: 0,
                 manual_compact_count: 0,
                 total_compact_count: 0,
+                ..Default::default()
             },
         };
         let d_trig = build_session_context_display(&triggered);
@@ -13140,6 +13167,55 @@ mod tests {
             None,
             false
         ));
+
+        let desk_bot_window = SessionContextUsageSummary {
+            model: Some("claude-sonnet-4-6".to_string()),
+            usage_status: "observed".to_string(),
+            used_tokens: Some(12_000),
+            remaining_tokens: Some(188_000),
+            context_window_tokens: Some(200_000),
+            used_percent: Some(6.0),
+            compaction: SessionCompactionPolicySummary {
+                owner: "desk".to_string(),
+                source: "desk_bot_window".to_string(),
+                inherited_from: None,
+                threshold_percent: None,
+                threshold_tokens: None,
+                would_trigger: None,
+                recent_messages_window: Some(20),
+                scope: Some("conversation".to_string()),
+                conversation_id: Some("conv-bot-1".to_string()),
+                auto_compact_count: 3,
+                manual_compact_count: 0,
+                total_compact_count: 3,
+                desk_compact_count: 2,
+                provider_compact_count: 1,
+                count_status: Some("exact".to_string()),
+            },
+        };
+        let d_bot = build_session_context_display(&desk_bot_window);
+        assert_eq!(d_bot.owner_label, "Desk");
+        assert_eq!(d_bot.source_label, "Desk 직접 요약 (최근 20개)");
+        assert_eq!(
+            d_bot.policy_summary,
+            "설정 기준 · 최근 20개 유지 (전역 임계값 미적용)"
+        );
+        assert_eq!(
+            d_bot.counts_summary,
+            "실제 압축 · Desk 2 · 프로바이더 1 · 합계 3"
+        );
+
+        let mut desk_bot_unknown = desk_bot_window.clone();
+        desk_bot_unknown.compaction.auto_compact_count = 0;
+        desk_bot_unknown.compaction.total_compact_count = 0;
+        desk_bot_unknown.compaction.desk_compact_count = 0;
+        desk_bot_unknown.compaction.provider_compact_count = 0;
+        desk_bot_unknown.compaction.count_status = Some("unknown".to_string());
+        let d_bot_unknown = build_session_context_display(&desk_bot_unknown);
+        assert_eq!(
+            d_bot_unknown.counts_summary,
+            "실제 압축 · 미확인 (과거 요약 미기록)"
+        );
     }
 
     #[test]
