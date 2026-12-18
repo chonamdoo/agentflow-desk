@@ -84,8 +84,222 @@ class GenUiRawFrameTest {
         assertEquals("x", content(reduce(open, delta(patch, "GENUI"))).getValue("title").jsonPrimitive.content)
     }
 
+    private fun activity(state: AgUiStreamState): AgUiActivity = state.activities.getValue("genui:saved")
+
+    private fun assertClosed(expectedId: String?, state: AgUiStreamState) {
+        assertTrue(A2UiRawJson.isRejected(content(state)))
+        assertEquals(AgUiRejection(expectedId), activity(state).rejection)
+    }
+
+    @Test
+    fun escapedActivityTypeIsCheckedLikeThePlainOne() {
+        for (type in listOf("genu\\u0069", "\\u0047ENUI")) {
+            assertClosed("gen_1", reduce(open, snapshot("""{"blockId":"gen_1","note":01}""", type)))
+            assertClosed("gen_1", reduce(open, snapshot("""{"blockId":"gen_1","note":1,"note":2}""", type)))
+            assertEquals(null, activity(reduce(snapshot("""{"blockId":"gen_1"}""", type))).rejection)
+
+            val unprefixed = snapshot("""{"blockId":"gen_1","note":1e400}""", type).replace("genui:saved", "m1")
+            assertEquals(AgUiRejection(null), reduce(unprefixed).activities.getValue("m1").rejection)
+        }
+    }
+
+    @Test
+    fun onlyAsciiLettersAreFoldedInTheActivityType() {
+        for (type in listOf("genu\u0131", "genu\\u0131", "GENU\u0130", "genui ", "genu")) {
+            assertFalse(A2UiRawJson.isGenUiActivity(type))
+            assertEquals(content(reduce(open)), content(reduce(open, snapshot("""{"a":1}""", type))))
+        }
+        assertTrue(A2UiRawJson.isGenUiActivity("GeNuI"))
+    }
+
+    @Test
+    fun submittedIdentityIsNeverRemovedOrReplaced() {
+        val patches = listOf(
+            """[{"op":"remove","path":"/blockId"}]""",
+            """[{"op":"replace","path":"/blockId","value":"saved"}]""",
+            """[{"op":"replace","path":"/blockId","value":null}]""",
+            """[{"op":"replace","path":"/blockId","value":17}]""",
+            """[{"op":"replace","path":"","value":{"kind":"choice_list","options":[{"id":"a"}]}}]""",
+        )
+        for (patch in patches) assertClosed("gen_1", reduce(open, delta(patch)))
+
+        val partial = snapshot("""{"blockId":"saved"}""").replace("\"timestamp\"", "\"replace\":false,\"timestamp\"")
+        assertClosed("gen_1", reduce(open, partial))
+        assertClosed("gen_1", reduce(open, snapshot("""{"kind":"choice_list"}""")))
+
+        val implicit = snapshot("""{"kind":"choice_list"}""")
+        assertClosed("saved", reduce(implicit, delta("""[{"op":"add","path":"/blockId","value":"gen_2"}]""")))
+        assertEquals(null, activity(reduce(implicit, delta("""[{"op":"add","path":"/blockId","value":"saved"}]"""))).rejection)
+    }
+
+    @Test
+    fun rejectionOnlyEndsWithAValidFullSnapshotOfTheSameBlock() {
+        val broken = snapshot("""{"blockId":"gen_1","note":01}""")
+        val body = """{"blockId":"gen_1","kind":"choice_list","options":[{"id":"a"}]}"""
+        val partial = snapshot(body).replace("\"timestamp\"", "\"replace\":false,\"timestamp\"")
+        val attempts = listOf(
+            delta("""[{"op":"remove","path":"/a2uiRejected"}]"""),
+            delta("""[{"op":"remove","path":"/a2uiRejected"},{"op":"add","path":"/kind","value":"choice_list"}]"""),
+            delta("""[{"op":"replace","path":"","value":$body}]"""),
+            partial,
+            snapshot("""{"blockId":"gen_2","kind":"choice_list"}"""),
+            snapshot("""{"kind":"choice_list"}"""),
+            snapshot("""{"blockId":"gen_1","botId":17}"""),
+        )
+        for (attempt in attempts) assertClosed("gen_1", reduce(open, broken, attempt))
+
+        val afterAll = reduce(open, broken, *attempts.toTypedArray())
+        assertClosed("gen_1", afterAll)
+        assertEquals(null, activity(AgUiStateReducer.reduce(afterAll, AgUiEventParser.parse(open))).rejection)
+    }
+
+    @Test
+    fun deltaWithoutASnapshotNeverCreatesACard() {
+        val state = reduce(delta("""[{"op":"replace","path":"","value":{"blockId":"gen_1","kind":"choice_list"}}]"""))
+        assertTrue(state.activities.isEmpty())
+    }
+
+    @Test
+    fun numbersMustBeFiniteInSnapshotsAndPatches() {
+        for (number in listOf("1e400", "-1e400", "1" + "0".repeat(400))) {
+            assertClosed("gen_1", reduce(open, snapshot("""{"blockId":"gen_1","meta":{"n":[$number]}}""")))
+            assertClosed("gen_1", reduce(open, delta("""[{"op":"add","path":"/meta","value":$number}]""")))
+        }
+        assertEquals(null, activity(reduce(snapshot("""{"blockId":"gen_1","n":[0e400,1e308]}"""))).rejection)
+    }
+
+    @Test
+    fun limitsAreCountedFromTheContentRoot() {
+        fun nested(depth: Int) = "[".repeat(depth) + "]".repeat(depth)
+        fun wide(count: Int) = "[" + List(count) { "1" }.joinToString(",") + "]"
+        val depth = A2UiRawJson.MAX_DEPTH
+        assertEquals(null, activity(reduce(snapshot("""{"meta":${nested(depth)}}"""))).rejection)
+        assertClosed(null, reduce(snapshot("""{"meta":${nested(depth + 1)}}""")))
+
+        val add = """[{"op":"add","path":"/meta","value":"""
+        assertEquals(null, activity(reduce(open, delta("$add${nested(depth)}}]"))).rejection)
+        assertClosed("gen_1", reduce(open, delta("$add${nested(depth + 1)}}]")))
+
+        val nodes = A2UiRawJson.MAX_NODES
+        assertEquals(null, activity(reduce(snapshot("""{"meta":${wide(nodes - 2)}}"""))).rejection)
+        assertClosed(null, reduce(snapshot("""{"meta":${wide(nodes - 1)}}""")))
+        assertClosed("gen_1", reduce(open, delta("$add${wide(nodes - 5)}}]")))
+    }
+
+    @Test
+    fun unsafeIdentifiersNeverReplaceAnOpenCard() {
+        val longest = "a".repeat(A2UiRawJson.IDENTIFIER_BYTES)
+        assertEquals(null, activity(reduce(snapshot("""{"blockId":"$longest"}"""))).rejection)
+        for (id in listOf("\"${longest}a\"", "\"bot-\\u212a\"", "\" \"", "null", "17", "{}")) {
+            assertClosed("gen_1", reduce(open, snapshot("""{"blockId":$id,"kind":"choice_list"}""")))
+        }
+        val foreign = open.replace("genui:saved", "genui:bot-\\u212a")
+        val state = reduce(open, foreign)
+        assertEquals(null, activity(state).rejection)
+        assertEquals(AgUiRejection(null), state.activities.getValue("genui:bot-\u212a").rejection)
+        assertFalse("blockId" in state.activities.getValue("genui:bot-\u212a").content)
+
+        val numeric = open.replace("\"genui:saved\"", "17")
+        assertThrows(AgUiParseException::class.java) { AgUiEventParser.parse(numeric) }
+    }
+
+    private fun assertNotDispatched(frame: String) {
+        assertThrows(frame.take(200), AgUiParseException::class.java) { AgUiEventParser.parse(frame) }
+    }
+
+    @Test
+    fun repeatedTypesCannotHideAGenUiFrame() {
+        val body = """"messageId":"genui:saved","content":{"blockId":"gen_1","kind":"form"},"patch":[],"timestamp":2"""
+        val headers = listOf(
+            """"type":"CUSTOM","type":"ACTIVITY_SNAPSHOT","activityType":"genui"""",
+            """"type":"CUSTOM","ty\u0070e":"ACTIVITY\u005fDELTA","activityType":"genu\u0069"""",
+            """"type":"ACTIVITY_SNAPSHOT","type":"CUSTOM","activityType":"genui"""",
+            """"type":"ACTIVITY_SNAPSHOT","activityType":"genui","activityType":"PROGRESS"""",
+            """"type":"ACTIVITY_SNAPSHOT","activityType":"PROGRESS","activity\u0054ype":"GENUI"""",
+            """"type":"ACTIVITY_SNAPSHOT","activityType":genui""",
+            """"type":ACTIVITY_SNAPSHOT,"activityType":"genui"""",
+        )
+        for (header in headers) {
+            assertClosed("gen_1", reduce(open, "{$header,$body}"))
+            assertClosed("gen_1", reduce(open, "{$body,$header}"))
+        }
+    }
+
+    @Test
+    fun untypedFrameOfAGenUiMessageClosesItsCard() {
+        val typed = "\"activityType\":\"genui\","
+        for (frame in listOf(snapshot("""{"blockId":"gen_1"}"""), delta("[]"))) {
+            for (type in listOf("", "\"activityType\":null,", "\"activityType\":\"\",", "\"activityType\":17,", "\"activityType\":{},")) {
+                val untyped = frame.replace(typed, type)
+                assertClosed("gen_1", reduce(open, untyped))
+                assertClosed("gen_1", reduce(open, untyped.replace("genui:saved", "\\u0067enui:saved")))
+            }
+        }
+        assertNotDispatched(snapshot("{}").replace(typed, "").replace("genui:saved", "m1"))
+    }
+
+    @Test
+    fun ambiguousMessageIdIsNeverDispatched() {
+        val id = "\"messageId\":\"genui:saved\""
+        val second = listOf(id, "\"messageId\":\"genui:other\"", "\"message\\u0049d\":\"genui:saved\"", "\"messageId\":17")
+        for (extra in second) {
+            assertNotDispatched(open.replace(id, "$id,$extra"))
+            assertNotDispatched(open.replace(id, "$extra,$id"))
+            assertNotDispatched(open.replace(id, "$id,$extra").replace("\"activityType\":\"genui\",", ""))
+        }
+        for (value in listOf("17", "null", "\"\"", "{}", "\"genui:\\ud83d\"")) {
+            assertNotDispatched(open.replace(id, "\"messageId\":$value"))
+        }
+    }
+
+    @Test
+    fun identityAfterAMismatchedContainerIsNotTrusted() {
+        val type = """"type":"ACTIVITY_SNAPSHOT","activityType":"genui""""
+        val id = """"messageId":"genui:saved""""
+        for (broken in listOf("""{"a":[}]""", """{"a":1]""", "[{]}", "[}")) {
+            assertNotDispatched("""{$type,"content":$broken,$id,"timestamp":2}""")
+            assertNotDispatched("""{"content":$broken,$type,$id,"timestamp":2}""")
+            assertClosed("gen_1", reduce(open, """{$type,$id,"content":$broken,"timestamp":2}"""))
+        }
+    }
+
+    @Test
+    fun unknownEnvelopeFieldsAreValidatedAndBounded() {
+        fun extended(extra: String) = open.dropLast(1) + ",$extra}"
+        fun nested(depth: Int) = "[".repeat(depth) + "]".repeat(depth)
+        fun wide(count: Int) = "[" + List(count) { "1" }.joinToString(",") + "]"
+        val half = wide(A2UiRawJson.MAX_NODES / 2)
+        val rejected = listOf(
+            "\"meta\":1,\"meta\":1",
+            "\"meta\":1,\"met\\u0061\":1",
+            """"meta":{"x":[{"y":1,"y":2}]}""",
+            """"meta":01""",
+            "\"meta\":${nested(A2UiRawJson.MAX_DEPTH + 2)}",
+            "\"meta\":${nested(100_000)}",
+            "\"meta\":${wide(A2UiRawJson.MAX_NODES)}",
+            "\"meta\":$half,\"more\":$half,\"last\":${wide(100)}",
+        )
+        for (extra in rejected) assertClosed("gen_1", reduce(open, extended(extra)))
+        for (extra in listOf("\"meta\":{\"x\":[{\"y\":1},{\"y\":2}]}", "\"meta\":${nested(A2UiRawJson.MAX_DEPTH)}")) {
+            assertEquals(null, activity(reduce(open, extended(extra))).rejection)
+        }
+    }
+
+    @Test
+    fun customPayloadsMentioningGenUiStayOrdinary() {
+        val frame = """{"type":"CUSTOM","name":"note","messageId":"genui:saved","activityType":"genui","value":{"type":"ACTIVITY_SNAPSHOT","a":1,"a":2},"timestamp":3}"""
+        assertTrue(AgUiEventParser.parse(frame) is AgUiEvent.Custom)
+        assertEquals(content(reduce(open)), content(reduce(open, frame)))
+        val nested = snapshot("""{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","a":1,"a":2}""", "PROGRESS")
+        assertEquals("PROGRESS", activity(reduce(nested)).activityType)
+    }
+
     @Test
     fun ordinaryEventsKeepTheirExistingTolerance() {
+        val deep = "[".repeat(40) + "]".repeat(40)
+        val loose = reduce(snapshot("""{"n":1e400,"meta":$deep,"blockId":17}""", "PROGRESS"))
+        assertEquals(setOf("n", "meta", "blockId"), content(loose).keys)
+        assertEquals(null, activity(loose).rejection)
         val state = reduce(snapshot("""{"a":1,"a":2}""", "PROGRESS"))
         assertEquals("2", content(state).getValue("a").jsonPrimitive.content)
         assertNotNull(AgUiEventParser.parse("""{"type":"CUSTOM","name":"x","name":"y","value":{"a":01},"timestamp":1}"""))

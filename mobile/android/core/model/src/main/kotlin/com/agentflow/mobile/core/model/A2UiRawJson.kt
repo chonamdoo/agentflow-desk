@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.model
 
+import java.util.BitSet
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -8,32 +9,80 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 object A2UiRawJson {
-    const val MAX_DEPTH = 24
+    const val MAX_DEPTH = 18
     const val MAX_NODES = 65_536
+    const val IDENTIFIER_BYTES = 128
+    const val SESSION_ENTRY_DEPTH = -1
+    private const val PATCH_DEPTH = -2
+    private const val ENVELOPE_NODES = 64
     private const val MAX_KEPT_CHARS = 512
     private const val REJECTED_KEY = "a2uiRejected"
     private const val ELEMENT = "*"
+    private const val ACTIVITY_TYPE = "genui"
+    private const val MESSAGE_ID_PREFIX = "genui:"
 
     private val storedBlockPath = listOf("blocks", ELEMENT)
     private val sessionBlockPath = listOf("items", ELEMENT, "item", "genuiBlocks", ELEMENT)
     private val identityKeys = setOf("blockId", "botId", "conversationId")
     private val blockKeys = identityKeys + "fenceIndex"
     private val frameKeys = setOf("type", "messageId", "activityType", "timestamp")
+    private val activityEvents = setOf("ACTIVITY_SNAPSHOT", "ACTIVITY_DELTA")
+    private val unreadable = Field("", isString = false)
+
+    class GenUiFrame(val messageId: String?, val activityType: String, val timestamp: Long?)
+
+    private class Field(val text: String, val isString: Boolean)
 
     private class Malformed : RuntimeException(null, null, false, false)
 
     private class BlockRange(val start: Int, val end: Int, var valid: Boolean)
 
-    fun accepts(raw: String): Boolean =
+    fun isGenUiActivity(activityType: String): Boolean =
+        activityType.length == ACTIVITY_TYPE.length && activityType.indices.all { index ->
+            val char = activityType[index]
+            (if (char in 'A'..'Z') char + ('a' - 'A') else char) == ACTIVITY_TYPE[index]
+        }
+
+    fun fitsIdentifier(raw: String): Boolean =
+        raw.length <= IDENTIFIER_BYTES && raw.encodeToByteArray().size <= IDENTIFIER_BYTES
+
+    fun exactId(raw: String): String? {
+        if (!fitsIdentifier(raw)) return null
+        val text = raw.trim(' ')
+        val isExact = text.isNotEmpty() && isAlphanumeric(text[0]) && text.all { isAlphanumeric(it) || it in "._:/-" }
+        return text.takeIf { isExact }
+    }
+
+    fun submissionId(messageId: String, content: JsonObject): String? {
+        val messageBlockId = exactId(messageId.removePrefix(MESSAGE_ID_PREFIX)) ?: return null
+        val declared = content["blockId"] ?: return messageBlockId
+        return (declared as? JsonPrimitive)?.takeIf { it.isString }?.let { exactId(it.content) }
+    }
+
+    fun hasValidBotId(content: JsonObject): Boolean {
+        val botId = content["botId"] ?: return true
+        if (botId !is JsonPrimitive || !botId.isString) return false
+        return botId.content.isBlank() || exactId(botId.content) != null
+    }
+
+    fun acceptsBlock(content: JsonObject): Boolean = !isRejected(content) && accepts(content) && hasValidBotId(content)
+
+    fun accepts(raw: String): Boolean = passes { Scanner(raw).document() }
+
+    fun acceptsFrame(raw: String): Boolean = passes { Scanner(raw).frame() }
+
+    private inline fun passes(scan: () -> Unit): Boolean =
         try {
-            Scanner(raw).document()
+            scan()
             true
         } catch (malformed: Malformed) {
             false
         }
 
-    fun accepts(value: JsonElement): Boolean {
-        val pending = ArrayDeque(listOf(value to 0))
+    private fun isAlphanumeric(char: Char): Boolean = char in 'a'..'z' || char in 'A'..'Z' || char in '0'..'9'
+
+    fun accepts(value: JsonElement, rootDepth: Int = 0): Boolean {
+        val pending = ArrayDeque(listOf(value to rootDepth))
         var nodes = 1
         while (pending.isNotEmpty()) {
             val (element, depth) = pending.removeLast()
@@ -62,9 +111,9 @@ object A2UiRawJson {
         return true
     }
 
-    fun guardStoredBlocks(raw: String): String = guard(raw, storedBlockPath)
+    fun guardStoredBlocks(raw: String): String = guard(raw, storedBlockPath, rootDepth = 0)
 
-    fun guardSessionBlocks(raw: String): String = guard(raw, sessionBlockPath)
+    fun guardSessionBlocks(raw: String): String = guard(raw, sessionBlockPath, SESSION_ENTRY_DEPTH)
 
     fun isRejected(content: JsonObject): Boolean = REJECTED_KEY in content
 
@@ -77,11 +126,26 @@ object A2UiRawJson {
         return JsonObject(kept)
     }
 
-    fun frameHeader(raw: String): JsonObject = JsonObject(Scanner(raw).salvage(frameKeys))
+    fun genUiFrame(raw: String): GenUiFrame? {
+        val fields = Scanner(raw).fields(frameKeys)
+        if (fields.getValue("type").none { it.text in activityEvents }) return null
+        val activityTypes = fields.getValue("activityType")
+        val messageIds = fields.getValue("messageId")
+        val declared = activityTypes.firstOrNull { isGenUiActivity(it.text) }
+        val isUntyped = activityTypes.none() || activityTypes.any { !it.isString || it.text.isEmpty() }
+        val isGenUi = declared != null || (isUntyped && messageIds.any { it.text.startsWith(MESSAGE_ID_PREFIX) })
+        if (!isGenUi) return null
+        return GenUiFrame(
+            messageId = messageIds.singleOrNull()
+                ?.takeIf { it.isString && it.text.isNotEmpty() && hasPairedSurrogates(it.text) }?.text,
+            activityType = declared?.text ?: ACTIVITY_TYPE,
+            timestamp = fields.getValue("timestamp").singleOrNull()?.text?.toLongOrNull(),
+        )
+    }
 
-    private fun guard(raw: String, path: List<String>): String {
+    private fun guard(raw: String, path: List<String>, rootDepth: Int): String {
         val blocks = try {
-            Scanner(raw).blocks(path)
+            Scanner(raw).blocks(path, rootDepth)
         } catch (malformed: Malformed) {
             throw SerializationException("Malformed stored block response")
         }
@@ -119,6 +183,7 @@ object A2UiRawJson {
 
     private class Scanner(private val text: String, private var pos: Int = 0) {
         private var nodes = 0
+        private var blockDepth = 0
         private val found = mutableListOf<BlockRange>()
 
         fun document() {
@@ -128,12 +193,28 @@ object A2UiRawJson {
             if (pos != text.length) fail()
         }
 
+        fun frame() {
+            val seen = HashSet<String>()
+            var total = 0
+            space()
+            members(strict = true) { key ->
+                if (!seen.add(key)) fail()
+                nodes = 0
+                value(if (key == "patch") PATCH_DEPTH else 0)
+                total += nodes
+                if (total > MAX_NODES + ENVELOPE_NODES) fail()
+            }
+            space()
+            if (pos != text.length) fail()
+        }
+
         fun numberOnly() {
             number()
             if (pos != text.length) fail()
         }
 
-        fun blocks(path: List<String>): List<BlockRange> {
+        fun blocks(path: List<String>, rootDepth: Int): List<BlockRange> {
+            blockDepth = rootDepth
             space()
             walk(path, 0)
             return found
@@ -153,9 +234,43 @@ object A2UiRawJson {
                     }
                 }
             } catch (malformed: Malformed) {
-                return kept
+                return emptyMap()
             }
             return kept
+        }
+
+        fun fields(keys: Set<String>): Map<String, List<Field>> {
+            val read = keys.associateWith { mutableListOf<Field>() }
+            try {
+                space()
+                members(strict = false) { key ->
+                    val values = read[key]
+                    if (values == null) {
+                        skipValue()
+                    } else {
+                        values.add(unreadable)
+                        values[values.lastIndex] = field()
+                    }
+                }
+            } catch (malformed: Malformed) {
+                return read
+            }
+            return read
+        }
+
+        private fun field(): Field {
+            val start = pos
+            val first = peek()
+            skipValue()
+            return when (first) {
+                '{', '[' -> unreadable
+                '"' -> try {
+                    Field(Scanner(text, start).string(strict = false, keep = true), isString = true)
+                } catch (malformed: Malformed) {
+                    unreadable
+                }
+                else -> Field(text.substring(start, pos), isString = false)
+            }
         }
 
         private fun fail(): Nothing = throw Malformed()
@@ -245,6 +360,7 @@ object A2UiRawJson {
         }
 
         private fun number() {
+            val start = pos
             take('-')
             if (!take('0')) digits()
             if (take('.')) digits()
@@ -252,6 +368,7 @@ object A2UiRawJson {
                 if (!take('+')) take('-')
                 digits()
             }
+            if (!text.substring(start, pos).toDouble().isFinite()) fail()
         }
 
         private fun digits() {
@@ -336,7 +453,7 @@ object A2UiRawJson {
             nodes = 0
             val valid = try {
                 if (peek() != '{') fail()
-                value(0)
+                value(blockDepth)
                 true
             } catch (malformed: Malformed) {
                 pos = start
@@ -355,16 +472,19 @@ object A2UiRawJson {
         }
 
         private fun skipContainer() {
+            val objects = BitSet()
             var open = 0
             while (true) {
-                when (peek()) {
+                when (val char = peek()) {
                     '"' -> skipString()
                     '{', '[' -> {
+                        objects.set(open, char == '{')
                         open += 1
                         pos += 1
                     }
                     '}', ']' -> {
                         open -= 1
+                        if (objects.get(open) != (char == '}')) fail()
                         pos += 1
                         if (open == 0) return
                     }

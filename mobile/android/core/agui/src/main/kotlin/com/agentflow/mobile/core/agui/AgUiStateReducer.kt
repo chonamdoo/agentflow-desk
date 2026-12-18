@@ -14,7 +14,6 @@ import kotlinx.collections.immutable.toImmutableMap
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 
 enum class AgUiConnectionStatus {
     IDLE,
@@ -45,11 +44,15 @@ data class AgUiToolCall(
 )
 
 @Immutable
+data class AgUiRejection(val lastValidBlockId: String?)
+
+@Immutable
 data class AgUiActivity(
     val messageId: String,
     val activityType: String,
     val content: JsonObject,
     val updatedAt: Long,
+    val rejection: AgUiRejection? = null,
 )
 
 @Immutable
@@ -348,13 +351,12 @@ object AgUiStateReducer {
                 if (crossesGenUiBoundary(existing, event.activityType)) {
                     return state.copy(lastEventTimestamp = event.timestamp)
                 }
-                val updatedActivities = LinkedHashMap(state.activities)
-                val merged = if (event.replace || existing == null) {
-                    event.content
-                } else {
-                    JsonObject(existing.content + event.content)
+                val isFull = event.replace || existing == null
+                val nextContent = if (isFull) event.content else JsonObject(existing?.content.orEmpty() + event.content)
+                if (A2UiRawJson.isGenUiActivity(event.activityType)) {
+                    return reduceGenUiActivity(state, event.messageId, event.activityType, event.timestamp, isFull) { nextContent }
                 }
-                val nextContent = guardedContent(existing, event.activityType, merged)
+                val updatedActivities = LinkedHashMap(state.activities)
                 updatedActivities[event.messageId] = AgUiActivity(
                     messageId = event.messageId,
                     activityType = event.activityType,
@@ -375,20 +377,18 @@ object AgUiStateReducer {
                     return state.copy(lastEventTimestamp = event.timestamp)
                 }
                 val baseContent = existing?.content ?: JsonObject(emptyMap())
+                if (A2UiRawJson.isGenUiActivity(event.activityType)) {
+                    return reduceGenUiActivity(state, event.messageId, event.activityType, event.timestamp, isFull = false) {
+                        JsonPatchApplier.apply(baseContent, event.patch)
+                    }
+                }
                 val patched = runCatching {
-                    guardedContent(existing, event.activityType, JsonPatchApplier.apply(baseContent, event.patch))
+                    JsonPatchApplier.apply(baseContent, event.patch)
                 }.getOrElse { error ->
-                    val failed = state.copy(
+                    return state.copy(
                         lastError = error.message ?: "ACTIVITY_DELTA patch failed",
                         lastEventTimestamp = event.timestamp,
                     )
-                    if (existing == null || !AgUiEventParser.isGenUiActivity(event.activityType)) return failed
-                    val closed = LinkedHashMap(state.activities)
-                    closed[event.messageId] = existing.copy(
-                        content = A2UiRawJson.rejectedContent(existing.content),
-                        updatedAt = event.timestamp,
-                    )
-                    return failed.copy(activities = closed.toImmutableMap())
                 }
                 val updatedActivities = LinkedHashMap(state.activities)
                 updatedActivities[event.messageId] = AgUiActivity(
@@ -579,15 +579,40 @@ object AgUiStateReducer {
 
     private fun crossesGenUiBoundary(existing: AgUiActivity?, activityType: String): Boolean =
         existing != null &&
-            AgUiEventParser.isGenUiActivity(existing.activityType) != AgUiEventParser.isGenUiActivity(activityType)
+            A2UiRawJson.isGenUiActivity(existing.activityType) != A2UiRawJson.isGenUiActivity(activityType)
 
-    private fun guardedContent(existing: AgUiActivity?, activityType: String, content: JsonObject): JsonObject {
-        if (!AgUiEventParser.isGenUiActivity(activityType)) return content
-        val previousId = (existing?.content?.get("blockId") as? JsonPrimitive)?.takeIf { it.isString }
-        val nextId = content["blockId"]
-        val keepsIdentity = previousId == null || nextId == null || previousId == nextId
-        if (keepsIdentity && !A2UiRawJson.isRejected(content) && A2UiRawJson.accepts(content)) return content
-        return A2UiRawJson.rejectedContent(existing?.content ?: content)
+    private fun reduceGenUiActivity(
+        state: AgUiStreamState,
+        messageId: String,
+        activityType: String,
+        timestamp: Long,
+        isFull: Boolean,
+        nextContent: () -> JsonObject,
+    ): AgUiStreamState {
+        val existing = state.activities[messageId]
+        if (!isFull && (existing == null || existing.rejection != null)) {
+            return state.copy(lastEventTimestamp = timestamp)
+        }
+        val boundId = when {
+            existing == null -> null
+            existing.rejection != null -> existing.rejection.lastValidBlockId
+            else -> A2UiRawJson.submissionId(messageId, existing.content)
+        }
+        val result = runCatching(nextContent)
+        val next = result.getOrNull()
+        val nextId = next?.takeIf(A2UiRawJson::acceptsBlock)?.let { A2UiRawJson.submissionId(messageId, it) }
+        val activity = if (next != null && nextId != null && (boundId == null || boundId == nextId)) {
+            AgUiActivity(messageId, activityType, next, timestamp)
+        } else {
+            val kept = existing?.content ?: next?.let { JsonObject(it - "blockId") }
+            AgUiActivity(messageId, activityType, A2UiRawJson.rejectedContent(kept), timestamp, AgUiRejection(boundId))
+        }
+        val error = result.exceptionOrNull()
+        return state.copy(
+            activities = (state.activities + (messageId to activity)).toImmutableMap(),
+            lastError = if (error == null) state.lastError else error.message ?: "ACTIVITY_DELTA patch failed",
+            lastEventTimestamp = timestamp,
+        )
     }
 
     private fun reduceBrowserActivity(

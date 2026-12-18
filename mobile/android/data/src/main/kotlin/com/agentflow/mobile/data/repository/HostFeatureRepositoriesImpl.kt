@@ -41,7 +41,6 @@ import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import java.security.MessageDigest
 import java.util.UUID
@@ -71,8 +70,8 @@ class GenUiRepositoryImpl @Inject constructor(
             }
             val blocks = response.body()?.blocks.orEmpty().filter { block ->
                 val rawBotId = block["botId"]
-                val blockBotId = (rawBotId as? JsonPrimitive)?.contentOrNull?.trim()
-                rawBotId == null || (rawBotId is JsonPrimitive && (blockBotId.isNullOrEmpty() || blockBotId == botId))
+                val blockBotId = (rawBotId as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+                rawBotId == null || (blockBotId != null && (blockBotId.isEmpty() || blockBotId == botId))
             }
             Result.success(blocks)
         } catch (e: CancellationException) {

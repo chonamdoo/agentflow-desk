@@ -87,6 +87,14 @@ class A2UiRawHydrationTest {
     }
 
     @Test
+    fun numericBotIdNeverMatchesTheSameDigits() = withServer { server, baseUrl, api ->
+        val blocks = """{"blockId":"first","botId":17},{"blockId":"second","botId":"17"},{"blockId":"third"},{"blockId":"fourth","botId":null}"""
+        server.enqueue(MockResponse().setBody("""{"blocks":[$blocks]}"""))
+        val loaded = GenUiRepositoryImpl(ConnectedHost(baseUrl), api).loadBlocks("17").getOrThrow()
+        assertEquals(listOf("second", "third"), loaded.map { it.getValue("blockId").jsonPrimitive.content })
+    }
+
+    @Test
     fun sessionBlocksPassTheRawBoundaryAndKeepTheMessage() = withServer { server, _, api ->
         val block = """{"kind":"choice_list","title":"고르기","options":[{"id":"a","title":"A"}]}"""
         val entries = listOf(

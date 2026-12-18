@@ -1803,7 +1803,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token,
             accept: "application/json"
         ).data
-        let dto = try apiClient.decode(SessionDetailResponseDTO.self, from: body).keepingGenuiSources(from: body)
+        let dto = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
+            try apiClient.decode(SessionDetailResponseDTO.self, from: $0)
+        }
         let detail = DtoMapper.mapSessionDetail(dto, fallbackSessionId: sessionId)
         guard let afRun = detail.session.afRun, !afRun.isEmpty else {
             return ProjectSessionDetail(

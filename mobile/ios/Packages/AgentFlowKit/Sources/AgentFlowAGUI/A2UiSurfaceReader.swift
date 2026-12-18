@@ -464,7 +464,8 @@ enum A2UiSurfaceReader {
 
     static func isBounded(_ content: [String: JsonValue]) -> Bool {
         var pending = content.values.map { ($0, 1) }
-        var visits = pending.count
+        var visits = pending.count + 1
+        guard visits <= A2UiReplayLimits.replayCost else { return false }
         while let (element, level) = pending.popLast() {
             let children: [JsonValue]
             switch element {
@@ -476,7 +477,7 @@ enum A2UiSurfaceReader {
             case .null, .bool, .int, .string: continue
             }
             visits += children.count
-            guard level < A2UiReplayLimits.wireDepth, visits <= A2UiReplayLimits.replayCost else { return false }
+            guard children.isEmpty || level < A2UiReplayLimits.wireDepth, visits <= A2UiReplayLimits.replayCost else { return false }
             for child in children { pending.append((child, level + 1)) }
         }
         return true

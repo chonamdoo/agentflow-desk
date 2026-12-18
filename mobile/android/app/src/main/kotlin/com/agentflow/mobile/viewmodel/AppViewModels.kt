@@ -6,6 +6,7 @@ import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
 import com.agentflow.mobile.NoOpPendingPairingDraftStore
 import com.agentflow.mobile.PendingPairingDraftStore
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.AccountFailoverProjection
 import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
@@ -1031,7 +1032,7 @@ class BotLiveViewModel @Inject constructor(
     private fun invalidateCachedGenUiActivities(botId: String, activities: Collection<com.agentflow.mobile.core.agui.AgUiActivity>) {
         val cutoffs = invalidatedGenUiActivitiesByBot.getOrPut(botId) { mutableMapOf() }
         activities.forEach { activity ->
-            if (activity.activityType.equals(GenUiActivityMapper.ACTIVITY_TYPE, ignoreCase = true)) {
+            if (A2UiRawJson.isGenUiActivity(activity.activityType)) {
                 val prev = cutoffs[activity.messageId]
                 if (prev == null || activity.updatedAt > prev) {
                     cutoffs[activity.messageId] = activity.updatedAt

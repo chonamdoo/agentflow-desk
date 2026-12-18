@@ -1,6 +1,7 @@
 package com.agentflow.mobile.domain.usecase
 
 import com.agentflow.mobile.core.model.A2UiComponentNode
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.A2UiSpec
 import com.agentflow.mobile.core.model.A2UiSurface
 import java.text.Normalizer
@@ -19,10 +20,10 @@ internal object A2UiReplayLimits {
     const val CHILDREN = 256
     const val DATA_ENTRIES = 1_024
     const val DATA_DEPTH = 12
-    const val WIRE_DEPTH = 18
+    const val WIRE_DEPTH = A2UiRawJson.MAX_DEPTH
     const val GRAPH_DEPTH = 16
     const val GRAPH_VISITS = 2_048
-    const val IDENTIFIER_BYTES = 128
+    const val IDENTIFIER_BYTES = A2UiRawJson.IDENTIFIER_BYTES
     const val POINTER_BYTES = 256
     const val STRING_BYTES = 8_192
     const val REPLAY_COST = 65_536
@@ -45,23 +46,13 @@ internal sealed interface A2UiIdentity {
             return classify(raw.content)
         }
 
-        fun fits(raw: String): Boolean =
-            raw.length <= A2UiReplayLimits.IDENTIFIER_BYTES &&
-                raw.encodeToByteArray().size <= A2UiReplayLimits.IDENTIFIER_BYTES
+        fun fits(raw: String): Boolean = A2UiRawJson.fitsIdentifier(raw)
 
-        fun classify(raw: String): A2UiIdentity {
-            if (!fits(raw)) return Malformed
-            val text = raw.trim(' ')
-            return when {
-                text.isEmpty() -> Blank
-                !isAlphanumeric(text[0]) -> Malformed
-                text.any { !isAlphanumeric(it) && it !in "._:/-" } -> Malformed
-                else -> Exact(text)
-            }
+        fun classify(raw: String): A2UiIdentity = when {
+            !fits(raw) -> Malformed
+            raw.all { it == ' ' } -> Blank
+            else -> A2UiRawJson.exactId(raw)?.let(::Exact) ?: Malformed
         }
-
-        private fun isAlphanumeric(char: Char): Boolean =
-            char in 'a'..'z' || char in 'A'..'Z' || char in '0'..'9'
     }
 }
 

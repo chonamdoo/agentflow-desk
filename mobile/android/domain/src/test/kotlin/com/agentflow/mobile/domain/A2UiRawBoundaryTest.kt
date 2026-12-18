@@ -1,6 +1,9 @@
 package com.agentflow.mobile.domain
 
 import com.agentflow.mobile.core.agui.AgUiActivity
+import com.agentflow.mobile.core.agui.AgUiEventParser
+import com.agentflow.mobile.core.agui.AgUiStateReducer
+import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiGateResult
@@ -10,6 +13,7 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
@@ -19,6 +23,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -94,6 +99,22 @@ class A2UiRawBoundaryTest {
     }
 
     @Test
+    fun identityOfAStructurallyBrokenBlockIsNotSalvaged() {
+        for (broken in listOf("""{"blockId":"saved","kind" "form"}""", """{"blockId":"saved",}""")) {
+            val results = hydrate(broken, choice("second"))
+            assertTrue((results[0] as GenUiGateResult.DegradedToProse).id.startsWith("genui:rejected-"))
+            assertEquals("second", (results[1] as GenUiGateResult.Allowed).blockId)
+        }
+    }
+
+    @Test
+    fun mismatchedBracketsFailTheWholeResponse() {
+        for (broken in listOf("""{"blockId":"saved","options":[}]""", """{"blockId":"saved","options":{"a":[1}]}""")) {
+            assertThrows(SerializationException::class.java) { hydrate(broken, choice("second")) }
+        }
+    }
+
+    @Test
     fun depthIsBoundedBeforeDecodingOrMapping() {
         assertTrue(hydrate(choice("saved", "\"meta\":${nested(A2UiRawJson.MAX_DEPTH)},")).single() is GenUiGateResult.Allowed)
         for (depth in listOf(A2UiRawJson.MAX_DEPTH + 1, 100_000)) {
@@ -135,6 +156,102 @@ class A2UiRawBoundaryTest {
         val entry = JsonObject(mapOf("fenceIndex" to JsonPrimitive(0), "blockId" to nestedElement(100_000), "block" to block))
         val item = JsonObject(mapOf("genuiBlocks" to JsonArray(listOf(entry))))
         assertTrue(GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item, 1L).single().result is GenUiGateResult.DegradedToProse)
+    }
+
+    private fun stream(vararg frames: String): List<GenUiGateResult> {
+        val state = frames.fold(AgUiStreamState()) { state, frame ->
+            AgUiStateReducer.reduce(state, AgUiEventParser.parse(frame))
+        }
+        return GenUiActivityMapper.evaluate("봇", state.activities.values)
+    }
+
+    private fun snapshotFrame(content: String): String =
+        """{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:saved","activityType":"genui","content":$content,"timestamp":1}"""
+
+    private fun deltaFrame(patch: String): String =
+        """{"type":"ACTIVITY_DELTA","messageId":"genui:saved","activityType":"genui","patch":$patch,"timestamp":2}"""
+
+    @Test
+    fun everyStreamedBlockHasTheSharedOutcome() {
+        for (case in cases) {
+            val name = case.getValue("name").jsonPrimitive.content
+            val results = stream(snapshotFrame(case.getValue("raw").jsonPrimitive.content))
+            val expected = if (case.getValue("accepted").jsonPrimitive.boolean) listOf("saved") else emptyList()
+            assertEquals(name, expected, results.filterIsInstance<GenUiGateResult.Allowed>().map { it.blockId })
+        }
+    }
+
+    @Test
+    fun removingTheBlockIdDoesNotSubmitAsTheMessage() {
+        val open = snapshotFrame(choice("gen_1"))
+        assertEquals("gen_1", (stream(open).single() as GenUiGateResult.Allowed).blockId)
+        val removed = stream(open, deltaFrame("""[{"op":"remove","path":"/blockId"}]""")).single()
+        assertEquals("genui:gen_1", (removed as GenUiGateResult.DegradedToProse).id)
+
+        val revived = stream(
+            open,
+            snapshotFrame("""{"blockId":"gen_1","note":01}"""),
+            deltaFrame("""[{"op":"remove","path":"/a2uiRejected"}]"""),
+            deltaFrame("""[{"op":"replace","path":"","value":${choice("gen_1")}}]"""),
+        ).single()
+        assertEquals("genui:gen_1", (revived as GenUiGateResult.DegradedToProse).id)
+    }
+
+    @Test
+    fun messageIdIsOnlyUsedForSubmissionWhenItIsExact() {
+        val content = JsonObject(Json.parseToJsonElement(choice("saved")).jsonObject - "blockId")
+        fun evaluate(messageId: String, body: JsonObject, type: String = "genui") =
+            GenUiActivityMapper.evaluate("봇", listOf(AgUiActivity(messageId, type, body, 1L)))
+
+        assertEquals("saved", (evaluate("genui:saved", content).single() as GenUiGateResult.Allowed).blockId)
+        for (suffix in listOf("bot-\u212a", " ", "a b", "a".repeat(A2UiRawJson.IDENTIFIER_BYTES + 1))) {
+            assertTrue(suffix, evaluate("genui:$suffix", content).single() is GenUiGateResult.DegradedToProse)
+        }
+        val explicitNull = JsonObject(content + ("blockId" to JsonNull))
+        assertTrue(evaluate("genui:saved", explicitNull).single() is GenUiGateResult.DegradedToProse)
+        assertTrue(evaluate("genui:saved", content, "genu\u0131").isEmpty())
+    }
+
+    @Test
+    fun coreBlockWithAnInvalidInnerIdentityIsNotInteractive() {
+        val block = Json.parseToJsonElement(choice("inner")).jsonObject
+        fun evaluate(inner: JsonObject, entryId: String?): GenUiGateResult {
+            val entry = mapOf("fenceIndex" to JsonPrimitive(0), "block" to inner) +
+                listOfNotNull(entryId?.let { "blockId" to JsonPrimitive(it) })
+            val item = JsonObject(mapOf("genuiBlocks" to JsonArray(listOf(JsonObject(entry)))))
+            return GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item, 1L).single().result
+        }
+        assertEquals("i:0", (evaluate(block, "i:0") as GenUiGateResult.Allowed).blockId)
+        for (id in listOf(JsonPrimitive("bot-\u212a"), JsonPrimitive(" "), JsonPrimitive(17), JsonNull, nestedElement(3))) {
+            for (entryId in listOf(null, "i:0")) {
+                val result = evaluate(JsonObject(block + ("blockId" to id)), entryId)
+                assertTrue("$id: $result", result is GenUiGateResult.DegradedToProse)
+            }
+        }
+        assertTrue(evaluate(JsonObject(block + ("botId" to JsonPrimitive(17))), "i:0") is GenUiGateResult.DegradedToProse)
+    }
+
+    @Test
+    fun sessionBlockDepthStartsAtTheBlock() {
+        fun guarded(depth: Int): JsonObject {
+            val entry = """{"fenceIndex":0,"block":${choice("i:0", "\"meta\":${nested(depth)},")}}"""
+            val raw = """{"items":[{"item":{"genuiBlocks":[$entry]}}]}"""
+            return Json.parseToJsonElement(A2UiRawJson.guardSessionBlocks(raw)).jsonObject
+                .getValue("items").jsonArray.single().jsonObject.getValue("item").jsonObject
+        }
+        fun evaluate(depth: Int) = GenUiActivityMapper.evaluateCoreBlocks("봇", "i", guarded(depth), 1L).single().result
+
+        assertTrue(evaluate(A2UiRawJson.MAX_DEPTH) is GenUiGateResult.Allowed)
+        assertTrue(evaluate(A2UiRawJson.MAX_DEPTH + 1) is GenUiGateResult.DegradedToProse)
+    }
+
+    @Test
+    fun storedMetadataMustBeFiniteAndCarryATextBotId() {
+        for (extra in listOf("\"meta\":[1e400],", "\"meta\":{\"n\":-1e400},", "\"botId\":17,", "\"botId\":null,", "\"botId\":{},")) {
+            val result = hydrate(choice("saved", extra)).single()
+            assertEquals(extra, "genui:saved", (result as GenUiGateResult.DegradedToProse).id)
+        }
+        assertTrue(hydrate(choice("saved", "\"botId\":\"17\",\"meta\":[0e400],")).single() is GenUiGateResult.Allowed)
     }
 
     @Test

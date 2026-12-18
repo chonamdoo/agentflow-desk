@@ -270,7 +270,7 @@ class A2UiReplayCorpusTest {
         }
 
         val longest = "a".repeat(A2UiReplayLimits.IDENTIFIER_BYTES)
-        val accepted = mapOf(null to "i:0", JsonNull to "i:0", JsonPrimitive("saved") to "saved", JsonPrimitive(longest) to longest)
+        val accepted = mapOf(null to "i:0", JsonPrimitive("saved") to "saved", JsonPrimitive(longest) to longest)
         for ((id, expected) in accepted) {
             val result = evaluateCore(id)
             assertTrue("$id: $result", result is GenUiGateResult.Allowed)
@@ -279,7 +279,7 @@ class A2UiReplayCorpusTest {
 
         val multibyte = "가".repeat(A2UiReplayLimits.IDENTIFIER_BYTES / 3 + 1)
         val invalid = listOf("${longest}a", multibyte, "bot-\u212a", "a b", " ", "").map { JsonPrimitive(it) } +
-            listOf(JsonPrimitive(1), JsonPrimitive(true), JsonObject(emptyMap()), JsonArray(emptyList()))
+            listOf(JsonNull, JsonPrimitive(1), JsonPrimitive(true), JsonObject(emptyMap()), JsonArray(emptyList()))
         for (id in invalid) {
             val result = evaluateCore(id)
             assertTrue("$id: $result", result is GenUiGateResult.DegradedToProse)

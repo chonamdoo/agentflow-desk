@@ -1328,6 +1328,48 @@ final class LiveRepositoryContractTests: XCTestCase {
         }
     }
 
+    func testOneBrokenStoredBlockDoesNotHideTheSession() async throws {
+        let (repo, profiles) = try await makeRepository()
+        let current = await profiles.activeProfile()
+        let client = repo.workspace(for: try XCTUnwrap(current))
+        let tooDeep = String(repeating: "[", count: 600) + String(repeating: "]", count: 600)
+        func entry(_ id: String, _ index: Int, _ note: String) -> String {
+            #"{"blockId":"\#(id)","fenceIndex":\#(index),"block":{"kind":"choice_list","title":"고르기","note":\#(note),"options":[{"id":"a","title":"A"}]}}"#
+        }
+        for note in ["01", #""\ud83d""#, tooDeep, "1e400", "oops"] {
+            let blocks = [entry("m2:0", 0, "1"), entry("m2:1", 1, note), entry("m2:2", 2, "2")].joined(separator: ",")
+            let json = #"""
+            {"session":{"id":"sess-raw","projectId":"p1","title":"기록","status":"idle"},"items":[
+              {"sessionId":"sess-raw","turnId":"t1","position":1,"item":{"id":"m1","kind":"user_message","text":"질문"}},
+              {"sessionId":"sess-raw","turnId":"t1","position":2,"item":{"id":"m2","kind":"assistant_message","text":"카드","genuiBlocks":[\#(blocks)]}},
+              {"sessionId":"sess-raw","turnId":"t1","position":3,"item":{"id":"m3","kind":"assistant_message","text":"뒷글","genuiBlocks":[\#(entry("m3:0", 0, "3"))]}}
+            ]}
+            """#
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let body = url.path.hasSuffix("/git/status")
+                    ? #"{"branch":"main","ahead":0,"behind":0,"clean":true,"truncated":false}"#
+                    : json
+                return (try self.response(url), Data(body.utf8))
+            }
+            let detail = try await repo.fetchSessionDetail(sessionId: "sess-raw")
+            XCTAssertEqual(detail.messages.map(\.content), ["질문", "카드", "뒷글"], note)
+            let core = detail.messages.map {
+                GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: $0.genuiBlocksJson, agentName: "봇").map(\.block)
+            }
+            XCTAssertEqual(core.map { $0.map(\.id) }, [[], ["m2:0", "m2:1", "m2:2"], ["m3:0"]], note)
+            XCTAssertEqual(
+                core.map { $0.map(\.rawKind) },
+                [[], ["choice_list", "a2ui_rejected:invalid_surface", "choice_list"], ["choice_list"]], note
+            )
+            XCTAssertEqual(core.flatMap { $0 }.filter { $0.id == "m2:1" }.flatMap(\.options).count, 0, note)
+
+            let session = ProjectSessionSummary(id: "sess-raw", projectId: "p1", title: "기록", status: "idle")
+            let inspection = try await client.projectInspection(projectID: "p1", session: session)
+            XCTAssertEqual(inspection.branch, "main", note)
+        }
+    }
+
     func testProjectSessionsNeutralStatusesLinkedAfCardStateAndAttachmentOnlyMessages() async throws {
         let (repo, _) = try await makeRepository()
 

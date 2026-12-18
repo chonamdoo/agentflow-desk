@@ -24,38 +24,27 @@ object AgUiEventParser {
     private val json = Json { ignoreUnknownKeys = true }
 
     fun parse(rawJson: String): AgUiEvent {
-        val header = if (rawJson.contains(GENUI_ACTIVITY, ignoreCase = true)) A2UiRawJson.frameHeader(rawJson) else null
-        val isChecked = header != null && isGenUiFrame(header)
-        if (header != null && isChecked && !A2UiRawJson.accepts(rawJson)) {
-            return rejectedGenUi(header) ?: throw AgUiParseException("Malformed AG-UI genui frame")
-        }
-        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrElse {
-            return rejectedGenUi(A2UiRawJson.frameHeader(rawJson)) ?: throw AgUiParseException("Malformed AG-UI JSON frame")
-        }
-        if (!isGenUiFrame(root)) return decode(root)
-        val hasTextId = (root["messageId"] as? JsonPrimitive)?.isString == true
-        val isSafe = hasTextId && (isChecked || A2UiRawJson.accepts(rawJson))
-        val event = if (isSafe) runCatching { decode(root) }.getOrNull() else null
-        return event ?: rejectedGenUi(root) ?: throw AgUiParseException("Malformed AG-UI genui frame")
-    }
-
-    private const val GENUI_ACTIVITY = "genui"
-
-    internal fun isGenUiActivity(activityType: String): Boolean = activityType.equals(GENUI_ACTIVITY, ignoreCase = true)
-
-    private fun isGenUiFrame(root: JsonObject): Boolean =
-        root.optionalString("type") in setOf("ACTIVITY_SNAPSHOT", "ACTIVITY_DELTA") &&
-            isGenUiActivity(root.optionalString("activityType").orEmpty())
-
-    private fun rejectedGenUi(header: JsonObject): AgUiEvent? {
-        if (!isGenUiFrame(header)) return null
-        return AgUiEvent.ActivitySnapshot(
-            messageId = header.optionalString("messageId") ?: return null,
-            activityType = header.optionalString("activityType") ?: return null,
+        val frame = A2UiRawJson.genUiFrame(rawJson) ?: return decode(parseRoot(rawJson))
+        val messageId = frame.messageId ?: throw AgUiParseException("Malformed AG-UI genui frame")
+        val event = if (A2UiRawJson.acceptsFrame(rawJson)) runCatching { decode(parseRoot(rawJson)) }.getOrNull() else null
+        return event?.takeIf(::isGenUiEvent) ?: AgUiEvent.ActivitySnapshot(
+            messageId = messageId,
+            activityType = frame.activityType,
             content = A2UiRawJson.rejectedContent(),
             replace = true,
-            timestamp = (header["timestamp"] as? JsonPrimitive)?.longOrNull ?: System.currentTimeMillis(),
+            timestamp = frame.timestamp ?: System.currentTimeMillis(),
         )
+    }
+
+    private fun parseRoot(rawJson: String): JsonObject =
+        runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrElse {
+            throw AgUiParseException("Malformed AG-UI JSON frame")
+        }
+
+    private fun isGenUiEvent(event: AgUiEvent): Boolean = when (event) {
+        is AgUiEvent.ActivitySnapshot -> A2UiRawJson.isGenUiActivity(event.activityType)
+        is AgUiEvent.ActivityDelta -> A2UiRawJson.isGenUiActivity(event.activityType)
+        else -> false
     }
 
     private fun decode(root: JsonObject): AgUiEvent {

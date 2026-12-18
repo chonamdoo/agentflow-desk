@@ -41,19 +41,20 @@ object GenUiActivityMapper {
 
     fun evaluate(botDisplayName: String, activities: Collection<AgUiActivity>): List<GenUiGateResult> =
         activities
-            .filter { it.activityType.equals(ACTIVITY_TYPE, ignoreCase = true) }
+            .filter { A2UiRawJson.isGenUiActivity(it.activityType) }
             .sortedBy { it.updatedAt }
             .mapNotNull { activity ->
-                if (isUsable(activity.content)) {
+                if (activity.rejection == null && A2UiRawJson.acceptsBlock(activity.content)) {
                     toRequest(botDisplayName, activity)
                 } else {
-                    val safeId = exactId(activity.content["blockId"]) ?: exactMessageId(activity.messageId) ?: rejectedId(activity.messageId)
+                    val safeId = activity.rejection?.lastValidBlockId
+                        ?: exactId(activity.content["blockId"])
+                        ?: exactMessageId(activity.messageId)
+                        ?: rejectedId(activity.messageId)
                     malformedRequest(botDisplayName, safeId, activity.content)
                 }
             }
             .map(GenUiPolicyGate::evaluate)
-
-    private fun isUsable(content: JsonObject): Boolean = !A2UiRawJson.isRejected(content) && A2UiRawJson.accepts(content)
 
     private fun exactId(raw: JsonElement?): String? = (A2UiIdentity.classify(raw) as? A2UiIdentity.Exact)?.value
 
@@ -73,7 +74,7 @@ object GenUiActivityMapper {
 
     fun evaluateStoredBlocks(botDisplayName: String, rawBlocks: List<JsonObject>): List<GenUiGateResult> =
         rawBlocks.mapIndexedNotNull { index, block ->
-            if (!isUsable(block)) {
+            if (!A2UiRawJson.acceptsBlock(block)) {
                 val safeId = exactId(block["blockId"]) ?: rejectedId("stored:$index")
                 return@mapIndexedNotNull malformedRequest(botDisplayName, safeId, block)
             }
@@ -158,16 +159,24 @@ object GenUiActivityMapper {
         (item["genuiBlocks"] as? JsonArray).orEmpty().mapNotNull { entry ->
             val entryObj = entry as? JsonObject ?: return@mapNotNull null
             val fenceIndex = (entryObj["fenceIndex"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: return@mapNotNull null
-            if (!isUsable(entryObj)) {
+            val block = entryObj["block"] as? JsonObject
+            val isUsable = !A2UiRawJson.isRejected(entryObj) &&
+                A2UiRawJson.accepts(entryObj, A2UiRawJson.SESSION_ENTRY_DEPTH) &&
+                A2UiRawJson.hasValidBotId(entryObj) &&
+                (block == null || A2UiRawJson.acceptsBlock(block))
+            if (!isUsable) {
                 val safeId = exactId(entryObj["blockId"]) ?: rejectedId("$itemId:$fenceIndex")
                 val rejected = malformedRequest(botDisplayName, safeId, entryObj)
                 return@mapNotNull CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(rejected))
             }
-            val block = entryObj["block"] as? JsonObject ?: return@mapNotNull null
-            val blockId = when (val identity = A2UiIdentity.classify(entryObj["blockId"])) {
-                A2UiIdentity.Absent, A2UiIdentity.Null -> "$itemId:$fenceIndex"
-                is A2UiIdentity.Exact -> identity.value
-                A2UiIdentity.Blank, A2UiIdentity.Malformed -> {
+            if (block == null) return@mapNotNull null
+            val innerId = A2UiIdentity.classify(block["blockId"])
+            val hasValidInnerId = innerId == A2UiIdentity.Absent || innerId is A2UiIdentity.Exact
+            val entryId = A2UiIdentity.classify(entryObj["blockId"])
+            val blockId = when {
+                hasValidInnerId && entryId == A2UiIdentity.Absent -> "$itemId:$fenceIndex"
+                hasValidInnerId && entryId is A2UiIdentity.Exact -> entryId.value
+                else -> {
                     val safeId = rejectedId("$itemId:$fenceIndex:${entryObj.text("blockId").orEmpty()}")
                     val rejected = rejectedStoredRequest(botDisplayName, safeId, block)
                     return@mapNotNull CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(rejected))
@@ -209,17 +218,12 @@ object GenUiActivityMapper {
 
     private fun toRequest(botDisplayName: String, activity: AgUiActivity): GenUiRequest? {
         val content: JsonObject = activity.content
-        val messageBlockId = activity.messageId.removePrefix(MESSAGE_ID_PREFIX)
-        val declaredBlockId = content.scalar("blockId")
-        val rawBlockId = declaredBlockId ?: messageBlockId
-        val visibleBlockId = rawBlockId.ifBlank { messageBlockId }
-        val hasBoundedId = A2UiIdentity.fits(rawBlockId) && A2UiIdentity.fits(visibleBlockId)
-        val blockId = if (hasBoundedId) visibleBlockId else rejectedId(rawBlockId)
+        val rawBlockId = content.scalar("blockId") ?: activity.messageId.removePrefix(MESSAGE_ID_PREFIX)
         val status = content.scalar("status")?.lowercase() ?: GenUiStatus.OPEN
         val conversationId = content.scalar("conversationId")?.trim()?.takeIf { it.isNotEmpty() }
         val approvalId = content.scalar("approvalId")?.trim()?.takeIf { it.isNotEmpty() }
         val rawComponentType = ((content["componentType"] ?: content["kind"]) as? JsonPrimitive)?.contentOrNull
-            ?.let { if (hasBoundedId && A2UiIdentity.fits(it)) it else UNSUPPORTED_KIND }
+            ?.let { if (A2UiIdentity.fits(it)) it else UNSUPPORTED_KIND }
 
         val submissionId = exactSubmissionId(content, activity.messageId)
         val safeId = submissionId ?: exactMessageId(activity.messageId) ?: rejectedId(rawBlockId)
@@ -270,8 +274,7 @@ object GenUiActivityMapper {
         }
 
         val componentType = rawComponentType ?: return null
-        val declaredId = A2UiIdentity.classify(content["blockId"])
-        if (declaredId == A2UiIdentity.Malformed || declaredId == A2UiIdentity.Blank) {
+        if (submissionId == null || content["blockId"] is JsonNull) {
             return rejectedStoredRequest(botDisplayName, safeId, content)
         }
         val title = content.scalar("title").orEmpty()
@@ -287,12 +290,12 @@ object GenUiActivityMapper {
             allowOptions = allowOptions,
         )
         return GenUiRequest(
-            id = if (hasBoundedId) activity.messageId else "$MESSAGE_ID_PREFIX$blockId",
+            id = activity.messageId,
             botDisplayName = botDisplayName,
             componentType = componentType,
             title = title,
             payload = payload,
-            blockId = blockId,
+            blockId = submissionId,
             status = status,
             submitLabel = content.scalar("submitLabel")?.takeIf { it.isNotBlank() },
             conversationId = conversationId,
@@ -305,13 +308,8 @@ object GenUiActivityMapper {
     private fun JsonObject.text(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     private fun exactSubmissionId(content: JsonObject, messageId: String): String? {
-        val declared = A2UiIdentity.classify(content["blockId"])
-        val identity = if (declared == A2UiIdentity.Absent || declared == A2UiIdentity.Null) {
-            A2UiIdentity.classify(messageId.removePrefix(MESSAGE_ID_PREFIX))
-        } else {
-            declared
-        }
-        return (identity as? A2UiIdentity.Exact)?.value
+        val declared = if (content["blockId"] is JsonNull) JsonObject(content - "blockId") else content
+        return A2UiRawJson.submissionId(messageId, declared)
     }
 
     private fun validateSurface(surface: A2UiSurface?): A2UiValidationResult {

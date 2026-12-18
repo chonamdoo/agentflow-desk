@@ -508,9 +508,15 @@ public struct SessionDetailResponseDTO: Decodable, Sendable {
     public let session: SnapshotResponseDTO.SessionDTO?
     public let items: [SessionItemDTO]?
 
-    func keepingGenuiSources(from data: Data) -> SessionDetailResponseDTO {
+    static func isolatingGenuiBlocks(
+        in data: Data, decode: (Data) throws -> SessionDetailResponseDTO
+    ) rethrows -> SessionDetailResponseDTO {
+        let stored = GenUiActivityMapper.storedBlocks(inSessionDetail: data)
+        return try decode(stored?.envelope ?? data).keepingGenuiSources(stored?.sources ?? [])
+    }
+
+    private func keepingGenuiSources(_ sources: [String?]) -> SessionDetailResponseDTO {
         guard var items, items.contains(where: { $0.item?.objectValue?["genuiBlocks"] != nil }) else { return self }
-        let sources = GenUiActivityMapper.storedBlockSources(inSessionDetail: data) ?? []
         let isAligned = sources.count == items.count
         for index in items.indices { items[index].genuiSource = .response(isAligned ? sources[index] : nil) }
         return SessionDetailResponseDTO(session: session, items: items)

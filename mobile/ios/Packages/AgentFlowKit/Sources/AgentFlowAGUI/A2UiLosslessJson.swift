@@ -2,9 +2,10 @@ import Foundation
 
 struct A2UiLosslessJson {
     private struct Malformed: Error {}
-    private struct OrdinaryEvent: Error {}
 
     private static let maxDepth = 128
+    private static let patchDepth = -2
+    private static let envelopeNodes = 64
     private static let activityEventTypes: Set<String> = ["ACTIVITY_SNAPSHOT", "ACTIVITY_DELTA"]
     private static let eventKeys: Set<String> = [
         "type", "activityType", "messageId", "content", "patch", "replace", "timestamp"
@@ -30,20 +31,37 @@ struct A2UiLosslessJson {
     }
 
     static func sessionBlockSources(in data: Data) throws -> [String?] {
+        try sessionBlocks(in: data).sources
+    }
+
+    static func sessionBlocks(in data: Data) throws -> (sources: [String?], envelope: Data) {
         var reader = A2UiLosslessJson(Array(data))
         var sources: [String?]?
+        var ranges: [Range<Int>] = []
         try reader.members { key, reader in
             guard key == "items" else { return try reader.skip() }
             guard sources == nil else { throw Malformed() }
             var found: [String?] = []
-            try reader.elements { reader in found.append(try reader.itemBlockSource()) }
+            try reader.elements { reader in
+                let item = try reader.itemBlocks()
+                found.append(item.source)
+                ranges.append(contentsOf: item.ranges)
+            }
             sources = found
         }
         try reader.finish()
-        return sources ?? []
+        var envelope = Data()
+        var copied = 0
+        for range in ranges {
+            envelope.append(contentsOf: reader.bytes[copied..<range.lowerBound])
+            envelope.append(contentsOf: "[]".utf8)
+            copied = range.upperBound
+        }
+        envelope.append(contentsOf: reader.bytes[copied...])
+        return (sources ?? [], envelope)
     }
 
-    private mutating func itemBlockSource() throws -> String? {
+    private mutating func itemBlocks() throws -> (source: String?, ranges: [Range<Int>]) {
         var itemCount = 0
         var ranges: [Range<Int>] = []
         try members { key, reader in
@@ -54,8 +72,8 @@ struct A2UiLosslessJson {
                 ranges.append(try reader.skippedRange())
             }
         }
-        guard itemCount == 1, ranges.count == 1 else { return nil }
-        return try? Self.text(bytes[ranges[0]])
+        guard itemCount == 1, ranges.count == 1 else { return (nil, ranges) }
+        return (try? Self.text(bytes[ranges[0]]), ranges)
     }
 
     struct StoredEntry {
@@ -78,30 +96,25 @@ struct A2UiLosslessJson {
     private func storedEntry(at range: Range<Int>) -> StoredEntry {
         var reader = A2UiLosslessJson(bytes, range: range)
         var entry = StoredEntry()
-        var hasBlock = false
+        var names: Set<[UInt8]> = []
         do {
             try reader.members { key, reader in
+                guard names.insert(Array(key.utf8)).inserted else { throw Malformed() }
+                let source = try reader.skippedRange()
                 switch key {
                 case "blockId":
-                    guard entry.blockId == nil else { throw Malformed() }
-                    let source = try reader.skippedRange()
                     entry.blockId = (try? reader.parse(at: source)) ?? .array([])
-                case "fenceIndex":
-                    guard entry.fenceIndex == nil else { throw Malformed() }
-                    entry.fenceIndex = try reader.value(depth: 0)
                 case "block":
-                    guard !hasBlock else { throw Malformed() }
-                    hasBlock = true
-                    let source = try reader.skippedRange()
                     entry.hasObjectBlock = reader.isObject(at: source)
                     entry.block = try? reader.parse(at: source)
                 default:
-                    try reader.validate()
+                    guard reader.isValid(at: source, depth: 0) else { throw Malformed() }
+                    if key == "fenceIndex" { entry.fenceIndex = try reader.parse(at: source) }
                 }
             }
             try reader.finish()
         } catch {
-            entry.isMalformed = true
+            return StoredEntry(isMalformed: true)
         }
         return entry
     }
@@ -109,34 +122,39 @@ struct A2UiLosslessJson {
     static func genUiEvent(in text: String) throws -> AgUiEvent? {
         var reader = A2UiLosslessJson(Array(text.utf8))
         var fields: [String: [Range<Int>]] = [:]
+        var unusedRanges: [Range<Int>] = []
+        var names: Set<[UInt8]> = []
+        var hasDuplicates = false
         var isComplete = false
         do {
             try reader.members { key, reader in
-                guard eventKeys.contains(key) else { return try reader.validate() }
                 let range = try reader.skippedRange()
+                if !names.insert(Array(key.utf8)).inserted { hasDuplicates = true }
+                guard eventKeys.contains(key) else { return unusedRanges.append(range) }
                 fields[key, default: []].append(range)
-                if key == "type", !activityEventTypes.contains(reader.string(at: range) ?? "") {
-                    throw OrdinaryEvent()
-                }
             }
             try reader.finish()
             isComplete = true
-        } catch is OrdinaryEvent {
-            return nil
         } catch {
             isComplete = false
         }
         let source = reader
-        guard let types = fields["type"] else { return nil }
-        let activityTypes = (fields["activityType"] ?? []).compactMap { source.string(at: $0) }
-        let messageIds = (fields["messageId"] ?? []).compactMap { source.string(at: $0) }
-        let activityType = activityTypes.first { GenUiActivityMapper.isGenUi($0) }
-        let isUntypedGenUi = activityTypes.isEmpty && messageIds.contains { $0.hasPrefix(GenUiActivityMapper.messageIdPrefix) }
-        guard activityType != nil || isUntypedGenUi else { return nil }
-        guard fields["messageId"]?.count == 1, let messageId = messageIds.first else { throw Malformed() }
+        func strings(_ key: String) -> [String] { (fields[key] ?? []).compactMap { source.string(at: $0) } }
+        let eventType = strings("type").first { activityEventTypes.contains($0) }
+        let isCutBeforeType = !isComplete && fields["type"] == nil
+        guard eventType != nil || isCutBeforeType else { return nil }
+        let activityTypes = strings("activityType")
+        let messageIds = strings("messageId")
+        let genUiType = activityTypes.first { GenUiActivityMapper.isGenUi($0) }
+        let hasGenUiId = messageIds.contains { $0.utf8.starts(with: GenUiActivityMapper.messageIdPrefix.utf8) }
+        let isUntypedGenUi = eventType != nil && activityTypes.isEmpty && hasGenUiId
+        guard genUiType != nil || isUntypedGenUi else { return nil }
+        guard fields["messageId"]?.count == 1, let messageId = messageIds.first, !messageId.isEmpty else {
+            throw Malformed()
+        }
         let rejected = GenUiActivityMapper.rejectedEvent(messageId: messageId)
-        guard let activityType, isComplete, fields.values.allSatisfy({ $0.count == 1 }),
-              let type = source.string(at: types[0]) else { return rejected }
+        guard let type = eventType, let activityType = genUiType, isComplete, !hasDuplicates,
+              source.isValidFrame(fields: fields, unusedRanges: unusedRanges) else { return rejected }
         let body = fields.compactMapValues(\.first)
         return (try? source.genUiEvent(type: type, activityType: activityType, messageId: messageId, body: body)) ?? rejected
     }
@@ -184,6 +202,40 @@ struct A2UiLosslessJson {
         let value = try reader.value(depth: 0)
         try reader.finish()
         return value
+    }
+
+    private func isValidFrame(fields: [String: [Range<Int>]], unusedRanges: [Range<Int>]) -> Bool {
+        var remaining = A2UiReplayLimits.replayCost + Self.envelopeNodes
+        func fits(_ range: Range<Int>, depth: Int) -> Bool {
+            guard let nodes = validNodeCount(at: range, depth: depth) else { return false }
+            remaining -= nodes
+            return remaining >= 0
+        }
+        for (key, ranges) in fields {
+            let depth = key == "patch" ? Self.patchDepth : 0
+            for range in ranges {
+                guard fits(range, depth: depth) else { return false }
+            }
+        }
+        for range in unusedRanges {
+            guard fits(range, depth: 0) else { return false }
+        }
+        return true
+    }
+
+    private func isValid(at range: Range<Int>, depth: Int) -> Bool {
+        validNodeCount(at: range, depth: depth) != nil
+    }
+
+    private func validNodeCount(at range: Range<Int>, depth: Int) -> Int? {
+        var reader = A2UiLosslessJson(bytes, range: range)
+        do {
+            let nodes = try reader.validate(depth: depth)
+            try reader.finish()
+            return nodes
+        } catch {
+            return nil
+        }
     }
 
     private func string(at range: Range<Int>) -> String? {
@@ -259,38 +311,56 @@ struct A2UiLosslessJson {
         return start..<index
     }
 
-    private mutating func validate() throws {
-        var closers: [UInt8] = []
+    private mutating func validate(depth: Int) throws -> Int {
+        var containers: [(closer: UInt8, names: Set<[UInt8]>)] = []
+        var nodes = 0
         while true {
+            nodes += 1
+            guard depth + containers.count <= A2UiReplayLimits.wireDepth, nodes <= A2UiReplayLimits.replayCost else {
+                throw Malformed()
+            }
             skipSpaces()
             if take(0x7B) {
                 skipSpaces()
                 if !take(0x7D) {
-                    _ = try memberName()
-                    closers.append(0x7D)
+                    var names: Set<[UInt8]> = []
+                    try uniqueMemberName(in: &names)
+                    containers.append((closer: 0x7D, names: names))
                     continue
                 }
             } else if take(0x5B) {
                 skipSpaces()
                 if !take(0x5D) {
-                    closers.append(0x5D)
+                    containers.append((closer: 0x5D, names: []))
                     continue
                 }
             } else {
-                _ = try scalar()
+                try finiteScalar()
             }
-            while let closer = closers.last {
+            while let closer = containers.last?.closer {
                 skipSpaces()
                 if take(closer) {
-                    closers.removeLast()
+                    containers.removeLast()
                     continue
                 }
                 guard take(0x2C) else { throw Malformed() }
-                if closer == 0x7D { _ = try memberName() }
+                if closer == 0x7D { try uniqueMemberName(in: &containers[containers.count - 1].names) }
                 break
             }
-            if closers.isEmpty { return }
+            if containers.isEmpty { return nodes }
         }
+    }
+
+    private mutating func uniqueMemberName(in names: inout Set<[UInt8]>) throws {
+        let name = try memberName()
+        guard names.insert(Array(name.utf8)).inserted else { throw Malformed() }
+    }
+
+    private mutating func finiteScalar() throws {
+        let start = index
+        guard case .double(let value) = try scalar(), !value.isFinite else { return }
+        let literal = String(decoding: bytes[start..<index], as: UTF8.self)
+        guard let exact = Double(literal), exact.isFinite else { throw Malformed() }
     }
 
     private mutating func memberName() throws -> String {

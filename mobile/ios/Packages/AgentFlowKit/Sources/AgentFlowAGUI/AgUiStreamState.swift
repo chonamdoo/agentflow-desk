@@ -44,12 +44,32 @@ public struct AgUiActivityItem: Identifiable, Sendable, Equatable {
     public let activityType: String
     public var content: [String: JsonValue]
     public var timestamp: Int64
+    private(set) var boundBlockId: String?
+    private(set) var isRejected = false
 
     public init(id: String, activityType: String, content: [String: JsonValue], timestamp: Int64) {
         self.id = id
         self.activityType = activityType
         self.content = content
         self.timestamp = timestamp
+    }
+
+    mutating func commitGenUi(_ candidate: [String: JsonValue], timestamp: Int64) -> Bool {
+        guard let blockId = GenUiActivityMapper.verifiedBlockId(of: candidate, messageId: id),
+              boundBlockId == nil || boundBlockId == blockId else {
+            rejectGenUi()
+            return false
+        }
+        content = candidate
+        self.timestamp = timestamp
+        boundBlockId = blockId
+        isRejected = false
+        return true
+    }
+
+    mutating func rejectGenUi() {
+        content = GenUiActivityMapper.rejectedContent
+        isRejected = true
     }
 }
 
@@ -327,52 +347,60 @@ public enum AgUiStateReducer {
                     next.patchFailureCount += 1
                     return next
                 }
-                if replace {
-                    next.activities[index].content = content
-                } else if isRejectedGenUi(next.activities[index]) {
+                guard replace || !next.activities[index].isRejected else {
                     next.patchFailureCount += 1
                     return next
-                } else {
-                    for (key, value) in content {
-                        next.activities[index].content[key] = value
-                    }
                 }
-                next.activities[index].timestamp = timestamp
+                let candidate = replace
+                    ? content
+                    : next.activities[index].content.merging(content) { _, incoming in incoming }
+                if GenUiActivityMapper.isGenUi(activityType) {
+                    if !next.activities[index].commitGenUi(candidate, timestamp: timestamp) {
+                        next.patchFailureCount += 1
+                    }
+                } else {
+                    next.activities[index].content = candidate
+                    next.activities[index].timestamp = timestamp
+                }
             } else {
-                next.activities.append(
-                    AgUiActivityItem(
-                        id: messageId,
-                        activityType: activityType,
-                        content: content,
-                        timestamp: timestamp
-                    )
+                var activity = AgUiActivityItem(
+                    id: messageId,
+                    activityType: activityType,
+                    content: content,
+                    timestamp: timestamp
                 )
+                if GenUiActivityMapper.isGenUi(activityType), !activity.commitGenUi(content, timestamp: timestamp) {
+                    next.patchFailureCount += 1
+                }
+                next.activities.append(activity)
             }
 
         case .activityDelta(let messageId, let activityType, let patch, let timestamp):
             if let index = next.activities.firstIndex(where: { $0.id == messageId }) {
                 guard canUpdate(next.activities[index], from: activityType),
-                      !isRejectedGenUi(next.activities[index]) else {
+                      !next.activities[index].isRejected else {
                     next.patchFailureCount += 1
                     return next
                 }
                 let isGenUi = GenUiActivityMapper.isGenUi(activityType)
                 guard !isGenUi || A2UiSurfaceReader.isSafePatch(patch) else {
                     next.patchFailureCount += 1
-                    next.activities[index].content = GenUiActivityMapper.rejectedContent
+                    next.activities[index].rejectGenUi()
                     return next
                 }
                 do {
-                    next.activities[index].content = try JsonPatchReducer.apply(
-                        patch,
-                        to: next.activities[index].content
-                    )
-                    next.activities[index].timestamp = timestamp
+                    let patched = try JsonPatchReducer.apply(patch, to: next.activities[index].content)
+                    if !isGenUi {
+                        next.activities[index].content = patched
+                        next.activities[index].timestamp = timestamp
+                    } else if !next.activities[index].commitGenUi(patched, timestamp: timestamp) {
+                        next.patchFailureCount += 1
+                    }
                 } catch {
                     next.patchFailureCount += 1
-                    if isGenUi { next.activities[index].content = GenUiActivityMapper.rejectedContent }
+                    if isGenUi { next.activities[index].rejectGenUi() }
                 }
-            } else if GenUiActivityMapper.isGenUi(activityType), !A2UiSurfaceReader.isSafePatch(patch) {
+            } else if GenUiActivityMapper.isGenUi(activityType) {
                 next.patchFailureCount += 1
             } else {
                 do {
@@ -600,10 +628,6 @@ public enum AgUiStateReducer {
 
     private static func canUpdate(_ activity: AgUiActivityItem, from activityType: String) -> Bool {
         GenUiActivityMapper.isGenUi(activity.activityType) == GenUiActivityMapper.isGenUi(activityType)
-    }
-
-    private static func isRejectedGenUi(_ activity: AgUiActivityItem) -> Bool {
-        GenUiActivityMapper.isGenUi(activity.activityType) && activity.content == GenUiActivityMapper.rejectedContent
     }
 
     private static func decodeFromContent<T: Decodable>(_ type: T.Type, content: [String: JsonValue]) -> T? {
