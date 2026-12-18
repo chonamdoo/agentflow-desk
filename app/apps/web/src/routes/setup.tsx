@@ -96,7 +96,10 @@ export function SetupPage() {
   const installSdk = useInstallClaudeSdk();
   const [waitingForSdk, setWaitingForSdk] = useState(false);
   const savingRef = useRef(false);
+  const createdProjectIdRef = useRef<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const busy = saving || creatingProject;
   const [saveFailure, setSaveFailure] = useState<{ projectId: string | undefined } | null>(null);
   const statusUnavailable = status.isError && !status.data;
   useEffect(() => {
@@ -117,7 +120,8 @@ export function SetupPage() {
     }
     setStep(step + 1);
   };
-  const finish = async (projectId?: string) => {
+  const finish = async (createdProjectId?: string) => {
+    if (createdProjectId) createdProjectIdRef.current = createdProjectId;
     if (savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
@@ -125,7 +129,7 @@ export function SetupPage() {
     try {
       await client.completeSetup();
     } catch {
-      setSaveFailure({ projectId });
+      setSaveFailure({ projectId: createdProjectIdRef.current });
       return;
     } finally {
       savingRef.current = false;
@@ -142,6 +146,7 @@ export function SetupPage() {
     queryClient.setQueryData<SetupStatus>(setupKey, (prev) =>
       prev ? { ...prev, setupCompleted: true } : prev,
     );
+    const projectId = createdProjectIdRef.current;
     void navigate(
       projectId ? { to: "/projects/$projectId/new", params: { projectId } } : { to: "/" },
     );
@@ -175,6 +180,7 @@ export function SetupPage() {
                     type="button"
                     data-s={stepState}
                     aria-current={i === step ? "step" : undefined}
+                    disabled={busy}
                     onClick={() => i <= step && setStep(i)}
                     className={cn(
                       "step-i border-0 bg-transparent transition-colors",
@@ -198,6 +204,8 @@ export function SetupPage() {
           {step === 2 && (
             <ProjectSourcePicker
               submitLabel={t("setup.addProjectFinish")}
+              disabled={saving}
+              onCreatingChange={setCreatingProject}
               onCreated={(id) => void finish(id)}
             />
           )}
@@ -224,6 +232,7 @@ export function SetupPage() {
                 size="sm"
                 variant="outline"
                 data-testid="setup-save-retry"
+                disabled={busy}
                 onClick={() => void finish(saveFailure.projectId)}
               >
                 {t("setup.saveRetry")}
@@ -235,14 +244,14 @@ export function SetupPage() {
             <Button
               variant="ghost"
               className="text-muted-foreground"
-              disabled={saving}
+              disabled={busy}
               onClick={() => void finish()}
             >
               {t("setup.skip")}
             </Button>
             {step < 2 ? (
               <Button
-                disabled={(step === 0 && !ready) || waitingForSdk}
+                disabled={busy || (step === 0 && !ready) || waitingForSdk}
                 onClick={() => void next()}
               >
                 {waitingForSdk
@@ -255,7 +264,7 @@ export function SetupPage() {
                 {waitingForSdk ? <Loader2 className="animate-spin" /> : <ArrowRight />}
               </Button>
             ) : (
-              <Button variant="outline" disabled={saving} onClick={() => void finish()}>
+              <Button variant="outline" disabled={busy} onClick={() => void finish()}>
                 {t("setup.addLater")}
               </Button>
             )}

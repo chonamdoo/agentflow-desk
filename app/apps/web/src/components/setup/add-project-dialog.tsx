@@ -160,9 +160,13 @@ function classifyProjectAddRemediation(
 /** Pick a local folder (server-side picker) or clone a GitHub repo. Shared by setup and the sidebar. */
 export function ProjectSourcePicker({
   onCreated,
+  onCreatingChange,
+  disabled = false,
   submitLabel,
 }: {
   onCreated: (projectId: string) => void;
+  onCreatingChange?: (creating: boolean) => void;
+  disabled?: boolean;
   submitLabel?: string;
 }) {
   const client = useClient();
@@ -229,6 +233,7 @@ export function ProjectSourcePicker({
       }
     },
     onError: (e) => {
+      onCreatingChange?.(false);
       const classified = classifyProjectAddRemediation(e, lang);
       if (classified) {
         setRemediation(classified);
@@ -239,10 +244,12 @@ export function ProjectSourcePicker({
     },
   });
   useEffect(() => {
-    if (!projectedProjectId) return;
+    if (!pendingProjectId || projectedProjectId !== pendingProjectId) return;
     setPendingProjectId(null);
+    onCreatingChange?.(false);
     onCreated(projectedProjectId);
-  }, [projectedProjectId, onCreated]);
+  }, [pendingProjectId, projectedProjectId, onCreated, onCreatingChange]);
+  const creating = create.isPending || pendingProjectId !== null;
   const valid =
     source === "folder"
       ? Boolean(folder)
@@ -409,15 +416,16 @@ export function ProjectSourcePicker({
           </p>
         ) : null}
         <Button
-          disabled={!valid || create.isPending || pendingProjectId !== null}
+          disabled={disabled || !valid || creating}
           data-testid="add-project-submit"
-          onClick={() =>
+          onClick={() => {
+            onCreatingChange?.(true);
             create.mutate(
               source === "folder"
                 ? { type: "local", path: folder ?? "" }
                 : { type: "clone", url: url.trim() },
-            )
-          }
+            );
+          }}
         >
           {create.isPending
             ? source === "clone"

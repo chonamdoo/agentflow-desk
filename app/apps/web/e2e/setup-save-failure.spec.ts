@@ -86,6 +86,7 @@ test.describe("setup save failure", () => {
     expect(setupPatches).toEqual([]);
     await capture(page, "setup-save-failure-retried");
     await page.reload();
+    await expect(page.getByTestId("home-starter-writing")).toBeVisible({ timeout: 30_000 });
     await expect(page).toHaveURL(`${server.url}/`);
     await expect(page.getByTestId("setup-wizard")).toHaveCount(0);
     await capture(page, "setup-save-failure-reloaded");
