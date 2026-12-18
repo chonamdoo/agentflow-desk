@@ -134,7 +134,8 @@ export function reduceDraft(state: DraftState, action: DraftAction): DraftState 
         return { ...state, ...SETTLED, phase: "closed", notice: "style_changed" };
       return restore(state, "style_changed");
     case "recheckFailed":
-      return sameVersion(state.version, action.at) ? restore(state, "recheck_failed") : state;
+      if (state.phase !== "applied" || !sameVersion(state.version, action.at)) return state;
+      return restore(state, "recheck_failed");
     case "end":
       return write(state, "", { ...SETTLED, phase: "ended", notice: null });
   }

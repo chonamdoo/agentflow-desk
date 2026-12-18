@@ -56,6 +56,22 @@ it.each([
   expect(reduceDraft(applied, { type: "recheckFailed", at: stale })).toBe(applied);
 });
 
+it("restores the original after a failed recheck only while the style is applied", () => {
+  const { ready, pending } = pendingState();
+  const applied = appliedState();
+  const edited = reduceDraft(applied, { type: "edit", at: applied.version, body: "newer" });
+  const cancelled = reduceDraft(pending, { type: "cancel" });
+  for (const state of [ready, pending, edited, cancelled])
+    expect(reduceDraft(state, { type: "recheckFailed", at: state.version })).toBe(state);
+  expect(reduceDraft(edited, { type: "recheckFailed", at: applied.version })).toBe(edited);
+  expect(reduceDraft(applied, { type: "recheckFailed", at: applied.version })).toMatchObject({
+    body: original,
+    original: null,
+    phase: "closed",
+    notice: "recheck_failed",
+  });
+});
+
 it("accepts rapid sequential edits and refuses a delayed one", () => {
   const store = createDraftStore(open());
   const first = store.read().version;

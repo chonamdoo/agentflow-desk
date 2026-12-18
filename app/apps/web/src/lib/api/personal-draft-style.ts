@@ -25,6 +25,8 @@ const RETRYABLE: ReadonlySet<PersonalDraftStyleErrorCode> = new Set([
   "style_unavailable",
 ]);
 
+const MAX_RECONFIRMATIONS = 2;
+
 export function isPersonalAccessLost(error: unknown) {
   return error instanceof StyleSessionEnded || error instanceof StyleUnavailable;
 }
@@ -61,7 +63,6 @@ export async function openPersonalDraft(
     return JSON.stringify(examples.map((item) => item.exampleId).sort());
   }
   async function recheck() {
-    const at = store.read().version;
     try {
       await session.verify();
       if (!checkAccess() || store.read().phase !== "applied") return;
@@ -70,12 +71,15 @@ export async function openPersonalDraft(
         store.dispatch({ type: "examplesChanged" });
     } catch (error) {
       if (isPersonalAccessLost(error)) end();
-      else if (checkAccess()) store.dispatch({ type: "recheckFailed", at });
+      else if (checkAccess() && store.read().phase === "applied")
+        store.dispatch({ type: "recheckFailed", at: store.read().version });
     }
   }
+  let invalidations = 0;
   let checking = false;
   let queued = false;
   async function revalidate() {
+    invalidations += 1;
     if (document.hidden || !checkAccess()) return;
     queued = true;
     if (checking) return;
@@ -140,6 +144,7 @@ export async function openPersonalDraft(
       if (!active()) return;
       const unconfirmed: DraftAction = { type: "failed", run, notice: "unconfirmed", retry: true };
       let posted = false;
+      let confirmed = invalidations;
       let outcome: DraftAction;
       try {
         const before = await readExamples();
@@ -149,6 +154,7 @@ export async function openPersonalDraft(
         appliedExamples = before;
         posted = true;
         const reply = PersonalStyledDraft.safeParse(await session.request(path, "POST", {}));
+        confirmed = invalidations;
         if (
           !reply.success ||
           reply.data.requestId !== draft.requestId ||
@@ -171,6 +177,18 @@ export async function openPersonalDraft(
       if (posted && checkAccess()) {
         try {
           await session.verify();
+          let passes = 0;
+          while (outcome.type === "styled" && active() && confirmed !== invalidations) {
+            if (passes === MAX_RECONFIRMATIONS) {
+              outcome = unconfirmed;
+              break;
+            }
+            passes += 1;
+            confirmed = invalidations;
+            if ((await readExamples()) !== appliedExamples)
+              outcome = { type: "failed", run, notice: "style_changed", retry: false };
+            await session.verify();
+          }
         } catch (error) {
           if (isPersonalAccessLost(error)) {
             end();
