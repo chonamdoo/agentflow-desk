@@ -100,17 +100,49 @@ for (const surface of ["wide", "touch"] as const) {
             const path = new URL(request.url()).pathname;
             if (request.method() === "POST" && path === "/api/sessions") starts.push(path);
           });
-          const refusedOffline = async (text: string) => {
-            const before = starts.length;
-            await input.press("Enter");
+          const draftHeld = async (text: string, startsBefore: number) => {
             await expect(input).toHaveValue(text);
             await expect(page).toHaveURL(new RegExp(`/projects/${project.id}/new`));
-            expect(starts).toHaveLength(before);
+            expect(starts).toHaveLength(startsBefore);
             expect(readMarkerCalls(log)).toHaveLength(expected.length);
           };
-          const submit = async () => {
-            const button = root.getByRole("button", { name: /^(Send|전송|보내기)$/ });
+          const button = root.getByRole("button", { name: /^(Send|전송|보내기)$/ });
+          const refusedOffline = async (
+            text: string,
+            startsBefore: number,
+            expectRefusal: () => Promise<void>,
+          ) => {
             await expect(button).toBeEnabled();
+            expect(await page.evaluate(() => navigator.onLine)).toBe(false);
+            const control = touch ? button : input;
+            const activation = await control.evaluateHandle(
+              (node, type) => {
+                const seen = { trusted: false, prevented: false };
+                window.addEventListener(
+                  type,
+                  (event) => {
+                    if (!(event.target instanceof Node) || !node.contains(event.target)) return;
+                    seen.trusted = event.isTrusted;
+                    seen.prevented = event.defaultPrevented;
+                  },
+                  { once: true },
+                );
+                return seen;
+              },
+              touch ? "click" : "keydown",
+            );
+            if (touch) await button.tap();
+            else await input.press("Enter");
+            await expect.poll(() => activation.evaluate((seen) => seen.trusted)).toBe(true);
+            if (!touch) expect(await activation.evaluate((seen) => seen.prevented)).toBe(true);
+            await expectRefusal();
+            await expect(button).toBeEnabled();
+            await draftHeld(text, startsBefore);
+          };
+          const submit = async (startsBefore = starts.length) => {
+            await expect(button).toBeEnabled();
+            expect(starts).toHaveLength(startsBefore);
+            expect(readMarkerCalls(log)).toHaveLength(expected.length);
             await activate(button);
             await expect(page).toHaveURL(/\/sessions\//, { timeout: 30_000 });
             const id = new URL(page.url()).pathname.split("/sessions/")[1]?.split("/")[0] ?? "";
@@ -143,20 +175,28 @@ for (const surface of ["wide", "touch"] as const) {
           await activate(quote);
           await expect(page.getByTestId("recall-quote-text")).toHaveText(instruction);
           await input.fill("quoted request");
+          await expect(button).toBeEnabled();
+          const startsBeforeQuoteOffline = starts.length;
           await page.context().setOffline(true);
-          await expect(page.getByTestId("recall-quote-reason")).toHaveAttribute(
-            "data-reason",
-            "offline",
-          );
-          await refusedOffline("quoted request");
+          const quoteRefusal = async () => {
+            const reason = page.getByTestId("recall-quote-reason");
+            await expect(reason).toHaveAttribute("data-reason", "offline");
+            await expect(reason).toHaveText(
+              /^(Disconnected from the server|서버와 연결이 끊겨 확인할 수 없습니다)$/,
+            );
+            await expect(reason).toBeVisible();
+          };
+          await quoteRefusal();
+          await refusedOffline("quoted request", startsBeforeQuoteOffline, quoteRefusal);
           await page.context().setOffline(false);
           await expect(page.getByTestId("recall-quote-text")).toHaveText(instruction, {
             timeout: 30_000,
           });
-          await expect(input).toHaveValue("quoted request");
-          const quoted = await submit();
+          await expect(page.getByTestId("recall-quote-reason")).toHaveCount(0);
+          await draftHeld("quoted request", startsBeforeQuoteOffline);
+          const quoted = await submit(startsBeforeQuoteOffline);
           await delivered(quoted, 1, 1);
-          expect(starts).toHaveLength(1);
+          expect(starts).toHaveLength(startsBeforeQuoteOffline + 1);
           await api("POST", `/sessions/${quoted}/messages`, {
             input: { text: "same chat without a quote", attachments: [] },
           });
@@ -235,6 +275,8 @@ for (const surface of ["wide", "touch"] as const) {
           await settings.reload();
           await openConfirm();
 
+          await expect(button).toBeEnabled();
+          const startsBeforeMemoryOffline = starts.length;
           await page.context().setOffline(true);
           await expect(settings.getByTestId("recall-settings-unavailable")).toHaveAttribute(
             "data-reason",
@@ -245,10 +287,23 @@ for (const surface of ["wide", "touch"] as const) {
             "data-reason",
             "offline",
           );
-          await refusedOffline(openDraft);
+          const offlineToast = page
+            .locator("[data-sonner-toast]")
+            .filter({ hasText: "Couldn't start the session" })
+            .filter({ hasText: /You are offline\.|오프라인 상태입니다\./ });
+          await expect(offlineToast).toHaveCount(0);
+          await refusedOffline(openDraft, startsBeforeMemoryOffline, () =>
+            expect(offlineToast).toBeVisible(),
+          );
           await page.context().setOffline(false);
           await expect(confirm).toBeEnabled({ timeout: 30_000 });
+          await expect(panel.getByTestId(`recall-memory-${memoryId}`)).toContainText(instruction, {
+            timeout: 30_000,
+          });
+          await expect(panel.getByTestId("recall-memory-unavailable")).toHaveCount(0);
+          await expect(page.getByTestId("recall-quote-banner")).toHaveCount(0);
           expect(await memoryStatus()).toBe("active");
+          await draftHeld(openDraft, startsBeforeMemoryOffline);
 
           const revocation = revokeResponse();
           await activate(confirm);
@@ -257,8 +312,9 @@ for (const surface of ["wide", "touch"] as const) {
           expect(await memoryStatus()).toBe("revoked");
           await settings.close();
 
-          await expect(input).toHaveValue(openDraft);
-          await delivered(await submit(), 1, 0);
+          await draftHeld(openDraft, startsBeforeMemoryOffline);
+          await delivered(await submit(startsBeforeMemoryOffline), 1, 0);
+          expect(starts).toHaveLength(startsBeforeMemoryOffline + 1);
 
           await server.restart();
           await page.goto(server.launchUrl);
