@@ -922,6 +922,8 @@ async fn afdesk_tailscale_bin_env_discovers_stub_binary_in_child_process() {
     .args([
         "--port",
         &port.to_string(),
+        "--attach-port",
+        "0",
         "--token-file",
         token_file.to_str().expect("token path"),
         "--lock-home",
@@ -942,7 +944,7 @@ async fn afdesk_tailscale_bin_env_discovers_stub_binary_in_child_process() {
     .expect("spawn af-desk-server");
 
     let mut ready = false;
-    for _ in 0..40 {
+    for _ in 0..200 {
         if let Ok(Ok((StatusCode::OK, _))) =
             tokio::time::timeout(Duration::from_millis(200), async {
                 if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {

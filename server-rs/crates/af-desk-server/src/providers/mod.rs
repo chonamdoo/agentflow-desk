@@ -2133,7 +2133,8 @@ pub enum TurnTransport {
 
 impl TurnTransport {
     /// Returns `true` when this turn runs over a persistent ACP stdio connection.
-    pub const fn is_acp(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) const fn is_acp(&self) -> bool {
         match self {
             Self::OneShotCli { .. } => false,
             Self::AcpSession { .. } => true,

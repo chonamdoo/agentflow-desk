@@ -857,7 +857,8 @@ pub fn recall_scope_unverified() -> RecallScope {
     ))
 }
 
-pub fn recall_scope_without_bearer(actor: &str) -> RecallScope {
+#[cfg(test)]
+fn recall_scope_without_bearer(actor: &str) -> RecallScope {
     scope_from_bearer(actor, None, |_| None)
 }
 

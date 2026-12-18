@@ -2805,6 +2805,7 @@ impl DeskDb {
     }
 
     /// Returns `true` when another live (`archived_at IS NULL`) session with `worktree_removed_at IS NULL` still references `worktree_path` via `worktree_path` or `cwd`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn has_other_live_session_in_worktree(
         &self,
         session_id: &str,

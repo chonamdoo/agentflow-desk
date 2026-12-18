@@ -568,6 +568,7 @@ pub fn render_handoff_summary_block(
 }
 
 /// Single clean DB seam called by `bot_chat_runner` to persist a DC1-safe, watermarked `af-checkpoint/2` checkpoint.
+#[cfg(any(test, feature = "test-support"))]
 pub fn compact_bot_conversation_checkpoint_structured(
     db: &DeskDb,
     request: &BotCompactionRequest<'_>,

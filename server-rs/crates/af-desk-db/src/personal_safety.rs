@@ -534,6 +534,7 @@ impl DeskDb {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn owns_personal_safety_marker(
         &self,
         deployment_id: &str,
@@ -662,6 +663,7 @@ impl DeskDb {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn personal_safety_stops(&self) -> Result<Vec<PersonalSafetyStop>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(

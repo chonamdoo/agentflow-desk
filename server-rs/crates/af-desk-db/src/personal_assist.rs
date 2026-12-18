@@ -104,6 +104,8 @@ pub struct Suggestion {
     pub claimed_at_ms: i64,
     pub lease_expires_at_ms: i64,
     pub shown_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,6 +127,8 @@ pub struct FeaturePrefs {
     pub opted_out: bool,
     pub snoozed_until_ms: Option<i64>,
     pub dismissed_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -314,11 +318,12 @@ fn suggestion_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Suggestion> 
         claimed_at_ms: row.get(7)?,
         lease_expires_at_ms: row.get(8)?,
         shown_at_ms: row.get(9)?,
+        closed_at_ms: row.get(10)?,
     })
 }
 
 const SUGGESTION_COLUMNS: &str = "suggestion_id, account_id, feature, request_id, device_id, \
-     status, evidence_count, claimed_at_ms, lease_expires_at_ms, shown_at_ms";
+     status, evidence_count, claimed_at_ms, lease_expires_at_ms, shown_at_ms, closed_at_ms";
 
 fn suggestion_by_id_on_conn(
     conn: &Connection,
@@ -357,7 +362,7 @@ fn suggestion_for_request_on_conn(
 fn prefs_on_conn(conn: &Connection, account_id: &str) -> Result<FeaturePrefs, DbError> {
     let row = conn
         .query_row(
-            "SELECT opted_out, snoozed_until_ms, dismissed_at_ms \
+            "SELECT opted_out, snoozed_until_ms, dismissed_at_ms, updated_at_ms \
              FROM personal_assist_feature_prefs WHERE account_id = ?1 AND feature = ?2",
             params![account_id, FEATURE_REPLY_STYLE],
             |r| {
@@ -365,17 +370,20 @@ fn prefs_on_conn(conn: &Connection, account_id: &str) -> Result<FeaturePrefs, Db
                     r.get::<_, i64>(0)?,
                     r.get::<_, Option<i64>>(1)?,
                     r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
                 ))
             },
         )
         .optional()?;
-    let (opted_out, snoozed_until_ms, dismissed_at_ms) = row.unwrap_or((0, None, None));
+    let (opted_out, snoozed_until_ms, dismissed_at_ms, updated_at_ms) =
+        row.unwrap_or((0, None, None, None));
     Ok(FeaturePrefs {
         account_id: account_id.to_string(),
         feature: FEATURE_REPLY_STYLE.to_string(),
         opted_out: opted_out == 1,
         snoozed_until_ms,
         dismissed_at_ms,
+        updated_at_ms,
     })
 }
 
@@ -766,6 +774,7 @@ impl DeskDb {
         )?;
         let mut prefs = prefs_on_conn(&tx, &existing.account_id)?;
         prefs.dismissed_at_ms = Some(now_ms);
+        prefs.updated_at_ms = Some(now_ms);
         match action {
             FeedbackAction::Dismiss => prefs.snoozed_until_ms = Some(now_ms + DISMISS_COOLDOWN_MS),
             FeedbackAction::OptOut => prefs.opted_out = true,
@@ -788,6 +797,7 @@ impl DeskDb {
         crate::personal_safety::require_clear(&tx)?;
         let mut prefs = prefs_on_conn(&tx, &account_id)?;
         prefs.opted_out = false;
+        prefs.updated_at_ms = Some(now_ms);
         upsert_prefs_on_conn(&tx, &prefs, now_ms)?;
         tx.commit()?;
         Ok(prefs)
@@ -912,6 +922,7 @@ impl DeskDb {
         Ok(removed)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn personal_style_prompt_examples(
         &self,
         account_id: &str,
