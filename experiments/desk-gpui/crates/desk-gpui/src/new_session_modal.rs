@@ -16,9 +16,9 @@ use desk_protocol::{
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle,
-    SharedString, Stateful, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div,
-    prelude::*, px, rgb, rgba, size,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    ScrollHandle, SharedString, Stateful, Styled, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
@@ -1795,6 +1795,7 @@ impl NewSessionModal {
     pub fn close_modal_cleanup(&mut self, cx: &mut Context<Self>) {
         self.state.close_modal();
         self.model_picker_open = false;
+        self.starter_space_held = false;
         cx.notify();
     }
 
@@ -2146,11 +2147,11 @@ impl NewSessionModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.state.modal_open || self.state.composer.is_composing() {
-            return false;
-        }
         if !is_held {
             self.starter_space_held = false;
+        }
+        if !self.state.modal_open || self.state.composer.is_composing() {
+            return false;
         }
         match key {
             "tab" if !self.model_picker_open => {
@@ -2207,6 +2208,12 @@ impl NewSessionModal {
         self.starter_reveal.request();
         cx.notify();
         true
+    }
+
+    pub(crate) fn release_starter_key(&mut self, key: &str) {
+        if key == "space" {
+            self.starter_space_held = false;
+        }
     }
 
     fn activate_starter_key_target(&mut self, target: StarterKeyTarget, cx: &mut Context<Self>) {
@@ -3178,11 +3185,11 @@ impl EntityInputHandler for NewSessionModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(text, " " | "\u{a0}" | "\u{3000}")
+        if self.starter_space_held
+            && range_utf16.is_none()
+            && text == " "
             && !self.state.composer.is_composing()
-            && self.focused_starter_target(window).is_some()
         {
-            self.handle_starter_key("space", false, false, window, cx);
             return;
         }
         self.return_focus_to_composer(window);
@@ -3461,6 +3468,9 @@ impl Render for NewSessionModal {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                this.release_starter_key(event.keystroke.key.as_str());
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
             .max_w(px(dim::legacy::D640))

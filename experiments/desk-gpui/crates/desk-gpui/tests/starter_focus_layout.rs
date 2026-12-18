@@ -187,12 +187,17 @@ fn verify_toggle_keys(probe: &Probe, submits: &AtomicUsize, cx: &mut App) {
     probe.assert_focus(cx, toggle, "space expands");
     probe.press(cx, "shift-space");
     expect(cx, false, "한글", "shift-space hides");
-    probe.with(cx, |m, window, cx| {
-        m.replace_text_in_range(None, " ", window, cx);
-    });
-    probe.draw(cx);
-    expect(cx, true, "한글", "space delivered as text input expands");
-    probe.assert_focus(cx, toggle, "space delivered as text input");
+    for _ in 0..3 {
+        probe.with(cx, |m, window, cx| {
+            m.replace_text_in_range(None, " ", window, cx);
+        });
+        probe.draw(cx);
+        expect(cx, false, "한글", "text callback of a consumed space");
+        probe.assert_focus(cx, toggle, "text callback of a consumed space");
+    }
+    probe.press(cx, "space");
+    expect(cx, true, "한글", "next space key expands");
+    probe.assert_focus(cx, toggle, "next space key expands");
 
     probe.with(cx, |m, _, _| m.state.composer.clear());
     probe.draw(cx);
@@ -203,7 +208,9 @@ fn verify_toggle_keys(probe: &Probe, submits: &AtomicUsize, cx: &mut App) {
     probe.assert_focus(cx, toggle, "toggle before prefill");
 
     probe.with(cx, |m, window, cx| {
-        m.state.composer.replace_text_in_range(None, "미리 채운 초안");
+        m.state
+            .composer
+            .replace_text_in_range(None, "미리 채운 초안");
         assert!(m.handle_starter_key("enter", false, false, window, cx));
         assert!(m.focus_handle.is_focused(window));
         assert!(!m.handle_starter_key("enter", false, false, window, cx));
@@ -223,6 +230,91 @@ fn verify_toggle_keys(probe: &Probe, submits: &AtomicUsize, cx: &mut App) {
         m.state.modal_open = true;
     });
     probe.draw(cx);
+}
+
+fn verify_native_space(probe: &Probe, cx: &mut App) {
+    let toggle = StarterKeyTarget::ToggleVisibility;
+    let native_space = |cx: &mut App, held: bool| {
+        probe.with(cx, |m, window, cx| {
+            m.handle_starter_key("space", false, held, window, cx);
+            m.replace_text_in_range(None, " ", window, cx);
+        });
+        probe.draw(cx);
+    };
+    let release = |cx: &mut App| probe.with(cx, |m, _, _| m.release_starter_key("space"));
+    let text = |cx: &mut App| probe.with(cx, |m, _, _| m.state.composer.text().to_string());
+    let shown = |cx: &mut App| probe.with(cx, |m, _, _| m.state.should_show_starter_section());
+
+    probe.tab_to(cx, StarterKeyTarget::Example("plan_change"));
+    native_space(cx, false);
+    let filled = text(cx);
+    assert!(!filled.is_empty() && !filled.ends_with(' '));
+    probe.assert_focus(cx, None, "native space fills the draft");
+    for _ in 0..3 {
+        native_space(cx, true);
+        assert_eq!(text(cx), filled, "repeat after focus moved to the composer");
+    }
+    release(cx);
+    native_space(cx, false);
+    native_space(cx, true);
+    assert_eq!(text(cx), format!("{filled}  "), "typed space and repeat");
+    release(cx);
+    probe.with(cx, |m, _, _| m.state.composer.clear());
+    probe.draw(cx);
+
+    probe.tab_to(cx, toggle);
+    native_space(cx, false);
+    for _ in 0..3 {
+        native_space(cx, true);
+        assert!(!shown(cx), "repeat must not toggle again");
+        assert_eq!(text(cx), "");
+        probe.assert_focus(cx, Some(toggle), "repeat on the toggle");
+    }
+    release(cx);
+    native_space(cx, false);
+    assert!(shown(cx), "a new press after release toggles once");
+    probe.with(cx, |m, window, cx| {
+        m.replace_text_in_range(Some(0..0), "\u{3000}", window, cx);
+        assert_eq!(m.state.composer.text(), "\u{3000}", "edit while held");
+        m.state.composer.clear();
+    });
+    release(cx);
+    probe.draw(cx);
+
+    for (range, input, expected) in [
+        (None, " ", "가나 "),
+        (None, "\u{a0}", "가나\u{a0}"),
+        (None, "\u{3000}", "가나\u{3000}"),
+        (Some(0..1), " ", " 나"),
+        (Some(0..1), "\u{a0}", "\u{a0}나"),
+        (Some(0..1), "\u{3000}", "\u{3000}나"),
+    ] {
+        probe.tab_to(cx, toggle);
+        probe.with(cx, |m, window, cx| {
+            m.state.composer.replace_text_in_range(None, "가나");
+            assert!(!m.state.composer.is_composing());
+            assert_eq!(m.focused_starter_target(window), Some(toggle));
+            m.replace_text_in_range(range, input, window, cx);
+            assert_eq!(m.state.composer.text(), expected);
+            assert!(m.focus_handle.is_focused(window));
+            assert!(!m.state.starter_hidden, "text input must not activate");
+            m.state.composer.clear();
+        });
+        probe.draw(cx);
+    }
+
+    probe.tab_to(cx, toggle);
+    probe.with(cx, |m, window, cx| {
+        m.replace_and_mark_text_in_range(None, "か", None, window, cx);
+        assert!(m.state.composer.is_composing());
+        m.replace_text_in_range(None, "\u{3000}", window, cx);
+        assert_eq!(m.state.composer.text(), "\u{3000}");
+        assert!(!m.state.composer.is_composing());
+        m.state.composer.clear();
+    });
+    probe.draw(cx);
+    assert!(shown(cx));
+    probe.assert_focus(cx, None, "IME commit");
 }
 
 fn verify_issue_panel_focus(probe: &Probe, cx: &mut App, project_id: &str) {
@@ -428,6 +520,7 @@ fn verify(probe: &Probe, submits: &AtomicUsize, cx: &mut App) {
         assert_eq!(m.state.composer.cursor_utf8(), 3);
     });
     verify_toggle_keys(probe, submits, cx);
+    verify_native_space(probe, cx);
 
     probe.press(cx, "shift-tab");
     probe.assert_focus(
