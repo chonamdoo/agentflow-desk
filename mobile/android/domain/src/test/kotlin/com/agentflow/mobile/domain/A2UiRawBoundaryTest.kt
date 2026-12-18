@@ -393,4 +393,73 @@ class A2UiRawBoundaryTest {
             assertTrue("$id: $merged", merged.single() is GenUiGateResult.DegradedToProse)
         }
     }
+
+    private val reset = """{"type":"STATE_SNAPSHOT","snapshot":{},"timestamp":5}"""
+
+    private fun live(messageId: String, content: String): String =
+        """{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:$messageId","activityType":"genui","content":$content,"timestamp":5}"""
+
+    private fun show(vararg frames: String): List<GenUiGateResult> {
+        var state = AgUiStreamState()
+        var shown = emptyList<GenUiGateResult>()
+        for (frame in frames) {
+            state = AgUiStateReducer.reduce(state, AgUiEventParser.parse(frame, streamBotId = "bot-a"))
+            shown = GenUiActivityMapper.mergeMonotonic(shown, GenUiActivityMapper.evaluate("봇", state.activities.values), null)
+        }
+        return shown
+    }
+
+    @Test
+    fun everyMessageOfABlockSharesItsSubmission() {
+        val open = live("first", choice("gen_1"))
+        val submitted = live("second", choice("gen_1", "\"status\":\"submitted\","))
+        val sequences = listOf(
+            listOf(open, submitted),
+            listOf(submitted, open),
+            listOf(open, submitted, open),
+            listOf(open, submitted, reset, open),
+            listOf(open, submitted, reset, live("third", choice("gen_1"))),
+        )
+        for (frames in sequences) {
+            val card = show(*frames.toTypedArray()).single() as GenUiGateResult.Allowed
+            assertTrue("$frames", card.isSubmitted)
+            assertEquals("$frames", "genui:gen_1", card.id)
+        }
+
+        val reused = show(open, submitted, reset, live("first", choice("gen_2"))).map { it as GenUiGateResult.Allowed }
+        assertEquals(listOf("genui:gen_1", "genui:gen_2"), reused.map { it.id })
+        assertEquals(listOf(false, true), reused.map { it.isOpen })
+    }
+
+    @Test
+    fun aRejectedCardNeverCountsAsSubmitted() {
+        val open = live("first", choice("gen_1"))
+        val claim = "\"status\":\"submitted\","
+        val rejected = listOf(
+            live("first", choice("gen_1", claim + "\"messages\":[],")),
+            live("first", choice("gen_1", claim + "\"components\":[1],")),
+            live("first", """{"blockId":"gen_1",$claim"kind":"approval_button"}"""),
+        )
+        for (frame in rejected) {
+            assertTrue(frame, show(frame).single() is GenUiGateResult.DegradedToProse)
+            assertTrue(frame, (show(frame, open).single() as GenUiGateResult.Allowed).isOpen)
+            assertTrue(frame, (show(frame, reset, open).single() as GenUiGateResult.Allowed).isOpen)
+        }
+    }
+
+    @Test
+    fun aForbiddenKindClosesTheOpenCardOfItsBlock() {
+        val open = live("first", choice("gen_1"))
+        val forbidden = live("first", """{"blockId":"gen_1","kind":"approval_button","title":"승인"}""")
+        for (frames in listOf(listOf(open, forbidden), listOf(open, forbidden, reset))) {
+            val closed = show(*frames.toTypedArray()).single() as GenUiGateResult.DegradedToProse
+            assertEquals("genui:gen_1", closed.id)
+            val cached = hydrate(choice("gen_1"), choice("other"))
+            val kept = GenUiActivityMapper.withoutClosedCards(cached, listOf(closed))
+            assertEquals(listOf("other"), kept.map { (it as GenUiGateResult.Allowed).blockId })
+        }
+        assertTrue((show(open, forbidden, open).single() as GenUiGateResult.Allowed).isOpen)
+        val submitted = live("first", choice("gen_1", "\"status\":\"submitted\","))
+        assertTrue((show(submitted, forbidden).single() as GenUiGateResult.Allowed).isSubmitted)
+    }
 }

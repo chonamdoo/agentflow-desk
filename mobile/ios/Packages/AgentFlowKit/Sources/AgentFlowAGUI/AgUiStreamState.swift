@@ -47,6 +47,7 @@ public struct AgUiActivityItem: Identifiable, Sendable, Equatable {
     private(set) var boundBlockId: String?
     private(set) var boundBotId: String?
     private(set) var isRejected = false
+    private var contentBeforeInference: [String: JsonValue]?
 
     public init(id: String, activityType: String, content: [String: JsonValue], timestamp: Int64) {
         self.id = id
@@ -70,19 +71,18 @@ public struct AgUiActivityItem: Identifiable, Sendable, Equatable {
         case .snapshot(let incoming, let replace):
             let canRecover = replace && (boundBotId == nil || boundBotId == event.claimedBotId)
             guard !isRejected || canRecover else { return false }
-            return commitGenUi(replace ? incoming : content.merging(incoming) { _, next in next }, from: event)
+            return commitGenUi(replace ? incoming : recordedContent.merging(incoming) { _, next in next }, from: event)
         case .patch(let operations):
             guard !isRejected else { return false }
             guard A2UiSurfaceReader.isSafePatch(operations),
-                  let patched = try? JsonPatchReducer.apply(operations, to: content) else { return rejectGenUi() }
+                  let patched = try? JsonPatchReducer.apply(operations, to: recordedContent) else { return rejectGenUi() }
             return commitGenUi(patched, from: event)
         }
     }
 
     private func isTarget(of event: GenUiActivityEvent) -> Bool {
-        guard GenUiActivityMapper.isGenUi(activityType), id.utf8.elementsEqual(event.messageId.utf8),
-              !event.hasConflictingBotIds else { return false }
-        return boundBotId == nil || event.claimedBotId == nil || boundBotId == event.claimedBotId
+        GenUiActivityMapper.isGenUi(activityType) && id.utf8.elementsEqual(event.messageId.utf8)
+            && event.isAddressed(to: boundBotId)
     }
 
     private mutating func commitGenUi(_ candidate: [String: JsonValue], from event: GenUiActivityEvent) -> Bool {
@@ -91,12 +91,13 @@ public struct AgUiActivityItem: Identifiable, Sendable, Equatable {
         guard let blockId = GenUiActivityMapper.verifiedBlockId(of: candidate, messageId: id),
               boundBlockId == nil || boundBlockId == blockId,
               contentBotId == nil || contentBotId == botId else { return rejectGenUi() }
-        boundBlockId = blockId
-        boundBotId = botId
         if let rejected = GenUiActivityMapper.rejectedSurfaceContent(of: candidate, blockId: blockId) {
             return rejectGenUi(keeping: rejected)
         }
+        boundBlockId = blockId
+        boundBotId = botId
         content = candidate
+        contentBeforeInference = nil
         timestamp = event.timestamp
         isRejected = false
         return true
@@ -106,13 +107,21 @@ public struct AgUiActivityItem: Identifiable, Sendable, Equatable {
         keeping rejected: [String: JsonValue] = GenUiActivityMapper.rejectedContent
     ) -> Bool {
         content = rejected
+        contentBeforeInference = nil
         isRejected = true
         return false
     }
 
-    var isSubmittedGenUi: Bool { content["status"] == .string("submitted") }
+    private var recordedContent: [String: JsonValue] { contentBeforeInference ?? content }
 
-    mutating func keepSubmitted() {
+    var recordedSubmissionBlockId: String? {
+        let isSubmitted = !isRejected && recordedContent["status"] == .string("submitted")
+        return isSubmitted ? boundBlockId : nil
+    }
+
+    mutating func inferSubmission() {
+        guard !isRejected, contentBeforeInference == nil, recordedSubmissionBlockId == nil else { return }
+        contentBeforeInference = content
         content["status"] = .string("submitted")
     }
 }
@@ -149,23 +158,26 @@ public struct AgUiSessionState: Sendable, Equatable {
     public var progressGuard: ProgressLivenessGuard
     public var botChatRevision: Int
     public private(set) var botResyncRevision = 0
-    private var submittedGenUiOwners: [String: Set<String>] = [:]
+    private var submittedGenUiOwners: [String: Set<String?>] = [:]
 
     public mutating func requestBotResync() {
         botChatRevision += 1
         botResyncRevision += 1
     }
 
-    fileprivate mutating func retainGenUiSubmission(at index: Int) {
-        guard let blockId = activities[index].boundBlockId else { return }
-        let owner = activities[index].boundBotId
-        if activities[index].isSubmittedGenUi {
-            submittedGenUiOwners[blockId, default: []].insert(owner ?? "")
-            return
+    fileprivate mutating func settleGenUiSubmissions(changedAt changedIndex: Int) {
+        let changed = activities[changedIndex]
+        if let blockId = changed.recordedSubmissionBlockId {
+            submittedGenUiOwners[blockId, default: []].insert(changed.boundBotId)
         }
-        guard !activities[index].isRejected, let owners = submittedGenUiOwners[blockId] else { return }
-        let isSameBot = owner.map { owners.contains($0) || owners.contains("") } ?? true
-        if isSameBot { activities[index].keepSubmitted() }
+        for index in activities.indices where hasSubmission(for: activities[index]) {
+            activities[index].inferSubmission()
+        }
+    }
+
+    private func hasSubmission(for activity: AgUiActivityItem) -> Bool {
+        guard let blockId = activity.boundBlockId, let owners = submittedGenUiOwners[blockId] else { return false }
+        return activity.boundBotId == nil || owners.contains(nil) || owners.contains(activity.boundBotId)
     }
 
     public var activeConversationId: String?
@@ -678,14 +690,14 @@ public enum AgUiStateReducer {
         var isApplied = false
         if let index = state.activities.firstIndex(where: { $0.id.utf8.elementsEqual(event.messageId.utf8) }) {
             isApplied = state.activities[index].applyGenUi(event)
-            state.retainGenUiSubmission(at: index)
+            state.settleGenUiSubmissions(changedAt: index)
         } else if event.createsActivity, !event.hasConflictingBotIds,
                   GenUiActivityMapper.namesABlock(event.messageId)
                     || !state.activities.contains(where: { $0.id == event.messageId }) {
             var activity = AgUiActivityItem(opening: event)
             isApplied = activity.applyGenUi(event)
             state.activities.append(activity)
-            state.retainGenUiSubmission(at: state.activities.count - 1)
+            state.settleGenUiSubmissions(changedAt: state.activities.count - 1)
         }
         if !isApplied { state.patchFailureCount += 1 }
     }

@@ -534,7 +534,7 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
             try container.encode(patch, forKey: .patch)
             try container.encode(timestamp, forKey: .timestamp)
         case .genUiActivity(let event):
-            try container.encodeIfPresent(event.botId, forKey: .botId)
+            try container.encodeIfPresent(event.hidesOwner ? nil : event.botId, forKey: .botId)
             try event.wireEvent.encode(to: encoder)
         case .custom(let name, let value, let timestamp):
             try container.encode("CUSTOM", forKey: .type)

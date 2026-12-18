@@ -668,6 +668,23 @@ class GenUiRawFrameTest {
     }
 
     @Test
+    fun aRoutingNameUsedAsAValueNeverHidesTheFrame() {
+        val fromA = open.from("\"bot-a\"")
+        for (name in listOf("messageId", "botId", "message\\u0049d")) {
+            for (content in listOf("""{"title":"$name"}""", """{"tags":["$name","x"]}""", """{"tags":["x","$name"]}""")) {
+                val frame = snapshot(content)
+                for (cut in listOf(frame.dropLast(1), frame.substringBefore("},\"timestamp\""))) {
+                    assertTrue(cut, reduce(cut).activities.isEmpty())
+                    assertClosed("gen_1", reduce(open, cut))
+                    val owned = reduce(fromA, cut)
+                    assertClosed("gen_1", owned)
+                    assertEquals(cut, "bot-a", activity(owned).botId)
+                }
+            }
+        }
+    }
+
+    @Test
     fun timestampIsReadExactlyFromItsToken() {
         val stamp = "\"timestamp\":1"
         val exact = listOf(

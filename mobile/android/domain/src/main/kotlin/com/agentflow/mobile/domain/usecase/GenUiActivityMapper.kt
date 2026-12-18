@@ -263,7 +263,7 @@ object GenUiActivityMapper {
                         allowOptions = validated.kind == GenUiAllowedKind.SELECT_LIST,
                     )
                     return GenUiRequest(
-                        id = activity.messageId,
+                        id = "$MESSAGE_ID_PREFIX$safeId",
                         botDisplayName = botDisplayName,
                         componentType = validated.kind.wireType,
                         title = validated.title,
@@ -295,7 +295,7 @@ object GenUiActivityMapper {
             allowOptions = allowOptions,
         )
         return GenUiRequest(
-            id = activity.messageId,
+            id = "$MESSAGE_ID_PREFIX$submissionId",
             botDisplayName = botDisplayName,
             componentType = componentType,
             title = title,

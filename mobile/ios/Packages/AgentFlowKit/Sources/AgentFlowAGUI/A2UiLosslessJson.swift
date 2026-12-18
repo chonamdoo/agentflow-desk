@@ -13,6 +13,7 @@ struct A2UiLosslessJson {
     private static let eventKeys: Set<String> = [
         "type", "activityType", "messageId", "botId", "content", "patch", "replace", "timestamp"
     ]
+    private static let routingKeys = ["messageId", "botId"]
 
     private enum Scope {
         case plain, record, replay
@@ -133,8 +134,8 @@ struct A2UiLosslessJson {
                     entry.blockId = reader.boundedText(at: source)
                 case "block":
                     entry.hasObjectBlock = reader.isObject(at: source)
-                    let blockIds = reader.memberStrings("blockId", at: source).values
-                    let blockBotIds = reader.memberStrings("botId", at: source).values
+                    let blockIds = reader.memberStrings("blockId", at: source)
+                    let blockBotIds = reader.memberStrings("botId", at: source)
                     if blockIds.count > 1 || blockBotIds.count > 1 { entry.hasAmbiguousIdentity = true }
                     botIds.formUnion(blockBotIds.compactMap(Self.exactBotId))
                     if nodes != nil { entry.block = try? reader.parse(at: source, scope: .record) }
@@ -186,96 +187,77 @@ struct A2UiLosslessJson {
         return .object(labels)
     }
 
-    private func memberStrings(_ key: String, at range: Range<Int>) -> (values: [String?], isComplete: Bool) {
-        guard isObject(at: range) else { return ([], true) }
+    private func memberStrings(_ key: String, at range: Range<Int>) -> [String?] {
+        guard isObject(at: range) else { return [] }
         var reader = A2UiLosslessJson(bytes, range: range)
         var values: [String?] = []
-        do {
-            try reader.namedMembers { name, reader in
-                let source = try reader.skippedRange()
-                if name == key { values.append(reader.string(at: source)) }
-            }
-            try reader.finish()
-            return (values, true)
-        } catch {
-            return (writtenStrings(key, in: range), false)
+        let unread = reader.scanMembers { name, source, isReadable in
+            if name == key { values.append(isReadable ? string(at: source) : nil) }
         }
+        guard let unread else { return values }
+        return values + strayMembers(key, in: unread.text).map { strayString(at: $0.value) }
     }
 
-    private func writtenStrings(_ key: String, in range: Range<Int>) -> [String?] {
+    private func strayMembers(_ key: String, in range: Range<Int>) -> [(start: Int, value: Int)] {
         let keyBytes = key.utf8.count * Self.escapedByteWidth + 2
-        var values: [String?] = []
+        var found: [(start: Int, value: Int)] = []
         for start in range where bytes[start] == 0x22 {
             var name = A2UiLosslessJson(bytes, range: start..<min(start + keyBytes, range.upperBound))
             guard let text = try? name.string(), text == key else { continue }
-            var value = A2UiLosslessJson(bytes, range: name.index..<range.upperBound)
-            value.skipSpaces()
-            guard value.take(0x3A) else {
-                values.append(nil)
-                continue
-            }
-            value.skipSpaces()
-            values.append(try? value.string())
+            var rest = A2UiLosslessJson(bytes, range: name.index..<range.upperBound)
+            rest.skipSpaces()
+            guard let next = rest.current, next != 0x2C, next != 0x5D, next != 0x7D else { continue }
+            _ = rest.take(0x3A)
+            rest.skipSpaces()
+            found.append((start: start, value: rest.index))
         }
-        return values
+        return found
     }
 
-    private func claimedBotIds(in contents: [Range<Int>]) -> Set<String>? {
-        var claims: Set<String> = []
-        for range in contents {
-            let found = memberStrings("botId", at: range)
-            let exact = found.values.compactMap(Self.exactBotId)
-            let isSingleInvalidValue = found.isComplete && found.values.count == 1
-            guard exact.count == found.values.count || isSingleInvalidValue else { return nil }
-            claims.formUnion(exact)
-        }
-        return claims
-    }
-
-    private func writtenBotIds() -> Set<String>? {
-        let found = writtenStrings("botId", in: 0..<bytes.count)
-        let exact = found.compactMap(Self.exactBotId)
-        return exact.count == found.count ? Set(exact) : nil
+    private func strayString(at start: Int) -> String? {
+        let window = A2UiReplayLimits.identifierBytes * Self.escapedByteWidth + 2
+        var reader = A2UiLosslessJson(bytes, range: start..<min(start + window, end))
+        return try? reader.string()
     }
 
     static func genUiEnvelope(in text: String) -> GenUiEnvelope {
         var reader = A2UiLosslessJson(Array(text.utf8))
+        let source = reader
         var fields: [String: [Range<Int>]] = [:]
+        var contents: [Range<Int>] = []
         var unusedRanges: [Range<Int>] = []
         var names: Set<[UInt8]> = []
         var occurrences: [String: Int] = [:]
         var hasUniqueNames = true
-        var isReadable = true
-        var isComplete = false
-        do {
-            try reader.namedMembers { name, reader in
-                if let name {
-                    if !names.insert(Array(name.utf8)).inserted { hasUniqueNames = false }
-                    occurrences[name, default: 0] += 1
-                } else {
-                    hasUniqueNames = false
-                }
-                let range = try reader.skippedRange()
-                let readable = reader.readablePrefix(of: range)
-                if let name, eventKeys.contains(name) {
-                    if !readable.isEmpty { fields[name, default: []].append(readable) }
-                } else {
-                    unusedRanges.append(range)
-                }
-                if readable != range { isReadable = false }
+        let unread = reader.scanMembers { name, range, isReadable in
+            if let name {
+                if !names.insert(Array(name.utf8)).inserted { hasUniqueNames = false }
+                occurrences[name, default: 0] += 1
+            } else {
+                hasUniqueNames = false
             }
-            try reader.finish()
-            isComplete = true
-        } catch {
-            isComplete = false
+            guard let name, eventKeys.contains(name) else {
+                unusedRanges.append(range)
+                return
+            }
+            if name == "content" { contents.append(range) }
+            if isReadable { fields[name, default: []].append(range) }
         }
-        let source = reader
+        if let unread {
+            for key in routingKeys {
+                let strays = source.strayMembers(key, in: unread.text).filter { stray in
+                    key != "botId" || unread.lastName != "content" || stray.start >= unread.lastValue.upperBound
+                }
+                occurrences[key, default: 0] += strays.count
+            }
+        }
+        let isComplete = unread == nil
         func strings(_ key: String) -> [String] { (fields[key] ?? []).compactMap { source.string(at: $0) } }
         func tokens(_ key: String) -> [String] { (fields[key] ?? []).compactMap { source.token(at: $0) } }
         func onlyString(_ key: String) -> String? { occurrences[key] == 1 ? strings(key).first : nil }
         let eventTypes = tokens("type")
         let hasActivityEventType = eventTypes.contains { activityEventTypes.contains($0) }
-        let isCutBeforeType = !(isComplete && isReadable) && eventTypes.isEmpty
+        let isCutBeforeType = !isComplete && eventTypes.isEmpty
         guard hasActivityEventType || isCutBeforeType else { return .ordinary }
         let hasGenUiType = tokens("activityType").contains { GenUiActivityMapper.isGenUi($0) }
         let hasGenUiId = strings("messageId").contains { $0.utf8.starts(with: GenUiActivityMapper.messageIdPrefix.utf8) }
@@ -284,29 +266,27 @@ struct A2UiLosslessJson {
         let isUntypedGenUi = hasActivityEventType && isUntyped && hasGenUiId
         guard hasGenUiType || isUntypedGenUi else { return .ordinary }
 
-        guard let messageId = onlyString("messageId"), !messageId.isEmpty,
-              isComplete || source.writtenStrings("messageId", in: 0..<source.bytes.count).count == 1 else {
-            return .untrusted
-        }
+        guard let messageId = onlyString("messageId"), !messageId.isEmpty else { return .untrusted }
         let outerBotId = exactBotId(onlyString("botId"))
-        guard occurrences["botId"] == nil || outerBotId != nil,
-              let claims = isComplete ? source.claimedBotIds(in: fields["content"] ?? []) : source.writtenBotIds() else {
-            return .untrusted
-        }
-        let botIds = claims.union([outerBotId].compactMap { $0 })
+        guard occurrences["botId", default: 0] == 0 || outerBotId != nil else { return .untrusted }
+        let contentBotIds: [String?] = contents.flatMap { source.memberStrings("botId", at: $0) }.map { exactBotId($0) }
+        let botIds = Set((contentBotIds + [outerBotId]).compactMap { $0 })
         guard botIds.count <= 1 else { return .untrusted }
         let botId = botIds.first
-        guard isComplete, isReadable, hasUniqueNames, let type = onlyString("type"), activityEventTypes.contains(type),
+        let hidesOwner = outerBotId == nil && contentBotIds.contains { $0 == nil }
+        guard isComplete, hasUniqueNames, let type = onlyString("type"), activityEventTypes.contains(type),
               let activityType = onlyString("activityType"), GenUiActivityMapper.isGenUi(activityType),
               let header = source.frameHeader(
                   isSnapshot: type == "ACTIVITY_SNAPSHOT", fields: fields, unusedRanges: unusedRanges
               ) else {
-            return .dispatch(GenUiActivityEvent(messageId: messageId, botId: botId, change: .rejectedUpdate))
+            return .dispatch(GenUiActivityEvent(
+                messageId: messageId, botId: botId, hidesOwner: hidesOwner, change: .rejectedUpdate
+            ))
         }
         let rejected: GenUiActivityEvent.Change =
             header.isSnapshot && header.replace ? .rejectedSnapshot : .rejectedUpdate
         return .dispatch(GenUiActivityEvent(
-            messageId: messageId, activityType: activityType, botId: botId,
+            messageId: messageId, activityType: activityType, botId: botId, hidesOwner: hidesOwner,
             change: source.genUiChange(header) ?? rejected, timestamp: header.timestamp
         ))
     }
@@ -605,6 +585,53 @@ struct A2UiLosslessJson {
             skipSpaces()
             if take(0x7D) { return }
             guard take(0x2C) else { throw Malformed() }
+        }
+    }
+
+    private struct UnreadMembers {
+        let text: Range<Int>
+        let lastName: String?
+        let lastValue: Range<Int>
+    }
+
+    private mutating func scanMembers(_ visit: (String?, Range<Int>, Bool) -> Void) -> UnreadMembers? {
+        var start = index
+        var lastName: String?
+        var lastValue = index..<index
+        var isClosed = false
+        do {
+            skipSpaces()
+            guard take(0x7B) else { throw Malformed() }
+            skipSpaces()
+            isClosed = take(0x7D)
+            while !isClosed {
+                skipSpaces()
+                start = index
+                let name = try memberNameIfReadable()
+                skipSpaces()
+                start = index
+                lastName = name
+                guard let source = try? skippedRange() else {
+                    lastValue = start..<min(index, end)
+                    visit(name, start..<end, false)
+                    throw Malformed()
+                }
+                lastValue = readablePrefix(of: source)
+                visit(name, lastValue, !lastValue.isEmpty)
+                guard lastValue == source else { throw Malformed() }
+                if bytes[source.lowerBound] == 0x7B || bytes[source.lowerBound] == 0x5B { start = index }
+                skipSpaces()
+                isClosed = take(0x7D)
+                guard isClosed || take(0x2C) else { throw Malformed() }
+            }
+            start = index
+            try finish()
+            return nil
+        } catch {
+            let isCutAfterValue = !isClosed && index >= end && lastValue.upperBound == start
+            return UnreadMembers(
+                text: (isCutAfterValue ? lastValue.lowerBound : start)..<end, lastName: lastName, lastValue: lastValue
+            )
         }
     }
 
