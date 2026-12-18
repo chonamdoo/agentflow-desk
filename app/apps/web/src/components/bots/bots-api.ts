@@ -27,6 +27,7 @@ import type {
 import type { BotEffectiveWriteScope } from "@/generated/contracts";
 import { serverOrigin } from "@/lib/api";
 import { parseRoomOwnerCardsBoundary, RoomOwnerCardWireSchema } from "@/lib/decision-queries";
+import { explainDeviceRefusal, botFetch as fetch } from "@/lib/view-only";
 import type { BotCardItem, CardTicketDispatch } from "./bot-cards";
 import type { CreateBotFormValues } from "./bot-create-modal";
 import type {
@@ -701,6 +702,8 @@ export async function readApiErrorMessage(res: Response, fallback: string): Prom
     return err.error;
   }
   if (err?.error && typeof err.error === "object") {
+    const refusal = explainDeviceRefusal(res, err.error.code, err.error.message);
+    if (refusal) return refusal;
     if (err.error.message) return err.error.message;
     if (err.error.code) return err.error.code;
   }
@@ -1779,8 +1782,10 @@ async function readApiErrorDetails(
     readOptionalTrimmedString(errBody?.state);
   const launchState =
     rawLaunchState === "unknown" || rawLaunchState === "reserved" ? rawLaunchState : null;
+  const rawMessage = readOptionalTrimmedString(errObj?.message);
   const msg =
-    readOptionalTrimmedString(errObj?.message) ??
+    explainDeviceRefusal(res, code, rawMessage) ??
+    rawMessage ??
     readOptionalTrimmedString(errBody?.message) ??
     code ??
     `${fallback} (${res.status})`;
