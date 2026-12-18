@@ -490,6 +490,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "addProject.cloneDesc": "저장소 URL을 붙여넣으면 AgentFlow가 클론합니다.",
   "addProject.info":
     "프로젝트를 추가해도 실행이 바로 시작되지 않습니다. 저장소만 등록되며 첫 메시지를 보낼 때 작업이 시작됩니다.",
+  "addProject.refreshDelayed": "프로젝트를 등록했지만 목록에 아직 보이지 않습니다. 목록을 새로고침하거나 설정을 마칠 수 있습니다.",
+  "addProject.refreshList": "목록 새로고침",
   "addProject.waitingRefresh": "프로젝트 목록 새로고침을 기다리는 중…",
   "addProject.cloning": "클론 중…",
   "addProject.adding": "추가 중…",
@@ -596,6 +598,11 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "setup.waitingProvider": "프로바이더 준비 대기 중…",
   "setup.addLater": "프로젝트는 나중에 추가하기",
   "setup.saveError": "설정을 저장하지 못했습니다",
+  "setup.saveErrorHint": "아직 초기 설정 화면입니다. 서버 연결을 확인하고 다시 시도하세요.",
+  "setup.saveRetry": "다시 저장",
+  "setup.statusError": "도구 상태를 확인하지 못했습니다",
+  "setup.statusErrorHint": "서버 연결을 확인한 뒤 ‘다시 확인’을 누르세요.",
+  "setup.statusUnknown": "확인하지 못함",
   "setup.dictation": "음성 받아쓰기",
   "setup.dictationSupported":
     "이 브라우저는 음성 인식을 지원합니다. 입력창에서 {shortcut}을(를) 누르세요.",

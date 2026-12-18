@@ -493,6 +493,8 @@ export const enPages = {
   "addProject.cloneDesc": "Paste a repository URL and AgentFlow clones it.",
   "addProject.info":
     "Adding a project does not start a run. It only registers the repository; work starts when you send your first message.",
+  "addProject.refreshDelayed": "Your project was added but is not listed yet. Refresh the list or finish setup.",
+  "addProject.refreshList": "Refresh list",
   "addProject.waitingRefresh": "Waiting for the project list to refresh…",
   "addProject.cloning": "Cloning…",
   "addProject.adding": "Adding…",
@@ -600,6 +602,11 @@ export const enPages = {
   "setup.waitingProvider": "Waiting for a provider…",
   "setup.addLater": "Add project later",
   "setup.saveError": "Setup wasn't saved",
+  "setup.saveErrorHint": "You're still in setup. Check the server connection and try again.",
+  "setup.saveRetry": "Save again",
+  "setup.statusError": "Couldn't check your tools",
+  "setup.statusErrorHint": "Check the server connection, then press Re-check.",
+  "setup.statusUnknown": "Not checked",
   "setup.dictation": "Dictation",
   "setup.dictationSupported":
     "Your browser supports speech to text. Press {shortcut} in the composer.",

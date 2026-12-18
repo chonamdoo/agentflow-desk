@@ -137,6 +137,7 @@ test.describe("provider login status refresh after auth_required turn", () => {
   test("updates displayed provider status via live websocket and re-probes only the failing provider", async ({
     page,
   }) => {
+    await api(page, "PATCH", "/settings", { appearance: { language: "en" } });
     await api(page, "POST", "/setup/complete", {});
     const project = await api<{ project: { id: string } }>(page, "POST", "/projects", {
       source: { type: "local", path: server.repo },

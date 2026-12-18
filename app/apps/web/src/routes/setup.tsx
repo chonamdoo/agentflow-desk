@@ -1,9 +1,8 @@
 import type { SetupStatus, Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { ArrowRight, Check, Loader2, Mic, Volume2 } from "lucide-react";
-import { useEffect, useId, useState } from "react";
-import { toast } from "sonner";
+import { AlertCircle, ArrowRight, Check, Loader2, Mic, Volume2 } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useSettings } from "@/components/settings/settings-ui";
 import { ProjectSourcePicker } from "@/components/setup/add-project-dialog";
 import { SetupChecklist, useSetupStatus } from "@/components/setup/checklist";
@@ -96,6 +95,13 @@ export function SetupPage() {
   const sdk = useClaudeSdkStatus(claudeInstalled === true).data;
   const installSdk = useInstallClaudeSdk();
   const [waitingForSdk, setWaitingForSdk] = useState(false);
+  const savingRef = useRef(false);
+  const createdProjectIdRef = useRef<string | undefined>(undefined);
+  const [saving, setSaving] = useState(false);
+  const [creatingProject, setCreatingProject] = useState(false);
+  const busy = saving || creatingProject;
+  const [saveFailure, setSaveFailure] = useState<{ projectId: string | undefined } | null>(null);
+  const statusUnavailable = status.isError && !status.data;
   useEffect(() => {
     if (!waitingForSdk || sdk?.state === "installing") return;
     setWaitingForSdk(false);
@@ -114,23 +120,33 @@ export function SetupPage() {
     }
     setStep(step + 1);
   };
-  const finish = async (projectId?: string) => {
-    const completedAt = new Date().toISOString();
+  const finish = async (createdProjectId?: string) => {
+    if (createdProjectId) createdProjectIdRef.current = createdProjectId;
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setSaveFailure(null);
+    try {
+      await client.completeSetup();
+    } catch {
+      setSaveFailure({ projectId: createdProjectIdRef.current });
+      return;
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
     queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
-      s ? { ...s, settings: { ...s.settings, setup: { completed: true, completedAt } } } : s,
+      s
+        ? {
+            ...s,
+            settings: { ...s.settings, setup: { ...s.settings.setup, completed: true } },
+          }
+        : s,
     );
     queryClient.setQueryData<SetupStatus>(setupKey, (prev) =>
       prev ? { ...prev, setupCompleted: true } : prev,
     );
-    try {
-      await client.completeSetup();
-      const settings = await client.updateSettings({ setup: { completed: true, completedAt } });
-      queryClient.setQueryData<Snapshot>(snapshotKey, (s) => (s ? { ...s, settings } : s));
-    } catch (error) {
-      toast.error(t("setup.saveError"), {
-        description: error instanceof Error ? error.message : String(error),
-      });
-    }
+    const projectId = createdProjectIdRef.current;
     void navigate(
       projectId ? { to: "/projects/$projectId/new", params: { projectId } } : { to: "/" },
     );
@@ -164,6 +180,7 @@ export function SetupPage() {
                     type="button"
                     data-s={stepState}
                     aria-current={i === step ? "step" : undefined}
+                    disabled={busy}
                     onClick={() => i <= step && setStep(i)}
                     className={cn(
                       "step-i border-0 bg-transparent transition-colors",
@@ -187,30 +204,67 @@ export function SetupPage() {
           {step === 2 && (
             <ProjectSourcePicker
               submitLabel={t("setup.addProjectFinish")}
+              disabled={saving}
+              onCreatingChange={setCreatingProject}
               onCreated={(id) => void finish(id)}
             />
           )}
 
+          {saveFailure ? (
+            <div
+              role="alert"
+              data-testid="setup-save-error"
+              className="mt-[var(--s4u)] flex flex-wrap items-center justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border border-destructive/40 bg-destructive/5 px-[var(--s4u)] py-[var(--s3_5u)] text-[length:var(--t-body)]"
+            >
+              <div className="flex min-w-0 flex-1 items-start gap-[var(--s2_5u)]">
+                <AlertCircle
+                  className="mt-[var(--s0_5u)] size-4 shrink-0 text-destructive"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <p className="font-medium text-foreground">{t("setup.saveError")}</p>
+                  <p className="mt-[var(--s0_5u)] text-[length:var(--t-2xs)] break-words text-muted-foreground">
+                    {t("setup.saveErrorHint")}
+                  </p>
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid="setup-save-retry"
+                disabled={busy}
+                onClick={() => void finish(saveFailure.projectId)}
+              >
+                {t("setup.saveRetry")}
+              </Button>
+            </div>
+          ) : null}
+
           <div className="mt-6 flex items-center justify-between gap-3.5">
-            <Button variant="ghost" className="text-muted-foreground" onClick={() => void finish()}>
+            <Button
+              variant="ghost"
+              className="text-muted-foreground"
+              disabled={busy}
+              onClick={() => void finish()}
+            >
               {t("setup.skip")}
             </Button>
             {step < 2 ? (
               <Button
-                disabled={(step === 0 && !ready) || waitingForSdk}
+                disabled={busy || (step === 0 && !ready) || waitingForSdk}
                 onClick={() => void next()}
               >
                 {waitingForSdk
                   ? t("setup.installingClaude")
                   : step === 0 && claudeInstalled && sdk?.state === "failed"
                     ? t("setup.continueAnyway")
-                    : step === 1 || ready
+                    : step === 1 || ready || statusUnavailable
                       ? t("setup.continue")
                       : t("setup.waitingProvider")}{" "}
                 {waitingForSdk ? <Loader2 className="animate-spin" /> : <ArrowRight />}
               </Button>
             ) : (
-              <Button variant="outline" onClick={() => void finish()}>
+              <Button variant="outline" disabled={busy} onClick={() => void finish()}>
                 {t("setup.addLater")}
               </Button>
             )}
