@@ -1252,9 +1252,9 @@ impl DeskClient {
         if status.as_u16() == 409
             && let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes)
             && body.get("error").is_none()
-            && body["status"] == "conflict"
+            && let Ok(outcome @ StartSessionOutcome::Conflict { .. }) = serde_json::from_value(body)
         {
-            return Ok(serde_json::from_value(body)?);
+            return Ok(outcome);
         }
         Err(DeskError::HttpStatus {
             status: status.as_u16(),

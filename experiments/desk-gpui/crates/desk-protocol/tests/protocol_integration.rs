@@ -540,6 +540,10 @@ async fn handle_http(stream: TcpStream, state: Arc<Mutex<MockServerState>>) {
             .await
             .start_session_requests
             .push(parsed_body.clone());
+        if let Some(body) = start_rejection(&parsed_body) {
+            let _ = write_http_response(&mut stream, 409, &body).await;
+            return;
+        }
         if parsed_body.get("purpose").and_then(Value::as_str) == Some("conflict-trigger") {
             let _ = write_http_response(
                 &mut stream,
@@ -1857,6 +1861,37 @@ async fn inbox_ws_updates_and_rest_actions_preserve_server_errors() {
     assert_eq!(g.respond_requests.len(), 1);
     assert_eq!(g.resolve_requests.len(), 2);
     assert_eq!(g.dismiss_requests.len(), 1);
+}
+
+fn start_rejection(request: &Value) -> Option<Value> {
+    match request.get("purpose")?.as_str()? {
+        "invalid-conflict" => Some(json!({"status": "conflict", "existing": false})),
+        "unexpected-start" => Some(json!({"status": "started", "sessionId": "invalid"})),
+        "hold" => Some(json!({"status": "conflict", "error": {"code": "host_boot_hold"}})),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn start_session_keeps_non_conflict_409_responses_as_http_errors() {
+    let (url, _) = spawn_mock_server(Arc::new(Mutex::new(MockServerState::default()))).await;
+    let client = DeskClient::new(DeskConfig::new(&url, TEST_TOKEN).unwrap()).unwrap();
+    for purpose in ["invalid-conflict", "unexpected-start", "hold"] {
+        let error = client
+            .start_session(&StartSessionRequest {
+                purpose: Some(purpose.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.is_host_boot_hold(), purpose == "hold");
+        let DeskError::HttpStatus { status, message } = error else {
+            panic!("expected HTTP failure for {purpose}");
+        };
+        assert_eq!(status, 409);
+        let body = serde_json::from_str::<Value>(&message).unwrap();
+        assert_eq!(Some(body), start_rejection(&json!({"purpose": purpose})));
+    }
 }
 
 #[tokio::test]
