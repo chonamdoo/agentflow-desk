@@ -1,0 +1,239 @@
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use oxc_allocator::Allocator;
+use oxc_ast::{AstKind, ast::AssignmentTarget};
+use oxc_parser::Parser;
+use oxc_semantic::{NodeId, Semantic, SemanticBuilder, SymbolId};
+use oxc_span::{GetSpan, SourceType, Span};
+
+use super::cap_guards::{CallTarget, Site};
+use crate::lexer::LexedFile;
+
+type Groups = BTreeMap<String, BTreeSet<String>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Value<'a> {
+    Client,
+    Group(&'a str),
+}
+
+fn client_name(name: &str) -> bool {
+    matches!(name, "client" | "api") || name.ends_with("Client")
+}
+
+fn member(kind: AstKind<'_>) -> Option<(Span, Option<&str>)> {
+    match kind {
+        AstKind::StaticMemberExpression(m) => {
+            Some((m.object.span(), Some(m.property.name.as_str())))
+        }
+        AstKind::ComputedMemberExpression(m) => Some((
+            m.object.span(),
+            m.static_property_name().map(|s| s.as_str()),
+        )),
+        _ => None,
+    }
+}
+
+pub(super) fn module_client_sites(
+    src: &str,
+    path: &str,
+    module: &BTreeSet<usize>,
+    groups: &Groups,
+    lex: &LexedFile,
+) -> Result<Vec<Site>, String> {
+    if groups.is_empty() || module.is_empty() {
+        return Ok(Vec::new());
+    }
+    let allocator = Allocator::default();
+    let ty = SourceType::from_path(path).map_err(|e| format!("{path}: {e}"))?;
+    let parsed = Parser::new(&allocator, src, ty).parse();
+    if let Some(error) = parsed.errors.first() {
+        return Err(format!("{path}: {error}"));
+    }
+    let semantic = SemanticBuilder::new().build(&parsed.program).semantic;
+    let nodes = semantic.nodes();
+    let mut walk = Walk {
+        semantic: &semantic,
+        groups,
+        lex,
+        module,
+        pending: Vec::new(),
+        followed: HashSet::new(),
+        sites: Vec::new(),
+    };
+    for node in nodes.iter() {
+        let kind = node.kind();
+        if !module.contains(&(kind.span().start as usize)) {
+            continue;
+        }
+        if let AstKind::IdentifierReference(id) = kind {
+            if client_name(&id.name) {
+                walk.pending.push((node.id(), Value::Client));
+            }
+        } else if let Some((_, Some(key))) = member(kind) {
+            if key.ends_with("Client")
+                || (client_name(key) && member(nodes.parent_kind(node.id())).is_some())
+            {
+                walk.pending.push((node.id(), Value::Client));
+            } else if let Some((group, methods)) = groups.get_key_value(key)
+                && let Some((object, Some(method))) = member(nodes.parent_kind(node.id()))
+                && object == kind.span()
+                && methods.contains(method)
+            {
+                walk.pending.push((node.id(), Value::Group(group)));
+            }
+        }
+    }
+    let mut visited = HashSet::new();
+    while let Some((id, value)) = walk.pending.pop() {
+        if visited.insert((id, value)) {
+            walk.advance(id, value);
+        }
+    }
+    Ok(walk.sites)
+}
+
+struct Walk<'a, 's> {
+    semantic: &'s Semantic<'a>,
+    groups: &'s Groups,
+    lex: &'s LexedFile,
+    module: &'s BTreeSet<usize>,
+    pending: Vec<(NodeId, Value<'s>)>,
+    followed: HashSet<(SymbolId, Value<'s>)>,
+    sites: Vec<Site>,
+}
+
+impl<'s> Walk<'_, 's> {
+    fn record(&mut self, id: NodeId, value: Value<'s>, key: Option<&str>) {
+        let line = self
+            .lex
+            .line_of_offset(self.semantic.nodes().kind(id).span().start as usize);
+        for (group, methods) in self.groups {
+            if let Value::Group(name) = value
+                && group != name
+            {
+                continue;
+            }
+            let known = key.filter(|k| methods.contains(*k));
+            for method in methods {
+                if known.is_none_or(|k| k == method) {
+                    self.sites.push((
+                        line,
+                        CallTarget::Fn("<http-client>".into(), format!("{group}.{method}"), false),
+                        vec![],
+                    ));
+                }
+            }
+        }
+    }
+
+    fn bind(&mut self, id: NodeId, value: Value<'s>, symbol: Option<SymbolId>) {
+        let Some(symbol) = symbol else {
+            self.record(id, value, None);
+            return;
+        };
+        if !self.followed.insert((symbol, value)) {
+            return;
+        }
+        let nodes = self.semantic.nodes();
+        let decl = self.semantic.scoping().symbol_declaration(symbol);
+        let exported = matches!(
+            nodes.parent_kind(nodes.parent_id(decl)),
+            AstKind::ExportNamedDeclaration(_)
+        );
+        let mut read = false;
+        for reference in self.semantic.symbol_references(symbol) {
+            if !reference.is_read() || reference.is_type() || reference.flags().is_value_as_type() {
+                continue;
+            }
+            let at = reference.node_id();
+            if value == Value::Client
+                && !self
+                    .module
+                    .contains(&(nodes.kind(at).span().start as usize))
+            {
+                continue;
+            }
+            read = true;
+            self.pending.push((at, value));
+        }
+        if matches!(value, Value::Group(_)) && (!read || exported) {
+            self.record(id, value, None);
+        }
+    }
+
+    fn advance(&mut self, id: NodeId, value: Value<'s>) {
+        let nodes = self.semantic.nodes();
+        let span = nodes.kind(id).span();
+        let parent = nodes.parent_id(id);
+        let kind = nodes.kind(parent);
+        if let Some((object, key)) = member(kind)
+            && object == span
+        {
+            match (value, key) {
+                (Value::Client, Some(key)) => {
+                    if let Some((group, _)) = self.groups.get_key_value(key) {
+                        self.pending.push((parent, Value::Group(group)));
+                    }
+                }
+                _ => self.record(parent, value, key),
+            }
+            return;
+        }
+        match kind {
+            AstKind::ParenthesizedExpression(_)
+            | AstKind::TSAsExpression(_)
+            | AstKind::TSNonNullExpression(_)
+            | AstKind::TSSatisfiesExpression(_)
+            | AstKind::TSTypeAssertion(_)
+            | AstKind::TSInstantiationExpression(_)
+            | AstKind::ChainExpression(_)
+            | AstKind::AwaitExpression(_)
+            | AstKind::LogicalExpression(_) => {}
+            AstKind::SequenceExpression(expr) => {
+                if expr
+                    .expressions
+                    .last()
+                    .is_none_or(|last| last.span() != span)
+                {
+                    return;
+                }
+            }
+            AstKind::ConditionalExpression(expr) => {
+                if expr.test.span() == span {
+                    return;
+                }
+            }
+            AstKind::CallExpression(expr)
+                if value == Value::Client && expr.callee.span() == span => {}
+            AstKind::VariableDeclarator(var) => {
+                let symbol = var
+                    .id
+                    .get_binding_identifier()
+                    .and_then(|b| b.symbol_id.get());
+                self.bind(id, value, symbol);
+                return;
+            }
+            AstKind::AssignmentExpression(expr) if expr.right.span() == span => {
+                let symbol = match &expr.left {
+                    AssignmentTarget::AssignmentTargetIdentifier(ident) => ident
+                        .reference_id
+                        .get()
+                        .and_then(|r| self.semantic.scoping().get_reference(r).symbol_id()),
+                    _ => None,
+                };
+                self.bind(id, value, symbol);
+                if matches!(nodes.parent_kind(parent), AstKind::ExpressionStatement(_)) {
+                    return;
+                }
+            }
+            _ => {
+                if matches!(value, Value::Group(_)) {
+                    self.record(id, value, None);
+                }
+                return;
+            }
+        }
+        self.pending.push((parent, value));
+    }
+}

@@ -3,6 +3,7 @@ pub mod rust_extract;
 #[cfg(test)]
 mod tests;
 mod web_cap_guards;
+mod web_client_bindings;
 pub mod web_extract;
 
 use std::collections::BTreeMap;

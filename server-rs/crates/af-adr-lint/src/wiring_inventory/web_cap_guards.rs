@@ -123,7 +123,7 @@ pub(super) fn analyze_web_sources(
         }
     }
     for (rel, pf) in parsed {
-        analyze_web_file(pf, &rel, &all_paths, &exports, web_fns);
+        analyze_web_file(pf, &files[&rel], &rel, &all_paths, &exports, web_fns)?;
     }
     Ok(())
 }
@@ -372,466 +372,14 @@ fn client_methods(pf: &mut ParsedWebFile, web_fns: &mut BTreeMap<FnKey, Vec<Site
     }
 }
 
-fn statement_end(toks: &[WebTok], start: usize, stop: usize, lex: &LexedFile) -> usize {
-    if tok_punct(toks, start, b'{')
-        && let Some(close) = matching_delim(toks, start, b'{', b'}')
-    {
-        return (close + 1).min(stop);
-    }
-    (start + 1..stop)
-        .find(|&i| {
-            (tok_ident(toks, i).is_some()
-                || matches!(toks[i].kind, WebTokKind::Punct(b'{' | b'!' | b'~')))
-                && tok_ident(toks, i - 1) != Some("await")
-                && (tok_ident(toks, i - 1).is_some()
-                    || tok_punct(toks, i - 1, b')')
-                    || tok_punct(toks, i - 1, b']')
-                    || tok_punct(toks, i - 1, b'}')
-                    || tok_punct(toks, i - 1, b'!')
-                    || matches!(toks[i - 1].kind, WebTokKind::Str(_) | WebTokKind::Num))
-                && lex.line_of_offset(toks[i - 1].offset) < lex.line_of_offset(toks[i].offset)
-        })
-        .unwrap_or(stop)
-}
-
-fn copy_source(toks: &[WebTok], start: usize, stop: usize, lex: &LexedFile) -> Option<usize> {
-    let end = statement_end(toks, start, stop, lex);
-    let rhs = strip_outer_parens_and_ts(toks.get(start..end)?);
-    if rhs
-        .iter()
-        .any(|t| t.is_punct(b'=') || t.is_punct(b'?') || t.is_punct(b','))
-    {
-        return None;
-    }
-    let last = rhs.last()?;
-    (start..end).find(|&i| toks[i].offset == last.offset)
-}
-
-type Binding<'a> = (&'a str, usize);
-
-#[derive(Default)]
-struct Bindings<'a> {
-    scopes: BTreeMap<&'a str, Vec<(usize, usize, usize)>>,
-    declarations: BTreeSet<usize>,
-    local_rhs: BTreeMap<usize, usize>,
-    exported: BTreeSet<usize>,
-}
-
-impl<'a> Bindings<'a> {
-    fn resolve(&self, name: &'a str, at: usize) -> Binding<'a> {
-        let id = self.scopes.get(name).and_then(|ranges| {
-            ranges
-                .iter()
-                .filter(|(start, end, _)| *start <= at && at < *end)
-                .min_by_key(|(start, end, _)| end - start)
-                .map(|(_, _, id)| *id)
-        });
-        (name, id.unwrap_or(usize::MAX))
-    }
-
-    fn bind(&mut self, toks: &'a [WebTok], i: usize, start: usize, end: usize) {
-        if let Some(name) = tok_ident(toks, i) {
-            self.scopes.entry(name).or_default().push((start, end, i));
-            self.declarations.insert(i);
-        }
-    }
-
-    fn params(&mut self, toks: &'a [WebTok], open: usize, close: usize, end: usize) {
-        let mut pos = open + 1;
-        for param in split_top_level(&toks[open + 1..close], b',', true) {
-            self.bind(toks, pos, open, end);
-            pos += param.len() + 1;
-        }
-    }
-
-    fn declaration(
-        &mut self,
-        lex: &LexedFile,
-        toks: &'a [WebTok],
-        decl: usize,
-        start: usize,
-        end: usize,
-    ) {
-        let exported = decl > 0 && tok_ident(toks, decl - 1) == Some("export");
-        let mut i = decl + 1;
-        while i < end && tok_ident(toks, i).is_some() {
-            self.bind(toks, i, start, end);
-            if exported {
-                self.exported.insert(i);
-            }
-            let eq = skip_type_ann(toks, i + 1);
-            let stop = if tok_punct(toks, eq, b'=') {
-                let stop = find_top_level_stop(toks, eq + 1, b",;", false);
-                let stop = statement_end(toks, eq + 1, stop, lex);
-                if !exported && let Some(last) = copy_source(toks, eq + 1, stop, lex) {
-                    self.local_rhs.insert(last, i);
-                }
-                stop
-            } else {
-                eq
-            };
-            if !tok_punct(toks, stop, b',') {
-                break;
-            }
-            i = stop + 1;
-        }
-    }
-
-    fn collect(toks: &'a [WebTok], lex: &LexedFile) -> Self {
-        let mut result = Self::default();
-        let mut blocks = vec![(0, toks.len())];
-        let mut functions = Vec::new();
-        for (i, tok) in toks.iter().enumerate() {
-            if tok.is_punct(b'{')
-                && let Some(end) = matching_delim(toks, i, b'{', b'}')
-            {
-                blocks.push((i + 1, end));
-            }
-            if blocks.len() > 1 && blocks.last().is_some_and(|(_, end)| *end == i) {
-                blocks.pop();
-            }
-            if matches!(tok.ident(), Some("const" | "let" | "var"))
-                && !is_prop_access(toks, i)
-                && let Some(&(start, end)) = blocks.last()
-            {
-                let in_for = i >= 2
-                    && tok_punct(toks, i - 1, b'(')
-                    && (tok_ident(toks, i - 2) == Some("for")
-                        || (i >= 3
-                            && tok_ident(toks, i - 2) == Some("await")
-                            && tok_ident(toks, i - 3) == Some("for")));
-                if tok.is_ident("var") {
-                    let (lo, hi) = functions
-                        .iter()
-                        .rev()
-                        .copied()
-                        .find(|&(a, b)| a <= i && i < b)
-                        .unwrap_or((0, toks.len()));
-                    result.declaration(lex, toks, i, lo, hi);
-                } else if in_for && let Some(close) = matching_delim(toks, i - 1, b'(', b')') {
-                    let stop = find_top_level_stop(toks, close + 1, b";", false);
-                    result.declaration(lex, toks, i, i, statement_end(toks, close + 1, stop, lex));
-                } else {
-                    result.declaration(lex, toks, i, start, end);
-                }
-            }
-            if tok.is_ident("function") && !is_prop_access(toks, i) {
-                let open = i + 1 + usize::from(tok_ident(toks, i + 1).is_some());
-                if tok_punct(toks, open, b'(')
-                    && let Some(close) = matching_delim(toks, open, b'(', b')')
-                    && let Some(body) = find_fn_body_brace(toks, close + 1)
-                    && let Some(end) = matching_delim(toks, body, b'{', b'}')
-                {
-                    functions.push((body + 1, end));
-                    result.params(toks, open, close, end);
-                }
-            }
-            if !matches!(tok.kind, WebTokKind::Arrow) || i == 0 {
-                continue;
-            }
-            let stop = find_top_level_stop(toks, i + 1, b",;", false);
-            let end = statement_end(toks, i + 1, stop, lex);
-            if tok_punct(toks, i + 1, b'{') {
-                functions.push((i + 2, end.saturating_sub(1)));
-            }
-            if tok_punct(toks, i - 1, b')') {
-                let mut depth = 1;
-                for open in (0..i - 1).rev() {
-                    if toks[open].is_punct(b')') {
-                        depth += 1;
-                    }
-                    if toks[open].is_punct(b'(') {
-                        depth -= 1;
-                        if depth == 0 {
-                            result.params(toks, open, i - 1, end);
-                            break;
-                        }
-                    }
-                }
-            } else {
-                result.bind(toks, i - 1, i - 1, end);
-            }
-        }
-        result
-    }
-}
-
-fn client_name(name: &str) -> bool {
-    matches!(name, "client" | "api") || name.ends_with("Client")
-}
-
-fn client_sources(expr: &[WebTok]) -> BTreeSet<&str> {
-    let mut pending = vec![expr];
-    let mut sources = BTreeSet::new();
-    while let Some(expr) = pending.pop() {
-        let mut depth = Delims::default();
-        let mut start = 0;
-        let mut callee = None;
-        for (i, t) in expr.iter().enumerate() {
-            depth.step(t, false);
-            if depth.is_top(false) {
-                if matches!(
-                    t.kind,
-                    WebTokKind::Nullish | WebTokKind::Punct(b'?' | b':' | b'|' | b'&' | b'=')
-                ) {
-                    pending.push(&expr[start..i]);
-                    start = i + 1;
-                }
-                if callee.is_none()
-                    && let Some(open) = call_open_after_callee(expr, i)
-                    && matching_delim(expr, open, b'(', b')') == Some(expr.len() - 1)
-                {
-                    callee = Some(&expr[..=i]);
-                }
-            }
-        }
-        if start != 0 {
-            pending.push(&expr[start..]);
-        } else if tok_ident(expr, 0) == Some("await") {
-            pending.push(&expr[1..]);
-        } else if let Some(value) = callee {
-            pending.push(value);
-        } else {
-            let value = strip_outer_parens_and_ts(expr);
-            if value.len() < expr.len() {
-                pending.push(value);
-            } else if let Some(name) = value.last().and_then(WebTok::ident)
-                && (value.len() == 1
-                    || (client_name(name) && is_prop_access(value, value.len() - 1)))
-            {
-                sources.insert(name);
-            }
-        }
-    }
-    sources
-}
-
-fn client_receivers<'a>(
-    toks: &'a [WebTok],
-    module: &[usize],
-    lex: &LexedFile,
-) -> BTreeSet<&'a str> {
-    let mut names = BTreeSet::new();
-    let mut links: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut pending = Vec::new();
-    for &i in module {
-        let Some(name) = tok_ident(toks, i) else {
-            continue;
-        };
-        if client_name(name) {
-            pending.push(name);
-        }
-        if is_prop_access(toks, i) {
-            continue;
-        }
-        let eq = if i > 0
-            && (tok_punct(toks, i - 1, b',')
-                || matches!(tok_ident(toks, i - 1), Some("let" | "const" | "var")))
-        {
-            skip_type_ann(toks, i + 1)
-        } else {
-            i + 1
-        };
-        if tok_punct(toks, eq, b'=') && !tok_punct(toks, eq + 1, b'=') {
-            let stop = find_top_level_stop(toks, eq + 1, b",;", false);
-            let stop = statement_end(toks, eq + 1, stop, lex);
-            for value in client_sources(&toks[eq + 1..stop]) {
-                links.entry(value).or_default().push(name);
-            }
-        }
-    }
-    while let Some(name) = pending.pop() {
-        if names.insert(name)
-            && let Some(copies) = links.get(name)
-        {
-            pending.extend(copies);
-        }
-    }
-    names
-}
-
-fn module_group_origins<'a>(
-    toks: &[WebTok],
-    module: &[usize],
-    groups: &'a BTreeMap<String, BTreeSet<String>>,
-    lex: &LexedFile,
-) -> Vec<(&'a str, usize)> {
-    let names = client_receivers(toks, module, lex);
-    let mut receivers = BTreeSet::new();
-    for &i in module {
-        if tok_ident(toks, i).is_some_and(|n| names.contains(n)) {
-            receivers.insert(i);
-        }
-        if tok_punct(toks, i, b'!') && i > 0 && receivers.contains(&(i - 1)) {
-            receivers.insert(i);
-        }
-        if tok_punct(toks, i, b'(')
-            && (i == 0
-                || tok_ident(toks, i - 1).is_none()
-                || matches!(
-                    tok_ident(toks, i - 1),
-                    Some("await" | "return" | "default" | "void")
-                ))
-            && let Some(close) = matching_delim(toks, i, b'(', b')')
-            && !client_sources(&toks[i + 1..close]).is_disjoint(&names)
-        {
-            receivers.insert(close);
-        }
-        if receivers.contains(&i)
-            && let Some(open) = call_open_after_callee(toks, i)
-            && let Some(close) = matching_delim(toks, open, b'(', b')')
-        {
-            receivers.insert(close);
-        }
-    }
-    let receiver = |i: usize| receivers.contains(&i);
-    let mut pending = Vec::new();
-    for &i in module {
-        if i >= 2
-            && is_prop_access(toks, i)
-            && let Some(key) = tok_ident(toks, i)
-            && let Some((group, methods)) = groups.get_key_value(key)
-            && (receiver(i - 2)
-                || (is_member_dot(toks, i + 1)
-                    && tok_ident(toks, i + 2).is_some_and(|m| methods.contains(m))))
-        {
-            pending.push((group.as_str(), i));
-        }
-        if tok_punct(toks, i, b'[')
-            && i > 0
-            && (receiver(i - 1) || (i >= 2 && is_member_dot(toks, i - 1) && receiver(i - 2)))
-            && let Some(close) = matching_delim(toks, i, b'[', b']')
-        {
-            if let Some(key) = str_lit(&toks[i + 1..close]) {
-                if let Some((group, _)) = groups.get_key_value(&key) {
-                    pending.push((group.as_str(), close));
-                }
-            } else {
-                pending.extend(groups.keys().map(|g| (g.as_str(), close)));
-            }
-        }
-        if tok_punct(toks, i, b'{')
-            && let Some(close) = matching_delim(toks, i, b'{', b'}')
-        {
-            let eq = skip_type_ann(toks, close + 1);
-            if !tok_punct(toks, eq, b'=') {
-                continue;
-            }
-            let stop = find_top_level_stop(toks, eq + 1, b",;", false);
-            let rhs = &toks[eq + 1..statement_end(toks, eq + 1, stop, lex)];
-            if client_sources(rhs).is_disjoint(&names) {
-                continue;
-            }
-            for field in split_top_level(&toks[i + 1..close], b',', false) {
-                if let Some(key) = tok_ident(field, 0) {
-                    if let Some((group, _)) = groups.get_key_value(key) {
-                        pending.push((group.as_str(), close));
-                    }
-                } else {
-                    pending.extend(groups.keys().map(|g| (g.as_str(), close)));
-                }
-            }
-        }
-    }
-    pending
-}
-
-fn module_client_sites(
-    toks: &[WebTok],
-    module: &[usize],
-    groups: &BTreeMap<String, BTreeSet<String>>,
-    lex: &LexedFile,
-) -> Vec<Site> {
-    let mut pending = module_group_origins(toks, module, groups, lex);
-    if pending.is_empty() {
-        return vec![];
-    }
-    let bindings = Bindings::collect(toks, lex);
-    let mut copies: BTreeMap<usize, BTreeSet<Binding>> = BTreeMap::new();
-    let mut uses: BTreeMap<Binding, Vec<usize>> = BTreeMap::new();
-    for (&end, &index) in &bindings.local_rhs {
-        if let Some(name) = tok_ident(toks, index) {
-            let id = bindings.resolve(name, index);
-            if !bindings.exported.contains(&index) && !bindings.exported.contains(&id.1) {
-                copies.entry(end).or_default().insert(id);
-            }
-        }
-    }
-    for i in 0..toks.len() {
-        let Some(name) = tok_ident(toks, i) else {
-            continue;
-        };
-        if is_prop_access(toks, i) || bindings.declarations.contains(&i) {
-            continue;
-        }
-        let id = bindings.resolve(name, i);
-        if tok_punct(toks, i + 1, b'=') && !tok_punct(toks, i + 2, b'=') {
-            if (i == 0 || tok_punct(toks, i - 1, b';'))
-                && id.1 != usize::MAX
-                && !bindings.exported.contains(&id.1)
-            {
-                let end = find_top_level_stop(toks, i + 2, b",;", false);
-                if (end == toks.len() || tok_punct(toks, end, b';'))
-                    && let Some(last) = copy_source(toks, i + 2, end, lex)
-                {
-                    copies.entry(last).or_default().insert(id);
-                }
-            }
-        } else {
-            uses.entry(id).or_default().push(i);
-        }
-    }
-    let mut seen = BTreeSet::new();
-    let mut sites = vec![];
-    while let Some((group, i)) = pending.pop() {
-        if !seen.insert((group, i)) {
-            continue;
-        }
-        let member = if is_member_dot(toks, i + 1) {
-            tok_ident(toks, i + 2)
-        } else if tok_punct(toks, i + 1, b'[')
-            && tok_punct(toks, i + 3, b']')
-            && let Some(WebTokKind::Str(key)) = toks.get(i + 2).map(|t| &t.kind)
-        {
-            Some(key.as_str())
-        } else if let Some(aliases) = copies.get(&i) {
-            let mut unresolved = false;
-            for alias in aliases {
-                if let Some(refs) = uses.get(alias) {
-                    pending.extend(refs.iter().map(|&at| (group, at)));
-                } else {
-                    unresolved = true;
-                }
-            }
-            if !unresolved {
-                continue;
-            }
-            None
-        } else {
-            None
-        };
-        let member = member.filter(|key| groups[group].contains(*key));
-        for method in &groups[group] {
-            if member.is_some_and(|key| key != method) {
-                continue;
-            }
-            sites.push((
-                lex.line_of_offset(toks[i].offset),
-                CallTarget::Fn("<http-client>".into(), format!("{group}.{method}"), false),
-                vec![],
-            ));
-        }
-    }
-    sites
-}
-
 fn analyze_web_file(
     pf: ParsedWebFile,
+    src: &str,
     rel_path: &str,
     all_paths: &BTreeSet<String>,
     exports: &ExportGraph,
     web_fns: &mut BTreeMap<FnKey, Vec<Site>>,
-) {
+) -> Result<(), String> {
     let is_jsx_file = rel_path.ends_with(".tsx") || rel_path.ends_with(".jsx");
     let (imports, ns_imports) = parse_ts_imports(&pf.toks, rel_path, all_paths, exports);
     let keyed_calls = pf
@@ -844,18 +392,24 @@ fn analyze_web_file(
         .collect();
     let mut tr = Tracker::new(keyed_calls, false);
     let mut functions = Vec::new();
-    let mut module = Vec::new();
+    let mut module = BTreeSet::new();
     let mut i = 0usize;
     while i < pf.toks.len() {
         if let Some((name, start, end, next, _)) = parse_top_web_fn(&pf.toks, i) {
             functions.push((name, start, end));
             i = next;
         } else {
-            module.push(i);
+            module.insert(pf.toks[i].offset);
             i += 1;
         }
     }
-    let unresolved = module_client_sites(&pf.toks, &module, &exports.http_groups, &pf.lex);
+    let unresolved = super::web_client_bindings::module_client_sites(
+        src,
+        rel_path,
+        &module,
+        &exports.http_groups,
+        &pf.lex,
+    )?;
     if !unresolved.is_empty() {
         add_sites(web_fns, rel_path, "<module>".into(), unresolved);
     }
@@ -888,6 +442,7 @@ fn analyze_web_file(
     if !mod_sites.is_empty() {
         add_sites(web_fns, rel_path, "<module>".into(), mod_sites);
     }
+    Ok(())
 }
 
 fn body_has_jsx(toks: &[WebTok]) -> bool {

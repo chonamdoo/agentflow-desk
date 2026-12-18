@@ -2219,6 +2219,89 @@ fn assert_web_alias_rejected_beside_guarded_call(sibling: &str) {
 }
 
 #[test]
+fn web_client_resolves_module_bindings_per_http_method() {
+    let api = r#"export function createHttpClient() {
+        return { notes: { list: () => fetch("/api/notes"), add: () => fetch("/api/notes", {method:"POST"}) } };
+    }"#;
+    let page = r#"export function Page() {
+        const read = isCapabilityAvailable(caps, "notes.available");
+        const write = isCapabilityAvailable(caps, "notes.write");
+        return <div><button disabled={!read} onClick={() => client.notes.list()} />
+            <button disabled={!write} onClick={() => client.notes.add()} /></div>;
+    }"#;
+    let mut failures = Vec::new();
+    for (source, get, post) in [
+        ("", true, true),
+        (
+            "const g = (initialize(), client).notes; g.list();",
+            false,
+            true,
+        ),
+        (
+            "const g = client.notes; g.add(); export function Other() { const obj = {render(){var g=1;}}; sendElsewhere(g); }",
+            false,
+            false,
+        ),
+        (
+            "const g = client.notes; g.add(); for (const g of items) if(ok) log(g); else log(g);",
+            true,
+            false,
+        ),
+        (
+            "const g = (ok ? client : other).notes; g.add();",
+            true,
+            false,
+        ),
+        (
+            "const g = (ok ? other : client).notes; g.list();",
+            false,
+            true,
+        ),
+        ("const g = (client, other).notes; g.add();", true, true),
+        (
+            "class Cache { constructor(opts) { this.api = opts?.api ?? {}; } }",
+            true,
+            true,
+        ),
+        ("const g = (init(), client.notes); g.add();", true, false),
+        (
+            "const g = client.notes; const obj = { f(g) { g.list(); } }; g.add();",
+            true,
+            false,
+        ),
+        (
+            "const g = client.notes; export { g }; g.add();",
+            false,
+            false,
+        ),
+        (
+            "const g = client.notes; function other(){ g[key]() }",
+            false,
+            false,
+        ),
+    ] {
+        let files = BTreeMap::from([
+            ("src/lib/api/http-client.ts".into(), api.into()),
+            ("src/Page.tsx".into(), format!("{page}\n{source}")),
+        ]);
+        let inv = analyze_sources_guard_inventory(&files).unwrap();
+        for (verb, cap, expected) in [
+            ("GET", "notes.available", get),
+            ("POST", "notes.write", post),
+        ] {
+            let fast = inv.endpoint_is_guarded("web", verb, "/api/notes", cap);
+            let full = inv
+                .audit_endpoint("web", verb, "/api/notes", cap)
+                .is_guarded();
+            if (fast, full) != (expected, expected) {
+                failures.push((source, verb, expected, fast, full));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn web_client_rejects_detached_method_after_group_reassignment() {
     assert_web_alias_rejected_beside_guarded_call(
         "let g; g = client.notes; const send = g.add; g = client.users; send();",
