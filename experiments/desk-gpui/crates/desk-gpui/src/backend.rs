@@ -1823,6 +1823,7 @@ pub struct BackendController {
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     computer_stream_slot: Arc<Mutex<Option<ComputerStream>>>,
+    room_outbox_dir: OnceLock<std::path::PathBuf>,
 }
 
 fn increment_bot_patch_counter(map: &Arc<Mutex<HashMap<String, usize>>>, bot_id: &str) {
@@ -2097,6 +2098,21 @@ impl BackendController {
             last_bot_patch_completed_at,
             last_bot_model_patch_completed_at,
             computer_stream_slot,
+            room_outbox_dir: OnceLock::new(),
+        }
+    }
+
+    pub fn with_room_outbox_dir(self, dir: Option<std::path::PathBuf>) -> Self {
+        self.set_room_outbox_dir(dir);
+        self
+    }
+
+    pub(crate) fn set_room_outbox_dir(&self, dir: Option<std::path::PathBuf>) {
+        if let Some(dir) = dir.filter(|path| {
+            path.to_str()
+                .map_or(!path.as_os_str().is_empty(), |s| !s.trim().is_empty())
+        }) {
+            let _ = self.room_outbox_dir.set(dir);
         }
     }
 
@@ -8577,6 +8593,7 @@ impl BackendController {
             return;
         };
         let tx = self.scoped_tx(generation);
+        let room_outbox_dir = self.room_outbox_dir.get().cloned();
         self.runtime.spawn(async move {
             let (res, page_res) = tokio::join!(
                 async {
@@ -8590,7 +8607,8 @@ impl BackendController {
             );
             if let Ok((detail, _)) = &res {
                 let scope = detail.room.room_send_scope.clone().unwrap_or_default();
-                let scope = crate::room_outbox::Session::new(&client, scope, generation);
+                let scope =
+                    crate::room_outbox::Session::new(&client, scope, generation, room_outbox_dir);
                 let pending = crate::room_outbox::preview(scope.clone())
                     .await
                     .map_err(|err| err.to_string());
@@ -17436,5 +17454,25 @@ Idle: 2
         let reacquired =
             CliUpdatePollerGuard::try_acquire(pollers.clone(), 7, "claude".to_string());
         assert!(reacquired.is_some());
+    }
+
+    #[test]
+    fn backend_room_outbox_dir_ignores_empty_and_keeps_first_explicit_path() {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let (tx, _rx) = async_channel::unbounded();
+        let backend = BackendController::new(rt, tx)
+            .with_room_outbox_dir(Some(std::path::PathBuf::from("   ")));
+        assert_eq!(backend.room_outbox_dir.get(), None);
+
+        let first = std::path::PathBuf::from("/tmp/isolated-home-a/pending-rooms");
+        let second = std::path::PathBuf::from("/tmp/isolated-home-b/pending-rooms");
+        backend.set_room_outbox_dir(Some(first.clone()));
+        backend.set_room_outbox_dir(Some(second));
+        assert_eq!(backend.room_outbox_dir.get(), Some(&first));
     }
 }

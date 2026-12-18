@@ -917,6 +917,7 @@ fn measure_running_room_composer_stop_and_send_matrix(
                             .unwrap(),
                             "a".repeat(64),
                             1,
+                            None,
                         ),
                         Ok(preview),
                         None,

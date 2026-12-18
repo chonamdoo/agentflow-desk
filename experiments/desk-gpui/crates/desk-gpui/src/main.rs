@@ -5132,6 +5132,7 @@ impl DeskApp {
         let thread_gen = Arc::new(AtomicU64::new(0));
         let initial_show_diff = args.bench_report.is_some();
         let initial_generation = backend.connection_generation();
+        backend.set_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref()));
 
         let mut app = Self {
             args: args.clone(),
@@ -21878,7 +21879,10 @@ pub fn run() -> Result<()> {
         args.pty_marker.clone(),
     )));
 
-    let backend = Arc::new(BackendController::new(runtime, ui_tx));
+    let backend = Arc::new(
+        BackendController::new(runtime, ui_tx)
+            .with_room_outbox_dir(room_outbox::explicit_dir(args.home.as_deref())),
+    );
 
     let backend_for_signal = backend.clone();
     let bench_for_signal = bench.clone();

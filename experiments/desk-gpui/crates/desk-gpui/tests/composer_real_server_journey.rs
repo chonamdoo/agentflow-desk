@@ -1630,6 +1630,7 @@ pub fn run() {
             .expect("room DeskClient"),
             room_detail.room.room_send_scope.clone().unwrap_or_default(),
             1,
+            crate::room_outbox::explicit_dir(Some(&fake_host_home)),
         );
 
         let bots_pane = cx.new(|cx| {
