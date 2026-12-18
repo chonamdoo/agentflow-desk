@@ -42,16 +42,23 @@ public enum GenUiActivityMapper {
     }
 
     private static func isWellFormed(_ content: [String: JsonValue]) -> Bool {
-        guard A2UiSurfaceReader.isBounded(content) else { return false }
-        guard let botId = content["botId"] else { return true }
-        guard let text = botId.stringValue, A2UiIdentity.fits(text) else { return false }
-        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        A2UiSurfaceReader.isBounded(content) && isValidBotId(content["botId"])
+    }
+
+    static func isValidBotId(_ raw: JsonValue?) -> Bool {
+        guard let raw else { return true }
+        guard let text = raw.stringValue else { return false }
+        return A2UiIdentity(text: text).value == text
     }
 
     static func rejectedEvent(messageId: String) -> AgUiEvent {
         .activitySnapshot(
             messageId: messageId, activityType: activityType, content: rejectedContent, replace: true, timestamp: 0
         )
+    }
+
+    static func rejectedUpdate(messageId: String) -> AgUiEvent {
+        .activityDelta(messageId: messageId, activityType: activityType, patch: [.remove(path: "")], timestamp: 0)
     }
 
     public static func blocks(fromCoreGenuiBlocksJson json: String?, agentName: String) -> [CoreGenUiBlock] {
@@ -76,7 +83,7 @@ public enum GenUiActivityMapper {
                 let block = rejectedStoredBlock(id: id, code: "invalid_block_id", content: stored, agentName: agentName)
                 return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
             }
-            guard var content = stored, isWellFormed(content) else {
+            guard entry.isAcceptable, var content = stored, isWellFormed(content) else {
                 let block = rejectedStoredBlock(id: blockId, code: "invalid_surface", content: stored, agentName: agentName)
                 return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
             }
@@ -84,7 +91,8 @@ public enum GenUiActivityMapper {
             content["blockId"] = .string(blockId)
             content["status"] = .string("submitted")
             let item = AgUiActivityItem(id: "\(activityType):\(blockId)", activityType: activityType, content: content, timestamp: 0)
-            return block(from: item, agentName: agentName).map { CoreGenUiBlock(fenceIndex: fenceIndex, block: $0) }
+            return block(from: item, agentName: agentName, isVerified: true)
+                .map { CoreGenUiBlock(fenceIndex: fenceIndex, block: $0) }
         }
     }
 
@@ -141,6 +149,10 @@ public enum GenUiActivityMapper {
     }
 
     public static func block(from item: AgUiActivityItem, agentName: String) -> GenUiBlock? {
+        block(from: item, agentName: agentName, isVerified: false)
+    }
+
+    private static func block(from item: AgUiActivityItem, agentName: String, isVerified: Bool) -> GenUiBlock? {
         guard isGenUi(item.activityType) else { return nil }
         let c = item.content
         let messageBlockId = Self.messageBlockId(item.id)
@@ -153,7 +165,7 @@ public enum GenUiActivityMapper {
 
         let submissionId = item.boundBlockId ?? exactSubmissionId(declared: c["blockId"], messageBlockId: messageBlockId)
         let safeId = submissionId ?? rejectedId(rawBlockId)
-        guard !item.isRejected, isWellFormed(c) else {
+        guard !item.isRejected, isVerified || isWellFormed(c) else {
             return rejectedStoredBlock(
                 id: safeId, code: "invalid_surface", content: c, agentName: agentName, isSubmitted: isSubmitted
             )

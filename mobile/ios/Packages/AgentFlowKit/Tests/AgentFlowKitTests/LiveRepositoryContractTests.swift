@@ -1370,6 +1370,34 @@ final class LiveRepositoryContractTests: XCTestCase {
         }
     }
 
+    func testOversizedStoredEntryDoesNotHideTheSession() async throws {
+        let (repo, _) = try await makeRepository()
+        let wide = "[" + Array(repeating: "0", count: 32_999).joined(separator: ",") + "]"
+        func entry(_ index: Int, _ fields: String) -> String {
+            #"{"blockId":"m1:\#(index)","fenceIndex":\#(index),\#(fields)"block":{"kind":"choice_list","title":"고르기","options":[{"id":"a","title":"A"}]}}"#
+        }
+        let blocks = [
+            entry(0, ""), entry(1, #""x":\#(wide),"y":\#(wide),"#), entry(2, #""botId":"a b","#), entry(3, #""botId":"bot-K","#)
+        ].joined(separator: ",")
+        let json = #"""
+        {"session":{"id":"sess-raw","projectId":"p1","title":"기록","status":"idle"},"items":[
+          {"sessionId":"sess-raw","turnId":"t1","position":1,"item":{"id":"m1","kind":"assistant_message","text":"카드","genuiBlocks":[\#(blocks)]}},
+          {"sessionId":"sess-raw","turnId":"t1","position":2,"item":{"id":"m2","kind":"assistant_message","text":"뒷글"}}
+        ]}
+        """#
+        MockDeskURLProtocol.configure { request in
+            (try self.response(XCTUnwrap(request.url)), Data(json.utf8))
+        }
+        let detail = try await repo.fetchSessionDetail(sessionId: "sess-raw")
+        XCTAssertEqual(detail.messages.map(\.content), ["카드", "뒷글"])
+        let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: detail.messages.first?.genuiBlocksJson, agentName: "봇")
+        XCTAssertEqual(core.map(\.block.id), ["m1:0", "m1:1", "m1:2", "m1:3"])
+        XCTAssertEqual(
+            core.map(\.block.rawKind),
+            ["choice_list", "a2ui_rejected:invalid_surface", "a2ui_rejected:invalid_surface", "choice_list"]
+        )
+    }
+
     func testProjectSessionsNeutralStatusesLinkedAfCardStateAndAttachmentOnlyMessages() async throws {
         let (repo, _) = try await makeRepository()
 

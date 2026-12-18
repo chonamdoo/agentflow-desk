@@ -161,7 +161,7 @@ object GenUiActivityMapper {
             val fenceIndex = (entryObj["fenceIndex"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: return@mapNotNull null
             val block = entryObj["block"] as? JsonObject
             val isUsable = !A2UiRawJson.isRejected(entryObj) &&
-                A2UiRawJson.accepts(entryObj, A2UiRawJson.SESSION_ENTRY_DEPTH) &&
+                A2UiRawJson.acceptsSessionEntry(entryObj) &&
                 A2UiRawJson.hasValidBotId(entryObj) &&
                 (block == null || A2UiRawJson.acceptsBlock(block))
             if (!isUsable) {

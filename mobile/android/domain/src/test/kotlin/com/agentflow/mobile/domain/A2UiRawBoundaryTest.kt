@@ -245,6 +245,75 @@ class A2UiRawBoundaryTest {
         assertTrue(evaluate(A2UiRawJson.MAX_DEPTH + 1) is GenUiGateResult.DegradedToProse)
     }
 
+    private fun sessionBlocks(vararg entries: String, guarded: Boolean = true): List<GenUiGateResult> {
+        val raw = """{"items":[{"item":{"genuiBlocks":[${entries.joinToString(",")}]}}]}"""
+        val item = Json.parseToJsonElement(if (guarded) A2UiRawJson.guardSessionBlocks(raw) else raw).jsonObject
+            .getValue("items").jsonArray.single().jsonObject.getValue("item").jsonObject
+        return GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item, 1L).map { it.result }
+    }
+
+    private fun wide(nodes: Int): String = "[" + List(nodes - 1) { "1" }.joinToString(",") + "]"
+
+    @Test
+    fun sessionEntryMembersAreBoundedIndependentlyAndTogether() {
+        val blockNodes = 8
+        val full = choice("i:0", "\"meta\":${wide(A2UiRawJson.MAX_NODES - blockNodes)},")
+        val over = choice("i:0", "\"meta\":${wide(A2UiRawJson.MAX_NODES - blockNodes + 1)},")
+        assertTrue(A2UiRawJson.accepts(full))
+        assertFalse(A2UiRawJson.accepts(over))
+
+        val small = choice("i:0")
+        val other = """{"fenceIndex":1,"block":${choice("other")}}"""
+        val accepted = listOf(
+            """{"fenceIndex":0,"block":$full}""",
+            """{"fenceIndex":0,"block":$full,"x":${wide(63)}}""",
+            """{"fenceIndex":0,"block":$small,"x":${nested(A2UiRawJson.MAX_DEPTH + 1)}}""",
+        )
+        val rejected = listOf(
+            """{"fenceIndex":0,"block":$over}""",
+            """{"fenceIndex":0,"block":$full,"x":${wide(64)}}""",
+            """{"fenceIndex":0,"block":$small,"x":${wide(33_000)},"y":${wide(33_000)}}""",
+            """{"fenceIndex":0,"block":$small,"x":${wide(A2UiRawJson.MAX_NODES + 1)}}""",
+            """{"fenceIndex":0,"block":$small,"x":${nested(A2UiRawJson.MAX_DEPTH + 2)}}""",
+            """{"fenceIndex":0,"block":$small,"patch":${nested(A2UiRawJson.MAX_DEPTH + 2)}}""",
+        )
+        for (guarded in listOf(true, false)) {
+            accepted.forEachIndexed { index, entry ->
+                val results = sessionBlocks(entry, other, guarded = guarded)
+                assertEquals("$index", listOf("i:0", "i:1"), results.map { (it as GenUiGateResult.Allowed).blockId })
+            }
+            rejected.forEachIndexed { index, entry ->
+                val results = sessionBlocks(entry, other, guarded = guarded)
+                assertEquals("$index", 2, results.size)
+                assertTrue("$index", results[0] is GenUiGateResult.DegradedToProse)
+                assertEquals("$index", "i:1", (results[1] as GenUiGateResult.Allowed).blockId)
+            }
+        }
+    }
+
+    @Test
+    fun botIdIsExactInTheBlockAndItsSessionEntry() {
+        fun outcomes(botId: String): List<GenUiGateResult> {
+            val block = choice("saved", "\"botId\":$botId,")
+            return hydrate(block) +
+                sessionBlocks("""{"fenceIndex":0,"block":$block}""") +
+                sessionBlocks("""{"fenceIndex":0,"botId":$botId,"block":${choice("saved")}}""")
+        }
+
+        val longest = "a".repeat(A2UiRawJson.IDENTIFIER_BYTES)
+        for (botId in listOf("\"bot-K\"", "\"a._:/-9\"", "\"$longest\"")) {
+            val results = outcomes(botId)
+            assertEquals(botId, 3, results.size)
+            assertTrue(botId, results.all { it is GenUiGateResult.Allowed })
+        }
+        val invalid = listOf("\"bot-\\u212a\"", "\"a b\"", "\" bot-K\"", "\"bot-K \"", "\"-bot\"", "\" \"", "\"\"", "null", "17", "\"${longest}a\"")
+        for (botId in invalid) {
+            val results = outcomes(botId)
+            assertEquals(botId, 3, results.size)
+            assertTrue(botId, results.all { it is GenUiGateResult.DegradedToProse })
+        }
+    }
+
     @Test
     fun storedMetadataMustBeFiniteAndCarryATextBotId() {
         for (extra in listOf("\"meta\":[1e400],", "\"meta\":{\"n\":-1e400},", "\"botId\":17,", "\"botId\":null,", "\"botId\":{},")) {

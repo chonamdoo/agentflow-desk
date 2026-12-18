@@ -12,7 +12,6 @@ object A2UiRawJson {
     const val MAX_DEPTH = 18
     const val MAX_NODES = 65_536
     const val IDENTIFIER_BYTES = 128
-    const val SESSION_ENTRY_DEPTH = -1
     private const val PATCH_DEPTH = -2
     private const val ENVELOPE_NODES = 64
     private const val MAX_KEPT_CHARS = 512
@@ -20,16 +19,17 @@ object A2UiRawJson {
     private const val ELEMENT = "*"
     private const val ACTIVITY_TYPE = "genui"
     private const val MESSAGE_ID_PREFIX = "genui:"
+    private const val SNAPSHOT_EVENT = "ACTIVITY_SNAPSHOT"
 
     private val storedBlockPath = listOf("blocks", ELEMENT)
     private val sessionBlockPath = listOf("items", ELEMENT, "item", "genuiBlocks", ELEMENT)
     private val identityKeys = setOf("blockId", "botId", "conversationId")
     private val blockKeys = identityKeys + "fenceIndex"
     private val frameKeys = setOf("type", "messageId", "activityType", "timestamp")
-    private val activityEvents = setOf("ACTIVITY_SNAPSHOT", "ACTIVITY_DELTA")
+    private val activityEvents = setOf(SNAPSHOT_EVENT, "ACTIVITY_DELTA")
     private val unreadable = Field("", isString = false)
 
-    class GenUiFrame(val messageId: String?, val activityType: String, val timestamp: Long?)
+    class GenUiFrame(val messageId: String?, val activityType: String, val timestamp: Long?, val isSnapshot: Boolean)
 
     private class Field(val text: String, val isString: Boolean)
 
@@ -61,8 +61,7 @@ object A2UiRawJson {
 
     fun hasValidBotId(content: JsonObject): Boolean {
         val botId = content["botId"] ?: return true
-        if (botId !is JsonPrimitive || !botId.isString) return false
-        return botId.content.isBlank() || exactId(botId.content) != null
+        return botId is JsonPrimitive && botId.isString && exactId(botId.content) == botId.content
     }
 
     fun acceptsBlock(content: JsonObject): Boolean = !isRejected(content) && accepts(content) && hasValidBotId(content)
@@ -81,39 +80,51 @@ object A2UiRawJson {
 
     private fun isAlphanumeric(char: Char): Boolean = char in 'a'..'z' || char in 'A'..'Z' || char in '0'..'9'
 
-    fun accepts(value: JsonElement, rootDepth: Int = 0): Boolean {
-        val pending = ArrayDeque(listOf(value to rootDepth))
+    fun accepts(value: JsonElement): Boolean = validNodeCount(value) != null
+
+    fun acceptsSessionEntry(entry: JsonObject): Boolean {
+        var total = 0
+        for ((key, value) in entry) {
+            if (!hasPairedSurrogates(key)) return false
+            total += validNodeCount(value) ?: return false
+            if (total > MAX_NODES + ENVELOPE_NODES) return false
+        }
+        return true
+    }
+
+    private fun validNodeCount(value: JsonElement): Int? {
+        val pending = ArrayDeque(listOf(value to 0))
         var nodes = 1
         while (pending.isNotEmpty()) {
             val (element, depth) = pending.removeLast()
-            if (depth > MAX_DEPTH) return false
+            if (depth > MAX_DEPTH) return null
             when (element) {
                 is JsonObject -> {
                     nodes += element.size
-                    if (nodes > MAX_NODES) return false
+                    if (nodes > MAX_NODES) return null
                     for ((key, child) in element) {
-                        if (!hasPairedSurrogates(key)) return false
+                        if (!hasPairedSurrogates(key)) return null
                         pending.addLast(child to depth + 1)
                     }
                 }
                 is JsonArray -> {
                     nodes += element.size
-                    if (nodes > MAX_NODES) return false
+                    if (nodes > MAX_NODES) return null
                     element.forEach { pending.addLast(it to depth + 1) }
                 }
                 is JsonNull -> Unit
                 is JsonPrimitive -> {
                     val valid = if (element.isString) hasPairedSurrogates(element.content) else isLiteral(element.content)
-                    if (!valid) return false
+                    if (!valid) return null
                 }
             }
         }
-        return true
+        return nodes
     }
 
-    fun guardStoredBlocks(raw: String): String = guard(raw, storedBlockPath, rootDepth = 0)
+    fun guardStoredBlocks(raw: String): String = guard(raw, storedBlockPath, isEnvelope = false)
 
-    fun guardSessionBlocks(raw: String): String = guard(raw, sessionBlockPath, SESSION_ENTRY_DEPTH)
+    fun guardSessionBlocks(raw: String): String = guard(raw, sessionBlockPath, isEnvelope = true)
 
     fun isRejected(content: JsonObject): Boolean = REJECTED_KEY in content
 
@@ -127,12 +138,16 @@ object A2UiRawJson {
     }
 
     fun genUiFrame(raw: String): GenUiFrame? {
-        val fields = Scanner(raw).fields(frameKeys)
-        if (fields.getValue("type").none { it.text in activityEvents }) return null
+        val scanner = Scanner(raw)
+        val fields = scanner.fields(frameKeys)
+        val types = fields.getValue("type")
+        val isActivity = types.any { it.text in activityEvents }
+        val isCutBeforeType = !scanner.isFinished() && types.all { it === unreadable }
+        if (!isActivity && !isCutBeforeType) return null
         val activityTypes = fields.getValue("activityType")
         val messageIds = fields.getValue("messageId")
         val declared = activityTypes.firstOrNull { isGenUiActivity(it.text) }
-        val isUntyped = activityTypes.none() || activityTypes.any { !it.isString || it.text.isEmpty() }
+        val isUntyped = isActivity && (activityTypes.none() || activityTypes.any { !it.isString || it.text.isEmpty() })
         val isGenUi = declared != null || (isUntyped && messageIds.any { it.text.startsWith(MESSAGE_ID_PREFIX) })
         if (!isGenUi) return null
         return GenUiFrame(
@@ -140,12 +155,13 @@ object A2UiRawJson {
                 ?.takeIf { it.isString && it.text.isNotEmpty() && hasPairedSurrogates(it.text) }?.text,
             activityType = declared?.text ?: ACTIVITY_TYPE,
             timestamp = fields.getValue("timestamp").singleOrNull()?.text?.toLongOrNull(),
+            isSnapshot = types.singleOrNull()?.let { it.isString && it.text == SNAPSHOT_EVENT } == true,
         )
     }
 
-    private fun guard(raw: String, path: List<String>, rootDepth: Int): String {
+    private fun guard(raw: String, path: List<String>, isEnvelope: Boolean): String {
         val blocks = try {
-            Scanner(raw).blocks(path, rootDepth)
+            Scanner(raw).blocks(path, isEnvelope)
         } catch (malformed: Malformed) {
             throw SerializationException("Malformed stored block response")
         }
@@ -183,7 +199,8 @@ object A2UiRawJson {
 
     private class Scanner(private val text: String, private var pos: Int = 0) {
         private var nodes = 0
-        private var blockDepth = 0
+        private var hasEnvelope = false
+        private var closed = false
         private val found = mutableListOf<BlockRange>()
 
         fun document() {
@@ -194,18 +211,24 @@ object A2UiRawJson {
         }
 
         fun frame() {
+            space()
+            envelope(PATCH_DEPTH)
+            space()
+            if (pos != text.length) fail()
+        }
+
+        fun isFinished(): Boolean = closed && pos == text.length
+
+        private fun envelope(patchDepth: Int) {
             val seen = HashSet<String>()
             var total = 0
-            space()
             members(strict = true) { key ->
                 if (!seen.add(key)) fail()
                 nodes = 0
-                value(if (key == "patch") PATCH_DEPTH else 0)
+                value(if (key == "patch") patchDepth else 0)
                 total += nodes
                 if (total > MAX_NODES + ENVELOPE_NODES) fail()
             }
-            space()
-            if (pos != text.length) fail()
         }
 
         fun numberOnly() {
@@ -213,8 +236,8 @@ object A2UiRawJson {
             if (pos != text.length) fail()
         }
 
-        fun blocks(path: List<String>, rootDepth: Int): List<BlockRange> {
-            blockDepth = rootDepth
+        fun blocks(path: List<String>, isEnvelope: Boolean): List<BlockRange> {
+            hasEnvelope = isEnvelope
             space()
             walk(path, 0)
             return found
@@ -252,6 +275,8 @@ object A2UiRawJson {
                         values[values.lastIndex] = field()
                     }
                 }
+                space()
+                closed = true
             } catch (malformed: Malformed) {
                 return read
             }
@@ -453,7 +478,7 @@ object A2UiRawJson {
             nodes = 0
             val valid = try {
                 if (peek() != '{') fail()
-                value(blockDepth)
+                if (hasEnvelope) envelope(patchDepth = 0) else value(0)
                 true
             } catch (malformed: Malformed) {
                 pos = start

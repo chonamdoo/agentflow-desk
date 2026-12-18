@@ -623,6 +623,157 @@ final class A2UiReplayCorpusTests: XCTestCase {
         }
     }
 
+    func testMismatchedClosingBeforeTheTypeClosesTheKnownCard() throws {
+        let saved = try reduce(liveChoice, AgUiSessionState())
+        let raw = #"{"messageId":"genui:saved","activityType":"genui","content":{"a":[1}},"type":"ACTIVITY_SNAPSHOT"}"#
+        XCTAssertEqual(
+            try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw)),
+            GenUiActivityMapper.rejectedUpdate(messageId: "genui:saved")
+        )
+        assertOutcome(try liveBlock(reduce(raw, saved)), isCard: false, raw)
+    }
+
+    func testInvalidRawUpdatesCloseAKnownCardAndNeverCreateOne() throws {
+        let saved = try reduce(liveChoice, AgUiSessionState())
+        let header = #""messageId":"genui:saved","activityType":"genui""#
+        let deep = nested(A2UiReplayLimits.wireDepth + 1)
+        let frames = [
+            delta(#"{"op":"add","path":"/n","value":{"a":1,"\u0061":2}}"#),
+            delta(#"{"op":"add","path":"/n","value":\#(deep)}"#),
+            #"{"type":"ACTIVITY\u005fDELTA",\#(header),"patch":[],"patch":[]}"#,
+            #"{"type":ACTIVITY_DELTA,\#(header),"patch":[]}"#,
+            #"{"type":"ACTIVITY_DELTA",\#(header),"patch":["#,
+            #"{"type":"ACTIVITY_DELTA","messageId":"genui:saved","patch":[]}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","type":"ACTIVITY_DELTA",\#(header),"content":{},"patch":[]}"#,
+            #"{\#(header),"type":"ACTIVITY_SNAP"#,
+            #"{\#(header),"type":["#,
+            #"{\#(header),"type":{},"content":{"#
+        ]
+        for raw in frames {
+            let rejected = try reduce(raw, saved)
+            assertOutcome(try liveBlock(rejected), isCard: false, raw)
+            XCTAssertEqual(try liveBlock(rejected).id, "saved", raw)
+            XCTAssertEqual(rejected.patchFailureCount, saved.patchFailureCount + 1, raw)
+            let patched = try reduce(delta(#"{"op":"add","path":"/kind","value":"choice_list"}"#), rejected)
+            XCTAssertEqual(patched.activities, rejected.activities, raw)
+            XCTAssertEqual(try liveBlock(reduce(liveChoice, rejected)).rawKind, "choice_list", raw)
+
+            let orphan = try reduce(raw, AgUiSessionState())
+            XCTAssertTrue(orphan.activities.isEmpty, raw)
+            XCTAssertEqual(orphan.patchFailureCount, 1, raw)
+        }
+    }
+
+    func testUnquotedTypesCloseTheKnownCard() throws {
+        let saved = try reduce(liveChoice, AgUiSessionState())
+        let raw = #"{"type":ACTIVITY_SNAPSHOT,"activityType":"genui","messageId":"genui:saved","content":{}}"#
+        assertOutcome(try liveBlock(reduce(raw, saved)), isCard: false, raw)
+
+        let plain = try reduce(snapshot("", id: "m1"), AgUiSessionState())
+        XCTAssertEqual(try liveBlock(plain).rawKind, "choice_list")
+        let unquoted = #"{"type":"ACTIVITY_SNAPSHOT","activityType":genui,"messageId":"m1","content":{}}"#
+        assertOutcome(try liveBlock(reduce(unquoted, plain)), isCard: false, unquoted)
+
+        let custom = #"{"type":CUSTOM,"activityType":"genui","messageId":"genui:saved","value":1}"#
+        XCTAssertThrowsError(try SseLineParser.decodeAgUiEvent(from: SseFrame(data: custom)))
+    }
+
+    func testGenUiMessagesWithoutAUsableActivityTypeAreRejected() throws {
+        let saved = try reduce(liveChoice, AgUiSessionState())
+        let types = [
+            "", #""activityType":"","#, #""activityType":null,"#, #""activityType":7,"#, #""activityType":{},"#,
+            #""activityType":null,"activityType":"progress","#, #""activityType":"progress","activity\u0054ype":null,"#,
+            #""activityType":"progress","activityType":"","#
+        ]
+        for type in types {
+            for (event, body) in [("ACTIVITY_SNAPSHOT", #""content":{"a":1}"#), ("ACTIVITY_DELTA", #""patch":[]"#)] {
+                let raw = #"{"type":"\#(event)","messageId":"genui:saved",\#(type)\#(body)}"#
+                let expected = event == "ACTIVITY_DELTA"
+                    ? GenUiActivityMapper.rejectedUpdate(messageId: "genui:saved")
+                    : GenUiActivityMapper.rejectedEvent(messageId: "genui:saved")
+                XCTAssertEqual(try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw)), expected, raw)
+                assertOutcome(try liveBlock(reduce(raw, saved)), isCard: false, raw)
+            }
+        }
+        let cut = #"{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:saved","activityType":"progress","activityType":["#
+        assertOutcome(try liveBlock(reduce(cut, saved)), isCard: false, cut)
+    }
+
+    func testDuplicateMessageIdWithAMalformedValueIsNotDispatched() {
+        let head = #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","#
+        let untyped = #"{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:saved","#
+        for start in [head, untyped] {
+            for key in ["messageId", #"message\u0049d"#] {
+                for value in ["[", "{", "\"", "", "[1}"] {
+                    let raw = start + "\"\(key)\":" + value
+                    XCTAssertThrowsError(try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw)), raw)
+                }
+            }
+        }
+    }
+
+    func testBotIdIsExactInEveryPosition() throws {
+        let longest = String(repeating: "a", count: A2UiReplayLimits.identifierBytes)
+        let cases: [(String, Bool)] = [
+            (#""bot-K""#, true), (#""a._:/-9""#, true), (#""\#(longest)""#, true),
+            (#""\#(longest)a""#, false), (#""bot-\u212a""#, false), (#""a b""#, false), (#"" bot-K""#, false),
+            (#""bot-K ""#, false), (#""bot-K\n""#, false), (#""-bot""#, false), (#"" ""#, false), ("\"\"", false),
+            ("null", false), ("7", false), ("true", false), ("{}", false), ("[]", false)
+        ]
+        for (value, isCard) in cases {
+            let field = #""botId":\#(value),"#
+            let tail = #","botId":\#(value)"#
+            let entries: [String] = [
+                choiceEntry(#""blockId":"first","#), choiceEntry(#""blockId":"outer",\#(field)"#),
+                choiceEntry(#""blockId":"inner","#, extra: tail), choiceEntry(#""blockId":"last","#)
+            ]
+            let stored = "[\(entries.joined(separator: ","))]"
+            let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: stored, agentName: "봇").map(\.block)
+            XCTAssertEqual(core.map(\.id), ["first", "outer", "inner", "last"], value)
+            XCTAssertEqual(core.map { $0.rawKind == "choice_list" }, [true, isCard, isCard, true], value)
+
+            for raw in [snapshot(field), snapshot("", tail: tail)] {
+                let live = try liveBlock(reduce(raw, AgUiSessionState()))
+                XCTAssertEqual(live.rawKind == "choice_list", isCard, raw)
+                if !isCard { assertOutcome(live, isCard: false, raw) }
+            }
+        }
+    }
+
+    func testStoredEntriesShareOneNodeLimitAcrossMembers() {
+        func wide(_ nodes: Int) -> String {
+            "[" + Array(repeating: "0", count: nodes - 1).joined(separator: ",") + "]"
+        }
+        let limit = A2UiReplayLimits.replayCost
+        let choiceNodes = 7
+        func full(_ nodes: Int) -> String { #","metadata":\#(wide(nodes - choiceNodes))"# }
+        func entry(_ fields: String, extra: String = "") -> String {
+            choiceEntry(#""blockId":"target","fenceIndex":1,"# + fields, extra: extra)
+        }
+        let spare = limit + 64 - choiceNodes - 2
+        let cases: [(String, String, Bool)] = [
+            ("full block", entry("", extra: full(limit)), true),
+            ("block over", entry("", extra: full(limit + 1)), false),
+            ("full total", entry(#""x":\#(wide(62)),"#, extra: full(limit)), true),
+            ("total over", entry(#""x":\#(wide(63)),"#, extra: full(limit)), false),
+            ("split total", entry(#""x":\#(wide(33_000)),"y":\#(wide(spare - 33_000)),"#), true),
+            ("split over", entry(#""x":\#(wide(33_000)),"y":\#(wide(spare - 33_000 + 1)),"#), false),
+            ("two wide", entry(#""x":\#(wide(33_000)),"y":\#(wide(33_000)),"#), false),
+            ("member", entry(#""x":\#(wide(limit)),"#), true),
+            ("member over", entry(#""x":\#(wide(limit + 1)),"#), false),
+            ("depth", entry(#""x":\#(nested(A2UiReplayLimits.wireDepth + 1)),"#), true),
+            ("depth over", entry(#""x":\#(nested(A2UiReplayLimits.wireDepth + 2)),"#), false)
+        ]
+        for (name, raw, isCard) in cases {
+            let first = choiceEntry(#""blockId":"first","fenceIndex":0,"#)
+            let last = choiceEntry(#""blockId":"last","fenceIndex":2,"#)
+            let source = "[\(first),\(raw),\(last)]"
+            let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: source, agentName: "봇")
+            XCTAssertEqual(core.map(\.fenceIndex), [0, 1, 2], name)
+            XCTAssertEqual(core.map { $0.block.rawKind == "choice_list" }, [true, isCard, true], name)
+        }
+    }
+
     func testOrdinaryEventsMayCarryGenUiLookingPayloads() throws {
         let frames = [
             #"{"type":"CUSTOM","name":"x","value":{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","deep":\#(nested(130))},"timestamp":1}"#,

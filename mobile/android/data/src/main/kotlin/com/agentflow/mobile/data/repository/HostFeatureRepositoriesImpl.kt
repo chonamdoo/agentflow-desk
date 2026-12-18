@@ -1,5 +1,6 @@
 package com.agentflow.mobile.data.repository
 
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.BotChatMessage
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotChatSendResult
@@ -69,9 +70,8 @@ class GenUiRepositoryImpl @Inject constructor(
                 throw IllegalStateException("봇 양식 조회 실패 (HTTP ${response.code()})")
             }
             val blocks = response.body()?.blocks.orEmpty().filter { block ->
-                val rawBotId = block["botId"]
-                val blockBotId = (rawBotId as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-                rawBotId == null || (blockBotId != null && (blockBotId.isEmpty() || blockBotId == botId))
+                val blockBotId = block["botId"]
+                blockBotId == null || (A2UiRawJson.hasValidBotId(block) && (blockBotId as? JsonPrimitive)?.content == botId)
             }
             Result.success(blocks)
         } catch (e: CancellationException) {

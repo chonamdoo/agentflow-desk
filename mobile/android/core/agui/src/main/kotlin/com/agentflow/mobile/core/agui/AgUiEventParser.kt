@@ -22,18 +22,22 @@ class AgUiParseException(message: String) : IllegalArgumentException(message)
 
 object AgUiEventParser {
     private val json = Json { ignoreUnknownKeys = true }
+    private val rejectedPatch = listOf(JsonPatchOp.Replace(path = "", value = A2UiRawJson.rejectedContent()))
 
     fun parse(rawJson: String): AgUiEvent {
         val frame = A2UiRawJson.genUiFrame(rawJson) ?: return decode(parseRoot(rawJson))
         val messageId = frame.messageId ?: throw AgUiParseException("Malformed AG-UI genui frame")
         val event = if (A2UiRawJson.acceptsFrame(rawJson)) runCatching { decode(parseRoot(rawJson)) }.getOrNull() else null
-        return event?.takeIf(::isGenUiEvent) ?: AgUiEvent.ActivitySnapshot(
-            messageId = messageId,
-            activityType = frame.activityType,
-            content = A2UiRawJson.rejectedContent(),
-            replace = true,
-            timestamp = frame.timestamp ?: System.currentTimeMillis(),
-        )
+        return event?.takeIf(::isGenUiEvent) ?: rejectedEvent(frame, messageId)
+    }
+
+    private fun rejectedEvent(frame: A2UiRawJson.GenUiFrame, messageId: String): AgUiEvent {
+        val timestamp = frame.timestamp ?: System.currentTimeMillis()
+        return if (frame.isSnapshot) {
+            AgUiEvent.ActivitySnapshot(messageId, frame.activityType, A2UiRawJson.rejectedContent(), replace = true, timestamp = timestamp)
+        } else {
+            AgUiEvent.ActivityDelta(messageId, frame.activityType, rejectedPatch, timestamp)
+        }
     }
 
     private fun parseRoot(rawJson: String): JsonObject =

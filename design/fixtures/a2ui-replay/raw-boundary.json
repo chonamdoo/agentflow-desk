@@ -20,6 +20,16 @@
   { "name": "block_id_array", "raw": "{\"blockId\":[\"saved\"],\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
   { "name": "block_id_kelvin", "raw": "{\"blockId\":\"bot-\\u212a\",\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
 
+  { "name": "bot_id_ascii", "raw": "{\"blockId\":\"saved\",\"botId\":\"bot-K\",\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": true },
+  { "name": "bot_id_128_bytes", "raw": "{\"blockId\":\"saved\",\"botId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": true },
+  { "name": "bot_id_129_bytes", "raw": "{\"blockId\":\"saved\",\"botId\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
+  { "name": "bot_id_kelvin", "raw": "{\"blockId\":\"saved\",\"botId\":\"bot-\\u212a\",\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
+  { "name": "bot_id_number", "raw": "{\"blockId\":\"saved\",\"botId\":17,\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
+  { "name": "bot_id_blank", "raw": "{\"blockId\":\"saved\",\"botId\":\" \",\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
+  { "name": "bot_id_internal_space", "raw": "{\"blockId\":\"saved\",\"botId\":\"bot a\",\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
+  { "name": "bot_id_empty", "raw": "{\"blockId\":\"saved\",\"botId\":\"\",\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
+  { "name": "bot_id_null", "raw": "{\"blockId\":\"saved\",\"botId\":null,\"kind\":\"choice_list\",\"title\":\"고르기\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
+
   { "name": "ignored_bare_word", "raw": "{\"blockId\":\"saved\",\"kind\":\"choice_list\",\"title\":\"고르기\",\"note\":oops,\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
   { "name": "ignored_nan", "raw": "{\"blockId\":\"saved\",\"kind\":\"choice_list\",\"title\":\"고르기\",\"note\":NaN,\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },
   { "name": "ignored_uppercase_literal", "raw": "{\"blockId\":\"saved\",\"kind\":\"choice_list\",\"title\":\"고르기\",\"note\":True,\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}", "accepted": false },

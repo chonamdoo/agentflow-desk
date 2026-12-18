@@ -69,11 +69,14 @@ class A2UiRawHydrationTest {
             val repository = GenUiRepositoryImpl(ConnectedHost(baseUrl), api)
             for (case in cases) {
                 val name = case.getValue("name").jsonPrimitive.content
-                server.enqueue(MockResponse().setBody("""{"blocks":[${case.getValue("raw").jsonPrimitive.content}]}"""))
-                val loaded = repository.loadBlocks("bot-a")
+                val raw = case.getValue("raw").jsonPrimitive.content
+                val accepted = case.getValue("accepted").jsonPrimitive.boolean
+                val declaredBotId = if (accepted) Json.parseToJsonElement(raw).jsonObject["botId"]?.jsonPrimitive?.content else null
+                server.enqueue(MockResponse().setBody("""{"blocks":[$raw]}"""))
+                val loaded = repository.loadBlocks(declaredBotId ?: "bot-a")
                 val cards = GenUiActivityMapper.evaluateStoredBlocks("봇", loaded.getOrDefault(emptyList()))
                     .filterIsInstance<GenUiGateResult.Allowed>()
-                val expected = if (case.getValue("accepted").jsonPrimitive.boolean) listOf("saved") else emptyList()
+                val expected = if (accepted) listOf("saved") else emptyList()
                 assertEquals(name, expected, cards.map { it.blockId })
             }
         }
@@ -92,6 +95,22 @@ class A2UiRawHydrationTest {
         server.enqueue(MockResponse().setBody("""{"blocks":[$blocks]}"""))
         val loaded = GenUiRepositoryImpl(ConnectedHost(baseUrl), api).loadBlocks("17").getOrThrow()
         assertEquals(listOf("second", "third"), loaded.map { it.getValue("blockId").jsonPrimitive.content })
+    }
+
+    @Test
+    fun invalidBotIdNeverMatchesEvenWhenItEqualsTheRequest() = withServer { server, baseUrl, api ->
+        val repository = GenUiRepositoryImpl(ConnectedHost(baseUrl), api)
+        for (botId in listOf("bot-\u212a", "a b", " bot-K", "bot-K ", " ", "a".repeat(129))) {
+            for (requested in listOf(botId, "bot-K")) {
+                val blocks = """{"blockId":"first","botId":"$botId"},{"blockId":"second"}"""
+                server.enqueue(MockResponse().setBody("""{"blocks":[$blocks]}"""))
+                val loaded = repository.loadBlocks(requested).getOrThrow()
+                assertEquals(botId, listOf("second"), loaded.map { it.getValue("blockId").jsonPrimitive.content })
+            }
+        }
+        server.enqueue(MockResponse().setBody("""{"blocks":[{"blockId":"first","botId":""},{"blockId":"second","botId":"bot-K"}]}"""))
+        val loaded = repository.loadBlocks("bot-K").getOrThrow()
+        assertEquals(listOf("second"), loaded.map { it.getValue("blockId").jsonPrimitive.content })
     }
 
     @Test

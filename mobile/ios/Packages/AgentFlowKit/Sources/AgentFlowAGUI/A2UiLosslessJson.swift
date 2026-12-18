@@ -8,7 +8,7 @@ struct A2UiLosslessJson {
     private static let envelopeNodes = 64
     private static let activityEventTypes: Set<String> = ["ACTIVITY_SNAPSHOT", "ACTIVITY_DELTA"]
     private static let eventKeys: Set<String> = [
-        "type", "activityType", "messageId", "content", "patch", "replace", "timestamp"
+        "type", "activityType", "messageId", "botId", "content", "patch", "replace", "timestamp"
     ]
 
     private let bytes: [UInt8]
@@ -82,6 +82,7 @@ struct A2UiLosslessJson {
         var block: JsonValue?
         var hasObjectBlock = false
         var isMalformed = false
+        var isAcceptable = true
     }
 
     static func storedEntries(in text: String) throws -> [StoredEntry] {
@@ -97,25 +98,33 @@ struct A2UiLosslessJson {
         var reader = A2UiLosslessJson(bytes, range: range)
         var entry = StoredEntry()
         var names: Set<[UInt8]> = []
+        var remaining = A2UiReplayLimits.replayCost + Self.envelopeNodes
         do {
             try reader.members { key, reader in
                 guard names.insert(Array(key.utf8)).inserted else { throw Malformed() }
                 let source = try reader.skippedRange()
+                let nodes = reader.validNodeCount(at: source, depth: 0)
+                remaining -= nodes ?? 0
                 switch key {
                 case "blockId":
                     entry.blockId = (try? reader.parse(at: source)) ?? .array([])
                 case "block":
                     entry.hasObjectBlock = reader.isObject(at: source)
                     entry.block = try? reader.parse(at: source)
+                    if nodes == nil { entry.isAcceptable = false }
                 default:
-                    guard reader.isValid(at: source, depth: 0) else { throw Malformed() }
+                    guard nodes != nil else { throw Malformed() }
                     if key == "fenceIndex" { entry.fenceIndex = try reader.parse(at: source) }
+                    if key == "botId", !GenUiActivityMapper.isValidBotId(try reader.parse(at: source)) {
+                        entry.isAcceptable = false
+                    }
                 }
             }
             try reader.finish()
         } catch {
             return StoredEntry(isMalformed: true)
         }
+        if remaining < 0 { entry.isAcceptable = false }
         return entry
     }
 
@@ -124,12 +133,14 @@ struct A2UiLosslessJson {
         var fields: [String: [Range<Int>]] = [:]
         var unusedRanges: [Range<Int>] = []
         var names: Set<[UInt8]> = []
+        var occurrences: [String: Int] = [:]
         var hasDuplicates = false
         var isComplete = false
         do {
             try reader.members { key, reader in
-                let range = try reader.skippedRange()
                 if !names.insert(Array(key.utf8)).inserted { hasDuplicates = true }
+                occurrences[key, default: 0] += 1
+                let range = try reader.skippedRange()
                 guard eventKeys.contains(key) else { return unusedRanges.append(range) }
                 fields[key, default: []].append(range)
             }
@@ -140,19 +151,26 @@ struct A2UiLosslessJson {
         }
         let source = reader
         func strings(_ key: String) -> [String] { (fields[key] ?? []).compactMap { source.string(at: $0) } }
-        let eventType = strings("type").first { activityEventTypes.contains($0) }
-        let isCutBeforeType = !isComplete && fields["type"] == nil
+        func tokens(_ key: String) -> [String] { (fields[key] ?? []).compactMap { source.token(at: $0) } }
+        let eventTypes = tokens("type")
+        let eventType = eventTypes.first { activityEventTypes.contains($0) }
+        let isCutBeforeType = !isComplete && eventTypes.isEmpty
         guard eventType != nil || isCutBeforeType else { return nil }
         let activityTypes = strings("activityType")
         let messageIds = strings("messageId")
-        let genUiType = activityTypes.first { GenUiActivityMapper.isGenUi($0) }
+        let genUiType = tokens("activityType").first { GenUiActivityMapper.isGenUi($0) }
         let hasGenUiId = messageIds.contains { $0.utf8.starts(with: GenUiActivityMapper.messageIdPrefix.utf8) }
-        let isUntypedGenUi = eventType != nil && activityTypes.isEmpty && hasGenUiId
+        let namedTypes = activityTypes.filter { !$0.isEmpty }.count
+        let isUntyped = namedTypes == 0 || namedTypes != occurrences["activityType"]
+        let isUntypedGenUi = eventType != nil && isUntyped && hasGenUiId
         guard genUiType != nil || isUntypedGenUi else { return nil }
-        guard fields["messageId"]?.count == 1, let messageId = messageIds.first, !messageId.isEmpty else {
+        guard occurrences["messageId"] == 1, let messageId = messageIds.first, !messageId.isEmpty else {
             throw Malformed()
         }
-        let rejected = GenUiActivityMapper.rejectedEvent(messageId: messageId)
+        let isSnapshot = eventType == "ACTIVITY_SNAPSHOT" && occurrences["type"] == 1
+        let rejected = isSnapshot
+            ? GenUiActivityMapper.rejectedEvent(messageId: messageId)
+            : GenUiActivityMapper.rejectedUpdate(messageId: messageId)
         guard let type = eventType, let activityType = genUiType, isComplete, !hasDuplicates,
               source.isValidFrame(fields: fields, unusedRanges: unusedRanges) else { return rejected }
         let body = fields.compactMapValues(\.first)
@@ -162,6 +180,8 @@ struct A2UiLosslessJson {
     private func genUiEvent(
         type: String, activityType: String, messageId: String, body: [String: Range<Int>]
     ) throws -> AgUiEvent {
+        let botId = try body["botId"].map { try parse(at: $0) }
+        guard GenUiActivityMapper.isValidBotId(botId) else { throw Malformed() }
         let timestamp: Int64
         switch try body["timestamp"].map({ try parse(at: $0) }) {
         case nil, .null?: timestamp = 0
@@ -223,10 +243,6 @@ struct A2UiLosslessJson {
         return true
     }
 
-    private func isValid(at range: Range<Int>, depth: Int) -> Bool {
-        validNodeCount(at: range, depth: depth) != nil
-    }
-
     private func validNodeCount(at range: Range<Int>, depth: Int) -> Int? {
         var reader = A2UiLosslessJson(bytes, range: range)
         do {
@@ -241,6 +257,14 @@ struct A2UiLosslessJson {
     private func string(at range: Range<Int>) -> String? {
         guard bytes[range].first == 0x22 else { return nil }
         return (try? parse(at: range))?.stringValue
+    }
+
+    private func token(at range: Range<Int>) -> String? {
+        switch bytes[range].first {
+        case 0x22?: return string(at: range)
+        case 0x7B?, 0x5B?: return nil
+        default: return try? Self.text(bytes[range])
+        }
     }
 
     private func isObject(at range: Range<Int>) -> Bool {

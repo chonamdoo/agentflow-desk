@@ -160,6 +160,45 @@ class GenUiRawFrameTest {
     }
 
     @Test
+    fun rawInvalidDeltaOnlyClosesAnExistingCard() {
+        val deep = "[".repeat(A2UiRawJson.MAX_DEPTH + 2) + "]".repeat(A2UiRawJson.MAX_DEPTH + 2)
+        val duplicated = delta("""[{"op":"add","path":"/title","value":"x","value":"y"}]""")
+        val invalid = listOf(
+            duplicated,
+            duplicated.replace("ACTIVITY_DELTA", "ACTIVITY\\u005fDELTA"),
+            delta("""[{"op":"add","path":"/meta","value":$deep}]"""),
+            delta("""[{"op":"unknown","path":"/title"}]"""),
+            delta("[]").replace("\"activityType\":\"genui\",", ""),
+        )
+        for (frame in invalid) {
+            assertTrue(frame, AgUiEventParser.parse(frame) is AgUiEvent.ActivityDelta)
+            assertTrue(frame, reduce(frame).activities.isEmpty())
+            assertEquals(frame, null, activity(reduce(frame, open)).rejection)
+            assertClosed("gen_1", reduce(open, frame))
+            assertEquals(frame, null, reduce(open, frame).lastError)
+            assertClosed("gen_1", reduce(open, frame, delta("""[{"op":"add","path":"/title","value":"x"}]""")))
+            assertEquals(frame, null, activity(reduce(open, frame, open)).rejection)
+        }
+    }
+
+    @Test
+    fun rejectedFrameOfUncertainTypeNeverCreatesACard() {
+        val body = """"activityType":"genui","messageId":"genui:saved","content":{}"""
+        val uncertain = listOf(
+            """{"type":ACTIVITY_SNAPSHOT,$body}""",
+            """{"type":ACTIVITY_DELTA,$body}""",
+            """{"type":"ACTIVITY_SNAPSHOT","type":"ACTIVITY_DELTA",$body}""",
+            """{"type":"CUSTOM","type":"ACTIVITY_SNAPSHOT",$body}""",
+            """{$body,"type":"ACTIVITY_SNAP""",
+        )
+        for (frame in uncertain) {
+            assertTrue(frame, reduce(frame).activities.isEmpty())
+            assertClosed("gen_1", reduce(open, frame))
+        }
+        assertClosed(null, reduce(snapshot("""{"blockId":"gen_1","note":01}""")))
+    }
+
+    @Test
     fun numbersMustBeFiniteInSnapshotsAndPatches() {
         for (number in listOf("1e400", "-1e400", "1" + "0".repeat(400))) {
             assertClosed("gen_1", reduce(open, snapshot("""{"blockId":"gen_1","meta":{"n":[$number]}}""")))
@@ -260,6 +299,64 @@ class GenUiRawFrameTest {
             assertNotDispatched("""{$type,"content":$broken,$id,"timestamp":2}""")
             assertNotDispatched("""{"content":$broken,$type,$id,"timestamp":2}""")
             assertClosed("gen_1", reduce(open, """{$type,$id,"content":$broken,"timestamp":2}"""))
+        }
+    }
+
+    @Test
+    fun frameCutBeforeItsTypeClosesTheKnownCard() {
+        val id = """"messageId":"genui:saved""""
+        val header = """$id,"activityType":"genui""""
+        val type = """"type":"ACTIVITY_SNAPSHOT""""
+        for (broken in listOf("""{"a":[1}}""", """{"a":1]""", "[}")) {
+            assertClosed("gen_1", reduce(open, """{$header,"content":$broken,$type}"""))
+            assertNotDispatched("""{$id,"content":$broken,$type}""")
+            assertNotDispatched("""{$id,"activityType":"PROGRESS","content":$broken,$type}""")
+            assertNotDispatched("""{$header,$id,"content":$broken,$type}""")
+            assertNotDispatched("""{"type":"CUSTOM",$header,"value":$broken}""")
+        }
+        assertClosed("gen_1", reduce(open, """{$header,"type":"ACTIVITY_SNAP"""))
+        assertNotDispatched("""{$header,"content":{}}""")
+    }
+
+    @Test
+    fun repeatedKeyWithAMalformedValueStillMakesTheMessageIdAmbiguous() {
+        val type = """"type":"ACTIVITY_SNAPSHOT","activityType":"genui""""
+        val id = """"messageId":"genui:saved""""
+        for (key in listOf("messageId", "message\\u0049d")) {
+            for (value in listOf("[", "[}", "{\"a\":[1}}", "\"genui:other", "")) {
+                assertNotDispatched("""{$type,$id,"$key":$value""")
+                assertNotDispatched("""{$id,"$key":$value,$type}""")
+                assertNotDispatched("""{"activityType":"genui",$id,"$key":$value,"type":"ACTIVITY_SNAPSHOT"}""")
+            }
+        }
+    }
+
+    @Test
+    fun partlyUntypedDuplicatesCloseTheCardOfAGenUiMessage() {
+        val typed = "\"activityType\":\"genui\""
+        val progress = "\"activityType\":\"PROGRESS\""
+        for (value in listOf("null", "\"\"", "17", "{}", "[]")) {
+            val untyped = "\"activity\\u0054ype\":$value"
+            for (types in listOf("$untyped,$progress", "$progress,$untyped")) {
+                for (frame in listOf(open, delta("[]"))) {
+                    assertClosed("gen_1", reduce(open, frame.replace(typed, types)))
+                }
+            }
+        }
+        assertEquals("PROGRESS", activity(reduce(open.replace(typed, progress))).activityType)
+    }
+
+    @Test
+    fun liveBotIdMustBeExactWhenPresent() {
+        fun withBot(botId: String) = snapshot("""{"blockId":"gen_1","botId":$botId}""")
+        val longest = "a".repeat(A2UiRawJson.IDENTIFIER_BYTES)
+        for (botId in listOf("\"bot-K\"", "\"$longest\"")) {
+            assertEquals(botId, null, activity(reduce(open, withBot(botId))).rejection)
+        }
+        val invalid = listOf("\"bot-\\u212a\"", "\"a b\"", "\" bot-K\"", "\"bot-K \"", "\"-bot\"", "\" \"", "\"\"", "null", "17", "\"${longest}a\"")
+        for (botId in invalid) {
+            assertClosed("gen_1", reduce(open, withBot(botId)))
+            assertClosed("gen_1", reduce(open, delta("""[{"op":"add","path":"/botId","value":$botId}]""")))
         }
     }
 
