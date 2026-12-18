@@ -614,6 +614,12 @@ fn verify_personal_pane_stays_closed(
         ));
     }
 
+    let alive_tasks = pane_rt.metrics().num_alive_tasks();
+    if alive_tasks != 0 {
+        return Err(format!(
+            "disabled settings pane spawned {alive_tasks} background task(s)"
+        ));
+    }
     pane.update(cx, |p, _| {
         p.set_backend_context(Arc::new(Mutex::new(None)), Arc::clone(rt));
     });
@@ -664,7 +670,11 @@ const ALLOWED_PROVIDER_PROBES: &[&str] = &[
     "codex app-server",
 ];
 
-fn verify_no_personal_side_effects(data_dir: &Path, provider_log: &Path) -> Result<(), String> {
+fn verify_no_personal_side_effects(
+    data_dir: &Path,
+    provider_log: &Path,
+    require_observed_probe: bool,
+) -> Result<(), String> {
     let output = Command::new("sqlite3")
         .arg("-readonly")
         .arg(data_dir.join("agentflow.db"))
@@ -678,7 +688,13 @@ fn verify_no_personal_side_effects(data_dir: &Path, provider_log: &Path) -> Resu
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    let calls = fs::read_to_string(provider_log).map_err(|e| format!("read provider log: {e}"))?;
+    let calls = match fs::read_to_string(provider_log) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !require_observed_probe => {
+            String::new()
+        }
+        Err(err) => return Err(format!("read provider log: {err}")),
+    };
     let unexpected: Vec<&str> = calls
         .lines()
         .filter(|line| !line.is_empty() && !ALLOWED_PROVIDER_PROBES.contains(line))
@@ -686,6 +702,15 @@ fn verify_no_personal_side_effects(data_dir: &Path, provider_log: &Path) -> Resu
     if !unexpected.is_empty() || calls.contains(PERSONAL_DRAFT_INPUT) {
         return Err(format!(
             "unexpected provider invocation recorded: {unexpected:?} (full log: {calls})"
+        ));
+    }
+    if require_observed_probe
+        && !calls
+            .lines()
+            .any(|line| ALLOWED_PROVIDER_PROBES.contains(&line))
+    {
+        return Err(format!(
+            "provider log recorded no server probe invocation: {calls:?}"
         ));
     }
     Ok(())
@@ -720,7 +745,6 @@ fn verify_code_review_settings_real_server_journey(
     fs::write(&af_rev_path, "rev-1").map_err(|e| format!("write rev: {e}"))?;
 
     let provider_log = root.join("provider-invocations.log");
-    fs::write(&provider_log, "").map_err(|e| format!("init provider log: {e}"))?;
     let provider_script = |name: &str, body: &str| {
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >> '{}'\n{body}",
@@ -853,7 +877,7 @@ fn verify_code_review_settings_real_server_journey(
 
     verify_personal_pane_stays_closed(&url1, token, &rt, window, cx)?;
     verify_personal_routes_disabled(&url1, token, false)?;
-    verify_no_personal_side_effects(&data_dir, &provider_log)?;
+    verify_no_personal_side_effects(&data_dir, &provider_log, false)?;
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&rt), ui_tx));
@@ -1216,7 +1240,7 @@ fn verify_code_review_settings_real_server_journey(
         }
     }
 
-    verify_no_personal_side_effects(&data_dir, &provider_log)?;
+    verify_no_personal_side_effects(&data_dir, &provider_log, true)?;
 
     server2.shutdown();
     println!(
