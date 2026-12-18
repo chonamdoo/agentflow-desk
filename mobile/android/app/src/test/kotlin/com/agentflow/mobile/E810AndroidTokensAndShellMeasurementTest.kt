@@ -28,6 +28,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.BackHeader
@@ -294,6 +295,54 @@ class E810AndroidTokensAndShellMeasurementTest {
             assertEquals(73f, (dock.bottom - dock.top).value, 0.5f)
             assertEquals((350f - (tabs.size - 1) * AgentFlowDockMetrics.tabGap.value) / tabs.size, (tabHome.right - tabHome.left).value, 0.5f)
             assertEquals(49f, (tabHome.bottom - tabHome.top).value, 0.5f)
+        }
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w320dp-h568dp-xhdpi")
+    fun threeTabsShareDockWidthAndStayTappableAt320x568WithBadgeInDarkAndLight() {
+        var darkTheme by mutableStateOf(true)
+        var selectedTab by mutableIntStateOf(0)
+        val tabs = buildTopLevelTabSpecs(120)
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Box(modifier = Modifier.width(320.dp).height(568.dp).background(AgentFlowTokens.colors.bg)) {
+                    AgentFlowTabBar(
+                        tabs = tabs,
+                        selectedIndex = selectedTab,
+                        onSelect = { selectedTab = it },
+                        modifier = Modifier.testTag("e810-dock-320"),
+                    )
+                }
+            }
+        }
+
+        assertEquals(listOf("홈", "확인", "프로젝트"), tabs.map { it.label })
+        val dockInset = AgentFlowDockMetrics.horizontalInset.value + AgentFlowDockMetrics.capsulePadding.value
+        val gap = AgentFlowDockMetrics.tabGap.value
+        val tabWidth = (320f - 2 * dockInset - (tabs.size - 1) * gap) / tabs.size
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+
+            val dock = composeRule.onNodeWithTag("e810-dock-320").assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertEquals(0f, dock.left.value, 0.5f)
+            assertEquals(320f, dock.right.value, 0.5f)
+
+            tabs.forEachIndexed { index, tab ->
+                val node = composeRule.onNodeWithText(tab.label).assertIsDisplayed().assertHasClickAction()
+                val bounds = node.getUnclippedBoundsInRoot()
+                val expectedLeft = dockInset + index * (tabWidth + gap)
+                assertEquals("${tab.label} left dark=$isDark", expectedLeft, bounds.left.value, 1f)
+                assertEquals("${tab.label} right dark=$isDark", expectedLeft + tabWidth, bounds.right.value, 1f)
+                assertTrue("${tab.label} height >= 48dp", (bounds.bottom - bounds.top).value >= 48f)
+
+                node.performClick()
+                composeRule.waitForIdle()
+                assertEquals(index, selectedTab)
+            }
         }
     }
 
