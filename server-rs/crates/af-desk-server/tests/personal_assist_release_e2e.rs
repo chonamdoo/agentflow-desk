@@ -152,6 +152,17 @@ async fn assert_enable_conflicts(port: u16, settings: &Path) {
     assert_eq!(fs::read(settings).expect("settings after"), before);
 }
 
+async fn assert_reads_fail_closed(port: u16) {
+    for path in ["/api/snapshot", "/api/settings"] {
+        let (status, resp) = request(port, Method::GET, path, &Value::Null).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}: {resp}");
+        assert_eq!(resp["error"]["code"], "database_error", "{path}: {resp}");
+        for field in ["capabilities", "settings", "personalAssist"] {
+            assert!(resp.get(field).is_none(), "{path} {field}: {resp}");
+        }
+    }
+}
+
 async fn assert_off(port: u16, settings: &Path) {
     let (status, snapshot) = request(port, Method::GET, "/api/snapshot", &Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{snapshot}");
@@ -173,6 +184,13 @@ async fn forged_release_claims_stay_off_through_disable_and_restart() {
         json!({
             "replyStyleEnabled": true,
             "release": {"deploymentId": "partial", "apps": {"web": "passed", "mac": "passed"}}
+        }),
+        json!({
+            "replyStyleEnabled": true,
+            "release": {
+                "deploymentId": "complete",
+                "apps": {"web": "passed", "mac": "passed", "android": "passed", "ios": "passed"}
+            }
         }),
         json!({
             "replyStyleEnabled": true,
@@ -240,9 +258,12 @@ async fn unreadable_settings_never_open_reply_style_or_touch_saved_examples() {
 
     let server = start(&root.0).await;
     let port = server.local_addr.port();
-    fs::write(root.settings(), "{").expect("corrupt settings");
-    assert_routes_blocked(port).await;
-    assert_enable_conflicts(port, &root.settings()).await;
+    for corrupt in ["{", "[]"] {
+        fs::write(root.settings(), corrupt).expect("corrupt settings");
+        assert_reads_fail_closed(port).await;
+        assert_routes_blocked(port).await;
+        assert_enable_conflicts(port, &root.settings()).await;
+    }
     fs::write(root.settings(), &enabled).expect("restore settings");
     assert_off(port, &root.settings()).await;
     server.shutdown().await;
