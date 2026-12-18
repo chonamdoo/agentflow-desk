@@ -18,10 +18,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.domain.repository.ReplyStyleResult
 import com.agentflow.mobile.domain.repository.ReplyStyleSession
@@ -40,7 +44,7 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
         var confirming by remember { mutableStateOf(false) }
         var failure by remember { mutableStateOf<String?>(null) }
         var pending by remember { mutableStateOf<Job?>(null) }
-        fun reset() {
+        fun resetExamples() {
             pending?.cancel()
             pending = null
             session = null
@@ -49,11 +53,16 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
             busy = false
             confirming = false
         }
+        val editor = remember { PersonalDraftEditor(scope, ::resetExamples) }
+        fun reset() {
+            resetExamples()
+            editor.clear()
+        }
         DisposableEffect(model) {
             val unsubscribe = model.onInvalidation { scope.launch { reset() } }
             onDispose { unsubscribe() }
         }
-        fun perform(message: String, action: suspend () -> ReplyStyleResult) {
+        fun perform(message: String, mutation: Boolean = true, action: suspend () -> ReplyStyleResult) {
             if (busy) return
             busy = true
             pending = scope.launch {
@@ -63,15 +72,49 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
                 if (result == ReplyStyleResult.Rejected && session != null) {
                     failure = "예문을 저장하지 못했어요. 입력 내용을 확인하세요."
                 } else {
+                    if (mutation) editor.examplesChanged()
                     session = (result as? ReplyStyleResult.Ready)?.session
-                    draft = ""
-                    if (result == ReplyStyleResult.Retry) failure = message
+                    if (mutation || session == null) draft = ""
+                    when (result) {
+                        is ReplyStyleResult.Ready -> if (!editor.confirmed) editor.recheck(result.session)
+                        ReplyStyleResult.Retry -> {
+                            failure = message
+                            editor.hide()
+                        }
+                        else -> editor.clear()
+                    }
                 }
                 busy = false
             }
         }
-        fun refresh() = perform(failure ?: "예문 설정을 확인하지 못했어요.") { model.open(host) }
+        fun refresh() = perform(failure ?: "예문 설정을 확인하지 못했어요.", mutation = false) { model.open(host) }
         LaunchedEffect(model) { refresh() }
+        LaunchedEffect(model, session != null || editor.opened) {
+            if (session == null && !editor.opened) return@LaunchedEffect
+            model.events().collect { event ->
+                when (event) {
+                    is DeskRealtimeEvent.PersonalAccessRevoked -> reset()
+                    is DeskRealtimeEvent.PersonalStyleChanged -> {
+                        editor.examplesChanged()
+                        refresh()
+                    }
+                    is DeskRealtimeEvent.Reconnected -> session?.let(editor::recheck)
+                    else -> Unit
+                }
+            }
+        }
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        DisposableEffect(lifecycle) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_STOP) {
+                    editor.hide()
+                } else if (event == Lifecycle.Event.ON_START && !editor.confirmed) {
+                    session?.let(editor::recheck) ?: refresh()
+                }
+            }
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer) }
+        }
         val settings = session
         val unavailable = pending != null && !busy && settings == null && failure == null
         Column(if (unavailable) Modifier.testTag("reply-style-unavailable") else Modifier) {
@@ -115,6 +158,7 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
                     )
                 }
             }
+            PersonalDraftSection(editor, settings)
         }
     }
 }

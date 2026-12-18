@@ -1,0 +1,716 @@
+use super::*;
+use desk_protocol::personal_assist::{PersonalDraft, PersonalDraftError};
+use ring::rand::{SecureRandom, SystemRandom};
+use std::future::Future;
+
+const REQUEST_REJECTED: &str =
+    "이 내용으로 초안을 만들 수 없어요. 민감한 내용과 글자 수를 확인해 주세요.";
+const REQUEST_FAILED: &str = "초안을 만들지 못했어요. 다시 시도해 주세요.";
+const REQUEST_UNCONFIRMED: &str =
+    "초안 결과를 확인하지 못했어요. 초안 만들기를 누르면 같은 요청을 다시 확인해요.";
+const REQUEST_HELP: &str = "초안 만들기를 누르면 여기에 입력한 내용만 AI 모델에 보내요. 1000자까지 쓸 수 있어요. 답장은 발송하지 않아요.";
+const APPLY_HELP: &str = "이번만 적용을 누르면 저장한 예문과 이 초안을 AI 모델에 보내요. 답장은 발송하지 않아요. 초안을 직접 고치면 말투를 적용할 수 없어요.";
+
+#[derive(Clone)]
+struct Version {
+    session: Arc<()>,
+    request_id: Arc<str>,
+    revision: u64,
+}
+
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.session, &other.session)
+            && self.request_id == other.request_id
+            && self.revision == other.revision
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Ready,
+    Pending,
+    Applied,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Notice {
+    NoExamples,
+    ExamplesChanged,
+    Unconfirmed,
+    Expired,
+    Unverified,
+    Cancelled,
+    Failed,
+}
+
+impl Notice {
+    fn text(self) -> &'static str {
+        match self {
+            Self::NoExamples => "저장한 예문이 없어요. 예문을 저장한 뒤 적용해 주세요.",
+            Self::ExamplesChanged => "예문이 바뀌어 적용하지 않았어요. 초안을 유지해요.",
+            Self::Unconfirmed => "적용 결과를 확인하지 못했어요. 다시 적용해 주세요.",
+            Self::Expired => "이 초안에는 더 이상 말투를 적용할 수 없어요.",
+            Self::Unverified => {
+                "내용이 그대로인지 확인하지 못해 적용하지 않았어요. 원래 초안을 유지해요."
+            }
+            Self::Cancelled => "적용을 취소했어요. 원래 초안을 유지해요.",
+            Self::Failed => "말투를 적용하지 못했어요. 원래 초안을 유지해요.",
+        }
+    }
+
+    fn from_error(error: &PersonalDraftError) -> (Self, Phase) {
+        match error {
+            PersonalDraftError::Unconfirmed => (Self::Unconfirmed, Phase::Ready),
+            PersonalDraftError::Refused(code) => match code.as_str() {
+                "style_pending" | "draft_pending" => (Self::Unconfirmed, Phase::Ready),
+                "style_unavailable" => (Self::NoExamples, Phase::Ready),
+                "style_changed" => (Self::ExamplesChanged, Phase::Closed),
+                "draft_expired" | "draft_not_found" => (Self::Expired, Phase::Closed),
+                "style_facts_unverified" => (Self::Unverified, Phase::Closed),
+                _ => (Self::Failed, Phase::Closed),
+            },
+            _ => (Self::Failed, Phase::Closed),
+        }
+    }
+}
+
+struct OpenDraft {
+    version: Version,
+    body: String,
+    original: Option<String>,
+    phase: Phase,
+    notice: Option<Notice>,
+}
+
+impl OpenDraft {
+    fn new(request_id: &str, body: &str) -> Self {
+        Self {
+            version: Version {
+                session: Arc::new(()),
+                request_id: request_id.into(),
+                revision: 0,
+            },
+            body: body.to_owned(),
+            original: None,
+            phase: Phase::Ready,
+            notice: None,
+        }
+    }
+
+    fn write(&mut self, body: String, phase: Phase, notice: Option<Notice>) {
+        self.body = body;
+        self.phase = phase;
+        self.notice = notice;
+        self.original = None;
+        self.version.revision += 1;
+    }
+
+    fn edit(&mut self, body: &str) {
+        if body != self.body {
+            self.write(body.to_owned(), Phase::Closed, None);
+        }
+    }
+
+    fn start(&mut self, at: &Version) -> bool {
+        if self.phase != Phase::Ready || self.version != *at {
+            return false;
+        }
+        self.phase = Phase::Pending;
+        self.notice = None;
+        true
+    }
+
+    fn finish(&mut self, at: &Version, result: Result<String, PersonalDraftError>) {
+        if self.phase != Phase::Pending || self.version != *at {
+            return;
+        }
+        match result {
+            Ok(styled) => {
+                let original = std::mem::take(&mut self.body);
+                self.write(styled, Phase::Applied, None);
+                self.original = Some(original);
+            }
+            Err(error) => {
+                let (notice, phase) = Notice::from_error(&error);
+                self.phase = phase;
+                self.notice = Some(notice);
+            }
+        }
+    }
+
+    fn restore(&mut self, notice: Option<Notice>) {
+        if self.phase == Phase::Applied
+            && let Some(original) = self.original.take()
+        {
+            self.write(original, Phase::Closed, notice);
+        }
+    }
+
+    fn undo(&mut self, at: &Version) {
+        if self.version == *at {
+            self.restore(None);
+        }
+    }
+
+    fn cancel(&mut self, at: &Version) -> bool {
+        if self.phase != Phase::Pending || self.version != *at {
+            return false;
+        }
+        self.phase = Phase::Closed;
+        self.notice = Some(Notice::Cancelled);
+        true
+    }
+
+    fn examples_changed(&mut self) {
+        if self.phase == Phase::Pending {
+            self.phase = Phase::Closed;
+            self.notice = Some(Notice::ExamplesChanged);
+        } else {
+            self.restore(Some(Notice::ExamplesChanged));
+        }
+    }
+}
+
+fn new_request_id() -> Option<String> {
+    let mut bytes = [0_u8; 16];
+    SystemRandom::new().fill(&mut bytes).ok()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = format!("{:032x}", u128::from_be_bytes(bytes));
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}
+
+fn filled(text: &str) -> ComposerBuffer {
+    let mut buffer = ComposerBuffer::with_max_bytes(usize::MAX);
+    buffer.replace_text_in_range(None, text);
+    buffer
+}
+
+#[derive(Default)]
+pub(super) struct Drafting {
+    pub(super) request: ComposerBuffer,
+    pub(super) body: ComposerBuffer,
+    opened: bool,
+    creating: bool,
+    request_key: Option<(String, String)>,
+    notice: Option<&'static str>,
+    source: Option<PersonalDraft>,
+    draft: Option<OpenDraft>,
+    run: Arc<()>,
+    task: Option<tokio::task::AbortHandle>,
+}
+
+impl Drafting {
+    pub(super) fn request_editable(&self) -> bool {
+        self.opened && !self.creating && self.draft.is_none()
+    }
+
+    pub(super) fn body_editable(&self) -> bool {
+        self.draft.is_some()
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.run = Arc::new(());
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+
+    pub(super) fn examples_changed(&mut self) {
+        self.change(OpenDraft::examples_changed);
+    }
+
+    fn reopen(&mut self, opened: bool) {
+        self.stop();
+        *self = Self {
+            opened,
+            ..Self::default()
+        };
+    }
+
+    fn change<T>(&mut self, update: impl FnOnce(&mut OpenDraft) -> T) -> Option<T> {
+        let draft = self.draft.as_mut()?;
+        draft.edit(self.body.text());
+        let result = update(draft);
+        if draft.body != self.body.text() {
+            self.body = filled(&draft.body);
+        }
+        Some(result)
+    }
+
+    fn key_for(&mut self, input: &str) -> Option<String> {
+        if let Some((key, _)) = self.request_key.as_ref().filter(|(_, sent)| sent == input) {
+            return Some(key.clone());
+        }
+        let key = new_request_id()?;
+        self.request_key = Some((key.clone(), input.to_owned()));
+        Some(key)
+    }
+
+    fn created(&mut self, result: Result<PersonalDraft, PersonalDraftError>) {
+        self.creating = false;
+        match result {
+            Ok(source) => {
+                self.open(source.request_id(), source.body());
+                self.source = Some(source);
+            }
+            Err(error) => self.refuse(&error),
+        }
+    }
+
+    fn open(&mut self, request_id: &str, body: &str) {
+        self.request = ComposerBuffer::default();
+        self.request_key = None;
+        self.body = filled(body);
+        self.draft = Some(OpenDraft::new(request_id, body));
+    }
+
+    fn refuse(&mut self, error: &PersonalDraftError) {
+        let (notice, settled) = match error {
+            PersonalDraftError::Rejected => (REQUEST_REJECTED, true),
+            PersonalDraftError::Refused(code) if code != "draft_pending" => (REQUEST_FAILED, true),
+            _ => (REQUEST_UNCONFIRMED, false),
+        };
+        if settled {
+            self.request_key = None;
+        }
+        self.notice = Some(notice);
+    }
+}
+
+impl SettingsPane {
+    fn personal_connection(&self) -> Option<(DeskClient, Arc<Runtime>)> {
+        self.backend_client_and_runtime().filter(|(client, _)| {
+            self.personal_available() && self.personal.matches_gate(client.gate())
+        })
+    }
+
+    fn run_personal_draft<T: Send + 'static>(
+        &mut self,
+        client: DeskClient,
+        runtime: &Runtime,
+        work: impl Future<Output = Result<T, PersonalDraftError>> + Send + 'static,
+        finish: impl FnOnce(&mut Drafting, Result<T, PersonalDraftError>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let cycle = client.gate().connection_cycle();
+        let run = Arc::new(());
+        let (tx, rx) = async_channel::bounded(1);
+        let task = runtime.spawn(async move {
+            let _ = tx.send(work.await).await;
+        });
+        self.personal.draft.run = run.clone();
+        self.personal.draft.task = Some(task.abort_handle());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if !Arc::ptr_eq(&view.personal.draft.run, &run) {
+                    return;
+                }
+                view.personal.draft.task = None;
+                if matches!(result, Err(PersonalDraftError::AccessLost))
+                    || !view.personal_available()
+                    || client.is_session_revoked()
+                    || cycle != client.gate().connection_cycle()
+                {
+                    view.reset_personal_style();
+                    view.personal.connected = Some((client.gate().clone(), cycle));
+                } else {
+                    finish(&mut view.personal.draft, result);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn create_personal_draft(&mut self, cx: &mut Context<Self>) {
+        let input = self.personal.draft.request.text().to_owned();
+        if !self.personal.draft.request_editable() || !valid_example(&input) {
+            return;
+        }
+        let Some((client, runtime)) = self.personal_connection() else {
+            return;
+        };
+        let Some(style) = self.personal.style.clone() else {
+            return;
+        };
+        let Some(key) = self.personal.draft.key_for(&input) else {
+            self.personal.draft.notice = Some(REQUEST_FAILED);
+            cx.notify();
+            return;
+        };
+        self.personal.draft.creating = true;
+        self.personal.draft.notice = None;
+        self.active_field = None;
+        let worker = client.clone();
+        self.run_personal_draft(
+            client,
+            &runtime,
+            async move { worker.create_personal_draft(&style, &key, &input).await },
+            Drafting::created,
+            cx,
+        );
+    }
+
+    fn apply_personal_draft(&mut self, at: Version, cx: &mut Context<Self>) {
+        let Some((client, runtime)) = self.personal_connection() else {
+            return;
+        };
+        let Some(source) = self.personal.draft.source.clone() else {
+            return;
+        };
+        if self.personal.draft.change(|draft| draft.start(&at)) != Some(true) {
+            return;
+        }
+        let worker = client.clone();
+        self.run_personal_draft(
+            client,
+            &runtime,
+            async move { worker.apply_personal_style(&source).await },
+            move |drafting, result| {
+                drafting.change(|draft| draft.finish(&at, result));
+            },
+            cx,
+        );
+    }
+
+    pub(in crate::settings_pane) fn render_personal_draft(
+        &mut self,
+        palette: &'static ThemePalette,
+        is_focused: bool,
+        caret_visible: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        self.personal_connection()?;
+        if self.personal.style.is_none() && !self.personal.draft.opened {
+            return None;
+        }
+        self.personal.draft.change(|_| ());
+        let drafting = &self.personal.draft;
+        let line = |text: &'static str| {
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg3))
+                .child(text)
+        };
+        let mut row = render_wrap_row();
+        let Some(draft) = &drafting.draft else {
+            let mut card = Self::render_section_card(palette, "개인 답장 작성", Some(REQUEST_HELP));
+            if !drafting.opened {
+                return Some(card.child(row.child(Self::render_action_button(
+                    "personal-draft-start",
+                    "답장 초안 작성",
+                    false,
+                    palette,
+                    |this, window, cx| {
+                        this.personal.draft.reopen(true);
+                        this.focus_field(SettingsTextField::PersonalDraftRequest, window, cx);
+                    },
+                    cx,
+                ))));
+            }
+            if drafting.creating {
+                card = card.child(line("초안을 만들고 있어요."));
+            } else {
+                card = card.child(self.render_input_box(
+                    SettingsInputSpec {
+                        id: "personal-draft-request",
+                        field: SettingsTextField::PersonalDraftRequest,
+                        placeholder: "답장에 담을 내용을 입력하세요",
+                        masked: false,
+                    },
+                    palette,
+                    is_focused,
+                    caret_visible,
+                    cx,
+                ));
+                if self.personal.style.is_some() && valid_example(drafting.request.text()) {
+                    row = row.child(Self::render_action_button(
+                        "personal-draft-create",
+                        "초안 만들기",
+                        true,
+                        palette,
+                        |this, _, cx| this.create_personal_draft(cx),
+                        cx,
+                    ));
+                }
+            }
+            row = row.child(Self::render_action_button(
+                "personal-draft-close",
+                "작성 닫기",
+                false,
+                palette,
+                |this, _, cx| {
+                    this.personal.draft.reopen(false);
+                    this.active_field = None;
+                    cx.notify();
+                },
+                cx,
+            ));
+            return Some(card.child(row).children(drafting.notice.map(line)));
+        };
+
+        let at = draft.version.clone();
+        let mut card = Self::render_section_card(palette, "개인 답장 초안", Some(APPLY_HELP))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(px(type_scale::UI))
+                    .text_color(rgb(palette.fg))
+                    .child(SharedString::from(draft.body.clone())),
+            )
+            .child(self.render_input_box(
+                SettingsInputSpec {
+                    id: "personal-draft-body",
+                    field: SettingsTextField::PersonalDraftBody,
+                    placeholder: "개인 답장 초안",
+                    masked: false,
+                },
+                palette,
+                is_focused,
+                caret_visible,
+                cx,
+            ));
+        match draft.phase {
+            Phase::Ready => {
+                row = row.child(Self::render_action_button(
+                    "personal-draft-apply",
+                    "이번만 적용",
+                    true,
+                    palette,
+                    move |this, _, cx| this.apply_personal_draft(at.clone(), cx),
+                    cx,
+                ));
+            }
+            Phase::Pending => {
+                row = row.child(Self::render_action_button(
+                    "personal-draft-cancel",
+                    "적용 취소",
+                    false,
+                    palette,
+                    move |this, _, cx| {
+                        let drafting = &mut this.personal.draft;
+                        if drafting.change(|draft| draft.cancel(&at)) == Some(true) {
+                            drafting.stop();
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            Phase::Applied => {
+                row = row.child(Self::render_action_button(
+                    "personal-draft-undo",
+                    "되돌리기",
+                    false,
+                    palette,
+                    move |this, _, cx| {
+                        this.personal.draft.change(|draft| draft.undo(&at));
+                        cx.notify();
+                    },
+                    cx,
+                ));
+            }
+            Phase::Closed => {}
+        }
+        row = row.child(Self::render_action_button(
+            "personal-draft-another",
+            "초안 버리고 새로 작성",
+            false,
+            palette,
+            |this, window, cx| {
+                this.personal.draft.reopen(true);
+                this.focus_field(SettingsTextField::PersonalDraftRequest, window, cx);
+            },
+            cx,
+        ));
+        card = card.child(row);
+        let status = match draft.phase {
+            Phase::Pending => Some("말투를 적용하고 있어요."),
+            Phase::Applied => Some("이 초안에 말투를 적용했어요."),
+            _ => draft.notice.map(Notice::text),
+        };
+        Some(card.children(status.map(line)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ORIGINAL: &str = "목요일 오후 2시에 뵙겠습니다\r\n";
+    const STYLED: &str = "좋아요, 목요일 오후 2시에 뵐게요!";
+
+    fn opened() -> Drafting {
+        let mut drafting = Drafting {
+            opened: true,
+            ..Default::default()
+        };
+        drafting.open("r:1", ORIGINAL);
+        drafting
+    }
+
+    fn version(drafting: &Drafting) -> Version {
+        drafting.draft.as_ref().unwrap().version.clone()
+    }
+
+    fn phase(drafting: &Drafting) -> Phase {
+        drafting.draft.as_ref().unwrap().phase
+    }
+
+    fn applied() -> Drafting {
+        let mut drafting = opened();
+        let at = version(&drafting);
+        assert_eq!(drafting.change(|d| d.start(&at)), Some(true));
+        drafting.change(|d| d.finish(&at, Ok(STYLED.into())));
+        assert_eq!(drafting.body.text(), STYLED);
+        drafting
+    }
+
+    #[test]
+    fn apply_runs_once_and_undo_restores_the_original_bytes() {
+        let mut drafting = applied();
+        let at = version(&drafting);
+        drafting.change(|d| d.undo(&at));
+        assert_eq!(drafting.body.text(), ORIGINAL);
+        assert_eq!(phase(&drafting), Phase::Closed);
+        let at = version(&drafting);
+        assert_eq!(drafting.change(|d| d.start(&at)), Some(false));
+        drafting.change(|d| d.finish(&at, Ok(STYLED.into())));
+        assert_eq!(drafting.body.text(), ORIGINAL);
+    }
+
+    #[test]
+    fn edits_survive_late_replies_undo_and_example_changes() {
+        let mut drafting = opened();
+        let at = version(&drafting);
+        assert_eq!(drafting.change(|d| d.start(&at)), Some(true));
+        drafting.body = filled("직접 고친 글");
+        drafting.change(|d| d.finish(&at, Ok(STYLED.into())));
+        assert_eq!(drafting.body.text(), "직접 고친 글");
+
+        let mut drafting = applied();
+        let at = version(&drafting);
+        drafting.body = filled("적용 뒤 고친 글");
+        drafting.change(|d| d.undo(&at));
+        drafting.examples_changed();
+        assert_eq!(drafting.body.text(), "적용 뒤 고친 글");
+        assert_eq!(phase(&drafting), Phase::Closed);
+    }
+
+    #[test]
+    fn another_draft_with_the_same_request_id_rejects_the_old_reply() {
+        let mut drafting = opened();
+        let stale = version(&drafting);
+        drafting.open("r:1", ORIGINAL);
+        let current = version(&drafting);
+        assert_eq!(drafting.change(|d| d.start(&current)), Some(true));
+        drafting.change(|d| d.finish(&stale, Ok(STYLED.into())));
+        assert_eq!(drafting.body.text(), ORIGINAL);
+        assert_eq!(phase(&drafting), Phase::Pending);
+    }
+
+    #[test]
+    fn example_changes_restore_an_untouched_result_and_close_pending_work() {
+        let mut drafting = applied();
+        drafting.examples_changed();
+        assert_eq!(drafting.body.text(), ORIGINAL);
+        assert_eq!(phase(&drafting), Phase::Closed);
+
+        let mut drafting = opened();
+        let at = version(&drafting);
+        drafting.change(|d| d.start(&at));
+        drafting.examples_changed();
+        drafting.change(|d| d.finish(&at, Ok(STYLED.into())));
+        assert_eq!(drafting.body.text(), ORIGINAL);
+    }
+
+    #[test]
+    fn only_unconfirmed_or_prereservation_failures_allow_a_manual_retry() {
+        let refused = |code: &str| PersonalDraftError::Refused(code.into());
+        for (error, expected) in [
+            (PersonalDraftError::Unconfirmed, Phase::Ready),
+            (refused("style_pending"), Phase::Ready),
+            (refused("style_unavailable"), Phase::Ready),
+            (refused("style_changed"), Phase::Closed),
+            (refused("style_facts_unverified"), Phase::Closed),
+            (refused("draft_expired"), Phase::Closed),
+            (PersonalDraftError::InvalidReply, Phase::Closed),
+        ] {
+            let mut drafting = opened();
+            let at = version(&drafting);
+            drafting.change(|d| d.start(&at));
+            drafting.change(|d| d.finish(&at, Err(error)));
+            assert_eq!(phase(&drafting), expected);
+            assert_eq!(drafting.body.text(), ORIGINAL);
+        }
+    }
+
+    #[test]
+    fn cancellation_is_final_and_access_loss_clears_every_copy() {
+        let mut editor = Editor {
+            draft: opened(),
+            ..Default::default()
+        };
+        let at = version(&editor.draft);
+        editor.draft.change(|d| d.start(&at));
+        assert_eq!(editor.draft.change(|d| d.cancel(&at)), Some(true));
+        editor.draft.change(|d| d.finish(&at, Ok(STYLED.into())));
+        assert_eq!(editor.draft.body.text(), ORIGINAL);
+        assert_eq!(editor.draft.change(|d| d.start(&at)), Some(false));
+
+        editor.draft = applied();
+        editor.reset();
+        assert!(editor.draft.draft.is_none());
+        assert!(editor.draft.body.text().is_empty());
+        assert!(!editor.draft.opened);
+    }
+
+    #[test]
+    fn saved_examples_keep_the_draft_but_invalidate_its_result() {
+        let mut editor = Editor {
+            draft: applied(),
+            ..Default::default()
+        };
+        let load = editor.begin();
+        editor.complete(&load, None, false);
+        assert_eq!(editor.draft.body.text(), STYLED);
+        let save = editor.begin();
+        editor.complete(&save, None, true);
+        assert_eq!(editor.draft.body.text(), ORIGINAL);
+    }
+
+    #[test]
+    fn an_unconfirmed_request_reuses_its_key_until_the_input_changes() {
+        let mut drafting = Drafting {
+            opened: true,
+            ..Default::default()
+        };
+        let key = drafting.key_for("감사 인사").unwrap();
+        assert_eq!(key.len(), 36);
+        assert_eq!(key.as_bytes()[14], b'4');
+        assert!(matches!(key.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+        drafting.refuse(&PersonalDraftError::Unconfirmed);
+        assert_eq!(drafting.key_for("감사 인사").as_ref(), Some(&key));
+        assert_ne!(drafting.key_for("다른 요청").as_ref(), Some(&key));
+        let next = drafting.key_for("감사 인사").unwrap();
+        drafting.refuse(&PersonalDraftError::Refused("draft_failed".into()));
+        assert_ne!(drafting.key_for("감사 인사").as_ref(), Some(&next));
+    }
+}

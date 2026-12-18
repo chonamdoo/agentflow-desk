@@ -4,12 +4,14 @@ import SwiftUI
 
 struct ReplyStyleSettingsView: View {
     let client: WorkspaceClient
+    @Environment(\.scenePhase) private var scenePhase
     @State private var settings: ReplyStyleSettings?
     @State private var draft = ""
     @State private var failure: String?
     @State private var busy = false
     @State private var confirming = false
     @State private var request: Task<Void, Never>?
+    @State private var editor = PersonalDraftEditor()
 
     var body: some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -35,29 +37,65 @@ struct ReplyStyleSettingsView: View {
                 Text(failure).font(.footnote)
                 Button("다시 확인") { perform(.load) }.disabled(busy)
             }
+            PersonalDraftSection(editor: editor, client: client, settings: settings)
         }
         .onAppear { perform(.load) }
-        .onDisappear {
-            request?.cancel()
-            failure = nil
-            request = nil
-            settings = nil
-            draft = ""
-            confirming = false
-            busy = false
+        .onDisappear { reset() }
+        .onChange(of: editor.denials) { _, _ in resetExamples() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                editor.hide()
+            } else if phase == .active, !editor.confirmed {
+                if let settings { editor.recheck(client, settings) } else { perform(.load) }
+            }
         }
+        .task(id: settings != nil || editor.opened) {
+            guard settings != nil || editor.opened else { return }
+            for await notice in client.personalAssistNotices() {
+                guard !Task.isCancelled else { return }
+                switch notice {
+                case .accessRevoked:
+                    reset()
+                case .styleChanged:
+                    editor.examplesChanged()
+                    perform(.load)
+                case .reconnected:
+                    if let settings { editor.recheck(client, settings) }
+                }
+            }
+        }
+    }
+
+    private func reset() {
+        resetExamples()
+        editor.clear()
+    }
+
+    private func resetExamples() {
+        request?.cancel()
+        failure = nil
+        request = nil
+        settings = nil
+        draft = ""
+        confirming = false
+        busy = false
     }
 
     private func perform(_ action: ReplyStyleAction) {
         guard !busy else { return }
         busy = true
+        let mutation = if case .load = action { false } else { true }
         request = Task {
             do {
                 let refreshed = try await client.replyStyle(action)
                 guard !Task.isCancelled else { return }
                 settings = refreshed
-                draft = ""
                 failure = nil
+                if mutation {
+                    draft = ""
+                    editor.examplesChanged()
+                }
+                if !editor.confirmed { editor.recheck(client, refreshed) }
             } catch {
                 guard !Task.isCancelled else { return }
                 let cause = error as? ReplyStyleFailure
@@ -67,9 +105,12 @@ struct ReplyStyleSettingsView: View {
                     settings = nil
                     draft = ""
                     confirming = false
+                    if mutation { editor.examplesChanged() }
                     if cause == .denied {
                         failure = nil
+                        editor.clear()
                     } else {
+                        editor.hide()
                         switch action {
                         case .load: failure = failure ?? "예문 설정을 확인하지 못했어요."
                         case .save: failure = "예문 저장 결과를 확인하지 못했어요."

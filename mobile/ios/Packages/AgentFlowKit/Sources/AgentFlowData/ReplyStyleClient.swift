@@ -6,13 +6,15 @@ struct ReplyStyleContext: Decodable, Sendable, Equatable {
     let deviceId: String
 
     var valid: Bool {
-        [accountId, deviceId].allSatisfy { value in
-            (1...128).contains(value.utf8.count)
-                && value.utf8.allSatisfy { byte in
-                    (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
-                        || [45, 46, 58, 95].contains(byte)
-                }
-        }
+        [accountId, deviceId].allSatisfy(Self.validId)
+    }
+
+    static func validId(_ value: String) -> Bool {
+        (1...128).contains(value.utf8.count)
+            && value.utf8.allSatisfy { byte in
+                (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+                    || [45, 46, 58, 95].contains(byte)
+            }
     }
 }
 
@@ -27,6 +29,7 @@ private struct ReplyStyleSnapshot: Decodable {
 struct ReplyStyleResponse: Decodable, Sendable {
     struct Example: Decodable, Sendable {
         let accountId: String
+        let exampleId: String?
     }
 
     let accountId: String
@@ -40,12 +43,16 @@ struct ReplyStyleResponse: Decodable, Sendable {
 }
 
 package struct ReplyStyleSettings: Sendable {
-    fileprivate let identity: ReplyStyleContext
+    let identity: ReplyStyleContext
     package let count: Int
 
     package func canSave(_ draft: String) -> Bool {
+        count < 10 && canRequestDraft(draft)
+    }
+
+    package func canRequestDraft(_ draft: String) -> Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        return count < 10 && (1...1000).contains(text.unicodeScalars.count)
+        return (1...1000).contains(text.unicodeScalars.count)
             && draft.unicodeScalars.allSatisfy { scalar in
                 let code = scalar.value
                 return [9, 10, 13].contains(code) || (code >= 32 && !(127...159).contains(code))

@@ -12264,6 +12264,10 @@ impl DeskApp {
             BackendMsg::ProviderLimitReached(connection, notice) => {
                 self.open_limit_switch(connection, notice, cx)
             }
+            BackendMsg::PersonalAssistChanged { revoked, .. } => {
+                self.settings_pane
+                    .update(cx, |pane, cx| pane.personal_access_changed(revoked, cx));
+            }
             BackendMsg::ProviderAccountCreated(_, res) => match res {
                 Ok(()) => {
                     self.show_add_account_modal = false;

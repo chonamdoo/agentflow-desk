@@ -100,6 +100,8 @@ impl SettingsTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsTextField {
     PersonalExample,
+    PersonalDraftRequest,
+    PersonalDraftBody,
     ResponseStyleCustom,
     GlobalCompactionThreshold,
     CustomModelId,
@@ -1629,6 +1631,8 @@ impl SettingsPane {
     fn active_composer(&self) -> Option<&ComposerBuffer> {
         match self.active_field? {
             SettingsTextField::PersonalExample => Some(&self.personal.input),
+            field @ (SettingsTextField::PersonalDraftRequest
+            | SettingsTextField::PersonalDraftBody) => Some(self.personal.draft_buffer(field)),
             SettingsTextField::ResponseStyleCustom => Some(&self.response_style_custom_input),
             SettingsTextField::GlobalCompactionThreshold => {
                 Some(&self.global_compaction_threshold_input)
@@ -1647,6 +1651,8 @@ impl SettingsPane {
             SettingsTextField::PersonalExample => {
                 self.personal.editable().then_some(&mut self.personal.input)
             }
+            field @ (SettingsTextField::PersonalDraftRequest
+            | SettingsTextField::PersonalDraftBody) => self.personal.draft_buffer_mut(field),
             SettingsTextField::ResponseStyleCustom => Some(&mut self.response_style_custom_input),
             SettingsTextField::GlobalCompactionThreshold => {
                 Some(&mut self.global_compaction_threshold_input)
@@ -1788,7 +1794,14 @@ impl SettingsPane {
             }
             "enter" => {
                 match field {
-                    SettingsTextField::PersonalExample => {}
+                    SettingsTextField::PersonalExample
+                    | SettingsTextField::PersonalDraftRequest => {}
+                    SettingsTextField::PersonalDraftBody => {
+                        if let Some(buf) = self.active_composer_mut() {
+                            buf.insert_newline();
+                            cx.notify();
+                        }
+                    }
                     SettingsTextField::ResponseStyleCustom => {
                         self.submit_response_style_custom(cx);
                     }
@@ -2552,6 +2565,9 @@ impl SettingsPane {
     fn composer_for_field(&self, field: SettingsTextField) -> &ComposerBuffer {
         match field {
             SettingsTextField::PersonalExample => &self.personal.input,
+            SettingsTextField::PersonalDraftRequest | SettingsTextField::PersonalDraftBody => {
+                self.personal.draft_buffer(field)
+            }
             SettingsTextField::ResponseStyleCustom => &self.response_style_custom_input,
             SettingsTextField::GlobalCompactionThreshold => &self.global_compaction_threshold_input,
             SettingsTextField::CustomModelId => &self.custom_model_id,
@@ -3158,6 +3174,10 @@ impl SettingsPane {
                 self.render_personal_style(palette, is_focused, caret_visible, cx)
             {
                 col = col.child(personal);
+            }
+            if let Some(draft) = self.render_personal_draft(palette, is_focused, caret_visible, cx)
+            {
+                col = col.child(draft);
             }
         }
         col = col.child(self.render_computer_control_card(palette, cx));

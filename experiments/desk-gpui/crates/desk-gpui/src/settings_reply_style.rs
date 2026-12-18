@@ -1,10 +1,14 @@
 use super::*;
 use desk_protocol::personal_assist::{EXAMPLE_CHARS, EXAMPLE_LIMIT, PersonalStyle, valid_example};
 
+#[path = "settings_personal_draft.rs"]
+mod settings_personal_draft;
+
 #[derive(Default)]
 pub(super) struct Editor {
     pub(super) entered: bool,
     pub(super) input: ComposerBuffer,
+    draft: settings_personal_draft::Drafting,
     style: Option<PersonalStyle>,
     generation: Arc<()>,
     busy: bool,
@@ -36,7 +40,29 @@ impl Editor {
                 .is_some_and(|s| s.count() < EXAMPLE_LIMIT)
     }
 
+    pub(super) fn draft_buffer(&self, field: SettingsTextField) -> &ComposerBuffer {
+        if field == SettingsTextField::PersonalDraftBody {
+            &self.draft.body
+        } else {
+            &self.draft.request
+        }
+    }
+
+    pub(super) fn draft_buffer_mut(
+        &mut self,
+        field: SettingsTextField,
+    ) -> Option<&mut ComposerBuffer> {
+        if field == SettingsTextField::PersonalDraftBody {
+            self.draft.body_editable().then_some(&mut self.draft.body)
+        } else {
+            self.draft
+                .request_editable()
+                .then_some(&mut self.draft.request)
+        }
+    }
+
     fn reset(&mut self) {
+        self.draft.stop();
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -65,7 +91,16 @@ impl Editor {
             return;
         }
         let connected = self.connected.take();
+        let mut draft = std::mem::take(&mut self.draft);
+        if mutation {
+            draft.examples_changed();
+        }
+        let input = std::mem::take(&mut self.input);
         self.reset();
+        if !mutation && result.is_some() {
+            self.input = input;
+        }
+        self.draft = draft;
         self.connected = connected;
         self.failed = mutation && result.is_none();
         self.style = result;
@@ -79,10 +114,30 @@ impl SettingsPane {
     }
 
     pub(super) fn reset_personal_style(&mut self) {
-        if self.active_field == Some(SettingsTextField::PersonalExample) {
+        if matches!(
+            self.active_field,
+            Some(
+                SettingsTextField::PersonalExample
+                    | SettingsTextField::PersonalDraftRequest
+                    | SettingsTextField::PersonalDraftBody
+            )
+        ) {
             self.active_field = None;
         }
         self.personal.reset();
+    }
+
+    pub fn personal_access_changed(&mut self, revoked: bool, cx: &mut Context<Self>) {
+        if !self.personal_available() {
+            return;
+        }
+        if revoked {
+            self.refresh_personal_style(cx);
+        } else {
+            self.personal.draft.examples_changed();
+            self.run_personal_action(Action::Load, cx);
+        }
+        cx.notify();
     }
 
     fn refresh_personal_style(&mut self, cx: &mut Context<Self>) {
@@ -144,7 +199,9 @@ impl SettingsPane {
             _ => return,
         };
         let generation = self.personal.begin();
-        self.personal.input = ComposerBuffer::default();
+        if mutation {
+            self.personal.input = ComposerBuffer::default();
+        }
         if self.active_field == Some(SettingsTextField::PersonalExample) {
             self.active_field = None;
         }
@@ -216,7 +273,7 @@ impl SettingsPane {
                     "다시 확인",
                     false,
                     palette,
-                    |this, _, cx| this.refresh_personal_style(cx),
+                    |this, _, cx| this.run_personal_action(Action::Load, cx),
                     cx,
                 )),
             );

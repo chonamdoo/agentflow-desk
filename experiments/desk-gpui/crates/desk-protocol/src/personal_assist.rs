@@ -3,6 +3,10 @@ use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use serde_json::json;
 
+mod drafts;
+
+pub use drafts::{PersonalDraft, PersonalDraftError};
+
 pub const EXAMPLE_LIMIT: usize = 10;
 pub const EXAMPLE_CHARS: usize = 1000;
 
@@ -78,6 +82,8 @@ impl PersonalStyle {
 #[serde(rename_all = "camelCase")]
 struct Example {
     account_id: String,
+    #[serde(default)]
+    example_id: String,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +255,7 @@ mod tests {
                 style_active: true,
                 examples: vec![Example {
                     account_id: item.into(),
+                    example_id: "e".into(),
                 }],
             };
             assert_eq!(
