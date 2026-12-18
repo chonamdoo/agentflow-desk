@@ -1,8 +1,6 @@
 package com.agentflow.mobile.domain.usecase
 
 import com.agentflow.mobile.core.agui.AgUiActivity
-import com.agentflow.mobile.core.model.A2UiComponentNode
-import com.agentflow.mobile.core.model.A2UiSurface
 import com.agentflow.mobile.core.model.A2UiSurfaceValidator
 import com.agentflow.mobile.core.model.A2UiValidationResult
 import com.agentflow.mobile.core.model.DecisionEvidenceJsonParser
@@ -19,15 +17,11 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.longOrNull
 
 data class CoreGenUiBlock(val fenceIndex: Int, val result: GenUiGateResult)
 
@@ -139,11 +133,19 @@ object GenUiActivityMapper {
         val approvalId = content["approvalId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         val rawComponentType = (content["componentType"] ?: content["kind"])?.jsonPrimitive?.contentOrNull
 
-        val a2uiSource = (content["a2ui"] as? JsonObject)
-            ?: content.takeIf { it["components"] is JsonArray || it["messages"] is JsonArray }
+        val a2uiSource = A2UiSurfaceReader.source(content)
         if (a2uiSource != null) {
-            val surface = parseA2UiSurface(a2uiSource, blockId)
-            when (val validated = A2UiSurfaceValidator.validate(surface)) {
+            val surface = A2UiSurfaceReader.read(a2uiSource, blockId)
+            val fromMessages = "messages" in a2uiSource
+            val result = A2UiSurfaceValidator.validate(surface)
+            val mismatched = fromMessages && result is A2UiValidationResult.Valid &&
+                !rawComponentType.isNullOrBlank() && GenUiAllowedKind.fromWire(rawComponentType) != result.kind
+            val validated = if (mismatched) {
+                A2UiValidationResult.Rejected("invalid_surface", "Inconsistent card kind", "유효하지 않은 A2UI 블록입니다.")
+            } else {
+                result
+            }
+            when (validated) {
                 is A2UiValidationResult.Rejected -> {
                     return GenUiRequest(
                         id = activity.messageId,
@@ -158,7 +160,7 @@ object GenUiActivityMapper {
                     )
                 }
                 is A2UiValidationResult.Valid -> {
-                    if (rawComponentType.isNullOrBlank()) {
+                    if (rawComponentType.isNullOrBlank() || fromMessages) {
                         val enrichedPayload = attachDecisionEvidence(
                             basePayload = validated.payload,
                             content = content,
@@ -169,12 +171,11 @@ object GenUiActivityMapper {
                             id = activity.messageId,
                             botDisplayName = botDisplayName,
                             componentType = validated.kind.wireType,
-                            title = content["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                                ?: validated.title,
+                            title = if (fromMessages) validated.title else content.firstCleanString("title") ?: validated.title,
                             payload = enrichedPayload,
                             blockId = blockId,
                             status = status,
-                            submitLabel = content["submitLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                            submitLabel = if (fromMessages) validated.submitLabel else content.firstCleanString("submitLabel")
                                 ?: validated.submitLabel,
                             conversationId = conversationId,
                             approvalId = approvalId,
@@ -318,51 +319,5 @@ object GenUiActivityMapper {
             ),
             allowOptions = allowOptions,
         )
-    }
-
-    private fun parseA2UiSurface(obj: JsonObject, fallbackSurfaceId: String): A2UiSurface {
-        val surfaceId = obj["surfaceId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            ?: fallbackSurfaceId
-        val root = (obj["root"] ?: obj["rootId"])?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-            ?: "root"
-        val kindHint = (obj["kindHint"] ?: obj["kind"])?.jsonPrimitive?.contentOrNull
-        val rawComponents = (obj["components"] as? JsonArray).orEmpty()
-        val components = rawComponents.mapNotNull { parseNode(it as? JsonObject ?: return@mapNotNull null) }
-        val dataModel = (obj["dataModel"] as? JsonObject)?.let { toPlainMap(it) } ?: emptyMap()
-        return A2UiSurface(
-            surfaceId = surfaceId,
-            root = root,
-            kindHint = kindHint,
-            components = components,
-            dataModel = dataModel,
-        )
-    }
-
-    private fun parseNode(obj: JsonObject): A2UiComponentNode? {
-        val id = obj["id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val comp = (obj["component"] ?: obj["type"])?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        if (id.isEmpty() || comp.isEmpty()) return null
-        val propsObj = (obj["props"] as? JsonObject) ?: obj
-        val child = (obj["child"] ?: propsObj["child"])?.jsonPrimitive?.contentOrNull
-        val rawChildren = (obj["children"] ?: propsObj["children"]) as? JsonArray
-        val children = rawChildren?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
-        val props = toPlainMap(propsObj).filterKeys { it !in setOf("id", "component", "type", "child", "children", "props") }
-        return A2UiComponentNode(id = id, component = comp, child = child, children = children, props = props)
-    }
-
-    private fun toPlainMap(obj: JsonObject): Map<String, Any?> =
-        obj.mapValues { (_, v) -> toPlainValue(v) }
-
-    private fun toPlainValue(element: JsonElement): Any? = when (element) {
-        is JsonNull -> null
-        is JsonPrimitive -> when {
-            element.isString -> element.content
-            element.booleanOrNull != null -> element.booleanOrNull
-            element.longOrNull != null -> element.longOrNull
-            element.doubleOrNull != null -> element.doubleOrNull
-            else -> element.content
-        }
-        is JsonObject -> toPlainMap(element)
-        is JsonArray -> element.map { toPlainValue(it) }
     }
 }

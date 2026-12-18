@@ -42,17 +42,23 @@ public enum GenUiActivityMapper {
         let isSubmitted = string(c["status"]) == "submitted"
         let kind = string(c["kind"]) ?? ""
 
-        let a2uiSource: [String: JsonValue]?
-        if case .object(let embedded)? = c["a2ui"] {
-            a2uiSource = embedded
+        let embedded = c["a2ui"]?.objectValue
+        let nestedMessages = embedded?["messages"] ?? c["a2ui"]?.arrayValue.map(JsonValue.array)
+        guard nestedMessages == nil || c["messages"] == nil else { return nil }
+        let messages = nestedMessages ?? c["messages"]
+        let surface: A2UiSurface?
+        if let messages {
+            guard let reduced = A2UiMessageReducer.reduce(messages, blockId: string(c["blockId"])) else { return nil }
+            surface = reduced
+        } else if let embedded {
+            surface = parseA2UiSurface(embedded, fallbackSurfaceId: blockId)
         } else if c["components"] != nil {
-            a2uiSource = c
+            surface = parseA2UiSurface(c, fallbackSurfaceId: blockId)
         } else {
-            a2uiSource = nil
+            surface = nil
         }
 
-        if let a2uiObj = a2uiSource {
-            let surface = parseA2UiSurface(a2uiObj, fallbackSurfaceId: blockId)
+        if let surface {
             switch A2UiSurfaceValidator.validate(surface, agentName: agentName, isSubmitted: isSubmitted) {
             case .rejected(let code, _, let fallbackText):
                 return GenUiBlock(
@@ -64,7 +70,7 @@ public enum GenUiActivityMapper {
                     isSubmitted: isSubmitted
                 )
             case .valid(let validatedBlock):
-                if kind.isEmpty {
+                if messages != nil || kind.isEmpty {
                     return attachDecisionEvidence(to: validatedBlock, content: c)
                 }
             }
@@ -232,7 +238,7 @@ public enum GenUiActivityMapper {
         )
     }
 
-    private static func parseNode(_ obj: [String: JsonValue]) -> A2UiComponentNode? {
+    static func parseNode(_ obj: [String: JsonValue]) -> A2UiComponentNode? {
         guard let id = string(obj["id"]), !id.isEmpty,
               let comp = string(obj["component"]) ?? string(obj["type"]), !comp.isEmpty else {
             return nil
@@ -253,7 +259,7 @@ public enum GenUiActivityMapper {
         return A2UiComponentNode(id: id, component: comp, child: child, children: children, props: props)
     }
 
-    private static func toA2UiValue(_ value: JsonValue) -> A2UiValue {
+    static func toA2UiValue(_ value: JsonValue) -> A2UiValue {
         switch value {
         case .string(let s): return .string(s)
         case .double(let d): return .number(d)

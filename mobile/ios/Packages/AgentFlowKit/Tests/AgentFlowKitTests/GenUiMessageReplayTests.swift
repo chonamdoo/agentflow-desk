@@ -1,0 +1,116 @@
+import AgentFlowAGUI
+import AgentFlowDomain
+import Foundation
+import XCTest
+
+final class GenUiMessageReplayTests: XCTestCase {
+    private let components = """
+    [{"id":"root","component":"Card","child":"col"},
+     {"id":"col","component":"Column","children":["title","topic","send"]},
+     {"id":"title","component":"Text","text":"회의 준비"},
+     {"id":"topic","component":"TextField","label":"안건","value":{"@path":"/topic"}},
+     {"id":"send","component":"Button","label":"보내기","action":{"event":{"name":"form.submit"}}}]
+    """
+    private var flat: String {
+        #""surfaceId":"bot-form","components":\#(components),"dataModel":{"topic":"전시 일정"}"#
+    }
+    private var bundled: String { #"{"version":"1.0","createSurface":{\#(flat)}}"# }
+    private var split: String {
+        """
+        {"version":"0.9.1","createSurface":{"surfaceId":"bot-form"}},
+        {"version":"0.9.1","updateComponents":{"surfaceId":"bot-form","components":\(components)}},
+        {"version":"0.9.1","updateDataModel":{"surfaceId":"bot-form","value":{"topic":"전시 일정"}}}
+        """
+    }
+
+    private func map(_ raw: String) throws -> GenUiBlock? {
+        let content = try JSONDecoder().decode([String: JsonValue].self, from: Data(raw.utf8))
+        let item = AgUiActivityItem(id: "genui:bot-form", activityType: "genui", content: content, timestamp: 1)
+        return GenUiActivityMapper.block(from: item, agentName: "봇")
+    }
+
+    func testBundledAndSplitMatchTheFlatFormAndReplayIsSubmitted() throws {
+        let expected = try XCTUnwrap(map("{\(flat)}"))
+        XCTAssertEqual(expected.rawKind, "form")
+        XCTAssertEqual(expected.title, "회의 준비")
+        XCTAssertEqual(expected.fields.first?.value, "전시 일정")
+        for history in [bundled, split] {
+            let body = #"{"messages":[\#(history)]}"#
+            XCTAssertEqual(try map(body), expected)
+            XCTAssertEqual(try map(#"{"a2ui":[\#(history)]}"#), expected)
+            XCTAssertEqual(try map(#"{"a2ui":\#(body)}"#), expected)
+            let replay = #"[{"blockId":"saved","block":\#(body)}]"#
+            let block = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: replay, agentName: "봇").first?.block)
+            XCTAssertEqual(block.id, "saved")
+            XCTAssertTrue(block.isSubmitted)
+            XCTAssertEqual(block.fields, expected.fields)
+        }
+    }
+
+    func testUpdatesReplaceOneNodeAndOneBoundValueWithoutUsingStaleFlatFields() throws {
+        let raw = """
+        {"kind":"form","title":"이전",\(flat),"messages":[\(bundled),
+          {"updateComponents":{"surfaceId":"bot-form","components":[{"id":"title","component":"Text","text":"회의 결과"}]}},
+          {"updateDataModel":{"surfaceId":"bot-form","path":"/topic","value":"수정한 안건","components":[{"id":"topic","component":"Map"}]}}]}
+        """
+        let block = try XCTUnwrap(map(raw))
+        XCTAssertEqual(block.title, "회의 결과")
+        XCTAssertEqual(block.fields.first?.value, "수정한 안건")
+    }
+
+    func testDeletionAndUnsupportedVersionRequireFreshCreation() throws {
+        let update = #"{"updateComponents":{"surfaceId":"bot-form","components":\#(components)}}"#
+        for event in [#"{"deleteSurface":{"surfaceId":"bot-form"}}"#, #"{"version":"2.0","createSurface":{\#(flat)}}"#] {
+            let history = "\(bundled),\(event),\(update)"
+            XCTAssertNil(try map(#"{\#(flat),"messages":[\#(history)]}"#))
+            XCTAssertNil(try map(#"{"kind":"form","a2ui":{\#(flat),"messages":[\#(history)]}}"#))
+            XCTAssertEqual(try map(#"{"messages":[\#(history),\#(bundled)]}"#)?.fields.first?.value, "전시 일정")
+        }
+    }
+
+    func testMalformedMessagesCannotRestoreFlatOrPartialForms() throws {
+        let duplicate = #"{"id":"title","component":"Text","text":"중복"}"#
+        for malformed in [
+            bundled.replacingOccurrences(of: "[{", with: "[null,{"),
+            bundled.replacingOccurrences(of: "[{", with: "[\(duplicate),{"),
+            bundled.replacingOccurrences(of: #"{"topic":"전시 일정"}"#, with: "[]"),
+            #"{"createSurface":{\#(flat)},"deleteSurface":{"surfaceId":"bot-form"}}"#,
+            #"\#(bundled),{"updateDataModel":{"surfaceId":"other","value":{}}}"#
+        ] {
+            XCTAssertNil(try map(#"{\#(flat),"messages":[\#(malformed)]}"#))
+        }
+        XCTAssertNil(try map(#"{\#(flat),"messages":null}"#))
+        let malformedUpdate = #"{"updateComponents":{"surfaceId":"bot-form","components":[null]}}"#
+        XCTAssertNil(try map(#"{\#(flat),"messages":[\#(bundled),\#(malformedUpdate)]}"#))
+    }
+
+    func testLegacyComponentUpdatesKeepTheLastValidNode() throws {
+        let update = """
+        {"version":"0.9.1","updateComponents":{"surfaceId":"bot-form","components":[
+          {"id":"title","component":"Text","text":"이전"},null,{"id":"title","component":"Text","text":"마지막"}]}}
+        """
+        let malformed = #"{"version":"0.9.1","updateComponents":{"surfaceId":"bot-form","components":[null]}}"#
+        XCTAssertEqual(try map(#"{"messages":[\#(split),\#(malformed)]}"#)?.title, "회의 준비")
+        XCTAssertEqual(try map(#"{"messages":[\#(split),\#(update)]}"#)?.title, "마지막")
+    }
+
+    func testNestedPointerUpdatesAreLocalToOneReplay() throws {
+        let nested = bundled.replacingOccurrences(of: "/topic", with: "/form/topic")
+            .replacingOccurrences(of: #"{"topic":"전시 일정"}"#, with: #"{"form":{"topic":"전시 일정"}}"#)
+        let edit = #"{"updateDataModel":{"surfaceId":"bot-form","path":"/form/topic","value":"발표 순서"}}"#
+        XCTAssertEqual(try map(#"{"messages":[\#(nested),\#(edit)]}"#)?.fields.first?.value, "발표 순서")
+        XCTAssertEqual(try map(#"{"messages":[\#(nested)]}"#)?.fields.first?.value, "전시 일정")
+        for invalid in ["/constructor/", "/~2/"] {
+            let unsafe = edit.replacingOccurrences(of: "/form/", with: invalid)
+            XCTAssertNil(try map(#"{\#(flat),"messages":[\#(nested),\#(unsafe)]}"#))
+        }
+    }
+
+    func testWireNodeRejectionsReachTheSameValidatorAsFlatCards() throws {
+        let bad = bundled.replacingOccurrences(of: "TextField", with: "Map")
+        let block = try XCTUnwrap(map(#"{"kind":"form","a2ui":{"messages":[\#(bad)]}}"#))
+        XCTAssertEqual(block.rawKind, "a2ui_rejected:rejected_catalog_component")
+        XCTAssertTrue(block.fields.isEmpty)
+        XCTAssertNil(try map(#"{"messages":[\#(bundled)],"a2ui":{"messages":[\#(split)]}}"#))
+    }
+}
