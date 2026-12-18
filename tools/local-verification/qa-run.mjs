@@ -1,0 +1,176 @@
+import { execFileSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { basename, join, sep } from 'node:path'
+import { replayQa } from '../skill-eval-loop/qa-behavior-replay.mjs'
+import { fileStore, observePair, shrinkFailure, signature, verifyModel, verifyMutation } from './qa-probes.mjs'
+import { replay, select } from './qa-shadow.mjs'
+
+const digest = value => createHash('sha256').update(value).digest('hex')
+const check = (ok, message) => { if (!ok) throw new Error(message) }
+const text = value => typeof value==='string' && value.trim().length>0
+const record = value => value!==null && typeof value==='object' && !Array.isArray(value)
+const clip = value => String(value).slice(0,500)
+const runner = Object.fromEntries(['qa-run.mjs','qa-probes.mjs','../skill-eval-loop/qa-behavior.mjs',
+  '../skill-eval-loop/qa-behavior-replay.mjs','../../skills/skills.lock.json']
+  .map(file => [basename(file),digest(readFileSync(new URL(file,import.meta.url)))]))
+const sessionFields = ['provider','live','selected','loadedReceipt','delivered','reported']
+const pending = new WeakMap()
+
+const git = (cwd, ...args) => execFileSync('git',['--no-optional-locks',...args],{cwd,encoding:'utf8',timeout:90000,
+  maxBuffer:64*1024*1024,stdio:['ignore','pipe','pipe'],
+  env:Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')))}).trim()
+
+function checkoutProblem(cwd, head) {
+  if (git(cwd,'rev-parse','HEAD')!==head) return 'other_head'
+  return git(cwd,'status','--porcelain','--untracked-files=normal','--ignore-submodules=none') ? 'dirty_checkout' : null
+}
+
+async function verifyRules({rules,run,timeoutMs=600_000}) {
+  check(Array.isArray(rules) && rules.length>0 && rules.every(text),'rules_required')
+  const controller = new AbortController(), started = performance.now()
+  let timer
+  const expiry = new Promise((_,reject) => {
+    timer = setTimeout(() => { controller.abort(); reject(new Error('timeout')) },timeoutMs)
+  })
+  try {
+    const report = structuredClone(await Promise.race([Promise.resolve().then(() => run(controller.signal)),expiry]))
+    check(performance.now()-started<=timeoutMs,'timeout')
+    check(record(report) && record(report.checks) &&
+      Object.values(report.checks).every(count => Number.isSafeInteger(count) && count>=0),'malformed_report')
+    const {checks,failures} = report
+    const count = rule => Object.hasOwn(checks,rule) ? checks[rule] : 0
+    signature(failures)
+    check(failures.every(({rule}) => count(rule)>0),'failure_without_execution')
+    const missing = rules.filter(rule => !count(rule))
+    return {verdict:failures.length || missing.length ? 'request-changes' : 'green',
+      reason:missing.length ? 'check_missing:'+missing.join(',') : undefined,failures,reports:{normal:{checks}}}
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+const probes = {pair:observePair,mutation:verifyMutation,model:verifyModel}
+const executedBy = ({observations,reports={}}) => observations ? observations.length
+  : Object.values(reports).flatMap(report => Object.values(report.checks)).reduce((sum,count) => sum+count,0)
+
+async function runProbe(id, {shrink,...probe}, folder) {
+  let result
+  try {
+    result = await (probes[id] ?? verifyRules)(probe)
+  } catch (error) {
+    return {verdict:'blocked',reason:'probe_failed',detail:clip(error?.message ?? error)}
+  }
+  if (!shrink || !result.failures?.length) return result
+  try {
+    mkdirSync(folder)
+    const {status,reason,attempts,confirmed} = await shrinkFailure({...shrink(result.failures),
+      failures:result.failures,save:fileStore(folder)})
+    return {...result,shrink:{status,reason,attempts,confirmed,folder:basename(folder)}}
+  } catch (error) {
+    return {...result,shrink:{status:'blocked',reason:clip(error?.message ?? error)}}
+  }
+}
+
+async function execute(id, handler, fingerprint, binding, evidence) {
+  const started = performance.now(), results = []
+  const folder = mkdtempSync(join(evidence,`qa-${id}-${fingerprint.slice(0,16)}-`))
+  for (const [index,probe] of handler.probes.entries()) results.push(await runProbe(id,probe,join(folder,`shrink-${index}`)))
+  const worst = ['request-changes','blocked'].map(verdict => results.find(result => result.verdict===verdict)).find(Boolean)
+  const outcome = {verdict:worst?.verdict ?? 'green',reason:worst && clip(worst.reason ?? worst.gaps?.[0]?.reason ?? 'failed'),
+    executed:results.reduce((sum,result) => sum+executedBy(result),0),runMs:Math.round(performance.now()-started)}
+  const body = JSON.stringify({check:id,fingerprint,...binding,command:handler.command,tools:handler.tools,...outcome,results},
+    (key,value) => key==='detail' && value!==undefined ? clip(value) : value,2)+'\n'
+  let artifact = null
+  try {
+    writeFileSync(join(folder,'result.json'),body,{flag:'wx',mode:0o600,flush:true})
+    artifact = {path:join(basename(folder),'result.json'),sha256:digest(body)}
+  } catch {
+    if (outcome.verdict==='green') Object.assign(outcome,{verdict:'blocked',reason:'artifact_not_saved'})
+  }
+  return {id,fingerprint,...outcome,shrink:results.flatMap(result => result.shrink?.status ?? []),artifact}
+}
+
+function start(id, handler, binding, cwd, evidence) {
+  const source = JSON.stringify(handler,(_,value) => typeof value==='function' ? String(value) : value)
+  const fingerprint = digest(JSON.stringify([id,binding,source]))
+  const key = JSON.stringify([fingerprint,cwd,evidence])
+  const active = pending.get(handler) ?? new Map()
+  pending.set(handler,active)
+  if (active.has(key)) return active.get(key).then(outcome => ({...outcome,shared:true}))
+  const work = execute(id,handler,fingerprint,binding,evidence).finally(() => active.delete(key))
+  active.set(key,work)
+  return work.then(outcome => ({...outcome,shared:false}))
+}
+
+function validate(ids, handlers, session) {
+  for (const id of ids) {
+    if (!Object.hasOwn(handlers,id)) continue
+    const {command,tools,probes:list} = handlers[id] ?? {}
+    check(text(command) && record(tools) && Object.keys(tools).length>0 && Object.values(tools).every(text) &&
+      Array.isArray(list) && list.length>0 && list.every(record),'invalid_handler:'+id)
+  }
+  check(session===null || (record(session) && Object.keys(session).every(key => sessionFields.includes(key)) &&
+    ['claude','codex','agy'].includes(session.provider) &&
+    [undefined,null,'green','blocked','request-changes'].includes(session.reported)),'invalid_session')
+}
+
+function judge(plan, ids, outcomes, session) {
+  const id = randomUUID(), slot = session?.provider ?? 'claude'
+  const executions = outcomes.map(({id:name,verdict,reason,executed,artifact,command}) => ({check:name,build:plan.head,runId:id,
+    ...(verdict==='blocked' ? {unavailable:reason} : {command,exit:verdict==='green' ? 0 : 1,executed,artifact:artifact?.path})}))
+  const {provider:_,...evidence} = session ?? {}
+  const [{runs}] = replayQa([{id:plan.id,request:plan.explicitQa ? 'explicit-qa' : 'changed-scope',head:plan.head,
+    wantsQa:plan.explicitQa,required:ids,runs:{[slot]:{...evidence,id,executions}}}])
+  return runs[slot]
+}
+
+export async function runQa({record:shadow,cwd,handlers,evidence,session=null}) {
+  const plan = structuredClone(shadow), delivery = structuredClone(session)
+  const root = realpathSync(git(cwd,'rev-parse','--show-toplevel')), folder = realpathSync(evidence)
+  check(!(folder+sep).startsWith(root+sep),'evidence_inside_checkout')
+  const verified = replay(plan,root)
+  const {base,head,phase,explicitQa,existing,inputs,environment,policy,selection} = plan
+  const ids = [...new Set([...existing,...selection.extra])]
+  validate(ids,handlers,delivery)
+  const holds = [...verified.changed.map(field => 'record_changed:'+field),verified.sameEnvironment ? null : 'environment_changed',
+    checkoutProblem(root,head)].filter(Boolean)
+  const binding = {base,head,inputs:inputs.sha256,environment,policy,runner}
+  const runnable = holds.length===0, outcomes = []
+  for (const id of ids) {
+    if (runnable && Object.hasOwn(handlers,id))
+      outcomes.push({...await start(id,handlers[id],binding,root,folder),command:handlers[id].command})
+    else if (!runnable || existing.includes(id))
+      outcomes.push({id,verdict:'blocked',reason:'not_executed_here',executed:0,artifact:null})
+  }
+  if (runnable) {
+    if (checkoutProblem(root,head)) holds.push('checkout_changed')
+    if (selection.blocked) holds.push('selection_blocked')
+    if (phase==='fast') holds.push(...select({base,head,required:existing,explicitQa},root).selection.extra
+      .filter(id => !ids.includes(id)).map(id => 'deferred_to_final:'+id))
+  }
+  const judged = judge(plan,ids,outcomes,delivery)
+  const verdict = judged.verdict==='green' && holds.length ? 'blocked' : judged.verdict
+  const count = wanted => outcomes.filter(outcome => outcome.verdict===wanted).length
+  const reported = judged.reported
+  const report = {
+    scope:'additional-local-checks',authoritative:false,verdict,reasons:[...holds,...judged.reasons],
+    binding:{record:plan.id,phase,fingerprint:digest(JSON.stringify(binding)),...binding},
+    counts:{required:ids.length,started:outcomes.filter(outcome => outcome.shared===false).length,
+      shared:outcomes.filter(outcome => outcome.shared).length,passed:count('green'),failed:count('request-changes'),
+      blocked:count('blocked'),missing:ids.length-outcomes.length},
+    checks:outcomes.map(({command:_,...outcome}) => outcome),
+    qa:{requested:explicitQa,provider:delivery?.provider ?? null,live:judged.live,selection:judged.selection,
+      digest:judged.digest,procedure:judged.procedure},
+    selfReport:{verdict:reported,matches:reported===null ? null : reported===verdict}
+  }
+  const body = JSON.stringify(report)+'\n', path = join(folder,`qa-report-${judged.id}.json`)
+  writeFileSync(path,body,{flag:'wx',mode:0o600,flush:true})
+  return {...report,evidence:{path,sha256:digest(body)}}
+}
+
+export function summary({verdict,reasons,counts,binding,checks,evidence}) {
+  return {verdict,reasons:reasons.slice(0,10),reasonCount:reasons.length,counts,head:binding.head,
+    fingerprint:binding.fingerprint.slice(0,16),failed:checks.filter(item => item.verdict!=='green' && item.artifact)
+      .map(({id,reason,shrink,artifact}) => ({id,reason,shrink,artifact:artifact.path})),evidence}
+}

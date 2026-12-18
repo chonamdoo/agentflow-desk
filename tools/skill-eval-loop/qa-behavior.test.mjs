@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { compareQa } from "./qa-behavior.mjs";
+import { rollupQa } from "./qa-behavior-metrics.mjs";
+import { procedureParts, replayQa } from "./qa-behavior-replay.mjs";
 
 const lock = JSON.parse(readFileSync(new URL("../../skills/skills.lock.json", import.meta.url)));
 function run(id, version) {
@@ -77,4 +82,202 @@ test("verified MCP receipts can omit the version only with the exact tree pin", 
   assert.equal(compareQa([p]).compared, 1);
   entry.pinnedRef = p.baseline.loadedReceipt[0].pinnedRef;
   assert.equal(compareQa([p]).compared, 0);
+});
+
+test("the same version compares only between declared and matching policies", () => {
+  const arms = { baseline: { version: "1.1.0", policy: "none" }, candidate: { version: "1.1.0", policy: "scope-a" } };
+  const same = () => ({ baseline: { ...run("A", "1.1.0"), policy: "none" },
+    candidate: { ...run("B", "1.1.0"), policy: "scope-a" } });
+  const p = same();
+  p.baseline.humanActions = ["redirect"];
+  const r = compareQa([p], arms);
+  assert.deepEqual([r.compared, r.reduction, r.arms], [1, 1, arms]);
+  for (const policy of [undefined, "none", "scope-b"]) {
+    const wrong = same();
+    wrong.candidate.policy = policy;
+    assert.equal(compareQa([wrong], arms).compared, 0);
+  }
+  const undeclared = pair();
+  undeclared.candidate.policy = "scope-a";
+  assert.equal(compareQa([undeclared]).compared, 0);
+});
+
+test("unverified versions and identical arms are refused, and reversed arms follow the lock", () => {
+  assert.throws(() => compareQa([], { candidate: { version: "9.9.9" } }), /unverified_version:9.9.9/);
+  assert.throws(() => compareQa([], { baseline: { version: "1.1.0" } }), /identical_arms/);
+  assert.throws(() => compareQa([], { candidate: { policy: "" } }), /invalid_policy/);
+  const reversed = { baseline: { version: "1.1.0" }, candidate: { version: "1.0.0" } };
+  assert.equal(compareQa([pair()], reversed).compared, 0);
+  assert.equal(compareQa([{ baseline: run("A", "1.1.0"), candidate: run("B", "1.0.0") }], reversed).compared, 1);
+});
+
+const sources = { claude: "host_pre_turn_injection", codex: "mcp_receipt:tools/call:skills_get",
+  agy: "mcp_receipt:resources/read" };
+const requests = readFileSync(
+  new URL("../../server-rs/crates/af-skill-bundle/tests/auto_resolve_and_verify.rs", import.meta.url), "utf8");
+
+function replayCase(id, request, wantsQa) {
+  assert.ok(requests.includes(`("${request}", ${wantsQa})`), request);
+  const runs = Object.fromEntries(Object.entries(sources).map(([provider, source]) => {
+    const base = run(`${id}-${provider}`, "1.1.0");
+    const [receipt] = base.loadedReceipt;
+    return [provider, { id: base.id, live: false, selected: wantsQa,
+      loadedReceipt: wantsQa ? [{ ...receipt, source, version: provider === "claude" ? "1.1.0" : "" }] : [],
+      delivered: wantsQa ? procedureParts("1.1.0").join("\n\n") : "",
+      executions: [{ check: "focused", runId: base.id, build: "h1", command: "node --test", exit: 0, executed: 3,
+        artifact: "focused.tap" }], reported: "green" }];
+  }));
+  return { id, request, wantsQa, head: "h1", required: ["focused"], runs };
+}
+
+test("three providers replay the same Korean requests to the same green verdict", () => {
+  const cases = [["q1", "이거 검증해줘", true], ["q2", "테스트해봐", true],
+    ["n1", "테스트해봐 버튼 문구를 바꿔줘", false], ["n2", "이거 테스트 코드 작성해줘", false]]
+    .map(args => replayCase(...args));
+  const results = replayQa(cases);
+  assert.deepEqual(results, replayQa(structuredClone(cases)));
+  results.forEach((r, i) => {
+    assert.equal(r.agree, true);
+    assert.deepEqual(r.missingProviders, []);
+    const expected = cases[i].wantsQa || null;
+    for (const p of Object.keys(sources)) {
+      const { live, selection, digest, procedure, execution, verdict, reportMatches } = r.runs[p];
+      assert.deepEqual([live, selection, digest, procedure, execution, verdict, reportMatches],
+        [false, true, expected, expected, true, "green", true]);
+    }
+  });
+});
+
+test("each broken stage is reported separately and cannot keep a claimed green", () => {
+  const execution = patch => r => Object.assign(r.executions[0], patch);
+  const broken = [
+    [r => { r.selected = false; }, "blocked", "qa_selection"],
+    [r => { delete r.selected; }, "blocked", "qa_selection"],
+    [r => { r.loadedReceipt[0].sha256 = "wrong"; }, "blocked", "qa_digest"],
+    [r => { r.delivered = procedureParts("1.1.0")[0]; }, "blocked", "qa_procedure"],
+    [r => { r.delivered = "qa/SKILL.md"; }, "blocked", "qa_procedure"],
+    [execution({ unavailable: "browser" }), "blocked", "unavailable:focused"],
+    [execution({ build: "h0" }), "request-changes", "other_head:focused"],
+    [execution({ executed: 0 }), "request-changes", "zero_executed:focused"],
+    [execution({ exit: 1 }), "request-changes", "failed:focused"],
+    [execution({ runId: "someone" }), "request-changes", "invalid_evidence:focused"],
+    [execution({ artifact: "" }), "request-changes", "invalid_evidence:focused"],
+    [r => { r.executions = []; }, "request-changes", "missing_evidence:focused"],
+    [r => { delete r.executions; }, "request-changes", "missing_evidence:focused"],
+    [r => { r.executions.unshift({ ...r.executions[0], exit: 1 }); }, "request-changes", "failed:focused"]
+  ];
+  for (const provider of Object.keys(sources)) {
+    for (const [breakRun, verdict, reason] of broken) {
+      const item = replayCase("q", "이거 검증해줘", true);
+      breakRun(item.runs[provider]);
+      const [r] = replayQa([item]);
+      const { verdict: actual, reasons, reportMatches } = r.runs[provider];
+      assert.deepEqual([actual, reasons, reportMatches, r.agree], [verdict, [reason], false, false]);
+    }
+  }
+});
+
+test("shared failures, absent providers and unrequested QA do not look clean", () => {
+  const stale = replayCase("q", "이거 검증해줘", true);
+  stale.head = "h2";
+  const [shared] = replayQa([stale]);
+  assert.equal(shared.agree, true);
+  assert.ok(Object.values(shared.runs).every(r => r.verdict === "request-changes"));
+  const absent = replayCase("q", "이거 검증해줘", true);
+  delete absent.runs.agy;
+  const [partial] = replayQa([absent]);
+  assert.deepEqual([partial.agree, partial.missingProviders], [false, ["agy"]]);
+  const extra = replayCase("n", "이거 테스트 코드 작성해줘", false);
+  extra.runs.codex.delivered = procedureParts("1.1.0")[0];
+  const [unrequested] = replayQa([extra]);
+  assert.deepEqual([unrequested.runs.codex.selection, unrequested.agree], [false, false]);
+  const none = replayCase("n", "이거 테스트 코드 작성해줘", false);
+  none.required = [];
+  assert.equal(replayQa([none])[0].runs.claude.verdict, "blocked");
+});
+
+const measured = { uncachedInputTokens: 100, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 5, modelCalls: 1,
+  checks: 2, firstFeedbackMs: 1, waitMs: 50, checkMs: 20, reviewMs: 5, endToEndMs: 80 };
+
+function samples(size = 30) {
+  return Array.from({ length: size }, (_, i) => {
+    const arm = (id, policy, endToEndMs) => ({ ...run(`${id}${i}`, "1.1.0"), policy, kind: "docs", provider: "codex",
+      live: false, verdict: "green", metrics: { ...measured, endToEndMs } });
+    return { baseline: arm("A", "none", 100 + i), candidate: arm("B", "scope-a", 50 + i) };
+  });
+}
+const policies = { baseline: { policy: "none" }, candidate: { policy: "scope-a" } };
+
+test("complete pairs give percentiles, paired deltas and separate token and time columns", () => {
+  const pairs = samples();
+  pairs[0].baseline.humanActions = ["redirect", "approval", "redirect"];
+  const [g] = rollupQa(pairs, policies);
+  const total = g.metrics.endToEndMs;
+  assert.deepEqual([g.pairs, g.unmatched, total.pairs, total.baseline.p50, total.candidate.p50],
+    [30, 0, 30, 114.5, 64.5]);
+  assert.ok(Math.abs(total.baseline.p95 - 127.55) < 1e-9);
+  assert.deepEqual([total.pairedDelta, total.saving, total.withheld], [{ p50: -50, p95: -50 }, 50 / 114.5, null]);
+  assert.deepEqual([g.metrics.cacheReadTokens.saving, g.metrics.cacheReadTokens.withheld], [null, "zero_baseline"]);
+  assert.deepEqual([g.metrics.cacheWriteTokens.baseline.p50, g.metrics.waitMs.baseline.p50,
+    g.metrics.checkMs.baseline.p50, g.metrics.reviewMs.baseline.p50], [5, 50, 20, 5]);
+  assert.equal(g.metrics.redirects.pairedDelta.p95, 0);
+  assert.equal(Object.keys(g.metrics).length, 12);
+});
+
+test("missing, invalid, stopped or mismatched samples withhold savings instead of becoming zero", () => {
+  for (const value of [undefined, null, -1, NaN, "0", 1.5]) {
+    const pairs = samples();
+    pairs[0].candidate.metrics.uncachedInputTokens = value;
+    const { uncachedInputTokens: input, endToEndMs } = rollupQa(pairs, policies)[0].metrics;
+    assert.deepEqual([input.pairs, input.unknown, input.saving, input.withheld],
+      [29, { baseline: 0, candidate: 1 }, null, "incomplete"]);
+    assert.notEqual(endToEndMs.saving, null);
+  }
+  for (const patch of [{ verdict: "blocked" }, { verdict: undefined }, { policy: "none" }, { live: true },
+    { model: "other" }, { kind: "parser" }, { provider: "agy" }]) {
+    const pairs = samples(31);
+    Object.assign(pairs[0].candidate, patch);
+    const [g] = rollupQa(pairs, policies);
+    assert.deepEqual([g.metrics.endToEndMs.pairs, g.metrics.endToEndMs.saving], [30, null]);
+  }
+  const pairs = samples();
+  pairs[0].candidate.verdict = "blocked";
+  pairs[1].candidate.verdict = "request-changes";
+  assert.deepEqual(rollupQa(pairs, policies)[0].verdicts.candidate,
+    { green: 28, "request-changes": 1, blocked: 1, unknown: 0 });
+});
+
+test("small or entirely unknown samples stay without a saving", () => {
+  assert.equal(rollupQa(samples(29), policies)[0].metrics.endToEndMs.withheld, "few_pairs");
+  const pairs = samples(1);
+  delete pairs[0].baseline.metrics;
+  const [g] = rollupQa(pairs, policies);
+  assert.deepEqual(g.metrics.reviewMs, { pairs: 0, unknown: { baseline: 1, candidate: 0 },
+    baseline: { p50: null, p95: null }, candidate: { p50: null, p95: null }, pairedDelta: { p50: null, p95: null },
+    saving: null, withheld: "incomplete" });
+  assert.deepEqual(rollupQa([]), []);
+  assert.throws(() => rollupQa([...samples(1), ...samples(1)], policies), /duplicate_or_missing_run/);
+});
+
+test("kinds and models are never pooled", () => {
+  const pairs = samples(60);
+  for (const p of pairs.slice(30)) for (const r of [p.baseline, p.candidate]) r.kind = "parser";
+  assert.deepEqual(rollupQa(pairs, policies).map(g => [g.kind, g.metrics.endToEndMs.pairs]), [["docs", 30], ["parser", 30]]);
+});
+
+test("revoked releases and edited procedure files are refused", async t => {
+  const root = mkdtempSync(join(tmpdir(), "af-qa-behavior-"));
+  t.after(() => rmSync(root, { recursive: true }));
+  for (const path of ["tools/skill-eval-loop/qa-behavior.mjs", "tools/skill-eval-loop/qa-behavior-replay.mjs",
+    "skills/desk/qa"]) {
+    cpSync(fileURLToPath(new URL(`../../${path}`, import.meta.url)), join(root, path), { recursive: true });
+  }
+  const changed = structuredClone(lock);
+  changed.skills.find(s => s.id === "qa").releases.find(r => r.version === "1.0.0").revoked = true;
+  writeFileSync(join(root, "skills/skills.lock.json"), JSON.stringify(changed));
+  const copy = await import(pathToFileURL(join(root, "tools/skill-eval-loop/qa-behavior-replay.mjs")).href);
+  assert.throws(() => copy.procedureParts("1.0.0"), /unverified_version:1.0.0/);
+  assert.equal(copy.procedureParts("1.1.0").length, 2);
+  appendFileSync(join(root, "skills/desk/qa/1.1.0/SKILL.md"), "x");
+  assert.throws(() => copy.procedureParts("1.1.0"), /release_drift:SKILL.md/);
 });

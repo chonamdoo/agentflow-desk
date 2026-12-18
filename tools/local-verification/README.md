@@ -34,3 +34,27 @@ git af-verify metrics record 124 none none
 | `repeated_redirect` | 작업 지시에서 빠진 맥락을 정본 지침에 보완한다 |
 
 `frequency`의 분모는 반복 사건이면 사건을 확인한 PR 수, 나머지는 행동을 관찰한 PR 수다. `intervention`은 `prs` 중 행동을 관찰한 PR에서 재지시나 복구가 있었던 비율이다. 권고가 비어 있어도 문제가 없다는 뜻은 아니다. `unknownActions`와 `unknownIncidents`를 함께 확인한다.
+
+## 추가 QA 선택 비교 (shadow)
+
+변경 범위로 고른 추가 검사를 기존 필수 검사와 나란히 기록한다. 기록만 하며 추가 검사를 실행하지 않는다. 검증 통과, `check`, `complete`, `merge`의 판정에 쓰지 않는다. 모델과 네트워크를 쓰지 않는다.
+
+```sh
+node tools/local-verification/qa-shadow.mjs compare origin/main HEAD
+node tools/local-verification/qa-shadow.mjs compare origin/main HEAD --final --evidence /absolute/folder
+node tools/local-verification/qa-shadow.mjs replay /absolute/folder/shadow-ID.json
+```
+
+- `compare`는 두 커밋의 공통 조상부터 대상 커밋까지 읽는다. 커밋하지 않은 변경은 포함하지 않는다. 기본은 구현 중 확인용 `local-feedback`이며 무거운 검사를 최종 단계로 미룬다. `--final`은 검증기와 같은 기준으로 비교한다.
+- `--explicit-qa`는 사용자가 QA를 요청한 경우다. `--dev-check-log FILE`은 `tools/dev-check.py`의 표준 오류 로그에서 계획한 작업과 실제 `wait_s`, `run_s`를 읽는다. 측정값이 없으면 `null`이다.
+- 파일은 `--evidence`로 지정한 기존 폴더에만 남긴다. 패치 원문은 기록하지 않고 해시만 남긴다. 경로 이름은 남는다.
+- `id`는 커밋, 변경 내용, 기존 검사, 규칙 파일 해시와 선택 결과로 만든다. 같은 값이면 Claude, Codex, AGY에서 같은 `id`가 나온다. `replay`는 다시 계산해 다르면 종료 코드 1과 바뀐 항목을 낸다.
+- `blocked`는 선택 규칙이 범위를 확정하지 못했다는 관찰값이다. 병합을 막지 않는다.
+
+`git af-verify PR번호`는 검증 계획을 확인한 실행이 끝날 때 요약 한 줄을 표준 오류에 낸다. 상세 기록은 설치 폴더의 `shadow/`에 둔다. 표준 출력과 서명된 이력은 그대로다. 설치는 `qa-scope.mjs`와 `qa-shadow.mjs`의 해시를 같은 서명에 별도 항목으로 고정한다. 두 파일이 바뀌었거나 이전 설치본이면 실행하지 않고 `Shadow QA unavailable`을 표시한다. 필수 검사는 계속한다. 검토한 커밋에서 재설치하면 다시 기록한다.
+
+### 선택한 검사와 실제 결과 대조
+
+[추가 검사 실행 절차](qa-run.md)를 따라 신뢰하는 로컬 실행기를 연결한다. 성공 응답만으로는 실행을 증명할 수 없다. 대상 커밋, 관측값, 실행 건수와 증거를 함께 확인한다. 지침 적용 여부는 [QA 재생 도구](../skill-eval-loop/qa-behavior-replay.mjs)에서 따로 확인한다.
+
+[비용 비교 도구](../skill-eval-loop/qa-behavior-metrics.mjs)로 같은 조건의 작업만 비교한다. 구현에 쓴 사례와 별도 평가 사례를 구분한다. 채점 기준이 바뀌면 두 버전의 결과를 같은 기준으로 다시 평가한다. 제공자가 사용량을 보고하지 않은 경우에는 토큰 절감률을 계산하지 않는다.

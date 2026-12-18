@@ -38,11 +38,16 @@ function evidence(project) {
   return join(homedir(), '.agentflow-desk', 'verified-projects', digest(project))
 }
 const pinned = ['verify.mjs','isolation.mjs','metrics.mjs','af-desk-tools']
+const shadowed = ['qa-scope.mjs','qa-shadow.mjs']
 const ambient = /^(GIT_|AF_VERIFY_|AF_DESK_DEV_HOOKS$|CODEX_(?!HOME$|API_KEY$)|CLAUDE(CODE|_EFFORT|_PID|_PROJECT_DIR|_ENV_FILE)$|CLAUDE_CODE_(CHILD|ENTRYPOINT|EXECPATH|MESSAGING|SESSION|STARTER))/
 export function detach(env) {
   const context = {...env}
   for (const name of Object.keys(env)) if (ambient.test(name)) delete env[name]
   return context
+}
+function intact(files, name) {
+  const file = join(binDir,name)
+  return existsSync(file) && lstatSync(file).isFile() && files?.[name]===digest(readFileSync(file))
 }
 function integrity(cfg, key) {
   const path = join(evidence(cfg.project),'integrity.json')
@@ -51,10 +56,7 @@ function integrity(cfg, key) {
   check(typeof envelope?.payload==='string' && typeof envelope.signature==='string' &&
     authentic(envelope,key),'invalid_integrity_signature')
   const {project,files} = JSON.parse(envelope.payload)
-  check(project===cfg.project && pinned.every(name => {
-    const file = join(binDir,name)
-    return existsSync(file) && lstatSync(file).isFile() && files?.[name]===digest(readFileSync(file))
-  }),'integrity_mismatch')
+  check(project===cfg.project && pinned.every(name => intact(files,name)),'integrity_mismatch')
   return envelope.payload
 }
 function trusted(cfg) {
@@ -100,18 +102,19 @@ function install(project, binary) {
     check(policy.repo === repo && policy.branch === branch && policy.key === key,'different_policy')
     check(read(join(store,'config.json')).common === common,'different_checkout')
   }
-  const files = {}
+  const files = {}, shadow = {}
   for (const [source,name] of [[here,'verify.mjs'],[join(binDir,'isolation.mjs'),'isolation.mjs'],
-    [binary,'af-desk-tools'],[join(binDir,'metrics.mjs'),'metrics.mjs']]) {
+    [binary,'af-desk-tools'],[join(binDir,'metrics.mjs'),'metrics.mjs'],...shadowed.map(name=>[join(binDir,name),name])]) {
     const temp = join(store,nonce())
     copyFileSync(source,temp)
     chmodSync(temp,0o700)
-    files[name] = digest(readFileSync(temp))
+    const group = shadowed.includes(name) ? shadow : files
+    group[name] = digest(readFileSync(temp))
     renameSync(temp,join(store,name))
   }
   save(join(store,'config.json'),{repo,branch,project,common})
   git('config','--local','alias.af-verify',alias)
-  const pins = seal({project,files},readFileSync(keyPath))
+  const pins = seal({project,files,shadow},readFileSync(keyPath))
   if (existsSync(dir)) save(join(dir,'integrity.json'),pins)
   else {
     const temp = dir + '.' + nonce()
@@ -275,6 +278,26 @@ function release(held) {
   }
 }
 
+async function observe(pins, number, plan, run_ms) {
+  const env = process.env
+  try {
+    const {shadow} = JSON.parse(pins)
+    check(shadowed.every(name => intact(shadow,name)),'shadow_integrity_mismatch')
+    const folder = join(binDir,'shadow')
+    privateDir(folder)
+    const {PATH,HOME} = env
+    process.env = {PATH,HOME}
+    const {record} = await import('./qa-shadow.mjs')
+    const text = JSON.stringify(record({base:plan.base_sha,head:plan.head_sha,timing:{wait_ms:null,run_ms},
+      plan:{pr:number,round:plan.round,manifest_sha256:plan.manifest_sha256,reviewable:plan.paths.length}},folder,process.cwd()))
+    check(text?.length<16*1024,'invalid_shadow_summary')
+    phase('Shadow QA, not a required check: '+text)
+  } catch(error) {
+    const reason = error?.message ?? ''
+    phase('Shadow QA unavailable: '+(/^[a-z_]+$/.test(reason) ? reason : 'shadow_qa_failed'))
+  } finally { process.env = env }
+}
+
 function merge(cfg, number, head, base) {
   const repo = 'repos/'+cfg.repo
   let pr
@@ -319,7 +342,13 @@ async function execute(cfg, {action,provider,number,task}) {
   const file = targetFile(dir,cfg.project,task,head)
   const stateFile = join(binDir,'pr-'+number+'.json')
   const held = []
-  let folder, isolation, pending=false, item
+  let folder, isolation, pending=false, item, planned
+  const spent = {plan:null,review:null,regression:null}
+  const measure = async (name, work) => {
+    const start = performance.now()
+    try { return await work() }
+    finally { spent[name] = Math.round(performance.now()-start) }
+  }
   const interrupt=()=>{
     try { isolation?.cleanup() }
     finally {
@@ -362,18 +391,19 @@ async function execute(cfg, {action,provider,number,task}) {
     chmodSync(folder,0o700)
     const {createIsolation} = await import('./isolation.mjs')
     isolation = await createIsolation(folder)
-    const plan = tool(['--round',round,'--plan',base],folder,isolation.env)
+    const plan = await measure('plan',()=>tool(['--round',round,'--plan',base],folder,isolation.env))
     check(plan.head_sha===head && plan.base_sha===mergeBase && plan.round===next.round,'plan_changed')
+    planned = plan
     if (next.approvals) {
       item = record.attempts.at(-1)
       check(item.manifest === plan.manifest_sha256, 'review_scope_changed')
     } else {
       item = {round:next.round,head,mergeBase,paths:plan.paths,manifest:plan.manifest_sha256,started:epoch(),outcome:'incomplete'}
       phase('Review round '+round+' of 3')
-      const pair = await collect(plan,next.from,folder,record.attempts.findLast(a=>a.reviewed || a.approvals),isolation.env,()=>{
+      const pair = await measure('review',()=>collect(plan,next.from,folder,record.attempts.findLast(a=>a.reviewed || a.approvals),isolation.env,()=>{
         record.attempts.push(item)
         persist()
-      })
+      }))
       item.findings = pair.map(r=>r.findings)
       item.reviewed = true
       if (!pair.every(r=>r.approved)) {
@@ -392,7 +422,7 @@ async function execute(cfg, {action,provider,number,task}) {
       return path
     })
     phase('Building and checking regression journeys')
-    const execution = tool(['--round',round,base,cfg.project,task,...files],folder,isolation.env)
+    const execution = await measure('regression',()=>tool(['--round',round,base,cfg.project,task,...files],folder,isolation.env))
     check(execution.head_sha===head && execution.base_sha===mergeBase && execution.regressions>0,'wrong_execution')
     const receipt = readFileSync(targetFile(folder,cfg.project,task,head),'utf8')
     check(JSON.parse(receipt).report===execution.report_sha256,'wrong_report')
@@ -419,6 +449,7 @@ async function execute(cfg, {action,provider,number,task}) {
     }
     throw error
   } finally {
+    if (planned) await observe(pins,number,planned,spent)
     process.off('SIGHUP',interrupt)
     process.off('SIGINT',interrupt)
     process.off('SIGTERM',interrupt)
