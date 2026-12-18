@@ -268,6 +268,7 @@ internal class VoiceInputController(
             )
         }
     },
+    private var locked: Boolean = false,
 ) {
     var state: VoiceInputState by mutableStateOf(VoiceInputState.Idle())
         private set
@@ -276,11 +277,22 @@ internal class VoiceInputController(
     private var shouldShowRationaleBeforeRequest: Boolean = false
     private var intentTokenCounter: Long = 0L
 
+    init {
+        if (locked) savedPendingIntentToken.longValue = 0L
+    }
+
+    fun setLocked(value: Boolean) {
+        if (locked == value) return
+        locked = value
+        if (value) stopListening()
+    }
+
     fun toggleListening() {
         if (state.isListening) {
             stopListening()
             return
         }
+        if (locked) return
         if (!checkRecordPermission()) {
             shouldShowRationaleBeforeRequest = readShouldShowRationale()
             launchPermissionRequest(Manifest.permission.RECORD_AUDIO)
@@ -374,6 +386,7 @@ internal class VoiceInputController(
     }
 
     private fun startRecognitionSession() {
+        if (locked) return
         destroyRecognizer()
         savedPendingIntentToken.longValue = 0L
         savedBaseText.value = readCurrentText()
@@ -526,6 +539,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 internal fun rememberVoiceInputController(
     currentText: String,
     onEdit: (String) -> Unit,
+    enabled: Boolean = true,
 ): VoiceInputController {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -558,6 +572,7 @@ internal fun rememberVoiceInputController(
             savedBaseText = savedBaseText,
             savedPriorDenial = savedPriorDenial,
             savedPendingIntentToken = savedPendingIntentToken,
+            locked = !enabled,
         ).also { controllerRef[0] = it }
     }
 
