@@ -191,10 +191,14 @@ export function ProjectSourcePicker({
       active = false;
     };
   }, []);
+  const refreshWaitMs = 5000;
+  const [refreshDeadline, setRefreshDeadline] = useState<number | null>(null);
+  const refreshPaused = pendingProjectId !== null && refreshDeadline === null;
+  const waitingForProject = pendingProjectId !== null && !refreshPaused;
   const { data: projectedProjectId } = useQuery({
     ...snapshotQuery(client),
-    enabled: pendingProjectId !== null,
-    refetchInterval: pendingProjectId !== null ? 500 : false,
+    enabled: waitingForProject,
+    refetchInterval: waitingForProject ? 500 : false,
     select: (snapshot) =>
       pendingProjectId &&
       snapshot.projects.some((project) => project.id === pendingProjectId) &&
@@ -223,6 +227,7 @@ export function ProjectSourcePicker({
       const name = project.path.split(/[/\\]/).filter(Boolean).at(-1) ?? project.id;
       toast.success(t("addProject.addedToast", { name }));
       toast.info(`Kit: ${kit.action}`);
+      setRefreshDeadline(Date.now() + refreshWaitMs);
       setPendingProjectId(project.id);
       try {
         void client.orchestration.ensure("pm", project.id).catch((error: unknown) => {
@@ -244,11 +249,23 @@ export function ProjectSourcePicker({
     },
   });
   useEffect(() => {
-    if (!pendingProjectId || projectedProjectId !== pendingProjectId) return;
-    setPendingProjectId(null);
-    onCreatingChange?.(false);
-    onCreated(projectedProjectId);
-  }, [pendingProjectId, projectedProjectId, onCreated, onCreatingChange]);
+    if (!pendingProjectId || refreshDeadline === null) return;
+    if (projectedProjectId === pendingProjectId) {
+      setPendingProjectId(null);
+      onCreatingChange?.(false);
+      onCreated(projectedProjectId);
+      return;
+    }
+    if (!onCreatingChange) return;
+    const timer = window.setTimeout(
+      () => {
+        setRefreshDeadline(null);
+        onCreatingChange(false);
+      },
+      Math.max(0, refreshDeadline - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [refreshDeadline, pendingProjectId, projectedProjectId, onCreated, onCreatingChange]);
   const creating = create.isPending || pendingProjectId !== null;
   const valid =
     source === "folder"
@@ -410,29 +427,49 @@ export function ProjectSourcePicker({
         </div>
       ) : null}
       <div className="flex items-center justify-end gap-3 pb-1">
-        {pendingProjectId ? (
-          <p role="status" className="text-sm text-muted-foreground">
-            {t("addProject.waitingRefresh")}
-          </p>
-        ) : null}
-        <Button
-          disabled={disabled || !valid || creating}
-          data-testid="add-project-submit"
-          onClick={() => {
-            onCreatingChange?.(true);
-            create.mutate(
-              source === "folder"
-                ? { type: "local", path: folder ?? "" }
-                : { type: "clone", url: url.trim() },
-            );
-          }}
-        >
-          {create.isPending
-            ? source === "clone"
-              ? t("addProject.cloning")
-              : t("addProject.adding")
-            : resolvedSubmitLabel}
-        </Button>
+        {refreshPaused ? (
+          <>
+            <p role="status" className="min-w-0 text-sm text-muted-foreground">
+              {t("addProject.refreshDelayed")}
+            </p>
+            <Button
+              variant="outline"
+              disabled={disabled}
+              onClick={() => {
+                onCreatingChange?.(true);
+                setRefreshDeadline(Date.now() + refreshWaitMs);
+              }}
+            >
+              {t("addProject.refreshList")}
+            </Button>
+          </>
+        ) : (
+          <>
+            {pendingProjectId ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                {t("addProject.waitingRefresh")}
+              </p>
+            ) : null}
+            <Button
+              disabled={disabled || !valid || creating}
+              data-testid="add-project-submit"
+              onClick={() => {
+                onCreatingChange?.(true);
+                create.mutate(
+                  source === "folder"
+                    ? { type: "local", path: folder ?? "" }
+                    : { type: "clone", url: url.trim() },
+                );
+              }}
+            >
+              {create.isPending
+                ? source === "clone"
+                  ? t("addProject.cloning")
+                  : t("addProject.adding")
+                : resolvedSubmitLabel}
+            </Button>
+          </>
+        )}
       </div>
     </div>
   );

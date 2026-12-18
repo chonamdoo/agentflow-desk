@@ -224,4 +224,28 @@ describe("setup while a project is being created", () => {
     await waitFor(() => expect(router.state.location.pathname).toBe("/projects/p-created/new"));
     expect(completeSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("allows leaving or refreshing a stalled registration without creating it twice", async () => {
+    const { client, addProject, finishClone, showProject } = await setupClient();
+    const completeSpy = vi.spyOn(client, "completeSetup").mockResolvedValue(undefined);
+    const router = renderSetup(client);
+    fireEvent.click(await fillCloneUrl());
+    await waitFor(() => expect(client.cloneProject).toHaveBeenCalledTimes(1));
+    finishClone();
+    await screen.findByText(/Waiting for the project list/);
+    const retry = await screen.findByRole("button", { name: "Refresh list" }, { timeout: 7500 });
+    expect(button("Skip setup").disabled).toBe(false);
+    expect(button("Add project later").disabled).toBe(false);
+    expect(completeSpy).not.toHaveBeenCalled();
+    showProject();
+    fireEvent.click(retry);
+    expect(button("Skip setup").disabled).toBe(true);
+    await waitFor(
+      () => expect(router.state.location.pathname).toBe("/projects/p-created/new"),
+      PROJECTION_WAIT,
+    );
+    expect(completeSpy).toHaveBeenCalledTimes(1);
+    expect(client.cloneProject).toHaveBeenCalledTimes(1);
+    expect(addProject).toHaveBeenCalledTimes(1);
+  }, 15000);
 });

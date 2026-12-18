@@ -493,6 +493,8 @@ export const enPages = {
   "addProject.cloneDesc": "Paste a repository URL and AgentFlow clones it.",
   "addProject.info":
     "Adding a project does not start a run. It only registers the repository; work starts when you send your first message.",
+  "addProject.refreshDelayed": "Your project was added but is not listed yet. Refresh the list or finish setup.",
+  "addProject.refreshList": "Refresh list",
   "addProject.waitingRefresh": "Waiting for the project list to refresh…",
   "addProject.cloning": "Cloning…",
   "addProject.adding": "Adding…",

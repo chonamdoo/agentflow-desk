@@ -490,6 +490,8 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "addProject.cloneDesc": "저장소 URL을 붙여넣으면 AgentFlow가 클론합니다.",
   "addProject.info":
     "프로젝트를 추가해도 실행이 바로 시작되지 않습니다. 저장소만 등록되며 첫 메시지를 보낼 때 작업이 시작됩니다.",
+  "addProject.refreshDelayed": "프로젝트를 등록했지만 목록에 아직 보이지 않습니다. 목록을 새로고침하거나 설정을 마칠 수 있습니다.",
+  "addProject.refreshList": "목록 새로고침",
   "addProject.waitingRefresh": "프로젝트 목록 새로고침을 기다리는 중…",
   "addProject.cloning": "클론 중…",
   "addProject.adding": "추가 중…",
