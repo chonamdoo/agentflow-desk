@@ -144,9 +144,43 @@ class BotComposerGrantedScopeTest {
         compose.onNodeWithTag("composer-input").assertIsNotEnabled()
         compose.onNodeWithText(readOnlyNotice).assertIsDisplayed()
         press("보내기")
+        press("첨부 삭제")
         compose.runOnIdle {
             assertEquals(emptyList<String>(), calls)
             assertEquals(draft, composer.value)
+            scope = owner
+            granted = owner
         }
+        compose.onNodeWithContentDescription("첨부 삭제").assertIsEnabled().performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf("remove"), calls) }
+    }
+
+    @Test
+    fun readOnlyGrantStaysLockedEvenWhenActionScopeIsOwner() {
+        composer.value = BotChatComposerState(input = "초안")
+        scope = owner
+        granted = readOnly
+        show()
+        compose.onNodeWithText(readOnlyNotice).assertIsDisplayed()
+        compose.onNodeWithTag("composer-input").assertIsNotEnabled()
+        press("보내기")
+        compose.runOnIdle { assertEquals(emptyList<String>(), calls) }
+    }
+
+    @Test
+    fun openInputToolsLockWhenScopeBecomesReadOnly() {
+        scope = owner
+        granted = owner
+        show()
+        compose.onNodeWithContentDescription("입력 도구").performTouchInput { click() }
+        compose.onNodeWithText("파일 추가").assertIsEnabled()
+        compose.onNodeWithTag("composer-voice-mic").assertIsEnabled()
+        compose.runOnIdle {
+            scope = readOnly
+            granted = readOnly
+        }
+        compose.onNodeWithText("파일 추가").assertIsNotEnabled()
+        compose.onNodeWithText("음성으로 입력").assertIsDisplayed()
+        compose.onNodeWithTag("composer-voice-mic").assertIsNotEnabled()
     }
 }

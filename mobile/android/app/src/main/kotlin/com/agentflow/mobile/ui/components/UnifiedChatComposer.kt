@@ -219,7 +219,7 @@ internal fun UnifiedChatComposer(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "unified-send-scale",
     )
-    LaunchedEffect(enabled) {
+    LaunchedEffect(enabled, activeVoice, activeVoice.state.isListening) {
         if (!enabled) activeVoice.stopListening()
     }
     val handleSend = {
@@ -319,7 +319,8 @@ internal fun UnifiedChatComposer(
                     attachments.forEach { attachment ->
                         ComposerAttachmentChip(
                             attachment = attachment,
-                            onRemove = onRemoveAttachment?.takeIf { enabled }?.let { remove -> { remove(attachment.id) } },
+                            onRemove = onRemoveAttachment?.let { remove -> { remove(attachment.id) } },
+                            enabled = enabled,
                         )
                     }
                 }
@@ -608,6 +609,7 @@ private fun ComposerPlusIcon(onClick: () -> Unit) {
 private fun ComposerAttachmentChip(
     attachment: ChatAttachmentDraft,
     onRemove: (() -> Unit)?,
+    enabled: Boolean,
 ) {
     val tokens = AgentFlowTokens.colors
     val shape = RoundedCornerShape(AgentFlowRadius.md)
@@ -656,6 +658,7 @@ private fun ComposerAttachmentChip(
                     .clickable(
                         interactionSource = removeInteraction,
                         indication = null,
+                        enabled = enabled,
                         role = Role.Button,
                         onClickLabel = "첨부 삭제",
                         onClick = onRemove,
@@ -665,7 +668,7 @@ private fun ComposerAttachmentChip(
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "첨부 삭제",
-                    tint = tokens.fg3,
+                    tint = if (enabled) tokens.fg3 else tokens.fg4,
                     modifier = Modifier.size(AgentFlowSpacing.s4u),
                 )
             }

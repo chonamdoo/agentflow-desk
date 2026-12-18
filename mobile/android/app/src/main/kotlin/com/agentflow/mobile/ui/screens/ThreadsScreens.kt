@@ -539,6 +539,7 @@ fun BotThreadScreen(
         }
     }
     val sheetForm = openBlocks.firstOrNull { it.id == sheetFormId }
+    val composerLockReason = botComposerLockReason(grantedScope)
     LaunchedEffect(bot?.botId, sheetFormId, formStates[sheetFormId]) {
         val current = formStates[sheetFormId]
         if (sheetFormId != null && (current is FormSubmitState.Accepted || current is FormSubmitState.AlreadySubmitted)) {
@@ -700,6 +701,7 @@ fun BotThreadScreen(
                 inlineForm = inlineForm,
                 inlineValues = inlineValues,
                 formState = formStates[inlineForm.id] ?: FormSubmitState.Idle,
+                lockReason = composerLockReason,
                 onSubmit = { submit(inlineForm, inlineValues) },
             )
         }
@@ -712,7 +714,7 @@ fun BotThreadScreen(
                 placeholder = "${bot.displayName}에게 말하기",
                 botId = bot.botId,
                 botModel = bot.model,
-                lockReason = botComposerLockReason(grantedScope),
+                lockReason = composerLockReason,
                 canSelectModel = MobileScope.isMobileOwner(scope),
                 canAttach = MobileScope.isMobileOwner(scope) &&
                     !estopActive &&
@@ -757,20 +759,13 @@ fun BotThreadScreen(
                 val sheetState = formStates[sheetForm.id] ?: FormSubmitState.Idle
                 (sheetState as? FormSubmitState.Failed)?.let { NoticeBox("보내지 못했습니다", it.message, tone = NoticeTone.DANGER) }
                 Text("보내면 승인 카드로 올라갑니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-                if (GenUiLayout.missingRequired(sheetForm.payload.fields, values).isEmpty()) {
-                    PhasedActionButton(
-                        label = sheetForm.submitLabel ?: "보내기",
-                        phase = when (sheetState) {
-                            FormSubmitState.Submitting -> ButtonPhase.SUBMITTING
-                            is FormSubmitState.Accepted -> ButtonPhase.WAITING_SNAPSHOT
-                            else -> ButtonPhase.IDLE
-                        },
-                        onClick = { submit(sheetForm, values) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else {
-                    PrimaryActionButton("보내기", {}, Modifier.fillMaxWidth(), enabled = false)
-                }
+                GenUiSubmitAction(
+                    form = sheetForm,
+                    values = values,
+                    formState = sheetState,
+                    lockReason = composerLockReason,
+                    onSubmit = { submit(sheetForm, values) },
+                )
             }
         }
     }
@@ -1767,10 +1762,10 @@ private fun InlineGenUiSubmitBar(
     inlineForm: GenUiGateResult.Allowed,
     inlineValues: Map<String, String>,
     formState: FormSubmitState,
+    lockReason: ProjectSessionComposerLockReason?,
     onSubmit: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
-    val missing = GenUiLayout.missingRequired(inlineForm.payload.fields, inlineValues)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1780,21 +1775,49 @@ private fun InlineGenUiSubmitBar(
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         Text("보내면 승인 카드로 올라갑니다", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
-        if (missing.isEmpty()) {
-            PhasedActionButton(
-                label = inlineForm.submitLabel ?: "보내기",
-                phase = when (formState) {
-                    FormSubmitState.Submitting -> ButtonPhase.SUBMITTING
-                    is FormSubmitState.Accepted -> ButtonPhase.WAITING_SNAPSHOT
-                    else -> ButtonPhase.IDLE
-                },
-                onClick = onSubmit,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        } else {
-            PrimaryActionButton("보내기", {}, Modifier.fillMaxWidth(), enabled = false)
-        }
+        GenUiSubmitAction(
+            form = inlineForm,
+            values = inlineValues,
+            formState = formState,
+            lockReason = lockReason,
+            onSubmit = onSubmit,
+        )
     }
+}
+
+@Composable
+private fun GenUiSubmitAction(
+    form: GenUiGateResult.Allowed,
+    values: Map<String, String>,
+    formState: FormSubmitState,
+    lockReason: ProjectSessionComposerLockReason?,
+    onSubmit: () -> Unit,
+) {
+    val label = form.submitLabel ?: "보내기"
+    val phase = when (formState) {
+        FormSubmitState.Submitting -> ButtonPhase.SUBMITTING
+        is FormSubmitState.Accepted -> ButtonPhase.WAITING_SNAPSHOT
+        else -> ButtonPhase.IDLE
+    }
+    when {
+        phase == ButtonPhase.IDLE && lockReason != null -> {
+            PrimaryActionButton(label, {}, Modifier.fillMaxWidth(), enabled = false)
+            ComposerLockNotice(lockReason)
+        }
+        GenUiLayout.missingRequired(form.payload.fields, values).isEmpty() ->
+            PhasedActionButton(label = label, phase = phase, onClick = onSubmit, modifier = Modifier.fillMaxWidth())
+        else -> PrimaryActionButton("보내기", {}, Modifier.fillMaxWidth(), enabled = false)
+    }
+}
+
+@Composable
+private fun ComposerLockNotice(reason: ProjectSessionComposerLockReason) {
+    Text(
+        text = projectSessionLockNoticeText(reason),
+        style = MaterialTheme.typography.bodySmall,
+        color = AgentFlowTokens.colors.fg3,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = AgentFlowSpacing.s2u),
+    )
 }
 
 @Composable
@@ -1938,7 +1961,7 @@ private fun BotChatComposerSlot(
         placeholder = placeholder,
         canSend = canSend,
         isSending = composer.isSending,
-        onEdit = onEdit,
+        onEdit = { if (enabled) onEdit(it) },
         onSend = onSend,
         enabled = enabled,
         isRunning = isRunning,
@@ -1965,14 +1988,7 @@ private fun BotChatComposerSlot(
                 }
             },
             footerSlot = lockReason?.let { reason ->
-                {
-                    Text(
-                        text = projectSessionLockNoticeText(reason),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AgentFlowTokens.colors.fg3,
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = AgentFlowSpacing.s2u),
-                    )
-                }
+                { ComposerLockNotice(reason) }
             },
         )
     }
