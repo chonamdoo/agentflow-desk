@@ -1,5 +1,5 @@
 import type { ItemOf } from "@codeden/contracts";
-import { ArrowUpRight, Bot, CheckCircle2, Loader2, XCircle } from "lucide-react";
+import { ArrowUpRight, Bot, CheckCircle2, CircleSlash, Loader2, XCircle } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { subagentCostLines, subagentCostText } from "@/components/usage/format";
 import { useSubagentCost } from "@/components/usage/subagent-cost";
@@ -43,6 +43,8 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
   const { cost, billing } = useSubagentCost(sessionId, item);
   const running = item.status === "in_progress";
   const failed = item.status === "failed";
+  const finished = item.status === "completed";
+  const endedLabel = finished ? "Finished" : failed ? "Failed" : "Cancelled";
   // What the finished run cost and used, when the provider reports it (§7.3).
   const costText = running ? null : subagentCostText(cost);
   const stats = running ? [] : [...(costText ? [costText] : []), ...subagentStatsParts(item.stats)];
@@ -83,11 +85,13 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
             <Loader2 className="size-3 shrink-0 animate-spin text-status-running" />
           ) : failed ? (
             <XCircle className="size-3 shrink-0 text-status-failed" />
-          ) : (
+          ) : finished ? (
             <CheckCircle2 className="size-3 shrink-0 text-status-done" />
+          ) : (
+            <CircleSlash className="size-3 shrink-0 text-muted-foreground" />
           )}
           <span className={cn("truncate", running && "text-shine")}>
-            {running ? (line ?? "Starting…") : (item.summary ?? (failed ? "Failed" : "Finished"))}
+            {running ? (line ?? "Starting…") : (item.summary ?? endedLabel)}
           </span>
           {stats.length > 0 ? (
             <span

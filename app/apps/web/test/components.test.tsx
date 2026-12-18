@@ -415,6 +415,19 @@ describe("SubagentCard", () => {
     summary: "Found it in useCart.test.ts",
   };
 
+  it.each([
+    ["completed", "Finished"],
+    ["failed", "Failed"],
+    ["cancelled", "Cancelled"],
+    ["declined", "Cancelled"],
+  ] as const)("names a %s subagent without a summary as %s", (status, label) => {
+    renderWithClient(<SubagentCard item={{ ...sub, status, summary: undefined }} sessionId="s1" />);
+    const ended = screen.getByText(label);
+    expect(ended.parentElement?.querySelector(".text-status-done") !== null).toBe(
+      status === "completed",
+    );
+  });
+
   it("shows a finished subagent's figures beside its summary, in place of the steps", () => {
     const stats = { totalTokens: 48_213, toolUses: 23, durationMs: 72_000 };
     renderWithClient(<SubagentCard item={{ ...sub, stats }} sessionId="s1" />);
