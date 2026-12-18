@@ -161,19 +161,61 @@ describe("RealtimeSocket", () => {
     expect(states.at(-1)).toBe("closed");
   });
 
-  it("reports a refused handshake but not the loss of an open socket", () => {
-    const onRefused = vi.fn();
-    const socket = new RealtimeSocket("ws://127.0.0.1:1/ws", { onRefused });
+  it("runs one revocation check at a time and only after a refused handshake", async () => {
+    const settle: ((revoked: boolean) => void)[] = [];
+    const checkRevoked = vi.fn(() => new Promise<boolean>((resolve) => settle.push(resolve)));
+    const socket = new RealtimeSocket("ws://127.0.0.1:1/ws", { checkRevoked });
     const stop = socket.subscribe(0, () => {});
     FakeSocket.instances[0]?.open();
     FakeSocket.instances[0]?.drop();
-    expect(onRefused).not.toHaveBeenCalled();
-    vi.advanceTimersByTime(600);
-    FakeSocket.instances[1]?.drop();
-    expect(onRefused).toHaveBeenCalledTimes(1);
+    expect(checkRevoked).not.toHaveBeenCalled();
+    const refuse = async () => {
+      const attempts = FakeSocket.instances.length;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(FakeSocket.instances).toHaveLength(attempts + 1);
+      FakeSocket.instances.at(-1)?.drop();
+    };
+    for (let attempt = 0; attempt < 4; attempt += 1) await refuse();
+    expect(checkRevoked).toHaveBeenCalledTimes(1);
+
+    settle[0]?.(false);
+    await refuse();
+    expect(checkRevoked).toHaveBeenCalledTimes(2);
     stop();
-    vi.advanceTimersByTime(30_000);
-    expect(onRefused).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops reconnecting once the check confirms the revocation", async () => {
+    const checkRevoked = vi.fn(() => Promise.resolve(true));
+    const socket = new RealtimeSocket("ws://127.0.0.1:1/ws", { checkRevoked });
+    const states: string[] = [];
+    socket.onState((state) => states.push(state));
+    const stop = socket.subscribe(0, () => {});
+    FakeSocket.instances[0]?.drop();
+    await vi.advanceTimersByTimeAsync(30_000);
+    window.dispatchEvent(new Event("online"));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(FakeSocket.instances).toHaveLength(1);
+    expect(checkRevoked).toHaveBeenCalledTimes(1);
+    expect(states.at(-1)).toBe("closed");
+    stop();
+  });
+
+  it("closes a newer attempt when a slow check confirms the revocation", async () => {
+    let settle: (revoked: boolean) => void = () => {};
+    const checkRevoked = () =>
+      new Promise<boolean>((resolve) => {
+        settle = resolve;
+      });
+    const socket = new RealtimeSocket("ws://127.0.0.1:1/ws", { checkRevoked });
+    const stop = socket.subscribe(0, () => {});
+    FakeSocket.instances[0]?.drop();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(FakeSocket.instances).toHaveLength(2);
+    settle(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(FakeSocket.instances[1]?.readyState).toBe(3);
+    expect(FakeSocket.instances).toHaveLength(2);
+    stop();
   });
 });
 

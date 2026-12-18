@@ -1,13 +1,23 @@
-import { type APIRequestContext, type Browser, expect, type Page, test } from "@playwright/test";
+import {
+  type APIRequestContext,
+  type Browser,
+  type BrowserContext,
+  expect,
+  type Page,
+  test,
+} from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
 type Server = Awaited<ReturnType<typeof startE2eServer>>;
+
+const composer = (page: Page) => page.getByTestId("bot-run-prompt-input");
 
 async function pairDevice(
   browser: Browser,
   request: APIRequestContext,
   server: Server,
   deviceName: string,
+  contexts: BrowserContext[],
 ) {
   const owner = { authorization: `Bearer ${server.token}` };
   const scope = "mobile:standard";
@@ -25,9 +35,10 @@ async function pairDevice(
   const context = await browser.newContext({
     extraHTTPHeaders: { authorization: `Bearer ${sessionToken}` },
   });
+  contexts.push(context);
   const page = await context.newPage();
   await page.goto(`http://${boundHost}/bots/alpha`);
-  await expect(page.getByTestId("bot-run-prompt-input")).toBeVisible();
+  await expect(composer(page)).toBeVisible();
   const revoke = async () => {
     const response = await request.delete(
       `${server.url}/api/network/devices/${encodeURIComponent(sessionId)}`,
@@ -35,7 +46,7 @@ async function pairDevice(
     );
     expect(await response.json()).toMatchObject({ revoked: true });
   };
-  return { page, context, revoke };
+  return { page, revoke };
 }
 
 async function startWithBots(request: APIRequestContext) {
@@ -59,53 +70,64 @@ test("a revoked device locks on its own while another device keeps working", asy
   request,
 }) => {
   const server = await startWithBots(request);
+  const contexts: BrowserContext[] = [];
   try {
-    const lost = await pairDevice(browser, request, server, "Lost");
-    const kept = await pairDevice(browser, request, server, "Kept");
-    await lost.page.getByTestId("bot-run-prompt-input").fill("unsent text");
+    const lost = await pairDevice(browser, request, server, "Lost", contexts);
+    const kept = await pairDevice(browser, request, server, "Kept", contexts);
+    await composer(lost.page).fill("unsent text");
     const checks: number[] = [];
+    let handshakes = 0;
     lost.page.on("response", (response) => {
       if (response.url().endsWith("/api/host/status")) checks.push(response.status());
     });
+    lost.page.on("websocket", () => {
+      handshakes += 1;
+    });
     await lost.revoke();
     await expect(locked(lost.page)).toBeVisible({ timeout: 10_000 });
-    await expect(lost.page.getByText("alpha")).toHaveCount(0);
-    await expect(lost.page.getByText("unsent text")).toHaveCount(0);
+    await expect(composer(lost.page)).toHaveCount(0);
+    const handshakesAtLock = handshakes;
+    expect(handshakesAtLock).toBeGreaterThan(0);
+    await lost.page.waitForTimeout(5_000);
+    expect(checks).toEqual([401]);
+    expect(handshakes).toBe(handshakesAtLock);
 
     await kept.page.locator('a[href="/bots/beta"]').first().click();
-    const composer = kept.page.getByTestId("bot-run-prompt-input");
-    await composer.fill("still works");
-    const sent = kept.page.waitForResponse((response) =>
-      response.url().endsWith("/api/bots/beta/messages"),
+    await expect(kept.page).toHaveURL(/\/bots\/beta$/);
+    await expect(composer(kept.page)).toHaveAttribute("placeholder", /^beta/);
+    await composer(kept.page).fill("still works");
+    const sent = kept.page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        response.url().endsWith("/api/bots/beta/messages"),
     );
-    await composer.press("Enter");
+    await composer(kept.page).press("Enter");
     expect((await sent).status()).toBe(201);
     await expect(locked(kept.page)).toHaveCount(0);
-    expect(checks).toEqual([401]);
-    await lost.context.close();
-    await kept.context.close();
   } finally {
+    for (const context of contexts) await context.close();
     await server.stop();
   }
 });
 
 test("a server that is down does not lock the page", async ({ browser, request }) => {
   const server = await startWithBots(request);
+  const contexts: BrowserContext[] = [];
   let stopped = false;
   try {
-    const { page, context } = await pairDevice(browser, request, server, "Phone");
+    const { page } = await pairDevice(browser, request, server, "Phone", contexts);
     const refused: string[] = [];
     page.on("websocket", (socket) => {
       socket.on("close", () => refused.push(socket.url()));
     });
-    await page.getByTestId("bot-run-prompt-input").fill("unsent text");
+    await composer(page).fill("unsent text");
     await server.stop();
     stopped = true;
     await expect.poll(() => refused.length, { timeout: 15_000 }).toBeGreaterThan(2);
     await expect(locked(page)).toHaveCount(0);
-    await expect(page.getByTestId("bot-run-prompt-input")).toHaveValue("unsent text");
-    await context.close();
+    await expect(composer(page)).toHaveValue("unsent text");
   } finally {
+    for (const context of contexts) await context.close();
     if (!stopped) await server.stop();
   }
 });
