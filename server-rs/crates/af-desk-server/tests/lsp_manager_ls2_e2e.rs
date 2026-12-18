@@ -23,7 +23,9 @@ use af_desk_server::lsp_manager::install::{
 use af_desk_server::lsp_manager::process::{
     EnforcementGrade, MemoryEnforcementPolicy, SystemRssSampler,
 };
-use af_desk_server::lsp_manager::routes::{LspRouteContext, try_handle_lsp};
+use af_desk_server::lsp_manager::routes::{
+    LspRouteContext, try_handle_lsp, try_handle_lsp_with_query,
+};
 use af_desk_server::lsp_manager::{BinarySpec, LspError, LspManager, LspManagerConfig};
 use af_desk_server::providers::{
     AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
@@ -1945,5 +1947,277 @@ async fn ls2_r2_broken_host_proxy_falls_back_to_managed_and_raii_drop_cleans_ins
         .expect("subsequent install succeeds after dropped future RAII cleanup");
     assert_eq!(retry_res.state, InstallLifecycleState::Installed);
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ls2_typescript_7_without_tsserver_reports_incompatible_while_ts6_projects_work() {
+    let root = std::env::temp_dir().join(format!("af-ls2-ts702-{}", Uuid::new_v4()));
+    let data = root.join("data");
+    let global_prefix = root.join("global-node");
+    let global_bin = global_prefix.join("bin");
+    let ts_lsp_pkg = global_prefix
+        .join("lib")
+        .join("node_modules")
+        .join("typescript-language-server");
+    let global_ts_pkg = global_prefix
+        .join("lib")
+        .join("node_modules")
+        .join("typescript");
+    fs::create_dir_all(&data).expect("mkdir data");
+    fs::create_dir_all(&global_bin).expect("mkdir global bin");
+    fs::create_dir_all(ts_lsp_pkg.join("lib")).expect("mkdir ts lsp lib");
+    fs::create_dir_all(global_ts_pkg.join("lib")).expect("mkdir global ts lib");
+
+    make_executable(&global_bin.join("node"), "#!/bin/sh\necho v24.14.1\n");
+    fs::write(
+        ts_lsp_pkg.join("package.json"),
+        r#"{"name":"typescript-language-server","version":"6.0.2"}"#,
+    )
+    .expect("write ts lsp package.json");
+    let cli_mjs = ts_lsp_pkg.join("lib").join("cli.mjs");
+    make_executable(&cli_mjs, "#!/bin/sh\necho 6.0.2\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&cli_mjs, global_bin.join("typescript-language-server"))
+        .expect("symlink ts lsp");
+    fs::write(
+        global_ts_pkg.join("package.json"),
+        r#"{"name":"typescript","version":"7.0.2"}"#,
+    )
+    .expect("write global ts 7.0.2 package.json");
+
+    let ws_ts7 = root.join("ws-ts7");
+    fs::create_dir_all(ws_ts7.join("node_modules/typescript/lib")).expect("mkdir ws7 ts");
+    fs::create_dir_all(ws_ts7.join("src")).expect("mkdir ws7 src");
+    fs::write(
+        ws_ts7.join("node_modules/typescript/package.json"),
+        r#"{"name":"typescript","version":"7.0.2"}"#,
+    )
+    .expect("write ws7 package.json");
+    fs::write(ws_ts7.join("src/index.ts"), "export const x: number = 1;\n").expect("write ws7 ts");
+
+    let ws_ts6 = root.join("ws-ts6");
+    fs::create_dir_all(ws_ts6.join("node_modules/typescript/lib")).expect("mkdir ws6 ts");
+    fs::create_dir_all(ws_ts6.join("src")).expect("mkdir ws6 src");
+    fs::write(
+        ws_ts6.join("node_modules/typescript/package.json"),
+        r#"{"name":"typescript","version":"6.0.3"}"#,
+    )
+    .expect("write ws6 package.json");
+    fs::write(
+        ws_ts6.join("node_modules/typescript/lib/tsserver.js"),
+        "module.exports = {};\n",
+    )
+    .expect("write ws6 tsserver.js");
+    fs::write(ws_ts6.join("src/index.ts"), "export const y: number = 2;\n").expect("write ws6 ts");
+
+    let path_override = OsString::from(global_bin.as_os_str());
+    let host_report = probe_server_host(&data, LspLanguage::TypeScript, Some(&path_override), None);
+    assert!(!host_report.installed);
+    assert_eq!(host_report.compatibility, CompatibilityState::Incompatible);
+    assert_eq!(
+        host_report.compatibility_reason.as_deref(),
+        Some("missing_tsserver:typescript_7.0.2")
+    );
+    assert_eq!(host_report.detected_version.as_deref(), Some("6.0.2"));
+    assert!(host_report.runtime_available);
+    assert!(
+        host_report
+            .manual_guide
+            .recommended_command
+            .contains("typescript@6.0.3")
+    );
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let cfg = LspManagerConfig {
+        path_override: Some(path_override.clone()),
+        ..Default::default()
+    };
+    let manager = LspManager::start_with_options(
+        data.clone(),
+        "host-ls2-ts702".into(),
+        cfg,
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        shutdown_rx,
+        None,
+    );
+
+    let ctx_empty = LspRouteContext {
+        manager: &manager,
+        host_mode: HostMode::Normal,
+        ingress_mode: &af_desk_server::auth::IngressMode::Local,
+        actor: "desktop_owner:local",
+        body: &[],
+        csp_host: None,
+        skip_csp: true,
+    };
+
+    let ws7_query = format!(
+        "worktreeRoot={}",
+        url::form_urlencoded::byte_serialize(ws_ts7.to_string_lossy().as_bytes())
+            .collect::<String>()
+    );
+    let ws6_query = format!(
+        "worktreeRoot={}",
+        url::form_urlencoded::byte_serialize(ws_ts6.to_string_lossy().as_bytes())
+            .collect::<String>()
+    );
+
+    let resp_ts7 = try_handle_lsp_with_query(
+        &Method::GET,
+        "/api/lsp/status",
+        Some(&ws7_query),
+        &ctx_empty,
+    )
+    .await
+    .expect("status ws7");
+    assert_eq!(resp_ts7.status(), StatusCode::OK);
+    let body_ts7: Value =
+        serde_json::from_slice(&resp_ts7.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ts_entry_7 = body_ts7["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["language"] == "type_script")
+        .unwrap();
+    assert_eq!(ts_entry_7["installed"], false);
+    assert_eq!(ts_entry_7["compatibility"], "incompatible");
+    assert_eq!(
+        ts_entry_7["compatibilityReason"],
+        "missing_tsserver:typescript_7.0.2"
+    );
+    assert!(
+        ts_entry_7["manualGuide"]["recommendedCommand"]
+            .as_str()
+            .unwrap()
+            .contains("typescript@6.0.3")
+    );
+
+    let rediscover_ts7 = try_handle_lsp_with_query(
+        &Method::POST,
+        "/api/lsp/rediscover",
+        Some(&ws7_query),
+        &ctx_empty,
+    )
+    .await
+    .expect("rediscover ws7");
+    assert_eq!(rediscover_ts7.status(), StatusCode::OK);
+    let rediscover_body_7: Value = serde_json::from_slice(
+        &rediscover_ts7
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let ts_rediscover_7 = rediscover_body_7["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["language"] == "type_script")
+        .unwrap();
+    assert_eq!(ts_rediscover_7["installed"], false);
+    assert_eq!(ts_rediscover_7["compatibility"], "incompatible");
+    assert_eq!(
+        ts_rediscover_7["compatibilityReason"],
+        "missing_tsserver:typescript_7.0.2"
+    );
+
+    let query_payload = serde_json::to_vec(&json!({
+        "language": "type_script",
+        "worktreeRoot": ws_ts7.display().to_string(),
+        "operation": "diagnostics",
+        "path": "src/index.ts",
+    }))
+    .unwrap();
+    let ctx_query = LspRouteContext {
+        manager: &manager,
+        host_mode: HostMode::Normal,
+        ingress_mode: &af_desk_server::auth::IngressMode::Local,
+        actor: "desktop_owner:local",
+        body: &query_payload,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let query_resp = try_handle_lsp_with_query(&Method::POST, "/api/lsp/query", None, &ctx_query)
+        .await
+        .expect("query ws7");
+    assert_eq!(query_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let query_body: Value =
+        serde_json::from_slice(&query_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(query_body["error"]["code"], "lsp_incompatible");
+    assert_eq!(query_body["error"]["fallback"], "Read/Grep/Glob");
+    let err_msg = query_body["error"]["message"].as_str().unwrap();
+    assert!(err_msg.contains("7.0.2"));
+    assert!(err_msg.contains("tsserver.js"));
+    assert!(err_msg.contains("typescript@6.0.3"));
+
+    let resp_ts6 = try_handle_lsp_with_query(
+        &Method::GET,
+        "/api/lsp/status",
+        Some(&ws6_query),
+        &ctx_empty,
+    )
+    .await
+    .expect("status ws6");
+    assert_eq!(resp_ts6.status(), StatusCode::OK);
+    let body_ts6: Value =
+        serde_json::from_slice(&resp_ts6.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let ts_entry_6 = body_ts6["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["language"] == "type_script")
+        .unwrap();
+    assert_eq!(ts_entry_6["installed"], true);
+    assert_eq!(ts_entry_6["compatibility"], "compatible");
+    assert!(ts_entry_6["compatibilityReason"].is_null());
+
+    let resolved_ts6 = manager
+        .installs()
+        .resolve_launch_binary_for_worktree(LspLanguage::TypeScript, &ws_ts6)
+        .expect("ts6 launch binary resolves");
+    assert!(resolved_ts6.is_some());
+
+    fs::write(
+        global_ts_pkg.join("package.json"),
+        r#"{"name":"typescript","version":"6.0.3"}"#,
+    )
+    .expect("upgrade global ts to 6.0.3");
+    fs::write(
+        global_ts_pkg.join("lib").join("tsserver.js"),
+        "module.exports = {};\n",
+    )
+    .expect("write global tsserver.js");
+    let rediscover_isolated = try_handle_lsp_with_query(
+        &Method::POST,
+        "/api/lsp/rediscover",
+        Some(&ws7_query),
+        &ctx_empty,
+    )
+    .await
+    .expect("rediscover after ts6 bundled install");
+    let rediscover_iso_body: Value = serde_json::from_slice(
+        &rediscover_isolated
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let ts_iso = rediscover_iso_body["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["language"] == "type_script")
+        .unwrap();
+    assert_eq!(ts_iso["installed"], true);
+    assert_eq!(ts_iso["compatibility"], "compatible");
+
+    manager.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

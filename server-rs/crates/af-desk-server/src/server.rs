@@ -65,7 +65,7 @@ use crate::http1::{
 use crate::lock::DeskServerLock;
 use crate::lsp_manager::{
     LspManager,
-    routes::{LspRouteContext, try_handle_lsp},
+    routes::{LspRouteContext, try_handle_lsp_with_query},
 };
 use crate::model_discovery::{ModelDiscoveryCache, ProvidersUpdatedNotifier};
 use crate::oncall_repro::{OncallReproContext, is_oncall_repro_disabled, try_handle_oncall_repro};
@@ -3844,9 +3844,10 @@ async fn dispatch_authenticated(
     }
 
     if !proxy_only
-        && let Some(resp) = try_handle_lsp(
+        && let Some(resp) = try_handle_lsp_with_query(
             &parts.method,
             &decoded_path,
+            parts.uri.query(),
             &LspRouteContext {
                 manager: &state.lsp_manager,
                 host_mode: state.host_state.current_mode(),

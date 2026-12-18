@@ -16,7 +16,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -709,6 +709,10 @@ impl LspManager {
     }
 
     pub async fn status(&self) -> LspManagerStatus {
+        self.status_for_worktree(None).await
+    }
+
+    pub async fn status_for_worktree(&self, worktree_root: Option<&Path>) -> LspManagerStatus {
         let kotlin_starting = self.has_in_flight_kotlin().await;
         let instances_list: Vec<Arc<ManagedInstance>> =
             self.instances.lock().await.values().cloned().collect();
@@ -814,7 +818,21 @@ impl LspManager {
                     .binary_overrides
                     .get(&lang)
                     .map(|spec| spec.binary.as_path());
-                let report = self.installs.discovery_report_for(lang, override_bin);
+                let report =
+                    self.installs
+                        .discovery_report_for_worktree(lang, override_bin, worktree_root);
+                let install_state = match self.installs.state_for(lang) {
+                    InstallLifecycleState::PendingApproval
+                    | InstallLifecycleState::Installing
+                    | InstallLifecycleState::Cancelled => self.installs.state_for(lang),
+                    InstallLifecycleState::Installed | InstallLifecycleState::NotInstalled => {
+                        if report.installed {
+                            InstallLifecycleState::Installed
+                        } else {
+                            InstallLifecycleState::NotInstalled
+                        }
+                    }
+                };
                 ServerDiscoverySnapshot {
                     language: lang,
                     server_name: lang.server_name().to_string(),
@@ -828,7 +846,7 @@ impl LspManager {
                     runtime_available: report.runtime_available,
                     direct_install_supported: report.direct_install_supported,
                     manual_guide: report.manual_guide,
-                    install_state: self.installs.state_for(lang),
+                    install_state,
                     last_install_error: self.installs.last_error_for(lang),
                 }
             })
@@ -872,9 +890,16 @@ impl LspManager {
     }
 
     pub async fn rediscover(&self) -> Result<LspManagerStatus, LspError> {
+        self.rediscover_for_worktree(None).await
+    }
+
+    pub async fn rediscover_for_worktree(
+        &self,
+        worktree_root: Option<&Path>,
+    ) -> Result<LspManagerStatus, LspError> {
         self.ensure_operational().await?;
         self.installs.rediscover_all().await;
-        Ok(self.status().await)
+        Ok(self.status_for_worktree(worktree_root).await)
     }
 
     pub(crate) async fn ensure_operational_for_route(&self) -> Result<(), LspError> {
@@ -1674,7 +1699,7 @@ impl LspManager {
         self.check_circuit_breaker_for_spawn(key, probe_start_trips)?;
         self.prepare_budget_for_new_instance(key.language).await?;
 
-        let (binary, args) = self.resolve_launch_command(key.language)?;
+        let (binary, args) = self.resolve_launch_command(key.language, root.path())?;
         flight.ensure_live()?;
         let (child, stdin, stdout) =
             LspChildProcess::spawn(&binary, &args, root, &self.data_dir, key.language.as_str())?;
@@ -1702,6 +1727,20 @@ impl LspManager {
             Ok(conn) => conn,
             Err(err) => {
                 child.force_reap().await;
+                if key.language == LspLanguage::TypeScript
+                    && (err
+                        .message
+                        .contains("Could not find a valid TypeScript installation")
+                        || err.message.contains("provides no tsserver.js"))
+                {
+                    let detected = match install::probe_workspace_typescript_tsserver(root.path()) {
+                        install::TsServerProbe::Missing {
+                            detected_ts_version,
+                        } => detected_ts_version,
+                        _ => None,
+                    };
+                    return Err(install::typescript_incompatible_error(detected.as_deref()));
+                }
                 return Err(err);
             }
         };
@@ -2072,11 +2111,15 @@ impl LspManager {
     fn resolve_launch_command(
         &self,
         language: LspLanguage,
+        worktree_root: &Path,
     ) -> Result<(PathBuf, Vec<String>), LspError> {
         if let Some(spec) = self.config.binary_overrides.get(&language) {
             return Ok((spec.binary.clone(), spec.args.clone()));
         }
-        if let Some(found) = self.installs.resolve_launch_binary(language) {
+        if let Some(found) = self
+            .installs
+            .resolve_launch_binary_for_worktree(language, worktree_root)?
+        {
             if found.origin == BinaryOrigin::ManagedToolDir {
                 verify_managed_binary_integrity(&found.path)?;
             }

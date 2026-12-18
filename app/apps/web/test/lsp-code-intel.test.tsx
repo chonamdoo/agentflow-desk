@@ -270,6 +270,9 @@ describe("lsp failure classification", () => {
       classifyLspFailure(503, { code: "lsp_not_installed", message: "", fallback: null }).kind,
     ).toBe("not_installed");
     expect(
+      classifyLspFailure(503, { code: "lsp_incompatible", message: "ts7", fallback: null }).kind,
+    ).toBe("not_installed");
+    expect(
       classifyLspFailure(503, { code: "capability_unavailable", message: "", fallback: null }).kind,
     ).toBe("disabled");
     expect(
@@ -893,5 +896,88 @@ describe("CodeIntelPanel", () => {
     fireEvent.click(await screen.findByRole("button", { name: "취소" }));
     expect(screen.getByText("요청을 취소했습니다.").getAttribute("role")).toBe("status");
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("queries worktree-scoped status for TypeScript and shows the TS 6 install guide when TS 7 lacks tsserver.js (#1885)", async () => {
+    const tsGuide = {
+      officialUrl:
+        "https://github.com/typescript-language-server/typescript-language-server#installing",
+      recommendedCommand:
+        'npm install --prefix "$HOME/.local/share/agentflow/typescript-lsp" --ignore-scripts --no-audit --no-fund typescript@6.0.3 typescript-language-server@6.0.2',
+      reason:
+        "TypeScript 7에는 tsserver.js가 없습니다. Node.js가 있는 환경에서 별도로 설치하고 Desk 서버의 PATH 맨 앞에 $HOME/.local/share/agentflow/typescript-lsp/node_modules/.bin을 추가한 뒤 서버를 다시 시작하세요.",
+      rediscoverEndpoint: "/api/lsp/rediscover",
+    };
+    stubFetch((url) => {
+      if (url.includes("/api/lsp/status") || url.includes("/api/lsp/rediscover")) {
+        return json(
+          status([
+            server({
+              language: "type_script",
+              serverName: "typescript-language-server",
+              installed: false,
+              compatibility: "incompatible",
+              compatibilityReason: "missing_tsserver:typescript_7.0.2",
+              detectedVersion: "6.0.2",
+              requiredRuntime: "node",
+              runtimeAvailable: true,
+              installState: "not_installed",
+              manualGuide: tsGuide,
+            }),
+          ]),
+        );
+      }
+      return json(readReply({ language: "type_script" }));
+    });
+    renderPanel({ path: "src/index.ts", worktreeRoot: "/tmp/ws-ts7" });
+    await openPanel();
+
+    const card = await screen.findByRole("group", {
+      name: "typescript-language-server 설치 안내",
+    });
+    expect(within(card).getByText("호환되지 않는 버전")).toBeTruthy();
+    expect(
+      within(card).getByText(/감지된 TypeScript 7\.0\.2에 tsserver\.js가 없습니다/),
+    ).toBeTruthy();
+    expect(within(card).getByText(/TypeScript 7에는 tsserver\.js가 없습니다/)).toBeTruthy();
+    expect(within(card).getByText(/typescript@6\.0\.3/)).toBeTruthy();
+    expect(
+      calls.some(
+        (c) =>
+          c.url.includes("/api/lsp/status?worktreeRoot=") &&
+          c.url.includes(encodeURIComponent("/tmp/ws-ts7")),
+      ),
+    ).toBe(true);
+    expect(screen.queryByRole("button", { name: "진단 실행" })).toBeNull();
+  });
+
+  it("keeps TypeScript 6.0.3 projects ready without showing the install card (#1885)", async () => {
+    stubFetch((url) => {
+      if (url.includes("/api/lsp/status")) {
+        return json(
+          status([
+            server({
+              language: "type_script",
+              serverName: "typescript-language-server",
+              installed: true,
+              compatibility: "compatible",
+              compatibilityReason: null,
+              detectedVersion: "6.0.2",
+              requiredRuntime: "node",
+              runtimeAvailable: true,
+              installState: "installed",
+            }),
+          ]),
+        );
+      }
+      return json(readReply({ language: "type_script" }));
+    });
+    renderPanel({ path: "src/index.ts", worktreeRoot: "/tmp/ws-ts6" });
+    await openPanel();
+
+    expect(await screen.findByRole("button", { name: "진단 실행" })).toBeTruthy();
+    expect(
+      screen.queryByRole("group", { name: "typescript-language-server 설치 안내" }),
+    ).toBeNull();
   });
 });

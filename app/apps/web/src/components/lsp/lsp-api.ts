@@ -43,7 +43,7 @@ export function classifyLspFailure(status: number, body: LspErrorBody): LspFailu
   if (DISABLED_CODES.has(body.code)) {
     return { kind: "disabled", code: body.code, fallback: body.fallback };
   }
-  if (body.code === "lsp_not_installed") {
+  if (body.code === "lsp_not_installed" || body.code === "lsp_incompatible") {
     return { kind: "not_installed", code: body.code, message: body.message };
   }
   if (body.code === UNCODED && status === 404) {
@@ -100,12 +100,20 @@ async function call<T>(
   return { kind: "ready", data: parsed.data };
 }
 
-export function fetchLspStatus(signal?: AbortSignal): Promise<LspResult<LspManagerStatus>> {
-  return call("/api/lsp/status", { method: "GET" }, LspManagerStatusSchema, signal);
+export function fetchLspStatus(
+  signal?: AbortSignal,
+  worktreeRoot?: string,
+): Promise<LspResult<LspManagerStatus>> {
+  const query = worktreeRoot ? `?worktreeRoot=${encodeURIComponent(worktreeRoot)}` : "";
+  return call(`/api/lsp/status${query}`, { method: "GET" }, LspManagerStatusSchema, signal);
 }
 
-export function rediscoverLsp(signal?: AbortSignal): Promise<LspResult<LspManagerStatus>> {
-  return call("/api/lsp/rediscover", { method: "POST" }, LspManagerStatusSchema, signal);
+export function rediscoverLsp(
+  signal?: AbortSignal,
+  worktreeRoot?: string,
+): Promise<LspResult<LspManagerStatus>> {
+  const query = worktreeRoot ? `?worktreeRoot=${encodeURIComponent(worktreeRoot)}` : "";
+  return call(`/api/lsp/rediscover${query}`, { method: "POST" }, LspManagerStatusSchema, signal);
 }
 
 export function queryLsp(

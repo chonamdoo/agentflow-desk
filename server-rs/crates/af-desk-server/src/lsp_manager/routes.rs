@@ -21,7 +21,7 @@ use super::proposal_card::{
     compile_lsp_install_proposal_card, server_approval_record_from_intent,
 };
 use super::swarm_advisory::{SwarmAdvisoryRequest, evaluate_swarm_advisory};
-use super::{LspError, LspManager, LspReadRequest};
+use super::{CanonicalWorktreeRoot, LspError, LspManager, LspReadRequest};
 use crate::auth::IngressMode;
 use crate::boot_hold::boot_hold_response;
 use crate::config::HostMode;
@@ -61,9 +61,31 @@ struct ShutdownInstanceBody {
     worktree_root: Option<String>,
 }
 
+fn extract_worktree_root_from_query(query: Option<&str>) -> Option<CanonicalWorktreeRoot> {
+    let raw = query?;
+    for (k, v) in url::form_urlencoded::parse(raw.as_bytes()) {
+        if k == "worktreeRoot" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return CanonicalWorktreeRoot::parse(trimmed).ok();
+            }
+        }
+    }
+    None
+}
+
 pub async fn try_handle_lsp(
     method: &Method,
     decoded_path: &str,
+    ctx: &LspRouteContext<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    try_handle_lsp_with_query(method, decoded_path, None, ctx).await
+}
+
+pub async fn try_handle_lsp_with_query(
+    method: &Method,
+    decoded_path: &str,
+    query: Option<&str>,
     ctx: &LspRouteContext<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let sub = if decoded_path == "/api/lsp" {
@@ -84,7 +106,11 @@ pub async fn try_handle_lsp(
 
     match (method, sub) {
         (&Method::GET, "status") => {
-            let snapshot = ctx.manager.status().await;
+            let worktree = extract_worktree_root_from_query(query);
+            let snapshot = ctx
+                .manager
+                .status_for_worktree(worktree.as_ref().map(CanonicalWorktreeRoot::path))
+                .await;
             Some(json_response_opts(
                 StatusCode::OK,
                 &snapshot,
@@ -96,7 +122,12 @@ pub async fn try_handle_lsp(
             if matches!(ctx.host_mode, HostMode::BootHold) {
                 return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
             }
-            match ctx.manager.rediscover().await {
+            let worktree = extract_worktree_root_from_query(query);
+            match ctx
+                .manager
+                .rediscover_for_worktree(worktree.as_ref().map(CanonicalWorktreeRoot::path))
+                .await
+            {
                 Ok(snapshot) => Some(json_response_opts(
                     StatusCode::OK,
                     &snapshot,

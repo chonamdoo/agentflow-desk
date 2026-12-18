@@ -252,9 +252,14 @@ export function CodeIntelPanel({
   const pendingRef = useRef<Pending | null>(null);
   const recheckRef = useRef<AbortController | null>(null);
 
+  const statusWorktreeRoot = language === "type_script" ? worktreeRoot : undefined;
+  const statusQueryKey = statusWorktreeRoot
+    ? ([...LSP_STATUS_KEY, statusWorktreeRoot] as const)
+    : LSP_STATUS_KEY;
+
   const statusQuery = useQuery({
-    queryKey: LSP_STATUS_KEY,
-    queryFn: ({ signal }) => fetchLspStatus(signal),
+    queryKey: statusQueryKey,
+    queryFn: ({ signal }) => fetchLspStatus(signal, statusWorktreeRoot),
     enabled: open && capability.state === "available" && language !== null,
     staleTime: 30_000,
     retry: false,
@@ -284,12 +289,12 @@ export function CodeIntelPanel({
     recheckRef.current = controller;
     setChecking(true);
     patchDoc({ failure: null });
-    const result = await rediscoverLsp(controller.signal);
+    const result = await rediscoverLsp(controller.signal, statusWorktreeRoot);
     if (recheckRef.current !== controller) return;
     recheckRef.current = null;
     setChecking(false);
     if (controller.signal.aborted || result.kind === "cancelled") return;
-    queryClient.setQueryData(LSP_STATUS_KEY, result);
+    queryClient.setQueryData(statusQueryKey, result);
   };
 
   const stopRecheck = () => {
