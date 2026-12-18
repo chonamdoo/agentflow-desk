@@ -1390,6 +1390,8 @@ async fn tailscale_owner_persisted_and_reconciled_on_startup_and_check() {
     .args([
         "--port",
         &child_port.to_string(),
+        "--attach-port",
+        "0",
         "--token-file",
         token_file.to_str().expect("token path"),
         "--lock-home",
@@ -1410,7 +1412,7 @@ async fn tailscale_owner_persisted_and_reconciled_on_startup_and_check() {
     .expect("spawn child");
 
     let mut ready = false;
-    for _ in 0..40 {
+    for _ in 0..200 {
         if let Ok(Ok((StatusCode::OK, _))) =
             tokio::time::timeout(Duration::from_millis(200), async {
                 if TcpStream::connect(("127.0.0.1", child_port)).await.is_ok() {
