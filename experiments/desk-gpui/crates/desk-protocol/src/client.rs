@@ -1249,15 +1249,12 @@ impl DeskClient {
         if status.is_success() {
             return Ok(serde_json::from_slice(&bytes)?);
         }
-        if status.as_u16() == 409 {
-            let body_text = String::from_utf8_lossy(&bytes);
-            if body_text.contains("host_boot_hold") {
-                return Err(DeskError::HttpStatus {
-                    status: 409,
-                    message: body_text.into_owned(),
-                });
-            }
-            return Ok(serde_json::from_slice(&bytes)?);
+        if status.as_u16() == 409
+            && let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && body.get("error").is_none()
+            && body["status"] == "conflict"
+        {
+            return Ok(serde_json::from_value(body)?);
         }
         Err(DeskError::HttpStatus {
             status: status.as_u16(),

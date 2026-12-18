@@ -97,6 +97,8 @@ fn start_isolated_desk_server(
         "--migrations-dir",
         migrations_dir.to_str().expect("migrations_dir utf8"),
     ])
+    .env("AFDESK_ISOLATED_BIN_DIR", bin_dir)
+    .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
     .env("AFDESK_TOKEN", token)
     .env("AFDESK_HOME", root)
     .env("AF_DESK_HOME", root)
@@ -299,6 +301,13 @@ fn verify_starter_issues_real_server_journey(
     let _temp_guard = TempDirGuard(root.clone());
 
     let token = "gpui-starter-issues-journey-token-0123456789abcdef";
+    let settings = json!({
+        "providers": {
+            "allowlist": [{"provider": "claude", "model": "allowed", "account": "default"}]
+        }
+    });
+    fs::write(data_dir.join("settings.json"), settings.to_string())
+        .map_err(|e| format!("write settings: {e}"))?;
     let (base_url, mut server) =
         start_isolated_desk_server(&root, &data_dir, &fake_home, &bin_dir, token);
 
@@ -891,6 +900,25 @@ fn verify_starter_issues_real_server_journey(
             StarterIssueNoticeKind::Offline
         );
     });
+
+    let rejected = rt.block_on(client.start_session(&desk_protocol::StartSessionRequest {
+        project_id: Some("proj-local".into()),
+        provider: Some("claude".into()),
+        model: Some("not-allowed".into()),
+        text: Some("#42".into()),
+        ..Default::default()
+    }));
+    match rejected {
+        Err(DeskError::HttpStatus {
+            status: 409,
+            message,
+        }) => {
+            let body: Value = serde_json::from_str(&message).map_err(|e| e.to_string())?;
+            assert_eq!(body["error"]["code"], "model_not_allowed");
+        }
+        Err(err) => return Err(format!("expected model rejection, got {err}")),
+        Ok(_) => return Err("disallowed model accepted".into()),
+    }
 
     let final_session_count: usize = run_sqlite(&db_path, "SELECT COUNT(*) FROM sessions;")?
         .parse()
