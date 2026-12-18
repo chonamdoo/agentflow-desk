@@ -28,6 +28,8 @@ import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import java.io.IOException
 import java.util.concurrent.AbstractExecutorService
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -57,12 +59,12 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BotGenUiRecoveryTest {
-    private class HeldExecutor : AbstractExecutorService() {
+    private class HeldExecutor(private val dispatcher: CoroutineDispatcher) : AbstractExecutorService() {
         var isHeld = false
         private val waiting = ArrayDeque<Runnable>()
 
         override fun execute(command: Runnable) {
-            if (isHeld) waiting += command else command.run()
+            if (isHeld) waiting += command else dispatcher.dispatch(EmptyCoroutineContext, command)
         }
 
         fun release() {
@@ -82,8 +84,10 @@ class BotGenUiRecoveryTest {
         var isOnline = true
         val posts = mutableListOf<String>()
         var reads = 0
+        var attempts = 0
 
         override fun intercept(chain: Interceptor.Chain): Response {
+            attempts += 1
             if (!isOnline) throw IOException("offline")
             val request = chain.request()
             val isPost = request.method == "POST"
@@ -125,7 +129,7 @@ class BotGenUiRecoveryTest {
     private val mainDispatcher = StandardTestDispatcher()
     private val desk = FakeDesk()
     private val host = OneHost()
-    private val executor = HeldExecutor()
+    private val executor = HeldExecutor(mainDispatcher)
     private val stream = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 16)
     private val genUi by lazy {
         val client = OkHttpClient.Builder().dispatcher(Dispatcher(executor)).addInterceptor(desk).build()
@@ -361,11 +365,15 @@ class BotGenUiRecoveryTest {
         assertEquals("이전", form("saved").title)
         assertTrue(isLocked("saved"))
         pass(60_000)
+        assertEquals(8, desk.attempts)
+        assertEquals("이전", form("saved").title)
+        assertTrue(isLocked("saved"))
         tap(form("saved"))
         assertEquals(emptyList<String>(), desk.posts)
 
         desk.isOnline = true
         pass(30_000)
+        assertEquals(1, desk.reads)
         assertEquals("최신", form("saved").title)
         assertFalse(isLocked("saved"))
         tap(form("saved"))
