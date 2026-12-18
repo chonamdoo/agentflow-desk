@@ -10,6 +10,7 @@ import { AlertTriangle, ArrowDown, ArrowLeft, Inbox } from "lucide-react";
 import type * as React from "react";
 import { useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
+import { listQueryFailed, QueryErrorAlert } from "@/components/common/query-error-alert";
 import {
   ApprovalReviewDetail,
   dedupeApprovalInboxItems,
@@ -436,13 +437,16 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const { t } = useI18n();
   const loaded = snapshot !== undefined;
   const sessions = snapshot?.sessions ?? [];
-  const { data: pendingToolApprovals = [] } = useQuery({
+  const approvalsQuery = useQuery({
     queryKey: pendingToolApprovalsKey(),
     queryFn: fetchPendingToolApprovals,
     enabled: !isMockMode,
     retry: false,
     refetchOnWindowFocus: true,
   });
+  const pendingToolApprovals = approvalsQuery.data ?? [];
+  const approvalsFailed = listQueryFailed(approvalsQuery);
+  const approvalsLoading = !isMockMode && approvalsQuery.isPending && !approvalsFailed;
   const sessionProjectById = new Map(sessions.map((s) => [s.id, s.projectId]));
   const items = dedupeApprovalInboxItems([
     ...(snapshot?.inbox ?? NO_ITEMS),
@@ -459,18 +463,23 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const groups = groupInbox(items, filter);
   const counts = inboxCounts(items, conflictList.length);
   const resolved = recentInboxItems(items, filter);
-  const countKnown = (f: InboxFilter) => loaded && !(conflictFilters.has(f) && conflicts.isPending);
+  const countKnown = (f: InboxFilter) =>
+    loaded &&
+    !(conflictFilters.has(f) && (conflicts.isPending || approvalsLoading || approvalsFailed));
   const conflictsShown = conflictFilters.has(filter);
   const showConflicts = conflictsShown && conflictList.length > 0;
+  const showApprovalsError = conflictsShown && approvalsFailed;
   const nothingListed = groups.length === 0 && !showConflicts;
   const body =
-    !loaded || (nothingListed && conflictsShown && conflicts.isPending)
+    !loaded || (nothingListed && conflictsShown && (conflicts.isPending || approvalsLoading))
       ? "loading"
       : !nothingListed
         ? "list"
         : conflictsShown && conflicts.isError
           ? "conflicts-error"
-          : "empty";
+          : showApprovalsError
+            ? "approvals-error"
+            : "empty";
 
   useEffect(() => {
     if (focusItemId) {
@@ -490,7 +499,9 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const empty = body === "empty" && !selectedItem && !drawerNav;
   const meta = countKnown("all")
     ? t("inbox.waitingMeta", { count: counts.all })
-    : t("inbox.loading");
+    : approvalsFailed
+      ? t("inbox.countUnavailable")
+      : t("inbox.loading");
 
   const focusRendered =
     focusItemId !== undefined &&
@@ -614,6 +625,17 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                   </span>
                 </div>
               )}
+              {showApprovalsError && (
+                <QueryErrorAlert
+                  testId="inbox-approvals-error"
+                  className="mb-5"
+                  title={t("inbox.approvalsError")}
+                  hint={t("inbox.approvalsErrorHint")}
+                  retryLabel={t("inbox.retryApprovals")}
+                  retrying={approvalsQuery.isFetching}
+                  onRetry={() => void approvalsQuery.refetch()}
+                />
+              )}
               {body === "list" && (
                 <p className="mb-5 text-2xs text-muted-foreground">
                   {t("inbox.ruleBefore")} {t("inbox.ruleMid")} {t("inbox.ruleAfter")}
@@ -640,7 +662,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                 >
                   {conflicts.error?.message}
                 </EmptyState>
-              ) : body === "empty" ? (
+              ) : body === "approvals-error" ? null : body === "empty" ? (
                 <InboxEmptyState filter={filter} sessions={sessions} />
               ) : (
                 <div className="space-y-9">
