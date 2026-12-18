@@ -40,6 +40,10 @@ const RETRYABLE = new Set<PersonalDraftOutcome>([
   "style_unavailable",
 ]);
 
+function accessLost(error: unknown) {
+  return error instanceof StyleSessionEnded || error instanceof StyleUnavailable;
+}
+
 export async function openPersonalDraftStyle(
   input: PersonalDraft,
   editor: PersonalDraftEditor,
@@ -51,13 +55,30 @@ export async function openPersonalDraftStyle(
     throw new Error("Draft was edited");
   let applied: PersonalDraftSnapshot | null = null;
   const session = await openPersonalContext(signal);
+  const stale = !unchanged(original);
   session.checkSession();
+  if (stale) throw new Error("Draft was edited");
 
   let phase: PersonalDraftPhase = "ready";
+  let revoked = false;
   const is = (value: PersonalDraftPhase) => phase === value;
   function move(next: PersonalDraftPhase) {
+    if (is("ended") || is(next)) return;
     phase = next;
+    if (next === "closed") {
+      original = null;
+      applied = null;
+    }
     editor.phaseChanged(next);
+  }
+  function close(): PersonalDraftOutcome {
+    move("closed");
+    return is("ended") ? "ended" : "discarded";
+  }
+  function interrupted(): PersonalDraftOutcome | null {
+    if (!checkAccess()) return "ended";
+    const current = unchanged(original);
+    return is("pending") && current ? null : close();
   }
   function unchanged(expected: PersonalDraftSnapshot | null) {
     const current = editor.read();
@@ -80,28 +101,42 @@ export async function openPersonalDraftStyle(
     release();
     phase = "ended";
   }
+  function erase() {
+    const current = editor.read();
+    if (current?.requestId === requestId && current.body) editor.clear();
+  }
   function end() {
     if (is("ended")) return;
     release();
-    if (editor.read()?.requestId === requestId) editor.clear();
-    move("ended");
+    revoked = true;
+    phase = "ended";
+    erase();
+    editor.phaseChanged("ended");
+  }
+  function write(body: string) {
+    if (is("ended")) return null;
+    const snapshot = editor.replace(body);
+    if (revoked) erase();
+    return is("ended") ? null : snapshot;
   }
   function checkAccess() {
+    if (is("ended")) return false;
     try {
       session.checkSession();
       return true;
     } catch {
-      end();
+      if (signal.aborted) dispose();
+      else end();
       return false;
     }
   }
   function restore() {
     const body = original?.body;
-    const restored = body !== undefined && unchanged(applied);
-    if (restored) editor.replace(body);
+    const restorable = body !== undefined && unchanged(applied);
     applied = null;
+    const restored = restorable && write(body) !== null;
     move("closed");
-    return restored;
+    return restored && !is("ended");
   }
   const unsubscribe = useConnectionStore.subscribe(checkAccess);
   window.addEventListener("offline", checkAccess);
@@ -112,42 +147,59 @@ export async function openPersonalDraftStyle(
       return phase;
     },
     async apply(): Promise<PersonalDraftOutcome> {
-      if (!is("ready") || !unchanged(original)) return "ignored";
+      const source = original;
+      if (!is("ready") || !source || !unchanged(source)) return "ignored";
+      if (!checkAccess()) return "ended";
       move("pending");
+      let stopped = interrupted();
+      if (stopped) return stopped;
+      let posting = false;
       try {
         await session.verify();
-        if (!is("pending")) return "discarded";
-        if (!unchanged(original)) {
-          move("closed");
-          return "discarded";
-        }
+        stopped = interrupted();
+        if (stopped) return stopped;
+        posting = true;
         const reply = PersonalStyledDraft.safeParse(
           await session.request(`drafts/${encodeURIComponent(requestId)}/apply-style`, "POST", {}),
         );
+        posting = false;
+        stopped = interrupted();
+        if (stopped) return stopped;
         await session.verify();
-        if (!is("pending")) return "discarded";
+        stopped = interrupted();
+        if (stopped) return stopped;
         if (
           !reply.success ||
           reply.data.requestId !== requestId ||
-          reply.data.styledDraft === draft ||
-          !unchanged(original)
-        ) {
-          move("closed");
-          return "discarded";
+          reply.data.styledDraft === source.body
+        )
+          return close();
+        const snapshot = write(reply.data.styledDraft);
+        if (!checkAccess()) return "ended";
+        if (!is("pending")) {
+          if (unchanged(snapshot)) write(source.body);
+          return close();
         }
-        applied = editor.replace(reply.data.styledDraft);
+        applied = snapshot;
         move("applied");
-        return "applied";
-      } catch (error) {
         if (is("ended")) return "ended";
-        if (error instanceof StyleSessionEnded || error instanceof StyleUnavailable) {
-          end();
-          return "ended";
+        return is("applied") ? "applied" : "discarded";
+      } catch (error) {
+        if (accessLost(error)) end();
+        stopped = interrupted();
+        if (stopped) return stopped;
+        if (posting) {
+          try {
+            await session.verify();
+          } catch (verifyError) {
+            if (accessLost(verifyError)) end();
+          }
+          stopped = interrupted();
+          if (stopped) return stopped;
         }
-        if (!is("pending")) return "discarded";
         const outcome = error instanceof StyleApplyRefused ? error.code : "unconfirmed";
         move(RETRYABLE.has(outcome) ? "ready" : "closed");
-        return outcome;
+        return is("ended") ? "ended" : outcome;
       }
     },
     undo() {
@@ -155,9 +207,10 @@ export async function openPersonalDraftStyle(
       return restore();
     },
     cancel() {
-      if (is("pending")) move("closed");
+      if (is("pending") && checkAccess()) move("closed");
     },
     examplesChanged() {
+      if (!checkAccess()) return;
       if (is("pending")) move("closed");
       else if (is("applied")) restore();
     },

@@ -47,6 +47,13 @@ export async function openPersonalContext(signal: AbortSignal) {
       throw new StyleSessionEnded("Session ended");
     }
   }
+  async function readJson(res: Response): Promise<unknown> {
+    try {
+      return await res.json();
+    } finally {
+      checkSession();
+    }
+  }
   async function request(path: string, method = "GET", body?: object) {
     checkSession();
     const res = await fetch(`${serverOrigin}/api/personal-assist/${path}`, {
@@ -71,15 +78,12 @@ export async function openPersonalContext(signal: AbortSignal) {
       )
         throw new StyleChangeRejected();
       if (path.startsWith("drafts/")) {
-        const refusal = PersonalDraftStyleError.safeParse(await res.json());
-        checkSession();
+        const refusal = PersonalDraftStyleError.safeParse(await readJson(res));
         if (refusal.success) throw new StyleApplyRefused(refusal.data.error.code);
       }
       throw new Error("Style unavailable");
     }
-    const data: unknown = await res.json();
-    checkSession();
-    return data;
+    return readJson(res);
   }
   async function identity() {
     const result = PersonalAssistContext.safeParse(await request("context"));

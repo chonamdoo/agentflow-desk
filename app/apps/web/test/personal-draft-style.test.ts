@@ -1,9 +1,11 @@
+import { PersonalDraft, PersonalStyledDraft } from "@codeden/contracts";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   openPersonalDraftStyle,
   type PersonalDraftPhase,
   type PersonalDraftSnapshot,
 } from "@/lib/api/personal-draft-style";
+import { openPersonalContext, StyleSessionEnded } from "@/lib/api/personal-reply-style";
 import { useConnectionStore } from "@/stores/connection";
 
 const context = { accountId: "mine", deviceId: "browser" };
@@ -33,7 +35,8 @@ async function setup(reply: () => Response | Promise<Response>) {
     return current;
   };
   const replace = vi.fn(edit);
-  const identity = vi.fn(() => Response.json(context));
+  const onPhase = vi.fn<(phase: PersonalDraftPhase) => void>();
+  const identity = vi.fn((): Response | Promise<Response> => Response.json(context));
   const fetch = vi
     .spyOn(globalThis, "fetch")
     .mockImplementation(async (url) =>
@@ -45,13 +48,17 @@ async function setup(reply: () => Response | Promise<Response>) {
       read: () => current,
       replace,
       clear: () => void edit(""),
-      phaseChanged: (phase) => void phases.push(phase),
+      phaseChanged: (phase) => {
+        phases.push(phase);
+        onPhase(phase);
+      },
     },
     view.signal,
   );
   return {
     style,
     edit,
+    onPhase,
     replace,
     identity,
     phases,
@@ -157,6 +164,7 @@ it.each([
 it.each([
   { requestId: "other", styledDraft },
   { requestId, styledDraft: "" },
+  { requestId, styledDraft: " \n\t " },
   { requestId, styledDraft: draft },
   { requestId, styledDraft, recipient: "someone" },
 ])("rejects an invalid success reply %o", async (value) => {
@@ -183,6 +191,123 @@ it("discards a reply when the server identity changed", async () => {
   expect(t.body()).toBe("");
 });
 
+it("rejects blank server text and preserves surrounding whitespace", () => {
+  expect(PersonalDraft.safeParse({ requestId, draft: " \n\t " }).success).toBe(false);
+  expect(PersonalStyledDraft.safeParse({ requestId, styledDraft: " \n\t " }).success).toBe(false);
+  const padded = `  ${draft}\n`;
+  expect(PersonalDraft.parse({ requestId, draft: padded }).draft).toBe(padded);
+  expect(PersonalStyledDraft.parse({ requestId, styledDraft: padded }).styledDraft).toBe(padded);
+});
+
+it.each([
+  ["another account", () => Response.json({ ...context, accountId: "other" })],
+  ["another device", () => Response.json({ ...context, deviceId: "other" })],
+  ["revoked access", () => refuse(403, "owner_required")],
+])("clears the draft when a failed request reveals %s", async (_, identity) => {
+  const t = await setup(() => refuse(409, "style_pending"));
+  t.identity.mockReturnValueOnce(Response.json(context)).mockReturnValueOnce(identity());
+  expect(await t.style.apply()).toBe("ended");
+  expect(t.body()).toBe("");
+  expect(t.phases).toEqual(["pending", "ended"]);
+  expect(await t.style.apply()).toBe("ignored");
+  expect(t.posts()).toHaveLength(1);
+  expect(t.identity).toHaveBeenCalledTimes(3);
+});
+
+it("stays locked until the account is checked again after a failure", async () => {
+  const t = await setup(() => refuse(409, "style_pending"));
+  const pending = Promise.withResolvers<Response>();
+  t.identity
+    .mockReturnValueOnce(Response.json(context))
+    .mockImplementationOnce(() => pending.promise);
+  const result = t.style.apply();
+  await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(3));
+  expect(t.style.phase).toBe("pending");
+  expect(await t.style.apply()).toBe("ignored");
+  pending.resolve(Response.json(context));
+  expect(await result).toBe("style_pending");
+  expect(t.style.phase).toBe("ready");
+  expect(t.posts()).toHaveLength(1);
+  expect(t.identity).toHaveBeenCalledTimes(3);
+});
+
+it("does not repeat a failed account check before or after the request", async () => {
+  const t = await setup(ok);
+  t.identity.mockImplementationOnce(() => Promise.reject(new TypeError("network")));
+  expect(await t.style.apply()).toBe("unconfirmed");
+  expect(t.identity).toHaveBeenCalledTimes(2);
+  expect(t.posts()).toHaveLength(0);
+  t.identity
+    .mockReturnValueOnce(Response.json(context))
+    .mockImplementationOnce(() => Promise.reject(new TypeError("network")));
+  expect(await t.style.apply()).toBe("unconfirmed");
+  expect(t.identity).toHaveBeenCalledTimes(4);
+  expect(t.posts()).toHaveLength(1);
+  expect(t.body()).toBe(draft);
+});
+
+it.each(["edited", draft])("closes after a late error when the draft became %s", async (body) => {
+  const pending = Promise.withResolvers<Response>();
+  const t = await setup(() => pending.promise);
+  const result = t.style.apply();
+  await vi.waitFor(() => expect(t.posts()).toHaveLength(1));
+  t.edit(body);
+  pending.resolve(refuse(409, "style_pending"));
+  expect(await result).toBe("discarded");
+  expect(t.body()).toBe(body);
+  expect(t.phases).toEqual(["pending", "closed"]);
+  expect(await t.style.apply()).toBe("ignored");
+  expect(t.posts()).toHaveLength(1);
+});
+
+it.each(["before", "after"])("stays ended when access is revoked %s applying", async (when) => {
+  const t = await setup(ok);
+  t.replace.mockImplementationOnce((body) => {
+    if (when === "before") t.style.accessRevoked();
+    const snapshot = t.edit(body);
+    if (when === "after") t.style.accessRevoked();
+    return snapshot;
+  });
+  expect(await t.style.apply()).toBe("ended");
+  expect(t.body()).toBe("");
+  expect(t.style.undo()).toBe(false);
+  expect(t.phases).toEqual(["pending", "ended"]);
+});
+
+it.each([
+  ["undo", "before"],
+  ["undo", "after"],
+  ["examplesChanged", "before"],
+  ["examplesChanged", "after"],
+] as const)("stays ended when %s is revoked %s writing", async (action, when) => {
+  const t = await setup(ok);
+  await t.style.apply();
+  t.replace.mockImplementationOnce((body) => {
+    if (when === "before") t.style.accessRevoked();
+    const snapshot = t.edit(body);
+    if (when === "after") t.style.accessRevoked();
+    return snapshot;
+  });
+  expect(t.style[action]()).toBe(action === "undo" ? false : undefined);
+  expect(t.body()).toBe("");
+  expect(t.style.undo()).toBe(false);
+  expect(t.phases).toEqual(["pending", "applied", "ended"]);
+});
+
+it.each(["cancel", "examplesChanged"] as const)(
+  "restores the original when %s runs while applying",
+  async (action) => {
+    const t = await setup(ok);
+    t.replace.mockImplementationOnce((body) => {
+      t.style[action]();
+      return t.edit(body);
+    });
+    expect(await t.style.apply()).toBe("discarded");
+    expect(t.body()).toBe(draft);
+    expect(t.phases).toEqual(["pending", "closed"]);
+  },
+);
+
 it("restores an untouched applied draft when the examples change", async () => {
   const t = await setup(ok);
   await t.style.apply();
@@ -191,6 +316,161 @@ it("restores an untouched applied draft when the examples change", async () => {
   expect(t.style.undo()).toBe(false);
   expect(await t.style.apply()).toBe("ignored");
 });
+
+it.each([
+  ["edited", { requestId, revision: 2, body: "edited" }],
+  ["edited back", { requestId, revision: 2, body: draft }],
+  ["switched", { requestId: "reply-2", revision: 1, body: draft }],
+  ["removed", null],
+])("refuses to open when the draft was %s during the account check", async (_, next) => {
+  const pending = Promise.withResolvers<Response>();
+  vi.spyOn(globalThis, "fetch").mockImplementation(() => pending.promise);
+  let current: PersonalDraftSnapshot | null = { requestId, revision: 1, body: draft };
+  const replace = vi.fn<(body: string) => PersonalDraftSnapshot>();
+  const clear = vi.fn();
+  const phaseChanged = vi.fn();
+  const opening = openPersonalDraftStyle(
+    { requestId, draft },
+    { read: () => current, replace, clear, phaseChanged },
+    view.signal,
+  );
+  current = next;
+  pending.resolve(Response.json(context));
+  await expect(opening).rejects.toThrow("Draft was edited");
+  expect(replace).not.toHaveBeenCalled();
+  expect(clear).not.toHaveBeenCalled();
+  expect(phaseChanged).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["cancel", "discarded"],
+  ["accessRevoked", "ended"],
+] as const)("sends no request after %s during the first check", async (action, outcome) => {
+  const t = await setup(ok);
+  const pending = Promise.withResolvers<Response>();
+  t.identity.mockImplementationOnce(() => pending.promise);
+  const result = t.style.apply();
+  await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(2));
+  t.style[action]();
+  pending.resolve(Response.json(context));
+  expect(await result).toBe(outcome);
+  expect(t.posts()).toHaveLength(0);
+  expect(t.identity).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ["cancelled", "success", "discarded"],
+  ["cancelled", "failure", "discarded"],
+  ["ended", "success", "ended"],
+  ["ended", "failure", "ended"],
+  ["cancelled then ended", "success", "ended"],
+  ["cancelled then ended", "failure", "ended"],
+])("skips the second check once %s before a late %s", async (event, reply, outcome) => {
+  const pending = Promise.withResolvers<Response>();
+  const t = await setup(() => pending.promise);
+  const result = t.style.apply();
+  await vi.waitFor(() => expect(t.posts()).toHaveLength(1));
+  if (event.startsWith("cancelled")) t.style.cancel();
+  if (event.endsWith("ended")) t.style.accessRevoked();
+  pending.resolve(reply === "success" ? ok() : refuse(409, "style_pending"));
+  expect(await result).toBe(outcome);
+  expect(t.identity).toHaveBeenCalledTimes(2);
+  expect(t.replace).not.toHaveBeenCalled();
+  expect(t.body()).toBe(outcome === "ended" ? "" : draft);
+});
+
+it.each([
+  ["cancel", "discarded"],
+  ["accessRevoked", "ended"],
+] as const)("honours %s during the last check", async (action, outcome) => {
+  const t = await setup(ok);
+  const pending = Promise.withResolvers<Response>();
+  t.identity
+    .mockReturnValueOnce(Response.json(context))
+    .mockImplementationOnce(() => pending.promise);
+  const result = t.style.apply();
+  await vi.waitFor(() => expect(t.identity).toHaveBeenCalledTimes(3));
+  t.style[action]();
+  pending.resolve(Response.json(context));
+  expect(await result).toBe(outcome);
+  expect(t.replace).not.toHaveBeenCalled();
+});
+
+it.each([200, 502])("checks the session after an unreadable %i reply", async (status) => {
+  const broken = new Response("<html>", { status });
+  vi.spyOn(broken, "json").mockImplementation(async () => {
+    useConnectionStore.getState().setAccountScope("other");
+    throw new SyntaxError("invalid JSON");
+  });
+  vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(context))
+    .mockResolvedValueOnce(broken);
+  const session = await openPersonalContext(view.signal);
+  const reply = session.request("drafts/reply-1/apply-style", "POST", {});
+  await expect(reply).rejects.toBeInstanceOf(StyleSessionEnded);
+});
+
+it.each([
+  ["cancel", "discarded"],
+  ["examplesChanged", "discarded"],
+  ["accessRevoked", "ended"],
+] as const)("sends nothing when %s runs as the request starts", async (action, outcome) => {
+  const t = await setup(ok);
+  t.onPhase.mockImplementationOnce(() => t.style[action]());
+  expect(await t.style.apply()).toBe(outcome);
+  expect(t.identity).toHaveBeenCalledTimes(1);
+  expect(t.posts()).toHaveLength(0);
+});
+
+it.each([
+  ["undo", "discarded", draft],
+  ["examplesChanged", "discarded", draft],
+  ["accessRevoked", "ended", ""],
+] as const)("reports the final state when %s runs on applied", async (action, outcome, body) => {
+  const t = await setup(ok);
+  t.onPhase.mockImplementation((phase) => {
+    if (phase === "applied") t.style[action]();
+  });
+  expect(await t.style.apply()).toBe(outcome);
+  expect(t.body()).toBe(body);
+  expect(t.style.undo()).toBe(false);
+});
+
+it("reports ended when access is revoked as the original is restored", async () => {
+  const t = await setup(ok);
+  await t.style.apply();
+  t.onPhase.mockImplementation((phase) => {
+    if (phase === "closed") t.style.accessRevoked();
+  });
+  expect(t.style.undo()).toBe(false);
+  expect(t.body()).toBe("");
+  expect(t.phases).toEqual(["pending", "applied", "closed", "ended"]);
+});
+
+it.each([
+  ["ready", "style_pending"],
+  ["closed", "style_failed"],
+])("reports ended when access is revoked as a failure becomes %s", async (next, code) => {
+  const t = await setup(() => refuse(409, code));
+  t.onPhase.mockImplementation((phase) => {
+    if (phase === next) t.style.accessRevoked();
+  });
+  expect(await t.style.apply()).toBe("ended");
+  expect(t.body()).toBe("");
+});
+
+it.each(["undo", "examplesChanged"] as const)(
+  "checks access before %s restores the original",
+  async (action) => {
+    const t = await setup(ok);
+    await t.style.apply();
+    vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    t.style[action]();
+    expect(t.replace).toHaveBeenCalledTimes(1);
+    expect(t.body()).toBe("");
+    expect(t.phases).toEqual(["pending", "applied", "ended"]);
+  },
+);
 
 it("clears applied text and the undo copy on an account change", async () => {
   const t = await setup(ok);

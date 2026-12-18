@@ -45,14 +45,15 @@ export const PersonalStyleRevoked = z.strictObject({
   revoked: z.literal(true),
   deletedCount: z.int().nonnegative(),
 });
+const draftBody = z.string().refine((value) => value.trim().length > 0);
 export const PersonalDraft = z.strictObject({
   requestId: id.refine((value) => value !== "." && value !== ".."),
-  draft: z.string().min(1),
+  draft: draftBody,
 });
 export type PersonalDraft = z.infer<typeof PersonalDraft>;
 export const PersonalStyledDraft = z.strictObject({
   requestId: PersonalDraft.shape.requestId,
-  styledDraft: z.string().min(1),
+  styledDraft: draftBody,
 });
 export const PersonalDraftStyleErrorCode = z.enum([
   "invalid_request",
