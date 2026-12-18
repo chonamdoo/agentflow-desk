@@ -44,6 +44,7 @@ import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.FormSubmitState
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
@@ -408,6 +409,133 @@ class GenUiGetHydration1262Test {
         val afterSse = vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>().single()
         assertTrue(afterSse.isSubmitted)
         assertEquals("apr-77", afterSse.approvalId)
+    }
+
+    @Test
+    fun streamResetNeverReopensAClosedCardFromTheCachedCopy() = runTest {
+        val raw = """{"blockId":"blk-1","botId":"bot-a","kind":"form","title":"배포","status":"open","fields":[{"id":"t","label":"T","value":"prod"}]}"""
+        val postCount = AtomicInteger(0)
+        val sseFlow = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 8)
+        val genUiRepo = object : GenUiRepository {
+            override suspend fun loadBlocks(botId: String): Result<List<JsonObject>> = Result.success(listOf(parseObj(raw)))
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> {
+                postCount.incrementAndGet()
+                return Result.failure(AssertionError("submit must not be called"))
+            }
+        }
+        val streamRepo = object : BotStreamRepository {
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
+        }
+        val chatRepo = object : BotChatRepository {
+            override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
+                Result.success(BotChatSendResult())
+        }
+        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        vm.attach(sampleBot("bot-a"))
+        advanceUntilIdle()
+        fun allowed() = vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>()
+        assertTrue(allowed().single().isOpen)
+
+        fun snapshot(extra: String, replace: Boolean, timestamp: Long) = AgUiEvent.ActivitySnapshot(
+            messageId = "genui:blk-1",
+            activityType = GenUiActivityMapper.ACTIVITY_TYPE,
+            content = parseObj(raw.dropLast(1) + extra + "}"),
+            replace = replace,
+            timestamp = timestamp,
+            botId = "bot-a",
+        )
+        val events = listOf(
+            snapshot(",\"messages\":[]", replace = true, timestamp = 100L),
+            AgUiEvent.StateSnapshot(JsonObject(emptyMap()), 101L),
+            snapshot("", replace = false, timestamp = 102L),
+        )
+        for (event in events) {
+            sseFlow.emit(AgUiStreamSignal.EventReceived(event))
+            advanceUntilIdle()
+            assertTrue("$event", allowed().isEmpty())
+            assertEquals("$event", 1, vm.state.value.genUiBlocks.size)
+        }
+        assertEquals(0, postCount.get())
+
+        vm.refreshHistory("bot-a")
+        advanceUntilIdle()
+        assertTrue(allowed().single().isOpen)
+    }
+
+    @Test
+    fun aSentFormIsNeverSentAgainFromAnotherMessageOrAfterAReset() = runTest {
+        fun raw(blockId: String) =
+            """{"blockId":"$blockId","botId":"bot-a","kind":"form","title":"배포","status":"open","fields":[{"id":"t","label":"T","value":"prod"}]}"""
+        val posted = mutableListOf<String>()
+        val submitGate = CompletableDeferred<Unit>()
+        val sseFlow = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 8)
+        val genUiRepo = object : GenUiRepository {
+            override suspend fun loadBlocks(botId: String): Result<List<JsonObject>> = Result.success(listOf(parseObj(raw("blk-1"))))
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> {
+                posted += blockId
+                submitGate.await()
+                return Result.success(GenUiSubmission(blockId, "apr-$blockId", "apr:apr-$blockId", "write_external"))
+            }
+        }
+        val streamRepo = object : BotStreamRepository {
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
+        }
+        val chatRepo = object : BotChatRepository {
+            override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
+                Result.success(BotChatSendResult())
+        }
+        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        vm.attach(sampleBot("bot-a"))
+        advanceUntilIdle()
+
+        fun shown(blockId: String) =
+            vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>().single { it.blockId == blockId }
+        fun snapshot(messageId: String, blockId: String, timestamp: Long) = AgUiEvent.ActivitySnapshot(
+            messageId = messageId,
+            activityType = GenUiActivityMapper.ACTIVITY_TYPE,
+            content = parseObj(raw(blockId)),
+            replace = true,
+            timestamp = timestamp,
+            botId = "bot-a",
+        )
+        suspend fun receive(event: AgUiEvent) {
+            sseFlow.emit(AgUiStreamSignal.EventReceived(event))
+            advanceUntilIdle()
+        }
+
+        receive(snapshot("genui:msg-1", "blk-1", 100L))
+        vm.submitForm("bot-a", shown("blk-1"), mapOf("t" to "v"))
+        advanceUntilIdle()
+        assertEquals(listOf("blk-1"), posted)
+
+        receive(snapshot("genui:msg-2", "blk-1", 101L))
+        assertEquals(FormSubmitState.Submitting, vm.formStates.value[shown("blk-1").id])
+        vm.submitForm("bot-a", shown("blk-1"), mapOf("t" to "v"))
+        advanceUntilIdle()
+        assertEquals(listOf("blk-1"), posted)
+
+        submitGate.complete(Unit)
+        advanceUntilIdle()
+        val replays = listOf(
+            AgUiEvent.StateSnapshot(JsonObject(emptyMap()), 102L),
+            snapshot("genui:msg-3", "blk-1", 103L),
+        )
+        for (event in replays) {
+            receive(event)
+            assertEquals("$event", FormSubmitState.Accepted("apr-blk-1"), vm.formStates.value[shown("blk-1").id])
+            vm.submitForm("bot-a", shown("blk-1"), mapOf("t" to "v"))
+            advanceUntilIdle()
+            assertEquals("$event", listOf("blk-1"), posted)
+        }
+
+        receive(AgUiEvent.StateSnapshot(JsonObject(emptyMap()), 104L))
+        receive(snapshot("genui:msg-1", "blk-2", 105L))
+        assertEquals(null, vm.formStates.value[shown("blk-2").id])
+        vm.submitForm("bot-a", shown("blk-2"), mapOf("t" to "v"))
+        advanceUntilIdle()
+        assertEquals(listOf("blk-1", "blk-2"), posted)
     }
 
     @Test

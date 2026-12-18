@@ -1,5 +1,6 @@
 package com.agentflow.mobile.core.agui
 
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
@@ -185,6 +186,7 @@ sealed interface AgUiEvent {
         val content: JsonObject,
         val replace: Boolean = true,
         override val timestamp: Long,
+        val botId: String? = null,
     ) : AgUiEvent
 
     @Immutable
@@ -192,6 +194,16 @@ sealed interface AgUiEvent {
         val messageId: String,
         val activityType: String,
         val patch: List<JsonPatchOp>,
+        override val timestamp: Long,
+        val botId: String? = null,
+    ) : AgUiEvent
+
+    @Immutable
+    data class GenUiRejected(
+        val messageId: String,
+        val activityType: String,
+        val owner: A2UiRawJson.GenUiOwner,
+        val isTrustedSnapshot: Boolean,
         override val timestamp: Long,
     ) : AgUiEvent
 

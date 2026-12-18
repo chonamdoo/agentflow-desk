@@ -256,7 +256,7 @@ public final class AgentFlowAPIClient: Sendable {
         return try decode(Response.self, from: data)
     }
 
-    private func decode<Response: Decodable>(_ type: Response.Type, from data: Data) throws -> Response {
+    func decode<Response: Decodable>(_ type: Response.Type, from data: Data) throws -> Response {
         do {
             return try decoder.decode(Response.self, from: data)
         } catch {

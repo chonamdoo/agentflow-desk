@@ -1132,7 +1132,7 @@ public struct BotLiveRunView: View {
                     )
                 }
 
-                ForEach(state.activities) { activity in
+                ForEach(state.activities, id: \.exactId) { activity in
                     if let block = GenUiActivityMapper.block(from: activity, agentName: botName) {
                         let approvalId = acceptedSubmissions[block.id]
                         let isChecklist = block.rawKind == GenUiAllowedKind.toggleGroup.rawValue

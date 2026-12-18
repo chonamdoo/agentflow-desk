@@ -159,7 +159,7 @@ class AgUiSseClient(
                             source = body.source(),
                             onEventId = { eventId -> lastEventId = eventId },
                             onEventPayload = { payload ->
-                                runCatching { AgUiEventParser.parse(payload) }
+                                runCatching { AgUiEventParser.parse(payload, streamBotId = botId) }
                                     .onSuccess { event ->
                                         receivedEventCount += 1
                                         send(AgUiStreamSignal.EventReceived(event))
