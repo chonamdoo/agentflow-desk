@@ -6,7 +6,8 @@ use serde_json::{Map, Value, json};
 
 use af_protocol::a2ui_express::{
     A2UI_WIRE_VERSION, A2UiCompileOptions, A2UiCompiledSurface, A2UiReplayMode, ExtractedA2UiBlock,
-    compile_a2ui_express, extract_a2ui_document_blocks, validate_wire_messages,
+    compile_a2ui_express, extract_a2ui_document_blocks, validate_stored_record,
+    validate_wire_messages,
 };
 use af_redact::strip_untrusted_control_and_bidi_chars;
 
@@ -343,29 +344,140 @@ fn hoist_root_kind(block: &mut Value, kind: DecisionKind) {
     root.insert("kind".to_string(), Value::String(name.to_string()));
 }
 
-const MODEL_SUPPLIED_SURFACE_KEYS: [&str; 3] = ["a2ui", "components", "messages"];
+const MODEL_SUPPLIED_SURFACE_KEYS: [&str; 12] = [
+    "a2ui",
+    "components",
+    "messages",
+    "createSurface",
+    "beginRendering",
+    "updateComponents",
+    "surfaceUpdate",
+    "updateDataModel",
+    "dataModelUpdate",
+    "deleteSurface",
+    "callRendererFunction",
+    "agentFunctionResponse",
+];
+const COMPONENT_WIRE_KEYS: [&str; 4] = [
+    "createSurface",
+    "beginRendering",
+    "updateComponents",
+    "surfaceUpdate",
+];
+const FORM_CHILD_CONTAINER_KEYS: [&str; 2] = ["content", "payload"];
 
-fn strip_model_surface_keys(block: &mut Value, kind: DecisionKind) {
-    let Some(root) = block.as_object_mut() else {
-        return;
-    };
-    match kind {
-        DecisionKind::ChoiceList => {
-            for key in MODEL_SUPPLIED_SURFACE_KEYS {
-                root.remove(key);
-            }
-        }
-        DecisionKind::Form => {
-            if root.get("a2ui").is_some_and(|v| !v.is_object()) {
-                root.remove("a2ui");
-            }
-            for key in ["components", "messages"] {
-                if root.get(key).is_some_and(|v| !v.is_array()) {
-                    root.remove(key);
-                }
-            }
+fn strip_model_surface_keys(block: &mut Value) {
+    if let Some(root) = block.as_object_mut() {
+        for key in MODEL_SUPPLIED_SURFACE_KEYS {
+            root.remove(key);
         }
     }
+}
+
+fn has_other_surface_form(map: &Map<String, Value>, allowed: Option<&str>) -> bool {
+    map.iter().any(|(key, value)| {
+        let key = key.as_str();
+        (allowed != Some(key) && MODEL_SUPPLIED_SURFACE_KEYS.contains(&key))
+            || (FORM_CHILD_CONTAINER_KEYS.contains(&key)
+                && value
+                    .as_object()
+                    .is_some_and(|child| has_other_surface_form(child, None)))
+    })
+}
+
+fn operation_body_hides_surface(message: &Value) -> bool {
+    MODEL_SUPPLIED_SURFACE_KEYS.into_iter().any(|op| {
+        let allowed = COMPONENT_WIRE_KEYS.contains(&op).then_some("components");
+        message
+            .get(op)
+            .and_then(Value::as_object)
+            .is_some_and(|body| has_other_surface_form(body, allowed))
+    })
+}
+
+fn is_valid_model_surface(record: &Value) -> bool {
+    let Some(map) = record.as_object() else {
+        return false;
+    };
+    let Some(form) = MODEL_SUPPLIED_SURFACE_KEYS
+        .into_iter()
+        .find(|key| map.contains_key(*key))
+    else {
+        return false;
+    };
+    if form == "a2ui"
+        || has_other_surface_form(map, Some(form))
+        || has_unredacted_secret_object_key(record)
+    {
+        return false;
+    }
+    let live_messages = match form {
+        "messages" => {
+            let Some(messages) = map.get(form).and_then(Value::as_array) else {
+                return false;
+            };
+            messages.clone()
+        }
+        "components" => vec![json!({ "version": A2UI_WIRE_VERSION, "createSurface": record })],
+        _ => vec![record.clone()],
+    };
+    let options = A2UiCompileOptions::for_untrusted_model("session-form");
+    validate_stored_record(record, &options).is_ok()
+        && validate_wire_messages(&live_messages, &options, A2UiReplayMode::Live).is_ok()
+        && !live_messages.iter().any(operation_body_hides_surface)
+}
+
+fn is_valid_form_surface_key(container: &Map<String, Value>, key: &str) -> bool {
+    if key == "a2ui" {
+        return container.get(key).is_some_and(is_valid_model_surface);
+    }
+    let record: Map<String, Value> = container
+        .iter()
+        .filter(|(name, value)| {
+            let name = name.as_str();
+            let separately_judged = FORM_CHILD_CONTAINER_KEYS.contains(&name) && value.is_object();
+            name == key || (!separately_judged && !MODEL_SUPPLIED_SURFACE_KEYS.contains(&name))
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    is_valid_model_surface(&Value::Object(record))
+}
+
+fn visit_form_containers(value: &mut Value, visit: &mut dyn FnMut(&mut Map<String, Value>)) {
+    let Some(container) = value.as_object_mut() else {
+        return;
+    };
+    for key in FORM_CHILD_CONTAINER_KEYS {
+        if let Some(child) = container.get_mut(key) {
+            visit_form_containers(child, visit);
+        }
+    }
+    visit(container);
+}
+
+fn strip_invalid_form_surfaces(block: &mut Value) {
+    let mut surviving = 0usize;
+    visit_form_containers(block, &mut |container| {
+        let (valid, rejected): (Vec<&str>, Vec<&str>) = MODEL_SUPPLIED_SURFACE_KEYS
+            .into_iter()
+            .filter(|key| container.contains_key(*key))
+            .partition(|key| is_valid_form_surface_key(container, key));
+        surviving += valid.len();
+        for key in rejected {
+            container.remove(key);
+        }
+    });
+    if surviving > 1 {
+        strip_all_form_surfaces(block);
+    }
+}
+
+fn strip_all_form_surfaces(block: &mut Value) {
+    visit_form_containers(block, &mut |container| {
+        for key in MODEL_SUPPLIED_SURFACE_KEYS {
+            container.remove(key);
+        }
+    });
 }
 
 fn canonical_option_id(raw: &str) -> String {
@@ -587,15 +699,18 @@ pub fn build_session_genui_blocks(
         let Some(kind) = decision_kind(&block) else {
             continue;
         };
-        strip_model_surface_keys(&mut block, kind);
         hoist_root_kind(&mut block, kind);
         if kind == DecisionKind::ChoiceList {
+            strip_model_surface_keys(&mut block);
             strip_option_name_controls(&mut block);
             canonicalize_choice_option_ids(&mut block);
         }
         let normalization = normalize_genui_block_agent_input(&mut block, &redact_clean_text);
         let grounding = grounder.ground_genui_block(&mut block);
         redact_block_strings(&mut block);
+        if kind == DecisionKind::Form {
+            strip_invalid_form_surfaces(&mut block);
+        }
         let mut entry = Map::new();
         entry.insert("fenceIndex".to_string(), json!(fence.index));
         if kind == DecisionKind::ChoiceList
@@ -685,7 +800,6 @@ pub async fn build_session_genui_blocks_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use af_protocol::a2ui_express::validate_stored_record;
     use std::fs;
     use std::path::Path;
 
@@ -1130,13 +1244,470 @@ mod tests {
         assert_eq!(blocks[0]["block"]["options"][0]["title"], "a");
     }
 
+    fn form_components(action: &str) -> Value {
+        json!([
+            { "id": "root", "component": "Column", "children": ["memo", "next"] },
+            { "id": "memo", "component": "TextField", "label": "메모", "value": { "@path": "/memo" } },
+            { "id": "next", "component": "Button", "label": "다음", "action": { "event": { "name": action } } }
+        ])
+    }
+
+    fn form_surface(components: &Value) -> Value {
+        json!({
+            "surfaceId": "form-1",
+            "catalogId": A2UI_CATALOG_ID,
+            "root": "root",
+            "components": components,
+            "dataModel": { "memo": "" }
+        })
+    }
+
+    fn form_with(key: &str, surface: &Value) -> Value {
+        let mut block = json!({
+            "kind": "form",
+            "title": "입력",
+            "fields": [{ "id": "memo", "label": "메모" }]
+        });
+        block[key] = surface.clone();
+        block
+    }
+
+    fn build_one(block: &Value) -> Value {
+        let blocks = build(&format!("```a2ui\n{block}\n```"));
+        assert_eq!(blocks.len(), 1, "{block}");
+        blocks[0]["block"].clone()
+    }
+
+    fn surface_variants(components: &Value) -> Vec<(&'static str, Value)> {
+        let surface = form_surface(components);
+        let bundled = json!({ "version": "1.0", "createSurface": surface });
+        let split = json!([
+            { "version": "0.9.1", "createSurface": { "surfaceId": "form-1", "catalogId": A2UI_CATALOG_ID } },
+            { "version": "0.9.1", "updateComponents": { "surfaceId": "form-1", "components": components } },
+            { "version": "0.9.1", "updateDataModel": { "surfaceId": "form-1", "path": "/memo", "value": "" } }
+        ]);
+        vec![
+            ("a2ui", surface),
+            ("a2ui", bundled.clone()),
+            ("a2ui", json!({ "messages": [bundled.clone()] })),
+            ("components", components.clone()),
+            ("messages", json!([bundled])),
+            ("messages", split),
+        ]
+    }
+
     #[test]
-    fn form_blocks_keep_model_supplied_components() {
-        let text = "```a2ui\n{\"kind\":\"form\",\"title\":\"f\",\"components\":[{\"id\":\"x\"}],\"messages\":[1],\"fields\":[]}\n```";
-        let blocks = build(text);
-        let block = blocks[0]["block"].as_object().expect("block");
-        assert!(block.contains_key("components"));
-        assert!(block.contains_key("messages"));
+    fn form_blocks_preserve_valid_model_surfaces_unchanged() {
+        for (key, surface) in surface_variants(&form_components("form.next")) {
+            let block = form_with(key, &surface);
+            assert_eq!(build_one(&block), block, "{key}");
+            let nested = json!({ "kind": "form", "title": "입력", "content": { key: surface } });
+            assert_eq!(build_one(&nested), nested, "nested {key}");
+        }
+    }
+
+    #[test]
+    fn form_blocks_drop_invalid_model_surfaces_and_keep_flat_fields() {
+        let node = |component: &str| json!([{ "id": "root", "component": component }]);
+        let cases = [
+            ("unknown component", node("CustomWidget")),
+            ("rejected component", node("Modal")),
+            ("authority component", node("approval_button")),
+            ("missing component", json!([{ "id": "root" }])),
+            ("missing root", json!([{ "id": "x", "component": "Text" }])),
+            ("empty", json!([])),
+            (
+                "dangling child",
+                json!([{ "id": "root", "component": "Card", "child": "ghost" }]),
+            ),
+            ("privileged action", form_components("approval.grant")),
+            ("invalid action", form_components("not an action")),
+            (
+                "malformed action",
+                json!([{ "id": "root", "component": "Button", "label": "다음", "action": { "open": "x" } }]),
+            ),
+            (
+                "approval copy",
+                json!([{ "id": "root", "component": "Button", "label": "승인", "action": { "event": { "name": "form.next" } } }]),
+            ),
+            (
+                "secret field",
+                json!([{ "id": "root", "component": "TextField", "label": "비밀번호" }]),
+            ),
+            (
+                "unregistered function",
+                json!([{ "id": "root", "component": "Text", "text": { "@call": "fetch", "args": {} } }]),
+            ),
+        ];
+        for (label, components) in &cases {
+            for (key, surface) in surface_variants(components) {
+                let block = build_one(&form_with(key, &surface));
+                assert!(block.get(key).is_none(), "{label} via {key}");
+                assert_eq!(block["title"], "입력", "{label} via {key}");
+                assert_eq!(block["fields"][0]["id"], "memo", "{label} via {key}");
+                let nested =
+                    json!({ "kind": "form", "title": "입력", "payload": { key: surface } });
+                assert!(
+                    build_one(&nested)["payload"].get(key).is_none(),
+                    "{label} via nested {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn form_surface_keys_are_judged_independently_and_reject_ambiguity() {
+        let components = form_components("form.next");
+        let surface = form_surface(&components);
+        let mut mixed = form_with("a2ui", &surface);
+        mixed["components"] = json!([{ "id": "root", "component": "Tabs" }]);
+        mixed["messages"] = json!([1]);
+        let stored = build_one(&mixed);
+        assert_eq!(stored["a2ui"], surface);
+        assert!(stored.get("components").is_none());
+        assert!(stored.get("messages").is_none());
+
+        let bundled = json!({ "version": "1.0", "createSurface": surface });
+        let mut both = surface.clone();
+        both["messages"] = json!([bundled]);
+        let mut trusted = surface.clone();
+        trusted["surfaceTrust"] = json!("host_trusted");
+        for invalid in [
+            both,
+            trusted,
+            json!({ "a2ui": surface }),
+            json!({ "kind": "form", "fields": [] }),
+            json!({ "version": "9.9", "createSurface": surface }),
+            json!({ "version": "1.0", "replaceSurface": surface }),
+        ] {
+            let stored = build_one(&form_with("a2ui", &invalid));
+            assert!(stored.get("a2ui").is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn form_blocks_reject_every_surface_when_multiple_valid_surfaces_compete() {
+        let components = form_components("form.next");
+        let surface = form_surface(&components);
+        let messages = json!([{ "version": "1.0", "createSurface": surface }]);
+        let surfaces = [
+            ("a2ui", surface),
+            ("components", components),
+            ("messages", messages),
+        ];
+        let paths: [&[&str]; 4] = [&[], &["content"], &["payload"], &["content", "payload"]];
+        let base = json!({
+            "kind": "form",
+            "title": "입력",
+            "fields": [{ "id": "memo", "label": "메모" }],
+            "content": { "note": "c", "payload": { "note": "cp" } },
+            "payload": { "note": "p" }
+        });
+        let slots: Vec<(&[&str], &str, &Value)> = paths
+            .into_iter()
+            .flat_map(|path| surfaces.iter().map(move |(key, value)| (path, *key, value)))
+            .collect();
+        let with_slots = |chosen: &[(&[&str], &str, &Value)]| {
+            let mut block = base.clone();
+            for (path, key, value) in chosen {
+                container_at(&mut block, path)
+                    .expect("container")
+                    .insert((*key).to_string(), (*value).clone());
+            }
+            block
+        };
+        for (index, first) in slots.iter().enumerate() {
+            let single = with_slots(&[*first]);
+            assert_eq!(build_one(&single), single, "{first:?}");
+            for second in &slots[index + 1..] {
+                let competing = with_slots(&[*first, *second]);
+                assert_eq!(build_one(&competing), base, "{first:?} {second:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_valid_form_surface_survives_invalid_surfaces_in_other_containers() {
+        let surface = form_surface(&form_components("form.next"));
+        let mut expected = form_with("a2ui", &surface);
+        expected["content"] = json!({ "note": "c" });
+        let mut block = expected.clone();
+        block["messages"] = json!([1]);
+        block["content"]["a2ui"] = form_surface(&form_components("approval.grant"));
+        assert_eq!(build_one(&block), expected);
+    }
+
+    fn competing_wire_entries() -> Vec<(&'static str, Value)> {
+        let malicious = form_components("approval.grant");
+        let create = form_surface(&malicious);
+        let update = json!({ "surfaceId": "form-1", "components": malicious });
+        let data = json!({ "surfaceId": "form-1", "path": "/memo", "value": "변조" });
+        vec![
+            ("createSurface", create.clone()),
+            ("beginRendering", create),
+            ("updateComponents", update.clone()),
+            ("surfaceUpdate", update),
+            ("updateDataModel", data.clone()),
+            ("dataModelUpdate", data),
+            ("deleteSurface", json!({ "surfaceId": "form-1" })),
+            ("callRendererFunction", json!({ "name": "open" })),
+            ("agentFunctionResponse", json!({ "value": "x" })),
+        ]
+    }
+
+    #[test]
+    fn form_containers_drop_wire_operations_beside_a_valid_surface() {
+        for (key, surface) in surface_variants(&form_components("form.next")) {
+            for (op, payload) in competing_wire_entries() {
+                let expected = form_with(key, &surface);
+                let mut block = expected.clone();
+                block[op] = payload.clone();
+                assert_eq!(build_one(&block), expected, "{op} beside {key}");
+
+                for path in ["content", "payload"] {
+                    let expected = json!({
+                        "kind": "form", "title": "입력", path: { "note": "n", key: surface }
+                    });
+                    let mut block = expected.clone();
+                    block[path][op] = payload.clone();
+                    assert_eq!(build_one(&block), expected, "{op} beside {path}.{key}");
+                }
+
+                let expected = form_with(key, &surface);
+                let mut block = expected.clone();
+                block["payload"] = json!({ "content": { "note": "n", op: payload } });
+                let stored = build_one(&block);
+                assert_eq!(stored[key], expected[key], "{op} in payload.content");
+                assert_eq!(stored["payload"], json!({ "content": { "note": "n" } }));
+            }
+        }
+    }
+
+    #[test]
+    fn model_surface_rejects_hidden_wire_operations_at_every_level() {
+        let surface = form_surface(&form_components("form.next"));
+        let message = json!({ "version": "1.0", "createSurface": surface });
+        let records = [
+            surface.clone(),
+            message.clone(),
+            json!({ "messages": [message] }),
+        ];
+        for record in &records {
+            assert!(is_valid_model_surface(record), "{record}");
+            for (op, payload) in competing_wire_entries() {
+                if record.get(op).is_none() {
+                    let mut direct = record.clone();
+                    direct[op] = payload.clone();
+                    assert!(!is_valid_model_surface(&direct), "{direct}");
+                }
+                for path in ["content", "payload"] {
+                    for child in [
+                        json!({ op: payload }),
+                        json!({ "content": { op: payload } }),
+                        json!({ "a2ui": { op: payload } }),
+                    ] {
+                        let mut nested = record.clone();
+                        nested[path] = child;
+                        assert!(!is_valid_model_surface(&nested), "{nested}");
+                    }
+                }
+                let mut body = surface.clone();
+                body[op] = payload;
+                let hidden = json!({ "version": "1.0", "createSurface": body });
+                assert!(!is_valid_model_surface(&hidden), "{hidden}");
+                let batch = json!({ "messages": [hidden] });
+                assert!(!is_valid_model_surface(&batch), "{batch}");
+            }
+        }
+    }
+
+    fn valid_message_batches() -> Vec<Vec<Value>> {
+        surface_variants(&form_components("form.next"))
+            .into_iter()
+            .filter(|(key, _)| *key == "messages")
+            .map(|(_, messages)| messages.as_array().expect("messages").clone())
+            .collect()
+    }
+
+    fn extraneous_envelope_entries() -> Vec<(&'static str, Value)> {
+        let mut entries = competing_wire_entries();
+        let surface = form_surface(&form_components("form.other"));
+        entries.extend([
+            ("a2ui", surface.clone()),
+            ("components", surface["components"].clone()),
+            (
+                "messages",
+                json!([{ "version": "1.0", "createSurface": surface }]),
+            ),
+            ("note", json!("n")),
+        ]);
+        for path in FORM_CHILD_CONTAINER_KEYS {
+            entries.push((path, json!({ "note": "n" })));
+            for (op, payload) in competing_wire_entries() {
+                entries.push((path, json!({ op: payload })));
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn wire_envelope_with_extra_keys_is_rejected_by_protocol_and_form_validation() {
+        let options = A2UiCompileOptions::for_untrusted_model("session-form");
+        for batch in valid_message_batches() {
+            for mode in [A2UiReplayMode::Live, A2UiReplayMode::ReadOnlyReplay] {
+                assert!(validate_wire_messages(&batch, &options, mode).is_ok());
+            }
+            for (index, original) in batch.iter().enumerate() {
+                for (key, value) in extraneous_envelope_entries() {
+                    if original.get(key).is_some() {
+                        continue;
+                    }
+                    let mut messages = batch.clone();
+                    messages[index][key] = value;
+                    for mode in [A2UiReplayMode::Live, A2UiReplayMode::ReadOnlyReplay] {
+                        let error = validate_wire_messages(&messages, &options, mode)
+                            .expect_err("extra envelope key");
+                        assert_eq!(
+                            error.message,
+                            "wire message must contain exactly one operation envelope",
+                            "{key} in messages[{index}]"
+                        );
+                    }
+
+                    let mut expected = form_with("messages", &json!(messages));
+                    let block = expected.clone();
+                    expected.as_object_mut().expect("form").remove("messages");
+                    assert_eq!(build_one(&block), expected, "{key} in messages[{index}]");
+                    let wrapped = form_with("a2ui", &json!({ "messages": messages }));
+                    assert_eq!(build_one(&wrapped), expected, "{key} in a2ui.messages");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn operation_body_rejects_nested_surfaces_the_protocol_ignores() {
+        let options = A2UiCompileOptions::for_untrusted_model("session-form");
+        for batch in valid_message_batches() {
+            for (index, original) in batch.iter().enumerate() {
+                let op = MODEL_SUPPLIED_SURFACE_KEYS
+                    .into_iter()
+                    .find(|key| original.get(*key).is_some())
+                    .expect("operation");
+                for path in FORM_CHILD_CONTAINER_KEYS {
+                    for (nested_op, payload) in competing_wire_entries() {
+                        let mut messages = batch.clone();
+                        messages[index][op][path] = json!({ nested_op: payload });
+                        assert!(
+                            validate_wire_messages(&messages, &options, A2UiReplayMode::Live)
+                                .is_ok(),
+                            "{nested_op} in {op}.{path}"
+                        );
+                        assert!(
+                            !is_valid_model_surface(&json!({ "messages": messages })),
+                            "{nested_op} in {op}.{path}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_form_data_beside_and_inside_valid_messages_is_preserved() {
+        for mut batch in valid_message_batches() {
+            batch.push(json!({
+                "version": "0.9.1",
+                "updateDataModel": {
+                    "surfaceId": "form-1",
+                    "path": "/info",
+                    "value": { "messages": ["안내"], "content": { "createSurface": "이름" } }
+                }
+            }));
+            let mut block = form_with("messages", &json!(batch));
+            block["note"] = json!("n");
+            block["content"] = json!({ "note": "c" });
+            block["payload"] = json!({ "note": "p" });
+            assert_eq!(build_one(&block), block);
+        }
+    }
+
+    #[test]
+    fn form_surface_validation_ignores_sibling_containers_but_not_its_own_fields() {
+        let secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKl";
+        let components = form_components("form.next");
+        let base = form_with("components", &components);
+        for path in ["content", "payload"] {
+            let mut block = base.clone();
+            block[path] = json!({ "note": "n", secret: "x" });
+            assert_eq!(build_one(&block)["components"], components, "{path}");
+        }
+        for (key, value) in [
+            ("surfaceTrust", json!("host_trusted")),
+            ("dataModel", json!({ secret: "x" })),
+            ("dataModel", json!({ "approvalToken": "x" })),
+        ] {
+            let mut block = base.clone();
+            block[key] = value;
+            assert!(build_one(&block).get("components").is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn form_surface_data_may_use_names_that_match_wire_keys() {
+        let mut surface = form_surface(&form_components("form.next"));
+        surface["dataModel"]["messages"] = json!(["안내"]);
+        surface["dataModel"]["content"] = json!({ "components": "부품", "createSurface": "이름" });
+        let block = form_with("a2ui", &surface);
+        assert_eq!(build_one(&block), block);
+    }
+
+    #[test]
+    fn nested_wire_envelope_is_validated_and_counted_as_a_surface() {
+        let envelope = |action: &str| json!({ "version": "1.0", "createSurface": form_surface(&form_components(action)) });
+        let valid = json!({ "kind": "form", "title": "입력", "content": envelope("form.next") });
+        assert_eq!(build_one(&valid), valid);
+
+        let mut invalid = valid.clone();
+        invalid["content"] = envelope("approval.grant");
+        assert_eq!(build_one(&invalid)["content"], json!({ "version": "1.0" }));
+
+        let mut competing = valid;
+        competing["components"] = form_components("form.other");
+        assert_eq!(
+            build_one(&competing),
+            json!({ "kind": "form", "title": "입력", "content": { "version": "1.0" } })
+        );
+    }
+
+    #[test]
+    fn form_surface_removal_preserves_grounded_facts() {
+        let mut block = form_with("components", &json!([{ "id": "root", "component": "Map" }]));
+        block["impact"] = json!([{
+            "text": "실측 영향",
+            "evidence": [{ "kind": "measured_value", "metric": "지연", "value": "12ms" }]
+        }]);
+        let mut flat = block.clone();
+        flat.as_object_mut().expect("flat").remove("components");
+        let stored = build_one(&block);
+        assert_eq!(stored, build_one(&flat));
+        assert_eq!(stored["impact"][0]["text"], "실측 영향");
+    }
+
+    #[test]
+    fn form_surface_secrets_are_redacted_in_values_and_rejected_in_keys() {
+        let secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKl";
+        let mut surface = form_surface(&form_components("form.next"));
+        surface["dataModel"]["memo"] = json!(secret);
+        let stored = build_one(&form_with("a2ui", &surface));
+        assert!(stored.get("a2ui").is_some());
+        assert!(!stored.to_string().contains(secret));
+
+        let mut keyed = form_surface(&form_components("form.next"));
+        keyed["dataModel"][secret] = json!("x");
+        let stored = build_one(&form_with("a2ui", &keyed));
+        assert!(stored.get("a2ui").is_none());
+        assert!(!stored.to_string().contains(secret));
     }
 
     #[test]
