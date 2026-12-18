@@ -715,9 +715,14 @@ function SingleBotWorkflowBuilder({
             className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
-                  <span className="truncate font-semibold text-foreground">{def.name}</span>
+              <div className="min-w-[min(100%,11rem)] max-w-full flex-1">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    data-testid={`workflow-name-${def.workflowId}`}
+                    className="min-w-0 truncate font-semibold text-foreground"
+                  >
+                    {def.name}
+                  </span>
                   <ToneBadge tone={def.enabled ? "done" : "refusal"}>
                     {def.enabled ? "활성" : "멈춤"}
                   </ToneBadge>
