@@ -17,7 +17,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(SchedulePane, SOURCES;
     "typical", Typical, typical, || sv(&["새 스케줄", "아침 스탠드업 요약"]), None;
     "empty", Empty, empty, || sv(&["새 스케줄", "예정된 스케줄이 없습니다"]), None;
     "dense", Dense, dense, || sv(&["새 스케줄", "아침 스탠드업 요약", "야간 빌드 점검"]), None;
-    "blocked", Blocked, blocked, || sv(&["새 스케줄", "캘린더 일정을 불러오지 못했습니다."]), None;
+    "blocked", Blocked, blocked, || sv(&["새 스케줄", "캘린더 일정을 불러오지 못했습니다.", "id:schedule-error-retry", "불러오지 못함", "예정된 실행을 불러오지 못했습니다.", "!text:일정 없음", "!text:예정된 스케줄이 없습니다", "!id:schedule-sidebar-empty-cta"]), None;
     "long-text", LongText, long_text, || sv(&["새 스케줄", LONG_TITLE]), None;
 );
 
@@ -106,7 +106,9 @@ fn build_pane(
         pane.set_theme(theme, cx);
         pane.set_has_bots(has_bots, cx);
         pane.seed_preview_calendar(today, today, 540, view_mode, resp, cx);
-        pane.set_error(err, cx);
+        if let Some(err) = err {
+            pane.seed_preview_load_failure(err, cx);
+        }
         pane
     });
     Box::new(move || div().size_full().child(entity.clone()).into_any_element())
