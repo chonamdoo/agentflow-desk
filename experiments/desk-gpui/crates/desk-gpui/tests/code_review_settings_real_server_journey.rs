@@ -1,27 +1,30 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, DeskClient, DeskConfig,
-    UpdateAfReviewPolicyRequest,
+    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, CapabilityUnavailableReason,
+    DeskClient, DeskConfig, DeskError, UpdateAfReviewPolicyRequest,
 };
 use gpui::{
-    App, AppContext, Application, Bounds, Context, IntoElement, Render, Styled, Window,
-    WindowBounds, WindowOptions, canvas, point, px, size,
+    App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
+    Render, Styled, Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
 use serde_json::{Value, json};
 
 use crate::backend::{BackendController, BackendMsg};
 use crate::settings_code_review::{CandidatePatch, RefreshDraftMode};
-use crate::settings_pane::{SettingsPane, SettingsPaneCallbacks, SettingsTab};
+use crate::settings_pane::{SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab};
 use crate::ui_components::factory_stop::FactoryStopControl;
 
 struct TempDirGuard(PathBuf);
@@ -280,8 +283,441 @@ where
     Err("timed out waiting for expected BackendMsg".to_string())
 }
 
+const PERSONAL_DRAFT_INPUT: &str = "목요일 일정 확인 답장 1912";
+const PERSONAL_ROWS_SQL: &str = "SELECT (SELECT count(*) FROM personal_reply_drafts) \
+     || '/' || (SELECT count(*) FROM personal_assist_style_examples)";
+
+type RelayLog = Arc<Mutex<Vec<Vec<u8>>>>;
+
+fn forward_recorded(
+    mut client: TcpStream,
+    mut server: TcpStream,
+    connection: usize,
+    log: RelayLog,
+) {
+    let mut chunk = [0_u8; 8192];
+    while let Ok(read) = client.read(&mut chunk) {
+        if read == 0 {
+            break;
+        }
+        log.lock().expect("relay log")[connection].extend_from_slice(&chunk[..read]);
+        if server.write_all(&chunk[..read]).is_err() {
+            break;
+        }
+    }
+    let _ = server.shutdown(Shutdown::Write);
+}
+
+struct RecordingRelay {
+    url: String,
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    log: RelayLog,
+}
+
+impl Drop for RecordingRelay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+fn start_recording_relay(base_url: &str) -> Result<RecordingRelay, String> {
+    let target = base_url
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind relay: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("relay addr: {e}"))?;
+    let log: RelayLog = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let sink = Arc::clone(&log);
+    let stop_flag = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(server) = TcpStream::connect(&target) else {
+                continue;
+            };
+            let (Ok(mut client_writer), Ok(mut server_reader)) =
+                (client.try_clone(), server.try_clone())
+            else {
+                continue;
+            };
+            let connection = {
+                let mut connections = sink.lock().expect("relay log");
+                connections.push(Vec::new());
+                connections.len() - 1
+            };
+            let log = Arc::clone(&sink);
+            std::thread::spawn(move || forward_recorded(client, server, connection, log));
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut server_reader, &mut client_writer);
+                let _ = client_writer.shutdown(Shutdown::Write);
+            });
+        }
+    });
+    Ok(RecordingRelay {
+        url: format!("http://{addr}"),
+        addr,
+        stop,
+        log,
+    })
+}
+
+fn relayed_request_lines(log: &RelayLog) -> Vec<String> {
+    log.lock()
+        .expect("relay log")
+        .iter()
+        .flat_map(|bytes| {
+            String::from_utf8_lossy(bytes)
+                .lines()
+                .filter(|line| line.ends_with(" HTTP/1.1"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn request_json_sync(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: Option<&Value>,
+) -> Result<(u16, Value), String> {
+    let addr = base_url.trim_start_matches("http://").trim_end_matches('/');
+    let mut stream = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| format!("read timeout: {e}"))?;
+    let payload = body.map(Value::to_string).unwrap_or_default();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("write {method} {path}: {e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read {method} {path}: {e}"))?;
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| format!("malformed response for {method} {path}: {raw}"))?;
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| format!("missing status for {method} {path}: {head}"))?;
+    let value =
+        serde_json::from_str(body.trim()).map_err(|e| format!("parse {method} {path}: {e}"))?;
+    Ok((status, value))
+}
+
+fn verify_reply_style_setting_value(
+    settings: &Value,
+    expect_explicit_false: bool,
+) -> Result<(), String> {
+    let Some(settings_obj) = settings.as_object() else {
+        return Err(format!("settings must be a JSON object: {settings}"));
+    };
+    match settings_obj.get("personalAssist") {
+        None if !expect_explicit_false => Ok(()),
+        Some(Value::Object(assist))
+            if expect_explicit_false
+                && assist.get("replyStyleEnabled") == Some(&Value::Bool(false)) =>
+        {
+            Ok(())
+        }
+        other => Err(format!(
+            "unexpected personalAssist setting (expect_explicit_false={expect_explicit_false}): {other:?} in {settings}"
+        )),
+    }
+}
+
+fn verify_personal_routes_disabled(
+    base_url: &str,
+    token: &str,
+    expect_explicit_false: bool,
+) -> Result<(), String> {
+    let (status, settings) = request_json_sync(base_url, "GET", "/api/settings", token, None)?;
+    if status != 200 {
+        return Err(format!("GET /api/settings failed: {status} {settings}"));
+    }
+    verify_reply_style_setting_value(&settings, expect_explicit_false)?;
+    let enable_patch = json!({ "personalAssist": { "replyStyleEnabled": true } });
+    let (patch_status, patch_reply) = request_json_sync(
+        base_url,
+        "PATCH",
+        "/api/settings",
+        token,
+        Some(&enable_patch),
+    )?;
+    if patch_status != 409 || patch_reply["error"]["code"] != "reply_style_unavailable" {
+        return Err(format!(
+            "PATCH replyStyleEnabled=true must be refused with 409 reply_style_unavailable, got {patch_status} {patch_reply}"
+        ));
+    }
+    if !expect_explicit_false {
+        let disable_patch = json!({ "personalAssist": { "replyStyleEnabled": false } });
+        let (off_status, off_reply) = request_json_sync(
+            base_url,
+            "PATCH",
+            "/api/settings",
+            token,
+            Some(&disable_patch),
+        )?;
+        if off_status != 200 {
+            return Err(format!(
+                "PATCH replyStyleEnabled=false failed: {off_status} {off_reply}"
+            ));
+        }
+        verify_reply_style_setting_value(&off_reply, true)?;
+        let (recheck_status, recheck_settings) =
+            request_json_sync(base_url, "GET", "/api/settings", token, None)?;
+        if recheck_status != 200 {
+            return Err(format!(
+                "GET /api/settings after disable patch failed: {recheck_status} {recheck_settings}"
+            ));
+        }
+        verify_reply_style_setting_value(&recheck_settings, true)?;
+    }
+    let example = json!({ "accountId": "acct-a", "text": PERSONAL_DRAFT_INPUT });
+    let revoke = json!({ "accountId": "acct-a" });
+    let create = json!({
+        "clientRequestId": "9af75cb2-27d8-4ad0-aa22-cc3dbc418e72",
+        "input": PERSONAL_DRAFT_INPUT
+    });
+    let apply = json!({});
+    for (method, path, body) in [
+        ("GET", "/api/personal-assist/context", None),
+        ("GET", "/api/personal-assist/style?accountId=acct-a", None),
+        (
+            "POST",
+            "/api/personal-assist/style/examples",
+            Some(&example),
+        ),
+        ("POST", "/api/personal-assist/style/revoke", Some(&revoke)),
+        ("POST", "/api/personal-assist/drafts", Some(&create)),
+        (
+            "POST",
+            "/api/personal-assist/drafts/9af75cb2-27d8-4ad0-aa22-cc3dbc418e72/apply-style",
+            Some(&apply),
+        ),
+    ] {
+        let (status, reply) = request_json_sync(base_url, method, path, token, body)?;
+        let error = &reply["error"];
+        if status != 503
+            || error["code"] != "capability_unavailable"
+            || error["capability"] != "personal_assist.reply_style"
+            || error["reason"] != "disabled"
+        {
+            return Err(format!(
+                "{method} {path} must be refused as disabled, got {status} {reply}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_personal_pane_stays_closed(
+    base_url: &str,
+    token: &str,
+    rt: &Arc<tokio::runtime::Runtime>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Result<(), String> {
+    let relay = start_recording_relay(base_url)?;
+    let config = DeskConfig::new(&relay.url, token).map_err(|e| format!("relay config: {e}"))?;
+    let client = DeskClient::new(config).map_err(|e| format!("relay client: {e}"))?;
+    let snapshot = rt
+        .block_on(client.get_snapshot())
+        .map_err(|e| format!("snapshot through relay: {e}"))?;
+    let state = desk_protocol::resolve_capability_state(
+        snapshot.capabilities.as_ref(),
+        CapabilityId::PersonalAssistReplyStyle,
+    );
+    if state
+        != Some(CapabilityState::Unavailable {
+            reason: CapabilityUnavailableReason::Disabled,
+        })
+    {
+        return Err(format!(
+            "reply style must be published as disabled, got {state:?}"
+        ));
+    }
+
+    let pane_rt = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| format!("pane runtime: {e}"))?,
+    );
+    let probe: SettingsLayoutProbe = Rc::new(RefCell::new(Vec::new()));
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane = cx.new(|cx| SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default()));
+    pane.update(cx, |p, cx| {
+        p.set_backend_context(
+            Arc::new(Mutex::new(Some(client.clone()))),
+            Arc::clone(&pane_rt),
+        );
+        p.set_capabilities(snapshot.capabilities.clone(), cx);
+        p.sync_from_snapshot(
+            &snapshot.settings,
+            &snapshot.runner.providers,
+            &snapshot.projects,
+            snapshot.af.as_ref(),
+            &snapshot.server_version,
+            cx,
+        );
+        p.layout_probe = Some(Rc::clone(&probe));
+        p.active_tab = SettingsTab::General;
+        p.refresh_active_tab_data(cx);
+        p.personal_access_changed(false, cx);
+        p.personal_access_changed(true, cx);
+    });
+    let mut root = div()
+        .w(px(1280.0))
+        .h(px(800.0))
+        .child(pane.clone())
+        .into_any_element();
+    root.prepaint_as_root(
+        point(px(0.0), px(0.0)),
+        size(
+            AvailableSpace::Definite(px(1280.0)),
+            AvailableSpace::Definite(px(800.0)),
+        ),
+        window,
+        cx,
+    );
+    let card = |tag: &str| {
+        probe
+            .borrow()
+            .iter()
+            .find(|(name, _)| name == tag)
+            .map(|(_, bounds)| *bounds)
+            .ok_or_else(|| format!("General settings did not render {tag}"))
+    };
+    let above = card("response-style-card[0]")?;
+    let below = card("computer-control-card[0]")?;
+    let gap = f32::from(below.top()) - f32::from(above.bottom());
+    if (gap - crate::theme::space::S3U).abs() > 0.5 {
+        return Err(format!(
+            "a personal reply card occupies the General settings slot: gap={gap}"
+        ));
+    }
+
+    let alive_tasks = pane_rt.metrics().num_alive_tasks();
+    if alive_tasks != 0 {
+        return Err(format!(
+            "disabled settings pane spawned {alive_tasks} background task(s)"
+        ));
+    }
+    pane.update(cx, |p, _| {
+        p.set_backend_context(Arc::new(Mutex::new(None)), Arc::clone(rt));
+    });
+    Arc::try_unwrap(pane_rt)
+        .map_err(|_| "pane runtime still held after detach".to_string())?
+        .shutdown_timeout(Duration::from_secs(5));
+    let lines = relayed_request_lines(&relay.log);
+    if !lines.iter().any(|line| line.contains("/api/snapshot")) {
+        return Err(format!(
+            "relay did not record the snapshot request: {lines:?}"
+        ));
+    }
+    if lines
+        .iter()
+        .any(|line| line.contains("/api/personal-assist"))
+    {
+        return Err(format!(
+            "disabled settings pane issued personal requests: {lines:?}"
+        ));
+    }
+
+    match rt.block_on(client.personal_style()) {
+        Err(DeskError::SessionRevoked) => {}
+        Err(err) => return Err(format!("unexpected native style refusal: {err}")),
+        Ok(_) => return Err("native client read the style while disabled".to_string()),
+    }
+    if client.is_session_revoked() {
+        return Err("a disabled feature must not revoke the whole session".to_string());
+    }
+    let personal: Vec<_> = relayed_request_lines(&relay.log)
+        .into_iter()
+        .filter(|line| line.contains("/api/personal-assist"))
+        .collect();
+    if personal != ["GET /api/personal-assist/context HTTP/1.1"] {
+        return Err(format!(
+            "native client must stop at the refused context read: {personal:?}"
+        ));
+    }
+    Ok(())
+}
+
+const ALLOWED_PROVIDER_PROBES: &[&str] = &[
+    "claude --version",
+    "claude auth status",
+    "claude --print --verbose --input-format stream-json --output-format stream-json --setting-sources  --no-session-persistence --tools  --strict-mcp-config",
+    "codex --version",
+    "codex login status",
+    "codex app-server",
+];
+
+fn verify_no_personal_side_effects(
+    data_dir: &Path,
+    provider_log: &Path,
+    require_observed_probe: bool,
+) -> Result<(), String> {
+    let output = Command::new("sqlite3")
+        .arg("-readonly")
+        .arg(data_dir.join("agentflow.db"))
+        .arg(PERSONAL_ROWS_SQL)
+        .output()
+        .map_err(|e| format!("spawn sqlite3: {e}"))?;
+    let rows = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !output.status.success() || rows != "0/0" {
+        return Err(format!(
+            "refused requests must store nothing: rows={rows} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let calls = match fs::read_to_string(provider_log) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && !require_observed_probe => {
+            String::new()
+        }
+        Err(err) => return Err(format!("read provider log: {err}")),
+    };
+    let unexpected: Vec<&str> = calls
+        .lines()
+        .filter(|line| !line.is_empty() && !ALLOWED_PROVIDER_PROBES.contains(line))
+        .collect();
+    if !unexpected.is_empty() || calls.contains(PERSONAL_DRAFT_INPUT) {
+        return Err(format!(
+            "unexpected provider invocation recorded: {unexpected:?} (full log: {calls})"
+        ));
+    }
+    if require_observed_probe
+        && !calls
+            .lines()
+            .any(|line| ALLOWED_PROVIDER_PROBES.contains(&line))
+    {
+        return Err(format!(
+            "provider log recorded no server probe invocation: {calls:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn verify_code_review_settings_real_server_journey(
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> Result<(), String> {
     let nonce = SystemTime::now()
@@ -308,15 +744,28 @@ fn verify_code_review_settings_real_server_journey(
     let af_rev_path = root.join("af-review.rev");
     fs::write(&af_rev_path, "rev-1").map_err(|e| format!("write rev: {e}"))?;
 
+    let provider_log = root.join("provider-invocations.log");
+    let provider_script = |name: &str, body: &str| {
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"{name} $*\" >> '{}'\n{body}",
+            provider_log.display()
+        )
+    };
     write_executable(
         &bin_dir,
         "claude",
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '2.1.300 (Claude Code)'\n  exit 0\nfi\necho '{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"reviewer@example.com\"}'\n",
+        &provider_script(
+            "claude",
+            "if [ \"$1\" = \"--version\" ]; then\n  echo '2.1.300 (Claude Code)'\n  exit 0\nfi\necho '{\"loggedIn\":true,\"authMethod\":\"oauth\",\"email\":\"reviewer@example.com\"}'\n",
+        ),
     );
     write_executable(
         &bin_dir,
         "codex",
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'codex-cli 0.160.0'\n  exit 0\nfi\necho 'Logged in using ChatGPT'\n",
+        &provider_script(
+            "codex",
+            "if [ \"$1\" = \"--version\" ]; then\n  echo 'codex-cli 0.160.0'\n  exit 0\nfi\necho 'Logged in using ChatGPT'\n",
+        ),
     );
     let af_bin = write_executable(
         &bin_dir,
@@ -425,6 +874,10 @@ fn verify_code_review_settings_real_server_journey(
     let live_snapshot = rt
         .block_on(client1.get_snapshot())
         .map_err(|e| format!("get_snapshot: {e}"))?;
+
+    verify_personal_pane_stays_closed(&url1, token, &rt, window, cx)?;
+    verify_personal_routes_disabled(&url1, token, false)?;
+    verify_no_personal_side_effects(&data_dir, &provider_log, false)?;
 
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&rt), ui_tx));
@@ -564,6 +1017,8 @@ fn verify_code_review_settings_real_server_journey(
     let client2 =
         DeskClient::new(DeskConfig::new(&url2, token).map_err(|e| format!("DeskConfig 2: {e}"))?)
             .map_err(|e| format!("DeskClient 2: {e}"))?;
+    verify_personal_pane_stays_closed(&url2, token, &rt, window, cx)?;
+    verify_personal_routes_disabled(&url2, token, true)?;
 
     let remote_device_status = rt
         .block_on(client2.get_af_review_status(&project_id, true))
@@ -785,7 +1240,12 @@ fn verify_code_review_settings_real_server_journey(
         }
     }
 
+    verify_no_personal_side_effects(&data_dir, &provider_log, true)?;
+
     server2.shutdown();
+    println!(
+        "personal_assist_disabled_real_server: PASSED (disabled snapshot, closed General settings pane, native style refusal, style and draft routes refused before and after restart, no rows, no provider turn)"
+    );
     println!(
         "code_review_settings_real_server_journey: PASSED (capability gate, real save->restart->second device read, conflict keep-draft reload, floor confirm, old-kit refusal)"
     );

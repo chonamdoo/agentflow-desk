@@ -86,6 +86,7 @@ import {
 } from "@/lib/project-materials";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
+import { VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
 import { type BotDraftHandle, useBotDraftStore } from "@/stores/bot-drafts";
 import { type ComposerAttachment, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import {
@@ -132,6 +133,7 @@ import { useBotChatProgress } from "./bot-chat-progress";
 import {
   compareBotChatMessages,
   formatBotChatTimestamp,
+  isBotChatRowTerminal,
   resolveBotChatPhaseMeta,
   resolveBotChatSpeaker,
 } from "./bot-chat-state";
@@ -1448,13 +1450,15 @@ export function BotWorkspace({
     [activeBot, lang],
   );
 
-  const runPromptInputDisabled = promptLocked || estopActive || runBusy;
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
+  const changesLocked = estopActive || viewOnly;
+  const runPromptInputDisabled = promptLocked || changesLocked || runBusy;
   const canEditRunPrompt = () => !promptLocked && canEditBotPrompt(draftEpoch);
   const directSendDisabled =
     botFilesBusy ||
     botSendLocked ||
     disconnected ||
-    estopActive ||
+    changesLocked ||
     runBusy ||
     Boolean(controlledBotId && controlledBotId !== activeBotId);
 
@@ -1820,6 +1824,9 @@ export function BotWorkspace({
   }, [botMessages]);
 
   const activeBotConversationId = chronologicalMessages.at(-1)?.conversationId || null;
+  const lastFinishedAnswerId = chronologicalMessages.findLast(
+    (message) => message.role === "assistant" && isBotChatRowTerminal(message),
+  )?.messageId;
 
   const liveBotProgress = useBotChatProgress(
     activeBot?.botId ?? null,
@@ -3480,7 +3487,7 @@ export function BotWorkspace({
                   <button
                     type="button"
                     data-testid="first-chat-accept-btn"
-                    disabled={estopActive}
+                    disabled={changesLocked}
                     onClick={() =>
                       onAcceptFirstChatProposal?.(activeBot.botId, proposal.templateId)
                     }
@@ -3517,7 +3524,7 @@ export function BotWorkspace({
                     <button
                       type="button"
                       data-testid="bot-quick-enable-draft-btn"
-                      disabled={estopActive}
+                      disabled={changesLocked}
                       onClick={() => onAutonomyChange(activeBot.botId, 1)}
                       className={AF_BTN_ACTION}
                     >
@@ -3553,6 +3560,7 @@ export function BotWorkspace({
                     <button
                       type="button"
                       data-testid="bot-guidance-toggle-state-btn"
+                      disabled={viewOnly}
                       onClick={() =>
                         activeBot.status === "paused"
                           ? onToggleBotState(activeBot.botId, "active")
@@ -4227,10 +4235,20 @@ export function BotWorkspace({
                         agentName={activeBot.name}
                         block={block}
                         locale={lang}
+                        readOnly={viewOnly}
                         onSubmitReview={({ blockId, values }) => {
                           const targetId = blockId ?? block.id;
                           if (targetId) {
                             void onSubmitGenUiForm?.(activeBot.botId, targetId, values);
+                          }
+                        }}
+                        confirmChoice={block.kind === "choice_list"}
+                        onConfirmChoice={({ blockId, choiceId }) => {
+                          const targetId = blockId ?? block.id;
+                          if (targetId) {
+                            void onSubmitGenUiForm?.(activeBot.botId, targetId, {
+                              choice: choiceId,
+                            });
                           }
                         }}
                         onToggle={
@@ -4311,6 +4329,16 @@ export function BotWorkspace({
               onSubmit={handleDirectRunSubmit}
               className="message-dock mt-3"
             >
+              {viewOnly ? (
+                <p
+                  role="status"
+                  data-testid="bot-view-only-notice"
+                  style={toneSurfaceStyle("needs")}
+                  className="mx-3.5 mt-3 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
+                >
+                  {VIEW_ONLY_SEND_REASON}
+                </p>
+              ) : null}
               {(botMaterialRef || botMaterialBlocked) && (
                 <div className="border-b border-[var(--line,var(--border))]">
                   <MaterialDraftBanner
@@ -4622,7 +4650,7 @@ export function BotWorkspace({
                     <ComposerContext
                       key={activeBot.botId}
                       usageSessionId={`bot:${activeBot.botId}`}
-                      refreshKey={`${chronologicalMessages.at(-1)?.messageId}:${runBusy}:${streamingMessageId}`}
+                      refreshKey={lastFinishedAnswerId ?? ""}
                     />
                   )}
                   {(Boolean(streamingChatMessage) || runBusy) &&
@@ -4632,6 +4660,7 @@ export function BotWorkspace({
                     <button
                       type="button"
                       data-testid="bot-run-stop-btn"
+                      disabled={viewOnly}
                       aria-label="답변 멈추기"
                       onClick={() => onToggleBotState(activeBot.botId, "paused")}
                       data-composer-stop=""
@@ -5888,6 +5917,15 @@ export function BotWorkspace({
             data-testid={`inspector-panel-${inspectorTab}`}
             className="flex flex-col gap-3 text-xs text-foreground"
           >
+            {viewOnly ? (
+              <p
+                data-testid="inspector-view-only-notice"
+                style={toneSurfaceStyle("needs")}
+                className="rounded-[var(--r-md)] px-3 py-2 text-xs"
+              >
+                {VIEW_ONLY_CHANGE_REASON}
+              </p>
+            ) : null}
             {inspectorTab === "overview" ? (
               <div className="flex flex-col gap-2.5">
                 <div className="flex items-center gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
@@ -5921,7 +5959,7 @@ export function BotWorkspace({
                   botId={activeBot.botId}
                   initialRole={activeBot.role}
                   initialInstructionsMd={activeBot.instructionsMd}
-                  estopActive={estopActive}
+                  estopActive={changesLocked}
                   bootHold={bootHold}
                   onRefreshWorkspace={onRefreshWorkspace}
                 />
@@ -5993,7 +6031,7 @@ export function BotWorkspace({
                       data-testid="settings-browser-read-toggle"
                       aria-pressed={activeBotBrowserReadEnabled}
                       disabled={
-                        estopActive || bootHold || Boolean(browserCapBusyByBotId[activeBot.botId])
+                        changesLocked || bootHold || Boolean(browserCapBusyByBotId[activeBot.botId])
                       }
                       onClick={() => {
                         const nextRead = !activeBotBrowserReadEnabled;
@@ -6017,7 +6055,7 @@ export function BotWorkspace({
                       data-testid="settings-browser-interact-toggle"
                       aria-pressed={activeBotBrowserInteractEnabled}
                       disabled={
-                        estopActive ||
+                        changesLocked ||
                         bootHold ||
                         Boolean(browserCapBusyByBotId[activeBot.botId]) ||
                         !activeBotBrowserReadEnabled
@@ -6118,7 +6156,7 @@ export function BotWorkspace({
                   key={`pinned-skills-${activeBot.botId}`}
                   botId={activeBot.botId}
                   skillsState={botPinnedSkillsState}
-                  estopActive={estopActive}
+                  estopActive={changesLocked}
                   bootHold={bootHold}
                   onRefreshSkills={refreshBotSkills}
                   onMutationCompleted={() => onRefreshWorkspace?.()}
@@ -6127,7 +6165,7 @@ export function BotWorkspace({
                 <BotRoutingPanel
                   key={activeBot.botId}
                   botId={activeBot.botId}
-                  estopActive={estopActive}
+                  estopActive={changesLocked}
                 />
 
                 <details
@@ -6300,6 +6338,7 @@ export function BotWorkspace({
                       <button
                         type="button"
                         data-testid="inspector-toggle-bot-state"
+                        disabled={viewOnly}
                         onClick={() =>
                           activeBot.status === "paused"
                             ? onToggleBotState(activeBot.botId, "active")
@@ -6314,6 +6353,7 @@ export function BotWorkspace({
                       <button
                         type="button"
                         data-testid="inspector-archive-bot"
+                        disabled={viewOnly}
                         onClick={() => onDeleteBot(activeBot.botId)}
                         className={AF_BTN_DANGER}
                       >
@@ -6345,7 +6385,7 @@ export function BotWorkspace({
                           key={option.mode}
                           type="button"
                           data-testid={`bot-write-mode-${option.mode}`}
-                          disabled={estopActive || bootHold}
+                          disabled={changesLocked || bootHold}
                           aria-pressed={active}
                           aria-describedby="bot-write-scope-status"
                           onClick={() => handleSelectWriteMode(activeBot.botId, option.mode)}
@@ -6412,7 +6452,7 @@ export function BotWorkspace({
                         <button
                           key={mode.level}
                           type="button"
-                          disabled={estopActive}
+                          disabled={changesLocked}
                           aria-pressed={active}
                           onClick={() => onAutonomyChange?.(activeBot.botId, mode.level)}
                           className={`rounded-[7px] px-1.5 py-1.5 text-center text-[11px] font-semibold transition-colors ${
@@ -6436,7 +6476,7 @@ export function BotWorkspace({
                           key={mode.level}
                           type="button"
                           data-testid={`autonomy-mode-btn-${mode.level}`}
-                          disabled={estopActive}
+                          disabled={changesLocked}
                           onClick={() => onAutonomyChange?.(activeBot.botId, mode.level)}
                           className={`flex flex-col gap-0.5 rounded-[10px] border px-2.5 py-2 text-left transition-colors ${
                             selected

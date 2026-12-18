@@ -537,9 +537,12 @@ extension WorkspaceClient {
         return try await execute { context in
             try Task.checkCancellation()
             let path = "/api/sessions/\(try segment(session.id))"
-            let detail: SessionDetailResponseDTO = try await api.get(
-                baseURL: context.profile.baseURL, path: path, bearerToken: context.token
-            )
+            let body = try await api.getData(
+                baseURL: context.profile.baseURL, path: path, bearerToken: context.token, accept: "application/json"
+            ).data
+            let detail = try SessionDetailResponseDTO.isolatingGenuiBlocks(in: body) {
+                try api.decode(SessionDetailResponseDTO.self, from: $0)
+            }
             guard detail.session?.id == session.id, detail.session?.projectId == projectID,
                   let items = detail.items, items.allSatisfy({ $0.sessionId == nil || $0.sessionId == session.id }) else {
                 throw Self.mismatch

@@ -6,6 +6,7 @@ import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.POST
+import retrofit2.http.Path
 import retrofit2.http.Query
 import retrofit2.http.Tag
 
@@ -15,11 +16,25 @@ data class ReplyStyleIdentity(val accountId: String, val deviceId: String) {
 
     companion object {
         private val identifier = Regex("[A-Za-z0-9._:-]{1,128}")
+
+        fun validRequestId(id: String): Boolean = identifier.matches(id) && id != "." && id != ".."
     }
 }
 
 @Serializable
-data class ReplyStyleAccount(val accountId: String)
+data class ReplyStyleAccount(val accountId: String, val exampleId: String? = null)
+
+@Serializable
+data class CreatePersonalDraft(val clientRequestId: String, val input: String)
+
+@Serializable
+data class CreatedPersonalDraft(val requestId: String, val draft: String)
+
+@Serializable
+class ApplyPersonalStyle
+
+@Serializable
+data class StyledPersonalReply(val requestId: String, val styledDraft: String)
 
 @Serializable
 data class SaveReplyStyleExample(val accountId: String, val text: String)
@@ -48,4 +63,14 @@ interface ReplyStyleApi {
 
     @POST("/api/personal-assist/style/revoke")
     suspend fun revoke(@Tag binding: HostBinding, @Body request: ReplyStyleAccount): Response<RevokedReplyStyle>
+
+    @POST("/api/personal-assist/drafts")
+    suspend fun createDraft(@Tag binding: HostBinding, @Body request: CreatePersonalDraft): Response<CreatedPersonalDraft>
+
+    @POST("/api/personal-assist/drafts/{requestId}/apply-style")
+    suspend fun applyStyle(
+        @Tag binding: HostBinding,
+        @Path("requestId") requestId: String,
+        @Body request: ApplyPersonalStyle,
+    ): Response<StyledPersonalReply>
 }

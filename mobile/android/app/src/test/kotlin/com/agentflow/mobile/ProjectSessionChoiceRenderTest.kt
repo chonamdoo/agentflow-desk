@@ -150,6 +150,27 @@ class ProjectSessionChoiceRenderTest {
         composeRule.onNodeWithText("선택").performScrollTo().assertIsNotEnabled()
     }
 
+    @Test
+    fun replayedHistoryNeverEnablesTheConfirmButton() {
+        val nodes = """[{"id":"root","component":"Card","child":"col"},{"id":"col","component":"Column","children":["title","list"]},
+            {"id":"title","component":"Text","text":"고르기"},{"id":"list","component":"List","children":["a"]},
+            {"id":"a","component":"Row","children":["label","pick"]},{"id":"label","component":"Text","text":"안 A"},
+            {"id":"pick","component":"ChoicePicker","optionId":"a"}]"""
+        val blocks = """[{"fenceIndex":0,"block":{"messages":[{"createSurface":{"surfaceId":"s","components":$nodes}}]}}]"""
+        val submitted = mutableListOf<String>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(blocks = blocks), onChoiceSubmit = { submitted += it })
+                }
+            }
+        }
+
+        composeRule.onNodeWithText("안 A").performScrollTo().performClick()
+        composeRule.onNodeWithText("선택").performScrollTo().assertIsNotEnabled()
+        assertTrue(submitted.isEmpty())
+    }
+
     private fun setScreen(state: () -> ProjectSessionUiState, submitted: MutableList<String>) {
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {

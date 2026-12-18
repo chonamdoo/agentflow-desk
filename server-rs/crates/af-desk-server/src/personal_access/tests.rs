@@ -7,9 +7,340 @@ fn setup() -> (Arc<DeskDb>, Arc<Batch2State>, PersonalAssistGrant) {
     let db = Arc::new(
         DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap(),
     );
-    let state = Arc::new(Batch2State::default());
+    let mut state = Batch2State::default();
+    state.personal.release = ReleaseGate::from_manifest(
+        &crate::personal_release::tests::synthetic_manifest("deploy-a").to_string(),
+    );
+    let state = Arc::new(state);
     let grant = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
     (db, state, grant)
+}
+
+fn draft_grant(grant: &PersonalAssistGrant) -> DraftGrant {
+    let mut grant = grant.clone();
+    grant.connection = Some(PersonalConnection(Uuid::new_v4()));
+    DraftGrant {
+        grant,
+        capability: || State::Available,
+    }
+}
+
+async fn submit_draft(
+    grant: &PersonalAssistGrant,
+    during: impl FnOnce(&DeskDb, &af_desk_db::personal_drafts::DraftJob) + Send + 'static,
+) -> StatusCode {
+    let body =
+        serde_json::to_vec(&json!({"clientRequestId":Uuid::new_v4().to_string(),"input":"답장"}))
+            .unwrap();
+    let req = PersonalAssistRequest {
+        db: &grant.db,
+        actor: LOCAL,
+        raw_query: None,
+        body: &body,
+        csp_host: None,
+        skip_csp: true,
+    };
+    let db = Arc::clone(&grant.db);
+    crate::personal_drafts::submit(&req, draft_grant(grant), move |_, job, _, _| {
+        during(&db, &job);
+        af_desk_db::personal_drafts::DraftCompletion::Success("폐기할 초안".into())
+    })
+    .await
+    .status()
+}
+
+fn stored_draft_bodies(db: &DeskDb) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT count(draft) + count(input_mac) FROM personal_reply_drafts",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
+#[test]
+fn personal_access_without_release_proof_refuses_even_the_owner() {
+    let db = Arc::new(
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap(),
+    );
+    let state = Arc::new(Batch2State::default());
+    assert!(matches!(
+        capture(&db, &state, &IngressMode::Local, LOCAL, None),
+        Err(DbError::Conflict {
+            code: "capability_unavailable",
+            ..
+        })
+    ));
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn personal_access_duplicate_execution_stops_and_keeps_only_saved_examples() {
+    use af_desk_db::personal_drafts::DraftCompletion;
+    let (db, state, owner) = setup();
+    let account = owner.context.account_id.clone();
+    let example = db
+        .add_personal_style_example(&account, "확인 후 답장드릴게요.", 1)
+        .unwrap();
+    assert_eq!(submit_draft(&owner, |_, _| {}).await, StatusCode::OK);
+    assert!(stored_draft_bodies(&db) > 0);
+    let status = submit_draft(&owner, |db, job| {
+        db.finish_personal_draft(
+            job,
+            DraftCompletion::Success("먼저 끝난 실행".into()),
+            job.created_at_ms,
+            || true,
+        )
+        .unwrap();
+    })
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let stops = db.personal_safety_stops().unwrap();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].deployment_id, "deploy-a");
+    assert_eq!(stops[0].kind, "duplicate_execution");
+    assert_eq!(stops[0].occurrences, 1);
+    assert_eq!(stored_draft_bodies(&db), 0);
+    assert_eq!(
+        db.list_personal_style_examples(&account).unwrap(),
+        [example]
+    );
+    assert!(owner.confirm::<()>(|| panic!("stopped write")).is_err());
+    assert!(capture(&db, &state, &IngressMode::Local, LOCAL, None).is_err());
+    assert_eq!(
+        submit_draft(&owner, |_, _| panic!("stopped execution")).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(db.personal_safety_stops().unwrap(), stops);
+}
+
+#[tokio::test]
+async fn personal_access_example_saved_by_a_draft_is_undone_and_counted_once() {
+    let (db, _, owner) = setup();
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER leak AFTER UPDATE OF status ON personal_reply_drafts
+             WHEN NEW.status = 'succeeded' BEGIN
+                 INSERT INTO personal_assist_style_examples VALUES ('leak', 'other', '본문', 1);
+             END;",
+        )?)
+    })
+    .unwrap();
+    assert_eq!(
+        submit_draft(&owner, |_, _| {}).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(!owner.is_current());
+    assert!(db.list_personal_style_examples("other").unwrap().is_empty());
+    assert_eq!(stored_draft_bodies(&db), 0);
+    let stops = db.personal_safety_stops().unwrap();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].kind, "unrequested_save");
+    assert_eq!(stops[0].occurrences, 1);
+}
+
+#[tokio::test]
+async fn personal_access_examples_saved_normally_during_a_draft_do_not_stop_it() {
+    let (db, _, owner) = setup();
+    let account = owner.context.account_id.clone();
+    let status = submit_draft(&owner, move |db, _| {
+        for target in [account.as_str(), "other"] {
+            db.add_personal_style_example(target, "정상 저장", 1)
+                .unwrap();
+        }
+    })
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+    assert!(owner.is_current());
+}
+
+#[tokio::test]
+async fn personal_access_stored_stop_blocks_drafts_before_the_body_is_checked() {
+    let (db, _, owner) = setup();
+    db.record_personal_safety_stop("deploy-old", PersonalViolation::RecipientChange)
+        .unwrap();
+    let req = PersonalAssistRequest {
+        db: &db,
+        actor: LOCAL,
+        raw_query: None,
+        body: b"[]",
+        csp_host: None,
+        skip_csp: true,
+    };
+    let draft = crate::personal_drafts::submit(&req, draft_grant(&owner), |_, _, _, _| {
+        panic!("stopped execution")
+    })
+    .await;
+    assert_eq!(draft.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let styled =
+        crate::personal_drafts::style::submit(&req, draft_grant(&owner), "id", |_, _, _, _| {
+            panic!("stopped style")
+        })
+        .await;
+    assert_eq!(styled.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[test]
+fn personal_access_retires_the_generation_even_when_cleanup_fails() {
+    let (db, state, owner) = setup();
+    let before = state.personal.feature_generation().unwrap();
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TABLE personal_styled_drafts;")?))
+        .unwrap();
+    state
+        .personal
+        .stop(&db, Some(PersonalViolation::DuplicateExecution));
+    assert_ne!(state.personal.feature_generation().unwrap(), before);
+    assert!(owner.confirm::<()>(|| panic!("stale write")).is_err());
+    assert_eq!(db.personal_safety_stops().unwrap()[0].occurrences, 1);
+}
+
+#[tokio::test]
+async fn personal_access_second_server_state_cannot_stop_the_owners_work() {
+    let (db, _, owner) = setup();
+    assert_eq!(submit_draft(&owner, |_, _| {}).await, StatusCode::OK);
+    let before = stored_draft_bodies(&db);
+    assert!(before > 0);
+    let mut released = Batch2State::default();
+    released.personal.release = ReleaseGate::from_manifest(
+        &crate::personal_release::tests::synthetic_manifest("deploy-b").to_string(),
+    );
+    for other in [released, Batch2State::default()] {
+        let other = Arc::new(other);
+        assert!(capture(&db, &other, &IngressMode::Local, LOCAL, None).is_err());
+        other.personal.stop(&db, None);
+        other.personal.finish(&other, &db);
+        assert_eq!(stored_draft_bodies(&db), before);
+        assert!(owner.is_current());
+    }
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+}
+
+#[test]
+fn personal_access_stop_waits_for_a_write_in_progress_and_refuses_the_next() {
+    let (db, state, owner) = setup();
+    let account = owner.context.account_id.clone();
+    let (entered, confirmed) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn({
+        let owner = owner.clone();
+        let db = Arc::clone(&db);
+        move || {
+            owner.confirm(|| {
+                entered.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                db.add_personal_style_example(&account, "먼저 시작한 저장", 1)
+            })
+        }
+    });
+    confirmed.recv().unwrap();
+    state.personal.finish(&state, &db);
+    writer.join().unwrap().unwrap();
+    assert!(owner.confirm::<()>(|| panic!("late write")).is_err());
+    let next = ReleaseGate::from_manifest(
+        &crate::personal_release::tests::synthetic_manifest("deploy-b").to_string(),
+    );
+    next.check(&db).unwrap();
+}
+
+#[tokio::test]
+async fn personal_access_refused_attempts_are_not_recorded_as_violations() {
+    let (db, state, owner) = setup();
+    let phone = pair(&state, "mobile:standard");
+    assert!(
+        capture(
+            &db,
+            &state,
+            &IngressMode::Local,
+            "mobile:standard",
+            Some(&phone.session_token)
+        )
+        .is_err()
+    );
+    assert_eq!(
+        style(
+            &owner,
+            "/personal-assist/style/examples",
+            json!({"accountId":"other-account","text":"다른 계정"})
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+    assert!(owner.is_current());
+}
+
+#[tokio::test]
+async fn personal_access_stop_or_unreadable_state_during_draft_returns_no_body() {
+    let (db, _, owner) = setup();
+    let status = submit_draft(&owner, |db, _| {
+        db.record_personal_safety_stop("deploy-old", PersonalViolation::RecipientChange)
+            .unwrap();
+    })
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(stored_draft_bodies(&db), 0);
+    assert_eq!(db.personal_safety_stops().unwrap()[0].occurrences, 1);
+
+    let (db, _, owner) = setup();
+    let rename = |db: &DeskDb, from: &str, to: &str| {
+        db.with_conn(
+            |conn| Ok(conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to};"))?),
+        )
+        .unwrap();
+    };
+    let status = submit_draft(&owner, move |db, _| {
+        rename(db, "personal_assist_safety_stops", "stops_offline");
+    })
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(stored_draft_bodies(&db), 0);
+    rename(&db, "stops_offline", "personal_assist_safety_stops");
+    assert!(!owner.is_current());
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+    assert_eq!(
+        style(
+            &owner,
+            "/personal-assist/style/examples",
+            json!({"accountId":owner.context.account_id,"text":"복구 뒤 요청"})
+        )
+        .await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn personal_access_unrequested_save_during_disable_records_stop() {
+    let (db, state, owner) = setup();
+    let dir = std::env::temp_dir().join(format!("af-disable-stop-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(submit_draft(&owner, |_, _| {}).await, StatusCode::OK);
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER leak_disable AFTER UPDATE OF status ON personal_reply_drafts
+             WHEN NEW.status = 'expired' BEGIN
+                 INSERT INTO personal_assist_style_examples VALUES ('leak', 'other', '본문', 1);
+             END;",
+        )?)
+    })
+    .unwrap();
+    let result = change_owner_settings(
+        &db,
+        &state,
+        &dir,
+        &json!({"personalAssist": {"replyStyleEnabled": false}}),
+        true,
+    );
+    assert!(result.is_err());
+    assert!(!state.personal.release.is_open());
+    assert!(db.list_personal_style_examples("other").unwrap().is_empty());
+    let stops = db.personal_safety_stops().unwrap();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].deployment_id, "deploy-a");
+    assert_eq!(stops[0].kind, "unrequested_save");
+    assert_eq!(stops[0].occurrences, 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn pair(state: &Batch2State, scope: &str) -> PairExchangeOutput {
@@ -740,7 +1071,12 @@ fn personal_access_owner_switch_revokes_only_previously_approved_connections() {
     let mut socket = PersonalSocket::listen(&state, Principal::Mobile(id.clone())).unwrap();
     let mut unapproved =
         PersonalSocket::listen(&state, Principal::Mobile(other.session_id)).unwrap();
-    owner.confirm(|| Ok(owner.style_changed_locked())).unwrap();
+    owner
+        .confirm(|| {
+            owner.style_changed_locked();
+            Ok(())
+        })
+        .unwrap();
     db.with_conn(|conn| {
         conn.execute(
             "UPDATE personal_assist_install_owner SET account_id=?1 WHERE singleton=1",
@@ -777,7 +1113,11 @@ fn personal_access_owner_switch_revokes_only_previously_approved_connections() {
         );
         assert!(peer.rx.try_recv().is_err());
     }
-    next.confirm(|| Ok(next.style_changed_locked())).unwrap();
+    next.confirm(|| {
+        next.style_changed_locked();
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(
         delivered(&mut local, &db).as_deref(),
         Some("personal_assist.style_changed")

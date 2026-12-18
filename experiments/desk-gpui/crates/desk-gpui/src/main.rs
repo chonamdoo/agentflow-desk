@@ -11948,6 +11948,10 @@ impl DeskApp {
             BackendMsg::BotsActionResult(result) => {
                 self.apply_bots_action_result(result, false, cx);
             }
+            BackendMsg::BotSendReadOnly => {
+                self.bots_pane
+                    .update(cx, |pane, cx| pane.lock_read_only_send(cx));
+            }
             BackendMsg::BotPromptResult(result) => {
                 self.apply_bots_action_result(result, true, cx);
             }
@@ -12263,6 +12267,10 @@ impl DeskApp {
             }
             BackendMsg::ProviderLimitReached(connection, notice) => {
                 self.open_limit_switch(connection, notice, cx)
+            }
+            BackendMsg::PersonalAssistChanged { revoked, .. } => {
+                self.settings_pane
+                    .update(cx, |pane, cx| pane.personal_access_changed(revoked, cx));
             }
             BackendMsg::ProviderAccountCreated(_, res) => match res {
                 Ok(()) => {
