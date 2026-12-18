@@ -144,7 +144,21 @@ private actor FakeAccess: PersonalDraftAccess {
 
     func createPersonalDraft(_ settings: ReplyStyleSettings, key: String, input: String) async throws -> PersonalDraftSource {
         keys.append(key)
+        if holdsCreation { await withCheckedContinuation { creation = $0 } }
         return try created.get()
+    }
+
+    private var holdsCreation = false
+    private var creation: CheckedContinuation<Void, Never>?
+
+    var creating: Bool { creation != nil }
+
+    func holdCreation() { holdsCreation = true }
+
+    func releaseCreation() {
+        holdsCreation = false
+        creation?.resume()
+        creation = nil
     }
 
     func applyPersonalStyle(_ settings: ReplyStyleSettings, to draft: PersonalDraftSource) async throws -> StyledPersonalDraft {
@@ -302,6 +316,7 @@ final class PersonalDraftTests: XCTestCase {
     @MainActor
     private func opened(_ access: FakeAccess) async throws -> PersonalDraftEditor {
         let editor = PersonalDraftEditor()
+        editor.bind(settings)
         editor.reopen(true)
         editor.type("감사 인사")
         editor.create(access, settings)
@@ -469,6 +484,248 @@ final class PersonalDraftTests: XCTestCase {
         XCTAssertEqual(editor.state?.phase, .closed)
     }
 
+    func testAnEditFromANewerRenderedVersionRejectsOlderOnes() {
+        var state = PersonalDraftState(source())
+        let first = state.version
+        XCTAssertTrue(state.edit(at: first, "첫째"))
+        let second = state.version
+        XCTAssertTrue(state.edit(at: second, "둘째"))
+        XCTAssertFalse(state.edit(at: first, "늦은 입력"))
+        XCTAssertEqual(state.body, "둘째")
+        XCTAssertTrue(state.edit(at: second, "둘째 이어쓰기"))
+        XCTAssertFalse(state.edit(at: first, "늦은 입력"))
+        XCTAssertTrue(state.edit(at: state.version, "셋째"))
+        XCTAssertFalse(state.edit(at: second, "늦은 입력"))
+        XCTAssertEqual(state.body, "셋째")
+    }
+
+    @MainActor
+    func testReconnectHidesAnOpenEditorUntilTheCheckSucceeds() async throws {
+        for drafted in [false, true] {
+            let access = FakeAccess()
+            let editor: PersonalDraftEditor
+            if drafted {
+                editor = try await opened(access)
+            } else {
+                editor = PersonalDraftEditor()
+                editor.bind(settings)
+                editor.reopen(true)
+                editor.type("감사 인사")
+            }
+            XCTAssertTrue(editor.confirmed)
+            await access.setExamples(.failure(.unconfirmed))
+            editor.refresh(access, settings) { XCTFail("an open editor must recheck") }
+            XCTAssertFalse(editor.confirmed)
+            try await wait { editor.recheckFailed }
+            XCTAssertFalse(editor.confirmed)
+
+            await access.setExamples(.success(["e1"]))
+            editor.recheck(access, settings)
+            XCTAssertFalse(editor.recheckFailed)
+            try await wait { editor.confirmed }
+            XCTAssertEqual(editor.input, drafted ? "" : "감사 인사")
+            XCTAssertEqual(editor.state?.body, drafted ? "감사합니다" : nil)
+
+            await access.setExamples(.failure(.denied))
+            editor.refresh(access, settings) { XCTFail("an open editor must recheck") }
+            XCTAssertFalse(editor.confirmed)
+            try await wait { editor.denials == 1 }
+            XCTAssertFalse(editor.opened)
+            XCTAssertNil(editor.state)
+            XCTAssertEqual(editor.input, "")
+        }
+    }
+
+    @MainActor
+    func testReconnectDuringCreationKeepsTheLateDraftHiddenUntilChecked() async throws {
+        let access = FakeAccess()
+        await access.holdCreation()
+        await access.setExamples(.failure(.unconfirmed))
+        let editor = PersonalDraftEditor()
+        editor.bind(settings)
+        editor.reopen(true)
+        editor.type("감사 인사")
+        editor.create(access, settings)
+        try await wait { await access.creating }
+        editor.refresh(access, settings) { XCTFail("an open editor must recheck") }
+        XCTAssertFalse(editor.confirmed)
+        await access.releaseCreation()
+        try await wait { editor.recheckFailed }
+        XCTAssertEqual(editor.state?.body, "감사합니다")
+        XCTAssertFalse(editor.confirmed)
+        await access.setExamples(.success(["e1"]))
+        editor.recheck(access, settings)
+        try await wait { editor.confirmed }
+        let keys = await access.requestKeys
+        XCTAssertEqual(keys.count, 1)
+    }
+
+    @MainActor
+    func testAnExampleChangeNeverStopsACreationOrARecheck() async throws {
+        let access = FakeAccess()
+        await access.holdCreation()
+        let editor = PersonalDraftEditor()
+        editor.bind(settings)
+        editor.reopen(true)
+        editor.type("감사 인사")
+        editor.create(access, settings)
+        try await wait { await access.creating }
+        editor.beginExamplesChange()
+        editor.cancelApply()
+        editor.examplesChanged()
+        XCTAssertTrue(editor.creating)
+        await access.releaseCreation()
+        try await wait { !editor.creating }
+        XCTAssertEqual(editor.state?.body, "감사합니다")
+        XCTAssertEqual(editor.state?.phase, .ready)
+        XCTAssertNil(editor.requestNotice)
+        editor.endExamplesChange()
+
+        await access.holdExamples()
+        editor.recheck(access, settings)
+        try await wait { await access.readingExamples }
+        editor.beginExamplesChange()
+        editor.cancelApply()
+        editor.examplesChanged()
+        XCTAssertFalse(editor.confirmed)
+        await access.releaseExamples()
+        try await wait { editor.confirmed }
+        editor.endExamplesChange()
+        XCTAssertEqual(editor.state?.body, "감사합니다")
+        let keys = await access.requestKeys
+        let reads = await access.reads
+        XCTAssertEqual(keys.count, 1)
+        XCTAssertEqual(reads, 1)
+    }
+
+    @MainActor
+    func testHidingACreationRecoversWithoutCreatingAgainUntilAsked() async throws {
+        for (background, rechecking) in [(false, false), (false, true), (true, false), (true, true)] {
+            let access = FakeAccess()
+            await access.holdCreation()
+            let editor = PersonalDraftEditor()
+            editor.bind(settings)
+            editor.reopen(true)
+            editor.type("감사 인사")
+            editor.create(access, settings)
+            try await wait { await access.creating }
+            if rechecking {
+                editor.refresh(access, settings) { XCTFail("an open editor must recheck") }
+            }
+            if background { editor.suspend() } else { editor.hide() }
+            XCTAssertFalse(editor.creating)
+            XCTAssertFalse(editor.confirmed)
+            XCTAssertEqual(editor.requestNotice, PersonalDraftEditor.unconfirmedRequest)
+
+            await access.releaseCreation()
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertNil(editor.state)
+            let hiddenReads = await access.reads
+            XCTAssertEqual(hiddenReads, 0)
+
+            XCTAssertEqual(editor.resume(), background)
+            await access.setExamples(.failure(.unconfirmed))
+            editor.refresh(access, settings) { XCTFail("an open editor must recheck") }
+            try await wait { editor.recheckFailed }
+            XCTAssertFalse(editor.confirmed)
+            await access.setExamples(.success(["e1"]))
+            editor.recheck(access, settings)
+            try await wait { editor.confirmed }
+            XCTAssertFalse(editor.recheckFailed)
+            XCTAssertFalse(editor.creating)
+            XCTAssertNil(editor.state)
+            XCTAssertEqual(editor.input, "감사 인사")
+            let recovered = await access.requestKeys
+            XCTAssertEqual(recovered.count, 1)
+
+            editor.create(access, settings)
+            try await wait { editor.state != nil }
+            XCTAssertFalse(editor.creating)
+            XCTAssertEqual(editor.state?.body, "감사합니다")
+            let retried = await access.requestKeys
+            XCTAssertEqual(retried, [recovered[0], recovered[0]])
+        }
+    }
+
+    @MainActor
+    func testReconnectCheckStillRunsWhenAnApplyIsInterrupted() async throws {
+        let interruptions: [@MainActor (PersonalDraftEditor, PersonalDraftVersion) -> Void] = [
+            { $0.edit(at: $1, "직접 고친 글") },
+            { editor, _ in editor.examplesChanged() },
+            { editor, _ in editor.beginExamplesChange() },
+        ]
+        for interrupt in interruptions {
+            let access = FakeAccess()
+            let editor = try await opened(access)
+            let at = try XCTUnwrap(editor.state).version
+            editor.apply(access, settings, at: at)
+            try await wait { await access.applying }
+            editor.refresh(access, settings) { XCTFail("an open editor must recheck") }
+            XCTAssertFalse(editor.confirmed)
+            interrupt(editor, at)
+            XCTAssertFalse(editor.confirmed)
+            try await wait { editor.confirmed }
+            await access.finishApply()
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertNotEqual(editor.state?.body, "고맙습니다")
+        }
+    }
+
+    @MainActor
+    func testAnOlderCheckCannotUncoverTheDraftWhileALoadIsQueued() async throws {
+        let access = FakeAccess()
+        let editor = try await opened(access)
+        await access.holdExamples()
+        editor.recheck(access, settings)
+        try await wait { await access.readingExamples }
+        XCTAssertFalse(editor.admitLoad(busy: true))
+        var loads = 0
+        editor.refresh(access, settings) { loads += 1 }
+        XCTAssertEqual(loads, 1)
+        await access.releaseExamples()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(editor.confirmed)
+        editor.recheck(access, settings)
+        try await wait { editor.confirmed }
+        XCTAssertEqual(editor.state?.body, "감사합니다")
+    }
+
+    @MainActor
+    func testQueuedLoadsWaitForTheForeground() async throws {
+        let access = FakeAccess()
+        let editor = try await opened(access)
+        var loads = 0
+        let load: () -> Void = {
+            if editor.admitLoad(busy: false) { loads += 1 }
+        }
+        XCTAssertFalse(editor.admitLoad(busy: true))
+        XCTAssertTrue(editor.loadQueued)
+        load()
+        XCTAssertEqual(loads, 1)
+        XCTAssertFalse(editor.loadQueued)
+
+        XCTAssertFalse(editor.admitLoad(busy: true))
+        editor.suspend()
+        load()
+        XCTAssertEqual(loads, 1)
+        XCTAssertTrue(editor.loadQueued)
+        XCTAssertTrue(editor.resume())
+        editor.refresh(access, settings) { load() }
+        XCTAssertEqual(loads, 2)
+        XCTAssertFalse(editor.loadQueued)
+        XCTAssertFalse(editor.confirmed)
+        editor.recheck(access, settings)
+        try await wait { editor.confirmed }
+
+        editor.suspend()
+        load()
+        editor.dropQueuedLoad()
+        XCTAssertTrue(editor.resume())
+        editor.refresh(access, settings) { load() }
+        XCTAssertEqual(loads, 2)
+        try await wait { editor.confirmed }
+    }
+
     @MainActor
     func testHiddenDraftStaysHiddenUntilARecheckSucceeds() async throws {
         let access = FakeAccess()
@@ -514,6 +771,7 @@ final class PersonalDraftTests: XCTestCase {
         let access = FakeAccess()
         let editor = PersonalDraftEditor()
         var loads = 0
+        editor.bind(settings)
         editor.reopen(true)
         editor.type("감사 인사")
         editor.suspend()
@@ -548,6 +806,7 @@ final class PersonalDraftTests: XCTestCase {
             Self.stylePath: [Self.style("e1")],
         ])
         let editor = PersonalDraftEditor()
+        editor.bind(settings)
         editor.reopen(true)
         editor.hide()
         editor.refresh(client, settings) { XCTFail("an open editor must recheck") }
@@ -559,10 +818,16 @@ final class PersonalDraftTests: XCTestCase {
         applying.apply(access, settings, at: try XCTUnwrap(applying.state).version)
         try await wait { await access.applying }
         applying.refresh(access, settings) { XCTFail("an open editor must recheck") }
+        XCTAssertEqual(applying.state?.phase, .pending)
+        XCTAssertFalse(applying.confirmed)
+        let before = await access.reads
+        XCTAssertEqual(before, 0)
         await access.finishApply()
-        try await wait { applying.state?.phase == .applied }
-        let reads = await access.reads
-        XCTAssertEqual(reads, 0)
+        try await wait { applying.confirmed }
+        XCTAssertEqual(applying.state?.phase, .applied)
+        XCTAssertEqual(applying.state?.body, "고맙습니다")
+        let after = await access.reads
+        XCTAssertEqual(after, 1)
     }
 
     @MainActor
@@ -586,24 +851,25 @@ final class PersonalDraftTests: XCTestCase {
     }
 
     @MainActor
-    func testAnotherAccountOrDeviceClearsTheDraftBeforeAnyOperation() async throws {
+    func testOnlyASettingsUpdateChangesTheOwnerAndStaleActionsAreIgnored() async throws {
         for changed in [
             ReplyStyleContext(accountId: "user:2", deviceId: "ios.2"),
             ReplyStyleContext(accountId: "user:1", deviceId: "ios.3"),
         ] {
             let other = ReplyStyleSettings(identity: changed, count: 1)
             let operations: [@MainActor (PersonalDraftEditor, FakeAccess, PersonalDraftVersion) -> Void] = [
-                { editor, _, _ in editor.bind(other) },
                 { editor, access, at in editor.apply(access, other, at: at) },
                 { editor, access, _ in editor.recheck(access, other) },
+                { editor, access, _ in editor.refresh(access, other) {} },
                 { editor, access, _ in editor.create(access, other) },
             ]
             for operation in operations {
                 let access = FakeAccess()
                 let editor = try await opened(access)
                 operation(editor, access, try XCTUnwrap(editor.state).version)
-                XCTAssertNil(editor.state)
-                XCTAssertFalse(editor.opened)
+                XCTAssertEqual(editor.state?.body, "감사합니다")
+                XCTAssertEqual(editor.state?.phase, .ready)
+                XCTAssertTrue(editor.confirmed)
                 try await Task.sleep(for: .milliseconds(20))
                 let applying = await access.applying
                 let reads = await access.reads
@@ -611,7 +877,25 @@ final class PersonalDraftTests: XCTestCase {
                 XCTAssertFalse(applying)
                 XCTAssertEqual(reads, 0)
                 XCTAssertEqual(keys.count, 1)
+                XCTAssertFalse(editor.bind(settings))
             }
+
+            let access = FakeAccess()
+            let editor = try await opened(access)
+            XCTAssertTrue(editor.bind(other))
+            XCTAssertNil(editor.state)
+            XCTAssertFalse(editor.opened)
+            editor.reopen(true)
+            editor.type("새 계정의 글")
+            editor.create(access, settings)
+            editor.recheck(access, settings)
+            XCTAssertFalse(editor.creating)
+            XCTAssertTrue(editor.opened)
+            XCTAssertTrue(editor.confirmed)
+            XCTAssertEqual(editor.input, "새 계정의 글")
+            XCTAssertFalse(editor.bind(other))
+            editor.create(access, other)
+            XCTAssertTrue(editor.creating)
         }
     }
 

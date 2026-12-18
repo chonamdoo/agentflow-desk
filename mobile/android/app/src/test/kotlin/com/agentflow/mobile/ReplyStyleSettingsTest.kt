@@ -52,9 +52,13 @@ class ReplyStyleSettingsTest {
         var checks = 0
         var examples: PersonalDraftOutcome<List<String>> = PersonalDraftOutcome.Success(listOf("e1"))
 
+        var saved: ReplyStyleResult = ReplyStyleResult.Retry
+        var saveGate: CompletableDeferred<Unit>? = null
+
         override suspend fun save(text: String): ReplyStyleResult {
             posts += 1
-            return ReplyStyleResult.Retry
+            saveGate?.await()
+            return saved
         }
         override suspend fun revoke(): ReplyStyleResult {
             posts += 1
@@ -203,6 +207,50 @@ class ReplyStyleSettingsTest {
     }
 
     @Test
+    fun aHiddenComposerReturnsOnlyAfterASuccessfulReload() {
+        val repository = FakeRepository(ready)
+        launch(repository)
+        openComposer()
+        val gate = CompletableDeferred<Unit>()
+        repository.gate = gate
+        repository.result = ReplyStyleResult.Retry
+        returnToForeground()
+        assertEquals(2, repository.opens)
+        compose.onNodeWithText("감사 인사").assertDoesNotExist()
+        compose.runOnIdle { gate.complete(Unit) }
+        compose.onNodeWithText("다시 확인").assertExists()
+        compose.onNodeWithText("감사 인사").assertDoesNotExist()
+        repository.result = ready
+        compose.onNodeWithText("다시 확인").performScrollTo().performClick()
+        compose.onNodeWithText("감사 인사").assertExists()
+        assertEquals(3, repository.opens)
+        assertEquals(0, session.checks)
+        assertEquals(0, session.posts)
+    }
+
+    @Test
+    fun aStaleAnswerInTheBackgroundDoesNotUncoverTheComposer() {
+        val repository = FakeRepository(ready)
+        launch(repository)
+        openComposer()
+        val old = CompletableDeferred<Unit>()
+        val fresh = CompletableDeferred<Unit>()
+        repository.gate = old
+        reconnect()
+        move(Lifecycle.State.CREATED)
+        compose.runOnIdle { old.complete(Unit) }
+        compose.onNodeWithText("감사 인사").assertDoesNotExist()
+        repository.gate = fresh
+        move(Lifecycle.State.RESUMED)
+        assertEquals(3, repository.opens)
+        compose.onNodeWithText("감사 인사").assertDoesNotExist()
+        compose.runOnIdle { fresh.complete(Unit) }
+        compose.onNodeWithText("감사 인사").assertExists()
+        assertEquals(0, session.checks)
+        assertEquals(0, session.posts)
+    }
+
+    @Test
     fun aReconnectDuringAFailingLoadRetriesOnce() {
         val gate = CompletableDeferred<Unit>()
         val repository = FakeRepository(ReplyStyleResult.Retry).apply { this.gate = gate }
@@ -214,6 +262,119 @@ class ReplyStyleSettingsTest {
         compose.runOnIdle { gate.complete(Unit) }
         compose.onNodeWithText("개인 답장 예문").assertExists()
         assertEquals(2, repository.opens)
+    }
+
+    @Test
+    fun aReconnectDuringALoadChecksAgainWithoutShowingTheOldReadyAnswer() {
+        val old = CompletableDeferred<Unit>()
+        val fresh = CompletableDeferred<Unit>()
+        val repository = FakeRepository(ready).apply { gate = old }
+        launch(repository)
+        repository.result = ReplyStyleResult.Denied
+        repository.gate = fresh
+        reconnect()
+        compose.runOnIdle { old.complete(Unit) }
+        compose.waitForIdle()
+        assertEquals(2, repository.opens)
+        compose.onNodeWithText("개인 답장 예문").assertDoesNotExist()
+        compose.runOnIdle { fresh.complete(Unit) }
+        compose.onNodeWithTag("reply-style-unavailable").assertExists()
+        compose.onNodeWithText("개인 답장 예문").assertDoesNotExist()
+        assertEquals(2, repository.opens)
+    }
+
+    @Test
+    fun aReconnectDuringALoadChecksAgainAfterAnOldDenial() {
+        val gate = CompletableDeferred<Unit>()
+        val repository = FakeRepository(ReplyStyleResult.Denied).apply { this.gate = gate }
+        launch(repository)
+        repository.result = ready
+        reconnect()
+        compose.runOnIdle { gate.complete(Unit) }
+        compose.onNodeWithText("개인 답장 예문").assertExists()
+        assertEquals(2, repository.opens)
+    }
+
+    @Test
+    fun anOldDenialStillClearsTheComposerBeforeTheQueuedCheck() {
+        val repository = FakeRepository(ready)
+        launch(repository)
+        openComposer()
+        val gate = CompletableDeferred<Unit>()
+        repository.gate = gate
+        repository.result = ReplyStyleResult.Denied
+        reconnect()
+        repository.result = ready
+        reconnect()
+        compose.runOnIdle { gate.complete(Unit) }
+        compose.onNodeWithText("개인 답장 예문").assertExists()
+        compose.onNodeWithText("감사 인사").assertDoesNotExist()
+        assertEquals(3, repository.opens)
+    }
+
+    @Test
+    fun aReconnectDuringARejectedSaveChecksAgainAndKeepsTheReason() {
+        val gate = CompletableDeferred<Unit>()
+        session.saved = ReplyStyleResult.Rejected
+        session.saveGate = gate
+        val repository = FakeRepository(ready)
+        launch(repository)
+        compose.onNodeWithText("민감한 정보를 빼고 답장 예문을 입력하세요").performScrollTo().performTextInput("감사합니다 예문")
+        compose.onNodeWithText("예문 저장").performScrollTo().performClick()
+        compose.waitForIdle()
+        reconnect()
+        assertEquals(1, repository.opens)
+        compose.runOnIdle { gate.complete(Unit) }
+        compose.onNodeWithText("예문을 저장하지 못했어요. 입력 내용을 확인하세요.").assertExists()
+        compose.onNodeWithText("감사합니다 예문").assertExists()
+        assertEquals(2, repository.opens)
+        assertEquals(1, session.posts)
+    }
+
+    @Test
+    fun aQueuedCheckWaitsForTheForeground() {
+        val gate = CompletableDeferred<Unit>()
+        val repository = FakeRepository(ReplyStyleResult.Retry).apply { this.gate = gate }
+        launch(repository)
+        repository.result = ready
+        reconnect()
+        move(Lifecycle.State.CREATED)
+        compose.runOnIdle { gate.complete(Unit) }
+        compose.waitForIdle()
+        assertEquals(1, repository.opens)
+        move(Lifecycle.State.RESUMED)
+        assertEquals(2, repository.opens)
+        compose.onNodeWithText("개인 답장 예문").assertExists()
+    }
+
+    @Test
+    fun aStaleAnswerInTheBackgroundDoesNotUncoverTheDraft() {
+        val repository = FakeRepository(ready)
+        launch(repository)
+        openComposer()
+        compose.onNodeWithText("초안 만들기").performScrollTo().performClick()
+        compose.onNodeWithText("감사합니다").assertExists()
+        val old = CompletableDeferred<Unit>()
+        val fresh = CompletableDeferred<Unit>()
+        repository.gate = old
+        compose.runOnIdle { assertTrue(events.tryEmit(DeskRealtimeEvent.PersonalStyleChanged(1L))) }
+        compose.waitForIdle()
+        reconnect()
+        val checks = session.checks
+        move(Lifecycle.State.CREATED)
+        compose.runOnIdle { old.complete(Unit) }
+        compose.waitForIdle()
+        assertEquals(2, repository.opens)
+        compose.onNodeWithText("감사합니다").assertDoesNotExist()
+        repository.gate = fresh
+        move(Lifecycle.State.RESUMED)
+        assertEquals(3, repository.opens)
+        assertEquals(checks, session.checks)
+        compose.onNodeWithText("감사합니다").assertDoesNotExist()
+        compose.runOnIdle { fresh.complete(Unit) }
+        compose.onNodeWithText("감사합니다").assertExists()
+        assertEquals(checks + 1, session.checks)
+        assertEquals(1, session.posts)
     }
 
     @Test

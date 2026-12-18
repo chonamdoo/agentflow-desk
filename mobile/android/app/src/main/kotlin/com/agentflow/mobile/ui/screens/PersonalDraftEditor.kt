@@ -116,7 +116,8 @@ internal class PersonalDraftEditor(
     }
 
     fun create(session: ReplyStyleSession) {
-        if (!opened || creating || state != null || !owns(session) || !session.canRequestDraft(input)) return
+        if (!opened || !confirmed || creating || state != null) return
+        if (!owns(session) || !session.canRequestDraft(input)) return
         val text = input
         val key = request.keyFor(text)
         creating = true
@@ -149,9 +150,9 @@ internal class PersonalDraftEditor(
         val accepted = typing?.takeIf { it.last == revision } ?: revision..revision
         if (at.revision !in accepted) return
         val edited = current.edit(current.version, text)
+        typing = at.revision..edited.version.revision
         if (edited === current) return
         if (current.phase == PersonalDraftPhase.PENDING) stop()
-        typing = accepted.first..edited.version.revision
         state = edited
     }
 
@@ -213,12 +214,23 @@ internal class PersonalDraftEditor(
             requestNotice = REQUEST_UNCONFIRMED
         }
         state = state?.cancel()
-        if (state != null) confirmed = false
+        if (opened) confirmed = false
+    }
+
+    fun reloaded(session: ReplyStyleSession) {
+        if (confirmed || !foreground || !owns(session)) return
+        if (state != null) {
+            recheck(session)
+        } else {
+            stop()
+            recheckFailed = false
+            confirmed = true
+        }
     }
 
     fun recheck(session: ReplyStyleSession) {
         val current = state
-        if (!foreground || current == null || current.phase == PersonalDraftPhase.PENDING || !owns(session)) return
+        if (!foreground || !opened || creating || current?.phase == PersonalDraftPhase.PENDING || !owns(session)) return
         recheckFailed = false
         launchRequest {
             val outcome = session.checkExamples()
@@ -226,7 +238,7 @@ internal class PersonalDraftEditor(
             if (outcome == PersonalDraftOutcome.Denied) {
                 deny()
             } else {
-                state = state?.rechecked(current.version, outcome)
+                if (current != null) state = state?.rechecked(current.version, outcome)
                 if (outcome is PersonalDraftOutcome.Success) confirmed = true else recheckFailed = true
             }
         }

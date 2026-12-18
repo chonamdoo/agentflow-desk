@@ -9,7 +9,6 @@ struct ReplyStyleSettingsView: View {
     @State private var draft = ""
     @State private var failure: String?
     @State private var busy = false
-    @State private var reload = false
     @State private var confirming = false
     @State private var request: Task<Void, Never>?
     @State private var editor = PersonalDraftEditor()
@@ -84,17 +83,14 @@ struct ReplyStyleSettingsView: View {
         draft = ""
         confirming = false
         busy = false
-        reload = false
+        editor.dropQueuedLoad()
         editor.endExamplesChange()
     }
 
     private func perform(_ action: ReplyStyleAction) {
-        guard !busy else {
-            if case .load = action { reload = true }
-            return
-        }
-        busy = true
         let mutation = if case .load = action { false } else { true }
+        guard mutation ? !busy : editor.admitLoad(busy: busy) else { return }
+        busy = true
         if mutation { editor.beginExamplesChange() }
         request = Task {
             do {
@@ -134,10 +130,7 @@ struct ReplyStyleSettingsView: View {
             busy = false
             request = nil
             if mutation { editor.endExamplesChange() }
-            if reload {
-                reload = false
-                perform(.load)
-            }
+            if editor.loadQueued { perform(.load) }
         }
     }
 }

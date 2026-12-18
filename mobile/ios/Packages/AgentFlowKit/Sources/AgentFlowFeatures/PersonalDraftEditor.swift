@@ -58,9 +58,8 @@ struct PersonalDraftState {
     mutating func edit(at: PersonalDraftVersion, _ text: String) -> Bool {
         guard at.source == version.source, (typingStart...version.revision).contains(at.revision),
               !text.utf8.elementsEqual(body.utf8) else { return false }
-        let start = typingStart
         write(text, .closed)
-        typingStart = start
+        typingStart = at.revision
         return true
     }
 
@@ -113,13 +112,9 @@ struct PersonalDraftState {
         }
     }
 
-    mutating func rechecked(at: PersonalDraftVersion, _ current: [String]?) {
-        guard at == version, phase == .applied else { return }
-        if let current {
-            if current != examples { restore(.examplesChanged) }
-        } else {
-            restore(.failed)
-        }
+    mutating func rechecked(at: PersonalDraftVersion, _ current: [String]) {
+        guard at == version, phase == .applied, current != examples else { return }
+        restore(.examplesChanged)
     }
 }
 
@@ -158,6 +153,15 @@ final class PersonalDraftEditor {
     @ObservationIgnored private var owner: ReplyStyleContext?
     @ObservationIgnored private var request = PersonalDraftRequest()
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var deferredCheck: (access: any PersonalDraftAccess, settings: ReplyStyleSettings)?
+    @ObservationIgnored private(set) var loadQueued = false
+
+    func admitLoad(busy: Bool) -> Bool {
+        loadQueued = busy || suspended
+        return !loadQueued
+    }
+
+    func dropQueuedLoad() { loadQueued = false }
 
     @discardableResult
     func bind(_ settings: ReplyStyleSettings) -> Bool {
@@ -172,8 +176,15 @@ final class PersonalDraftEditor {
         task = nil
     }
 
+    private func runDeferredCheck() {
+        guard let next = deferredCheck else { return }
+        deferredCheck = nil
+        recheck(next.access, next.settings)
+    }
+
     func reopen(_ open: Bool) {
         stop()
+        deferredCheck = nil
         recheckFailed = false
         request = PersonalDraftRequest()
         opened = open
@@ -193,7 +204,7 @@ final class PersonalDraftEditor {
     }
 
     func create(_ access: any PersonalDraftAccess, _ settings: ReplyStyleSettings) {
-        guard !bind(settings), !suspended, confirmed, opened, !creating, state == nil,
+        guard owner == settings.identity, !suspended, confirmed, opened, !creating, state == nil,
               settings.canRequestDraft(input) else { return }
         let text = input
         let key = request.key(for: text)
@@ -227,11 +238,15 @@ final class PersonalDraftEditor {
     func edit(at: PersonalDraftVersion, _ text: String) {
         let pending = state?.phase == .pending
         guard state?.edit(at: at, text) == true else { return }
-        if pending { stop() }
+        if pending {
+            stop()
+            runDeferredCheck()
+        }
     }
 
     func apply(_ access: any PersonalDraftAccess, _ settings: ReplyStyleSettings, at: PersonalDraftVersion) {
-        guard !bind(settings), !suspended, confirmed, !examplesLocked, state?.start(at: at) == true else { return }
+        guard owner == settings.identity, !suspended, confirmed, !examplesLocked,
+              state?.start(at: at) == true else { return }
         run {
             try await access.applyPersonalStyle(settings, to: at.source)
         } finish: { editor, result in
@@ -245,6 +260,7 @@ final class PersonalDraftEditor {
         guard state?.phase == .pending else { return }
         stop()
         state?.cancel()
+        runDeferredCheck()
     }
 
     func beginExamplesChange() {
@@ -255,12 +271,15 @@ final class PersonalDraftEditor {
     func endExamplesChange() { examplesLocked = false }
 
     func examplesChanged() {
-        if state?.phase == .pending { stop() }
+        let pending = state?.phase == .pending
+        if pending { stop() }
         state?.examplesChanged()
+        if pending { runDeferredCheck() }
     }
 
     func hide() {
         stop()
+        deferredCheck = nil
         recheckFailed = false
         if creating {
             creating = false
@@ -283,13 +302,27 @@ final class PersonalDraftEditor {
 
     func refresh(_ access: any PersonalDraftAccess, _ settings: ReplyStyleSettings?, load: () -> Void) {
         guard !suspended else { return }
-        if opened, let settings { recheck(access, settings) } else { load() }
+        if opened, !loadQueued, let settings {
+            recheck(access, settings)
+        } else {
+            if opened {
+                if !creating, state?.phase != .pending { stop() }
+                confirmed = false
+                recheckFailed = false
+            }
+            load()
+        }
     }
 
     func recheck(_ access: any PersonalDraftAccess, _ settings: ReplyStyleSettings) {
-        guard !bind(settings), !suspended, opened, !creating, state?.phase != .pending else { return }
-        let at = state?.version
+        guard owner == settings.identity, !suspended, opened else { return }
+        confirmed = false
         recheckFailed = false
+        guard !creating, state?.phase != .pending else {
+            deferredCheck = (access, settings)
+            return
+        }
+        let at = state?.version
         run {
             try await access.personalExamples(settings)
         } finish: { editor, result in
@@ -298,11 +331,7 @@ final class PersonalDraftEditor {
                 if let at { editor.state?.rechecked(at: at, examples) }
                 editor.confirmed = true
             case .failure:
-                if editor.confirmed {
-                    if let at { editor.state?.rechecked(at: at, nil) }
-                } else {
-                    editor.recheckFailed = true
-                }
+                editor.recheckFailed = true
             }
         }
     }
@@ -326,6 +355,7 @@ final class PersonalDraftEditor {
                 self.denials += 1
             } else {
                 finish(self, result)
+                self.runDeferredCheck()
             }
         }
     }

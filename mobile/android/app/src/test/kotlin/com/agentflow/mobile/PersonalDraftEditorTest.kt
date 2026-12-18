@@ -175,6 +175,79 @@ class PersonalDraftEditorTest {
     }
 
     @Test
+    fun aHiddenComposerKeepsItsInputUntilARecheckSucceeds() = runTest {
+        val session = FakeSession()
+        val editor = PersonalDraftEditor(this) {}
+        editor.reopen(true)
+        editor.type("감사 인사")
+        editor.hide()
+        assertFalse(editor.confirmed)
+        editor.create(session)
+        runCurrent()
+        assertTrue(session.keys.isEmpty())
+        session.examples = PersonalDraftOutcome.Unconfirmed
+        editor.recheck(session)
+        runCurrent()
+        assertFalse(editor.confirmed)
+        assertTrue(editor.recheckFailed)
+        session.examples = PersonalDraftOutcome.Success(listOf("e1"))
+        editor.recheck(session)
+        runCurrent()
+        assertTrue(editor.confirmed)
+        assertFalse(editor.recheckFailed)
+        assertEquals("감사 인사", editor.input)
+    }
+
+    @Test
+    fun aReloadUncoversTheComposerOnlyInTheForegroundAndForTheSameIdentity() = runTest {
+        val session = FakeSession()
+        val editor = PersonalDraftEditor(this) {}
+        editor.bind(session)
+        editor.reopen(true)
+        editor.type("감사 인사")
+        editor.enterBackground()
+        editor.reloaded(session)
+        assertFalse(editor.confirmed)
+        editor.enterForeground()
+        assertFalse(editor.confirmed)
+        editor.reloaded(FakeSession("user:2/device:1"))
+        assertFalse(editor.confirmed)
+        editor.reloaded(session)
+        assertTrue(editor.confirmed)
+        assertEquals("감사 인사", editor.input)
+    }
+
+    @Test
+    fun deniedAccessClearsAHiddenComposer() = runTest {
+        val session = FakeSession().apply { examples = PersonalDraftOutcome.Denied }
+        var denied = 0
+        val editor = PersonalDraftEditor(this) { denied += 1 }
+        editor.reopen(true)
+        editor.type("감사 인사")
+        editor.hide()
+        editor.recheck(session)
+        runCurrent()
+        assertFalse(editor.opened)
+        assertEquals("", editor.input)
+        assertEquals(1, denied)
+    }
+
+    @Test
+    fun hidingInvalidatesALateComposerRecheck() = runTest {
+        val late = CompletableDeferred<Unit>()
+        val session = FakeSession().apply { examplesCheck = late }
+        val editor = PersonalDraftEditor(this) {}
+        editor.reopen(true)
+        editor.hide()
+        editor.recheck(session)
+        runCurrent()
+        editor.hide()
+        late.complete(Unit)
+        runCurrent()
+        assertFalse(editor.confirmed)
+    }
+
+    @Test
     fun anotherIdentityClearsTheEditorAndOldSessionsCannotAct() = runTest {
         for (access in listOf("user:2/device:1", "user:1/device:2")) {
             val old = FakeSession()
@@ -293,6 +366,34 @@ class PersonalDraftEditorTest {
             assertEquals(text, editor.state?.body)
             if (index % 3 == 2) rendered = requireNotNull(editor.state).version
         }
+    }
+
+    @Test
+    fun anEditFromANewerRenderRejectsDelayedEditsFromOlderRenders() = runTest {
+        val editor = opened(FakeSession())
+        val first = requireNotNull(editor.state).version
+        editor.edit(first, "첫 편집")
+        val second = requireNotNull(editor.state).version
+        editor.edit(first, "첫 편집 계속")
+        assertEquals("첫 편집 계속", editor.state?.body)
+        editor.edit(second, "둘째 편집")
+        editor.edit(first, "늦은 편집")
+        assertEquals("둘째 편집", editor.state?.body)
+        editor.edit(second, "둘째 편집 계속")
+        assertEquals("둘째 편집 계속", editor.state?.body)
+    }
+
+    @Test
+    fun anUnchangedEditFromANewerRenderAlsoRejectsOlderRenders() = runTest {
+        val editor = opened(FakeSession())
+        val first = requireNotNull(editor.state).version
+        editor.edit(first, "첫 편집")
+        val second = requireNotNull(editor.state).version
+        editor.edit(second, "첫 편집")
+        editor.edit(first, "늦은 편집")
+        assertEquals("첫 편집", editor.state?.body)
+        editor.edit(second, "새 편집")
+        assertEquals("새 편집", editor.state?.body)
     }
 
     @Test

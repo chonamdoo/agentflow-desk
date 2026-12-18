@@ -34,6 +34,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
+private const val OPEN_FAILED = "예문 설정을 확인하지 못했어요."
+
 @Composable
 internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = hiltViewModel()) {
     key(host, model) {
@@ -65,7 +67,12 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
             val unsubscribe = model.onInvalidation { scope.launch { reset() } }
             onDispose { unsubscribe() }
         }
-        fun perform(message: String, mutation: Boolean = true, action: suspend () -> ReplyStyleResult) {
+        fun perform(
+            message: String,
+            mutation: Boolean = true,
+            notice: String? = null,
+            action: suspend () -> ReplyStyleResult,
+        ) {
             if (busy) return
             busy = true
             if (mutation) editor.beginExamplesChange()
@@ -73,17 +80,19 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
                 val result = action()
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 if (mutation) editor.endExamplesChange()
-                failure = null
-                if (result == ReplyStyleResult.Rejected && session != null) {
+                failure = notice.takeIf { result is ReplyStyleResult.Ready }
+                val rejected = result == ReplyStyleResult.Rejected && session != null
+                if (rejected) {
                     failure = "예문을 저장하지 못했어요. 입력 내용을 확인하세요."
                 } else {
                     if (mutation) editor.examplesChanged()
-                    session = (result as? ReplyStyleResult.Ready)?.session
-                    if (mutation || session == null) draft = ""
+                    if (result !is ReplyStyleResult.Ready) session = null
+                    if (mutation || result !is ReplyStyleResult.Ready) draft = ""
                     when (result) {
-                        is ReplyStyleResult.Ready -> {
+                        is ReplyStyleResult.Ready -> if (!resolveQueued) {
+                            session = result.session
                             editor.bind(result.session)
-                            if (!editor.confirmed) editor.recheck(result.session)
+                            editor.reloaded(result.session)
                         }
                         ReplyStyleResult.Retry -> {
                             failure = message
@@ -93,17 +102,26 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
                     }
                 }
                 busy = false
-                val resolveAgain = resolveQueued && result == ReplyStyleResult.Retry
-                resolveQueued = false
-                if (resolveAgain) perform(message, mutation = false) { model.open(host) }
+                if (resolveQueued && !stopped) {
+                    resolveQueued = false
+                    val kept = failure.takeIf { rejected || result is ReplyStyleResult.Ready }
+                    perform(failure ?: OPEN_FAILED, mutation = false, notice = kept) { model.open(host) }
+                }
             }
         }
-        fun refresh() = perform(failure ?: "예문 설정을 확인하지 못했어요.", mutation = false) { model.open(host) }
+        fun refresh() = perform(failure ?: OPEN_FAILED, mutation = false) { model.open(host) }
         fun resolveAccess() {
             if (stopped) return
-            if (busy) resolveQueued = true
             val current = session
-            if (current != null && editor.state != null) editor.recheck(current) else refresh()
+            if (busy) {
+                resolveQueued = true
+                if (current != null && editor.state != null) editor.recheck(current)
+            } else if (!resolveQueued && current != null && editor.state != null) {
+                editor.recheck(current)
+            } else {
+                resolveQueued = false
+                refresh()
+            }
         }
         LaunchedEffect(model) { refresh() }
         LaunchedEffect(model) {
