@@ -54,12 +54,14 @@ P
 }
 reduced() { printf 'SYMMETRY Symmetry\nVIEW view\n'; }
 safety() {
-  { head_of Spec "$3" "$3" '{TRUE, FALSE}' TRUE 1 FALSE TRUE "$2"; reduced
+  { head_of Spec "$3" "$3" '{TRUE, FALSE}' TRUE 1 FALSE TRUE "$2"
+    printf 'VIEW view\n'
     printf 'INVARIANTS\n'
     printf '  %s\n' TypeOK NoStaleReopen BlockedUntilFreshFull NoReopenSubmitted \
       NoDuplicateWrite NoReadOnlySend ScreenMatchesServer
     printf 'PROPERTIES\n'
-    printf '  %s\n' DamageKeepsScreen OnlyTargetChanges NoNeedlessBlock OnlyTapSends
+    printf '  %s\n' DamageKeepsScreen OnlyTargetChanges NoNeedlessBlock OnlyTapSends \
+      OwedUntilAccepted
   } > "cfg/$1.cfg"
 }
 live() {
@@ -74,6 +76,10 @@ witness() {
   { head_of "$4" '{s1}' '{s1}' '{TRUE}' TRUE 1 "$5" TRUE none; reduced
     printf '%s %s\n' "$2" "$3"; } > "cfg/$1.cfg"
 }
+rejected() {
+  { head_of "$2" '{s1}' '{s1}' '{TRUE}' TRUE 1 TRUE TRUE "$3"
+    printf 'PROPERTIES RejectedKeepsOwed\n'; } > "cfg/$1.cfg"
+}
 
 safety safety-good none '{s1}'
 safety safety-cross none '{s2}'
@@ -85,6 +91,10 @@ while read -r name kind monitor; do mutant "$name" "$kind" "$monitor"; done < mu
 witness wit-release PROPERTIES NeverReleased Spec FALSE
 witness wit-write INVARIANTS NeverWrittenAfterRecovery AfterAmbiguousSpec TRUE
 witness wit-offlineOther INVARIANTS NeverIndependentOffline Spec FALSE
+rejected late-good LateDeliverySpec none
+rejected late-rejectedSettles LateDeliverySpec rejectedSettles
+rejected older-good OlderDeliverySpec none
+rejected older-rejectedSettles OlderDeliverySpec rejectedSettles
 sha Session.tla mutants.txt run.sh "$JAR" cfg/*.cfg > inputs.sha256
 
 total=0
@@ -136,23 +146,27 @@ fail() {
   record "$want:$3" "$verdict"
 }
 pristine() {
-  pass safety-good 112638
-  pass safety-cross 65672
+  pass safety-good 105753
+  pass safety-cross 129495
   pass live-good 12424
 }
 
 pristine
-pass safety-neverRelease 117148
+pass safety-neverRelease 159082
 fail live-neverRelease TEMPORAL Recovers
 fail live-offlineForever TEMPORAL Recovers
 while read -r name kind monitor; do fail "mut-$name-$monitor" "$kind" "$monitor"; done < mutants.txt
 fail wit-release PROPERTIES NeverReleased
 fail wit-write INVARIANTS NeverWrittenAfterRecovery
 fail wit-offlineOther INVARIANTS NeverIndependentOffline
+pass late-good 80
+fail late-rejectedSettles PROPERTIES RejectedKeepsOwed
+pass older-good 194
+fail older-rejectedSettles PROPERTIES RejectedKeepsOwed
 pristine
 
 sha -c inputs.sha256 > inputs.check || bad=$((bad + 1))
-[ "$total" -eq 30 ] || bad=$((bad + 1))
+[ "$total" -eq 35 ] || bad=$((bad + 1))
 if [ "$bad" -eq 0 ]; then verdict=PASS; else verdict=FAIL; fi
 printf '%s runs=%s mismatches=%s\n' "$verdict" "$total" "$bad" | tee verdict.txt
 sha verdict.txt results.tsv inputs.sha256 inputs.check logs/*.log > sealed.sha256

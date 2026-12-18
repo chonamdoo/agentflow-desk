@@ -190,6 +190,10 @@ public enum GenUiActivityMapper {
         return false
     }
 
+    static func hasReadableFields(_ block: [String: JsonValue], blockId: String) -> Bool {
+        !isFlatForm(block, blockId: blockId) || agreedFields(in: block) != nil
+    }
+
     private static func agreedFields(in block: [String: JsonValue]) -> JsonValue? {
         let nested = block["content"]?.objectValue
         let containers = [block, block["payload"]?.objectValue, nested, nested?["payload"]?.objectValue]

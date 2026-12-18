@@ -16,3 +16,4 @@ closeOnAmbiguous PROPERTIES DamageKeepsScreen
 holdOnDefinite PROPERTIES OnlyTargetChanges
 holdAllSessions PROPERTIES NoNeedlessBlock
 autoSubmit PROPERTIES OnlyTapSends
+rejectedSettles PROPERTIES OwedUntilAccepted

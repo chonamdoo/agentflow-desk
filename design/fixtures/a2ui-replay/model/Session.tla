@@ -75,8 +75,13 @@ Accepts(s, r, token) ==
   /\ token \/ M("ignoreToken")
   /\ M("ignoreVersion") \/ \A b \in Bots : r.ver >= ver[<<s, b>>]
 
+Settles(s, r, token) ==
+  /\ r.fresh
+  /\ \/ token /\ \A b \in Bots : r.ver >= ver[<<s, b>>]
+     \/ M("rejectedSettles")
+
 Absorb(s, r, token) ==
-  /\ owed' = IF Observe /\ r.fresh THEN [c \in Cards |-> IF c[1] = s THEN FALSE ELSE owed[c]] ELSE owed
+  /\ owed' = IF Observe /\ Settles(s, r, token) THEN [c \in Cards |-> IF c[1] = s THEN FALSE ELSE owed[c]] ELSE owed
   /\ told' = IF Observe /\ token THEN [c \in Cards |-> IF c[1] = s THEN Max(told[c], r.ver) ELSE told[c]] ELSE told
   /\ IF Accepts(s, r, token)
      THEN /\ st' = [c \in Cards |-> IF c[1] = s THEN Truth(c, r.ver) ELSE st[c]]
@@ -235,6 +240,22 @@ Delivery == \A s \in Requesting : SF_vars(Request(s)) /\ SF_vars(DeliverCur(s))
 FairSpec == Spec /\ Delivery /\ WF_vars(Reconnect)
 OfflineForeverSpec == Spec /\ Delivery
 
+DamageThenRequest ==
+  \/ last.k = "init" /\ \E c \in Cards : DamagedDefinite(c, 1) \/ Ambiguous(c, 1)
+  \/ last.k \in {"dmg", "amb"} /\ Request(Actor)
+LateDelivery ==
+  \/ DamageThenRequest
+  \/ last.k = "request" /\ Disconnect
+  \/ last.k = "disconnect" /\ Reconnect
+  \/ last.k = "reconnect" /\ DeliverOld(Actor)
+OlderDelivery ==
+  \/ DamageThenRequest
+  \/ last.k = "request" /\ Advance(Actor)
+  \/ last.k = "advance" /\ \E c \in Cards : LiveFull(c, 2)
+  \/ last.k = "full" /\ DeliverCur(Actor)
+LateDeliverySpec == Init /\ [][LateDelivery]_vars
+OlderDeliverySpec == Init /\ [][OlderDelivery]_vars
+
 TypeOK ==
   /\ st \in [Cards -> {"none", "open", "closed"}]
   /\ ver \in [Cards -> 0..2]
@@ -264,6 +285,17 @@ NoNeedlessBlock ==
         owed'[c] \/ sent'[c] \/ Truth(c, told[c])' = "closed"]_vars
 
 OnlyTapSends == [][sent' # sent => last'.k = "tap"]_vars
+
+OwedUntilAccepted ==
+  [][\A c \in Cards : owed[c] /\ ~owed'[c] =>
+        /\ last'.k = "resp"
+        /\ cur[c[1]] # NoSnap
+        /\ cur'[c[1]] = NoSnap
+        /\ \A b \in Bots : cur[c[1]].ver >= ver[<<c[1], b>>]]_vars
+
+RejectedKeepsOwed ==
+  [][last'.k = "resp" =>
+        (\E c \in Cards : owed[c]) /\ owed' = owed /\ client' = client]_vars
 
 Recovers ==
   \A c \in Cards :

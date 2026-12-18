@@ -1646,7 +1646,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
     }
 
     public func submitGenUi(botId: String, blockId: String, values: [String: String]) async throws -> GenUiSubmission {
-        try await submitGenUi(activeContext(), botId: botId, blockId: blockId, values: values)
+        try await submitGenUi(host: activeContext().profile, botId: botId, blockId: blockId, values: values)
     }
 
     public func submitGenUi(

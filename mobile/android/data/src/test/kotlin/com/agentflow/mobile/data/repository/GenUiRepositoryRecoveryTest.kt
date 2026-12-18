@@ -3,6 +3,7 @@ package com.agentflow.mobile.data.repository
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
+import com.agentflow.mobile.core.model.GenUiAlreadySubmittedException
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.BotGenUiBlocksResponseDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
@@ -11,6 +12,10 @@ import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.SessionExpiry
+import com.agentflow.mobile.domain.usecase.GenUiHoldArchive
+import com.agentflow.mobile.domain.usecase.GenUiHoldRecord
+import com.agentflow.mobile.domain.usecase.GenUiThread
+import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -23,6 +28,7 @@ import kotlinx.serialization.json.jsonObject
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
@@ -39,6 +45,7 @@ class GenUiRepositoryRecoveryTest {
         var origin = "https://desk.tail9f.ts.net"
         var readGate: CompletableDeferred<Unit>? = null
         var submitGate: CompletableDeferred<Unit>? = null
+        var submitResult: () -> Response<GenUiSubmitResponseDto>? = { null }
         val posts = mutableListOf<String>()
         val bindings = mutableListOf<HostBinding?>()
 
@@ -62,7 +69,17 @@ class GenUiRepositoryRecoveryTest {
             bindings += binding
             posts += "$botId/$blockId"
             submitGate?.await()
-            return Response.success(201, GenUiSubmitResponseDto(blockId = blockId, approvalId = "apr-1", cardId = "apr:apr-1"))
+            return submitResult() ?: Response.success(201, GenUiSubmitResponseDto(blockId = blockId, approvalId = "apr-1", cardId = "apr:apr-1"))
+        }
+    }
+
+    private class MemoryArchive : GenUiHoldArchive {
+        private val records = mutableMapOf<GenUiThread, GenUiHoldRecord>()
+
+        override fun load(thread: GenUiThread): GenUiHoldRecord? = records[thread]
+
+        override fun save(thread: GenUiThread, record: GenUiHoldRecord?) {
+            if (record == null) records.remove(thread) else records[thread] = record
         }
     }
 
@@ -220,6 +237,10 @@ class GenUiRepositoryRecoveryTest {
         assertEquals(2, api.bindings.size)
         api.bindings.forEach { assertSame(registry.snapshot()!!.binding, it) }
 
+        registry.update(profile.baseUrl, "token")
+        assertTrue(bound.loadBlocks(opened).exceptionOrNull() is HostNotConnectedException)
+        assertEquals(2, api.bindings.size)
+
         registry.update("https://second.tail9f.ts.net", "token-2", "second", 2L)
         assertTrue(bound.loadBlocks(opened).exceptionOrNull() is HostNotConnectedException)
         assertTrue(bound.submit(opened, "x", mapOf("t" to "v")).exceptionOrNull() is HostNotConnectedException)
@@ -269,6 +290,131 @@ class GenUiRepositoryRecoveryTest {
         gate.complete(Unit)
         assertTrue(first.await())
         assertEquals(listOf("bot-a/x"), api.posts)
+    }
+
+    @Test
+    fun aSentCardIsNotSentAgainByAnotherCallerOrAfterARestart() = runTest {
+        val archive = MemoryArchive()
+        val opened = repository.threadFor("bot-a")
+        api.blocks = "[${card("x")},${card("y")}]"
+        val first = GenUiRepositoryImpl(host, api, null, archive)
+        first.holdBlock(opened, "x")
+        assertTrue(first.loadBlocks(opened).isSuccess)
+        assertTrue(first.submit(opened, "x", mapOf("t" to "v")).isSuccess)
+        api.submitResult = { Response.error(409, """{"error":{"code":"block_already_submitted","message":"m"}}""".toResponseBody()) }
+        assertTrue(first.submit(opened, "y", mapOf("t" to "v")).exceptionOrNull() is GenUiAlreadySubmittedException)
+        assertEquals(listOf("bot-a/x", "bot-a/y"), api.posts)
+
+        for (caller in listOf(first, GenUiRepositoryImpl(host, api, null, archive))) {
+            assertTrue(caller.loadBlocks(opened).isSuccess)
+            for (id in listOf("x", "y")) {
+                val again = caller.submit(opened, id, mapOf("t" to "v")).exceptionOrNull()
+                assertEquals("block_already_submitted", (again as GenUiAlreadySubmittedException).errorCode)
+            }
+        }
+        assertEquals(listOf("bot-a/x", "bot-a/y"), api.posts)
+    }
+
+    @Test
+    fun aSubmitWithoutAClearAnswerWaitsForAFreshListButARefusalDoesNot() = runTest {
+        api.blocks = "[${card("x")}]"
+        val unclear = listOf<() -> Response<GenUiSubmitResponseDto>?>(
+            { throw IOException("timeout") },
+            { Response.error(502, "".toResponseBody()) },
+            { Response.success(201, GenUiSubmitResponseDto(blockId = "x")) },
+        )
+        for (result in unclear) {
+            api.submitResult = result
+            assertFalse(canSubmit("x"))
+            assertTrue(covers("x"))
+            assertFalse(covers("y"))
+            val sent = api.posts.size
+            assertFalse(canSubmit("x"))
+            assertEquals(sent, api.posts.size)
+            assertTrue(repository.loadBlocks("bot-a").isSuccess)
+            assertFalse(covers("x"))
+        }
+        api.submitResult = { Response.error(400, """{"error":{"code":"invalid_values","message":"m"}}""".toResponseBody()) }
+        assertFalse(canSubmit("x"))
+        assertFalse(covers("x"))
+        api.submitResult = { null }
+        assertTrue(canSubmit("x"))
+    }
+
+    @Test
+    fun aLateReadDoesNotLockACardTheNewerReadConfirmed() = runTest {
+        val opened = repository.threadFor("bot-a")
+        val gate = CompletableDeferred<Unit>()
+        api.blocks = "[${card("x", status = "")}]"
+        api.readGate = gate
+        val late = async { repository.loadBlocks(opened) }
+        runCurrent()
+        repository.holdBlock(opened, "x")
+        api.blocks = "[${card("x")}]"
+        api.readGate = null
+        assertTrue(repository.loadBlocks(opened).isSuccess)
+        assertFalse(covers("x"))
+
+        gate.complete(Unit)
+        assertTrue(late.await().isFailure)
+        assertFalse(covers("x"))
+        assertTrue(canSubmit("x"))
+    }
+
+    @Test
+    fun aDamagedThreadStaysLockedAfterARestartWhileOtherBotsWorkWithoutAList() = runTest {
+        val archive = MemoryArchive()
+        val opened = repository.threadFor("bot-a")
+        GenUiRepositoryImpl(host, api, null, archive).holdThread(opened)
+
+        val restarted = GenUiRepositoryImpl(host, api, null, archive)
+        assertTrue(restarted.observeHold(opened).first().isThreadHeld)
+        assertTrue(restarted.currentHold(opened).needsRead)
+        assertTrue(restarted.submit(opened, "x", mapOf("t" to "v")).isFailure)
+        assertTrue(restarted.submit(restarted.threadFor("bot-b"), "x", mapOf("t" to "v")).isSuccess)
+        assertEquals(listOf("bot-b/x"), api.posts)
+
+        api.blocks = "[${card("x")}]"
+        assertTrue(restarted.loadBlocks(opened).isSuccess)
+        assertTrue(restarted.submit(opened, "x", mapOf("t" to "v")).isSuccess)
+    }
+
+    @Test
+    fun repeatedKeysAreRejectedBeforeDecodingAndNeverLiftAHold() = runTest {
+        MockWebServer().use { server ->
+            server.start()
+            val base = server.url("/").toString()
+            host.activeProfile.value = host.activeProfile.value!!.copy(baseUrl = base.trimEnd('/'))
+            val retrofit = NetworkModule.provideRetrofit(OkHttpClient(), NetworkModule.provideJson()).newBuilder().baseUrl(base).build()
+            val real = GenUiRepositoryImpl(host, NetworkModule.provideApiService(retrofit))
+            val opened = real.threadFor("bot-a")
+            suspend fun read(body: String): Boolean {
+                server.enqueue(MockResponse().setBody(body))
+                return real.loadBlocks(opened).isSuccess
+            }
+            val repeated = listOf(
+                card("x", status = "\"status\":\"submitted\",\"status\":\"open\","),
+                card("x", status = "\"status\":\"submitted\",\"st\\u0061tus\":\"open\","),
+            )
+            for (block in repeated) {
+                assertTrue(read("""{"blocks":[$block,${card("y")}]}"""))
+                assertTrue(block, real.currentHold(opened).covers("x"))
+                assertFalse(block, real.currentHold(opened).covers("y"))
+                real.holdBlock(opened, "y")
+                assertFalse(block, read("""{"blocks":[$block,${card("y")}]}"""))
+                assertTrue(block, real.currentHold(opened).covers("x") && real.currentHold(opened).covers("y"))
+                assertTrue(block, read("""{"blocks":[${card("x")},${card("y")}]}"""))
+                assertFalse(block, real.currentHold(opened).isActive)
+            }
+            real.holdThread(opened)
+            assertFalse(read("""{"blocks":[],"blocks":[${card("x")}]}"""))
+            assertTrue(real.currentHold(opened).covers("x"))
+            assertTrue(read("""{"blocks":[${card("x")}]}"""))
+
+            val lostTarget = """{"blockId":"x","blockId":"y","botId":"bot-a","status":"open"}"""
+            assertTrue(read("""{"blocks":[$lostTarget,${card("z")}]}"""))
+            assertTrue(real.currentHold(opened).covers("x") && real.currentHold(opened).covers("z"))
+        }
     }
 
     @Test

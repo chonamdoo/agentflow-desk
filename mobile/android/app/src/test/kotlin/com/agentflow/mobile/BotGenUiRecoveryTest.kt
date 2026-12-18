@@ -82,6 +82,7 @@ class BotGenUiRecoveryTest {
     private class FakeDesk : Interceptor {
         var cards = emptyList<String>()
         var isOnline = true
+        var canList = true
         val posts = mutableListOf<String>()
         var reads = 0
         var attempts = 0
@@ -91,6 +92,7 @@ class BotGenUiRecoveryTest {
             if (!isOnline) throw IOException("offline")
             val request = chain.request()
             val isPost = request.method == "POST"
+            if (!isPost && !canList) throw IOException("list unavailable")
             val body = if (isPost) {
                 val blockId = request.url.pathSegments[4]
                 posts += "${request.url.pathSegments[2]}/$blockId"
@@ -217,6 +219,18 @@ class BotGenUiRecoveryTest {
         return hold.covers(id)
     }
 
+    private fun withReplayedThread(test: suspend TestScope.() -> Unit) = runTest(mainDispatcher) {
+        desk.canList = false
+        desk.cards = listOf(card("saved", title = "최신"))
+        vm.attach(bot("bot-a"))
+        runCurrent()
+        receive(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
+        receive(snapshot("saved", title = "이전"))
+        test()
+        vm.resetConnection()
+        runCurrent()
+    }
+
     private fun TestScope.tap(form: GenUiGateResult.Allowed, botId: String = "bot-a") {
         vm.submitForm(botId, form, mapOf("t" to "v"))
         runCurrent()
@@ -246,20 +260,51 @@ class BotGenUiRecoveryTest {
     }
 
     @Test
-    fun aDefiniteTargetClosesOnlyThatCardUntilTheNextRead() = withThread {
+    fun aDefiniteTargetStaysOnScreenButLocksOnlyThatCardUntilTheNextRead() = withThread {
         desk.cards = listOf(card("saved", title = "최신"), card("other"))
         receive(snapshot("saved", title = "이전"))
+        val before = vm.state.value.genUiBlocks
         receive(definite)
-        assertEquals(listOf("other"), shown().map { it.blockId })
+        assertEquals(before, vm.state.value.genUiBlocks)
+        assertEquals("이전", form("saved").title)
         assertTrue(isLocked("saved"))
+        assertFalse(isLocked("other"))
+        tap(form("saved"))
+        assertEquals(emptyList<String>(), desk.posts)
         tap(form("other"))
         assertEquals(listOf("bot-a/other"), desk.posts)
 
         pass(250)
+        assertEquals(listOf("saved", "other"), shown().map { it.blockId })
         assertEquals("최신", form("saved").title)
         assertFalse(isLocked("saved"))
         tap(form("saved"))
         assertEquals(listOf("bot-a/other", "bot-a/saved"), desk.posts)
+    }
+
+    @Test
+    fun aFrameNamingTwoCardsLocksTheWholeThread() = withThread {
+        receive(snapshot("saved"))
+        val before = vm.state.value.genUiBlocks
+        receive(
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":${card("other")},"timestamp":11}""",
+        )
+        assertEquals(before, vm.state.value.genUiBlocks)
+        assertTrue(isLocked("saved") && isLocked("other"))
+        tap(form("other"))
+        assertEquals(emptyList<String>(), desk.posts)
+    }
+
+    @Test
+    fun frequentUpdatesOfAnotherCardDoNotDelayRecovery() = withThread {
+        receive(ambiguous)
+        repeat(5) { index ->
+            pass(200)
+            receive(snapshot("other", title = "갱신 $index", timestamp = 20L + index))
+            assertEquals(index == 0, isLocked("saved"))
+        }
+        tap(form("saved"))
+        assertEquals(listOf("bot-a/saved"), desk.posts)
     }
 
     @Test
@@ -355,13 +400,18 @@ class BotGenUiRecoveryTest {
     }
 
     @Test
-    fun aCardReplayedAfterARestartWaitsForTheHostBeforeItCanBeSent() = runTest(mainDispatcher) {
-        desk.isOnline = false
-        desk.cards = listOf(card("saved", title = "최신"))
-        vm.attach(bot("bot-a"))
-        runCurrent()
-        receive(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
-        receive(snapshot("saved", title = "이전"))
+    fun aHealthyCardStaysUsableWhileTheListIsUnavailable() = withReplayedThread {
+        receive(snapshot("saved", title = "갱신", timestamp = 11L))
+        assertFalse(isLocked("saved"))
+        pass(60_000)
+        assertEquals(1, desk.attempts)
+        tap(form("saved"))
+        assertEquals(listOf("bot-a/saved"), desk.posts)
+    }
+
+    @Test
+    fun aDamagedCardWaitsForTheListAndKeepsItsLastScreen() = withReplayedThread {
+        receive(definite)
         assertEquals("이전", form("saved").title)
         assertTrue(isLocked("saved"))
         pass(60_000)
@@ -371,15 +421,33 @@ class BotGenUiRecoveryTest {
         tap(form("saved"))
         assertEquals(emptyList<String>(), desk.posts)
 
-        desk.isOnline = true
+        desk.canList = true
         pass(30_000)
         assertEquals(1, desk.reads)
         assertEquals("최신", form("saved").title)
         assertFalse(isLocked("saved"))
         tap(form("saved"))
         assertEquals(listOf("bot-a/saved"), desk.posts)
-        vm.resetConnection()
-        runCurrent()
+    }
+
+    @Test
+    fun anOldFrameReplayedAfterASingleCardRecoveryLocksThatCardAgain() = withThread {
+        desk.cards = listOf(card("saved", title = "최신"), card("other"))
+        receive(definite)
+        pass(250)
+        assertFalse(isLocked("saved"))
+
+        desk.canList = false
+        receive(snapshot("other", title = "갱신"))
+        receive(snapshot("saved", title = "이전"))
+        assertTrue(isLocked("saved"))
+        assertFalse(isLocked("other"))
+        tap(form("saved"))
+        assertEquals(emptyList<String>(), desk.posts)
+        desk.canList = true
+        pass(1_000)
+        assertEquals("최신", form("saved").title)
+        assertFalse(isLocked("saved"))
     }
 
     @Test
@@ -439,6 +507,34 @@ class BotGenUiRecoveryTest {
     }
 
     @Test
+    fun aFormOpenedOnThePreviousHostNeverReachesTheNewOne() = withThread {
+        val opened = vm.state.value
+        val stale = form("saved")
+        val origin = vm.formOrigin(opened, null)
+        assertEquals(genUi.threadFor("bot-a"), origin)
+        host.activeProfile.value = host.activeProfile.value!!.copy(id = "host-2")
+        vm.attach(bot("bot-a"))
+        runCurrent()
+        assertTrue(form("saved").isOpen)
+        assertEquals(origin, vm.formOrigin(opened, origin))
+        vm.submitForm("bot-a", stale, mapOf("t" to "이전 호스트 값"), origin)
+        runCurrent()
+        assertEquals(emptyList<String>(), desk.posts)
+        assertTrue(vm.formStates.value.isEmpty())
+
+        val current = vm.formOrigin(vm.state.value, origin)
+        assertEquals(genUi.threadFor("bot-a"), current)
+        vm.submitForm("bot-a", form("saved"), mapOf("t" to "새 값"), current)
+        runCurrent()
+        assertEquals(listOf("bot-a/saved"), desk.posts)
+
+        vm.attach(bot("bot-b"))
+        runCurrent()
+        tap(stale.copy(id = "genui:late", blockId = "late"))
+        assertEquals(listOf("bot-a/saved"), desk.posts)
+    }
+
+    @Test
     fun attachingTheSameBotOnANewHostStartsOver() = withThread {
         tap(form("saved"))
         host.activeProfile.value = host.activeProfile.value!!.copy(id = "host-2")
@@ -454,8 +550,14 @@ class BotGenUiRecoveryTest {
         desk.isOnline = false
         receive(ambiguous)
         desk.isOnline = true
-        desk.cards = listOf(card("theirs", bot = "bot-b"))
+        desk.canList = false
         vm.attach(bot("bot-b"))
+        runCurrent()
+        stream.emit(
+            AgUiStreamSignal.EventReceived(
+                AgUiEventParser.parse(snapshot("theirs").replace("bot-a", "bot-b"), "bot-b"),
+            ),
+        )
         runCurrent()
         tap(form("theirs"), botId = "bot-b")
         assertEquals(listOf("bot-b/theirs"), desk.posts)

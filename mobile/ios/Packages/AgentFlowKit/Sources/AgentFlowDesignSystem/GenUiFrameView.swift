@@ -62,9 +62,12 @@ public struct GenUiFrameView: View {
     }
 
     static func values(_ current: [String: String], from old: [GenUiField], to new: [GenUiField]) -> [String: String] {
-        let previous = Dictionary(old.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let defaults = Dictionary(old.map { ($0.id, $0.value) }, uniquingKeysWith: { first, _ in first })
         return Dictionary(new.map { field in
-            (field.id, previous[field.id] == field ? current[field.id] ?? field.value : field.value)
+            guard let before = defaults[field.id], let draft = current[field.id], draft != before else {
+                return (field.id, field.value)
+            }
+            return (field.id, draft)
         }, uniquingKeysWith: { first, _ in first })
     }
 

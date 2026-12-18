@@ -99,8 +99,10 @@ import com.agentflow.mobile.domain.repository.UsageRepository
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
+import com.agentflow.mobile.domain.usecase.GenUiHold
 import com.agentflow.mobile.domain.usecase.GenUiThread
 import com.agentflow.mobile.domain.usecase.holdUnverifiedCards
+import com.agentflow.mobile.domain.usecase.withoutDamagedReplacements
 import com.agentflow.mobile.notification.OngoingStatusNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
@@ -175,6 +177,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
@@ -620,10 +624,18 @@ class BotLiveViewModel @Inject constructor(
     }
 
     private fun submissionThread(botId: String): GenUiThread? =
-        genUiThread?.copy(botId = botId) ?: genUi.threadFor(botId).takeIf { connectionGeneration == 0L }
+        (genUiThread ?: genUi.threadFor(botId).takeIf { connectionGeneration == 0L })?.takeIf { it.botId == botId }
 
-    fun submitForm(botId: String, block: GenUiGateResult.Allowed, values: Map<String, String>) {
-        val thread = submissionThread(botId) ?: return
+    fun formOrigin(shown: BotLiveUiState, previous: GenUiThread?): GenUiThread? =
+        genUiThread.takeIf { shown == mutableState.value } ?: previous
+
+    fun submitForm(
+        botId: String,
+        block: GenUiGateResult.Allowed,
+        values: Map<String, String>,
+        origin: GenUiThread? = submissionThread(botId),
+    ) {
+        val thread = submissionThread(botId)?.takeIf { it == origin } ?: return
         val current = formsByBot[botId]?.get(block.id)
         if (
             !block.isOpen ||
@@ -978,17 +990,25 @@ class BotLiveViewModel @Inject constructor(
             }
         }
         genUiHoldJob?.cancel()
-        genUiHoldJob = viewModelScope.launch { recoverHeldCards(thread, bot.displayName) }
+        genUiHoldJob = viewModelScope.launch {
+            launch { showHold(thread) }
+            recoverHeldCards(thread, bot.displayName)
+        }
     }
 
-    private suspend fun recoverHeldCards(thread: GenUiThread, botDisplayName: String) {
-        genUi.observeHold(thread).collectLatest { hold ->
+    private suspend fun showHold(thread: GenUiThread) {
+        genUi.observeHold(thread).collect { hold ->
             mutableState.value = BotLiveReducer.reduce(
                 mutableState.value,
                 BotLiveUiIntent.GenUiHoldChanged(hold),
             ).state
+        }
+    }
+
+    private suspend fun recoverHeldCards(thread: GenUiThread, botDisplayName: String) {
+        genUi.observeHold(thread).map { it.needsRead }.distinctUntilChanged().collectLatest { needsRead ->
             var waitMs = GEN_UI_RECOVERY_INITIAL_DELAY_MS
-            while (hold.needsRead && genUiAccessDeniedBotId != thread.botId) {
+            while (needsRead && genUiAccessDeniedBotId != thread.botId) {
                 delay(waitMs)
                 hydrateGenUiBlocks(thread.botId, botDisplayName)
                 genUiHydrateJob?.join()
@@ -1057,14 +1077,15 @@ class BotLiveViewModel @Inject constructor(
                 hydratedGenUiBlocks = GenUiActivityMapper.evaluateStoredBlocks(resolvedName, rawBlocks)
                 val hold = genUi.currentHold(thread)
                 val recovered = hydratedGenUiBlocks.map(GenUiActivityMapper::cardKey)
-                    .filterTo(mutableSetOf()) { previousHold.covers(it) && !hold.covers(it) }
+                    .filterTo(mutableSetOf()) { !hold.covers(it) && (previousHold.covers(it) || it in hold.recoveredBlockIds) }
+                val shownOrder = mutableState.value.genUiBlocks.map(GenUiActivityMapper::cardKey)
                 if (recovered.isNotEmpty()) {
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.GenUiRecovered(recovered),
                     ).state
                 }
-                rebuildGenUiBlocks(botId, resolvedName)
+                rebuildGenUiBlocks(botId, resolvedName, shownOrder)
             }.onFailure { error ->
                 if (error is UnauthorizedSessionException || error is SecurityException) {
                     genUiAccessDeniedBotId = botId
@@ -1098,7 +1119,7 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
-    private fun rebuildGenUiBlocks(botId: String, botDisplayName: String) {
+    private fun rebuildGenUiBlocks(botId: String, botDisplayName: String, shownOrder: List<String> = emptyList()) {
         val current = mutableState.value
         val currentBot = current.bot ?: return
         if (currentBot.botId != botId) return
@@ -1124,11 +1145,12 @@ class BotLiveViewModel @Inject constructor(
         }
         val streamEvaluated = GenUiActivityMapper.evaluate(resolvedName, activeStreamActivities)
         val hydrated = if (hydratedGenUiBotId == botId) hydratedGenUiBlocks else emptyList()
+        val hold = genUiThread?.let(genUi::currentHold) ?: GenUiHold()
         val merged = GenUiActivityMapper.mergeMonotonic(
             existing = current.genUiBlocks,
-            incoming = hydrated + streamEvaluated,
+            incoming = hold.withoutDamagedReplacements(current.genUiBlocks, hydrated + streamEvaluated),
             activeConversationId = current.conversationId,
-        )
+        ).sortedBy { card -> shownOrder.indexOf(GenUiActivityMapper.cardKey(card)).takeIf { it >= 0 } ?: shownOrder.size }
         if (hydratedGenUiBotId == botId) {
             hydratedGenUiBlocks = GenUiActivityMapper.withoutClosedCards(hydratedGenUiBlocks, merged)
         }

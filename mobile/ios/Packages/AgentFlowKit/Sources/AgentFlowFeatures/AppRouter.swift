@@ -318,9 +318,10 @@ public final class BotLiveStreamViewModel {
             do {
                 let list = try await cardClient.fetchGenUiCards(host: host, botId: thread.botId)
                 guard !Task.isCancelled else { return }
-                if cardAuthority.finishRecovery(ticket, with: list) {
-                    sessionState = AgUiStateReducer.replaceCards(with: list, in: sessionState)
-                    break
+                if let fresh = cardAuthority.freshCards(in: list, for: ticket) {
+                    let isComplete = cardAuthority.finishRecovery(ticket, with: list)
+                    sessionState = AgUiStateReducer.replaceCards(with: fresh, in: sessionState)
+                    if isComplete { break }
                 }
                 failures = 0
             } catch {

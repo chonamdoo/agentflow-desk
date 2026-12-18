@@ -175,6 +175,10 @@ public struct GenUiSubmission: Sendable, Equatable {
         self.approvalId = approvalId
         self.cardId = cardId
     }
+
+    public static func storageKey(hostId: String, botId: String, blockId: String) -> String {
+        [hostId, botId].map { "\($0.utf8.count):\($0)" }.joined() + blockId
+    }
 }
 
 public enum A2UiSpec {

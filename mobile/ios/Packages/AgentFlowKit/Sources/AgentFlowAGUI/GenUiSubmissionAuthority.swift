@@ -18,16 +18,19 @@ public final class GenUiSubmissionAuthority {
         let thread: GenUiThread
         let epoch: Int
         let request: Int
+        let change: Int
     }
 
     private struct ThreadState {
         var isThreadHeld = false
         var heldBlocks: Set<String> = []
-        var restoredBlocks: Set<String> = []
+        var restoredCards: [String: GenUiBlock] = [:]
         var inFlightBlocks: Set<String> = []
         var submittedBlocks: Set<String> = []
         var epoch = 0
         var request = 0
+        var change = 0
+        var changedBlocks: [String: Int] = [:]
 
         init() {}
 
@@ -49,12 +52,22 @@ public final class GenUiSubmissionAuthority {
         }
 
         func isHeld(_ blockId: String) -> Bool {
-            heldBlocks.contains(blockId) || (isThreadHeld && !restoredBlocks.contains(blockId))
+            heldBlocks.contains(blockId) || (isThreadHeld && restoredCards[blockId] == nil)
         }
 
         mutating func hold(_ blockIds: Set<String>) {
             heldBlocks.formUnion(blockIds)
-            restoredBlocks.subtract(blockIds)
+            blockIds.forEach { restoredCards[$0] = nil }
+        }
+
+        mutating func markChanged(_ blockIds: Set<String>) {
+            change += 1
+            blockIds.forEach { changedBlocks[$0] = change }
+        }
+
+        func differsFromRestored(_ activity: AgUiActivityItem) -> Bool {
+            guard let blockId = activity.submissionBlockId, let restored = restoredCards[blockId] else { return false }
+            return GenUiActivityMapper.block(from: activity, agentName: "") != restored
         }
     }
 
@@ -100,7 +113,7 @@ public final class GenUiSubmissionAuthority {
     public func holdThread(_ thread: GenUiThread) {
         var state = threads[thread] ?? ThreadState()
         state.isThreadHeld = true
-        state.restoredBlocks = []
+        state.restoredCards = [:]
         state.epoch += 1
         threads[thread] = state
     }
@@ -123,22 +136,26 @@ public final class GenUiSubmissionAuthority {
         }
         let next = AgUiStateReducer.apply(event, to: state)
         let blockIds = namedBlocks.union(frame.blockIds(in: next))
-        let isClosed = frame.isRejected || next.activities.contains { ($0.isRejected || $0.isClosed) && frame.names($0) }
-        track(blockIds, isClosed: isClosed, in: thread)
-        return next
+        let named = next.activities.first(where: frame.names)
+        let isClosed = frame.isRejected || named.map { $0.isRejected || $0.isClosed } ?? false
+        track(blockIds, isClosed: isClosed, shown: named, in: thread)
+        return next.keepingCards(rejectedSince: state)
     }
 
-    private func track(_ blockIds: Set<String>, isClosed: Bool, in thread: GenUiThread) {
+    private func track(_ blockIds: Set<String>, isClosed: Bool, shown: AgUiActivityItem?, in thread: GenUiThread) {
         var state = threads[thread] ?? ThreadState()
-        guard isClosed || state.needsServerState else { return }
-        if isClosed || !state.heldBlocks.isDisjoint(with: blockIds) { state.hold(blockIds) }
-        state.epoch += 1
+        let mustHold = isClosed || shown.map(state.differsFromRestored) ?? false
+        guard mustHold || state.needsServerState else { return }
+        guard mustHold || !blockIds.allSatisfy({ state.restoredCards[$0] != nil }) else { return }
+        if mustHold || !state.heldBlocks.isDisjoint(with: blockIds) { state.hold(blockIds) }
+        state.markChanged(blockIds)
         threads[thread] = state
     }
 
     public func beginSubmission(_ thread: GenUiThread, blockId: String) -> Bool {
         var state = threads[thread] ?? ThreadState()
-        guard !state.isHeld(blockId), state.inFlightBlocks.insert(blockId).inserted else { return false }
+        guard !state.isHeld(blockId), !state.submittedBlocks.contains(blockId),
+              state.inFlightBlocks.insert(blockId).inserted else { return false }
         threads[thread] = state
         return true
     }
@@ -146,9 +163,9 @@ public final class GenUiSubmissionAuthority {
     public func finishSubmission(_ thread: GenUiThread, blockId: String, accepted: Bool) {
         guard var state = threads[thread] else { return }
         state.inFlightBlocks.remove(blockId)
-        state.restoredBlocks.remove(blockId)
+        state.restoredCards[blockId] = nil
         if accepted { state.submittedBlocks.insert(blockId) } else { state.hold([blockId]) }
-        state.epoch += 1
+        state.markChanged([blockId])
         threads[thread] = state
     }
 
@@ -156,19 +173,32 @@ public final class GenUiSubmissionAuthority {
         guard var state = threads[thread], state.needsServerState else { return nil }
         state.request += 1
         threads[thread] = state
-        return RecoveryTicket(thread: thread, epoch: state.epoch, request: state.request)
+        return RecoveryTicket(thread: thread, epoch: state.epoch, request: state.request, change: state.change)
+    }
+
+    public func freshCards(in list: GenUiCardList, for ticket: RecoveryTicket) -> GenUiCardList? {
+        guard let state = threads[ticket.thread], state.epoch == ticket.epoch, state.request == ticket.request,
+              list.botId == ticket.thread.botId else { return nil }
+        return list.filter { state.changedBlocks[$0.blockId, default: 0] <= ticket.change }
     }
 
     public func finishRecovery(_ ticket: RecoveryTicket, with list: GenUiCardList) -> Bool {
-        guard var state = threads[ticket.thread], state.epoch == ticket.epoch, state.request == ticket.request,
-              list.botId == ticket.thread.botId else { return false }
-        let openBlocks = Set(list.cards.filter(\.isOpen).map(\.blockId))
-            .subtracting(state.submittedBlocks)
-            .subtracting(state.inFlightBlocks)
-        state.heldBlocks.subtract(openBlocks)
-        state.restoredBlocks = state.isThreadHeld ? openBlocks : []
+        guard let fresh = freshCards(in: list, for: ticket), var state = threads[ticket.thread] else { return false }
+        let restored = state.restoredCards
+        if state.isThreadHeld { state.restoredCards = [:] }
+        for card in fresh.cards {
+            guard card.isOpen else {
+                if restored[card.blockId] != nil { state.hold([card.blockId]) }
+                continue
+            }
+            let isSettled = state.submittedBlocks.contains(card.blockId) || state.inFlightBlocks.contains(card.blockId)
+            let wasHeld = state.isThreadHeld || state.heldBlocks.contains(card.blockId)
+            guard !isSettled, wasHeld || restored[card.blockId] != nil else { continue }
+            state.heldBlocks.remove(card.blockId)
+            state.restoredCards[card.blockId] = card.block
+        }
         threads[ticket.thread] = state
-        return true
+        return state.change == ticket.change
     }
 }
 
@@ -183,6 +213,18 @@ extension GenUiActivityEvent {
         var ids = Set(state.activities.filter(names).compactMap(\.submissionBlockId))
         if let named = GenUiActivityMapper.blockId(ofMessage: messageId) { ids.insert(named) }
         return ids
+    }
+}
+
+extension AgUiSessionState {
+    func keepingCards(rejectedSince previous: AgUiSessionState) -> AgUiSessionState {
+        var next = self
+        for index in next.activities.indices where next.activities[index].isRejected {
+            let exactId = next.activities[index].exactId
+            guard let shown = previous.activities.first(where: { $0.exactId == exactId }) else { continue }
+            next.activities[index] = shown
+        }
+        return next
     }
 }
 

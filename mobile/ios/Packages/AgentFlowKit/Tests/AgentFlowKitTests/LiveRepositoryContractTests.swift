@@ -924,7 +924,7 @@ final class LiveRepositoryContractTests: XCTestCase {
             return (try self.response(url, 409), Data(#"{"error":{"code":"block_not_open","message":"already submitted"}}"#.utf8))
         }
         do {
-            _ = try await repo.submitGenUi(botId: "bot-1", blockId: "gen_abc", values: [:])
+            _ = try await repo.submitGenUi(botId: "bot-1", blockId: "gen_closed", values: [:])
             XCTFail("a refused submit must not look accepted")
         } catch let error as DomainError {
             XCTAssertEqual(error, .serverRefused(code: "block_not_open", message: "already submitted"))

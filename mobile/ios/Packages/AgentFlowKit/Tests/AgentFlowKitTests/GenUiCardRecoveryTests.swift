@@ -114,9 +114,10 @@ final class GenUiCardRecoveryTests: XCTestCase {
     private let rejected = #"{"messages":[]}"#
 
     private func content(
-        _ block: String, bot: String = "bot-a", status: String = "open", title: String = "신청", extra: String = ""
+        _ block: String, bot: String = "bot-a", status: String = "open", title: String = "신청",
+        fields: String = #"[{"id":"env","label":"환경","value":"dev"}]"#, extra: String = ""
     ) -> String {
-        #"{"blockId":"\#(block)","botId":"\#(bot)","status":"\#(status)","kind":"form","title":"\#(title)"\#(extra)}"#
+        #"{"blockId":"\#(block)","botId":"\#(bot)","status":"\#(status)","kind":"form","title":"\#(title)","fields":\#(fields)\#(extra)}"#
     }
 
     private func frame(_ message: String, bot: String = "bot-a", content: String) throws -> AgUiEvent {
@@ -157,7 +158,7 @@ final class GenUiCardRecoveryTests: XCTestCase {
             try card("gen_1"), try card("gen_2"), try frame("genui:gen_1", content: rejected)
         ], on: authority)
 
-        XCTAssertEqual(state.activities.map(\.isRejected), [true, false])
+        XCTAssertEqual(state.activities, play([try card("gen_1"), try card("gen_2")], on: GenUiSubmissionAuthority()).activities)
         XCTAssertTrue(authority.isHeld(thread, blockId: "gen_1"))
         XCTAssertFalse(authority.isHeld(thread, blockId: "gen_2"))
 
@@ -356,6 +357,102 @@ final class GenUiCardRecoveryTests: XCTestCase {
         XCTAssertFalse(authority.beginSubmission(thread, blockId: "gen_1"))
     }
 
+    @MainActor
+    func testAnAcceptedCardIsNeverSentTwiceOnAHealthyThread() async throws {
+        let (store, host, api) = try await makeStore()
+        let authority = GenUiSubmissionAuthority()
+        let repo = LiveAgentFlowRepository(
+            apiClient: api, profileStore: store, signer: CardRecoverySigner(), genUiAuthority: authority
+        )
+        CardRecoveryURLProtocol.configure(
+            status: 201, body: #"{"blockId":"gen_1","approvalId":"apr_1","cardId":"apr:apr_1"}"#
+        )
+        _ = try await repo.submitGenUi(host: host, botId: "bot-a", blockId: "gen_1", values: ["env": "dev"])
+        do {
+            _ = try await repo.submitGenUi(host: host, botId: "bot-a", blockId: "gen_1", values: ["env": "dev"])
+            XCTFail("an accepted card must not be sent again")
+        } catch {}
+        XCTAssertEqual(CardRecoveryURLProtocol.requests.count, 1)
+        XCTAssertTrue(authority.beginSubmission(thread, blockId: "gen_2"))
+        XCTAssertTrue(authority.beginSubmission(GenUiThread(hostId: host.id, botId: "bot-b"), blockId: "gen_1"))
+    }
+
+    @MainActor
+    func testAnOlderFrameAfterRecoveryHoldsTheCardUntilTheNextRead() throws {
+        let older = try card("gen_1", title: "이전")
+        for holdsThread in [false, true] {
+            let authority = GenUiSubmissionAuthority()
+            var events = [try card("gen_1"), try card("gen_2")]
+            if !holdsThread { events.append(try frame("genui:gen_1", content: rejected)) }
+            var state = play(events, on: authority)
+            if holdsThread { authority.holdThread(thread) }
+            let open = try list(content("gen_1"), content("gen_2"))
+            XCTAssertTrue(try recover(authority, with: open))
+
+            state = authority.receive(try card("gen_1"), in: thread, state: state)
+            XCTAssertFalse(authority.isHeld(thread, blockId: "gen_1"))
+            state = authority.receive(older, in: thread, state: state)
+            XCTAssertEqual(state.activities.map { authority.isHeld($0, in: thread) }, [true, false])
+            XCTAssertFalse(authority.beginSubmission(thread, blockId: "gen_1"))
+            state = authority.receive(try card("gen_1"), in: thread, state: state)
+            XCTAssertTrue(authority.isHeld(thread, blockId: "gen_1"))
+
+            XCTAssertTrue(try recover(authority, with: open))
+            XCTAssertTrue(authority.beginSubmission(thread, blockId: "gen_1"))
+        }
+    }
+
+    @MainActor
+    func testARecoveredCardTheServerClosedIsNotReopenedByAReplay() throws {
+        for status in ["submitted", "dismissed"] {
+            let authority = GenUiSubmissionAuthority()
+            var state = play([try card("gen_1"), try frame("genui:gen_1", content: rejected)], on: authority)
+            XCTAssertTrue(try recover(authority, with: list(content("gen_1"))))
+            _ = authority.receive(try frame("genui:gen_2", content: rejected), in: thread, state: state)
+            XCTAssertTrue(try recover(authority, with: list(content("gen_1", status: status))))
+            state = authority.receive(try card("gen_1"), in: thread, state: state)
+            XCTAssertTrue(authority.isHeld(try XCTUnwrap(state.activities.first), in: thread), status)
+            XCTAssertFalse(authority.beginSubmission(thread, blockId: "gen_1"), status)
+        }
+    }
+
+    @MainActor
+    func testUpdatesOfAnotherCardDoNotStarveRecovery() throws {
+        let authority = GenUiSubmissionAuthority()
+        let state = play([try card("gen_1"), try card("gen_2")], on: authority)
+        authority.holdThread(thread)
+        let ticket = try XCTUnwrap(authority.beginRecovery(thread))
+        _ = authority.receive(try card("gen_2", title: "수정"), in: thread, state: state)
+
+        let answer = try list(content("gen_1"), content("gen_2"))
+        XCTAssertEqual(authority.freshCards(in: answer, for: ticket)?.cards.map(\.blockId), ["gen_1"])
+        XCTAssertFalse(authority.finishRecovery(ticket, with: answer))
+        XCTAssertFalse(authority.isHeld(thread, blockId: "gen_1"))
+        XCTAssertTrue(authority.isHeld(thread, blockId: "gen_2"))
+    }
+
+    @MainActor
+    func testAStrippedOpenFormNeitherReleasesNorReplacesTheCard() throws {
+        let nested = #","content":{"title":"신청"}"#
+        let conflict = #","payload":{"fields":[{"id":"other","label":"다른 값"}]}"#
+        let stripped = [
+            content("gen_1", fields: "[]"), content("gen_1", fields: "null"),
+            content("gen_1", fields: #"[{"id":"env","label":"환경"},{"id":"gone"}]"#),
+            content("gen_1", extra: nested), content("gen_1", extra: conflict),
+            content("gen_1", extra: #","submitLabel":"승인""#)
+        ]
+        for body in stripped {
+            let authority = GenUiSubmissionAuthority()
+            let shown = play([try card("gen_1"), try card("gen_2")], on: authority)
+            authority.holdThread(thread)
+            let answer = try list(body, content("gen_2"))
+            XCTAssertTrue(try recover(authority, with: answer), body)
+            XCTAssertTrue(authority.isHeld(thread, blockId: "gen_1"), body)
+            XCTAssertFalse(authority.isHeld(thread, blockId: "gen_2"), body)
+            XCTAssertEqual(AgUiStateReducer.replaceCards(with: answer, in: shown).activities.first, shown.activities.first, body)
+        }
+    }
+
     func testOnlyACompleteListOfThisBotIsReadable() throws {
         let one = content("gen_1")
         let broken = [
@@ -364,6 +461,8 @@ final class GenUiCardRecoveryTests: XCTestCase {
             #"{"blocks":[\#(one),\#(content("gen_2", bot: "bot-b"))]}"#,
             #"{"blocks":[\#(one),{"blockId":"gen_2","status":"open"}]}"#,
             #"{"blocks":[\#(one),{"botId":"bot-a","status":"open"}]}"#,
+            #"{"blocks":[\#(one),\#(content(" gen_2 "))]}"#, #"{"blocks":[\#(one),\#(content(" gen_1 "))]}"#,
+            #"{"blocks":[\#(one),\#(content("gen 2"))]}"#,
             #"{"blocks":[\#(content("gen_1", extra: #","status":"submitted""#))]}"#
         ]
         for body in broken {
@@ -519,6 +618,33 @@ final class GenUiCardRecoveryTests: XCTestCase {
     }
 
     @MainActor
+    func testAReadonlyHostNeverSendsACard() async throws {
+        let (store, host, api) = try await makeStore(scope: .readonly)
+        let authority = GenUiSubmissionAuthority()
+        let repo = LiveAgentFlowRepository(
+            apiClient: api, profileStore: store, signer: CardRecoverySigner(), genUiAuthority: authority
+        )
+        CardRecoveryURLProtocol.configure(
+            status: 201, body: #"{"blockId":"gen_1","approvalId":"apr_1","cardId":"apr:apr_1"}"#
+        )
+        let refused = DomainError.serverRefused(code: "mobile_readonly", message: "읽기 전용 연결에서는 변경할 수 없습니다.")
+        do {
+            _ = try await repo.submitGenUi(botId: "bot-a", blockId: "gen_1", values: [:])
+            XCTFail("a readonly host must not send a card")
+        } catch {
+            XCTAssertEqual(error as? DomainError, refused)
+        }
+        do {
+            _ = try await repo.submitGenUi(host: host, botId: "bot-a", blockId: "gen_1", values: [:])
+            XCTFail("a readonly host must not send a card")
+        } catch {
+            XCTAssertEqual(error as? DomainError, refused)
+        }
+        XCTAssertEqual(CardRecoveryURLProtocol.requests.count, 0)
+        XCTAssertFalse(authority.isHeld(thread, blockId: "gen_1"))
+    }
+
+    @MainActor
     func testAHostWithoutATokenCanStillRecover() async throws {
         let (store, host, api) = try await makeStore(token: nil)
         CardRecoveryURLProtocol.configure(body: #"{"blocks":[\#(content("gen_1"))]}"#)
@@ -534,19 +660,58 @@ final class GenUiCardRecoveryTests: XCTestCase {
         XCTAssertEqual(
             sent.effects, [.submitGenUiOnHost(host: host, botId: "bot-a", blockId: "gen_1", values: ["a": "1"])]
         )
-        XCTAssertEqual(sent.state.pendingSubmissions, ["gen_1"])
+        let key = GenUiSubmission.storageKey(hostId: host.id, botId: "bot-a", blockId: "gen_1")
+        XCTAssertEqual(sent.state.pendingSubmissions, [key])
         XCTAssertTrue(BotsReducer().reduce(state: sent.state, intent: intent).effects.isEmpty)
     }
 
+    func testPendingFailedAndAcceptedSubmissionsStayWithTheirHostAndBot() throws {
+        let first = try makeOtherHost()
+        let second = RemoteHostProfile(id: thread.hostId, label: "Desk", baseURL: try XCTUnwrap(URL(string: thread.hostId)))
+        func submit(_ host: RemoteHostProfile, _ bot: String) -> BotsIntent {
+            .submitGenUiOnHost(host: host, botId: bot, blockId: "gen_1", values: [:])
+        }
+        func key(_ host: RemoteHostProfile, _ bot: String) -> String {
+            GenUiSubmission.storageKey(hostId: host.id, botId: bot, blockId: "gen_1")
+        }
+        let reducer = BotsReducer()
+        let pending = reducer.reduce(state: BotsState(), intent: submit(first, "bot-a")).state
+        let receipt = GenUiSubmission(blockId: "gen_1", approvalId: "apr_1", cardId: nil)
+        let accepted = reducer.reduce(state: pending, intent: .genUiSubmitted(receipt, key: key(first, "bot-a"))).state
+        XCTAssertEqual(accepted.pendingSubmissions, [])
+        XCTAssertEqual(accepted.acceptedSubmissions, [key(first, "bot-a"): "apr_1"])
+        for state in [pending, accepted] {
+            XCTAssertTrue(reducer.reduce(state: state, intent: submit(first, "bot-a")).effects.isEmpty)
+            XCTAssertEqual(reducer.reduce(state: state, intent: submit(first, "bot-b")).effects.count, 1)
+            XCTAssertEqual(reducer.reduce(state: state, intent: submit(second, "bot-a")).effects.count, 1)
+        }
+
+        let both = reducer.reduce(state: pending, intent: submit(first, "bot-b")).state
+        let failed = reducer.reduce(
+            state: both, intent: .genUiFailed(blockId: "gen_1", message: "거절", key: key(first, "bot-b"))
+        ).state
+        XCTAssertEqual(failed.pendingSubmissions, [key(first, "bot-a")])
+        XCTAssertEqual(failed.failedSubmissions, [key(first, "bot-b"): "거절"])
+        XCTAssertNotEqual(
+            GenUiSubmission.storageKey(hostId: "h", botId: "a:1", blockId: "b"),
+            GenUiSubmission.storageKey(hostId: "h", botId: "a", blockId: ":1b")
+        )
+    }
+
     @MainActor
-    func testRecoveredFormsAndChoicesUseTheServerValues() {
+    func testRecoveryKeepsEditedFieldsAndRefreshesUntouchedOnes() {
         let name = GenUiField(id: "name", label: "이름", value: "")
         let old = [name, GenUiField(id: "env", label: "환경", value: "dev"), GenUiField(id: "gone", label: "삭제", value: "x")]
         let new = [name, GenUiField(id: "env", label: "환경", value: "staging"), GenUiField(id: "added", label: "추가", value: "y")]
         XCTAssertEqual(
             GenUiFrameView.values(["name": "카페", "env": "prod", "gone": "z"], from: old, to: new),
-            ["name": "카페", "env": "staging", "added": "y"]
+            ["name": "카페", "env": "prod", "added": "y"]
         )
+        XCTAssertEqual(
+            GenUiFrameView.values(["name": "", "env": "dev", "gone": "x"], from: old, to: new),
+            ["name": "", "env": "staging", "added": "y"]
+        )
+        XCTAssertEqual(GenUiFrameView.values(["env": ""], from: old, to: new)["env"], "")
 
         let kept = GenUiOption(id: "a", title: "A", subtitle: "")
         let changed = GenUiOption(id: "b", title: "B", subtitle: "")
@@ -608,6 +773,53 @@ final class GenUiCardRecoveryTests: XCTestCase {
         XCTAssertEqual(view.sessionState.activities.first?.content["title"], .string("최신"))
         XCTAssertEqual(view.sessionState.activities.last, before.last)
         view.disconnect()
+    }
+
+    @MainActor
+    private func emit(_ raw: String, to stream: CardRecoveryStream) {
+        do {
+            stream.emit(.event(try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw))))
+        } catch is GenUiEnvelopeError {
+            stream.emit(.unverifiedGenUi)
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+    }
+
+    @MainActor
+    func testReportedRawDamageKeepsTheScreenAndHoldsOnlyWhatItNames() async throws {
+        let head = #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:gen_1","content":"#
+        let cases: [(name: String, raw: String, held: [Bool])] = [
+            ("A", head + #"{},"meta":1 2,"botId""#, [true, true]),
+            ("B", head + #"{"meta":{"messageId":"genui:other"}}"#, [true, false]),
+            ("C", head + #"{"botId":"bot-a","botId":null},"timestamp":1}"#, [true, true])
+        ]
+        for item in cases {
+            let archive = makeArchive()
+            let (view, stream, cards) = try await makeLiveView(authority: GenUiSubmissionAuthority(archive: archive))
+            let before = view.sessionState.activities
+            emit(item.raw, to: stream)
+            try await waitUntil { cards.requestCount == 1 }
+            XCTAssertEqual(view.sessionState.activities, before, item.name)
+            XCTAssertEqual(held(in: view), item.held, item.name)
+
+            cards.answerOldest(.failure(URLError(.notConnectedToInternet)))
+            stream.emit(.status(.reconnecting(attempt: 1)))
+            try await waitUntil { view.sessionState.connectionStatus == .reconnecting(attempt: 1) }
+            XCTAssertEqual(view.sessionState.activities, before, item.name)
+            XCTAssertEqual(held(in: view), item.held, item.name)
+
+            let restarted = GenUiSubmissionAuthority(archive: archive)
+            XCTAssertEqual(["gen_1", "gen_2"].map { restarted.isHeld(thread, blockId: $0) }, item.held, item.name)
+            let other = GenUiThread(hostId: thread.hostId, botId: "bot-b")
+            XCTAssertTrue(restarted.beginSubmission(other, blockId: "gen_1"), item.name)
+
+            stream.emit(.status(.connected))
+            try await waitUntil { cards.requestCount == 2 }
+            cards.answerOldest(.success(try list(content("gen_1"), content("gen_2"))))
+            try await waitUntil { held(in: view) == [false, false] }
+            view.disconnect()
+        }
     }
 
     @MainActor

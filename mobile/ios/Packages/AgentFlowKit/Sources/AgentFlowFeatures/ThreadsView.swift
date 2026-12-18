@@ -1134,7 +1134,11 @@ public struct BotLiveRunView: View {
 
                 ForEach(state.activities, id: \.exactId) { activity in
                     if let block = GenUiActivityMapper.block(from: activity, agentName: botName) {
-                        let approvalId = acceptedSubmissions[block.id]
+                        let submissionKey = hostId.map {
+                            GenUiSubmission.storageKey(hostId: $0, botId: botId, blockId: block.id)
+                        } ?? block.id
+                        let approvalId = acceptedSubmissions[submissionKey]
+                        let isSending = pendingSubmissions.contains(submissionKey)
                         let isChecklist = block.rawKind == GenUiAllowedKind.toggleGroup.rawValue
                         let checklistKey = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: block.id)
                         let checklistSnapshot = resultChecklistsByKey[checklistKey]
@@ -1142,7 +1146,7 @@ public struct BotLiveRunView: View {
                         GenUiFrameView(
                             block: block,
                             isSubmitted: isChecklist ? false : (approvalId != nil || block.isSubmitted),
-                            isSending: isChecklist ? false : pendingSubmissions.contains(block.id),
+                            isSending: !isChecklist && isSending,
                             isHeld: isHeld,
                             checklistCheckedOverrides: isChecklist ? checklistSnapshot?.checkedByItemId : nil,
                             checklistBusy: isChecklist && checklistBusyKeys.contains(checklistKey),
@@ -1158,7 +1162,7 @@ public struct BotLiveRunView: View {
                             }
                         )
                         if !isChecklist {
-                            if pendingSubmissions.contains(block.id) {
+                            if isSending {
                                 InlineNotice(tone: .needs, icon: "hourglass", title: "보내는 중", detail: "호스트의 답을 기다립니다.")
                             } else if let approvalId {
                                 InlineNotice(tone: .done, icon: "checkmark", title: "확인 요청이 생성되었습니다", detail: "확인이 끝나기 전에는 아무것도 실행되지 않습니다.")
@@ -1168,7 +1172,7 @@ public struct BotLiveRunView: View {
                             } else if block.isSubmitted {
                                 InlineNotice(tone: .done, icon: "checkmark", title: "이미 보냈습니다", detail: "이 화면은 한 번만 보낼 수 있습니다.")
                             } else {
-                                if let failure = failedSubmissions[block.id] {
+                                if let failure = failedSubmissions[submissionKey] {
                                     RefusalNoticeBanner(title: "보내지 못했습니다", detail: failure)
                                 }
                                 if isHeld, block.rawKind == GenUiAllowedKind.form.rawValue {

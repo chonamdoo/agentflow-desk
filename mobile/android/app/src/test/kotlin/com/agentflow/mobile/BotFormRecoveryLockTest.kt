@@ -132,6 +132,18 @@ class BotFormRecoveryLockTest {
     }
 
     @Test
+    fun aLockedFormKeepsWhatTheUserTyped() {
+        show(fieldCount = 1, initial = GenUiHold())
+        compose.onNodeWithText("값 0").performTextReplacement("직접 입력")
+        compose.runOnIdle { hold = GenUiHold(heldBlockIds = setOf("b1")) }
+        compose.onNodeWithText("직접 입력").assertIsDisplayed()
+        compose.onNodeWithText("제출").assertIsNotEnabled()
+        compose.runOnIdle { hold = GenUiHold() }
+        compose.onNodeWithText("제출").assertIsEnabled().performTouchInput { click() }
+        compose.runOnIdle { assertEquals(listOf(mapOf("f0" to "직접 입력")), sent) }
+    }
+
+    @Test
     fun openSheetLocksDuringAThreadHoldAndReopensWhenRecovered() {
         show(fieldCount = 4, initial = GenUiHold())
         compose.onNodeWithText("4개 항목 · 4개 채움").performScrollTo().performTouchInput { click() }

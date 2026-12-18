@@ -9,6 +9,7 @@ public struct GenUiCardList: Sendable, Equatable {
     struct Card: Sendable, Equatable {
         let blockId: String
         let content: [String: JsonValue]
+        let block: GenUiBlock?
 
         var isOpen: Bool {
             content["status"] == .string("open")
@@ -17,7 +18,7 @@ public struct GenUiCardList: Sendable, Equatable {
     }
 
     let botId: String
-    let cards: [Card]
+    private(set) var cards: [Card]
 
     public init?(data: Data, botId: String) {
         guard let text = String(data: data, encoding: .utf8),
@@ -27,7 +28,7 @@ public struct GenUiCardList: Sendable, Equatable {
         for entry in entries {
             guard let content = entry.objectValue,
                   let owner = content["botId"]?.stringValue, owner.utf8.elementsEqual(botId.utf8),
-                  let blockId = content["blockId"]?.stringValue, !blockId.isEmpty,
+                  let blockId = A2UiIdentity(content["blockId"]).value, content["blockId"] == .string(blockId),
                   blockIds.insert(blockId).inserted else { return nil }
             if let card = Self.card(blockId: blockId, content: content) { cards.append(card) }
         }
@@ -41,7 +42,21 @@ public struct GenUiCardList: Sendable, Equatable {
               GenUiActivityMapper.rejectedSurfaceContent(of: content, blockId: blockId) == nil else { return nil }
         let conversation = content["conversationId"] ?? .null
         guard conversation == .null || conversation.stringValue != nil else { return nil }
-        return Card(blockId: blockId, content: content)
+        let item = AgUiActivityItem(
+            id: messageId, activityType: GenUiActivityMapper.activityType, content: content, timestamp: 0
+        )
+        let block = GenUiActivityMapper.block(from: item, agentName: "")
+        let card = Card(blockId: blockId, content: content, block: block)
+        guard card.isOpen else { return card }
+        guard let block, case .allowed = GenUiGateEvaluator.evaluate(block),
+              GenUiActivityMapper.hasReadableFields(content, blockId: blockId) else { return nil }
+        return card
+    }
+
+    func filter(_ isIncluded: (Card) -> Bool) -> GenUiCardList {
+        var list = self
+        list.cards = cards.filter(isIncluded)
+        return list
     }
 }
 
