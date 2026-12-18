@@ -1,9 +1,11 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::process::Stdio;
 use std::time::Duration;
 
 use http::StatusCode;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 
 use super::{TEST_TOKEN, TestServer, pair_device_with_scope, send_http};
 
@@ -59,13 +61,24 @@ fn child<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
         .find(|item| item["kind"] == "subagent" && item["childThreadId"] == id)
 }
 
-async fn wait_for(port: u16, id: &str, state: &str) -> Value {
+fn child_started_as(snapshot: &Value, id: &str, state: &str) -> bool {
+    child(snapshot, id).is_some_and(|item| {
+        item["status"] == state
+            && snapshot["threads"].as_array().is_some_and(|threads| {
+                threads
+                    .iter()
+                    .any(|thread| thread["id"] == id && thread["parentItemId"] == item["id"])
+            })
+    })
+}
+
+async fn wait_for(port: u16, id: &str, first: &str, sibling: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let current = snapshot(port, id).await;
-            if child(&current, "first").is_some_and(|c| c["status"] == state)
-                && child(&current, "sibling").is_some()
-                && (state == "in_progress" || current["session"]["status"] == "idle")
+            if child_started_as(&current, "first", first)
+                && child_started_as(&current, "sibling", sibling)
+                && (first == "in_progress" || current["session"]["status"] == "idle")
             {
                 return current;
             }
@@ -131,7 +144,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
     );
     let id = create_parent(&server, json!({"text":"start"})).await;
     let path = format!("/api/sessions/{id}/subagents/stop");
-    let before = wait_for(port, &id, "in_progress").await;
+    let before = wait_for(port, &id, "in_progress", "in_progress").await;
     let first = child(&before, "first").unwrap();
     assert!(first.get("controlId").is_none() && first.get("controllable").is_none());
     let body = json!({"itemId": first["id"], "controlId":"unissued"});
@@ -181,9 +194,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
         assert_eq!(after[key], before[key]);
     }
     fs::write(gate, "").unwrap();
-    let settled = wait_for(port, &id, "completed").await;
+    let settled = wait_for(port, &id, "completed", "in_progress").await;
     let sibling = child(&settled, "sibling").unwrap();
-    assert_eq!(sibling["status"], "in_progress");
     assert_eq!(
         rejection(
             port,
@@ -218,23 +230,27 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
     server.stop().await;
 }
 
-#[tokio::test]
-async fn supervised_claude_siblings_stay_observe_only_without_stdin_control() {
-    let server = TestServer::start("subagent-claude").await;
-    let port = server.port();
-    let cli = server.root.join("fake-claude");
-    let script = r#"#!/bin/sh
+const SUPERVISED_CLAUDE: &str = r#"#!/bin/sh
+kind=unexpected
 case " $* " in
-    *" --permission-prompt-tool "*) ;;
-    *) exit 0 ;;
+    " --version " | " auth status ") kind=discovery ;;
+    *" --input-format stream-json --permission-prompt-tool stdio "*) kind=turn ;;
 esac
-echo invoked >> "$0.calls"
+echo "$kind" >> "$0.calls"
+case "$kind" in
+    turn) ;;
+    discovery) exit 0 ;;
+    *) exit 64 ;;
+esac
 exec 3<&0
 cat <&3 > "$0.stdin" &
+writer=$!
 exec 3<&-
 for child in first sibling; do
-    printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"%s","name":"Agent","input":{"description":"%s"}}]}}\n' "$child" "$child"
-    printf '{"type":"system","subtype":"task_started","task_id":"task-%s","tool_use_id":"%s","task_type":"local_agent"}\n' "$child" "$child"
+    printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"%s","name":"Agent","input":{}}]}}\n' "$child"
+done
+for child in first sibling; do
+    printf '{"type":"system","subtype":"task_started","task_id":"task-%s","tool_use_id":"%s","task_type":"local_agent","description":"started %s"}\n' "$child" "$child" "$child"
 done
 ticks=0
 while [ ! -f "$(dirname "$0")/release" ] && [ "$ticks" -lt 300 ]; do
@@ -244,9 +260,67 @@ done
 printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"task-first","tool_use_id":"first","status":"stopped"}'
 printf '%s\n' '{"type":"system","subtype":"task_notification","task_id":"task-sibling","tool_use_id":"sibling","status":"completed"}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"claude-root"}'
-wait
+ticks=0
+while kill -0 "$writer" 2>/dev/null && [ "$ticks" -lt 100 ]; do
+    sleep 0.05
+    ticks=$((ticks + 1))
+done
+if kill -KILL "$writer" 2>/dev/null; then
+    wait "$writer" 2>/dev/null
+    echo open > "$0.capture"
+else
+    wait "$writer"
+    echo "closed $?" > "$0.capture"
+fi
+exit 0
 "#;
-    fs::write(&cli, script).unwrap();
+
+#[tokio::test]
+async fn supervised_claude_fixture_reaps_its_stdin_writer_while_stdin_stays_open() {
+    let server = TestServer::start("subagent-claude-open-stdin").await;
+    let cli = server.root.join("fake-claude");
+    fs::write(&cli, SUPERVISED_CLAUDE).unwrap();
+    fs::write(server.root.join("release"), "").unwrap();
+    let mut process = tokio::process::Command::new("/bin/sh")
+        .arg(&cli)
+        .args([
+            "--input-format",
+            "stream-json",
+            "--permission-prompt-tool",
+            "stdio",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut held_stdin = process.stdin.take().unwrap();
+    held_stdin.write_all(b"held\n").await.unwrap();
+    held_stdin.flush().await.unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(10), process.wait_with_output())
+        .await
+        .expect("fixture and its stdin writer must exit while stdin is open")
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(cli.with_extension("capture")).unwrap(),
+        "open\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cli.with_extension("stdin")).unwrap(),
+        "held\n"
+    );
+    drop(held_stdin);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn supervised_claude_siblings_stay_observe_only_without_stdin_control() {
+    let server = TestServer::start("subagent-claude").await;
+    let port = server.port();
+    let cli = server.root.join("fake-claude");
+    fs::write(&cli, SUPERVISED_CLAUDE).unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
     server.srv.set_test_provider_bin(Some(cli.clone()));
     let writer = pair_device_with_scope(port, "writer", None, "mobile:standard").await;
@@ -259,10 +333,10 @@ wait
     let id = create_parent(&server, started).await;
     let path = format!("/api/sessions/{id}/subagents/stop");
     let other_path = format!("/api/sessions/{other}/subagents/stop");
-    let before = wait_for(port, &id, "in_progress").await;
+    let before = wait_for(port, &id, "in_progress", "in_progress").await;
     let requests = ["first", "sibling"].map(|name| {
         let item = child(&before, name).unwrap();
-        assert_eq!(item["status"], "in_progress");
+        assert_eq!(item["description"], format!("started {name}"));
         assert!(item.get("controlId").is_none() && item.get("controllable").is_none());
         json!({"itemId":item["id"], "controlId":"unissued"})
     });
@@ -311,9 +385,17 @@ wait
     for key in ["items", "threads", "turns"] {
         assert_eq!(after[key], before[key]);
     }
+    let launches = || -> Vec<String> {
+        fs::read_to_string(cli.with_extension("calls"))
+            .unwrap()
+            .lines()
+            .filter(|kind| *kind != "discovery")
+            .map(str::to_owned)
+            .collect()
+    };
+    assert_eq!(launches(), ["turn"]);
     fs::write(server.root.join("release"), "").unwrap();
-    let settled = wait_for(port, &id, "cancelled").await;
-    assert_eq!(child(&settled, "sibling").unwrap()["status"], "completed");
+    let settled = wait_for(port, &id, "cancelled", "completed").await;
     for request in &requests {
         assert_eq!(
             rejection(port, &path, Some(&writer.token), request.clone()).await,
@@ -321,16 +403,17 @@ wait
         );
     }
     assert_eq!(snapshot(port, &id).await["items"], settled["items"]);
+    assert_eq!(
+        fs::read_to_string(cli.with_extension("capture")).unwrap(),
+        "closed 0\n"
+    );
     let input = fs::read_to_string(cli.with_extension("stdin")).unwrap();
     let kinds: Vec<Value> = input
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap()["type"].clone())
         .collect();
     assert_eq!(kinds, [json!("user")]);
-    assert_eq!(
-        fs::read_to_string(cli.with_extension("calls")).unwrap(),
-        "invoked\n"
-    );
+    assert_eq!(launches(), ["turn"]);
     server.stop().await;
 }
 

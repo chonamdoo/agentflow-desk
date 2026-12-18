@@ -1702,6 +1702,15 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
              case \"$prompt\" in\n\
                *\"클로드 하위\"*) ;;\n\
                *\"c56-detached independent work\"*)\n\
+                 case \" $* \" in\n\
+                   *\"c56-detached independent work\"*)\n\
+                     echo argv-prompt >> \"{detached}.rejected\"\n\
+                     exit 64 ;;\n\
+                   *\" --input-format stream-json \"*) ;;\n\
+                   *)\n\
+                     echo stdin-mode-missing >> \"{detached}.rejected\"\n\
+                     exit 64 ;;\n\
+                 esac\n\
                  printf '%s\\n' \"$prompt\" > \"{detached}.prompt\"\n\
                  printf '%s\\n' \"$$\" >> \"{detached}.launches\"\n\
                  printf '%s\\n' \"$$\" > \"{detached}.tmp\"\n\
@@ -1818,7 +1827,16 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
         .as_str()
         .expect("detached sid")
         .to_string();
-    wait_until("detached handoff provider start", || detached_pid.exists()).await;
+    let detached_rejected = fx.root.join("detached.pid.rejected");
+    wait_until("detached handoff provider start", || {
+        detached_pid.exists() || detached_rejected.exists()
+    })
+    .await;
+    assert!(
+        !detached_rejected.exists(),
+        "supervised handoff must use stream-json stdin without an argv prompt: {:?}",
+        fs::read_to_string(&detached_rejected)
+    );
     let detached_provider_pid = read_pids(&detached_pid)
         .into_iter()
         .next()
@@ -1979,6 +1997,10 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
         read_pids(&fx.root.join("detached.pid.launches")),
         vec![detached_provider_pid.clone()],
         "restart must not relaunch the completed detached handoff"
+    );
+    assert!(
+        !detached_rejected.exists(),
+        "detached handoff must never fall back to an argv prompt"
     );
 
     fx.finish();
