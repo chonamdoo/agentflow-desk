@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use crate::backend::{BackendController, BackendMsg, ConnectionMode};
 use crate::bench::BenchTracker;
+use crate::bots_pane::is_final_bot_view_message;
 use crate::cli::Args;
 use crate::icons::DeskAssets;
 use crate::thread_pane::{
@@ -26,6 +27,97 @@ use crate::{DeskApp, build_app_keybindings, platform_titlebar_options};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const USAGE_THROTTLE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct RequestHeads {
+    buf: Vec<u8>,
+    body_left: usize,
+    upgraded: bool,
+}
+
+impl RequestHeads {
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.upgraded {
+            return lines;
+        }
+        self.buf.extend_from_slice(bytes);
+        loop {
+            let skipped = self.body_left.min(self.buf.len());
+            self.buf.drain(..skipped);
+            self.body_left -= skipped;
+            let Some(end) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                return lines;
+            };
+            let head: Vec<u8> = self.buf.drain(..end + 4).collect();
+            let head = String::from_utf8_lossy(&head);
+            let mut rows = head.split("\r\n");
+            lines.push(rows.next().unwrap_or_default().to_string());
+            for (name, value) in rows.filter_map(|row| row.split_once(':')) {
+                if name.eq_ignore_ascii_case("content-length") {
+                    self.body_left = value.trim().parse().expect("content length");
+                }
+                assert!(
+                    !name.eq_ignore_ascii_case("transfer-encoding"),
+                    "usage counter cannot follow chunked requests"
+                );
+                self.upgraded |= name.eq_ignore_ascii_case("upgrade");
+            }
+            if self.upgraded {
+                return lines;
+            }
+        }
+    }
+
+    fn usage_session(line: &str) -> Option<String> {
+        let rest = line.strip_prefix("GET /api/usage/sessions/")?;
+        rest.split([' ', '?']).next().map(str::to_string)
+    }
+}
+
+fn check_request_heads() {
+    let usage = |heads: &mut RequestHeads, bytes: &[u8]| -> Vec<String> {
+        heads
+            .push(bytes)
+            .iter()
+            .filter_map(|line| RequestHeads::usage_session(line))
+            .collect()
+    };
+    let mut heads = RequestHeads::default();
+    assert!(usage(&mut heads, b"GET /api/usage/").is_empty());
+    assert!(usage(&mut heads, b"sessions/bot:a HTTP/1.1\r\nHost: x\r\n").is_empty());
+    assert_eq!(usage(&mut heads, b"\r\n"), ["bot:a"]);
+    assert_eq!(
+        usage(
+            &mut heads,
+            b"GET /api/usage/sessions/bot:b HTTP/1.1\r\n\r\nGET /api/usage/sessions/bot:c?x=1 HTTP/1.1\r\n\r\n"
+        ),
+        ["bot:b", "bot:c"]
+    );
+    assert!(
+        usage(
+            &mut heads,
+            b"POST /x HTTP/1.1\r\ncontent-length: 4\r\n\r\nGE"
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        usage(
+            &mut heads,
+            b"T GET /api/usage/sessions/bot:d HTTP/1.1\r\n\r\n"
+        ),
+        ["bot:d"]
+    );
+    let mut heads = RequestHeads::default();
+    assert_eq!(
+        usage(
+            &mut heads,
+            b"POST /x HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}GET /api/usage/sessions/bot:e HTTP/1.1\r\n\r\n"
+        ),
+        ["bot:e"]
+    );
+    eprintln!("C58_USAGE_COUNTER_SELF_CHECK_VERIFIED");
+}
 
 struct UsageRequestCounter {
     url: String,
@@ -61,29 +153,28 @@ impl UsageRequestCounter {
         log: Option<Arc<Mutex<Vec<(Instant, String)>>>>,
     ) {
         std::thread::spawn(move || {
+            let mut heads = RequestHeads::default();
             let mut buf = vec![0u8; 65536];
             while let Ok(n) = from.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                if let Some(log) = &log
-                    && let Some(rest) = buf[..n].strip_prefix(b"GET /api/usage/sessions/")
-                {
-                    let end = rest
-                        .iter()
-                        .position(|b| matches!(b, b' ' | b'?'))
-                        .unwrap_or(rest.len());
-                    let session = String::from_utf8_lossy(&rest[..end]).into_owned();
-                    log.lock()
-                        .expect("usage log")
-                        .push((Instant::now(), session));
+                if let Some(log) = &log {
+                    let at = Instant::now();
+                    let sessions = heads.push(&buf[..n]);
+                    log.lock().expect("usage log").extend(
+                        sessions
+                            .iter()
+                            .filter_map(|line| RequestHeads::usage_session(line))
+                            .map(|session| (at, session)),
+                    );
                 }
                 if to.write_all(&buf[..n]).is_err() {
-                    break;
+                    let _ = from.shutdown(Shutdown::Read);
+                    return;
                 }
             }
-            let _ = to.shutdown(Shutdown::Both);
-            let _ = from.shutdown(Shutdown::Both);
+            let _ = to.shutdown(Shutdown::Write);
         });
     }
 
@@ -531,6 +622,7 @@ pub fn run() {
     );
     let (ui_tx, ui_rx) = async_channel::unbounded();
     let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx.clone()));
+    check_request_heads();
     let usage_requests = UsageRequestCounter::start(&base_url_for_app);
     let client = DeskClient::new(DeskConfig::new(&usage_requests.url, host_token).expect("cfg"))
         .expect("client");
@@ -800,7 +892,11 @@ pub fn run() {
                                 .get(&bot_a)
                                 .map_or(0, |list| {
                                     list.iter()
-                                        .filter(|m| m.content == "claude compact summary ok")
+                                        .filter(|m| {
+                                            m.role == "assistant"
+                                                && is_final_bot_view_message(m)
+                                                && m.content == "claude compact summary ok"
+                                        })
                                         .count()
                                 })
                         })
@@ -810,6 +906,25 @@ pub fn run() {
                     app_entity
                         .read_with(cx, |app, _| app.bots_usage_refetch.is_some())
                         .expect("read pending refetch")
+                };
+                let dispatched_at = |cx: &mut AsyncApp, id: &str| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.bots_last_usage_fetch
+                                .as_ref()
+                                .filter(|fetch| fetch.session_id == id)
+                                .map(|fetch| fetch.at)
+                        })
+                        .expect("read last usage fetch")
+                        .expect("usage fetch dispatched")
+                };
+                let assert_inside_throttle = |fetched_at: Instant| {
+                    let elapsed = fetched_at.elapsed();
+                    assert!(
+                        elapsed < USAGE_THROTTLE - Duration::from_millis(300),
+                        "reply took {elapsed:?}, so the usage throttle was not exercised"
+                    );
+                    elapsed
                 };
                 let window_handle: AnyWindowHandle = app_handle.into();
                 let send = |cx: &mut AsyncApp, text: &str| {
@@ -840,18 +955,18 @@ pub fn run() {
                     |cx| usage_observed(cx, &usage_a) == Some(false),
                 )
                 .await;
-                let opened = usage_requests.times(&usage_a);
-                assert_eq!(opened.len(), 1, "opening bot A fetches usage once");
+                assert_eq!(
+                    usage_requests.times(&usage_a).len(),
+                    1,
+                    "opening bot A fetches usage once"
+                );
+                let opened_at = dispatched_at(cx, &usage_a);
                 send(cx, "C58 bot turn 1");
                 wait_for(cx, "bot reply 1 rendered", Duration::from_secs(15), |cx| {
                     replies(cx) == 1
                 })
                 .await;
-                let reply_after = opened[0].elapsed();
-                assert!(
-                    reply_after < USAGE_THROTTLE - Duration::from_millis(300),
-                    "reply took {reply_after:?}, so the usage throttle was not exercised"
-                );
+                let reply_after = assert_inside_throttle(opened_at);
                 assert_eq!(
                     usage_requests.times(&usage_a).len(),
                     1,
@@ -866,22 +981,35 @@ pub fn run() {
                 )
                 .await;
                 cx.background_executor().timer(USAGE_THROTTLE * 2).await;
-                let fetched = usage_requests.times(&usage_a);
-                let gaps: Vec<Duration> = fetched.windows(2).map(|w| w[1] - w[0]).collect();
-                eprintln!("C58_STEP2A reply_after={reply_after:?} fetch_gaps={gaps:?}");
-                assert_eq!(fetched.len(), 2, "one trailing usage fetch, gaps {gaps:?}");
+                let gap = dispatched_at(cx, &usage_a) - opened_at;
+                eprintln!("C58_STEP2A reply_after={reply_after:?} dispatch_gap={gap:?}");
+                assert_eq!(
+                    usage_requests.times(&usage_a).len(),
+                    2,
+                    "one trailing usage fetch"
+                );
                 assert!(
-                    gaps[0] >= USAGE_THROTTLE - Duration::from_millis(100),
-                    "trailing usage fetch came before the throttle ended: {gaps:?}"
+                    gap >= USAGE_THROTTLE,
+                    "trailing usage fetch came before the throttle ended: {gap:?}"
                 );
                 eprintln!("C58_STEP2A_BOT_USAGE_REFRESHED_VERIFIED");
 
                 send(cx, "C58 bot turn 2");
+                wait_for(
+                    cx,
+                    "usage fetch triggered by the second send",
+                    Duration::from_secs(15),
+                    |_| usage_requests.times(&usage_a).len() == 3,
+                )
+                .await;
+                let resent_at = dispatched_at(cx, &usage_a);
                 wait_for(cx, "bot reply 2 rendered", Duration::from_secs(15), |cx| {
                     replies(cx) == 2
                 })
                 .await;
+                assert_inside_throttle(resent_at);
                 let before_switch = usage_requests.times(&usage_a).len();
+                assert_eq!(before_switch, 3, "reply 2 must wait for the throttle");
                 assert!(
                     refetch_pending(cx),
                     "bot A must have a pending usage refetch before the switch"
@@ -896,20 +1024,37 @@ pub fn run() {
                 let still_pending = refetch_pending(cx);
                 cx.background_executor().timer(USAGE_THROTTLE * 2).await;
                 let fetched_b = usage_requests.times(&usage_b);
-                let gaps_b: Vec<Duration> = fetched_b.windows(2).map(|w| w[1] - w[0]).collect();
-                eprintln!("C58_STEP2A switch still_pending={still_pending} fetch_gaps={gaps_b:?}");
+                eprintln!("C58_STEP2A switch still_pending={still_pending}");
                 assert!(!still_pending, "opening bot B must cancel bot A's refetch");
-                assert_eq!(
-                    fetched_b.len(),
-                    1,
-                    "bot B fetches usage once, gaps {gaps_b:?}"
-                );
+                assert_eq!(fetched_b.len(), 1, "bot B fetches usage once");
                 assert_eq!(
                     usage_requests.times(&usage_a).len(),
                     before_switch,
                     "bot A must not fetch usage after the switch"
                 );
                 eprintln!("C58_STEP2A_BOT_SWITCH_CANCELS_REFETCH_VERIFIED");
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane
+                            .update(cx, |pane, _| pane.messages_by_bot.remove(&bot_a))
+                    })
+                    .expect("drop bot A history");
+                ui_tx
+                    .try_send(BackendMsg::SelectBot(bot_a.clone()))
+                    .expect("reopen bot A");
+                wait_for(cx, "bot A history", Duration::from_secs(15), |cx| {
+                    replies(cx) == 2
+                })
+                .await;
+                cx.background_executor().timer(USAGE_THROTTLE * 3).await;
+                assert_eq!(
+                    usage_requests.times(&usage_a).len(),
+                    before_switch + 2,
+                    "reopening fetches once, and once more for history loaded later"
+                );
+                assert!(!refetch_pending(cx), "history must not keep refetching");
+                eprintln!("C58_STEP2A_LATE_HISTORY_ONE_EXTRA_FETCH_VERIFIED");
 
                 let expected_conn = backend.connection_generation();
                 backend.refresh_settings_document();

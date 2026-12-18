@@ -2312,7 +2312,7 @@ struct ProjectDefaultModel {
 struct BotUsageFetch {
     session_id: String,
     at: Instant,
-    settled_reply: Option<String>,
+    settled_replies: HashSet<String>,
 }
 
 pub struct DeskApp {
@@ -6404,7 +6404,6 @@ impl DeskApp {
         let Some(session_id) = pane.usage_id() else {
             return;
         };
-        let settled_reply = pane.settled_reply_key();
         let at = Instant::now();
         if let Some(last) = &self.bots_last_usage_fetch
             && last.session_id == session_id
@@ -6412,7 +6411,9 @@ impl DeskApp {
                 .checked_sub(at.duration_since(last.at))
                 .filter(|wait| !wait.is_zero())
         {
-            if last.settled_reply != settled_reply && self.bots_usage_refetch.is_none() {
+            if self.bots_usage_refetch.is_none()
+                && bots_pane::reply_settled_since(&last.settled_replies, pane.settled_reply_ids())
+            {
                 self.bots_usage_refetch = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(wait).await;
                     let _ = this.update(cx, |app, cx| {
@@ -6423,11 +6424,12 @@ impl DeskApp {
             }
             return;
         }
+        let settled_replies = pane.settled_reply_ids().map(str::to_owned).collect();
         self.bots_usage_refetch = None;
         self.bots_last_usage_fetch = Some(BotUsageFetch {
             session_id: session_id.clone(),
             at,
-            settled_reply,
+            settled_replies,
         });
         self.backend.refresh_status_bar_session_usage(session_id);
     }
