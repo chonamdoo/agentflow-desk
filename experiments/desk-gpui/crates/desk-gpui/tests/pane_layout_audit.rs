@@ -69,7 +69,9 @@ use crate::reports_pane::{
     ReportChartMetric, ReportProjectOption, ReportRangePreset, ReportsRenderSnapshot,
     render_reports_surface,
 };
-use crate::schedule_pane::{SchedulePane, SchedulePaneCallbacks, ScheduleViewMode};
+use crate::schedule_pane::{
+    CalendarAvailability, SchedulePane, SchedulePaneCallbacks, ScheduleViewMode,
+};
 use crate::settings_pane::{SettingsLayoutProbe, SettingsPane, SettingsPaneCallbacks, SettingsTab};
 use crate::setup_view::{SetupViewState, render_setup_body_observed};
 use crate::studios_think_pane::{StudiosThinkCallbacks, StudiosThinkPane, StudiosThinkTab};
@@ -3992,6 +3994,83 @@ fn measure_schedule_pane(
     }
 }
 
+fn check_schedule_load_states(cx: &mut App, failures: &mut Vec<String>) {
+    let issued = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let issued_by_pane = Arc::clone(&issued);
+    let pane = cx.new(|cx| {
+        SchedulePane::new(
+            cx,
+            SchedulePaneCallbacks {
+                on_reload_range: Arc::new(move |request_gen, _, _, _| {
+                    issued_by_pane.store(request_gen, std::sync::atomic::Ordering::SeqCst);
+                }),
+                on_new_schedule: Arc::new(|| {}),
+                on_edit_routine: Arc::new(|_, _| {}),
+                on_run_routine: Arc::new(|_, _| {}),
+                on_toggle_pause: Arc::new(|_, _, _| {}),
+                on_delete_routine: Arc::new(|_, _| {}),
+                on_open_bot: Arc::new(|_| {}),
+                on_open_automations: Arc::new(|| {}),
+            },
+        )
+    });
+    let last_gen = || issued.load(std::sync::atomic::Ordering::SeqCst);
+    let response = || ScheduleCalendarResponse {
+        upcoming: vec![ScheduleUpcomingItem {
+            routine_id: "rt-a".to_string(),
+            bot_id: "bot-a".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut expect = |step: &str, cx: &App, state: CalendarAvailability, has_schedules: bool| {
+        let pane = pane.read(cx);
+        let actual = (pane.availability(), pane.has_schedules());
+        if actual != (state, has_schedules) {
+            failures.push(format!(
+                "schedule_states {step}: {actual:?} != {:?}",
+                (state, has_schedules)
+            ));
+        }
+    };
+
+    pane.update(cx, |pane, cx| pane.reload_current_range(cx));
+    expect("first load", cx, CalendarAvailability::Loading, false);
+
+    pane.update(cx, |pane, cx| {
+        pane.apply_calendar_result(last_gen(), Err("503".to_string()), cx);
+    });
+    expect("failed list", cx, CalendarAvailability::Failed, false);
+
+    pane.update(cx, |pane, cx| {
+        pane.reload_current_range(cx);
+        pane.apply_calendar_result(last_gen(), Ok(response()), cx);
+        pane.set_error(Some("403".to_string()), cx);
+    });
+    expect("rejected change", cx, CalendarAvailability::Ready, true);
+
+    pane.update(cx, |pane, cx| {
+        pane.reload_current_range(cx);
+        pane.apply_calendar_result(last_gen(), Err("503".to_string()), cx);
+    });
+    expect("failed refresh", cx, CalendarAvailability::Failed, true);
+
+    pane.update(cx, |pane, cx| pane.reload_current_range(cx));
+    let previous_connection_gen = last_gen();
+    pane.update(cx, |pane, cx| pane.reset_connection(cx));
+    expect("connection reset", cx, CalendarAvailability::Loading, false);
+    pane.update(cx, |pane, cx| {
+        pane.apply_calendar_result(previous_connection_gen, Ok(response()), cx);
+    });
+    expect("late response", cx, CalendarAvailability::Loading, false);
+
+    pane.update(cx, |pane, cx| {
+        pane.reload_current_range(cx);
+        pane.apply_calendar_result(last_gen(), Ok(response()), cx);
+    });
+    expect("new connection", cx, CalendarAvailability::Ready, true);
+}
+
 fn measure_inbox_pane(
     window: &mut Window,
     cx: &mut App,
@@ -6882,6 +6961,10 @@ fn run_audit(window: &mut Window, cx: &mut App) -> Vec<String> {
         measure_sidebar_scroll_regions(window, cx, theme, &mut failures);
     }
     if std::env::args().skip(1).any(|arg| arg == "sidebar_scroll") {
+        return failures;
+    }
+    check_schedule_load_states(cx, &mut failures);
+    if std::env::args().skip(1).any(|arg| arg == "schedule_states") {
         return failures;
     }
     let viewports = [

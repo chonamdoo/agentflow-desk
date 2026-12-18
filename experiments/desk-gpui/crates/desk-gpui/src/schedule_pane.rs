@@ -372,6 +372,55 @@ pub fn should_apply_calendar_response(current_gen: u64, response_gen: u64) -> bo
     current_gen != 0 && current_gen == response_gen
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CalendarAvailability {
+    Loading,
+    Failed,
+    Ready,
+}
+
+impl CalendarAvailability {
+    pub fn resolve(
+        loading: bool,
+        load_failed: bool,
+        loaded_window: Option<(i64, i64, i32)>,
+        current_window: (i64, i64, i32),
+    ) -> Self {
+        if load_failed && !loading {
+            return Self::Failed;
+        }
+        let (start_ms, end_ms, tz) = current_window;
+        let covered = loaded_window.is_some_and(|(loaded_start, loaded_end, loaded_tz)| {
+            loaded_tz == tz && loaded_start <= start_ms && end_ms <= loaded_end
+        });
+        if covered { Self::Ready } else { Self::Loading }
+    }
+
+    fn empty_cell_label(self) -> &'static str {
+        match self {
+            Self::Loading => "불러오는 중",
+            Self::Failed => "불러오지 못함",
+            Self::Ready => "일정 없음",
+        }
+    }
+
+    fn empty_day_label(self) -> &'static str {
+        match self {
+            Self::Loading => "일정을 불러오는 중...",
+            Self::Failed => "이 날짜의 일정을 불러오지 못했습니다.",
+            Self::Ready => "이 날짜에 예정되거나 실행된 스케줄이 없습니다.",
+        }
+    }
+
+    fn empty_upcoming_label(self) -> &'static str {
+        match self {
+            Self::Loading => "일정을 불러오는 중...",
+            Self::Failed => "예정된 실행을 불러오지 못했습니다.",
+            Self::Ready => "예정된 다음 실행이 없습니다.",
+        }
+    }
+}
+
 /// Interactive AgentFlow Schedule Calendar supporting Day/Week/Month views and Upcoming runs.
 pub struct SchedulePane {
     pub focus_handle: FocusHandle,
@@ -383,6 +432,8 @@ pub struct SchedulePane {
     timezone_label: String,
     request_gen: u64,
     loading: bool,
+    load_failed: bool,
+    loaded_window: Option<(i64, i64, i32)>,
     error_message: Option<String>,
     has_bots: bool,
     routines: Vec<ScheduleRoutineItem>,
@@ -411,6 +462,8 @@ impl SchedulePane {
             timezone_label,
             request_gen: 0,
             loading: false,
+            load_failed: false,
+            loaded_window: None,
             error_message: None,
             has_bots: false,
             routines: Vec::new(),
@@ -466,6 +519,43 @@ impl SchedulePane {
         self.occurrences = resp.occurrences;
         self.upcoming = resp.upcoming;
         self.loading = false;
+        self.load_failed = false;
+        self.loaded_window = Some(self.current_query_window());
+        cx.notify();
+    }
+
+    #[cfg(feature = "gallery")]
+    pub(crate) fn seed_preview_load_failure(&mut self, error: String, cx: &mut Context<Self>) {
+        self.loading = false;
+        self.load_failed = true;
+        self.loaded_window = None;
+        self.error_message = Some(error);
+        cx.notify();
+    }
+
+    pub fn availability(&self) -> CalendarAvailability {
+        CalendarAvailability::resolve(
+            self.loading,
+            self.load_failed,
+            self.loaded_window,
+            self.current_query_window(),
+        )
+    }
+
+    pub fn has_schedules(&self) -> bool {
+        !self.routines.is_empty() || !self.upcoming.is_empty()
+    }
+
+    pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
+        self.request_gen = self.request_gen.wrapping_add(1).max(1);
+        self.loading = false;
+        self.load_failed = false;
+        self.loaded_window = None;
+        self.error_message = None;
+        self.routines.clear();
+        self.occurrences.clear();
+        self.upcoming.clear();
+        self.pending_delete_routine = None;
         cx.notify();
     }
 
@@ -526,6 +616,8 @@ impl SchedulePane {
         self.loading = false;
         match result {
             Ok(resp) => {
+                self.load_failed = false;
+                self.loaded_window = Some(self.current_query_window());
                 self.error_message = None;
                 if !resp.timezone.trim().is_empty() {
                     self.timezone_label = resp.timezone;
@@ -535,6 +627,7 @@ impl SchedulePane {
                 self.upcoming = resp.upcoming;
             }
             Err(err) => {
+                self.load_failed = true;
                 self.error_message = Some(err);
             }
         }
@@ -813,6 +906,7 @@ impl SchedulePane {
         cx: &mut Context<Self>,
     ) -> Div {
         let week_start = week_start_monday(self.anchor_date);
+        let availability = self.availability();
         let mut grid = div()
             .flex_1()
             .min_h_0()
@@ -850,7 +944,7 @@ impl SchedulePane {
                         .px(px(space::S1U))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg4))
-                        .child("일정 없음"),
+                        .child(availability.empty_cell_label()),
                 );
             } else {
                 for (item_ix, occ) in visible.iter().enumerate() {
@@ -1078,6 +1172,8 @@ impl SchedulePane {
         if day_items.is_empty() {
             let on_new = self.callbacks.on_new_schedule.clone();
             let (cta_bg, cta_fg) = primary_action_style(palette, true);
+            let availability = self.availability();
+            let has_bots = self.has_bots;
             body_col = body_col.child(
                 div()
                     .w_full()
@@ -1100,28 +1196,30 @@ impl SchedulePane {
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
-                            .child("이 날짜에 예정되거나 실행된 스케줄이 없습니다."),
+                            .child(availability.empty_day_label()),
                     )
-                    .child(
-                        div()
-                            .id("schedule-day-empty-cta")
-                            .px(px(space::S3U))
-                            .py(px(space::S1_5U))
-                            .rounded(px(radius::MD))
-                            .bg(cta_bg)
-                            .text_color(cta_fg)
-                            .text_size(px(type_scale::XS2))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| {
-                                on_new();
-                            })
-                            .child(if self.has_bots {
-                                "+ 새 스케줄 만들기"
-                            } else {
-                                "+ 봇 만들기"
-                            }),
-                    ),
+                    .when(availability == CalendarAvailability::Ready, move |card| {
+                        card.child(
+                            div()
+                                .id("schedule-day-empty-cta")
+                                .px(px(space::S3U))
+                                .py(px(space::S1_5U))
+                                .rounded(px(radius::MD))
+                                .bg(cta_bg)
+                                .text_color(cta_fg)
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .cursor_pointer()
+                                .on_click(move |_, _, _| {
+                                    on_new();
+                                })
+                                .child(if has_bots {
+                                    "+ 새 스케줄 만들기"
+                                } else {
+                                    "+ 봇 만들기"
+                                }),
+                        )
+                    }),
             );
         } else {
             for (ix, occ) in day_items.iter().enumerate() {
@@ -1678,7 +1776,10 @@ impl SchedulePane {
                 )),
         );
 
-        let body = if !self.loading && self.routines.is_empty() && self.upcoming.is_empty() {
+        let availability = self.availability();
+        let confirmed_empty =
+            !self.loading && availability == CalendarAvailability::Ready && !self.has_schedules();
+        let body = if confirmed_empty {
             let on_new = self.callbacks.on_new_schedule.clone();
             let (cta_bg, cta_fg) = primary_action_style(palette, true);
             div()
@@ -1754,9 +1855,9 @@ impl SchedulePane {
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg3))
                         .child(if self.loading {
-                            "일정을 불러오는 중..."
+                            CalendarAvailability::Loading.empty_upcoming_label()
                         } else {
-                            "예정된 다음 실행이 없습니다."
+                            availability.empty_upcoming_label()
                         }),
                 );
 
@@ -2689,6 +2790,66 @@ mod tests {
         assert!(!should_apply_calendar_response(3, 4));
         assert!(should_apply_calendar_response(3, 3));
         const { assert!(MONTH_ROW_HEIGHT_PX >= 86.0) };
+    }
+
+    #[test]
+    fn empty_calendar_wording_requires_a_successful_load_of_the_visible_range() {
+        use CalendarAvailability::{Failed, Loading, Ready};
+        let anchor = CivilDate::new(2026, 12, 9);
+        let window = |mode, date, tz| {
+            let (start_ms, end_ms) = visible_range_utc_ms(mode, date, tz);
+            (start_ms, end_ms, tz)
+        };
+        let week = window(ScheduleViewMode::Week, anchor, 540);
+        let day = window(ScheduleViewMode::Day, anchor, 540);
+        let month = window(ScheduleViewMode::Month, anchor, 540);
+        let next_week = window(ScheduleViewMode::Week, add_days(anchor, 7), 540);
+        let other_tz = window(ScheduleViewMode::Day, anchor, 0);
+
+        let cases = [
+            (false, false, None, week, Loading),
+            (true, false, None, week, Loading),
+            (false, true, None, week, Failed),
+            (false, true, Some(week), week, Failed),
+            (true, true, None, week, Loading),
+            (false, false, Some(week), week, Ready),
+            (true, false, Some(week), week, Ready),
+            (true, false, Some(week), day, Ready),
+            (true, false, Some(week), month, Loading),
+            (true, false, Some(week), next_week, Loading),
+            (true, false, Some(week), other_tz, Loading),
+        ];
+        for (loading, failed, loaded, current, expected) in cases {
+            assert_eq!(
+                CalendarAvailability::resolve(loading, failed, loaded, current),
+                expected,
+                "loading={loading} failed={failed} loaded={loaded:?} current={current:?}"
+            );
+        }
+
+        for state in [Loading, Failed] {
+            assert_ne!(state.empty_cell_label(), Ready.empty_cell_label());
+            assert_ne!(state.empty_day_label(), Ready.empty_day_label());
+            assert_ne!(state.empty_upcoming_label(), Ready.empty_upcoming_label());
+        }
+    }
+
+    #[test]
+    fn connection_change_resets_schedule_and_ready_server_reloads_it() {
+        let app: String = include_str!("main.rs").split_whitespace().collect();
+        let (before_ready, from_ready) = app
+            .split_once("BackendMsg::ServerReady{generation:_,")
+            .expect("server ready arm");
+        let (ready_arm, _) = from_ready
+            .split_once("BackendMsg::ServerDiscoveryFailed(err)=>")
+            .expect("server discovery arm");
+        let reset = "self.schedule_pane.update(cx,|pane,cx|pane.reset_connection(cx));";
+        assert!(before_ready.contains(reset));
+        let (_, when_open) = ready_arm
+            .split_once("ifself.center_mode==CenterMode::Schedule{")
+            .expect("schedule reload guard");
+        let reload = "self.schedule_pane.update(cx,|pane,cx|{pane.reload_current_range(cx);});";
+        assert!(when_open.starts_with(reload));
     }
 
     #[test]

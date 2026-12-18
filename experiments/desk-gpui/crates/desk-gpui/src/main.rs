@@ -7393,6 +7393,8 @@ impl DeskApp {
                 pane.set_registry(Default::default());
                 pane.set_response_style(desk_protocol::ResponseStyleSettings::default(), cx);
             });
+            self.schedule_pane
+                .update(cx, |pane, cx| pane.reset_connection(cx));
             self.show_global_search_modal = false;
             self.pending_global_search_focus = false;
             self.search_return_focus = None;
@@ -7521,6 +7523,11 @@ impl DeskApp {
                 if self.center_mode == CenterMode::AgentConfig {
                     self.agent_config_pane.update(cx, |pane, cx| {
                         pane.reload_all(cx);
+                    });
+                }
+                if self.center_mode == CenterMode::Schedule {
+                    self.schedule_pane.update(cx, |pane, cx| {
+                        pane.reload_current_range(cx);
                     });
                 }
                 self.refresh_health_studio_if_open(cx);
