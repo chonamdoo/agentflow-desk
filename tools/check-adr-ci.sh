@@ -219,6 +219,10 @@ SERVER_LIB_TEST_FILTERS=(
   "classify_cli_turn_error_auth_fixtures"
   "parses_logged_out_claude_2_1_345"
   "routes_personal_assist::tests::"
+  "worktree_identity"
+  "worktree_retirement"
+  "worktree_removal"
+  "retire_by_identity"
 )
 
 G1_SERVER_PKGS=(

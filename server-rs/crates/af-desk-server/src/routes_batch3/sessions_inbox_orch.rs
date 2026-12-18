@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -14,7 +13,6 @@ use http::{Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
-use tokio::process::Command;
 
 use crate::auth::try_decode_uri_component;
 use crate::chat_attachments::{
@@ -40,6 +38,15 @@ use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::session_runner::{SpawnTurnParams, cancel_active_turn};
+use crate::worktree_identity::{WorktreeIdentity, WorktreeProbe};
+use crate::worktree_retirement::{
+    SessionWorktreeCleanup, WorktreeRemovalOutcome, WorktreeRetirement,
+};
+
+enum ArchivedWorktree {
+    None,
+    Owned { path: String, probe: WorktreeProbe },
+}
 
 fn extract_prompt_text(body: &Value) -> Option<String> {
     if let Some(text) = body
@@ -2811,8 +2818,7 @@ pub async fn handle(
             }
             if (action == "archive" || action == "unarchive") && *method == Method::POST {
                 let archive = action == "archive";
-                let lock = ctx.state.session_lock(&sid);
-                let _guard = lock.lock().await;
+                let session_lease = ctx.state.session_lock(&sid).lock_owned().await;
                 let sid_role_check = sid.clone();
                 let registry = match run_db(ctx.db, move |db| {
                     let session = db.get_session(&sid_role_check)?;
@@ -2840,81 +2846,59 @@ pub async fn handle(
                         .as_deref()
                         .and_then(|pid| db.get_project(pid).ok())
                         .map(|project| PathBuf::from(project.path));
-                    let (shared_worktree, worktree_peer_ids) = match session
+                    let worktree = match session
                         .worktree_path
                         .as_deref()
                         .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| archive && !s.is_empty())
                     {
-                        Some(p) => {
-                            let shared = db.has_other_live_session_in_worktree(&sid_c, p)?;
-                            let peers =
-                                if archive && !shared && session.worktree_removed_at.is_none() {
-                                    db.find_sessions_referencing_worktree(&sid_c, p)?
-                                } else {
-                                    Vec::new()
-                                };
-                            (shared, peers)
-                        }
-                        None => (false, Vec::new()),
-                    };
-                    Ok((
-                        session,
-                        seq,
-                        approved_repo,
-                        shared_worktree,
-                        worktree_peer_ids,
-                    ))
-                })
-                .await;
-                let (mut session, seq, approved_repo, shared_worktree, worktree_peer_ids) =
-                    match res {
-                        Ok(tuple) => tuple,
-                        Err(err) => return Some(db_error_response(err, &b1)),
-                    };
-                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
-                let worktree_result = if archive
-                    && session.worktree_removed_at.is_none()
-                    && let Some(wt_path) = session
-                        .worktree_path
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                {
-                    if shared_worktree {
-                        WorktreeRemovalOutcome {
-                            status: "kept_changes",
-                            message: Some(
-                                "Another session still references this worktree, so it was kept"
-                                    .to_string(),
-                            ),
-                        }
-                    } else {
-                        let outcome = remove_session_worktree_safely(
-                            approved_repo.as_deref(),
-                            Path::new(wt_path),
-                        )
-                        .await;
-                        if outcome.status == "removed" {
-                            let sid_mark = sid.clone();
-                            let wt_mark = wt_path.to_string();
-                            let peer_ids_mark = worktree_peer_ids;
-                            if let Ok(updated) = run_db(ctx.db, move |db| {
-                                db.mark_worktree_removed_for_path(
-                                    &sid_mark,
-                                    &wt_mark,
-                                    &peer_ids_mark,
-                                )
-                            })
-                            .await
-                            {
-                                session = updated;
+                        Some(p) if session.worktree_removed_at.is_none() => {
+                            ArchivedWorktree::Owned {
+                                path: p.to_string(),
+                                probe: WorktreeIdentity::capture(Path::new(p)),
                             }
                         }
-                        outcome
+                        _ => ArchivedWorktree::None,
+                    };
+                    Ok((session, seq, approved_repo, worktree))
+                })
+                .await;
+                let (mut session, seq, approved_repo, worktree) = match res {
+                    Ok(tuple) => tuple,
+                    Err(err) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        return Some(db_error_response(err, &b1));
                     }
-                } else {
-                    WorktreeRemovalOutcome::none()
+                };
+                let worktree_result = match worktree {
+                    ArchivedWorktree::None => WorktreeRemovalOutcome::none(),
+                    ArchivedWorktree::Owned { path, probe } => {
+                        let cleanup = SessionWorktreeCleanup {
+                            db: Arc::clone(ctx.db),
+                            realtime: Some(Arc::clone(ctx.realtime)),
+                            session_id: sid.clone(),
+                            worktree_path: path,
+                            stale_cutoff: None,
+                            retirement: WorktreeRetirement {
+                                approved_repo_root: approved_repo,
+                                probe,
+                                lsp_manager: ctx.state.lsp_manager(),
+                            },
+                        }
+                        .begin(Some(session_lease));
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        match cleanup.await {
+                            Ok(result) => {
+                                if let Some(updated) = result.session {
+                                    session = updated;
+                                }
+                                result.outcome
+                            }
+                            Err(err) => WorktreeRemovalOutcome::failed(format!(
+                                "Worktree cleanup task stopped: {err}"
+                            )),
+                        }
+                    }
                 };
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                 registry.session(&mut session);
@@ -4213,189 +4197,6 @@ async fn handle_conflicts(
     None
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorktreeRemovalOutcome {
-    pub(crate) status: &'static str,
-    pub(crate) message: Option<String>,
-}
-
-impl WorktreeRemovalOutcome {
-    pub(crate) fn none() -> Self {
-        Self {
-            status: "none",
-            message: None,
-        }
-    }
-
-    pub(crate) fn to_json(&self) -> Value {
-        json!({
-            "status": self.status,
-            "message": self.message,
-        })
-    }
-}
-
-fn git_command() -> Command {
-    let mut cmd = crate::git_env::git_tokio_command();
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd
-}
-
-async fn resolve_git_path(dir: &Path, flag: &str) -> Option<PathBuf> {
-    let out = git_command()
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", flag])
-        .output()
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
-        return None;
-    }
-    let candidate = PathBuf::from(&raw);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        dir.join(candidate)
-    };
-    fs::canonicalize(resolved).ok()
-}
-
-pub(crate) async fn remove_session_worktree_safely(
-    approved_repo_root: Option<&Path>,
-    worktree_path: &Path,
-) -> WorktreeRemovalOutcome {
-    if !worktree_path.exists() {
-        return WorktreeRemovalOutcome::none();
-    }
-    let Some(repo_root) = approved_repo_root.filter(|p| p.is_dir()) else {
-        return WorktreeRemovalOutcome {
-            status: "skipped_external",
-            message: Some(
-                "Skipped teardown for worktree without an approved project repository".to_string(),
-            ),
-        };
-    };
-    let (Ok(canon_repo), Ok(canon_wt)) =
-        (fs::canonicalize(repo_root), fs::canonicalize(worktree_path))
-    else {
-        return WorktreeRemovalOutcome {
-            status: "skipped_external",
-            message: Some(
-                "Skipped teardown because repository or worktree path could not be resolved"
-                    .to_string(),
-            ),
-        };
-    };
-    if canon_wt == canon_repo {
-        return WorktreeRemovalOutcome {
-            status: "skipped_external",
-            message: Some(
-                "Skipped teardown because worktree path points to the main repository root"
-                    .to_string(),
-            ),
-        };
-    }
-    let git_entry = canon_wt.join(".git");
-    let is_linked_gitfile = fs::symlink_metadata(&git_entry)
-        .map(|meta| meta.file_type().is_file())
-        .unwrap_or(false);
-    if !is_linked_gitfile {
-        return WorktreeRemovalOutcome {
-            status: "skipped_external",
-            message: Some(
-                "Skipped teardown because target is not a linked git worktree".to_string(),
-            ),
-        };
-    }
-    let (Some(repo_common), Some(wt_common), Some(wt_toplevel)) = (
-        resolve_git_path(&canon_repo, "--git-common-dir").await,
-        resolve_git_path(&canon_wt, "--git-common-dir").await,
-        resolve_git_path(&canon_wt, "--show-toplevel").await,
-    ) else {
-        return WorktreeRemovalOutcome {
-            status: "skipped_external",
-            message: Some(
-                "Skipped teardown because git common directory could not be verified".to_string(),
-            ),
-        };
-    };
-    if repo_common != wt_common || wt_toplevel != canon_wt {
-        return WorktreeRemovalOutcome {
-            status: "skipped_external",
-            message: Some(
-                "Skipped teardown because worktree belongs to an unapproved external repository"
-                    .to_string(),
-            ),
-        };
-    }
-
-    let porcelain = git_command()
-        .arg("-C")
-        .arg(&canon_wt)
-        .args(["status", "--porcelain", "--untracked-files=all"])
-        .output()
-        .await;
-    match porcelain {
-        Ok(out) if out.status.success() => {
-            if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-                return WorktreeRemovalOutcome {
-                    status: "kept_changes",
-                    message: Some(
-                        "The worktree has uncommitted or untracked changes, so it was kept"
-                            .to_string(),
-                    ),
-                };
-            }
-        }
-        _ => {
-            return WorktreeRemovalOutcome {
-                status: "kept_changes",
-                message: Some(
-                    "Could not confirm clean git status before removal, so the worktree was kept"
-                        .to_string(),
-                ),
-            };
-        }
-    }
-
-    let remove_out = git_command()
-        .arg("-C")
-        .arg(&canon_repo)
-        .arg("worktree")
-        .arg("remove")
-        .arg("--")
-        .arg(&canon_wt)
-        .output()
-        .await;
-    match remove_out {
-        Ok(out) if out.status.success() => WorktreeRemovalOutcome {
-            status: "removed",
-            message: None,
-        },
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let msg = if stderr.is_empty() {
-                "Failed to remove git worktree".to_string()
-            } else {
-                stderr
-            };
-            WorktreeRemovalOutcome {
-                status: "failed",
-                message: Some(msg),
-            }
-        }
-        Err(err) => WorktreeRemovalOutcome {
-            status: "failed",
-            message: Some(format!("Failed to execute git worktree remove: {err}")),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -4408,9 +4209,22 @@ mod tests {
 
     use super::{
         EnvRoleWakePort, RoleTarget, RoleWakePort, TurnOrigin, WakeOrigin, WakeProvenance,
-        remove_session_worktree_safely, wake_turn_origin,
+        WorktreeIdentity, WorktreeRemovalOutcome, WorktreeRetirement, wake_turn_origin,
     };
     use crate::orchestration::role_wake::authorize_role_wake;
+
+    async fn remove_session_worktree_safely(
+        approved_repo_root: Option<&Path>,
+        worktree_path: &Path,
+    ) -> WorktreeRemovalOutcome {
+        WorktreeRetirement {
+            approved_repo_root: approved_repo_root.map(Path::to_path_buf),
+            probe: WorktreeIdentity::capture(worktree_path),
+            lsp_manager: None,
+        }
+        .run()
+        .await
+    }
 
     fn run_git_sync(dir: &Path, args: &[&str]) {
         let out = crate::git_env::git_std_command()

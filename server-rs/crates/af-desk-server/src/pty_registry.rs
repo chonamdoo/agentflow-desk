@@ -2,6 +2,7 @@
 mod unix_pty_registry {
     use std::collections::{BTreeSet, HashMap, VecDeque};
     use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -129,9 +130,72 @@ mod unix_pty_registry {
         pub(crate) task: tokio::task::JoinHandle<()>,
     }
 
+    #[derive(Clone)]
+    struct WorkingDir {
+        requested: PathBuf,
+        canonical: PathBuf,
+    }
+
+    impl WorkingDir {
+        fn is_under(&self, roots: &[&Path]) -> bool {
+            roots
+                .iter()
+                .any(|root| self.requested.starts_with(root) || self.canonical.starts_with(root))
+        }
+    }
+
+    struct PendingLaunch {
+        session_id: Option<String>,
+        working_dir: WorkingDir,
+    }
+
     struct RegistryInner {
         sessions: HashMap<String, ManagedPtyEntry>,
+        working_dirs: HashMap<String, WorkingDir>,
+        pending: HashMap<u64, PendingLaunch>,
         shutting_down: bool,
+    }
+
+    pub(crate) struct PtyLaunchGuard {
+        registry: Arc<PtySessionRegistry>,
+        launch_id: u64,
+        working_dir: WorkingDir,
+    }
+
+    impl PtyLaunchGuard {
+        pub(crate) fn cwd(&self) -> &Path {
+            &self.working_dir.canonical
+        }
+
+        pub(crate) fn register(
+            &self,
+            pty_id: String,
+            entry: ManagedPtyEntry,
+        ) -> Result<(), ManagedPtyEntry> {
+            self.registry.insert_entry(pty_id.clone(), entry)?;
+            if let Ok(mut guard) = self.registry.inner.lock() {
+                let inner = &mut *guard;
+                let sessions = &inner.sessions;
+                inner.working_dirs.retain(|id, _| sessions.contains_key(id));
+                if inner.sessions.contains_key(&pty_id) {
+                    inner.working_dirs.insert(pty_id, self.working_dir.clone());
+                }
+                inner.pending.remove(&self.launch_id);
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for PtyLaunchGuard {
+        fn drop(&mut self) {
+            if let Ok(mut inner) = self.registry.inner.lock() {
+                inner.pending.remove(&self.launch_id);
+            }
+        }
+    }
+
+    fn is_live(entry: &ManagedPtyEntry) -> bool {
+        !entry.state.lock().is_ok_and(|state| state.exited)
     }
 
     pub(crate) enum AttachOutcome {
@@ -157,6 +221,7 @@ mod unix_pty_registry {
     pub struct PtySessionRegistry {
         inner: Mutex<RegistryInner>,
         next_client_id: AtomicU64,
+        next_launch_id: AtomicU64,
         pub(crate) detached_idle_ttl: Duration,
         exited_retention_ttl: Duration,
     }
@@ -179,9 +244,12 @@ mod unix_pty_registry {
             Self {
                 inner: Mutex::new(RegistryInner {
                     sessions: HashMap::new(),
+                    working_dirs: HashMap::new(),
+                    pending: HashMap::new(),
                     shutting_down: false,
                 }),
                 next_client_id: AtomicU64::new(1),
+                next_launch_id: AtomicU64::new(1),
                 detached_idle_ttl,
                 exited_retention_ttl,
             }
@@ -221,6 +289,43 @@ mod unix_pty_registry {
                 return Err("maximum concurrent PTY sessions reached".to_string());
             }
             Ok(())
+        }
+
+        pub(crate) fn begin_launch(
+            self: &Arc<Self>,
+            session_id: Option<String>,
+            cwd: &Path,
+        ) -> Result<PtyLaunchGuard, String> {
+            self.can_open_session()?;
+            let canonical = std::fs::canonicalize(cwd)
+                .map_err(|err| format!("cwd is not available: {}: {err}", cwd.display()))?;
+            let working_dir = WorkingDir {
+                requested: cwd.to_path_buf(),
+                canonical,
+            };
+            let launch_id = self.next_launch_id.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .lock()
+                .map_err(|_| "PTY session registry unavailable".to_string())?
+                .pending
+                .insert(
+                    launch_id,
+                    PendingLaunch {
+                        session_id,
+                        working_dir: working_dir.clone(),
+                    },
+                );
+            let guard = PtyLaunchGuard {
+                registry: Arc::clone(self),
+                launch_id,
+                working_dir,
+            };
+            af_desk_db::worktree_claims::ensure_paths_not_retiring(&[
+                &guard.working_dir.requested.to_string_lossy(),
+                &guard.working_dir.canonical.to_string_lossy(),
+            ])
+            .map_err(|err| err.to_string())?;
+            Ok(guard)
         }
 
         pub(crate) fn insert_entry(
@@ -416,6 +521,40 @@ mod unix_pty_registry {
                     let _ = tokio::time::timeout(Duration::from_millis(200), entry.task).await;
                 }
             }
+        }
+
+        pub fn has_live_terminal(&self, session_id: &str) -> bool {
+            let Ok(inner) = self.inner.lock() else {
+                return true;
+            };
+            inner
+                .pending
+                .values()
+                .any(|launch| launch.session_id.as_deref() == Some(session_id))
+                || inner
+                    .sessions
+                    .values()
+                    .any(|entry| entry.session_id.as_deref() == Some(session_id) && is_live(entry))
+        }
+
+        pub fn has_live_terminal_under(&self, worktree: &Path) -> bool {
+            let canonical =
+                std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_path_buf());
+            let roots = [worktree, canonical.as_path()];
+            let Ok(inner) = self.inner.lock() else {
+                return true;
+            };
+            inner
+                .pending
+                .values()
+                .any(|launch| launch.working_dir.is_under(&roots))
+                || inner.sessions.iter().any(|(pty_id, entry)| {
+                    inner
+                        .working_dirs
+                        .get(pty_id)
+                        .is_some_and(|dir| dir.is_under(&roots))
+                        && is_live(entry)
+                })
         }
 
         pub async fn kill_for_session(&self, session_id: &str) {
@@ -682,7 +821,201 @@ impl PtySessionRegistry {
         Self
     }
 
+    pub fn has_live_terminal(&self, _session_id: &str) -> bool {
+        false
+    }
+
+    pub fn has_live_terminal_under(&self, _worktree: &std::path::Path) -> bool {
+        false
+    }
+
     pub async fn kill_for_session(&self, _session_id: &str) {}
 
     pub async fn shutdown_all(&self) {}
+}
+
+#[cfg(all(unix, test))]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use af_desk_db::DeskDb;
+    use serde_json::json;
+    use tokio::sync::{Notify, mpsc, oneshot};
+
+    use super::{ManagedPtyEntry, PtySessionRegistry, PtySessionSharedState, ScrollbackBuffer};
+
+    struct Folders {
+        root: PathBuf,
+        worktree: PathBuf,
+        nested: PathBuf,
+        alias: PathBuf,
+        sibling: PathBuf,
+    }
+
+    impl Folders {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("af-pty-launch-{}", uuid::Uuid::new_v4()));
+            let folders = Self {
+                worktree: root.join("wt"),
+                nested: root.join("wt/sub"),
+                alias: root.join("alias"),
+                sibling: root.join("wt-other"),
+                root,
+            };
+            fs::create_dir_all(&folders.nested).expect("worktree");
+            fs::create_dir(&folders.sibling).expect("sibling");
+            std::os::unix::fs::symlink(&folders.worktree, &folders.alias).expect("alias");
+            folders
+        }
+    }
+
+    impl Drop for Folders {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn entry(session_id: &str) -> (ManagedPtyEntry, Arc<Mutex<PtySessionSharedState>>) {
+        let state = Arc::new(Mutex::new(PtySessionSharedState {
+            scrollback: ScrollbackBuffer::new(16),
+            cols: 80,
+            rows: 24,
+            active_client: None,
+            detached_at: None,
+            exited: false,
+            exit_code: None,
+            exited_at: None,
+        }));
+        let entry = ManagedPtyEntry {
+            pid: 0,
+            session_id: Some(session_id.to_string()),
+            cmd_tx: mpsc::channel(1).0,
+            state: Arc::clone(&state),
+            detach_notify: Arc::new(Notify::new()),
+            task: tokio::spawn(std::future::pending()),
+        };
+        (entry, state)
+    }
+
+    #[test]
+    fn pty_launch_is_refused_while_its_worktree_is_claimed() {
+        let folders = Folders::new();
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let path = folders.worktree.display().to_string();
+        let (session, _) = db
+            .create_session(
+                &json!({ "provider": "claude", "cwd": path, "worktreePath": path }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("session");
+        db.set_session_archived(&session.id, true).expect("archive");
+        let claim = db
+            .claim_worktree_retirement(&session.id, &path, None)
+            .expect("claim")
+            .expect("unused worktree");
+        let registry = Arc::new(PtySessionRegistry::new());
+
+        for cwd in [
+            folders.worktree.clone(),
+            folders.nested.clone(),
+            folders.alias.clone(),
+            folders.alias.join("sub"),
+        ] {
+            let refused = registry
+                .begin_launch(Some("s1".to_string()), &cwd)
+                .err()
+                .expect("claimed path");
+            assert!(refused.contains("worktree_retiring"), "{refused}");
+        }
+        assert!(!registry.has_live_terminal("s1"));
+        assert!(!registry.has_live_terminal_under(&folders.worktree));
+        assert!(registry.begin_launch(None, &folders.sibling).is_ok());
+
+        drop(claim);
+        assert!(registry.begin_launch(None, &folders.nested).is_ok());
+    }
+
+    #[test]
+    fn pending_pty_launch_is_visible_by_session_and_path_until_dropped() {
+        let folders = Folders::new();
+        let registry = Arc::new(PtySessionRegistry::new());
+        let launch = registry
+            .begin_launch(Some("s1".to_string()), &folders.alias.join("sub"))
+            .expect("launch");
+
+        assert_eq!(
+            launch.cwd(),
+            fs::canonicalize(&folders.nested).expect("canonical")
+        );
+        assert!(registry.has_live_terminal("s1"));
+        assert!(!registry.has_live_terminal("s2"));
+        assert!(registry.has_live_terminal_under(&folders.worktree));
+        assert!(registry.has_live_terminal_under(&folders.alias));
+        assert!(!registry.has_live_terminal_under(&folders.sibling));
+
+        drop(launch);
+        assert!(!registry.has_live_terminal("s1"));
+        assert!(!registry.has_live_terminal_under(&folders.worktree));
+    }
+
+    #[tokio::test]
+    async fn registered_pty_keeps_its_path_after_the_launch_ends() {
+        let folders = Folders::new();
+        let registry = Arc::new(PtySessionRegistry::new());
+        let launch = registry
+            .begin_launch(Some("s1".to_string()), &folders.nested)
+            .expect("launch");
+        let (entry, state) = entry("s1");
+        assert!(launch.register("pty-1".to_string(), entry).is_ok());
+        drop(launch);
+
+        assert!(registry.has_live_terminal("s1"));
+        assert!(registry.has_live_terminal_under(&folders.alias));
+        state.lock().expect("state").exited = true;
+        assert!(!registry.has_live_terminal("s1"));
+        assert!(!registry.has_live_terminal_under(&folders.worktree));
+    }
+
+    #[tokio::test]
+    async fn rejected_registration_stays_pending_until_the_launch_is_dropped() {
+        let folders = Folders::new();
+        let registry = Arc::new(PtySessionRegistry::new());
+        let launch = registry
+            .begin_launch(Some("s1".to_string()), &folders.worktree)
+            .expect("launch");
+        registry.shutdown_all().await;
+        let (entry, _) = entry("s1");
+        let rejected = launch
+            .register("pty-1".to_string(), entry)
+            .expect_err("registry is closed");
+
+        assert!(registry.has_live_terminal("s1"));
+        PtySessionRegistry::terminate_entries(vec![rejected]).await;
+        drop(launch);
+        assert!(!registry.has_live_terminal("s1"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_pty_launch_releases_its_path() {
+        let folders = Folders::new();
+        let registry = Arc::new(PtySessionRegistry::new());
+        let launch = registry
+            .begin_launch(Some("s1".to_string()), &folders.worktree)
+            .expect("launch");
+        let (started_tx, started_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _launch = launch;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.expect("started");
+        assert!(registry.has_live_terminal_under(&folders.worktree));
+
+        task.abort();
+        assert!(task.await.expect_err("cancelled").is_cancelled());
+        assert!(!registry.has_live_terminal_under(&folders.worktree));
+    }
 }

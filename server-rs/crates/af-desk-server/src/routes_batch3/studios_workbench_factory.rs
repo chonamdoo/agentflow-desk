@@ -1419,7 +1419,12 @@ async fn handle_workbench(
         return Some(historical_diff(ctx, sid, body).await);
     }
     let session_id = sid.to_string();
-    let session = match run_db(ctx.db, move |db| db.get_session(&session_id)).await {
+    let session = match run_db(ctx.db, move |db| {
+        db.ensure_session_worktree_available(&session_id)?;
+        db.get_session(&session_id)
+    })
+    .await
+    {
         Ok(s) => s,
         Err(err) => return Some(db_error_response(err, &b1)),
     };
@@ -1600,8 +1605,10 @@ async fn handle_workbench(
                 ctx.skip_csp,
             ))
         }
-        (&Method::POST, "git/commit") => Some(workbench_git_commit(ctx, &workdir).await),
-        (&Method::POST, "git/push") => Some(workbench_git_push(ctx, &workdir).await),
+        (&Method::POST, "git/commit") => {
+            Some(workbench_git_commit(ctx, &session.id, &workdir).await)
+        }
+        (&Method::POST, "git/push") => Some(workbench_git_push(ctx, &session.id, &workdir).await),
         _ => None,
     }
 }
@@ -1673,6 +1680,10 @@ where
     };
     drop(_bridge_guard);
     let owned_workdir = workdir.to_path_buf();
+    let workdir_str = owned_workdir.to_string_lossy().into_owned();
+    if let Err(err) = af_desk_db::worktree_claims::ensure_paths_not_retiring(&[&workdir_str]) {
+        return Err(ctx.err(StatusCode::CONFLICT, "worktree_retiring", &err.to_string()));
+    }
     let join_handle = tokio::spawn(async move {
         let _lease = lease;
         action(owned_workdir).await
@@ -1686,7 +1697,11 @@ where
     })
 }
 
-async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Response<Full<Bytes>> {
+async fn workbench_git_commit(
+    ctx: &Batch3Context<'_>,
+    session_id: &str,
+    workdir: &Path,
+) -> Response<Full<Bytes>> {
     let body = match ctx.parse_json() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -1725,11 +1740,21 @@ async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Respon
     }
     let stage_all = body.get("stageAll").and_then(Value::as_bool) != Some(false);
 
+    let db = std::sync::Arc::clone(ctx.db);
+    let sid_lease = session_id.to_string();
     let outcome = run_with_workspace_write_lease(
         ctx,
         workdir,
         "git_commit_failed",
         move |workdir| async move {
+            let sid_check = sid_lease.clone();
+            if let Err(err) = run_db(&db, move |d| {
+                d.ensure_session_worktree_available(&sid_check)
+            })
+            .await
+            {
+                return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
+            }
             if !paths.is_empty() {
                 let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 3);
                 add_args.push("--literal-pathspecs");
@@ -1850,7 +1875,11 @@ async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Respon
     }
 }
 
-async fn workbench_git_push(ctx: &Batch3Context<'_>, workdir: &Path) -> Response<Full<Bytes>> {
+async fn workbench_git_push(
+    ctx: &Batch3Context<'_>,
+    session_id: &str,
+    workdir: &Path,
+) -> Response<Full<Bytes>> {
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -1897,11 +1926,21 @@ async fn workbench_git_push(ctx: &Batch3Context<'_>, workdir: &Path) -> Response
         args.push(b.clone());
     }
 
+    let db = std::sync::Arc::clone(ctx.db);
+    let sid_lease = session_id.to_string();
     let outcome = run_with_workspace_write_lease(
         ctx,
         workdir,
         "git_push_failed",
         move |workdir| async move {
+            let sid_check = sid_lease.clone();
+            if let Err(err) = run_db(&db, move |d| {
+                d.ensure_session_worktree_available(&sid_check)
+            })
+            .await
+            {
+                return Err((StatusCode::CONFLICT, "worktree_retiring", err.to_string()));
+            }
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
             match run_git(&workdir, &arg_refs).await {
                 Ok(o) if o.status.success() => {
@@ -2596,6 +2635,84 @@ mod workbench_subpath_tests {
                 body["error"]["code"], "session_not_found",
                 "unexpected error code for {method} {path}: {body}"
             );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_blocks_session_git_commit_and_push_while_retiring() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
+        let base = std::env::temp_dir().join(format!("af-wt-commit-{}", new_uuid()));
+        let worktree = base.join("wt");
+        fs::create_dir_all(&worktree).expect("mkdir worktree");
+        let wt_str = worktree.display().to_string();
+        let (session, _) = db
+            .create_session(
+                &serde_json::json!({
+                    "provider": "claude",
+                    "cwd": wt_str,
+                    "worktreePath": wt_str
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
+            .expect("create session");
+        db.set_session_archived(&session.id, true).expect("archive");
+        let _claim = db
+            .claim_worktree_retirement(&session.id, &wt_str, None)
+            .expect("claim")
+            .expect("active claim");
+
+        let model_discovery = ModelDiscoveryCache::new(None);
+        let b2 = Arc::new(Batch2State::default());
+        let b3 = Arc::new(Batch3State::default());
+        let b4 = Arc::new(Batch4State::default());
+        let host_state = HostRuntimeState::new(HostMode::Normal);
+        let ingress = IngressMode::Local;
+        let payload = br#"{"message":"late commit"}"#;
+        let ctx = Batch3Context {
+            model_discovery: &model_discovery,
+            db: &db,
+            b2: &b2,
+            state: &b3,
+            realtime: &b4,
+            data_dir: &base,
+            host_state: &host_state,
+            ingress_mode: &ingress,
+            actor: "desktop_owner:local-human",
+            install_token: "tok",
+            version: "0.1.0",
+            port: 0,
+            csp_host: None,
+            skip_csp: true,
+            bearer_token: None,
+            raw_query: None,
+            body: payload,
+        };
+
+        for route in [
+            format!("/api/sessions/{}/git/commit", session.id),
+            format!("/api/sessions/{}/git/push", session.id),
+            format!("/api/sessions/{}/git/status", session.id),
+        ] {
+            let method = if route.ends_with("/status") {
+                Method::GET
+            } else {
+                Method::POST
+            };
+            let resp = try_handle_batch3(&method, &route, &ctx)
+                .await
+                .unwrap_or_else(|| panic!("expected conflict for {method} {route}"));
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{route}");
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .expect("collect body")
+                .to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).expect("json body");
+            assert_eq!(body["error"]["code"], "worktree_retiring", "{body}");
         }
 
         let _ = fs::remove_dir_all(&base);

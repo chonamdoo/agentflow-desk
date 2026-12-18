@@ -231,6 +231,13 @@ mod unix_pty {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        if let Some(sid) = session_id.clone() {
+            match run_db(db, move |d| d.ensure_session_worktree_available(&sid)).await {
+                Ok(()) | Err(af_desk_db::DbError::NotFound { .. }) => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+
         let cwd = if let Some(raw_cwd) = q.get("cwd").map(|s| s.trim()).filter(|s| !s.is_empty()) {
             if raw_cwd.contains('\0') {
                 return Err("cwd must not contain NUL bytes".to_string());
@@ -995,9 +1002,24 @@ mod unix_pty {
                 }
             }
             PtyConnectMode::Create(launch) => {
-                if let Err(msg) = realtime.pty_sessions.can_open_session() {
-                    send_pty_error(ws, &msg).await;
-                    return;
+                let pending_launch = match realtime
+                    .pty_sessions
+                    .begin_launch(launch.session_id.clone(), &launch.cwd)
+                {
+                    Ok(pending) => pending,
+                    Err(msg) => {
+                        send_pty_error(ws, &msg).await;
+                        return;
+                    }
+                };
+                if let Some(sid) = launch.session_id.clone() {
+                    match run_db(&db, move |d| d.ensure_session_worktree_available(&sid)).await {
+                        Ok(()) | Err(af_desk_db::DbError::NotFound { .. }) => {}
+                        Err(err) => {
+                            send_pty_error(ws, &err.to_string()).await;
+                            return;
+                        }
+                    }
                 }
 
                 let ready = resolve_pty_ready_payload(
@@ -1032,7 +1054,7 @@ mod unix_pty {
                 let (program, args) = resolve_shell_command(launch.command.as_deref());
                 let cmd = pty_process::Command::new(&program)
                     .args(&args)
-                    .current_dir(&launch.cwd)
+                    .current_dir(pending_launch.cwd())
                     .kill_on_drop(true);
                 let cmd = apply_pty_command_env_scrubbing(cmd, &mut ready_env)
                     .env("TERM", "xterm-256color")
@@ -1116,7 +1138,7 @@ mod unix_pty {
                     detach_notify,
                     task,
                 };
-                if let Err(rejected) = realtime.pty_sessions.insert_entry(pty_id.clone(), entry) {
+                if let Err(rejected) = pending_launch.register(pty_id.clone(), entry) {
                     PtySessionRegistry::terminate_entries(vec![rejected]).await;
                     send_pty_error(ws, "PTY session registry unavailable").await;
                     return;
@@ -1476,6 +1498,61 @@ mod unix_pty {
                 registry.attach("pty-sess-kill", None, None),
                 AttachOutcome::NotFound
             ));
+        }
+
+        #[tokio::test]
+        async fn pty_session_id_only_is_refused_while_worktree_is_retiring() {
+            use af_desk_db::DeskDb;
+            use serde_json::json;
+
+            use super::{PtyConnectMode, resolve_pty_connect_mode};
+
+            let root = std::env::temp_dir().join(format!("af-pty-retire-{}", uuid::Uuid::new_v4()));
+            let worktree = root.join("wt");
+            let moved = root.join("moved");
+            std::fs::create_dir_all(&worktree).expect("worktree");
+            let migrations = af_desk_db::test_support::migrations_dir();
+            let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("db"));
+            let path = worktree.display().to_string();
+            let (session, _) = db
+                .create_session(
+                    &json!({ "provider": "claude", "cwd": path, "worktreePath": path }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
+                .expect("session");
+            db.set_session_archived(&session.id, true).expect("archive");
+            let claim = db
+                .claim_worktree_retirement(&session.id, &path, None)
+                .expect("claim")
+                .expect("unused worktree");
+            let query = format!("sessionId={}", session.id);
+
+            let refused_present = resolve_pty_connect_mode(&db, Some(&query), Some(&root))
+                .await
+                .err()
+                .expect("retiring session must be refused");
+            assert!(
+                refused_present.contains("worktree_retiring"),
+                "{refused_present}"
+            );
+
+            std::fs::rename(&worktree, &moved).expect("move aside");
+            let refused_moved = resolve_pty_connect_mode(&db, Some(&query), Some(&root))
+                .await
+                .err()
+                .expect("retiring session with moved folder must not fall back");
+            assert!(
+                refused_moved.contains("worktree_retiring"),
+                "{refused_moved}"
+            );
+
+            std::fs::rename(&moved, &worktree).expect("move back");
+            drop(claim);
+            let allowed = resolve_pty_connect_mode(&db, Some(&query), Some(&root))
+                .await
+                .expect("released session");
+            assert!(matches!(allowed, PtyConnectMode::Create(_)));
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }
