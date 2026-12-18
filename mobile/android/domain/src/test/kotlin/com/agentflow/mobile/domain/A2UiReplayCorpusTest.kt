@@ -1,10 +1,10 @@
 package com.agentflow.mobile.domain
 
 import com.agentflow.mobile.core.agui.AgUiActivity
+import com.agentflow.mobile.core.model.A2UiIdentity
+import com.agentflow.mobile.core.model.A2UiReplayLimits
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiGateResult
-import com.agentflow.mobile.domain.usecase.A2UiIdentity
-import com.agentflow.mobile.domain.usecase.A2UiReplayLimits
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import java.io.File
 import kotlinx.serialization.json.Json
@@ -224,6 +224,28 @@ class A2UiReplayCorpusTest {
                 assertTrue("$name: ${prose.requestedType}", prose.requestedType.startsWith("a2ui_rejected:"))
             }
         }
+    }
+
+    @Test
+    fun pastSessionHistoryIsShownAsSubmitted() {
+        fun evaluateCore(block: JsonObject): GenUiGateResult.Allowed {
+            val entry = JsonObject(mapOf("fenceIndex" to JsonPrimitive(0), "block" to block))
+            val item = JsonObject(mapOf("genuiBlocks" to JsonArray(listOf(entry))))
+            return GenUiActivityMapper.evaluateCoreBlocks("봇", "i", item, 1L).single().result as GenUiGateResult.Allowed
+        }
+        val bundled = history("\$bundled")
+        val open = "status" to JsonPrimitive("open")
+        for (block in listOf(bundled, JsonObject(bundled + open), JsonObject(mapOf("content" to bundled)), history("\$choice"))) {
+            val card = evaluateCore(block)
+            assertTrue("$card", card.isSubmitted)
+            assertTrue("$card", !card.isOpen)
+        }
+        assertEquals("dismissed", evaluateCore(JsonObject(bundled + ("status" to JsonPrimitive("dismissed")))).status)
+        assertEquals(GenUiAllowedKind.FORM, evaluateCore(bundled).kind)
+
+        val options = Json.parseToJsonElement("""[{"id":"a","title":"A"}]""")
+        assertTrue(evaluateCore(JsonObject(mapOf("kind" to JsonPrimitive("choice_list"), "options" to options))).isOpen)
+        assertTrue((evaluate(bundled) as GenUiGateResult.Allowed).isOpen)
     }
 
     @Test

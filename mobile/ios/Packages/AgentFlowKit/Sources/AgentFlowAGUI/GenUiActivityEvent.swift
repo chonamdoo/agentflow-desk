@@ -17,6 +17,11 @@ public struct GenUiActivityEvent: Sendable, Hashable {
         case patch([JsonPatchOp])
         case rejectedSnapshot
         case rejectedUpdate
+
+        var normalized: Change {
+            if self == .snapshot(content: GenUiActivityMapper.rejectedContent, replace: true) { return .rejectedSnapshot }
+            return self == .patch([.remove(path: "")]) ? .rejectedUpdate : self
+        }
     }
 
     let messageId: String
@@ -35,7 +40,7 @@ public struct GenUiActivityEvent: Sendable, Hashable {
         self.messageId = messageId
         self.activityType = activityType
         self.botId = botId
-        self.change = change
+        self.change = change.normalized
         self.timestamp = timestamp
     }
 
@@ -53,7 +58,8 @@ public struct GenUiActivityEvent: Sendable, Hashable {
 
     var createsActivity: Bool {
         switch change {
-        case .snapshot, .rejectedSnapshot: return true
+        case .snapshot(_, let replace): return replace
+        case .rejectedSnapshot: return true
         case .patch, .rejectedUpdate: return false
         }
     }

@@ -1,9 +1,5 @@
-package com.agentflow.mobile.domain.usecase
+package com.agentflow.mobile.core.model
 
-import com.agentflow.mobile.core.model.A2UiComponentNode
-import com.agentflow.mobile.core.model.A2UiRawJson
-import com.agentflow.mobile.core.model.A2UiSpec
-import com.agentflow.mobile.core.model.A2UiSurface
 import java.text.Normalizer
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -14,7 +10,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 
-internal object A2UiReplayLimits {
+object A2UiReplayLimits {
     const val MESSAGES = 256
     const val COMPONENTS = 128
     const val CHILDREN = 256
@@ -31,7 +27,7 @@ internal object A2UiReplayLimits {
     const val SAFE_INTEGER = 9_007_199_254_740_991L
 }
 
-internal sealed interface A2UiIdentity {
+sealed interface A2UiIdentity {
     data object Absent : A2UiIdentity
     data object Null : A2UiIdentity
     data object Blank : A2UiIdentity
@@ -56,14 +52,16 @@ internal sealed interface A2UiIdentity {
     }
 }
 
-internal sealed interface A2UiReadResult {
+sealed interface A2UiReadResult {
     data object Absent : A2UiReadResult
     data object Invalid : A2UiReadResult
     data object Deleted : A2UiReadResult
     data class Ready(val surface: A2UiSurface, val replayed: Boolean) : A2UiReadResult
 }
 
-internal object A2UiSurfaceReader {
+data class A2UiSurfaceCheck(val result: A2UiValidationResult, val replayed: Boolean)
+
+object A2UiSurfaceReader {
     private enum class Operation { CREATE, UPDATE_COMPONENTS, UPDATE_DATA, DELETE }
 
     private class Rejected : RuntimeException(null, null, false, false)
@@ -104,7 +102,8 @@ internal object A2UiSurfaceReader {
         "dataModelUpdate" to Operation.UPDATE_DATA,
         "deleteSurface" to Operation.DELETE,
     )
-    private val numberPattern = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
+    private val unreadable =
+        A2UiValidationResult.Rejected("invalid_surface", "Unreadable A2UI surface", "유효하지 않은 A2UI 블록입니다.")
 
     val operationNames: Set<String> get() = operations.keys
 
@@ -114,6 +113,25 @@ internal object A2UiSurfaceReader {
         } catch (rejected: Rejected) {
             A2UiReadResult.Invalid
         }
+
+    fun check(content: JsonObject, submissionId: String?): A2UiSurfaceCheck? {
+        val ready = when (val read = read(content, submissionId.orEmpty())) {
+            A2UiReadResult.Absent -> return null
+            A2UiReadResult.Invalid, A2UiReadResult.Deleted -> null
+            is A2UiReadResult.Ready -> read.takeIf { submissionId != null }
+        } ?: return A2UiSurfaceCheck(unreadable, replayed = false)
+        val validated = A2UiSurfaceValidator.validate(ready.surface)
+        if (validated !is A2UiValidationResult.Valid) return A2UiSurfaceCheck(validated, ready.replayed)
+        val declared = ready.surface.kindHint
+        val result = when {
+            declared != null && GenUiAllowedKind.fromWire(declared) != validated.kind -> unreadable
+            ready.replayed -> validated
+            else -> A2UiSurfaceValidator.relabel(validated, text(content["title"]), text(content["submitLabel"]))
+        }
+        return A2UiSurfaceCheck(result, ready.replayed)
+    }
+
+    private fun text(raw: JsonElement?): String? = (raw as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     private fun reject(): Nothing = throw Rejected()
 
@@ -226,7 +244,7 @@ internal object A2UiSurfaceReader {
 
     private fun checkLiteral(text: String) {
         if (text == "true" || text == "false") return
-        if (text.length > A2UiReplayLimits.NUMBER_BYTES || !numberPattern.matches(text)) reject()
+        if (text.length > A2UiReplayLimits.NUMBER_BYTES || !A2UiRawJson.numberPattern.matches(text)) reject()
         if (exceedsSafeInteger(text)) reject()
     }
 

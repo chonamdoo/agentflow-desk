@@ -47,8 +47,9 @@ object AgUiEventParser {
                 messageId = frame.messageId,
                 activityType = frame.activityType,
                 botId = botId,
-                isTrustedSnapshot = frame.isSnapshot && frame.envelope != GenUiEnvelope.MALFORMED,
+                isTrustedSnapshot = frame.isFullSnapshot && frame.envelope != GenUiEnvelope.MALFORMED,
                 timestamp = timestamp,
+                contentBotIds = frame.contentBotIds,
             )
         }
     }

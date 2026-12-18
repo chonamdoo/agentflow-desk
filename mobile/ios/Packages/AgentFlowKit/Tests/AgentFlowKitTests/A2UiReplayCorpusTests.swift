@@ -285,7 +285,7 @@ final class A2UiReplayCorpusTests: XCTestCase {
         let genui = #"{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:saved","activityType":"GENUI","metadata":\#(nested(A2UiReplayLimits.wireDepth + 1)),"content":{"n":\#(zero)},"timestamp":6}"#
         guard case .genUiActivity(let event) = try SseLineParser.decodeAgUiEvent(from: SseFrame(data: genui)),
               case .snapshot(let content, let replace) = event.change else { return XCTFail("unexpected event") }
-        XCTAssertEqual(content["n"], .double(.infinity))
+        XCTAssertEqual(content["n"], .int(0))
         XCTAssertTrue(replace)
         XCTAssertEqual(event.timestamp, 6)
     }
@@ -1224,5 +1224,249 @@ final class A2UiReplayCorpusTests: XCTestCase {
         XCTAssertEqual(core.fenceIndex, 0)
         XCTAssertEqual(core.block.rawKind, "choice_list")
         XCTAssertEqual(core.block.options.map(\.id), ["a"])
+    }
+
+    private func assertIgnored(_ raw: String, _ state: AgUiSessionState) throws {
+        let next = try reduce(raw, state)
+        XCTAssertEqual(next.activities, state.activities, raw)
+        XCTAssertEqual(next.patchFailureCount, state.patchFailureCount + 1, raw)
+    }
+
+    func testPartialSnapshotsNeverCreateACard() throws {
+        let partials = [
+            snapshot("", replace: false), snapshot(#""note":01,"#, replace: false), snapshot(#""messages":[],"#, replace: false),
+            snapshot(#""botId":"bot-a","#, replace: false)
+        ]
+        for raw in partials { try assertIgnored(raw, AgUiSessionState()) }
+        let saved = try reduce(liveChoice, AgUiSessionState())
+        XCTAssertEqual(try liveBlock(reduce(partials[0], saved)).rawKind, "choice_list")
+        for raw in partials[1...2] { assertOutcome(try liveBlock(reduce(raw, saved)), isCard: false, raw) }
+    }
+
+    func testAnUnusableSurfaceStaysClosedUntilAFullSnapshot() throws {
+        let saved = try reduce(snapshot(#""blockId":"gen_1","fallback":"대체 글","#), AgUiSessionState())
+        let deleted = #"[{"createSurface":{"surfaceId":"s"}},{"deleteSurface":{"surfaceId":"s"}}]"#
+        let unknown = #"[{"createSurface":{"surfaceId":"s","components":[{"id":"root","component":"Nope"}]}}]"#
+        for messages in ["[]", "[{}]", "7", deleted, unknown] {
+            let closed = try reduce(delta(#"{"op":"add","path":"/messages","value":\#(messages)}"#), saved)
+            let block = try liveBlock(closed)
+            assertOutcome(block, isCard: false, messages)
+            XCTAssertEqual(closed.activities.map(\.isRejected), [true], messages)
+            XCTAssertEqual([block.id, block.title, block.plainTextFallback], ["gen_1", "고르기", "대체 글"], messages)
+            let repairs = [
+                delta(#"{"op":"remove","path":"/messages"}"#), snapshot(#""blockId":"gen_1","messages":null,"#, replace: false),
+                snapshot(#""blockId":"gen_1","#, replace: false)
+            ]
+            for raw in repairs { try assertIgnored(raw, closed) }
+            assertOutcome(try liveBlock(reduce(snapshot(#""blockId":"gen_2","#), closed)), isCard: false, messages)
+            let recovered = try reduce(snapshot(#""blockId":"gen_1","#), closed)
+            XCTAssertEqual(try liveBlock(recovered).rawKind, "choice_list", messages)
+            XCTAssertEqual(recovered.activities.map(\.isRejected), [false], messages)
+        }
+    }
+
+    func testShellsWithoutASurfaceAreNotRejected() throws {
+        for content in ["{}", #"{"kind":"form"}"#, #"{"kind":"table","columns":["a"]}"#] {
+            let raw = #"{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:saved","activityType":"genui","content":\#(content)}"#
+            let state = try reduce(raw, AgUiSessionState())
+            XCTAssertEqual(state.activities.map(\.isRejected), [false], content)
+            let filled = try reduce(delta(#"{"op":"add","path":"/kind","value":"form"}"#), state)
+            XCTAssertEqual(try liveBlock(filled).rawKind, "form", content)
+        }
+    }
+
+    func testAContentBotIdProtectsTheCardInMalformedFrames() throws {
+        let open = try reduce(snapshot("", tail: owned("bot-a")), AgUiSessionState())
+        let closed = try reduce(snapshot(#""note":01,"#, tail: owned("bot-a")), open)
+        let foreign = #""botId":"bot-b","#
+        let tails = [#","timestamp":null"#, #","timestamp":1.5"#, #","meta":a\b"#, #","meta":01"#, #","replace":1"#]
+        for tail in tails {
+            assertUntrusted(snapshot(foreign, tail: owned("bot-a") + tail))
+            assertUntrusted(snapshot(foreign, tail: tail + owned("bot-a")))
+            for state in [open, closed] { try assertIgnored(snapshot(foreign, tail: tail), state) }
+            let own = snapshot(#""botId":"bot-a","#, tail: tail)
+            assertOutcome(try liveBlock(reduce(own, open)), isCard: false, own)
+        }
+        let cut = String(snapshot(foreign).dropLast())
+        for state in [open, closed] { try assertIgnored(cut, state) }
+        assertUntrusted(String(snapshot(foreign, tail: owned("bot-a")).dropLast()))
+        assertUntrusted(snapshot(#""note":01,"botId":"bot-a","botId":"bot-b","#))
+    }
+
+    func testBrokenValuesDoNotHideALaterIdentity() {
+        let broken = [#""meta":a\b"#, #""meta":1 2"#, #""meta":oops oops"#, #""meta""#, #""meta":"a" "b""#, #""meta":[1}"#]
+        let identities = [
+            #""messageId":"genui:other""#, #""messageId":"genui:saved""#, #""message\u0049d":"genui:other""#,
+            #""messageId":17"#, #""botId":"bot-b""#, #""bot\u0049d":"bot-b""#, #""botId":7"#
+        ]
+        for field in broken {
+            for identity in identities {
+                assertUntrusted(snapshot("", tail: owned("bot-a") + "," + field + "," + identity))
+            }
+        }
+        assertUntrusted(snapshot("", tail: owned("bot-a")) + #"{"messageId":"genui:other"}"#)
+    }
+
+    func testOnlyExactIntegersAreTimestamps() throws {
+        let accepted: [(String, Int64)] = [
+            ("0", 0), ("-0", 0), ("0e999999999", 0), ("0.000", 0), ("7.0", 7), ("7e0", 7), ("70e-1", 7), ("0.7E+1", 7),
+            ("9223372036854775807", .max), ("9223372036854775807.0", .max), ("9.223372036854775807e18", .max),
+            ("-9223372036854775808", .min), ("-9.223372036854775808e18", .min), ("9007199254740993", 9_007_199_254_740_993)
+        ]
+        for (literal, expected) in accepted {
+            let raw = snapshot("", tail: #","timestamp":\#(literal)"#)
+            guard case .genUiActivity(let event) = try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw)) else {
+                return XCTFail(literal)
+            }
+            XCTAssertEqual(event.timestamp, expected, literal)
+            XCTAssertEqual(try liveBlock(reduce(raw, AgUiSessionState())).rawKind, "choice_list", literal)
+        }
+        let saved = try reduce(liveChoice, AgUiSessionState())
+        let refused = [
+            "1.0000000000000001", "1e-400", "9007199254740992.5", "9223372036854775808", "9223372036854775807.5",
+            "-9223372036854775809", "1e19", "1e400", "1e999999999", "1e-999999999", "01", "+1", "1.", ".5", "1e", "-"
+        ]
+        for literal in refused {
+            let raw = snapshot("", tail: #","timestamp":\#(literal)"#)
+            XCTAssertTrue(try reduce(raw, AgUiSessionState()).activities.isEmpty, literal)
+            assertOutcome(try liveBlock(reduce(raw, saved)), isCard: false, literal)
+        }
+    }
+
+    func testEquivalentSpellingsDoNotBlockAValidCard() throws {
+        let marker = snapshot("", id: #"genui:bot-\u212a"#)
+        let card = snapshot("", id: "genui:bot-K")
+        let state = try reduce(card, reduce(marker, AgUiSessionState()))
+        XCTAssertEqual(state.activities.map(\.isRejected), [true, false])
+        XCTAssertEqual(Set(state.activities.map(\.exactId)).count, 2)
+        let block = try XCTUnwrap(GenUiActivityMapper.block(from: XCTUnwrap(state.activities.last), agentName: "봇"))
+        XCTAssertEqual([block.id, block.rawKind], ["bot-K", "choice_list"])
+        try assertIgnored(snapshot(#""note":01,"#, id: #"genui:bot-\u212a"#), state)
+
+        let plan = #"{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:bot-\u212a","activityType":"plan","content":{"a":1}}"#
+        let both = try reduce(card, reduce(plan, AgUiSessionState()))
+        XCTAssertEqual(both.activities.map(\.activityType), ["plan", "genui"])
+        let step = #"{"type":"ACTIVITY_DELTA","messageId":"genui:bot-\u212a","activityType":"plan","patch":[{"op":"add","path":"/a","value":2}]}"#
+        let moved = try reduce(step, both)
+        XCTAssertEqual(moved.activities.first?.content["a"], .int(2))
+        XCTAssertEqual(moved.activities.last, both.activities.last)
+    }
+
+    func testDefaultCodingRestoresTheSameGenUiEvent() throws {
+        let frames = [
+            snapshot("", tail: owned("bot-a")), snapshot(#""botId":"bot-a","#, tail: #","timestamp":9"#),
+            snapshot("", replace: false, type: "GENUI"), snapshot(#""note":01,"#, tail: owned("bot-a")),
+            snapshot(#""note":01,"#, replace: false), snapshot("", tail: owned("bot-a") + #","meta":a\b"#),
+            ownedDelta(#"{"op":"add","path":"/title","value":"x"}"#, by: "bot-a"), ownedDelta("oops", by: "bot-a"),
+            delta(#"{"op":"remove","path":""}"#)
+        ]
+        let foreign = try reduce(snapshot("", tail: owned("bot-b")), AgUiSessionState())
+        for raw in frames {
+            let event = try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw))
+            let restored = try JSONDecoder().decode(AgUiEvent.self, from: JSONEncoder().encode(event))
+            XCTAssertEqual(restored, event, raw)
+            if raw.contains(#""bot-a""#) {
+                XCTAssertEqual(AgUiStateReducer.apply(restored, to: foreign).activities, foreign.activities, raw)
+            }
+        }
+        let refused = [
+            snapshot("", tail: #","botId":null"#), snapshot("", tail: #","botId":7"#), snapshot("", tail: owned("a b")),
+            snapshot(#""botId":"bot-b","#, tail: owned("bot-a")), ownedDelta("", by: " bot-a")
+        ]
+        for raw in refused {
+            XCTAssertThrowsError(try JSONDecoder().decode(AgUiEvent.self, from: Data(raw.utf8)), raw) { error in
+                XCTAssertTrue(error is DecodingError, "\(raw): \(error)")
+            }
+        }
+    }
+
+    func testStoredBlocksWithAnAmbiguousIdentityAreRejected() {
+        let entries = [
+            choiceEntry(#""blockId":"target","fenceIndex":1,"#, extra: #","blockId":"x","blockId":"y""#),
+            choiceEntry(#""blockId":"target","fenceIndex":1,"#, extra: #","blockId":"x","block\u0049d":"x""#),
+            choiceEntry(#""blockId":"target","fenceIndex":1,"#, extra: #","botId":"bot-a","botId":"bot-a""#),
+            choiceEntry(#""blockId":"target","fenceIndex":1,"botId":"bot-a","#, extra: #","botId":"bot-b""#)
+        ]
+        let first = choiceEntry(#""blockId":"first","fenceIndex":0,"#)
+        let honest = choiceEntry(#""blockId":"target","fenceIndex":1,"botId":"bot-a","#, extra: #","botId":"bot-a""#)
+        for raw in entries {
+            let alone = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: "[\(first),\(raw)]", agentName: "봇")
+            XCTAssertEqual(alone.map(\.fenceIndex), [0, 1], raw)
+            XCTAssertEqual(alone.first?.block.rawKind, "choice_list", raw)
+            if let rejected = alone.last?.block {
+                assertOutcome(rejected, isCard: false, raw)
+                XCTAssertTrue(rejected.id.hasPrefix("rejected-"), raw)
+            }
+            for source in ["[\(raw),\(honest)]", "[\(honest),\(raw)]"] {
+                let shared = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: source, agentName: "봇")
+                XCTAssertEqual(shared.map(\.block.id), ["target"], source)
+                XCTAssertEqual(shared.map(\.block.rawKind), ["choice_list"], source)
+            }
+        }
+    }
+
+    func testAnOversizedStoredBlockKeepsOnlyBoundedLabels() throws {
+        func block(_ extra: String) throws -> GenUiBlock {
+            let source = "[\(choiceEntry(#""blockId":"saved","#, extra: extra))]"
+            return try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: source, agentName: "봇").first?.block)
+        }
+        let wide = "[" + Array(repeating: "0", count: A2UiReplayLimits.replayCost).joined(separator: ",") + "]"
+        let kept = try block(#","fallback":"대체 글","x":\#(wide)"#)
+        assertOutcome(kept, isCard: false, "wide")
+        XCTAssertEqual([kept.id, kept.title, kept.plainTextFallback], ["saved", "고르기", "대체 글"])
+        let longText = String(repeating: "a", count: A2UiReplayLimits.stringBytes + 1)
+        let dropped = try block(#","fallback":"\#(longText)","x":\#(wide)"#)
+        assertOutcome(dropped, isCard: false, "long text")
+        XCTAssertLessThanOrEqual(dropped.plainTextFallback.utf8.count, A2UiReplayLimits.stringBytes)
+    }
+
+    func testLongFiniteNumbersAreOnlyRefusedInSurfaceData() throws {
+        let long = "1." + String(repeating: "0", count: A2UiReplayLimits.numberBytes)
+        let saved = try reduce(liveChoice, AgUiSessionState())
+        let shared = try corpus()
+        let templates = try XCTUnwrap(shared["templates"]?.objectValue)
+        let nodes = String(decoding: try JSONEncoder().encode(expand(.string("$nodes"), templates)), as: UTF8.self)
+        XCTAssertEqual(try liveBlock(reduce(snapshot(#""note":\#(long),"#), AgUiSessionState())).rawKind, "choice_list")
+        let added = try reduce(delta(#"{"op":"add","path":"/note","value":\#(long)}"#), saved)
+        XCTAssertEqual(try liveBlock(added).rawKind, "choice_list")
+        XCTAssertEqual(added.activities.first?.content["note"], .int(1))
+        let hostile = delta(#"{"op":"add","path":"/dataModel","value":{"n":\#(long)}}"#)
+        assertOutcome(try liveBlock(reduce(hostile, saved)), isCard: false, "patched data")
+        for (fields, isCard) in [(#""note":\#(long)"#, true), (#""dataModel":{"n":\#(long)}"#, false)] {
+            let content = #"{"components":\#(nodes),\#(fields)}"#
+            let frame = #"{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:saved","activityType":"genui","content":\#(content)}"#
+            assertOutcome(try liveBlock(reduce(frame, AgUiSessionState())), isCard: isCard, fields)
+            let stored = #"[{"blockId":"saved","block":\#(content)}]"#
+            let core = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: stored, agentName: "봇")
+            XCTAssertEqual(core.count, 1, fields)
+            for block in core.map(\.block) { assertOutcome(block, isCard: isCard, fields) }
+        }
+    }
+
+    func testASubmittedCardIsNeverReopenedByReplay() throws {
+        let sent = snapshot(#""blockId":"gen_1","status":"submitted","#, tail: owned("bot-a"))
+        let open = snapshot(#""blockId":"gen_1","status":"open","#, tail: owned("bot-a"))
+        let reopen = delta(#"{"op":"replace","path":"/status","value":"open"}"#)
+        let reset = #"{"type":"STATE_SNAPSHOT","snapshot":{},"timestamp":1}"#
+        let first = try reduce(open, AgUiSessionState())
+        XCTAssertFalse(try liveBlock(first).isSubmitted)
+        let submitted = try reduce(sent, first)
+        XCTAssertTrue(try liveBlock(submitted).isSubmitted)
+        let unowned = snapshot(#""blockId":"gen_1","#)
+        for raw in [open, reopen, unowned] { XCTAssertTrue(try liveBlock(reduce(raw, submitted)).isSubmitted, raw) }
+        let cleared = try reduce(reset, submitted)
+        XCTAssertTrue(cleared.activities.isEmpty)
+        for raw in [open, unowned] { XCTAssertTrue(try liveBlock(reduce(raw, cleared)).isSubmitted, raw) }
+        let closed = try reduce(snapshot(#""note":01,"#, tail: owned("bot-a")), submitted)
+        XCTAssertTrue(try liveBlock(reduce(open, closed)).isSubmitted)
+        XCTAssertTrue(try liveBlock(reduce(open, reduce(reset, closed))).isSubmitted)
+
+        let renamed = snapshot(#""blockId":"gen_1","#, id: "genui:other", tail: owned("bot-a"))
+        XCTAssertTrue(try liveBlock(reduce(renamed, cleared)).isSubmitted)
+
+        let others = [
+            snapshot(#""blockId":"gen_1","#, tail: owned("bot-b")), snapshot(#""blockId":"gen_2","#, tail: owned("bot-a"))
+        ]
+        for raw in others { XCTAssertFalse(try liveBlock(reduce(raw, cleared)).isSubmitted, raw) }
     }
 }

@@ -204,6 +204,7 @@ sealed interface AgUiEvent {
         val botId: String?,
         val isTrustedSnapshot: Boolean,
         override val timestamp: Long,
+        val contentBotIds: Set<String?> = emptySet(),
     ) : AgUiEvent
 
     @Immutable

@@ -1,9 +1,9 @@
 package com.agentflow.mobile.domain.usecase
 
 import com.agentflow.mobile.core.agui.AgUiActivity
+import com.agentflow.mobile.core.model.A2UiIdentity
 import com.agentflow.mobile.core.model.A2UiRawJson
-import com.agentflow.mobile.core.model.A2UiSurface
-import com.agentflow.mobile.core.model.A2UiSurfaceValidator
+import com.agentflow.mobile.core.model.A2UiSurfaceReader
 import com.agentflow.mobile.core.model.A2UiValidationResult
 import com.agentflow.mobile.core.model.DecisionEvidenceJsonParser
 import com.agentflow.mobile.core.model.DecisionEvidenceSanitizer
@@ -51,7 +51,7 @@ object GenUiActivityMapper {
                         ?: exactId(activity.content["blockId"])
                         ?: exactMessageId(activity.messageId)
                         ?: rejectedId(activity.messageId)
-                    malformedRequest(botDisplayName, safeId, activity.content)
+                    malformedRequest(botDisplayName, safeId, activity.content, activity.rejectedSurface)
                 }
             }
             .map(GenUiPolicyGate::evaluate)
@@ -61,13 +61,18 @@ object GenUiActivityMapper {
     private fun exactMessageId(messageId: String): String? =
         (A2UiIdentity.classify(messageId.removePrefix(MESSAGE_ID_PREFIX)) as? A2UiIdentity.Exact)?.value
 
-    private fun malformedRequest(botDisplayName: String, safeId: String, block: JsonObject): GenUiRequest =
+    private fun malformedRequest(
+        botDisplayName: String,
+        safeId: String,
+        block: JsonObject,
+        rejected: A2UiValidationResult.Rejected? = null,
+    ): GenUiRequest =
         GenUiRequest(
             id = "$MESSAGE_ID_PREFIX$safeId",
             botDisplayName = botDisplayName,
-            componentType = "a2ui_rejected:malformed_json",
+            componentType = "a2ui_rejected:${rejected?.code ?: "malformed_json"}",
             title = "",
-            payload = GenUiPayload(fallbackText = "유효하지 않은 A2UI 블록입니다."),
+            payload = GenUiPayload(fallbackText = rejected?.fallbackText ?: "유효하지 않은 A2UI 블록입니다."),
             blockId = safeId,
             conversationId = block.text("conversationId")?.trim()?.takeIf { it.isNotEmpty() },
         )
@@ -155,6 +160,11 @@ object GenUiActivityMapper {
         return byKey.values.toList()
     }
 
+    fun withoutClosedCards(stored: List<GenUiGateResult>, shown: List<GenUiGateResult>): List<GenUiGateResult> {
+        val closedIds = shown.filterIsInstance<GenUiGateResult.DegradedToProse>().mapTo(mutableSetOf()) { it.id.removePrefix(MESSAGE_ID_PREFIX) }
+        return stored.filterNot { it is GenUiGateResult.Allowed && it.blockId in closedIds }
+    }
+
     fun evaluateCoreBlocks(botDisplayName: String, itemId: String, item: JsonObject, updatedAt: Long): List<CoreGenUiBlock> =
         (item["genuiBlocks"] as? JsonArray).orEmpty().mapNotNull { entry ->
             val entryObj = entry as? JsonObject ?: return@mapNotNull null
@@ -183,8 +193,8 @@ object GenUiActivityMapper {
                 }
             }
             val content = JsonObject(storedContent(block) + ("blockId" to JsonPrimitive(blockId)))
-            val request = toRequest(botDisplayName, AgUiActivity("$MESSAGE_ID_PREFIX$blockId", ACTIVITY_TYPE, content, updatedAt))
-                ?: return@mapNotNull null
+            val activity = AgUiActivity("$MESSAGE_ID_PREFIX$blockId", ACTIVITY_TYPE, content, updatedAt)
+            val request = toRequest(botDisplayName, activity, isPastSession = true) ?: return@mapNotNull null
             CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(request))
         }
 
@@ -216,7 +226,7 @@ object GenUiActivityMapper {
         }
     }
 
-    private fun toRequest(botDisplayName: String, activity: AgUiActivity): GenUiRequest? {
+    private fun toRequest(botDisplayName: String, activity: AgUiActivity, isPastSession: Boolean = false): GenUiRequest? {
         val content: JsonObject = activity.content
         val rawBlockId = content.scalar("blockId") ?: activity.messageId.removePrefix(MESSAGE_ID_PREFIX)
         val status = content.scalar("status")?.lowercase() ?: GenUiStatus.OPEN
@@ -227,16 +237,11 @@ object GenUiActivityMapper {
 
         val submissionId = exactSubmissionId(content, activity.messageId)
         val safeId = submissionId ?: exactMessageId(activity.messageId) ?: rejectedId(rawBlockId)
-        val read = A2UiSurfaceReader.read(content, safeId)
-        if (read != A2UiReadResult.Absent) {
-            val ready = (read as? A2UiReadResult.Ready)?.takeIf { submissionId != null }
-            val checked = validateSurface(ready?.surface)
-            val labeled = if (checked is A2UiValidationResult.Valid && ready?.replayed == false) {
-                A2UiSurfaceValidator.relabel(checked, content.text("title"), content.text("submitLabel"))
-            } else {
-                checked
-            }
-            when (val validated = labeled) {
+        val surface = A2UiSurfaceReader.check(content, submissionId)
+        if (surface != null) {
+            val isFinished = GenUiStatus.rank(status) >= GenUiStatus.rank(GenUiStatus.SUBMITTED)
+            val surfaceStatus = if (isPastSession && surface.replayed && !isFinished) GenUiStatus.SUBMITTED else status
+            when (val validated = surface.result) {
                 is A2UiValidationResult.Rejected -> {
                     return GenUiRequest(
                         id = "$MESSAGE_ID_PREFIX$safeId",
@@ -264,7 +269,7 @@ object GenUiActivityMapper {
                         title = validated.title,
                         payload = enrichedPayload,
                         blockId = safeId,
-                        status = status,
+                        status = surfaceStatus,
                         submitLabel = validated.submitLabel,
                         conversationId = conversationId,
                         approvalId = approvalId,
@@ -310,15 +315,6 @@ object GenUiActivityMapper {
     private fun exactSubmissionId(content: JsonObject, messageId: String): String? {
         val declared = if (content["blockId"] is JsonNull) JsonObject(content - "blockId") else content
         return A2UiRawJson.submissionId(messageId, declared)
-    }
-
-    private fun validateSurface(surface: A2UiSurface?): A2UiValidationResult {
-        val invalid = A2UiValidationResult.Rejected("invalid_surface", "Unreadable A2UI surface", "유효하지 않은 A2UI 블록입니다.")
-        val validated = surface?.let(A2UiSurfaceValidator::validate) ?: return invalid
-        val declared = surface.kindHint
-        val agrees = validated !is A2UiValidationResult.Valid || declared == null ||
-            GenUiAllowedKind.fromWire(declared) == validated.kind
-        return if (agrees) validated else invalid
     }
 
     private fun decodeBasePayload(payloadObj: JsonObject?): GenUiPayload {

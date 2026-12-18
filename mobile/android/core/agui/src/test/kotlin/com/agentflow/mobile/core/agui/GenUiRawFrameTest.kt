@@ -561,6 +561,150 @@ class GenUiRawFrameTest {
         assertEquals(null, activity(onStream(closed, open)).rejection)
     }
 
+    private fun partial(content: String): String =
+        snapshot(content).replace("\"timestamp\"", "\"replace\":false,\"timestamp\"")
+
+    @Test
+    fun partialSnapshotNeverCreatesACard() {
+        val body = """{"blockId":"gen_1","kind":"choice_list","options":[{"id":"a"}]}"""
+        for (frame in listOf(partial(body), partial("""{"blockId":"gen_1","note":01}"""), partial("""{"messages":[]}"""), partial("[]"))) {
+            assertTrue(frame, reduce(frame, frame).activities.isEmpty())
+            assertEquals(frame, null, activity(reduce(frame, open)).rejection)
+        }
+        val updated = reduce(open, partial("""{"title":"x"}"""))
+        assertEquals(null, activity(updated).rejection)
+        assertEquals(setOf("blockId", "kind", "options", "title"), content(updated).keys)
+        val ordinary = reduce(partial("""{"a":1}""").replace("\"genui\"", "\"PROGRESS\""))
+        assertEquals(setOf("a"), content(ordinary).keys)
+    }
+
+    @Test
+    fun anInvalidSurfaceStaysClosedAfterItIsRemoved() {
+        val surfaces = listOf(
+            "messages" to "[]",
+            "messages" to "{}",
+            "messages" to """[{"deleteSurface":{"surfaceId":"s"}}]""",
+            "components" to "[1]",
+            "components" to """[{"id":"root","component":"Unknown"}]""",
+            "a2ui" to "{}",
+        )
+        for ((key, value) in surfaces) {
+            val label = "$key $value"
+            val remove = delta("""[{"op":"remove","path":"/$key"}]""")
+            val additions = listOf(
+                delta("""[{"op":"add","path":"/$key","value":$value}]"""),
+                partial("""{"$key":$value}"""),
+                snapshot("""{"blockId":"gen_1","kind":"choice_list","options":[{"id":"a"}],"$key":$value}"""),
+            )
+            for (add in additions) {
+                assertClosed("gen_1", reduce(open, add))
+                assertClosed("gen_1", reduce(open, add, remove, partial("""{"kind":"choice_list"}""")))
+                assertClosed("gen_1", reduce(open, add, open.replace("gen_1", "gen_2")))
+                assertEquals(label, null, activity(reduce(open, add, remove, open)).rejection)
+            }
+            assertNotNull(label, activity(reduce(open, additions.first())).rejectedSurface)
+
+            val created = reduce(additions.last())
+            assertClosed(null, created)
+            assertEquals(label, "gen_1", content(created).getValue("blockId").jsonPrimitive.content)
+            assertClosed(null, reduce(additions.last(), remove))
+            assertEquals(label, null, activity(reduce(additions.last(), remove, open)).rejection)
+        }
+        assertEquals(null, activity(reduce(open, snapshot("""{"blockId":"gen_1","note":01}"""), open)).rejectedSurface)
+    }
+
+    @Test
+    fun contentBotIsCheckedEvenWhenTheFrameIsMalformed() {
+        val fromA = open.from("\"bot-a\"")
+        val named = snapshot("""{"blockId":"gen_1","botId":"bot-b"}""").from("\"bot-a\"")
+        val malformed = listOf(
+            named.replace("\"timestamp\":1", "\"timestamp\":null"),
+            named.replace("\"timestamp\":1", "\"timestamp\":1.5"),
+            named.replace("\"timestamp\":1", "\"meta\":a\\b"),
+            named.replace("\"timestamp\":1", "\"timestamp\":1,\"meta\":01"),
+            named.replace("\"ACTIVITY_SNAPSHOT\"", "ACTIVITY_SNAPSHOT"),
+            named.replace("\"activityType\":\"genui\",", ""),
+            named.replace("\"content\":", "\"content\":{},\"content\":"),
+            named.replace("\"botId\":\"bot-b\"", "\"bot\\u0049d\":\"bot-b\",\"note\":01"),
+            named.replace("\"botId\":\"bot-b\"", "\"note\":a\\b,\"botId\":\"bot-b\""),
+            named.replace("\"botId\":\"bot-b\"", "\"botId\":\"bot-a\",\"botId\":\"bot-b\""),
+            named.substringBefore("},\"timestamp\"") + ",\"options\":[",
+            named.dropLast(1),
+        )
+        val owned = reduce(fromA)
+        for (frame in malformed) {
+            assertTrue(frame, reduce(frame).activities.isEmpty())
+            assertEquals(frame, owned.activities, reduce(fromA, frame).activities)
+            assertClosed("gen_1", reduce(fromA, frame.replace("bot-b", "bot-a")))
+            val unnamed = AgUiEventParser.parse(frame.replace("\"botId\":\"bot-a\",\"messageId\"", "\"messageId\""), streamBotId = "bot-a")
+            assertEquals(frame, owned.activities, AgUiStateReducer.reduce(owned, unnamed).activities)
+        }
+        for (botId in listOf("17", "null", "{}", "\"bot-\\u212a\"", "bot-a")) {
+            for (stamp in listOf("2", "null")) {
+                val unknown = snapshot("""{"blockId":"gen_1","botId":$botId}""").replace("\"timestamp\":1", "\"timestamp\":$stamp")
+                assertEquals(unknown, owned.activities, reduce(fromA, unknown).activities)
+                assertClosed("gen_1", reduce(fromA, unknown.from("\"bot-a\"")))
+            }
+        }
+    }
+
+    @Test
+    fun identityBehindABrokenValueIsNeverHidden() {
+        val header = """"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{}"""
+        val botHeader = header.replace("\"messageId\"", "\"botId\":\"bot-a\",\"messageId\"")
+        for (broken in listOf("a\\b", "1 2", "\"x\" \"y\"", "\"abc", "{", "[", "[}", "{\"a\":1]", "")) {
+            for (second in listOf("\"messageId\":\"genui:other\"", "\"message\\u0049d\" : 17", "\"messageId\":", "\"messageId\";\"genui:other\"")) {
+                assertNotDispatched("""{$header,"meta":$broken,$second,"timestamp":2}""")
+                assertNotDispatched("""{$header,"timestamp":2,"meta":$broken,$second""")
+            }
+            for (second in listOf("\"botId\":\"bot-b\"", "\"bot\\u0049d\":17", "\"botId\":a\\b")) {
+                assertNotDispatched("""{$header,"meta":$broken,$second,"timestamp":2}""")
+                assertNotDispatched("""{$botHeader,"meta":$broken,$second,"timestamp":2}""")
+            }
+            assertClosed("gen_1", reduce(open, """{$header,"meta":$broken,"timestamp":2}"""))
+        }
+        assertNotDispatched("""{$header,"timestamp":2},"messageId":"genui:other"}""")
+        assertNotDispatched("""{$header,"timestamp":2}{"botId":"bot-b"}""")
+    }
+
+    @Test
+    fun timestampIsReadExactlyFromItsToken() {
+        val stamp = "\"timestamp\":1"
+        val exact = listOf(
+            "0" to 0L, "-0.0" to 0L, "0e999999999999" to 0L, "1.50e1" to 15L, "100e-2" to 1L, "0.0010e+3" to 1L, "1e18" to 1_000_000_000_000_000_000L,
+            "9007199254740993" to 9_007_199_254_740_993L, "9007199254740993.0" to 9_007_199_254_740_993L,
+            "9223372036854775807.0" to Long.MAX_VALUE, "922337203685477580.7e1" to Long.MAX_VALUE,
+            "-9223372036854775808.0" to Long.MIN_VALUE,
+        )
+        for ((token, expected) in exact) {
+            val state = reduce(open.replace(stamp, "\"timestamp\":$token"))
+            assertEquals(token, null, activity(state).rejection)
+            assertEquals(token, expected, activity(state).updatedAt)
+        }
+        val inexact = listOf(
+            "1.0000000000000001", "9007199254740992.5", "1e-1", "1e-400", "1e19", "1e999999999", "1e99999999999", "1e-99999999999",
+            "9223372036854775808", "9223372036854775807.5", "-9223372036854775809", "-9223372036854775808.1",
+        )
+        for (token in inexact) {
+            val frame = open.replace(stamp, "\"timestamp\":$token")
+            assertTrue(token, reduce(frame).activities.isEmpty())
+            assertClosed("gen_1", reduce(open, frame))
+            assertClosed("gen_1", reduce(open, frame, frame))
+        }
+    }
+
+    @Test
+    fun aLookalikeMessageIdNeverBlocksTheRealOne() {
+        val real = open.replace("genui:saved", "genui:bot-K")
+        val lookalike = open.replace("genui:saved", "genui:bot-\u212a")
+        for (frames in listOf(arrayOf(lookalike, real), arrayOf(real, lookalike))) {
+            val activities = reduce(*frames).activities
+            assertEquals(setOf("genui:bot-K", "genui:bot-\u212a"), activities.keys)
+            assertEquals(null, activities.getValue("genui:bot-K").rejection)
+            assertEquals(AgUiRejection(null), activities.getValue("genui:bot-\u212a").rejection)
+        }
+    }
+
     @Test
     fun customPayloadsMentioningGenUiStayOrdinary() {
         val frame = """{"type":"CUSTOM","name":"note","messageId":"genui:saved","activityType":"genui","value":{"type":"ACTIVITY_SNAPSHOT","a":1,"a":2},"timestamp":3}"""

@@ -1072,6 +1072,9 @@ class BotLiveViewModel @Inject constructor(
             incoming = hydrated + streamEvaluated,
             activeConversationId = current.conversationId,
         )
+        if (hydratedGenUiBotId == botId) {
+            hydratedGenUiBlocks = GenUiActivityMapper.withoutClosedCards(hydratedGenUiBlocks, merged)
+        }
         mutableState.value = BotLiveReducer.reduce(
             current,
             BotLiveUiIntent.GenUiEvaluated(merged),

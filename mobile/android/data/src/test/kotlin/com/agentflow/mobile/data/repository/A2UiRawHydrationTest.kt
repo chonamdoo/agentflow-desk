@@ -114,6 +114,29 @@ class A2UiRawHydrationTest {
     }
 
     @Test
+    fun repeatedOrUnreadableBotIdNeverReplacesAnOpenCard() = withServer { server, baseUrl, api ->
+        fun choice(extra: String) = """{"blockId":"saved",$extra"kind":"choice_list","title":"고르기","options":[{"id":"a","title":"A"}]}"""
+        val repository = GenUiRepositoryImpl(ConnectedHost(baseUrl), api)
+        server.enqueue(MockResponse().setBody("""{"blocks":[${choice("\"botId\":\"bot-a\",")}]}"""))
+        val open = GenUiActivityMapper.evaluateStoredBlocks("봇", repository.loadBlocks("bot-a").getOrThrow())
+        assertTrue((open.single() as GenUiGateResult.Allowed).isOpen)
+
+        val ambiguous = listOf(
+            "\"botId\":\"bot-b\",\"botId\":\"bot-b\",",
+            "\"botId\":\"bot-a\",\"bot\\u0049d\":\"bot-b\",",
+            "\"botId\":\"${"b".repeat(600)}\",\"note\":01,",
+            "\"botId\":{},\"note\":01,",
+        )
+        for (extra in ambiguous) {
+            server.enqueue(MockResponse().setBody("""{"blocks":[${choice(extra)}]}"""))
+            val loaded = repository.loadBlocks("bot-a").getOrThrow()
+            assertTrue(extra, loaded.isEmpty())
+            val merged = GenUiActivityMapper.mergeMonotonic(open, GenUiActivityMapper.evaluateStoredBlocks("봇", loaded), null)
+            assertEquals(extra, open, merged)
+        }
+    }
+
+    @Test
     fun sessionBlocksPassTheRawBoundaryAndKeepTheMessage() = withServer { server, _, api ->
         val block = """{"kind":"choice_list","title":"고르기","options":[{"id":"a","title":"A"}]}"""
         val entries = listOf(

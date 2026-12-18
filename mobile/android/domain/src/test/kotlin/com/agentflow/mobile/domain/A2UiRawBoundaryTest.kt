@@ -223,6 +223,36 @@ class A2UiRawBoundaryTest {
     }
 
     @Test
+    fun anInvalidSurfaceIsNeverSubmittableUntilAFullSnapshot() {
+        val open = snapshotFrame(choice("gen_1"))
+        val surfaces = listOf("messages" to "[]", "components" to """[{"id":"root","component":"Unknown","text":"읽을 글"}]""")
+        for ((key, value) in surfaces) {
+            val add = deltaFrame("""[{"op":"add","path":"/$key","value":$value}]""")
+            val remove = deltaFrame("""[{"op":"remove","path":"/$key"}]""")
+            val body = Json.parseToJsonElement(choice("gen_1", "\"$key\":$value,")).jsonObject
+            val direct = GenUiActivityMapper.evaluate("봇", listOf(AgUiActivity("genui:saved", "genui", body, 1L))).single()
+            for (frames in listOf(arrayOf(open, add), arrayOf(open, add, remove), arrayOf(snapshotFrame(body.toString()), remove))) {
+                val closed = stream(*frames).single() as GenUiGateResult.DegradedToProse
+                assertEquals(key, direct, closed)
+                assertEquals(key, "genui:gen_1", closed.id)
+                assertTrue(closed.requestedType, closed.requestedType.startsWith("a2ui_rejected:"))
+            }
+            assertEquals(key, "gen_1", (stream(open, add, remove, open).single() as GenUiGateResult.Allowed).blockId)
+        }
+    }
+
+    @Test
+    fun repeatedStoredIdentityNeverReplacesAnotherCard() {
+        val open = hydrate(choice("saved"))
+        for (extra in listOf("\"blockId\":\"saved\",", "\"botId\":\"a\",\"botId\":\"a\",", "\"conversationId\":\"c\",\"conversationId\":\"d\",")) {
+            val marker = hydrate(choice("saved", extra))
+            assertTrue(extra, marker.single() is GenUiGateResult.DegradedToProse)
+            val merged = GenUiActivityMapper.mergeMonotonic(open, marker, "c")
+            assertTrue(extra, merged.any { it is GenUiGateResult.Allowed && it.blockId == "saved" && it.isOpen })
+        }
+    }
+
+    @Test
     fun messageIdIsOnlyUsedForSubmissionWhenItIsExact() {
         val content = JsonObject(Json.parseToJsonElement(choice("saved")).jsonObject - "blockId")
         fun evaluate(messageId: String, body: JsonObject, type: String = "genui") =

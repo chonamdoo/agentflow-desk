@@ -411,6 +411,58 @@ class GenUiGetHydration1262Test {
     }
 
     @Test
+    fun streamResetNeverReopensAClosedCardFromTheCachedCopy() = runTest {
+        val raw = """{"blockId":"blk-1","botId":"bot-a","kind":"form","title":"배포","status":"open","fields":[{"id":"t","label":"T","value":"prod"}]}"""
+        val postCount = AtomicInteger(0)
+        val sseFlow = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 8)
+        val genUiRepo = object : GenUiRepository {
+            override suspend fun loadBlocks(botId: String): Result<List<JsonObject>> = Result.success(listOf(parseObj(raw)))
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> {
+                postCount.incrementAndGet()
+                return Result.failure(AssertionError("submit must not be called"))
+            }
+        }
+        val streamRepo = object : BotStreamRepository {
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
+        }
+        val chatRepo = object : BotChatRepository {
+            override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
+                Result.success(BotChatSendResult())
+        }
+        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        vm.attach(sampleBot("bot-a"))
+        advanceUntilIdle()
+        fun allowed() = vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>()
+        assertTrue(allowed().single().isOpen)
+
+        fun snapshot(extra: String, replace: Boolean, timestamp: Long) = AgUiEvent.ActivitySnapshot(
+            messageId = "genui:blk-1",
+            activityType = GenUiActivityMapper.ACTIVITY_TYPE,
+            content = parseObj(raw.dropLast(1) + extra + "}"),
+            replace = replace,
+            timestamp = timestamp,
+            botId = "bot-a",
+        )
+        val events = listOf(
+            snapshot(",\"messages\":[]", replace = true, timestamp = 100L),
+            AgUiEvent.StateSnapshot(JsonObject(emptyMap()), 101L),
+            snapshot("", replace = false, timestamp = 102L),
+        )
+        for (event in events) {
+            sseFlow.emit(AgUiStreamSignal.EventReceived(event))
+            advanceUntilIdle()
+            assertTrue("$event", allowed().isEmpty())
+            assertEquals("$event", 1, vm.state.value.genUiBlocks.size)
+        }
+        assertEquals(0, postCount.get())
+
+        vm.refreshHistory("bot-a")
+        advanceUntilIdle()
+        assertTrue(allowed().single().isOpen)
+    }
+
+    @Test
     fun terminalFourAndUnknownStatusesBlockEditingSubmitAndClosedToOpenRegression() = runTest {
         val statuses = listOf(
             GenUiStatus.DISMISSED,

@@ -127,7 +127,8 @@ enum A2UiSurfaceReader {
         "deleteSurface": .delete
     ]
 
-    static var operationNames: Set<String> { Set(operations.keys) }
+    static let operationNames = Set(operations.keys)
+    static let replayKeys = operationNames.union(["messages", "components", "dataModel"])
 
     static func read(_ content: [String: JsonValue], blockId: String) -> A2UiReadResult {
         do {

@@ -16,21 +16,25 @@ object A2UiRawJson {
     private const val ENVELOPE_NODES = 64
     private const val MAX_KEPT_CHARS = 512
     private const val MAX_NUMBER_CHARS = 64
-    private const val LONG_LIMIT = 9.223372036854775808E18
+    private const val MAX_LONG_DIGITS = 19
+    private const val ESCAPED_CHARS = 6
+    private const val MAX_KEY_CHARS = 64
     private const val REJECTED_KEY = "a2uiRejected"
     private const val ELEMENT = "*"
     private const val ACTIVITY_TYPE = "genui"
     private const val MESSAGE_ID_PREFIX = "genui:"
     private const val SNAPSHOT_EVENT = "ACTIVITY_SNAPSHOT"
 
+    internal val numberPattern = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
     private val storedBlockPath = listOf("blocks", ELEMENT)
     private val sessionBlockPath = listOf("items", ELEMENT, "item", "genuiBlocks", ELEMENT)
     private val identityKeys = setOf("blockId", "botId", "conversationId")
     private val blockKeys = identityKeys + "fenceIndex"
     private val frameKeys = setOf("type", "messageId", "activityType", "botId", "replace", "content", "patch", "timestamp")
+    private val routingKeys = setOf("messageId", "botId")
+    private val contentRoutingKeys = setOf("botId")
     private val activityEvents = setOf(SNAPSHOT_EVENT, "ACTIVITY_DELTA")
     private val booleans = setOf("true", "false")
-    private val unreadable = Field("", isString = false, isReadable = false)
 
     enum class GenUiEnvelope { VALID, INVALID_PAYLOAD, MALFORMED }
 
@@ -44,12 +48,21 @@ object A2UiRawJson {
             val activityType: String,
             val botId: String?,
             val timestamp: Long?,
-            val isSnapshot: Boolean,
+            val isFullSnapshot: Boolean,
             val envelope: GenUiEnvelope,
+            val contentBotIds: Set<String?>,
         ) : GenUiFrame
     }
 
-    private class Field(val text: String, val isString: Boolean, val isReadable: Boolean = true)
+    private class Field(
+        val text: String,
+        val isString: Boolean,
+        val isReadable: Boolean,
+        val start: Int,
+        val end: Int,
+    ) {
+        constructor(start: Int, end: Int) : this("", isString = false, isReadable = false, start = start, end = end)
+    }
 
     private class Malformed : RuntimeException(null, null, false, false)
 
@@ -155,7 +168,7 @@ object A2UiRawJson {
 
     fun classifyFrame(raw: String): GenUiFrame {
         val scanner = Scanner(raw)
-        val fields = scanner.fields(frameKeys)
+        val fields = scanner.fields(frameKeys, routingKeys)
         val types = fields.getValue("type")
         val isActivity = types.any { it.text in activityEvents }
         val isCutBeforeType = !scanner.isFinished() && types.none { it.isReadable }
@@ -169,35 +182,53 @@ object A2UiRawJson {
         val messageId = messageIds.singleOrNull()
             ?.takeIf { it.isString && it.text.isNotEmpty() && hasPairedSurrogates(it.text) }?.text
         val botIds = fields.getValue("botId")
-        val botId = botIds.singleOrNull()?.takeIf { it.isString && exactId(it.text) == it.text }?.text
+        val botId = botIds.singleOrNull()?.let(::exactBotId)
         if (messageId == null || (botIds.isNotEmpty() && botId == null)) return GenUiFrame.Untrusted
         val isSnapshot = types.singleOrNull()?.let { it.isString && it.text == SNAPSHOT_EVENT } == true
         val payloadKey = if (isSnapshot) "content" else "patch"
         val timestamps = fields.getValue("timestamp")
         val timestamp = timestamps.singleOrNull()?.takeUnless { it.isString }?.let { wholeNumber(it.text) }
+        val replaces = fields.getValue("replace")
         val isTyped = types.singleOrNull()?.isString == true &&
             declared != null && activityTypes.singleOrNull()?.isString == true &&
             fields.getValue(payloadKey).size == 1 &&
             (timestamps.isEmpty() || timestamp != null) &&
-            fields.getValue("replace").all { !it.isString && it.text in booleans }
+            replaces.all { !it.isString && it.text in booleans }
         return GenUiFrame.Routed(
             messageId = messageId,
             activityType = declared?.text ?: ACTIVITY_TYPE,
             botId = botId,
             timestamp = timestamp,
-            isSnapshot = isSnapshot,
+            isFullSnapshot = isSnapshot && replaces.all { it.text == "true" },
             envelope = when {
                 isTyped && passes { Scanner(raw).frame() } -> GenUiEnvelope.VALID
                 isTyped && passes { Scanner(raw).frame(payloadKey) } -> GenUiEnvelope.INVALID_PAYLOAD
                 else -> GenUiEnvelope.MALFORMED
             },
+            contentBotIds = fields.getValue("content").flatMapTo(linkedSetOf<String?>()) { contentBotIds(raw, it) },
         )
+    }
+
+    private fun exactBotId(field: Field): String? = field.text.takeIf { field.isString && exactId(it) == it }
+
+    private fun contentBotIds(raw: String, content: Field): List<String?> {
+        val body = raw.substring(content.start, content.end)
+        if (!body.startsWith('{')) return emptyList()
+        return Scanner(body).fields(contentRoutingKeys, contentRoutingKeys, keepsStrayValues = true)
+            .getValue("botId").map(::exactBotId)
     }
 
     private fun wholeNumber(text: String): Long? {
         if (text.length > MAX_NUMBER_CHARS) return null
-        return text.toLongOrNull()
-            ?: text.toDoubleOrNull()?.takeIf { it % 1.0 == 0.0 && it >= -LONG_LIMIT && it < LONG_LIMIT }?.toLong()
+        val (whole, fraction, exponent) = numberPattern.matchEntire(text)?.destructured ?: return null
+        val digits = (whole + fraction.drop(1)).trimStart('0')
+        if (digits.isEmpty()) return 0L
+        val power = if (exponent.isEmpty()) 0 else exponent.drop(1).removePrefix("+").toIntOrNull() ?: return null
+        val significant = digits.trimEnd('0')
+        val zeros = power.toLong() - fraction.drop(1).length + digits.length - significant.length
+        if (zeros < 0 || significant.length + zeros > MAX_LONG_DIGITS) return null
+        val sign = if (text.startsWith('-')) "-" else ""
+        return (sign + significant + "0".repeat(zeros.toInt())).toLongOrNull()
     }
 
     private fun guard(raw: String, path: List<String>, isEnvelope: Boolean): String {
@@ -242,6 +273,7 @@ object A2UiRawJson {
         private var nodes = 0
         private var hasEnvelope = false
         private var closed = false
+        private var mark = 0
         private val found = mutableListOf<BlockRange>()
 
         fun document() {
@@ -287,41 +319,97 @@ object A2UiRawJson {
         fun salvage(keys: Set<String>): Map<String, JsonElement> {
             val kept = linkedMapOf<String, JsonElement>()
             val seen = mutableSetOf<String>()
+            var isAmbiguous = false
             try {
                 space()
                 members(strict = false) { key ->
                     val start = pos
                     skipValue()
                     if (key in keys) {
-                        val value = if (seen.add(key)) scalar(start, pos) else null
-                        if (value == null) kept.remove(key) else kept[key] = value
+                        val isRepeated = !seen.add(key)
+                        val value = if (isRepeated) null else scalar(start, pos)
+                        isAmbiguous = isAmbiguous || (isRepeated && key in identityKeys)
+                        when {
+                            value != null -> kept[key] = value
+                            key == "botId" -> kept[key] = JsonNull
+                            else -> kept.remove(key)
+                        }
                     }
                 }
             } catch (malformed: Malformed) {
                 return emptyMap()
             }
+            if (isAmbiguous) kept.remove("blockId")
             return kept
         }
 
-        fun fields(keys: Set<String>): Map<String, List<Field>> {
+        fun fields(
+            keys: Set<String>,
+            strayKeys: Set<String>,
+            keepsStrayValues: Boolean = false,
+        ): Map<String, List<Field>> {
             val read = keys.associateWith { mutableListOf<Field>() }
+            var lastKey = ""
+            var valueStart = 0
+            var valueEnd = -1
             try {
                 space()
                 members(strict = false, skipsBadKeys = true) { key ->
+                    mark = pos
+                    lastKey = key
+                    valueStart = pos
+                    valueEnd = -1
                     val values = read[key]
                     if (values == null) {
                         skipValue()
                     } else {
-                        values.add(unreadable)
+                        values.add(Field(pos, text.length))
                         values[values.lastIndex] = field()
                     }
+                    valueEnd = pos
+                    if (text[valueStart] in "{[") mark = pos
                 }
+                mark = pos
                 space()
                 closed = true
             } catch (malformed: Malformed) {
-                return read
+                closed = false
+            }
+            if (!closed && pos == text.length && mark == valueEnd) mark = valueStart
+            if (valueEnd < 0) valueEnd = pos
+            var at = text.indexOf('"', mark)
+            while (at >= 0) {
+                val stray = strayField(at, strayKeys, keepsStrayValues)
+                val isInsideContent = !keepsStrayValues && lastKey == "content" && stray?.first == "botId" && at < valueEnd
+                if (stray != null && !isInsideContent) read[stray.first]?.add(stray.second)
+                at = text.indexOf('"', at + 1)
             }
             return read
+        }
+
+        private fun strayField(at: Int, keys: Set<String>, keepsValue: Boolean): Pair<String, Field>? {
+            val head = Scanner(text.substring(at, minOf(text.length, at + MAX_KEY_CHARS)))
+            val key = try {
+                head.string(strict = false, keep = true)
+            } catch (malformed: Malformed) {
+                return null
+            }
+            if (key !in keys) return null
+            val rest = Scanner(text, at + head.pos)
+            rest.space()
+            if (rest.pos == text.length || text[rest.pos] in ",]}") return null
+            rest.take(':')
+            rest.space()
+            return key to (if (keepsValue) strayValue(rest.pos) else Field(rest.pos, text.length))
+        }
+
+        private fun strayValue(start: Int): Field {
+            val window = text.substring(start, minOf(text.length, start + IDENTIFIER_BYTES * ESCAPED_CHARS + 2))
+            return try {
+                if (window.startsWith('"')) Scanner(window).field() else Field(start, start)
+            } catch (malformed: Malformed) {
+                Field(start, start)
+            }
         }
 
         private fun field(): Field {
@@ -329,15 +417,15 @@ object A2UiRawJson {
             val first = peek()
             skipValue()
             return when (first) {
-                '{', '[' -> unreadable
+                '{', '[' -> Field(start, pos)
                 '"' -> try {
                     val content = Scanner(text, start).string(strict = false, keep = true)
                     val isStrict = passes { Scanner(text, start).string(strict = true, keep = false) }
-                    Field(content, isString = isStrict, isReadable = isStrict)
+                    Field(content, isString = isStrict, isReadable = isStrict, start = start, end = pos)
                 } catch (malformed: Malformed) {
-                    unreadable
+                    Field(start, pos)
                 }
-                else -> Field(text.substring(start, pos), isString = false)
+                else -> Field(text.substring(start, pos), isString = false, isReadable = true, start = start, end = pos)
             }
         }
 
@@ -388,6 +476,7 @@ object A2UiRawJson {
             space()
             if (take('}')) return
             while (true) {
+                mark = pos
                 val key = if (skipsBadKeys) keyOrEmpty() else string(strict, keep = true)
                 space()
                 expect(':')

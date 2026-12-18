@@ -329,20 +329,39 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
                 timestamp: timestamp
             )
         case "ACTIVITY_SNAPSHOT":
-            self = .activitySnapshot(
-                messageId: try container.decode(String.self, forKey: .messageId),
-                activityType: try container.decode(String.self, forKey: .activityType),
-                content: try container.decode([String: JsonValue].self, forKey: .content),
-                replace: try container.decodeIfPresent(Bool.self, forKey: .replace) ?? true,
-                timestamp: timestamp
-            )
+            let messageId = try container.decode(String.self, forKey: .messageId)
+            let activityType = try container.decode(String.self, forKey: .activityType)
+            let content = try container.decode([String: JsonValue].self, forKey: .content)
+            let replace = try container.decodeIfPresent(Bool.self, forKey: .replace) ?? true
+            if GenUiActivityMapper.isGenUi(activityType) {
+                self = .genUiActivity(GenUiActivityEvent(
+                    messageId: messageId, activityType: activityType,
+                    botId: try Self.genUiBotId(in: container, content: content),
+                    change: .snapshot(content: content, replace: replace),
+                    timestamp: timestamp
+                ))
+            } else {
+                self = .activitySnapshot(
+                    messageId: messageId, activityType: activityType, content: content,
+                    replace: replace, timestamp: timestamp
+                )
+            }
         case "ACTIVITY_DELTA":
-            self = .activityDelta(
-                messageId: try container.decode(String.self, forKey: .messageId),
-                activityType: try container.decode(String.self, forKey: .activityType),
-                patch: try container.decode([JsonPatchOp].self, forKey: .patch),
-                timestamp: timestamp
-            )
+            let messageId = try container.decode(String.self, forKey: .messageId)
+            let activityType = try container.decode(String.self, forKey: .activityType)
+            let patch = try container.decode([JsonPatchOp].self, forKey: .patch)
+            if GenUiActivityMapper.isGenUi(activityType) {
+                self = .genUiActivity(GenUiActivityEvent(
+                    messageId: messageId, activityType: activityType,
+                    botId: try Self.genUiBotId(in: container, content: [:]),
+                    change: .patch(patch),
+                    timestamp: timestamp
+                ))
+            } else {
+                self = .activityDelta(
+                    messageId: messageId, activityType: activityType, patch: patch, timestamp: timestamp
+                )
+            }
         case "CUSTOM":
             self = .custom(
                 name: try container.decode(String.self, forKey: .name),
@@ -406,6 +425,20 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
                 debugDescription: "Unknown AG-UI event type: \(type)"
             )
         }
+    }
+
+    private static func genUiBotId(
+        in container: KeyedDecodingContainer<CodingKeys>, content: [String: JsonValue]
+    ) throws -> String? {
+        let claimed = GenUiActivityMapper.exactBotId(content["botId"])
+        guard container.contains(.botId) else { return claimed }
+        let botId = try container.decode(String.self, forKey: .botId)
+        guard GenUiActivityMapper.exactBotId(.string(botId)) != nil, claimed == nil || claimed == botId else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .botId, in: container, debugDescription: "Untrusted bot identity"
+            )
+        }
+        return botId
     }
 
     public func encode(to encoder: Encoder) throws {
