@@ -1154,6 +1154,15 @@ class ProjectSessionStarterViewModelAndUiTest {
 
         scrollToStarterSection()
         for (number in listOf(42L, 43L)) {
+            val titleLayouts = mutableListOf<TextLayoutResult>()
+            composeRule.onNodeWithTag("starter_issue_title_$number", useUnmergedTree = true)
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(titleLayouts) }
+            val titleLayout = titleLayouts.single()
+            assertEquals(longTitle, titleLayout.layoutInput.text.text)
+            assertTrue(titleLayout.lineCount > 2)
+            assertFalse("issue $number title is truncated", titleLayout.hasVisualOverflow)
             for ((tag, label) in listOf(
                 "starter_issue_view_$number" to ProjectSessionStarterCopy.ISSUE_VIEW_LABEL,
                 "starter_issue_draft_$number" to ProjectSessionStarterCopy.ISSUE_DRAFT_LABEL,

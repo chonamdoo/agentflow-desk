@@ -240,6 +240,11 @@ path = "tests/entrypoints/run_code_review_settings_real_server_journey.rs"
 harness = false
 
 [[test]]
+name = "starter_focus_layout"
+path = "tests/entrypoints/run_starter_focus_layout.rs"
+harness = false
+
+[[test]]
 name = "starter_issues_real_server_journey"
 path = "tests/entrypoints/run_starter_issues_real_server_journey.rs"
 harness = false

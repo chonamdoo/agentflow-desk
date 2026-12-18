@@ -526,8 +526,9 @@ private fun StarterIssueCard(
             text = safeTitle,
             style = MaterialTheme.typography.titleSmall,
             color = tokens.fg,
-            maxLines = 2,
+            maxLines = if (LocalDensity.current.fontScale > 1f) Int.MAX_VALUE else 2,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("starter_issue_title_${item.number}"),
         )
         val metaParts = buildList {
             item.latestSessionTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { add("최근 대화: $it") }

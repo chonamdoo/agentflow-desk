@@ -578,39 +578,51 @@ fn verify_starter_issues_real_server_journey(
     }
 
     modal.update(cx, |m, cx| {
-        assert!(m.handle_starter_key("tab", true, false, cx));
+        m.focus_handle.focus(window);
+        assert!(m.handle_starter_key("tab", true, false, window, cx));
         assert_eq!(
-            m.state.starter_key_target,
+            m.focused_starter_target(window),
             Some(StarterKeyTarget::Example("plan_change"))
         );
+        assert!(!m.focus_handle.is_focused(window));
     });
-    let scrim = render_modal_scrim(ThemePalette::for_mode(ThemeMode::Light), modal.clone());
-    let _ = measure_first_child(window, cx, 900.0, 640.0, scrim);
+    for _ in 0..2 {
+        let scrim = render_modal_scrim(ThemePalette::for_mode(ThemeMode::Light), modal.clone());
+        let _ = measure_first_child(window, cx, 900.0, 640.0, scrim);
+    }
     modal.update(cx, |m, cx| {
         assert!(
             m.starter_scroll.offset().y < px(0.0),
             "keyboard target below the fold must be scrolled into view"
         );
-        assert!(m.handle_starter_key("enter", false, false, cx));
+        assert!(m.handle_starter_key("enter", false, false, window, cx));
         assert!(!m.state.composer.text().is_empty());
-        assert!(m.state.starter_key_target.is_none());
-        assert!(m.handle_starter_key("enter", false, true, cx));
+        assert!(m.focused_starter_target(window).is_none());
+        assert!(m.focus_handle.is_focused(window));
+        assert!(m.handle_starter_key("enter", false, true, window, cx));
         assert!(!m.state.submitting);
 
         m.state.composer.clear();
         for _ in 0..m.state.starter_key_targets().len() {
-            assert!(m.handle_starter_key("tab", false, false, cx));
-            if m.state.starter_key_target == Some(StarterKeyTarget::IssueDraft(42)) {
+            assert!(m.handle_starter_key("tab", false, false, window, cx));
+            if m.focused_starter_target(window) == Some(StarterKeyTarget::IssueDraft(42)) {
                 break;
             }
         }
         assert_eq!(
-            m.state.starter_key_target,
+            m.focused_starter_target(window),
             Some(StarterKeyTarget::IssueDraft(42))
         );
-        assert!(m.handle_starter_key("enter", false, false, cx));
+    });
+    for _ in 0..2 {
+        let scrim = render_modal_scrim(ThemePalette::for_mode(ThemeMode::Light), modal.clone());
+        let _ = measure_first_child(window, cx, 900.0, 640.0, scrim);
+    }
+    modal.update(cx, |m, cx| {
+        assert!(m.handle_starter_key("enter", false, false, window, cx));
         assert_eq!(m.state.composer.text(), "#42 ");
-        assert!(m.handle_starter_key("enter", false, true, cx));
+        assert!(m.focus_handle.is_focused(window));
+        assert!(m.handle_starter_key("enter", false, true, window, cx));
         assert!(m.state.pending_starter_send.is_none());
         assert!(!m.state.submitting);
 

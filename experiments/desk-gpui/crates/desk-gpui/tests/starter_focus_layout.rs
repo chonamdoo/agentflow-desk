@@ -1,0 +1,524 @@
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use desk_protocol::{
+    CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState, StarterIssueItem,
+    StarterIssueLinkSource, StarterIssueReasonKind, StarterIssueRevalidationResponse,
+    StarterIssueRevalidationStatus, StarterIssuesListResponse, StarterIssuesStatus,
+};
+use gpui::{
+    App, AppContext, Application, Bounds, ClickEvent, Context, Entity, EntityInputHandler,
+    IntoElement, Keystroke, ParentElement, Render, Styled, Window, WindowBounds, WindowHandle,
+    WindowOptions, div, point, px, size,
+};
+
+use crate::new_session_modal::{
+    NewSessionModal, ProjectOption, StarterIssueRevalidationRequest, StarterKeyTarget,
+};
+use crate::theme::{ThemeMode, ThemePalette};
+use crate::ui_components::render_modal_scrim;
+
+struct ProbeRoot {
+    modal: Entity<NewSessionModal>,
+    height: f32,
+}
+
+impl Render for ProbeRoot {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .relative()
+            .w(px(900.0))
+            .h(px(self.height))
+            .child(render_modal_scrim(
+                ThemePalette::for_mode(ThemeMode::Dark),
+                self.modal.clone(),
+            ))
+    }
+}
+
+struct Probe {
+    root: WindowHandle<ProbeRoot>,
+    modal: Entity<NewSessionModal>,
+}
+
+impl Probe {
+    fn with<R>(
+        &self,
+        cx: &mut App,
+        edit: impl FnOnce(&mut NewSessionModal, &mut Window, &mut Context<NewSessionModal>) -> R,
+    ) -> R {
+        let any: gpui::AnyWindowHandle = self.root.into();
+        any.update(cx, |_, window, cx| {
+            self.modal.update(cx, |m, cx| {
+                let out = edit(m, window, cx);
+                cx.notify();
+                out
+            })
+        })
+        .expect("update modal")
+    }
+
+    fn draw(&self, cx: &mut App) {
+        let any: gpui::AnyWindowHandle = self.root.into();
+        for _ in 0..3 {
+            any.update(cx, |_, window, cx| window.draw(cx).clear())
+                .expect("draw");
+        }
+    }
+
+    fn press(&self, cx: &mut App, key: &str) {
+        let any: gpui::AnyWindowHandle = self.root.into();
+        let keystroke = Keystroke::parse(key).expect("keystroke");
+        let releases_click = matches!(keystroke.key.as_str(), "enter" | "space");
+        any.update(cx, |_, window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+            window.draw(cx).clear();
+        })
+        .expect("press key");
+        if releases_click {
+            self.with(cx, |m, window, cx| {
+                if let Some(target) = m.focused_starter_target(window) {
+                    let release = ClickEvent::Keyboard(Default::default());
+                    m.handle_starter_click(target, &release, cx);
+                }
+            });
+        }
+        self.draw(cx);
+    }
+
+    fn focused(&self, cx: &mut App) -> (Option<StarterKeyTarget>, bool) {
+        self.with(cx, |m, window, _| {
+            (
+                m.focused_starter_target(window),
+                m.focus_handle.is_focused(window),
+            )
+        })
+    }
+
+    fn assert_focus(&self, cx: &mut App, target: Option<StarterKeyTarget>, label: &str) {
+        assert_eq!(
+            self.focused(cx),
+            (target, target.is_none()),
+            "{label}: window focus"
+        );
+    }
+
+    fn assert_focused_item_visible(&self, cx: &mut App, label: &str) {
+        let (frame, offset) = self.with(cx, |m, _, _| {
+            (
+                m.starter_focus_frame().expect("focused item layout"),
+                f32::from(m.starter_scroll.offset().y),
+            )
+        });
+        let [item_top, item_height, view_height] = frame;
+        let top = item_top + offset;
+        assert!(view_height > 0.0, "{label}: empty viewport");
+        assert!(
+            top >= -1.5 && (top + item_height <= view_height + 1.5 || item_height >= view_height),
+            "{label}: focused item is offscreen top={top} height={item_height} view={view_height}"
+        );
+    }
+
+    fn tab_to(&self, cx: &mut App, target: StarterKeyTarget) {
+        self.with(cx, |m, window, _| m.focus_handle.focus(window));
+        self.draw(cx);
+        for _ in 0..20 {
+            self.press(cx, "tab");
+            if self.focused(cx).0 == Some(target) {
+                return;
+            }
+        }
+        panic!("tab never reached {target:?}");
+    }
+}
+
+fn issue(number: i64) -> StarterIssueItem {
+    StarterIssueItem {
+        repo: "acme/desk".to_string(),
+        number,
+        title: "아주 긴 이슈 제목 ".repeat(20),
+        state: "open".to_string(),
+        reason_kind: StarterIssueReasonKind::NeedsConfirmation,
+        last_activity_at: "2026-12-16T12:00:00Z".to_string(),
+        latest_session_id: Some(format!("sess-{number}")),
+        latest_session_title: Some("이전 작업".to_string()),
+        linked_session_count: 1,
+        link_source: StarterIssueLinkSource::Session,
+    }
+}
+
+fn apply_list(
+    probe: &Probe,
+    cx: &mut App,
+    project_id: &str,
+    seq: u64,
+    items: Vec<StarterIssueItem>,
+) {
+    probe.with(cx, |m, _, cx| {
+        assert!(m.apply_starter_issues_result(
+            0,
+            project_id,
+            seq,
+            Ok(StarterIssuesListResponse {
+                status: StarterIssuesStatus::Ok,
+                repo: Some("acme/desk".to_string()),
+                synced_at: Some("2026-12-16T12:00:00Z".to_string()),
+                stale_after_sec: 900,
+                items,
+            }),
+            cx,
+        ));
+    });
+}
+
+fn verify_toggle_keys(probe: &Probe, submits: &AtomicUsize, cx: &mut App) {
+    let toggle = Some(StarterKeyTarget::ToggleVisibility);
+    let expect = |cx: &mut App, expanded: bool, text: &str, label: &str| {
+        probe.with(cx, |m, _, _| {
+            assert_eq!(m.state.should_show_starter_section(), expanded, "{label}");
+            assert_eq!(m.state.composer.text(), text, "{label}");
+        });
+    };
+    probe.press(cx, "shift-tab");
+    probe.press(cx, "space");
+    expect(cx, true, "한글", "space expands");
+    probe.assert_focus(cx, toggle, "space expands");
+    probe.press(cx, "shift-space");
+    expect(cx, false, "한글", "shift-space hides");
+    probe.with(cx, |m, window, cx| {
+        m.replace_text_in_range(None, " ", window, cx);
+    });
+    probe.draw(cx);
+    expect(cx, true, "한글", "space delivered as text input expands");
+    probe.assert_focus(cx, toggle, "space delivered as text input");
+
+    probe.with(cx, |m, _, _| m.state.composer.clear());
+    probe.draw(cx);
+    probe.press(cx, "space");
+    expect(cx, false, "", "space hides without a draft");
+    probe.press(cx, "space");
+    expect(cx, true, "", "space shows without a draft");
+    probe.assert_focus(cx, toggle, "toggle before prefill");
+
+    probe.with(cx, |m, window, cx| {
+        m.state.composer.replace_text_in_range(None, "미리 채운 초안");
+        assert!(m.handle_starter_key("enter", false, false, window, cx));
+        assert!(m.focus_handle.is_focused(window));
+        assert!(!m.handle_starter_key("enter", false, false, window, cx));
+        assert!(!m.handle_starter_key("tab", false, false, window, cx));
+    });
+    probe.draw(cx);
+    expect(cx, false, "미리 채운 초안", "prefilled draft");
+    probe.assert_focus(cx, None, "prefilled draft");
+    assert_eq!(submits.load(Ordering::SeqCst), 0);
+
+    probe.with(cx, |m, window, cx| {
+        m.state.composer.clear();
+        m.state.modal_open = false;
+        assert!(!m.handle_starter_key("tab", false, false, window, cx));
+        assert!(!m.handle_starter_key("enter", false, false, window, cx));
+        assert!(m.focus_handle.is_focused(window));
+        m.state.modal_open = true;
+    });
+    probe.draw(cx);
+}
+
+fn verify_issue_panel_focus(probe: &Probe, cx: &mut App, project_id: &str) {
+    let view = Some(StarterKeyTarget::IssueView(42));
+    let panel = Some(StarterKeyTarget::PreviewClose);
+    probe.tab_to(cx, StarterKeyTarget::IssueView(42));
+    probe.press(cx, "enter");
+    probe.assert_focus(cx, panel, "issue preview opened");
+    probe.assert_focused_item_visible(cx, "issue preview opened");
+    probe.draw(cx);
+    probe.assert_focus(cx, panel, "issue preview redraw");
+    probe.assert_focused_item_visible(cx, "issue preview redraw");
+    probe.press(cx, "space");
+    probe.assert_focus(cx, None, "issue preview closed");
+
+    probe.with(cx, |m, _, _| {
+        m.on_revalidate_starter_issue = Some(Arc::new(|_, _, _, _, _| {}));
+    });
+    for moved in [false, true] {
+        probe.tab_to(cx, StarterKeyTarget::IssueView(42));
+        probe.press(cx, "space");
+        probe.assert_focus(cx, view, "issue preview loading");
+        if moved {
+            probe.with(cx, |m, window, _| m.focus_handle.focus(window));
+            probe.draw(cx);
+        }
+        probe.with(cx, |m, _, cx| {
+            let request = StarterIssueRevalidationRequest {
+                connection: 0,
+                project_id: project_id.to_string(),
+                number: 42,
+                expected_repo: None,
+                for_send: false,
+                request_seq: m.state.starter_detail_seq,
+            };
+            let response = StarterIssueRevalidationResponse {
+                valid: true,
+                status: StarterIssueRevalidationStatus::Ok,
+                repo: Some("acme/desk".to_string()),
+                number: 42,
+                synced_at: None,
+                stale_after_sec: 900,
+                item: Some(issue(42)),
+            };
+            assert!(m.apply_starter_issue_revalidation(&request, Ok(response), cx));
+        });
+        probe.draw(cx);
+        if moved {
+            probe.assert_focus(cx, None, "late preview must not take focus back");
+        } else {
+            probe.assert_focus(cx, panel, "late preview opened");
+            probe.assert_focused_item_visible(cx, "late preview opened");
+        }
+        probe.with(cx, |m, _, _| {
+            assert!(m.state.starter_preview_issue.is_some());
+            assert!(m.state.composer.text().is_empty());
+            m.state.close_starter_issue_preview();
+        });
+        probe.draw(cx);
+    }
+    probe.with(cx, |m, _, _| m.on_revalidate_starter_issue = None);
+}
+
+fn verify(probe: &Probe, submits: &AtomicUsize, cx: &mut App) {
+    let guide = Some(StarterKeyTarget::Guide);
+    let (project_id, seq) = probe.with(cx, |m, window, _| {
+        m.focus_handle.focus(window);
+        m.state.begin_starter_issues_load().expect("start loading")
+    });
+    probe.draw(cx);
+    probe.assert_focus(cx, None, "open");
+
+    probe.press(cx, "tab");
+    probe.assert_focus(cx, Some(StarterKeyTarget::ToggleVisibility), "first tab");
+    probe.press(cx, "tab");
+    probe.assert_focus(cx, guide, "second tab");
+    probe.assert_focused_item_visible(cx, "before delayed list");
+
+    let before = probe.with(cx, |m, _, _| m.starter_scroll.offset().y);
+    apply_list(
+        probe,
+        cx,
+        &project_id,
+        seq,
+        vec![issue(41), issue(42), issue(43)],
+    );
+    probe.draw(cx);
+    probe.assert_focus(cx, guide, "delayed list");
+    probe.assert_focused_item_visible(cx, "delayed list");
+    assert!(
+        probe.with(cx, |m, _, _| m.starter_scroll.offset().y) < before,
+        "issues inserted above the focused guide must move the real scroll offset"
+    );
+
+    probe.with(cx, |m, _, _| {
+        m.starter_scroll.set_offset(point(px(0.0), px(0.0)));
+    });
+    probe.draw(cx);
+    assert_eq!(
+        probe.with(cx, |m, _, _| m.starter_scroll.offset().y),
+        px(0.0),
+        "redraw without a layout change must not fight manual scrolling"
+    );
+    probe.press(cx, "enter");
+    assert!(
+        !probe.with(cx, |m, _, _| m.state.starter_guide_open),
+        "offscreen action must be revealed before it can run"
+    );
+    probe.assert_focused_item_visible(cx, "reveal before activation");
+
+    probe.press(cx, "enter");
+    assert!(
+        probe.with(cx, |m, _, _| m.state.starter_guide_open),
+        "one Enter press and release must toggle the guide exactly once"
+    );
+    let guide_close = Some(StarterKeyTarget::GuideClose);
+    probe.assert_focus(cx, guide_close, "guide opened");
+    probe.assert_focused_item_visible(cx, "guide opened");
+    probe.with(cx, |m, window, cx| {
+        assert!(m.handle_starter_key("enter", false, true, window, cx));
+        assert!(m.handle_starter_key("space", false, true, window, cx));
+        assert!(m.state.starter_guide_open, "key repeat must not activate");
+    });
+    probe.draw(cx);
+    probe.assert_focus(cx, guide_close, "guide panel keeps focus");
+    probe.assert_focused_item_visible(cx, "guide panel stays in view");
+    probe.tab_to(cx, StarterKeyTarget::Guide);
+
+    probe.with(cx, |m, _, _| {
+        m.state.starter_preview_issue = Some(issue(42));
+    });
+    probe.draw(cx);
+    probe.assert_focus(cx, guide, "preview opened");
+    probe.assert_focused_item_visible(cx, "preview opened");
+
+    let view_height = |cx: &mut App| {
+        probe.with(cx, |m, _, _| {
+            f32::from(m.starter_scroll.bounds().size.height)
+        })
+    };
+    let full = view_height(cx);
+    probe
+        .root
+        .update(cx, |root, _, cx| {
+            root.height = 440.0;
+            cx.notify();
+        })
+        .expect("shrink");
+    probe.draw(cx);
+    assert!(view_height(cx) < full, "shrinking must reduce the viewport");
+    probe.assert_focus(cx, guide, "resized");
+    probe.assert_focused_item_visible(cx, "resized");
+    probe
+        .root
+        .update(cx, |root, _, cx| {
+            root.height = 640.0;
+            cx.notify();
+        })
+        .expect("restore");
+    probe.draw(cx);
+
+    probe.press(cx, "a");
+    probe.assert_focus(cx, None, "typing from a starter");
+    probe.with(cx, |m, _, _| {
+        assert_eq!(m.state.composer.text(), "a");
+        m.state.composer.clear();
+        m.state.close_starter_issue_preview();
+        m.state.close_starter_guide();
+    });
+
+    probe.tab_to(cx, StarterKeyTarget::Guide);
+    probe.with(cx, |m, window, cx| {
+        m.replace_and_mark_text_in_range(None, "한", None, window, cx);
+        assert!(m.state.composer.is_composing());
+        assert!(m.focus_handle.is_focused(window));
+        assert!(!m.handle_starter_key("tab", false, false, window, cx));
+        assert!(m.focus_handle.is_focused(window));
+        assert_eq!(m.state.composer.text(), "한");
+        m.state.composer.unmark_text();
+        m.state.composer.replace_text_in_range(None, "글");
+        m.state.composer.set_cursor_utf8(3);
+    });
+    probe.draw(cx);
+    probe.press(cx, "tab");
+    probe.assert_focus(cx, None, "tab while a draft is being written");
+    probe.with(cx, |m, window, cx| {
+        assert_eq!(m.state.composer.text().replace('\t', ""), "한글");
+        assert!(!m.state.should_show_starter_section());
+        assert!(!m.handle_starter_key("tab", false, false, window, cx));
+        assert!(!m.handle_starter_key("enter", false, false, window, cx));
+        m.state.composer.clear();
+        m.state.composer.replace_text_in_range(None, "한글");
+        m.state.composer.set_cursor_utf8(3);
+    });
+    probe.draw(cx);
+    let toggle = Some(StarterKeyTarget::ToggleVisibility);
+    probe.press(cx, "shift-tab");
+    probe.assert_focus(cx, toggle, "collapsed toggle");
+    probe.press(cx, "tab");
+    probe.assert_focus(cx, None, "return to composer");
+    probe.with(cx, |m, _, _| {
+        assert_eq!(m.state.composer.text(), "한글");
+        assert_eq!(m.state.composer.cursor_utf8(), 3);
+    });
+    verify_toggle_keys(probe, submits, cx);
+
+    probe.press(cx, "shift-tab");
+    probe.assert_focus(
+        cx,
+        Some(StarterKeyTarget::Example("plan_change")),
+        "reverse tab",
+    );
+    probe.assert_focused_item_visible(cx, "reverse tab");
+    probe.press(cx, "space");
+    probe.assert_focus(cx, None, "example filled");
+    probe.with(cx, |m, window, cx| {
+        let filled = m.state.composer.text().to_string();
+        assert!(!filled.is_empty() && !filled.ends_with(' '));
+        assert_eq!(m.state.composer.cursor_utf8(), filled.len());
+        assert!(m.handle_starter_key("space", false, true, window, cx));
+        assert!(m.handle_starter_key("enter", false, true, window, cx));
+        assert_eq!(m.state.composer.text(), filled);
+        m.state.composer.clear();
+    });
+
+    verify_issue_panel_focus(probe, cx, &project_id);
+
+    probe.tab_to(cx, StarterKeyTarget::IssueView(42));
+    let (project_id, seq) = probe.with(cx, |m, _, _| {
+        m.state.begin_starter_issues_load().expect("reload")
+    });
+    apply_list(probe, cx, &project_id, seq, Vec::new());
+    probe.draw(cx);
+    probe.assert_focus(cx, None, "focused issue removed");
+    assert_eq!(submits.load(Ordering::SeqCst), 0);
+}
+
+pub fn run() {
+    Application::new().run(|cx: &mut App| {
+        let submits = Arc::new(AtomicUsize::new(0));
+        let submits_cb = Arc::clone(&submits);
+        let modal = cx.new(|cx| {
+            let mut m = NewSessionModal::new(
+                cx,
+                Arc::new(move |_| {
+                    submits_cb.fetch_add(1, Ordering::SeqCst);
+                }),
+                Arc::new(|| {}),
+            );
+            let mut items = BTreeMap::new();
+            items.insert(
+                CapabilityId::SessionsStarterIssues.id().to_string(),
+                CapabilityState::Available,
+            );
+            m.state.set_capabilities(Some(Capabilities {
+                schema: CAPABILITIES_SCHEMA,
+                items,
+            }));
+            m.state.sync_options(
+                vec![ProjectOption {
+                    id: "proj-a".to_string(),
+                    name: "Alpha".to_string(),
+                }],
+                vec!["claude".to_string()],
+            );
+            m
+        });
+        let root_modal = modal.clone();
+        let root = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(px(900.0), px(640.0)),
+                    ))),
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                move |_, cx| {
+                    cx.new(|_| ProbeRoot {
+                        modal: root_modal,
+                        height: 640.0,
+                    })
+                },
+            )
+            .expect("open hidden starter window");
+        let probe = Probe { root, modal };
+        let outcome = catch_unwind(AssertUnwindSafe(|| verify(&probe, &submits, cx)));
+        if outcome.is_err() {
+            eprintln!("FAIL: starter_focus_layout");
+            std::process::exit(1);
+        }
+        println!(
+            "starter_focus_layout: PASSED (window focus, delayed list, preview, resize, reveal before activation, key repeat, IME, cursor)"
+        );
+        std::process::exit(0);
+    });
+}
