@@ -721,7 +721,7 @@ impl DeskDb {
                 code: ERR_SUGGESTION_NOT_FOUND,
                 message: "Suggestion not found.".to_string(),
             })?;
-        if existing.device_id != device_id {
+        if existing.status != STATUS_INVALIDATED && existing.device_id != device_id {
             return Err(DbError::Conflict {
                 code: ERR_SUGGESTION_CLAIMED_BY_OTHER_DEVICE,
                 message: "Another device holds the display right for this suggestion.".to_string(),
@@ -905,6 +905,7 @@ impl DeskDb {
 
 #[cfg(test)]
 mod tests {
+    mod claim_tests;
     mod receipt_tests;
     use std::sync::{Arc, Barrier};
 
