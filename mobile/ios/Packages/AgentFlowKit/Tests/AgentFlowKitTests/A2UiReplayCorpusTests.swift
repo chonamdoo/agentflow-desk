@@ -551,6 +551,11 @@ final class A2UiReplayCorpusTests: XCTestCase {
         let depth = A2UiReplayLimits.wireDepth
         let nodes = A2UiReplayLimits.replayCost
         let zero = "0." + String(repeating: "0", count: A2UiReplayLimits.numberBytes)
+        let saved = try reduce(liveChoice, AgUiSessionState())
+        func assertMalformed(_ raw: String, _ name: String) throws {
+            assertOutcome(try liveBlock(reduce(raw, saved)), isCard: false, name)
+            XCTAssertTrue(try reduce(raw, AgUiSessionState()).activities.isEmpty, name)
+        }
         let cases = [
             (nested(depth + 1), true), (nested(depth + 2), false), (nested(100_000), false),
             (wide(nodes - 1), true), (wide(nodes), false),
@@ -559,14 +564,62 @@ final class A2UiReplayCorpusTests: XCTestCase {
         ]
         for (value, isCard) in cases {
             let name = String(value.prefix(40))
-            let block = try liveBlock(reduce(snapshot("", tail: #","metadata":\#(value)"#), AgUiSessionState()))
-            XCTAssertEqual(block.rawKind == "choice_list", isCard, name)
-            if !isCard { assertOutcome(block, isCard: false, name) }
+            let raw = snapshot("", tail: #","metadata":\#(value)"#)
+            if isCard {
+                XCTAssertEqual(try liveBlock(reduce(raw, AgUiSessionState())).rawKind, "choice_list", name)
+            } else {
+                try assertMalformed(raw, name)
+            }
         }
         let distinct = snapshot("", tail: #","K":1,"\u212a":2"#)
         XCTAssertEqual(try liveBlock(reduce(distinct, AgUiSessionState())).rawKind, "choice_list")
         let repeated = snapshot("", tail: #","meta":1,"m\u0065ta":2"#)
-        assertOutcome(try liveBlock(reduce(repeated, AgUiSessionState())), isCard: false, "repeated")
+        try assertMalformed(repeated, "repeated")
+    }
+
+    func testMalformedEnvelopesCloseTheKnownCardAndNeverCreateOne() throws {
+        let saved = try reduce(liveChoice, AgUiSessionState())
+        let longNumber = "1." + String(repeating: "0", count: A2UiReplayLimits.numberBytes - 1)
+        let fields: [String] = [
+            #""meta":1,"meta":1"#, #""meta":1,"m\u0065ta":1"#, #""meta":01"#, #""meta":a\b"#, #""patch":oops"#,
+            #""\ud83d":1"#, #""\x":1"#, #""content":{}"#, #""replace":"true""#, #""replace":null"#, #""replace":1"#,
+            #""replace":true,"replace":true"#, #""timestamp":"1""#, #""timestamp":null"#, #""timestamp":true"#,
+            #""timestamp":{}"#, #""timestamp":1.5"#, #""timestamp":1e400"#, #""timestamp":9223372036854775808"#,
+            #""timestamp":1,"timestamp":1"#, #""timestamp":\#(longNumber)"#
+        ]
+        let head = String(liveChoice.dropLast())
+        var frames: [String] = fields.map { "\(head),\($0)}" }
+        frames.append(liveChoice.replacingOccurrences(of: #""content":"#, with: #""contents":"#))
+        frames.append(contentsOf: [head, "\(liveChoice) x", "\(liveChoice)}"])
+        for raw in frames {
+            XCTAssertEqual(
+                try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw)),
+                .genUiActivity(GenUiActivityEvent(messageId: "genui:saved", change: .rejectedUpdate)), raw
+            )
+            XCTAssertTrue(try reduce(raw, AgUiSessionState()).activities.isEmpty, raw)
+            let closed = try reduce(raw, saved)
+            assertOutcome(try liveBlock(closed), isCard: false, raw)
+            XCTAssertEqual(try liveBlock(reduce(liveChoice, closed)).rawKind, "choice_list", raw)
+        }
+    }
+
+    func testTimestampMayBeAbsentOrIntegral() throws {
+        let cases: [(String, Int64)] = [
+            ("", 0), (#","timestamp":7"#, 7), (#","timestamp":7.0"#, 7), (#","timestamp":7e0"#, 7),
+            (#","timestamp":-9223372036854775808"#, .min)
+        ]
+        for (field, expected) in cases {
+            for content in ["{}", "oops"] {
+                let raw = #"{"type":"ACTIVITY_SNAPSHOT","messageId":"genui:saved","activityType":"genui","content":\#(content)\#(field)}"#
+                guard case .genUiActivity(let event) = try SseLineParser.decodeAgUiEvent(from: SseFrame(data: raw)) else {
+                    return XCTFail(raw)
+                }
+                let change: GenUiActivityEvent.Change =
+                    content == "{}" ? .snapshot(content: [:], replace: true) : .rejectedSnapshot
+                XCTAssertEqual(event.change, change, raw)
+                XCTAssertEqual(event.timestamp, expected, raw)
+            }
+        }
     }
 
     func testFrameNodeLimitIsSharedAcrossFields() throws {
@@ -810,6 +863,11 @@ final class A2UiReplayCorpusTests: XCTestCase {
                     try assertBoundCard(state, isRejected: false, name)
                 case "closed":
                     try assertBoundCard(state, isRejected: true, name)
+                case "rejected":
+                    assertOutcome(try liveBlock(state), isCard: false, name)
+                    XCTAssertEqual(state.activities.map(\.id), ["genui:saved"], name)
+                    XCTAssertEqual(state.activities.map(\.isRejected), [true], name)
+                    XCTAssertEqual(state.activities.map(\.boundBlockId), [nil], name)
                 default:
                     XCTFail("\(name): unknown state \(expected)")
                 }

@@ -420,13 +420,18 @@ class GenUiRawFrameTest {
                         assertEquals(label, isClosed, A2UiRawJson.isRejected(content(next)))
                         assertEquals(label, "gen_1", content(next).getValue("blockId").jsonPrimitive.content)
                     }
+                    "rejected" -> {
+                        assertEquals(label, setOf("genui:saved"), next.activities.keys)
+                        assertEquals(label, AgUiRejection(null), activity(next).rejection)
+                        assertTrue(label, A2UiRawJson.isRejected(content(next)))
+                    }
                     else -> throw AssertionError("unknown state $label")
                 }
                 seen += status
                 state = next
             }
         }
-        assertEquals(setOf("empty", "open", "closed", "unchanged"), seen)
+        assertEquals(setOf("empty", "open", "closed", "unchanged", "rejected"), seen)
     }
 
     @Test
@@ -439,7 +444,7 @@ class GenUiRawFrameTest {
             open.replace("\"activityType\":\"genui\",", ""),
             open.replace("\"activityType\":\"genui\"", "\"activityType\":\"\""),
             open.replace("\"activityType\":\"genui\"", "\"activityType\":\"genui\",\"activityType\":\"PROGRESS\""),
-            open.replace(",\"timestamp\":1", ""),
+            open.replace("\"timestamp\":1", "\"timestamp\":1,\"timestamp\":1"),
             open.replace("\"timestamp\":1", "\"timestamp\":1,\"replace\":\"true\""),
             open.replace("\"timestamp\":1", "\"timestamp\":1,\"replace\":null"),
             open.replace("\"timestamp\":1", "\"timestamp\":1,\"meta\":01"),
@@ -448,7 +453,9 @@ class GenUiRawFrameTest {
             open.replace("\"content\":", "\"contents\":"),
             open.dropLast(1),
             "$open x",
-        )
+        ) + listOf("\"1\"", "null", "true", "{}", "1.5", "1e400", "01", "9223372036854775808", "1." + "0".repeat(63)).map {
+            open.replace("\"timestamp\":1", "\"timestamp\":$it")
+        }
         for (frame in malformed) {
             assertTrue(frame, reduce(frame).activities.isEmpty())
             assertClosed("gen_1", reduce(open, frame))
@@ -456,6 +463,25 @@ class GenUiRawFrameTest {
         }
         for (payload in listOf("""{"note":01}""", """{"a":1,"a":2}""", "oops", "[]", "null")) {
             assertClosed(null, reduce(snapshot(payload)))
+        }
+    }
+
+    @Test
+    fun onlyGenUiFramesMayOmitTheTimestamp() {
+        val stamp = "\"timestamp\":1"
+        val undated = open.replace(",$stamp", "")
+        assertEquals(null, activity(reduce(undated)).rejection)
+        assertTrue(activity(reduce(undated)).updatedAt > 1L)
+        val patched = reduce(open, delta("""[{"op":"add","path":"/title","value":"x"}]""").replace(",\"timestamp\":2", ""))
+        assertEquals("x", content(patched).getValue("title").jsonPrimitive.content)
+        assertClosed(null, reduce(snapshot("""{"note":01}""").replace(",$stamp", "")))
+        for ((number, expected) in listOf("7" to 7L, "7.0" to 7L, "7e0" to 7L, "-9223372036854775808" to Long.MIN_VALUE)) {
+            val state = reduce(open.replace(stamp, "\"timestamp\":$number"))
+            assertEquals(number, null, activity(state).rejection)
+            assertEquals(number, expected, activity(state).updatedAt)
+        }
+        for (invalid in listOf("", ",\"timestamp\":null")) {
+            assertNotDispatched(snapshot("""{"a":1}""", "PROGRESS").replace(",$stamp", invalid))
         }
     }
 

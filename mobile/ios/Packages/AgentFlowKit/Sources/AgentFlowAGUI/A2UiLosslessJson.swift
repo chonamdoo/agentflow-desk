@@ -134,15 +134,24 @@ struct A2UiLosslessJson {
         var unusedRanges: [Range<Int>] = []
         var names: Set<[UInt8]> = []
         var occurrences: [String: Int] = [:]
-        var hasDuplicates = false
+        var hasUniqueNames = true
         var isComplete = false
         do {
-            try reader.members { key, reader in
-                if !names.insert(Array(key.utf8)).inserted { hasDuplicates = true }
-                occurrences[key, default: 0] += 1
+            try reader.namedMembers { name, reader in
+                if let name {
+                    if !names.insert(Array(name.utf8)).inserted { hasUniqueNames = false }
+                    occurrences[name, default: 0] += 1
+                } else {
+                    hasUniqueNames = false
+                }
                 let range = try reader.skippedRange()
-                guard eventKeys.contains(key) else { return unusedRanges.append(range) }
-                fields[key, default: []].append(range)
+                let readable = reader.readablePrefix(of: range)
+                if let name, eventKeys.contains(name) {
+                    if !readable.isEmpty { fields[name, default: []].append(readable) }
+                } else {
+                    unusedRanges.append(range)
+                }
+                guard readable == range else { throw Malformed() }
             }
             try reader.finish()
             isComplete = true
@@ -169,45 +178,72 @@ struct A2UiLosslessJson {
         guard occurrences["botId"] == nil || GenUiActivityMapper.exactBotId(botId.map(JsonValue.string)) != nil else {
             return .untrusted
         }
-        guard isComplete, let type = onlyString("type"), activityEventTypes.contains(type),
-              let activityType = onlyString("activityType"), GenUiActivityMapper.isGenUi(activityType) else {
+        guard isComplete, hasUniqueNames, let type = onlyString("type"), activityEventTypes.contains(type),
+              let activityType = onlyString("activityType"), GenUiActivityMapper.isGenUi(activityType),
+              let header = source.frameHeader(
+                  isSnapshot: type == "ACTIVITY_SNAPSHOT", fields: fields, unusedRanges: unusedRanges
+              ) else {
             return .dispatch(GenUiActivityEvent(messageId: messageId, botId: botId, change: .rejectedUpdate))
         }
-        guard !hasDuplicates, source.isValidFrame(fields: fields, unusedRanges: unusedRanges),
-              let payload = try? source.genUiPayload(type: type, body: fields.compactMapValues(\.first)) else {
-            let rejected: GenUiActivityEvent.Change = type == "ACTIVITY_SNAPSHOT" ? .rejectedSnapshot : .rejectedUpdate
-            return .dispatch(
-                GenUiActivityEvent(messageId: messageId, activityType: activityType, botId: botId, change: rejected)
-            )
-        }
+        let rejected: GenUiActivityEvent.Change = header.isSnapshot ? .rejectedSnapshot : .rejectedUpdate
         let event = GenUiActivityEvent(
             messageId: messageId, activityType: activityType, botId: botId,
-            change: payload.change, timestamp: payload.timestamp
+            change: source.genUiChange(header) ?? rejected, timestamp: header.timestamp
         )
         return event.hasConflictingBotIds ? .untrusted : .dispatch(event)
     }
 
-    private func genUiPayload(
-        type: String, body: [String: Range<Int>]
-    ) throws -> (change: GenUiActivityEvent.Change, timestamp: Int64) {
-        let timestamp: Int64
-        switch try body["timestamp"].map({ try parse(at: $0) }) {
-        case nil, .null?: timestamp = 0
-        case .int(let value)?: timestamp = value
-        default: throw Malformed()
+    private struct FrameHeader {
+        let isSnapshot: Bool
+        let payload: Range<Int>
+        let remainingNodes: Int
+        var timestamp: Int64 = 0
+        var replace = true
+    }
+
+    private func frameHeader(
+        isSnapshot: Bool, fields: [String: [Range<Int>]], unusedRanges: [Range<Int>]
+    ) -> FrameHeader? {
+        let payloadKey = isSnapshot ? "content" : "patch"
+        guard let payload = fields[payloadKey]?.first else { return nil }
+        let others = fields.filter { $0.key != payloadKey }
+        var remaining = A2UiReplayLimits.replayCost + Self.envelopeNodes
+        func fits(_ range: Range<Int>, depth: Int) -> Bool {
+            guard let nodes = validNodeCount(at: range, depth: depth) else { return false }
+            remaining -= nodes
+            return remaining >= 0
         }
-        if type == "ACTIVITY_DELTA" {
-            guard let source = body["patch"], let operations = try parse(at: source).arrayValue else { throw Malformed() }
-            return (.patch(try operations.map(Self.patchOperation)), timestamp)
+        for (key, ranges) in others {
+            let depth = key == "patch" ? Self.patchDepth : 0
+            for range in ranges {
+                guard fits(range, depth: depth) else { return nil }
+            }
         }
-        let replace: Bool
-        switch try body["replace"].map({ try parse(at: $0) }) {
-        case nil, .null?: replace = true
-        case .bool(let value)?: replace = value
-        default: throw Malformed()
+        for range in unusedRanges {
+            guard fits(range, depth: 0) else { return nil }
         }
-        guard let source = body["content"], let content = try parse(at: source).objectValue else { throw Malformed() }
-        return (.snapshot(content: content, replace: replace), timestamp)
+        var header = FrameHeader(isSnapshot: isSnapshot, payload: payload, remainingNodes: remaining)
+        if let range = others["timestamp"]?.first {
+            guard case .int(let value)? = try? parse(at: range) else { return nil }
+            header.timestamp = value
+        }
+        if let range = others["replace"]?.first {
+            guard case .bool(let value)? = try? parse(at: range) else { return nil }
+            header.replace = value
+        }
+        return header
+    }
+
+    private func genUiChange(_ header: FrameHeader) -> GenUiActivityEvent.Change? {
+        let depth = header.isSnapshot ? 0 : Self.patchDepth
+        guard let nodes = validNodeCount(at: header.payload, depth: depth), nodes <= header.remainingNodes,
+              let payload = try? parse(at: header.payload) else { return nil }
+        if header.isSnapshot {
+            guard let content = payload.objectValue else { return nil }
+            return .snapshot(content: content, replace: header.replace)
+        }
+        guard let items = payload.arrayValue, let operations = try? items.map(Self.patchOperation) else { return nil }
+        return .patch(operations)
     }
 
     private static func patchOperation(_ raw: JsonValue) throws -> JsonPatchOp {
@@ -225,25 +261,6 @@ struct A2UiLosslessJson {
         let value = try reader.value(depth: 0)
         try reader.finish()
         return value
-    }
-
-    private func isValidFrame(fields: [String: [Range<Int>]], unusedRanges: [Range<Int>]) -> Bool {
-        var remaining = A2UiReplayLimits.replayCost + Self.envelopeNodes
-        func fits(_ range: Range<Int>, depth: Int) -> Bool {
-            guard let nodes = validNodeCount(at: range, depth: depth) else { return false }
-            remaining -= nodes
-            return remaining >= 0
-        }
-        for (key, ranges) in fields {
-            let depth = key == "patch" ? Self.patchDepth : 0
-            for range in ranges {
-                guard fits(range, depth: depth) else { return false }
-            }
-        }
-        for range in unusedRanges {
-            guard fits(range, depth: 0) else { return false }
-        }
-        return true
     }
 
     private func validNodeCount(at range: Range<Int>, depth: Int) -> Int? {
@@ -398,14 +415,40 @@ struct A2UiLosslessJson {
         return name
     }
 
+    private func readablePrefix(of range: Range<Int>) -> Range<Int> {
+        let first = bytes[range.lowerBound]
+        if first == 0x22 || first == 0x5B || first == 0x7B { return range }
+        let end = range.first { bytes[$0] < 0x20 || bytes[$0] == 0x5C } ?? range.upperBound
+        return range.lowerBound..<end
+    }
+
+    private mutating func memberNameIfReadable() throws -> String? {
+        skipSpaces()
+        let start = index
+        if let name = try? memberName() { return name }
+        index = start
+        guard current == 0x22 else { throw Malformed() }
+        try skipString()
+        skipSpaces()
+        guard take(0x3A) else { throw Malformed() }
+        return nil
+    }
+
     private mutating func members(_ visit: (String, inout A2UiLosslessJson) throws -> Void) throws {
+        try namedMembers { name, reader in
+            guard let name else { throw Malformed() }
+            try visit(name, &reader)
+        }
+    }
+
+    private mutating func namedMembers(_ visit: (String?, inout A2UiLosslessJson) throws -> Void) throws {
         skipSpaces()
         guard take(0x7B) else { return try skip() }
         skipSpaces()
         if take(0x7D) { return }
         while true {
-            let key = try memberName()
-            try visit(key, &self)
+            let name = try memberNameIfReadable()
+            try visit(name, &self)
             skipSpaces()
             if take(0x7D) { return }
             guard take(0x2C) else { throw Malformed() }

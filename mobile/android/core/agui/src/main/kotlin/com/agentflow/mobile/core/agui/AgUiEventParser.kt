@@ -35,8 +35,9 @@ object AgUiEventParser {
     private fun routedEvent(rawJson: String, frame: GenUiFrame.Routed, streamBotId: String?): AgUiEvent {
         if (frame.botId != null && streamBotId != null && frame.botId != streamBotId) throw untrustedFrame()
         val botId = frame.botId ?: streamBotId
+        val timestamp = frame.timestamp ?: System.currentTimeMillis()
         val event = when (frame.envelope) {
-            GenUiEnvelope.VALID -> runCatching { decode(parseRoot(rawJson)) }.getOrNull()
+            GenUiEnvelope.VALID -> runCatching { decode(parseRoot(rawJson), timestamp) }.getOrNull()
             GenUiEnvelope.INVALID_PAYLOAD, GenUiEnvelope.MALFORMED -> null
         }
         return when (event) {
@@ -46,8 +47,8 @@ object AgUiEventParser {
                 messageId = frame.messageId,
                 activityType = frame.activityType,
                 botId = botId,
-                isTrustedSnapshot = frame.isSnapshot && frame.envelope != GenUiEnvelope.MALFORMED && frame.timestamp != null,
-                timestamp = frame.timestamp ?: System.currentTimeMillis(),
+                isTrustedSnapshot = frame.isSnapshot && frame.envelope != GenUiEnvelope.MALFORMED,
+                timestamp = timestamp,
             )
         }
     }
@@ -65,13 +66,13 @@ object AgUiEventParser {
         else -> false
     }
 
-    private fun decode(root: JsonObject): AgUiEvent {
+    private fun decode(root: JsonObject, verifiedTimestamp: Long? = null): AgUiEvent {
         val type = root.requiredString("type")
         val isProgressType = type == EVENT_AGENT_TURN_PROGRESS ||
             type == EVENT_BOT_CHAT_PROGRESS ||
             type == EVENT_ROOM_PROGRESS
         val isBotRunEvent = root.containsKey("runRowId") && (type.startsWith("bot.") || type.startsWith("deliverable."))
-        val timestamp = when {
+        val timestamp = verifiedTimestamp ?: when {
             isBotRunEvent || type.startsWith("bot.browser.") -> root.flexibleTimestamp()
             isProgressType -> root.flexibleTimestampOrNull() ?: System.currentTimeMillis()
             (type == "STATE_SNAPSHOT" || type == "CUSTOM") && !root.containsKey("timestamp") -> System.currentTimeMillis()

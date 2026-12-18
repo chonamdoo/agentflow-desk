@@ -15,6 +15,8 @@ object A2UiRawJson {
     private const val PATCH_DEPTH = -2
     private const val ENVELOPE_NODES = 64
     private const val MAX_KEPT_CHARS = 512
+    private const val MAX_NUMBER_CHARS = 64
+    private const val LONG_LIMIT = 9.223372036854775808E18
     private const val REJECTED_KEY = "a2uiRejected"
     private const val ELEMENT = "*"
     private const val ACTIVITY_TYPE = "genui"
@@ -28,7 +30,7 @@ object A2UiRawJson {
     private val frameKeys = setOf("type", "messageId", "activityType", "botId", "replace", "content", "patch", "timestamp")
     private val activityEvents = setOf(SNAPSHOT_EVENT, "ACTIVITY_DELTA")
     private val booleans = setOf("true", "false")
-    private val unreadable = Field("", isString = false)
+    private val unreadable = Field("", isString = false, isReadable = false)
 
     enum class GenUiEnvelope { VALID, INVALID_PAYLOAD, MALFORMED }
 
@@ -47,7 +49,7 @@ object A2UiRawJson {
         ) : GenUiFrame
     }
 
-    private class Field(val text: String, val isString: Boolean)
+    private class Field(val text: String, val isString: Boolean, val isReadable: Boolean = true)
 
     private class Malformed : RuntimeException(null, null, false, false)
 
@@ -156,7 +158,7 @@ object A2UiRawJson {
         val fields = scanner.fields(frameKeys)
         val types = fields.getValue("type")
         val isActivity = types.any { it.text in activityEvents }
-        val isCutBeforeType = !scanner.isFinished() && types.all { it === unreadable }
+        val isCutBeforeType = !scanner.isFinished() && types.none { it.isReadable }
         if (!isActivity && !isCutBeforeType) return GenUiFrame.Ordinary
         val activityTypes = fields.getValue("activityType")
         val messageIds = fields.getValue("messageId")
@@ -171,15 +173,18 @@ object A2UiRawJson {
         if (messageId == null || (botIds.isNotEmpty() && botId == null)) return GenUiFrame.Untrusted
         val isSnapshot = types.singleOrNull()?.let { it.isString && it.text == SNAPSHOT_EVENT } == true
         val payloadKey = if (isSnapshot) "content" else "patch"
+        val timestamps = fields.getValue("timestamp")
+        val timestamp = timestamps.singleOrNull()?.takeUnless { it.isString }?.let { wholeNumber(it.text) }
         val isTyped = types.singleOrNull()?.isString == true &&
             declared != null && activityTypes.singleOrNull()?.isString == true &&
             fields.getValue(payloadKey).size == 1 &&
+            (timestamps.isEmpty() || timestamp != null) &&
             fields.getValue("replace").all { !it.isString && it.text in booleans }
         return GenUiFrame.Routed(
             messageId = messageId,
             activityType = declared?.text ?: ACTIVITY_TYPE,
             botId = botId,
-            timestamp = fields.getValue("timestamp").singleOrNull()?.text?.toLongOrNull(),
+            timestamp = timestamp,
             isSnapshot = isSnapshot,
             envelope = when {
                 isTyped && passes { Scanner(raw).frame() } -> GenUiEnvelope.VALID
@@ -187,6 +192,12 @@ object A2UiRawJson {
                 else -> GenUiEnvelope.MALFORMED
             },
         )
+    }
+
+    private fun wholeNumber(text: String): Long? {
+        if (text.length > MAX_NUMBER_CHARS) return null
+        return text.toLongOrNull()
+            ?: text.toDoubleOrNull()?.takeIf { it % 1.0 == 0.0 && it >= -LONG_LIMIT && it < LONG_LIMIT }?.toLong()
     }
 
     private fun guard(raw: String, path: List<String>, isEnvelope: Boolean): String {
@@ -296,7 +307,7 @@ object A2UiRawJson {
             val read = keys.associateWith { mutableListOf<Field>() }
             try {
                 space()
-                members(strict = false) { key ->
+                members(strict = false, skipsBadKeys = true) { key ->
                     val values = read[key]
                     if (values == null) {
                         skipValue()
@@ -320,7 +331,9 @@ object A2UiRawJson {
             return when (first) {
                 '{', '[' -> unreadable
                 '"' -> try {
-                    Field(Scanner(text, start).string(strict = false, keep = true), isString = true)
+                    val content = Scanner(text, start).string(strict = false, keep = true)
+                    val isStrict = passes { Scanner(text, start).string(strict = true, keep = false) }
+                    Field(content, isString = isStrict, isReadable = isStrict)
                 } catch (malformed: Malformed) {
                     unreadable
                 }
@@ -359,12 +372,23 @@ object A2UiRawJson {
             }
         }
 
-        private inline fun members(strict: Boolean, visit: (String) -> Unit) {
+        private fun keyOrEmpty(): String {
+            val start = pos
+            return try {
+                string(strict = false, keep = true)
+            } catch (malformed: Malformed) {
+                pos = start
+                skipString()
+                ""
+            }
+        }
+
+        private inline fun members(strict: Boolean, skipsBadKeys: Boolean = false, visit: (String) -> Unit) {
             expect('{')
             space()
             if (take('}')) return
             while (true) {
-                val key = string(strict, keep = true)
+                val key = if (skipsBadKeys) keyOrEmpty() else string(strict, keep = true)
                 space()
                 expect(':')
                 space()
