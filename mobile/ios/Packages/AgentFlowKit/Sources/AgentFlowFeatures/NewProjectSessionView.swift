@@ -216,6 +216,14 @@ public enum NewProjectSessionCopy {
             draftText: "현재 상태에서 다음 작업을 진행하기 위한 단계별 계획을 제안해 주세요."
         )
     ]
+
+    public static func issueFillAccessibilityLabel(_ item: StarterIssueItem) -> String {
+        "#\(item.number) 질문 초안 채우기"
+    }
+
+    public static func issueDetailAccessibilityLabel(_ item: StarterIssueItem) -> String {
+        "#\(item.number) 상세 보기"
+    }
 }
 
 @MainActor
@@ -1031,6 +1039,7 @@ public struct NewProjectSessionView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(TactileCardButtonStyle())
+                .accessibilityLabel(NewProjectSessionCopy.issueFillAccessibilityLabel(item))
                 .accessibilityHint("입력창에 질문 초안만 채웁니다. 전송하지 않습니다.")
                 .accessibilityIdentifier("starter-issue-fill-\(item.number)")
 
@@ -1049,6 +1058,7 @@ public struct NewProjectSessionView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(TactileCardButtonStyle())
+                .accessibilityLabel(NewProjectSessionCopy.issueDetailAccessibilityLabel(item))
                 .accessibilityHint("이슈 상세와 이전 대화 열기를 읽기 전용으로 봅니다.")
                 .accessibilityIdentifier("starter-issue-detail-\(item.number)")
             }

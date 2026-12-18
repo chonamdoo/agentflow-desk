@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -524,8 +526,9 @@ private fun StarterIssueCard(
             text = safeTitle,
             style = MaterialTheme.typography.titleSmall,
             color = tokens.fg,
-            maxLines = 2,
+            maxLines = if (LocalDensity.current.fontScale > 1f) Int.MAX_VALUE else 2,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("starter_issue_title_${item.number}"),
         )
         val metaParts = buildList {
             item.latestSessionTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { add("최근 대화: $it") }
@@ -540,25 +543,41 @@ private fun StarterIssueCard(
                 overflow = TextOverflow.Ellipsis,
             )
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-        ) {
+        val viewButton: @Composable (Modifier) -> Unit = { buttonModifier ->
             SecondaryActionButton(
                 label = ProjectSessionStarterCopy.ISSUE_VIEW_LABEL,
                 onClick = onOpenDetail,
-                modifier = Modifier
-                    .weight(1f)
+                modifier = buttonModifier
+                    .semantics {
+                        contentDescription = "#${item.number} ${ProjectSessionStarterCopy.ISSUE_VIEW_LABEL}"
+                    }
                     .testTag("starter_issue_view_${item.number}"),
             )
+        }
+        val draftButton: @Composable (Modifier) -> Unit = { buttonModifier ->
             PrimaryActionButton(
                 label = ProjectSessionStarterCopy.ISSUE_DRAFT_LABEL,
                 onClick = onFillDraft,
                 enabled = canFillDraft,
-                modifier = Modifier
-                    .weight(1f)
+                modifier = buttonModifier
+                    .semantics {
+                        contentDescription = "#${item.number} ${ProjectSessionStarterCopy.ISSUE_DRAFT_LABEL}"
+                    }
                     .testTag("starter_issue_draft_${item.number}"),
             )
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            if (maxWidth < AgentFlowComponentSize.controlMd * 6 * LocalDensity.current.fontScale) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                    viewButton(Modifier.fillMaxWidth())
+                    draftButton(Modifier.fillMaxWidth())
+                }
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                    viewButton(Modifier.weight(1f))
+                    draftButton(Modifier.weight(1f))
+                }
+            }
         }
     }
 }
@@ -783,6 +802,9 @@ private fun StarterIssueDetailSheet(
                     text = ProjectSessionStarterCopy.DETAIL_TITLE,
                     style = MaterialTheme.typography.titleMedium,
                     color = tokens.fg,
+                    modifier = Modifier
+                        .weight(1f)
+                        .semantics { heading() },
                 )
                 MonoTag("#${item.number}")
             }

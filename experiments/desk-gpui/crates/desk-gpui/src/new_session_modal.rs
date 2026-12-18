@@ -1,7 +1,9 @@
 use crate::theme::dim;
 use crate::ui_components::{render_danger_notice, render_fixed_row_between};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
@@ -12,10 +14,11 @@ use desk_protocol::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, prelude::*, px, rgb, rgba, size,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, ElementId, ElementInputHandler, Entity,
+    EntityInputHandler, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point,
+    ScrollHandle, SharedString, Stateful, Styled, TextRun, UTF16Selection, UnderlineStyle, Window,
+    actions, div, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
@@ -86,6 +89,69 @@ pub const STARTER_USAGE_EXAMPLES: [StarterUsageExample; 2] = [
         prompt: "수정할 위치와 확인할 테스트를 먼저 제안해 줘. 작업을 시작하기 전에 내 확인을 받아.",
     },
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StarterKeyTarget {
+    ToggleVisibility,
+    PreviewClose,
+    PreviewOpenSession,
+    PreviewDraft,
+    IssueView(i64),
+    IssueDraft(i64),
+    GuideClose,
+    Guide,
+    Example(&'static str),
+}
+
+#[derive(Default)]
+struct StarterReveal {
+    pending: Cell<bool>,
+    visible: Cell<bool>,
+    frame: Cell<Option<[f32; 3]>>,
+}
+
+impl StarterReveal {
+    fn request(&self) {
+        self.pending.set(true);
+        self.visible.set(false);
+    }
+
+    fn after_layout(&self, item: Bounds<Pixels>, view: Bounds<Pixels>, offset: Pixels) -> Pixels {
+        let frame = [
+            f32::from(item.top() - view.top() - offset),
+            f32::from(item.size.height),
+            f32::from(view.size.height),
+        ];
+        let moved = self.frame.get().is_none_or(|previous| {
+            previous
+                .iter()
+                .zip(frame)
+                .any(|(before, after)| (before - after).abs() > border::HAIRLINE)
+        });
+        if moved {
+            self.frame.set(Some(frame));
+        }
+        let delta = starter_reveal_delta(item, view);
+        let reveal = self.pending.replace(false) || moved;
+        self.visible.set(delta == px(0.));
+        if reveal { delta } else { px(0.) }
+    }
+}
+
+fn starter_reveal_delta(item: Bounds<Pixels>, view: Bounds<Pixels>) -> Pixels {
+    let delta = if item.top() < view.top() || item.size.height >= view.size.height {
+        view.top() - item.top()
+    } else if item.bottom() > view.bottom() {
+        view.bottom() - item.bottom()
+    } else {
+        px(0.)
+    };
+    if f32::from(delta).abs() > border::HAIRLINE {
+        delta
+    } else {
+        px(0.)
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StarterProjectMeta {
@@ -715,6 +781,52 @@ impl NewSessionState {
         self.close_starter_guide();
         self.close_starter_issue_preview();
         self.composer.unmark_text();
+    }
+
+    pub fn starter_key_targets(&self) -> Vec<StarterKeyTarget> {
+        if !self.modal_open {
+            return Vec::new();
+        }
+        let mut targets = vec![StarterKeyTarget::ToggleVisibility];
+        if !self.should_show_starter_section() {
+            return targets;
+        }
+        if let Some(preview) = &self.starter_preview_issue {
+            targets.push(StarterKeyTarget::PreviewClose);
+            if preview.latest_session_id.is_some() {
+                targets.push(StarterKeyTarget::PreviewOpenSession);
+            }
+            targets.push(StarterKeyTarget::PreviewDraft);
+        }
+        for item in self.starter_issue_items() {
+            targets.push(StarterKeyTarget::IssueView(item.number));
+            targets.push(StarterKeyTarget::IssueDraft(item.number));
+        }
+        if self.starter_guide_open {
+            targets.push(StarterKeyTarget::GuideClose);
+        }
+        targets.push(StarterKeyTarget::Guide);
+        targets.extend(
+            STARTER_USAGE_EXAMPLES
+                .iter()
+                .map(|example| StarterKeyTarget::Example(example.id)),
+        );
+        targets
+    }
+
+    pub fn next_starter_key_target(
+        &self,
+        focused: Option<StarterKeyTarget>,
+        reverse: bool,
+    ) -> Option<StarterKeyTarget> {
+        let targets = self.starter_key_targets();
+        let current = focused.and_then(|target| targets.iter().position(|t| *t == target));
+        match (current, reverse) {
+            (None, false) => targets.first().copied(),
+            (None, true) => targets.last().copied(),
+            (Some(index), false) => targets.get(index + 1).copied(),
+            (Some(index), true) => index.checked_sub(1).and_then(|i| targets.get(i).copied()),
+        }
     }
 
     pub fn on_composer_edited(&mut self) {
@@ -1617,7 +1729,12 @@ pub struct NewSessionModal {
     pub theme_mode: ThemeMode,
     pub state: NewSessionState,
     cursor_blink: CursorBlink,
-    starter_scroll: ScrollHandle,
+    pub(crate) starter_scroll: ScrollHandle,
+    starter_focus: HashMap<StarterKeyTarget, FocusHandle>,
+    starter_reveal: Rc<StarterReveal>,
+    starter_space_held: bool,
+    starter_had_draft: bool,
+    starter_panel_origin: Option<StarterKeyTarget>,
     input_bounds: Option<Bounds<Pixels>>,
     input_caret_x: Option<Pixels>,
     model_picker_open: bool,
@@ -1647,6 +1764,11 @@ impl NewSessionModal {
             state,
             cursor_blink: CursorBlink::default(),
             starter_scroll: ScrollHandle::new(),
+            starter_focus: HashMap::new(),
+            starter_reveal: Rc::default(),
+            starter_space_held: false,
+            starter_had_draft: false,
+            starter_panel_origin: None,
             input_bounds: None,
             input_caret_x: None,
             model_picker_open: false,
@@ -1673,6 +1795,7 @@ impl NewSessionModal {
     pub fn close_modal_cleanup(&mut self, cx: &mut Context<Self>) {
         self.state.close_modal();
         self.model_picker_open = false;
+        self.starter_space_held = false;
         cx.notify();
     }
 
@@ -1944,11 +2067,262 @@ impl NewSessionModal {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focused_starter_target(&self, window: &Window) -> Option<StarterKeyTarget> {
+        self.starter_focus
+            .iter()
+            .find_map(|(target, handle)| handle.is_focused(window).then_some(*target))
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn starter_focus_frame(&self) -> Option<[f32; 3]> {
+        self.starter_reveal.frame.get()
+    }
+
+    fn return_focus_to_composer(&self, window: &mut Window) {
+        if self.focused_starter_target(window).is_some() {
+            self.focus_handle.focus(window);
+        }
+    }
+
+    fn sync_starter_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.state.starter_key_targets();
+        if self
+            .focused_starter_target(window)
+            .is_some_and(|target| !targets.contains(&target))
+        {
+            self.focus_handle.focus(window);
+        }
+        let has_draft = self.state.is_starter_auto_collapsed();
+        let draft_arrived = has_draft && !self.starter_had_draft;
+        self.starter_had_draft = has_draft;
+        if draft_arrived && !self.state.should_show_starter_section() {
+            self.return_focus_to_composer(window);
+        }
+        self.starter_focus
+            .retain(|target, _| targets.contains(target));
+        for target in targets {
+            self.starter_focus
+                .entry(target)
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        }
+        self.focus_opened_starter_panel(window);
+    }
+
+    fn focus_opened_starter_panel(&mut self, window: &mut Window) {
+        let Some(origin) = self.starter_panel_origin else {
+            return;
+        };
+        if self.focused_starter_target(window) != Some(origin) {
+            self.starter_panel_origin = None;
+            return;
+        }
+        let panel = match origin {
+            StarterKeyTarget::IssueView(number) => {
+                if self.state.starter_preview_loading_number == Some(number) {
+                    return;
+                }
+                self.state
+                    .starter_preview_issue
+                    .as_ref()
+                    .filter(|preview| preview.number == number)
+                    .map(|_| StarterKeyTarget::PreviewClose)
+            }
+            StarterKeyTarget::Guide if self.state.starter_guide_open => {
+                Some(StarterKeyTarget::GuideClose)
+            }
+            _ => None,
+        };
+        self.starter_panel_origin = None;
+        if let Some(handle) = panel.and_then(|target| self.starter_focus.get(&target)) {
+            handle.focus(window);
+            self.starter_reveal.request();
+        }
+    }
+
+    pub(crate) fn handle_starter_key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        is_held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !is_held {
+            self.starter_space_held = false;
+        }
+        if !self.state.modal_open || self.state.composer.is_composing() {
+            return false;
+        }
+        match key {
+            "tab" if !self.model_picker_open => {
+                self.sync_starter_focus(window, cx);
+                let focused = self.focused_starter_target(window);
+                if focused.is_none()
+                    && !shift
+                    && self.state.is_starter_auto_collapsed()
+                    && !self.state.should_show_starter_section()
+                {
+                    return false;
+                }
+                let next = self.state.next_starter_key_target(focused, shift);
+                next.and_then(|target| self.starter_focus.get(&target))
+                    .unwrap_or(&self.focus_handle)
+                    .focus(window);
+                if next.is_none() {
+                    CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
+                }
+                self.starter_reveal.frame.set(None);
+            }
+            "enter" if !shift && is_held => return true,
+            "space" if is_held && self.starter_space_held => return true,
+            "enter" | "space" if key == "space" || !shift => {
+                let Some(target) = self.focused_starter_target(window) else {
+                    return false;
+                };
+                if is_held {
+                    return true;
+                }
+                self.starter_space_held = key == "space";
+                if self.model_picker_open {
+                    return true;
+                }
+                self.sync_starter_focus(window, cx);
+                let reachable =
+                    !self.state.should_show_starter_section() || self.starter_reveal.visible.get();
+                if reachable && self.focused_starter_target(window) == Some(target) {
+                    self.starter_panel_origin = matches!(
+                        target,
+                        StarterKeyTarget::IssueView(_) | StarterKeyTarget::Guide
+                    )
+                    .then_some(target);
+                    self.activate_starter_key_target(target, cx);
+                    self.sync_starter_focus(window, cx);
+                }
+            }
+            "left" | "right" | "home" | "end" | "backspace" | "delete" | "enter" => {
+                self.return_focus_to_composer(window);
+                return false;
+            }
+            _ => return false,
+        }
+        self.starter_reveal.request();
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn release_starter_key(&mut self, key: &str) {
+        if key == "space" {
+            self.starter_space_held = false;
+        }
+    }
+
+    fn activate_starter_key_target(&mut self, target: StarterKeyTarget, cx: &mut Context<Self>) {
+        let preview = self.state.starter_preview_issue.clone();
+        let issue = |number: i64| {
+            self.state
+                .starter_issue_items()
+                .iter()
+                .find(|item| item.number == number)
+                .cloned()
+        };
+        match target {
+            StarterKeyTarget::ToggleVisibility => self.state.toggle_starter_hidden(),
+            StarterKeyTarget::PreviewClose => self.state.close_starter_issue_preview(),
+            StarterKeyTarget::PreviewOpenSession => {
+                if let Some(session_id) = preview.and_then(|item| item.latest_session_id) {
+                    self.open_linked_session(session_id, cx);
+                }
+            }
+            StarterKeyTarget::PreviewDraft => {
+                if let Some(item) = preview {
+                    self.fill_issue_draft(item, cx);
+                }
+            }
+            StarterKeyTarget::IssueView(number) => {
+                if let Some(item) = issue(number) {
+                    self.request_issue_preview(item, cx);
+                }
+            }
+            StarterKeyTarget::IssueDraft(number) => {
+                if let Some(item) = issue(number) {
+                    self.fill_issue_draft(item, cx);
+                }
+            }
+            StarterKeyTarget::GuideClose => self.state.close_starter_guide(),
+            StarterKeyTarget::Guide => self.state.toggle_starter_guide(),
+            StarterKeyTarget::Example(id) => self.fill_usage_example(id, cx),
+        }
+    }
+
+    pub(crate) fn handle_starter_click(
+        &mut self,
+        target: StarterKeyTarget,
+        event: &ClickEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(event, ClickEvent::Keyboard(_)) {
+            self.activate_starter_key_target(target, cx);
+            cx.notify();
+        }
+    }
+
+    fn mark_starter_key_target(
+        &self,
+        element: Stateful<Div>,
+        target: StarterKeyTarget,
+        palette: &'static ThemePalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let handle = self.starter_focus.get(&target);
+        let focused = handle.is_some_and(|handle| handle.is_focused(window));
+        let element = element
+            .when_some(handle, |el, handle| {
+                el.track_focus(handle)
+                    .focus(|s| s.border_color(rgb(palette.ring)))
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.handle_starter_click(target, event, cx);
+            }));
+        if !focused || !self.state.should_show_starter_section() {
+            return element;
+        }
+        let scroll = self.starter_scroll.clone();
+        let reveal = Rc::clone(&self.starter_reveal);
+        element.relative().child(
+            gpui::canvas(
+                move |bounds, window, _| {
+                    let offset = scroll.offset();
+                    let delta = reveal.after_layout(bounds, scroll.bounds(), offset.y);
+                    if delta != px(0.) {
+                        scroll.set_offset(gpui::point(offset.x, offset.y + delta));
+                        window.on_next_frame(|window, _| window.refresh());
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Printable text (ASCII, Space, Korean IME) must flow solely through
         // `EntityInputHandler`; forwarding `key_char` here breaks Hangul composition.
         let ks = &event.keystroke;
         if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) {
+            return;
+        }
+        if !(ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform)
+            && self.handle_starter_key(
+                ks.key.as_str(),
+                ks.modifiers.shift,
+                event.is_held,
+                window,
+                cx,
+            )
+        {
+            cx.stop_propagation();
             return;
         }
         match ks.key.as_str() {
@@ -2054,8 +2428,9 @@ impl NewSessionModal {
         }
     }
 
-    fn on_paste(&mut self, _: &NewSessionPaste, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_paste(&mut self, _: &NewSessionPaste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.return_focus_to_composer(window);
             self.state.composer.replace_text_in_range(None, &text);
             self.state.on_composer_edited();
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -2072,6 +2447,7 @@ impl NewSessionModal {
     fn render_starter_section(
         &self,
         palette: &'static ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let show_expanded = self.state.should_show_starter_section();
@@ -2111,11 +2487,16 @@ impl NewSessionModal {
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg))
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.toggle_starter_hidden();
-                            cx.notify();
-                        }))
-                        .child(STARTER_SHOW_KO),
+                        .child(STARTER_SHOW_KO)
+                        .map(|el| {
+                            self.mark_starter_key_target(
+                                el,
+                                StarterKeyTarget::ToggleVisibility,
+                                palette,
+                                window,
+                                cx,
+                            )
+                        }),
                 )
                 .into_any_element();
         }
@@ -2170,11 +2551,16 @@ impl NewSessionModal {
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.toggle_starter_hidden();
-                                cx.notify();
-                            }))
-                            .child(STARTER_HIDE_KO),
+                            .child(STARTER_HIDE_KO)
+                            .map(|el| {
+                                self.mark_starter_key_target(
+                                    el,
+                                    StarterKeyTarget::ToggleVisibility,
+                                    palette,
+                                    window,
+                                    cx,
+                                )
+                            }),
                     ),
             );
 
@@ -2217,8 +2603,6 @@ impl NewSessionModal {
                 );
 
             if let Some(preview) = &self.state.starter_preview_issue {
-                let preview_for_draft = preview.clone();
-                let latest_session_id = preview.latest_session_id.clone();
                 let mut detail_card = div()
                     .id("new-session-starter-issue-detail")
                     .w_full()
@@ -2255,11 +2639,16 @@ impl NewSessionModal {
                                     .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg3))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.close_starter_issue_preview();
-                                        cx.notify();
-                                    }))
-                                    .child(STARTER_ISSUE_DETAIL_CLOSE_KO),
+                                    .child(STARTER_ISSUE_DETAIL_CLOSE_KO)
+                                    .map(|el| {
+                                        self.mark_starter_key_target(
+                                            el,
+                                            StarterKeyTarget::PreviewClose,
+                                            palette,
+                                            window,
+                                            cx,
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -2282,7 +2671,7 @@ impl NewSessionModal {
                     );
 
                 let mut actions_row = div().flex().flex_wrap().items_center().gap(px(space::S2U));
-                if let Some(sid) = latest_session_id {
+                if preview.latest_session_id.is_some() {
                     actions_row = actions_row.child(
                         div()
                             .id("starter-issue-open-session")
@@ -2297,10 +2686,16 @@ impl NewSessionModal {
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_linked_session(sid.clone(), cx);
-                            }))
-                            .child(STARTER_ISSUE_OPEN_SESSION_KO),
+                            .child(STARTER_ISSUE_OPEN_SESSION_KO)
+                            .map(|el| {
+                                self.mark_starter_key_target(
+                                    el,
+                                    StarterKeyTarget::PreviewOpenSession,
+                                    palette,
+                                    window,
+                                    cx,
+                                )
+                            }),
                     );
                 } else {
                     actions_row = actions_row.child(
@@ -2328,10 +2723,16 @@ impl NewSessionModal {
                             rgb(palette.fg4)
                         })
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.fill_issue_draft(preview_for_draft.clone(), cx);
-                        }))
-                        .child(STARTER_ISSUE_DRAFT_KO),
+                        .child(STARTER_ISSUE_DRAFT_KO)
+                        .map(|el| {
+                            self.mark_starter_key_target(
+                                el,
+                                StarterKeyTarget::PreviewDraft,
+                                palette,
+                                window,
+                                cx,
+                            )
+                        }),
                 );
                 detail_card = detail_card.child(actions_row);
                 issues_col = issues_col.child(detail_card);
@@ -2353,8 +2754,6 @@ impl NewSessionModal {
             }
 
             for item in issue_items {
-                let item_for_view = item.clone();
-                let item_for_draft = item.clone();
                 let is_selected_preview = self
                     .state
                     .starter_preview_issue
@@ -2444,16 +2843,19 @@ impl NewSessionModal {
                                                 .text_size(px(type_scale::XS2))
                                                 .text_color(rgb(palette.fg2))
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.request_issue_preview(
-                                                        item_for_view.clone(),
-                                                        cx,
-                                                    );
-                                                }))
                                                 .child(if is_loading_preview {
                                                     "확인 중…"
                                                 } else {
                                                     STARTER_ISSUE_VIEW_KO
+                                                })
+                                                .map(|el| {
+                                                    self.mark_starter_key_target(
+                                                        el,
+                                                        StarterKeyTarget::IssueView(item.number),
+                                                        palette,
+                                                        window,
+                                                        cx,
+                                                    )
                                                 }),
                                         )
                                         .child(
@@ -2477,13 +2879,16 @@ impl NewSessionModal {
                                                     rgb(palette.fg4)
                                                 })
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.fill_issue_draft(
-                                                        item_for_draft.clone(),
+                                                .child(STARTER_ISSUE_DRAFT_KO)
+                                                .map(|el| {
+                                                    self.mark_starter_key_target(
+                                                        el,
+                                                        StarterKeyTarget::IssueDraft(item.number),
+                                                        palette,
+                                                        window,
                                                         cx,
-                                                    );
-                                                }))
-                                                .child(STARTER_ISSUE_DRAFT_KO),
+                                                    )
+                                                }),
                                         ),
                                 ),
                         ),
@@ -2561,11 +2966,16 @@ impl NewSessionModal {
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg3))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.close_starter_guide();
-                                    cx.notify();
-                                }))
-                                .child(STARTER_GUIDE_CLOSE_KO),
+                                .child(STARTER_GUIDE_CLOSE_KO)
+                                .map(|el| {
+                                    self.mark_starter_key_target(
+                                        el,
+                                        StarterKeyTarget::GuideClose,
+                                        palette,
+                                        window,
+                                        cx,
+                                    )
+                                }),
                         ),
                 );
             for step in STARTER_GUIDE_STEPS_KO {
@@ -2596,10 +3006,6 @@ impl NewSessionModal {
                 rgba(palette.line)
             })
             .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.state.toggle_starter_guide();
-                cx.notify();
-            }))
             .flex()
             .flex_col()
             .gap(px(space::S1U))
@@ -2615,7 +3021,10 @@ impl NewSessionModal {
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child(STARTER_GUIDE_CARD_SUMMARY_KO),
-            );
+            )
+            .map(|el| {
+                self.mark_starter_key_target(el, StarterKeyTarget::Guide, palette, window, cx)
+            });
 
         let first_example_btn = div()
             .id("starter-example-run_project")
@@ -2628,9 +3037,6 @@ impl NewSessionModal {
             .border_1()
             .border_color(rgba(palette.line))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.fill_usage_example(first_example.id, cx);
-            }))
             .flex()
             .flex_col()
             .gap(px(space::S1U))
@@ -2650,7 +3056,16 @@ impl NewSessionModal {
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child(first_example.summary),
-            );
+            )
+            .map(|el| {
+                self.mark_starter_key_target(
+                    el,
+                    StarterKeyTarget::Example(first_example.id),
+                    palette,
+                    window,
+                    cx,
+                )
+            });
 
         let second_example_btn = div()
             .id("starter-example-plan_change")
@@ -2662,9 +3077,6 @@ impl NewSessionModal {
             .border_1()
             .border_color(rgba(palette.line))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.fill_usage_example(second_example.id, cx);
-            }))
             .flex()
             .flex_col()
             .gap(px(space::S1U))
@@ -2684,7 +3096,16 @@ impl NewSessionModal {
                     .text_size(px(type_scale::XS2))
                     .text_color(rgb(palette.fg3))
                     .child(second_example.summary),
-            );
+            )
+            .map(|el| {
+                self.mark_starter_key_target(
+                    el,
+                    StarterKeyTarget::Example(second_example.id),
+                    palette,
+                    window,
+                    cx,
+                )
+            });
 
         examples_col = examples_col
             .child(
@@ -2761,9 +3182,17 @@ impl EntityInputHandler for NewSessionModal {
         &mut self,
         range_utf16: Option<Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.starter_space_held
+            && range_utf16.is_none()
+            && text == " "
+            && !self.state.composer.is_composing()
+        {
+            return;
+        }
+        self.return_focus_to_composer(window);
         self.state.composer.replace_text_in_range(range_utf16, text);
         self.state.on_composer_edited();
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -2775,9 +3204,10 @@ impl EntityInputHandler for NewSessionModal {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         new_selected_range: Option<Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.return_focus_to_composer(window);
         self.state.composer.replace_and_mark_text_in_range(
             range_utf16,
             new_text,
@@ -2958,7 +3388,12 @@ impl gpui::Element for ModalPromptHook {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.modal.read(cx).focus_handle.clone();
+        let modal = self.modal.read(cx);
+        let focus_handle = modal
+            .focused_starter_target(window)
+            .and_then(|target| modal.starter_focus.get(&target))
+            .unwrap_or(&modal.focus_handle)
+            .clone();
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.modal.clone()),
@@ -2999,6 +3434,7 @@ fn map_newline_offset(raw: &str, raw_offset: usize) -> usize {
 
 impl Render for NewSessionModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_starter_focus(window, cx);
         let is_focused = self.focus_handle.is_focused(window);
         let submitting = self.state.submitting;
         let caret_visible = CursorBlink::sync(
@@ -3032,6 +3468,9 @@ impl Render for NewSessionModal {
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
+            .capture_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                this.release_starter_key(event.keystroke.key.as_str());
+            }))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
             .max_w(px(dim::legacy::D640))
@@ -3234,7 +3673,7 @@ impl Render for NewSessionModal {
                         )
                     }),
             )
-            .child(self.render_starter_section(palette, cx))
+            .child(self.render_starter_section(palette, window, cx))
             .when_some(self.state.selected_starter_issue.as_ref(), |card, issue_ref| {
                 card.child(
                     render_fixed_row_between()
@@ -3931,6 +4370,131 @@ mod tests {
             }
         );
         assert_eq!(state.composer.text(), "ㅎ");
+    }
+
+    #[test]
+    fn delayed_starter_list_preserves_edits_attachments_ime_and_key_target() {
+        let mut state = NewSessionState::default();
+        state.set_capabilities(Some(starter_enabled_caps()));
+        state.sync_options(
+            vec![ProjectOption {
+                id: "proj-a".to_string(),
+                name: "Alpha".to_string(),
+            }],
+            vec!["claude".to_string()],
+        );
+        let (project_id, seq) = state.begin_starter_issues_load().expect("load");
+        let focused = state.next_starter_key_target(None, true);
+        assert_eq!(focused, Some(StarterKeyTarget::Example("plan_change")));
+        let response = StarterIssuesListResponse {
+            status: StarterIssuesStatus::Ok,
+            repo: Some("acme/desk".to_string()),
+            synced_at: Some("2026-12-16T12:00:00Z".to_string()),
+            stale_after_sec: 900,
+            items: vec![sample_starter_issue(
+                42,
+                "acme/desk",
+                &"아주 긴 이슈 제목 ".repeat(20),
+            )],
+        };
+        assert!(state.apply_starter_issues_result(0, &project_id, seq, Ok(response.clone())));
+        assert_eq!(
+            state.next_starter_key_target(focused, true),
+            Some(StarterKeyTarget::Example("run_project"))
+        );
+
+        let (project_id, seq) = state.begin_starter_issues_load().expect("reload");
+        state.composer.replace_text_in_range(None, "쓰던 메모");
+        state
+            .composer
+            .replace_and_mark_text_in_range(None, "ㅎ", Some(1..1));
+        state.on_composer_edited();
+        state.attachments.push(MessageAttachment::File {
+            path: "/tmp/spec.md".to_string(),
+            name: Some("spec.md".to_string()),
+            media_type: Some("text/markdown".to_string()),
+            source: None,
+        });
+        assert!(state.apply_starter_issues_result(0, &project_id, seq, Ok(response)));
+
+        assert_eq!(state.composer.text(), "쓰던 메모ㅎ");
+        assert!(state.composer.is_composing());
+        assert_eq!(state.attachments.len(), 1);
+        assert_eq!(state.starter_issue_items().len(), 1);
+        assert!(state.selected_starter_issue.is_none());
+        assert!(state.pending_starter_send.is_none());
+        assert!(!state.submitting);
+    }
+
+    #[test]
+    fn starter_key_targets_follow_visual_order_and_return_to_composer() {
+        let mut state = NewSessionState {
+            starter_load_state: StarterIssuesLoadState::Loaded(StarterIssuesListResponse {
+                status: StarterIssuesStatus::Ok,
+                repo: Some("acme/desk".to_string()),
+                synced_at: None,
+                stale_after_sec: 900,
+                items: vec![sample_starter_issue(42, "acme/desk", "Login crash")],
+            }),
+            ..Default::default()
+        };
+        let expected = [
+            StarterKeyTarget::ToggleVisibility,
+            StarterKeyTarget::IssueView(42),
+            StarterKeyTarget::IssueDraft(42),
+            StarterKeyTarget::Guide,
+            StarterKeyTarget::Example("run_project"),
+            StarterKeyTarget::Example("plan_change"),
+        ];
+        let mut focused = None;
+        for target in expected {
+            focused = state.next_starter_key_target(focused, false);
+            assert_eq!(focused, Some(target));
+        }
+        focused = state.next_starter_key_target(focused, false);
+        assert_eq!(focused, None);
+        for target in expected.into_iter().rev() {
+            focused = state.next_starter_key_target(focused, true);
+            assert_eq!(focused, Some(target));
+        }
+        assert_eq!(state.next_starter_key_target(focused, true), None);
+
+        state.composer.replace_text_in_range(None, "초안");
+        assert_eq!(
+            state.starter_key_targets(),
+            [StarterKeyTarget::ToggleVisibility]
+        );
+        state.close_modal();
+        assert!(state.starter_key_targets().is_empty());
+    }
+
+    #[test]
+    fn starter_reveal_follows_layout_changes_but_not_manual_scrolling() {
+        let rect = |top: f32, height: f32| {
+            Bounds::new(gpui::point(px(0.), px(top)), size(px(100.), px(height)))
+        };
+        let reveal = StarterReveal::default();
+        let layout = |top: f32, view_height: f32, offset: f32| {
+            let item = rect(top, 60.);
+            let delta = reveal.after_layout(item, rect(100., view_height), px(offset));
+            (f32::from(delta), reveal.visible.get())
+        };
+        reveal.request();
+        assert_eq!(layout(120., 200., 0.), (0., true));
+
+        assert_eq!(layout(320., 200., 0.), (-80., false));
+        assert_eq!(layout(240., 200., -80.), (0., true));
+
+        assert_eq!(layout(320., 200., 0.), (0., false));
+        reveal.request();
+        assert_eq!(layout(320., 200., 0.), (-80., false));
+        assert_eq!(layout(240., 200., -80.), (0., true));
+
+        assert_eq!(layout(240., 120., -80.), (-80., false));
+        assert_eq!(layout(160., 120., -160.), (0., true));
+
+        let oversized = starter_reveal_delta(rect(110., 60.), rect(100., 40.));
+        assert_eq!(oversized, px(-10.));
     }
 
     #[test]

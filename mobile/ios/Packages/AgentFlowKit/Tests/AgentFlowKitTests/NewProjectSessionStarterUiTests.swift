@@ -259,6 +259,94 @@ final class NewProjectSessionStarterUiTests: XCTestCase {
     }
 
     @MainActor
+    func testDelayedIssueListKeepsEditsAndAttachmentsMadeWhileLoadingWithoutSending() async throws {
+        let client = FakeNewProjectSessionClient()
+        let issues = [42, 43].map { number in
+            StarterIssueItem(
+                repo: "org/a",
+                number: number,
+                title: String(repeating: "아주 긴 이슈 제목 ", count: 20),
+                state: "open",
+                reasonKind: .needsConfirmation,
+                lastActivityAt: "2026-12-15T01:00:00Z",
+                latestSessionId: nil,
+                latestSessionTitle: nil,
+                linkedSessionCount: 1,
+                linkSource: .session
+            )
+        }
+        await client.setList(
+            StarterIssuesListResult(status: .ok, repo: "org/a", syncedAt: "2026-12-15T01:00:00Z", staleAfterSec: 900, items: issues),
+            for: "proj-a"
+        )
+        await client.setDelay(120_000_000, for: "proj-a")
+        let attachment = ChatAttachmentDraft(
+            name: "note.txt",
+            mimeType: "text/plain",
+            dataBase64: Data("첨부".utf8).base64EncodedString(),
+            sizeBytes: 6
+        )
+
+        let vm = NewProjectSessionViewModel()
+        vm.activateProject(projectId: "proj-a", hostId: "host-1", isLocked: false, client: client)
+        vm.draftText = "불러오는 동안 쓴 메모"
+        vm.attachments = [attachment]
+        guard case .loading = vm.cardState.loadState else {
+            return XCTFail("expected loading state while editing")
+        }
+
+        for _ in 0..<100 {
+            if case .loaded = vm.cardState.loadState { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        guard case .loaded(let result) = vm.cardState.loadState else {
+            return XCTFail("expected loaded state")
+        }
+
+        XCTAssertEqual(result.items.map(\.number), [42, 43])
+        XCTAssertEqual(vm.draftText, "불러오는 동안 쓴 메모")
+        XCTAssertEqual(vm.attachments.map(\.name), ["note.txt"])
+        XCTAssertNil(vm.cardState.selectedIssueRef)
+        XCTAssertEqual(vm.cursorEndToken, 0)
+
+        XCTAssertFalse(vm.selectIssueForDraft(result.items[0], projectId: "proj-a", hostId: "host-1"))
+        XCTAssertEqual(vm.draftText, "불러오는 동안 쓴 메모")
+        vm.draftText = ""
+        XCTAssertFalse(vm.selectIssueForDraft(result.items[0], projectId: "proj-a", hostId: "host-1"))
+        XCTAssertEqual(vm.draftText, "")
+        XCTAssertEqual(vm.attachments.map(\.name), ["note.txt"])
+        let creates = await client.createCalls.count
+        let revalidations = await client.revalidateCalls.count
+        XCTAssertEqual(creates, 0)
+        XCTAssertEqual(revalidations, 0)
+    }
+
+    func testIssueActionAccessibilityLabelsIdentifyTheirIssueAndKeepVisibleText() {
+        let items = [42, 43].map { number in
+            StarterIssueItem(
+                repo: "org/a",
+                number: number,
+                title: "같은 제목",
+                state: "open",
+                reasonKind: .linkedOpen,
+                lastActivityAt: "2026-12-15T01:00:00Z",
+                latestSessionId: nil,
+                latestSessionTitle: nil,
+                linkedSessionCount: 1,
+                linkSource: .session
+            )
+        }
+        XCTAssertEqual(
+            items.map(NewProjectSessionCopy.issueFillAccessibilityLabel),
+            ["#42 질문 초안 채우기", "#43 질문 초안 채우기"]
+        )
+        XCTAssertEqual(
+            items.map(NewProjectSessionCopy.issueDetailAccessibilityLabel),
+            ["#42 상세 보기", "#43 상세 보기"]
+        )
+    }
+
+    @MainActor
     func testClosedIssueAndReadonlyPermissionBlockSendWhilePreservingDraft() async {
         let client = FakeNewProjectSessionClient()
         let vm = NewProjectSessionViewModel()

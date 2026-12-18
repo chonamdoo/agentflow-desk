@@ -91,6 +91,8 @@ pub mod search_reports_layout;
 pub mod settings_pane_layout;
 #[path = "../setup_onboarding_layout.rs"]
 pub mod setup_onboarding_layout;
+#[path = "../starter_focus_layout.rs"]
+pub mod starter_focus_layout;
 #[cfg(unix)]
 #[path = "../starter_issues_real_server_journey.rs"]
 pub mod starter_issues_real_server_journey;

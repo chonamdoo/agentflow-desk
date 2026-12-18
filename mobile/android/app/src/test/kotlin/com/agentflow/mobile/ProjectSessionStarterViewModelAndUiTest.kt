@@ -3,15 +3,25 @@ package com.agentflow.mobile
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasTestTag
@@ -21,9 +31,14 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatRole
@@ -1035,6 +1050,157 @@ class ProjectSessionStarterViewModelAndUiTest {
         assertEquals(listOf(issue), vm.state.value.starter.items)
 
         vm.closeSession("sess-1")
+    }
+
+    @Test
+    fun delayedStarterIssuesResponseKeepsEditsAndAttachmentsMadeWhileLoading() = runTest(testDispatcher) {
+        val issue = sampleIssue(number = 42L)
+        val responses = listOf(
+            StarterIssuesListResult(status = StarterIssuesStatus.OK, repo = "org/repo", items = listOf(issue)),
+            StarterIssuesListResult(status = StarterIssuesStatus.SYNC_FAILED, items = emptyList()),
+        )
+        for (response in responses) {
+            val gate = CompletableDeferred<StarterIssuesListResult>()
+            val sessionRepo = FakeSessionRepo()
+            val starterRepo = FakeStarterIssuesRepo(onList = { _, _ -> gate.await() })
+            val vm = ProjectSessionViewModel(
+                repository = sessionRepo,
+                hostRepository = FakeHostRepo(testHost()),
+                sessionExpiry = SessionExpiry(),
+                starterIssuesRepository = starterRepo,
+                idlePollIntervalMs = 60_000L,
+            )
+            vm.openSession("sess-1", projectName = "AgentFlow")
+            runCurrent()
+            assertTrue(vm.state.value.starter.isLoading)
+
+            vm.editInput("불러오는 동안 쓴 메모")
+            vm.addAttachment(sampleAttachment())
+            vm.setImeComposing(true)
+            gate.complete(response)
+            runCurrent()
+
+            val loaded = vm.state.value
+            assertFalse(loaded.starter.isLoading)
+            assertEquals(response.status, loaded.starter.status)
+            assertEquals("불러오는 동안 쓴 메모", loaded.inputText)
+            assertEquals(listOf("att-1"), loaded.attachments.map { it.id })
+            assertTrue(loaded.starter.isImeComposing)
+            assertNull(loaded.starter.selectedIssueRef)
+            assertEquals(0, loaded.starter.cursorToEndRevision)
+            assertTrue(sessionRepo.sentMessages.isEmpty())
+            assertTrue(starterRepo.revalidationCalls.isEmpty())
+
+            vm.closeSession("sess-1")
+        }
+    }
+
+    @Test
+    fun doubledFontAndLongTitleKeepIssueActionsReadableNamedAndKeyboardOperable() {
+        val longTitle = "아주 긴 이슈 제목을 큰 글자로 읽어도 동작과 번호가 사라지지 않아야 합니다 ".repeat(3).trim()
+        val issue = sampleIssue(number = 42L, title = longTitle)
+        val other = sampleIssue(number = 43L, title = longTitle)
+        var sentCount = 0
+        val filled = mutableListOf<Long>()
+        lateinit var inputModes: InputModeManager
+        var uiState by mutableStateOf(
+            ProjectSessionUiState(
+                sessionId = "sess-large",
+                projectName = "AgentFlow",
+                session = ProjectSessionSummary(
+                    sessionId = "sess-large",
+                    projectId = "proj-1",
+                    title = "새 프로젝트 대화",
+                    status = "idle",
+                ),
+                starter = ProjectSessionStarterUiState(
+                    isLoadedOnce = true,
+                    loadedProjectId = "proj-1",
+                    status = StarterIssuesStatus.OK,
+                    repo = "org/repo",
+                    items = persistentListOf(issue, other),
+                ),
+            ),
+        )
+
+        composeRule.setContent {
+            inputModes = LocalInputModeManager.current
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale = 2f)) {
+                AgentFlowTheme(darkTheme = false) {
+                    Box(Modifier.width(360.dp).height(800.dp)) {
+                        ProjectSessionScreen(
+                            state = uiState,
+                            scope = MobileScope.MOBILE_STANDARD.wire,
+                            estopActive = false,
+                            hostMode = HostMode.NORMAL,
+                            onEditInput = {},
+                            onSendMessage = { sentCount += 1 },
+                            onLoadModels = { Result.success(emptyList()) },
+                            onSelectModel = {},
+                            onRetry = {},
+                            onBack = {},
+                            starterActions = ProjectSessionStarterActions(
+                                onSelectIssueForDraft = { filled += it.number },
+                                onOpenIssueDetail = { target ->
+                                    uiState = uiState.copy(starter = uiState.starter.copy(detailIssue = target))
+                                },
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+
+        scrollToStarterSection()
+        for (number in listOf(42L, 43L)) {
+            val titleLayouts = mutableListOf<TextLayoutResult>()
+            composeRule.onNodeWithTag("starter_issue_title_$number", useUnmergedTree = true)
+                .performScrollTo()
+                .assertIsDisplayed()
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(titleLayouts) }
+            val titleLayout = titleLayouts.single()
+            assertEquals(longTitle, titleLayout.layoutInput.text.text)
+            assertTrue(titleLayout.lineCount > 2)
+            assertFalse("issue $number title is truncated", titleLayout.hasVisualOverflow)
+            for ((tag, label) in listOf(
+                "starter_issue_view_$number" to ProjectSessionStarterCopy.ISSUE_VIEW_LABEL,
+                "starter_issue_draft_$number" to ProjectSessionStarterCopy.ISSUE_DRAFT_LABEL,
+            )) {
+                composeRule.onNodeWithTag(tag)
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                    .assertContentDescriptionEquals("#$number $label")
+                val bounds = composeRule.onNodeWithTag(tag).getUnclippedBoundsInRoot()
+                assertTrue((bounds.bottom - bounds.top).value >= 48f)
+                assertTrue(bounds.left.value >= 0f && bounds.right.value <= 360.5f)
+                val layouts = mutableListOf<TextLayoutResult>()
+                composeRule.onNode(hasText(label) and hasAnyAncestor(hasTestTag(tag)), useUnmergedTree = true)
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                assertFalse("$tag label is truncated", layouts.single().isLineEllipsized(0))
+            }
+        }
+
+        composeRule.runOnIdle { inputModes.requestInputMode(InputMode.Keyboard) }
+        composeRule.onNodeWithTag("starter_issue_draft_42")
+            .performScrollTo()
+            .performSemanticsAction(SemanticsActions.RequestFocus)
+            .assertIsFocused()
+            .performKeyInput { pressKey(Key.Enter) }
+        composeRule.waitForIdle()
+        assertEquals(listOf(42L), filled)
+
+        composeRule.onNodeWithTag("starter_issue_view_42")
+            .performScrollTo()
+            .performSemanticsAction(SemanticsActions.RequestFocus)
+            .assertIsFocused()
+            .performKeyInput { pressKey(Key.Enter) }
+        composeRule.waitForIdle()
+        val inSheet = hasAnyAncestor(hasTestTag("starter_issue_detail_sheet"))
+        composeRule.onNode(hasText("#42") and inSheet).assertIsDisplayed()
+        composeRule.onNode(hasText(longTitle) and inSheet).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("starter_detail_fill_draft").performScrollTo().assertIsDisplayed()
+        assertEquals(0, sentCount)
     }
 
     @Test
