@@ -487,6 +487,43 @@ test("declared arms must be valid and distinct, and undeclared arms still compar
   assert.deepEqual(compareQa([pair()], null), compareQa([pair()]));
 });
 
+test("a comparison refuses an explicitly undefined version, while a rollup treats it as undeclared", () => {
+  const arm = (version, policy) => ({ version, policy });
+  for (const arms of [{ baseline: arm(undefined) }, { candidate: arm(undefined) },
+    { baseline: arm(undefined), candidate: arm(undefined) }, { baseline: arm(undefined), candidate: arm("1.1.0") },
+    { baseline: arm("1.0.0"), candidate: arm(undefined) },
+    { baseline: arm(undefined, "none"), candidate: arm(undefined, "none") },
+    { baseline: arm(undefined, "none"), candidate: arm(undefined, "scope-a") }]) {
+    for (const pairs of [[], [pair()]]) {
+      assert.throws(() => compareQa(pairs, arms), { message: "unverified_version:undefined" });
+    }
+  }
+  for (const version of [null, "", "9.9.9", 1]) {
+    for (const side of ["baseline", "candidate"]) {
+      for (const evaluate of [compareQa, rollupQa]) {
+        assert.throws(() => evaluate([], { [side]: arm(version) }), { message: `unverified_version:${version}` });
+      }
+    }
+  }
+  const defaults = { baseline: { version: "1.0.0" }, candidate: { version: "1.1.0" } };
+  for (const arms of [undefined, {}, { baseline: {}, candidate: {} }, { baseline: undefined, candidate: undefined }]) {
+    const r = compareQa([pair()], arms);
+    assert.deepEqual([r.compared, r.arms], [1, defaults]);
+  }
+  for (const side of ["baseline", "candidate"]) {
+    const other = side === "baseline" ? "candidate" : "baseline";
+    assert.throws(() => compareQa([], { [side]: defaults[other] }), /identical_arms/);
+  }
+  const crossed = { baseline: run("A", "1.1.0"), candidate: run("B", "1.0.0") };
+  assert.equal(compareQa([crossed], defaults).compared, 0);
+  const unversioned = { baseline: arm(undefined, "none"), candidate: arm(undefined, "scope-a") };
+  assert.deepEqual(rollupQa(samples(), unversioned), rollupQa(samples(), policies));
+  const undeclared = { baseline: arm(undefined), candidate: arm(undefined) };
+  assert.deepEqual(rollupQa(samples(), undeclared), rollupQa(samples()));
+  assert.throws(() => rollupQa([], { baseline: arm(undefined, "none"), candidate: arm(undefined, "none") }),
+    /identical_arms/);
+});
+
 test("small or entirely unknown samples stay without a saving", () => {
   assert.equal(rollupQa(samples(29), policies)[0].metrics.endToEndMs.withheld, "few_pairs");
   const pairs = samples(1);

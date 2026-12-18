@@ -263,6 +263,92 @@ test('a folder whose Git metadata points at another worktree is rejected',async 
   assert.deepEqual([calls,readdirSync(evidence)],[{},[]])
 })
 
+const nest=({cwd})=>{
+  writeFileSync(join(cwd,'.git/info/exclude'),'nested/\n')
+  return join(cwd,'nested')
+}
+const misleading={
+  'its own repository':({cwd,nested,git})=>{
+    git('clone','-q',cwd,nested)
+    writeFileSync(join(nested,'.git/info/exclude'),'nested/\n')
+    git('-C',nested,'config','core.worktree',cwd)
+  },
+  'a linked worktree':({cwd,nested,head,git})=>{
+    git('worktree','add','-q','--detach',nested,head)
+    git('config','extensions.worktreeConfig','true')
+    git('-C',nested,'config','--worktree','core.worktree',cwd)
+  },
+  'a Git file shared with the outer checkout':({cwd,nested,git})=>{
+    cpSync(join(cwd,'app'),join(nested,'app'),{recursive:true})
+    writeFileSync(join(nested,'.git'),`gitdir: ${join(cwd,'.git')}\n`)
+    git('config','core.worktree',cwd)
+  },
+  'a bare Git directory':({cwd,nested,git})=>{
+    git('clone','-q','--bare',cwd,nested)
+    writeFileSync(join(nested,'info/exclude'),'nested/\n')
+    git('-C',nested,'config','core.bare','false')
+    git('-C',nested,'config','core.worktree',cwd)
+    git('-C',nested,'read-tree','HEAD')
+  }
+}
+for (const [name,prepare] of Object.entries(misleading)) test(`a nested folder with ${name} cannot borrow the outer checkout`,async t=>{
+  const fixture=setup(t), {cwd,evidence,base,head,git,calls,run}=fixture
+  const nested=nest(fixture), record=select({base,head},cwd)
+  prepare({...fixture,nested})
+  mkdirSync(dirname(join(nested,product)),{recursive:true})
+  writeFileSync(join(nested,product),source('false'))
+  for (const path of [nested,dirname(join(nested,product))]) {
+    assert.deepEqual([git('-C',path,'rev-parse','--show-toplevel'),git('-C',path,'rev-parse','HEAD'),git('-C',path,'status','--porcelain')],
+      [cwd,head,''])
+    await assert.rejects(run(record,{cwd:path}),/wrong_worktree/)
+  }
+  assert.deepEqual([calls,readdirSync(evidence)],[{},[]])
+})
+
+test('subfolders, nested worktrees, clones and separate Git directories are judged by their own files',async t=>{
+  const fixture=setup(t), {home,cwd,base,head,git,run}=fixture
+  const nested=nest(fixture), record=select({base,head},cwd), folder=dirname(product)
+  const inherited={GIT_DIR:join(cwd,'.git'),GIT_WORK_TREE:cwd,GIT_INDEX_FILE:join(cwd,'.git/index')}
+  t.after(()=>{ for (const key of Object.keys(inherited)) delete process.env[key] })
+  assert.equal((await run(record,{cwd:join(cwd,folder)})).verdict,'green')
+  git('worktree','add','-q','--detach',join(nested,'linked'),head)
+  git('clone','-q',cwd,join(nested,'clone'))
+  git('clone','-q','--separate-git-dir',join(home,'separate'),cwd,join(nested,'separate'))
+  for (const name of ['linked','clone','separate']) {
+    const root=join(nested,name)
+    for (const path of [root,join(root,folder)]) assert.equal((await run(record,{cwd:path})).verdict,'green',path)
+    writeFileSync(join(root,product),source('false'))
+    Object.assign(process.env,inherited)
+    for (const path of [root,join(root,folder)]) {
+      const report=await run(record,{cwd:path})
+      assert.deepEqual([report.verdict,report.reasons[0],ran(report)],['blocked','dirty_checkout',0],path)
+    }
+    for (const key of Object.keys(inherited)) delete process.env[key]
+  }
+})
+
+const diverted={
+  'the worktree setting':({cwd,other,git})=>{
+    git('config','core.worktree',other)
+    writeFileSync(join(cwd,product),source('false'))
+  },
+  'the Git directory':({cwd,other})=>{
+    rmSync(join(cwd,'.git'),{recursive:true})
+    writeFileSync(join(cwd,'.git'),`gitdir: ${join(other,'.git')}\n`)
+  }
+}
+for (const [name,divert] of Object.entries(diverted)) test(`a run that redirects ${name} cannot pass`,async t=>{
+  const fixture=setup(t), {home,cwd,base,head,git,handlers,run}=fixture
+  const other=join(home,'other')
+  git('clone','-q',cwd,other)
+  const report=await run(select({base,head},cwd),{handlers:probe(handlers,'model',{run:model=>{
+    divert({...fixture,other})
+    return explore(model)
+  }})})
+  assert.equal(git('status','--porcelain'),'')
+  assert.deepEqual([report.verdict,report.reasons,report.counts.passed],['blocked',['checkout_changed'],5])
+})
+
 test('saved results keep structured observations and shorten only error text',async t=>{
   const {cwd,evidence,base,head,handlers,run}=setup(t)
   const long='x'.repeat(5000), note={text:long,writes:1}

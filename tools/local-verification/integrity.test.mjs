@@ -242,6 +242,39 @@ test('installed shadow QA runs only from signed files and never decides a requir
   }
 })
 
+test('shadow output limits count received and printed UTF-8 bytes',t=>{
+  const {verify,line,stub,ready}=fixture(t)
+  const limit=16*1024, prefix='Shadow QA, not a required check: '
+  const printed=value=>'process.stdout.write(JSON.stringify('+value+')+"\\n")'
+  const observe=body=>{
+    stub(body)
+    const result=verify()
+    assert.deepEqual([result.status,JSON.parse(result.stdout)],[0,ready],result.stderr)
+    return line(result)
+  }
+  const full='가'.repeat((limit-10)/3)+'x'
+  assert.equal(Buffer.byteLength(JSON.stringify({a:full})+'\n'),limit)
+  for (const a of [full,'🙂한é'.repeat(1500)])
+    assert.deepEqual(observe(printed(JSON.stringify({a}))),[prefix+JSON.stringify({a})])
+  const split=JSON.stringify({a:'한🙂'})
+  assert.deepEqual(observe('const bytes=Buffer.from('+JSON.stringify(split+'\n')+')\nfor (const byte of bytes) {\n'
+    +'process.stdout.write(Buffer.from([byte]))\nawait new Promise(done=>setTimeout(done,5))\n}'),[prefix+split])
+  assert.deepEqual(observe('process.stderr.write("가".repeat(20000))\n'+printed('{a:1}')),[prefix+'{"a":1}'])
+
+  const refused=[
+    [printed(JSON.stringify({a:full+'x'})),'invalid_shadow_summary'],
+    [printed('{a:"한".repeat(6000)}'),'invalid_shadow_summary'],
+    [printed('{a:"🙂".repeat(5000)}'),'invalid_shadow_summary'],
+    ['console.log(\'{"a":[\'+Array(2000).fill("1e20").join()+"]}")','invalid_shadow_summary'],
+    ['process.stdout.write(Buffer.concat([Buffer.from(\'{"a":"\'),Buffer.alloc(9,255),Buffer.from(\'"}\\n\')]))','invalid_shadow_summary'],
+    ['process.stderr.write("a".repeat(20000)+"\\n");process.exitCode=1','shadow_qa_failed'],
+    ['process.stderr.write("한".repeat(6000)+"\\nbad_target\\n");process.exitCode=1','shadow_qa_failed'],
+    ['process.stderr.write("bad_target\\n");process.exitCode=1','bad_target']
+  ]
+  assert.deepEqual(refused.map(([body])=>observe(body).map(text=>text.slice(0,80))),
+    refused.map(([,reason])=>['Shadow QA unavailable: '+reason]))
+})
+
 test('a stalled shadow worker is stopped with its children after the required result is settled',async t=>{
   const {home,env,cwd,base,head,store,stub,line,ready}=fixture(t)
   const marker=join(home,'stalled')
@@ -310,11 +343,22 @@ test('an update missing shadow files installs the rest, and a failed update keep
     usable(false)
     copyFileSync(fileURLToPath(new URL(name,import.meta.url)),join(source,name))
   }
-  rmSync(join(store,'qa-scope.mjs'))
-  mkdirSync(join(store,'qa-scope.mjs'))
-  assert.deepEqual([update(entry).status,update(entry).stderr],[0,notice])
-  usable(false)
-  rmSync(join(store,'qa-scope.mjs'),{recursive:true})
+  for (const name of names) appendFileSync(join(source,name),'\n')
+  for (const [name,other] of [names,names.toReversed()]) for (const prior of [true,false]) {
+    install()
+    rmSync(join(store,name))
+    mkdirSync(join(store,name))
+    if (!prior) rmSync(join(store,other))
+    const kept=prior && readFileSync(join(store,other),'utf8')
+    for (let attempt=0; attempt<2; attempt++) {
+      const result=update(entry)
+      assert.deepEqual([result.status,result.stderr],[0,notice])
+      assert.deepEqual([payload().shadow,existsSync(join(store,other)) && readFileSync(join(store,other),'utf8')],[{},kept],name)
+      assert.equal(payload().files['verify.mjs'],digest(readFileSync(join(store,'verify.mjs'))))
+    }
+    usable(false)
+    rmSync(join(store,name),{recursive:true})
+  }
   install()
   assert.deepEqual(payload().shadow,digests())
   usable(true)

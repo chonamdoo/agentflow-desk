@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, join, sep } from 'node:path'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join, sep } from 'node:path'
 import { replayQa } from '../skill-eval-loop/qa-behavior-replay.mjs'
 import { fileStore, observePair, shrinkFailure, signature, verifyModel, verifyMutation } from './qa-probes.mjs'
 import { replay, select } from './qa-shadow.mjs'
@@ -25,6 +25,14 @@ const git = (cwd, args, settings={}) => execFileSync('git',['--no-replace-object
   encoding:'utf8',timeout:90000,maxBuffer:64*1024*1024,stdio:['ignore','pipe','pipe'],
   env:{...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
     GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_NO_LAZY_FETCH:'1',LC_ALL:'C',...settings}}).trim()
+
+function checkoutOf(cwd) {
+  const from = realpathSync(cwd), root = realpathSync(git(from,['rev-parse','--show-toplevel']))
+  const store = path => realpathSync(git(path,['rev-parse','--absolute-git-dir']))
+  let nearest = from
+  while (!existsSync(join(nearest,'.git')) && nearest!==dirname(nearest)) nearest = dirname(nearest)
+  return nearest===root && store(from)===store(root) ? {root,store:store(root)} : null
+}
 
 function checkoutProblem(cwd, {base,head}, scratch) {
   const dirty = settings => git(cwd,['status','--porcelain','--untracked-files=normal','--ignore-submodules=none'],settings)!==''
@@ -157,8 +165,9 @@ function judge(plan, ids, outcomes, session) {
 
 export async function runQa({record:shadow,cwd,handlers,evidence,session=null}) {
   const plan = structuredClone(shadow), delivery = structuredClone(session)
-  const root = realpathSync(git(cwd,['rev-parse','--show-toplevel'])), folder = realpathSync(evidence)
-  check(inside(realpathSync(cwd),root),'wrong_worktree')
+  const checkout = checkoutOf(cwd), folder = realpathSync(evidence)
+  check(checkout,'wrong_worktree')
+  const {root,store} = checkout
   check(!inside(folder,root),'evidence_inside_checkout')
   const verified = replay(plan,root)
   const {base,head,phase,explicitQa,existing,inputs,environment,policy,selection} = plan
@@ -175,7 +184,8 @@ export async function runQa({record:shadow,cwd,handlers,evidence,session=null}) 
       outcomes.push({id,verdict:'blocked',reason:'not_executed_here',executed:0,artifact:null})
   }
   if (runnable) {
-    if (checkoutProblem(root,plan,folder)) holds.push('checkout_changed')
+    const after = checkoutOf(cwd)
+    if (after?.root!==root || after.store!==store || checkoutProblem(root,plan,folder)) holds.push('checkout_changed')
     if (selection.blocked) holds.push('selection_blocked')
     if (phase==='fast') holds.push(...select({base,head,required:existing,explicitQa},root).selection.extra
       .filter(id => !ids.includes(id)).map(id => 'deferred_to_final:'+id))

@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer'
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createPublicKey, createHash, generateKeyPairSync, randomUUID, sign, verify } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
@@ -130,9 +131,17 @@ function install(project, binary) {
     const shadow = optional(() => Object.fromEntries(shadowed.map(name => stageFile(join(binDir,name),name)))) ?? {}
     save(join(stage,'config.json'),{repo,branch,project,common})
     save(join(trust,'policy.json'),{repo,branch,key})
-    save(join(trust,'integrity.json'),seal({project,files,shadow},readFileSync(keyPath)))
     for (const name of [...pinned,'config.json']) swap(join(stage,name),join(store,name))
-    optional(() => { for (const name of Object.keys(shadow)) swap(join(stage,name),join(store,name)) })
+    const kept = undo.length
+    const placed = optional(() => {
+      try { for (const name of Object.keys(shadow)) swap(join(stage,name),join(store,name)) }
+      catch(error) {
+        for (const restore of undo.splice(0,undo.length-kept)) restore()
+        throw error
+      }
+      return shadow
+    }) ?? {}
+    save(join(trust,'integrity.json'),seal({project,files,shadow:placed},readFileSync(keyPath)))
     if (existsSync(dir)) swap(join(trust,'integrity.json'),join(dir,'integrity.json'))
     else swap(trust,dir)
     git('config','--local','alias.af-verify',alias)
@@ -297,17 +306,27 @@ function release(held) {
   }
 }
 
+function bounded(stream, exceeded = () => {}) {
+  const chunks = []
+  let size = 0
+  stream.on('data',data => {
+    size += data.length
+    if (size<=advice.bytes) chunks.push(data)
+    else exceeded()
+  })
+  return () => size<=advice.bytes ? Buffer.concat(chunks) : null
+}
+
 function advise(folder, request, signal) {
   const {PATH,HOME} = process.env
   const child = spawn(process.execPath,['--max-old-space-size='+advice.heapMb,join(binDir,'qa-shadow.mjs'),'record',folder],
     {env:{PATH,HOME},detached:true,stdio:'pipe'})
   return new Promise((resolve,reject) => {
-    const text = {stdout:'',stderr:''}
     const settle = reason => {
       clearTimeout(timer)
       signal.removeEventListener('abort',skip)
       if (reason) reject(new Error(reason))
-      else resolve(text.stdout)
+      else resolve(output())
     }
     const stop = reason => {
       try { process.kill(-child.pid,'SIGKILL') } catch {}
@@ -320,12 +339,8 @@ function advise(folder, request, signal) {
     signal.addEventListener('abort',skip)
     child.on('error',() => settle('shadow_qa_failed'))
     child.on('close',(code,killed) => settle(code===0 ? null : killed ? 'shadow_worker_stopped' :
-      text.stderr.match(/^([a-z_]+)\n$/)?.[1] ?? 'shadow_qa_failed'))
-    child.stdout.setEncoding('utf8').on('data',data => {
-      text.stdout += data
-      if (text.stdout.length>advice.bytes) stop('invalid_shadow_summary')
-    })
-    child.stderr.on('data',data => { if (text.stderr.length<advice.bytes) text.stderr += data })
+      String(problem() ?? '').match(/^([a-z_]+)\n$/)?.[1] ?? 'shadow_qa_failed'))
+    const output = bounded(child.stdout,() => stop('invalid_shadow_summary')), problem = bounded(child.stderr)
     child.stdin.on('error',() => {})
     child.stdin.end(JSON.stringify(request))
   })
@@ -342,8 +357,10 @@ async function observe(pins, number, plan, run_ms) {
     privateDir(folder)
     const output = await advise(folder,{base:plan.base_sha,head:plan.head_sha,timing:{wait_ms:null,run_ms},
       plan:{pr:number,round:plan.round,manifest_sha256:plan.manifest_sha256,reviewable:plan.paths.length}},cancel.signal)
-    check(/^\{.*\}\n$/.test(output),'invalid_shadow_summary')
-    phase('Shadow QA, not a required check: '+JSON.stringify(JSON.parse(output)))
+    check(isUtf8(output) && /^\{.*\}\n$/.test(output),'invalid_shadow_summary')
+    const shown = JSON.stringify(JSON.parse(output))
+    check(Buffer.byteLength(shown)<=advice.bytes,'invalid_shadow_summary')
+    phase('Shadow QA, not a required check: '+shown)
   } catch(error) {
     const reason = error?.message ?? ''
     phase('Shadow QA unavailable: '+(/^[a-z_]+$/.test(reason) ? reason : 'shadow_qa_failed'))

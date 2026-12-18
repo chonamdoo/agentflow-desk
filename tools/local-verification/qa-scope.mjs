@@ -66,13 +66,17 @@ function callee(text, end) {
   return ''
 }
 
+const tagged = /^<(?:\/|\/?[A-Za-z](?:[^&|;()?,=]|=\s*["'{])*)?$/
+
 function closesTag(text, at) {
+  const outer = []
   let depth = 0
   for (let i=at-1;i>=Math.max(0,at-2000);i--) {
     if (text[i]==='}') depth++
     else if (text[i]==='{' && depth--===0) return false
     else if (!depth && text[i]==='>') return false
-    else if (!depth && text[i]==='<') return i===at-1 || /[/A-Za-z]/.test(text[i+1])
+    if (!depth) outer.push(text[i])
+    if (!depth && text[i]==='<') return tagged.test(outer.reverse().join('').replace(/"[^"]*"|'[^']*'/g,'""'))
   }
   return false
 }
@@ -229,8 +233,8 @@ const spelled = name => name.replace(/([a-z0-9])([A-Z])/g,'$1 $2').replace(/[_$]
 
 const tokens = path => new RegExp([
   /\/\*.*?(?:\*\/|$)/, /(?<!\S)\/\/.*/, /^\s*\*(?:\s.*|\/|$)/, ...(/\.(?:py|sh|ya?ml)$/i.test(path) ? [/(?<!\S)#.*/] : []),
-  /"(?:[^"\\]|\\.)*"/, /\x60[^\x60]*\x60/, /\.rs$/i.test(path) ? /'(?:[^'\\]|\\.)'/ : /'(?:[^'\\]|\\.)*'/,
-  ...(/\.ya?ml$/i.test(path) ? [/[\w.-]+(?:\/[\w.-]+)+/] : []), /[\w$]+(?:(?:::|\??\.)[\w$]+|\[[^\]]{0,80}\])*/
+  /(?<!\\)"(?:[^"\\]|\\.)*"/, /\x60[^\x60]*\x60/, /\.rs$/i.test(path) ? /'(?:[^'\\]|\\.)'/ : /(?<!\\)'(?:[^'\\]|\\.)*'/,
+  ...(/\.ya?ml$/i.test(path) ? [/(?<![\w.-])[\w.-]+(?:\/[\w.-]+)+/] : []), /[\w$]+(?:(?:::|\??\.)[\w$]+|\[[^\]]{0,80}\])*/
 ].map(({source}) => source).join('|'),'g')
 
 function borrowed(text) {
@@ -243,7 +247,7 @@ const spoken = (path, line) => !markup.test(path) ? line : sentence.test(line) ?
 const quoted = /^["'\x60]/
 const referred = (path, names, text, {0:found,index}) => quoted.test(found)
   ? found.length<400 && !/\s/.test(found) && dataPath.test(found.slice(1,-1)) && !rendered(path,found,index,text)
-  : /^[\w.-]+\//.test(found) ? dataPath.test(found) : /^[\w$]/.test(found) && (names.has(/^[\w$]+/.exec(found)[0]) || dataName.test(spelled(found)))
+  : /^[\w.-]+\//.test(found) ? found.length<400 && dataPath.test(found) : /^[\w$]/.test(found) && (names.has(/^[\w$]+/.exec(found)[0]) || dataName.test(spelled(found)))
 
 function expectations(path, line, names) {
   const text = spoken(path,line)
@@ -251,18 +255,27 @@ function expectations(path, line, names) {
 }
 
 const generic = /<[\w$.:&' ,<>[\]|]{1,200}>(?=\s*=[^=>])/g
-const joined = ({path,key,lead}) => (key || lead ? path+'/'+(key || lead) : path).slice(-400)
-const frame = path => ({path,key:'',lead:'',last:'',line:-1,pending:false})
+const clipped = (...parts) => parts.filter(Boolean).map(part => part.slice(-400)).join('/').slice(-400)
+const joined = ({path,key,lead,attribute}) => clipped(path,key || lead,attribute)
+const placed = ({place,key,lead,tag,attribute}, called='') => clipped(place,key || lead,tag,attribute,called)
+const frame = (path, place) => ({path,place,key:'',lead:'',tag:'',attribute:'',last:'',line:-1,pending:false,typed:false})
+const component = /\.[jt]sx$/i
+const remark = /\/\*[^]*?\*\/|(?<!\S)\/\/.*/g
+const assigned = (path, earlier, text, at) => component.test(path) && text[at]==='='
+  ? /[^\s"'()[\]{},;=<>]+$/.exec((earlier+'\n'+text.slice(Math.max(0,at-400),at)).replace(remark,' ').trimEnd())?.[0] : undefined
 
 function receivers(path, lines, names) {
-  const found = [], parents = [], frames = [frame('')]
+  const found = [], parents = [], frames = [frame('','')]
   const pattern = new RegExp(tokens(path).source+'|::|[-=]>|[=!<>]=+|[:=,;()[\\]{}]','g')
   const arrows = /\.(?:kts?|java)$/.test(path) ? /^(?:=|=>|->|:)$/ : /^(?:=|=>|:)$/
+  let ended = '', trail = ''
   for (const [line,raw] of lines.entries()) {
+    const earlier = trail
+    trail = (trail+'\n'+raw).slice(-400)
     const text = spoken(path,raw).replace(generic,'')
     if (!text.trim()) continue
     let here = frames.at(-1), previous = ''
-    if (!here.pending) here.key = ''
+    if (!here.pending) Object.assign(here,{key:'',lead:ended===',' ? here.lead : ''})
     here.last = ''
     const indent = text.search(/\S/)
     if (rigid.test(path) && frames.length===1) {
@@ -271,25 +284,30 @@ function receivers(path, lines, names) {
     }
     for (const match of text.matchAll(pattern)) {
       const [token] = match
+      const name = token==='=' ? assigned(path,earlier,text,match.index) : undefined
       if (/^(?:\/[*/]|#|\s*\*)/.test(token)) continue
       if (/^[([{]$/.test(token)) {
         here.pending = false
-        frames.push(frame(joined(here)))
+        frames.push(frame(joined(here),placed(here,token==='(' && /^[\w$]/.test(previous) ? previous : '')))
       } else if (/^[)\]}]$/.test(token)) {
         const {last} = frames.pop()
-        if (!frames.length) frames.push(frame(''))
+        if (!frames.length) frames.push(frame('',''))
+        frames.at(-1).attribute = ''
         if (token===']') frames.at(-1).last ||= last
-      } else if (/^[,;]$/.test(token)) Object.assign(here,{key:'',last:'',pending:false})
+      } else if (/^[,;]$/.test(token)) Object.assign(here,{key:'',lead:token===';' ? '' : here.lead,last:'',pending:false})
+      else if (name && /["'{]/.test(text[match.index+1])) here.attribute = name
       else if (arrows.test(token)) {
-        if (here.last && (previous!==')' || token==='=>') && (!here.key || here.line!==line)) Object.assign(here,{key:here.last,line})
+        if (here.last && (previous!==')' || token==='=>') && (!here.key || here.line!==line)) Object.assign(here,{key:here.last,line,typed:token===':' && text[match.index+1]===' '})
         here.pending = here.key!==''
+        if (name && name!==here.key && !(here.key && here.typed)) here.attribute = name
       } else if (quoted.test(token) || /^[\w$.-]/.test(token)) {
-        if (referred(path,names,text,match)) found.push([joined(here),token])
-        if (quoted.test(token) && !/[\s가-힣]/.test(token)) here.lead = token
-        Object.assign(here,{last:token,pending:false})
+        if (component.test(path) && text[match.index-1]==='<') here.tag = token
+        if (referred(path,names,text,match)) found.push({path:joined(here),place:placed(here),token})
+        if (quoted.test(token) && !here.key && !here.attribute && !/[\s가-힣]/.test(token)) here.lead = token
+        Object.assign(here,{last:token,pending:false,attribute:''})
       }
       here = frames.at(-1)
-      previous = token
+      previous = ended = token
     }
     if (rigid.test(path) && frames.length===1 && here.pending) parents.push({indent,path:joined(here)})
   }
@@ -297,13 +315,16 @@ function receivers(path, lines, names) {
 }
 
 function rebound(path, hunks, names) {
-  const counts = new Map()
+  const counts = new Map(), moves = new Map()
   for (const hunk of hunks) for (const [sign,step] of [['+',1],['-',-1]])
-    for (const [place,found] of receivers(path,side(hunk,sign).map(({text}) => text),names)) if (place) {
-      const pair = place+'\0'+found
-      counts.set(pair,(counts.get(pair) ?? 0)+step)
-    }
-  return [...counts.values()].some(count => count<0)
+    for (const {path:at,place,token} of receivers(path,side(hunk,sign).map(({text}) => text),names))
+      for (const [total,name] of [[counts,at],[moves,place]]) if (name) {
+        const pair = name+'\0'+token
+        total.set(pair,(total.get(pair) ?? 0)+step)
+      }
+  const changed = step => [...moves].filter(([,count]) => count*step>0).map(([pair]) => pair.split('\0')[0])
+  const gained = new Set(changed(1))
+  return [...counts.values()].some(count => count<0) || changed(-1).some(place => gained.has(place))
 }
 
 function rewired(path, {hunks}) {

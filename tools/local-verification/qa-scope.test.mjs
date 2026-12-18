@@ -42,6 +42,8 @@ const simple = [
   ['web copy on its own line',edit(web+'a.tsx','','',{patch:'@@ -1,5 +1,5 @@\n <Button\n   onClick={() => grant(id)}\n >\n-  승인\n+  확인\n </Button>\n'}),focused],
   ['web copy in a fragment',edit(web+'a.tsx','<>승인</>','<>확인</>'),focused],
   ['menu label beside its identifier',edit(web+'a.tsx','  { value: "admin", label: "관리자" },','  { value: "admin", label: "운영자" },'),focused],
+  ['web copy after a closed fragment',edit(web+'a.tsx','<p onClick={grant}><>{a}</>승인</p>','<p onClick={grant}><>{a}</>확인</p>'),focused],
+  ['web copy behind rich properties',edit(web+'a.tsx','<Button title="a (b) & c; d?" onClick={() => save(a<b, 1)}>승인</Button>','<Button title="a (b) & c; d?" onClick={() => save(a<b, 1)}>확인</Button>'),focused],
   ['import from a generated type',edit('app/apps/web/src/lib/a.ts','const a: Map<string, Gen> = b','const a: Map<string, Gen> = c'),focused],
   ['plain use of a sorting order',edit(server+'a.rs','a.cmp(b) == Ordering::Less','b.cmp(a) == Ordering::Less'),focused],
   ['accessibility role',edit(web+'shell/logo.tsx','<div role="button" tabIndex={0}>','<div role="button" tabIndex={1}>'),focused]
@@ -49,6 +51,7 @@ const simple = [
 
 const risk = [
   ['web permission',edit(web+'bots/bot-panel.tsx','if (level > 1) save()','if (level >= 1) save()',{context:'export function canWrite(level: number)'}),risky],
+  ['web permission after a tight comparison',edit(web+'a.tsx','const view = canWrite && min<level && level > 최소 ? <b /> : null','const view = canWrite && min<level && level > 최대 ? <b /> : null'),risky],
   ['Mac permission',edit(gpui+'bot_panel.rs','if level > 1 {','if level >= 1 {',{patch:hunk('if level > 1 {','if level >= 1 {','fn can_write(level: u8)')}),risky],
   ['Android permission',edit(android+'viewmodel/BotViewModel.kt','if (level > 1)','if (level >= 1)',{context:'fun requirePermission()'}),risky],
   ['iOS permission',edit(ios+'AgentFlowDomain/Bot.swift','guard level > 1','guard level >= 1',{context:'var isAuthorized: Bool'}),risky],

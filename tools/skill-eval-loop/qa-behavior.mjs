@@ -78,7 +78,9 @@ export const declaredArms = declared => checkSides(armSides(declared));
 
 function resolveArms(declared) {
   const { baseline, candidate } = armSides(declared);
-  return checkSides({ baseline: { version: "1.0.0", ...baseline }, candidate: { version: "1.1.0", ...candidate } });
+  const sides = { baseline: { version: "1.0.0", ...baseline }, candidate: { version: "1.1.0", ...candidate } };
+  for (const { version } of Object.values(sides)) verifiedRelease(version);
+  return checkSides(sides);
 }
 
 export function compareQa(pairs, options) {
