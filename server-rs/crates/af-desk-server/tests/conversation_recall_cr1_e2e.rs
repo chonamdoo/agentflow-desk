@@ -324,10 +324,10 @@ fn build_recording_fake_claude(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn cr1_default_fail_closed_and_cr2_permanently_disabled() {
+async fn cr1_default_fail_closed_and_cr2_explicit_opt_in() {
     let root = temp_dir("fail-closed");
     let (cli_path, count_file, _) = build_recording_fake_claude(&root, None);
-    let server = spawn_test_server(&root, Some(cli_path)).await;
+    let server = spawn_test_server(&root, Some(cli_path.clone())).await;
     let port = server.port();
 
     let (st, snap, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
@@ -489,7 +489,7 @@ async fn cr1_default_fail_closed_and_cr2_permanently_disabled() {
     let mut settings: Value =
         serde_json::from_str(&fs::read_to_string(&settings_path).expect("read settings"))
             .expect("parse settings");
-    settings["sessions"]["approvedRecall"] = json!(true);
+    settings["sessions"]["approvedRecall"] = json!(false);
     fs::write(
         &settings_path,
         serde_json::to_string_pretty(&settings).expect("encode settings"),
@@ -542,6 +542,56 @@ async fn cr1_default_fail_closed_and_cr2_permanently_disabled() {
     assert_eq!(cr2_rows, 0);
     drop(conn);
 
+    settings["sessions"]["approvedRecall"] = json!(true);
+    fs::write(&settings_path, settings.to_string()).expect("enable approved recall");
+    let (st, source, _) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/items/{item_id}/source"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{source}");
+    let approval = json!({
+        "sessionId": sid,
+        "itemId": item_id,
+        "contentRevision": source["contentRevision"],
+        "contentSha256": source["contentSha256"]
+    });
+    let (st, approved, _) =
+        http_req(port, Method::POST, "/api/recall/memories", Some(approval)).await;
+    assert_eq!(st, StatusCode::CREATED, "{approved}");
+    let id = approved["memory"]["memoryId"].as_str().expect("memory id");
+    let list = format!("/api/recall/memories?projectId={proj_id}");
+    let revoke = format!("/api/recall/memories/{id}/revoke");
+    server.shutdown().await;
+    let device = "cds_recall_std_0123456789abcdef0123456789";
+    let readonly = "cds_recall_ro_0123456789abcdef0123456789";
+    write_scoped_mobile_devices(
+        &root.join("data"),
+        port,
+        &[
+            ("reader", readonly, "mobile:readonly", &[proj_id.as_str()]),
+            ("writer", device, "mobile:standard", &[proj_id.as_str()]),
+        ],
+    );
+    let server = spawn_test_server_on_port(&root, port, Some(cli_path)).await;
+    let (st, _, _) =
+        http_req_with_token(port, readonly, Method::POST, &revoke, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, available, raw) = http_req(port, Method::GET, &list, None).await;
+    assert_eq!(st, StatusCode::OK, "{available}");
+    assert_eq!(available["nextSession"]["memoryIds"], json!([id]));
+    assert!(!raw.contains("Synthetic owner note alpha-default"));
+    let (st, revoked, _) =
+        http_req_with_token(port, device, Method::POST, &revoke, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::OK, "{revoked}");
+    assert_eq!(revoked["alreadyRevoked"], false);
+    let (st, remaining, raw) = http_req(port, Method::GET, &list, None).await;
+    assert_eq!(st, StatusCode::OK, "{remaining}");
+    assert_eq!(remaining["nextSession"]["memoryIds"], json!([]));
+    assert!(!raw.contains("Synthetic owner note alpha-default"));
+    assert_eq!(provider_call_count(&count_file), 1);
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
