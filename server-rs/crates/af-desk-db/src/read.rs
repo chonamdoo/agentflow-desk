@@ -2808,28 +2808,37 @@ impl DeskDb {
                         _ => None,
                     },
                 };
+                let settings_json = self.data_dir().map(read_settings_json);
                 let eff_provider = pref_provider
                     .or(latest_turn_provider)
                     .or_else(|| {
-                        self.data_dir().map(|dir| {
-                            let settings = read_settings_json(dir);
-                            resolve_default_provider_for_kind(DefaultProviderKind::Bot, &settings)
+                        settings_json.as_ref().map(|settings| {
+                            resolve_default_provider_for_kind(DefaultProviderKind::Bot, settings)
                         })
                     })
                     .unwrap_or_default();
-                let configured_model = pref
-                    .as_ref()
-                    .and_then(|p| p.model.as_deref())
-                    .or_else(|| bot_row.as_ref().and_then(|v| v["model"].as_str()))
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
-                    .map(ToString::to_string);
-                let policy_model = configured_model.or(latest_turn_model.clone());
-                let eff_model = if latest_turn_used_tokens.is_some() {
-                    policy_model.clone()
-                } else {
-                    latest_turn_model
+                let clean_policy_model = |raw: Option<&str>| -> Option<String> {
+                    raw.map(str::trim)
+                        .filter(|m| {
+                            !m.is_empty()
+                                && !m.eq_ignore_ascii_case("default")
+                                && !m.eq_ignore_ascii_case("auto")
+                        })
+                        .map(ToString::to_string)
                 };
+                let configured_model = clean_policy_model(
+                    pref.as_ref()
+                        .and_then(|p| p.model.as_deref())
+                        .or_else(|| bot_row.as_ref().and_then(|v| v["model"].as_str())),
+                );
+                let provider_default_model = settings_json
+                    .as_ref()
+                    .and_then(|settings| {
+                        crate::settings::read_provider_default_model(settings, &eff_provider)
+                    })
+                    .and_then(|m| clean_policy_model(Some(&m)));
+                let policy_model = configured_model.or(provider_default_model);
+                let eff_model = latest_turn_model;
                 let context_window_tokens =
                     resolve_known_model_context_window(&eff_provider, eff_model.as_deref());
                 let policy_window_tokens =

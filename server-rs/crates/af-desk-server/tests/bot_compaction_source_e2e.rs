@@ -1011,11 +1011,8 @@ async fn round2_pm_reseed_actor_legacy_session_status_omitted_conv_alignment_and
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{switched_1m}");
-    assert_eq!(switched_1m["contextUsage"]["model"], "claude-opus-4-6[1m]");
-    assert_eq!(
-        switched_1m["contextUsage"]["contextWindowTokens"],
-        1_000_000
-    );
+    assert_eq!(switched_1m["contextUsage"]["model"], "claude-sonnet-4-6");
+    assert_eq!(switched_1m["contextUsage"]["contextWindowTokens"], 200_000);
     assert_eq!(
         switched_1m["contextUsage"]["compaction"]["thresholdTokens"],
         750_000
@@ -1024,6 +1021,111 @@ async fn round2_pm_reseed_actor_legacy_session_status_omitted_conv_alignment_and
         switched_1m["contextUsage"]["compaction"]["wouldTrigger"],
         false
     );
+
+    let (st, agy_cleared_res) = fx
+        .request(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-agy-cleared",
+                "slug": "bot-agy-cleared",
+                "displayName": "Agy Cleared Bot",
+                "role": "assistant",
+                "agentHarness": "agy",
+                "model": "auto"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{agy_cleared_res}");
+
+    fx.db
+        .record_turn_usage(RecordTurnUsageInput {
+            session_id: "bot:bot-agy-cleared".to_string(),
+            turn_id: "agy-cleared-160k".to_string(),
+            thread_id: "conv-cleared".to_string(),
+            provider: "agy".to_string(),
+            model: "gemini-2.5-pro".to_string(),
+            role: "bot".to_string(),
+            source: "bot".to_string(),
+            input_tokens: 160_000,
+            output_tokens: 50,
+            last_context_tokens: Some(160_000),
+            usage_observed: true,
+            initiator_kind: UsageInitiatorKind::Owner,
+            ..Default::default()
+        })
+        .expect("record 160k gemini turn on auto-model bot");
+
+    let (st, cleared_usage) = fx
+        .request(
+            Method::GET,
+            "/api/usage/sessions/bot:bot-agy-cleared?conversationId=conv-cleared",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cleared_usage}");
+    assert_eq!(cleared_usage["contextUsage"]["model"], "gemini-2.5-pro");
+    assert_eq!(
+        cleared_usage["contextUsage"]["contextWindowTokens"],
+        1_000_000
+    );
+    assert_eq!(
+        cleared_usage["contextUsage"]["compaction"]["thresholdTokens"],
+        150_000
+    );
+    assert_eq!(
+        cleared_usage["contextUsage"]["compaction"]["wouldTrigger"],
+        true
+    );
+
+    let (st, settings_res) = fx
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": {
+                    "defaultModels": {
+                        "agy": "gemini-2.5-pro"
+                    }
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{settings_res}");
+
+    let (st, agy_default_res) = fx
+        .request(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-agy-default",
+                "slug": "bot-agy-default",
+                "displayName": "Agy Provider Default Bot",
+                "role": "assistant",
+                "agentHarness": "agy"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{agy_default_res}");
+
+    let (st, default_usage) = fx
+        .request(
+            Method::GET,
+            "/api/usage/sessions/bot:bot-agy-default?conversationId=conv-default",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{default_usage}");
+    assert!(default_usage["contextUsage"]["contextWindowTokens"].is_null());
+    assert_eq!(
+        default_usage["contextUsage"]["compaction"]["source"],
+        "desk_bot_threshold"
+    );
+    assert_eq!(
+        default_usage["contextUsage"]["compaction"]["thresholdTokens"],
+        750_000
+    );
+    assert!(default_usage["contextUsage"]["compaction"]["wouldTrigger"].is_null());
 
     fx.shutdown().await;
     let _ = fs::remove_dir_all(&logs);
