@@ -1,6 +1,8 @@
 import {
   type NetworkStatus,
   PersonalAssistContext,
+  PersonalDraftStyleError,
+  type PersonalDraftStyleErrorCode,
   PersonalReplyStyle,
   PersonalStyleAccess,
   PersonalStyleAdded,
@@ -22,9 +24,14 @@ export type PersonalStyleChange =
 export class StyleChangeRejected extends Error {}
 export class StyleSessionEnded extends Error {}
 export class StyleUnavailable extends Error {}
+export class StyleApplyRefused extends Error {
+  constructor(readonly code: PersonalDraftStyleErrorCode) {
+    super(code);
+  }
+}
 class DeviceMissing extends StyleSessionEnded {}
 
-async function openPersonalContext(signal: AbortSignal) {
+export async function openPersonalContext(signal: AbortSignal) {
   const connection = useConnectionStore.getState();
   function checkSession() {
     const current = useConnectionStore.getState();
@@ -63,6 +70,11 @@ async function openPersonalContext(signal: AbortSignal) {
         (res.status === 400 || res.status === 422)
       )
         throw new StyleChangeRejected();
+      if (path.startsWith("drafts/")) {
+        const refusal = PersonalDraftStyleError.safeParse(await res.json());
+        checkSession();
+        if (refusal.success) throw new StyleApplyRefused(refusal.data.error.code);
+      }
       throw new Error("Style unavailable");
     }
     const data: unknown = await res.json();
@@ -81,7 +93,7 @@ async function openPersonalContext(signal: AbortSignal) {
     if (next.accountId !== accountId || next.deviceId !== context.deviceId)
       throw new StyleSessionEnded("Session changed");
   }
-  return { context, request, verify };
+  return { context, request, verify, checkSession };
 }
 
 export async function openPersonalStyle(signal: AbortSignal) {
