@@ -664,6 +664,7 @@ impl DeskDb {
         self.enqueue_p4_room_queue_inner(room_id, body, None)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn enqueue_p4_room_queue_recording(
         &self,
         room_id: &str,
@@ -881,6 +882,7 @@ impl DeskDb {
         self.with_conn(|conn| has_turn_message(conn, room_id, chain_id, turn_seq))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn begin_room_bot_launch(
         &self,
         room_id: &str,
@@ -1277,6 +1279,7 @@ impl DeskDb {
         Ok(Some(launched))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pop_next_p4_room_queued_item_and_open_turn(
         &self,
         room_id: &str,

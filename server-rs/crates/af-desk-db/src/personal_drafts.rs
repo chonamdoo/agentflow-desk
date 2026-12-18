@@ -485,7 +485,8 @@ impl DeskDb {
         })
     }
 
-    pub fn delete_personal_draft_account(&self, account: &str) -> Result<(), DbError> {
+    #[cfg(test)]
+    pub(crate) fn delete_personal_draft_account(&self, account: &str) -> Result<(), DbError> {
         self.draft_transaction(|tx| {
             tx.execute(
                 "DELETE FROM personal_style_versions WHERE account_id=?1",

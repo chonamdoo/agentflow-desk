@@ -54,17 +54,11 @@ pub enum DbError {
     Poisoned,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl DbError {
     pub fn forbidden_code(&self) -> Option<&'static str> {
         match self {
             Self::Forbidden { code, .. } | Self::ForbiddenForBot { code, .. } => Some(code),
-            _ => None,
-        }
-    }
-
-    pub fn forbidden_bot_id(&self) -> Option<&str> {
-        match self {
-            Self::ForbiddenForBot { bot_id, .. } => Some(bot_id.as_str()),
             _ => None,
         }
     }

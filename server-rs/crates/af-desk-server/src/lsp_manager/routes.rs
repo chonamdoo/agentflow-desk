@@ -78,6 +78,7 @@ fn extract_worktree_root_from_query(
     Ok(None)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub async fn try_handle_lsp(
     method: &Method,
     decoded_path: &str,

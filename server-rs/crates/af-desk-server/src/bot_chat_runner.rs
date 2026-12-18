@@ -2142,6 +2142,7 @@ pub fn should_reseed_bot_resume(last_input_tokens: i64, model_context_window: i6
 
 /// Persists a DC1-safe, `RedactedText`-enforced 1:1 conversation checkpoint covering messages older than the recent 20 turns.
 /// During `estop_active`, returns the existing checkpoint read-only without performing any writes.
+#[cfg(any(test, feature = "test-support"))]
 pub fn compact_bot_conversation_checkpoint(
     db: &DeskDb,
     bot_id: &str,
