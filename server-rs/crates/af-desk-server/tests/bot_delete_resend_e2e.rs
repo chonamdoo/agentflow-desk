@@ -177,7 +177,14 @@ impl ChildServerFixture {
                 if let Some(msgs) = chat["messages"].as_array() {
                     let settled_count = msgs
                         .iter()
-                        .filter(|m| m["role"] == "assistant" && m["isFinal"] == true)
+                        .filter(|m| {
+                            m["role"] == "assistant"
+                                && m["phase"] == "done"
+                                && m["isFinal"] == true
+                                && m["content"]
+                                    .as_str()
+                                    .is_some_and(|c| c.contains("가짜 응답 완료"))
+                        })
                         .count();
                     if settled_count >= expected_assistant_count {
                         return chat;
@@ -249,6 +256,25 @@ async fn bot_delete_conversation_allows_fresh_resend_rejects_deleted_id_and_surv
     let settled1 = fx.wait_bot_reply_settled(bot_id, 1).await;
     assert_eq!(settled1["conversationId"], conv1);
 
+    let (st, usage_before_delete) = fx
+        .api(
+            Method::GET,
+            &format!("/api/usage/sessions/bot:{bot_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{usage_before_delete}");
+    assert_eq!(
+        usage_before_delete["contextUsage"]["compaction"]["conversationId"],
+        conv1
+    );
+    assert!(
+        usage_before_delete["contextUsage"]["usedTokens"]
+            .as_i64()
+            .is_some_and(|v| v > 0),
+        "{usage_before_delete}"
+    );
+
     let (st, del1) = fx
         .api(
             Method::DELETE,
@@ -289,6 +315,24 @@ async fn bot_delete_conversation_allows_fresh_resend_rejects_deleted_id_and_surv
             .expect("messages")
             .len(),
         0
+    );
+
+    let (st, usage_after_delete) = fx
+        .api(
+            Method::GET,
+            &format!("/api/usage/sessions/bot:{bot_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{usage_after_delete}");
+    assert_eq!(
+        usage_after_delete["contextUsage"]["compaction"]["conversationId"],
+        expected_conv2
+    );
+    assert_eq!(usage_after_delete["contextUsage"]["usageStatus"], "unknown");
+    assert!(
+        usage_after_delete["contextUsage"]["usedTokens"].is_null(),
+        "{usage_after_delete}"
     );
 
     let (st, send2) = fx
@@ -332,6 +376,17 @@ async fn bot_delete_conversation_allows_fresh_resend_rejects_deleted_id_and_surv
             break;
         }
     }
+    let conv1_purge_done: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT done FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = ?1",
+                [&conv1],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("conv1 history_purge row");
+    assert_eq!(conv1_purge_done, 1);
     drop(db);
 
     fx.stop();

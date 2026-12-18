@@ -2587,13 +2587,13 @@ impl DeskDb {
                     });
                 }
             }
+            let has_history_purge = table_exists_on_conn(conn, "history_purge")?;
             let pre_resolved_bot_conv: Option<String> = if let Some((canonical_bot_id, _)) =
                 bot_context.as_ref()
             {
                 match conv_filter {
                     Some(cid) => Some(cid.to_string()),
                     None if has_bot_conversations => {
-                        let has_history_purge = table_exists_on_conn(conn, "history_purge")?;
                         if has_history_purge {
                             conn.query_row(
                                 "SELECT conversation_id FROM bot_conversations
@@ -2696,17 +2696,29 @@ impl DeskDb {
                     if let Some(cid) = pre_resolved_bot_conv.clone() {
                         return Ok(cid);
                     }
-                    if let Some(cid) = collected_rows.iter().find_map(|row| {
+                    for row in &collected_rows {
                         if range.has_bounds() {
-                            let dt_utc = parse_ledger_ts_utc(&row.ts)?;
+                            let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
+                                continue;
+                            };
                             if !range.contains(dt_utc) {
-                                return None;
+                                continue;
                             }
                         }
                         let trimmed = row.thread_id.trim();
-                        (!trimmed.is_empty()).then(|| trimmed.to_string())
-                    }) {
-                        return Ok(cid);
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if crate::write_bots::is_bot_conversation_unavailable_on_conn(
+                            conn,
+                            canonical_bot_id,
+                            trimmed,
+                            has_history_purge,
+                            has_bot_conversations,
+                        )? {
+                            continue;
+                        }
+                        return Ok(trimmed.to_string());
                     }
                     crate::write_bots::resolve_default_bot_conversation_id_on_conn(
                         conn,

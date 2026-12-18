@@ -638,6 +638,17 @@ fn bot_delete_conversation_advances_default_and_preserves_tombstone() {
             break;
         }
     }
+    let purge_done: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT done FROM history_purge WHERE kind = 'bot_conversation' AND owner_id = 'conv-bot-del-unit'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("history_purge done flag");
+    assert_eq!(purge_done, 1);
 
     let explicit_after_purge_done = db
         .upsert_bot_chat_turn_with_initial_content(

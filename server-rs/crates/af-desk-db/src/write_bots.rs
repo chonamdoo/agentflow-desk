@@ -555,7 +555,7 @@ pub(crate) fn bump_memory_generation_on_conn(
     Ok(next_gen)
 }
 
-fn is_default_bot_conversation_unavailable_on_conn(
+pub(crate) fn is_bot_conversation_unavailable_on_conn(
     conn: &Connection,
     canonical_bot_id: &str,
     conversation_id: &str,
@@ -607,7 +607,7 @@ pub(crate) fn resolve_default_bot_conversation_id_on_conn(
     let has_history_purge = crate::write_sessions::table_exists_on_conn(conn, "history_purge")?;
     let has_bot_conversations =
         crate::write_sessions::table_exists_on_conn(conn, "bot_conversations")?;
-    if !is_default_bot_conversation_unavailable_on_conn(
+    if !is_bot_conversation_unavailable_on_conn(
         conn,
         canonical_bot_id,
         &base,
