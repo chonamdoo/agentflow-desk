@@ -130,9 +130,9 @@ impl LspLanguage {
                 official_url:
                     "https://github.com/typescript-language-server/typescript-language-server#installing"
                         .to_string(),
-                recommended_command: "npm install -g typescript typescript-language-server"
+                recommended_command: r#"npm install --prefix "$HOME/.local/share/agentflow/typescript-lsp" --ignore-scripts --no-audit --no-fund typescript@6.0.3 typescript-language-server@6.0.2"#
                     .to_string(),
-                reason: "Requires Node.js runtime; Desk never runs global package installs automatically"
+                reason: "TypeScript 7에는 tsserver.js가 없습니다. Node.js가 있는 환경에서 별도로 설치하고 Desk 서버의 PATH 맨 앞에 $HOME/.local/share/agentflow/typescript-lsp/node_modules/.bin을 추가한 뒤 서버를 다시 시작하세요."
                     .to_string(),
                 rediscover_endpoint: LSP_REDISCOVER_ENDPOINT.to_string(),
             },
