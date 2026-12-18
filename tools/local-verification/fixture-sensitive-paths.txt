@@ -22,3 +22,4 @@ server-rs/crates/af-desk-server/src/self_improvement/retro_proposals.rs
 server-rs/crates/af-desk-server/src/session_genui.rs
 server-rs/crates/af-desk-server/src/setup_status.rs
 server-rs/crates/af-desk-server/src/workspace_isolation.rs
+server-rs/crates/af-desk-server/src/worktree_retirement.rs
