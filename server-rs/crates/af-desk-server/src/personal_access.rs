@@ -206,11 +206,16 @@ impl PersonalAssistGrant {
                     message: "Device not found".into(),
                 })?;
             if revoked {
-                let _ = self.db.purge_personal_draft_session(
+                let purge = self.db.purge_personal_draft_session(
                     &self.context.account_id,
                     &format!("mobile:{id}"),
                 );
                 self.b2.personal.notify(&self.b2, account, Some(&id));
+                if let Err(error) = purge
+                    && is_safety_error(&error)
+                {
+                    return Err(error);
+                }
             }
             Ok(generation.is_some())
         })
@@ -236,7 +241,13 @@ pub(crate) fn change_owner_settings(
         if af_desk_db::settings::accepts_reply_style_disable(patch, is_owner)? {
             b2.personal.retire_feature_generation();
         }
-        db.patch_settings_json_for_actor(data_dir, patch, is_owner)
+        let result = db.patch_settings_json_for_actor(data_dir, patch, is_owner);
+        if let Err(error) = &result
+            && is_safety_error(error)
+        {
+            b2.personal.stop(db, observed_violation(error));
+        }
+        result
     })
 }
 
@@ -639,6 +650,31 @@ impl crate::personal_drafts::DraftAccess for DraftGrant {
         self.grant
             .b2
             .with_remote_access_lock(|| self.available_locked())
+    }
+
+    fn observe_error(&self, error: &DbError) {
+        if is_safety_error(error) {
+            let issued = &self.grant;
+            issued.b2.with_remote_access_lock(|| {
+                issued
+                    .b2
+                    .personal
+                    .stop(&issued.db, observed_violation(error));
+            });
+        }
+    }
+
+    fn on_background_error(&self) -> crate::personal_drafts::BackgroundErrorObserver {
+        let b2 = Arc::downgrade(&self.grant.b2);
+        Arc::new(move |db, error| {
+            if is_safety_error(error)
+                && let Some(b2) = b2.upgrade()
+            {
+                b2.with_remote_access_lock(|| {
+                    b2.personal.stop(db, observed_violation(error));
+                });
+            }
+        })
     }
 }
 

@@ -572,6 +572,10 @@ fn malformed_marker_rows_block_use_after_reopen() {
              SET armed_deployment = ' deploy-a', armed_session = 'first';",
         "UPDATE personal_assist_safety_state
              SET armed_deployment = 'deploy-a', armed_session = 'first ';",
+        "UPDATE personal_assist_safety_state
+             SET armed_deployment = 'deploy-a', armed_session = CAST(x'ff' AS TEXT);",
+        "UPDATE personal_assist_safety_state
+             SET armed_deployment = CAST(x'ff' AS TEXT), armed_session = 'first';",
     ] {
         let files = Files::new();
         let db = files.open();
@@ -766,12 +770,10 @@ fn without_rowid_view_or_shadowed_examples_table_blocks_use_and_reopen() {
             db.arm_personal_safety("deploy-a", "first").is_err(),
             "{damage}"
         );
-        assert!(
-            db.record_personal_safety_stop("deploy-a", PersonalViolation::UnrequestedSave)
-                .is_err(),
-            "{damage}"
-        );
         assert!(db.disable_personal_assist_work().is_err(), "{damage}");
+        db.record_personal_safety_stop("deploy-a", PersonalViolation::DuplicateExecution)
+            .unwrap();
+        assert_eq!(db.personal_safety_stops().unwrap().len(), 1);
         if persistent {
             drop(db);
             let reopened = files.open();
@@ -780,8 +782,70 @@ fn without_rowid_view_or_shadowed_examples_table_blocks_use_and_reopen() {
                 reopened.arm_personal_safety("deploy-a", "next").is_err(),
                 "{damage}"
             );
+            assert_eq!(reopened.personal_safety_stops().unwrap().len(), 1);
         }
     }
+}
+
+#[test]
+fn cross_table_trigger_cannot_wipe_stops_or_armed_marker_during_cleanup() {
+    let files = Files::new();
+    let db = files.open();
+    db.arm_personal_safety("deploy-a", "first").unwrap();
+    finish(&db, &begin(&db, "key"), "draft").unwrap();
+    db.record_personal_safety_stop("deploy-a", PersonalViolation::DuplicateExecution)
+        .unwrap();
+    sql(
+        &db,
+        "CREATE TRIGGER wipe_safety AFTER UPDATE ON personal_reply_drafts
+         BEGIN
+             DELETE FROM personal_assist_safety_stops;
+             UPDATE personal_assist_safety_state
+             SET armed_deployment = NULL, armed_session = NULL;
+         END;",
+    );
+    assert!(
+        db.cleanup_personal_safety_work("deploy-a", "first")
+            .is_err()
+    );
+    assert!(db.disable_personal_assist_work().is_err());
+    assert_eq!(db.personal_safety_stops().unwrap().len(), 1);
+    assert!(db.owns_personal_safety_marker("deploy-a", "first").unwrap());
+    drop(db);
+    let reopened = files.open();
+    assert_eq!(reopened.personal_safety_stops().unwrap().len(), 1);
+    assert!(reopened.arm_personal_safety("deploy-b", "next").is_err());
+}
+
+#[test]
+fn temp_draft_shadow_cannot_hide_pending_work_from_disarm() {
+    let db = memory();
+    db.arm_personal_safety("deploy-a", "first").unwrap();
+    let _pending = begin(&db, "key");
+    sql(
+        &db,
+        "CREATE TEMP TABLE personal_reply_drafts (status TEXT);
+         CREATE TEMP TABLE personal_styled_drafts (status TEXT);",
+    );
+    assert!(db.disarm_personal_safety("deploy-a", "first").is_err());
+    db.require_armed_personal_safety("deploy-a", "first")
+        .unwrap();
+}
+
+#[test]
+fn invalid_utf8_in_stop_occurrences_rejects_without_panicking() {
+    let db = memory();
+    sql(
+        &db,
+        "PRAGMA ignore_check_constraints = ON;
+         INSERT INTO personal_assist_safety_stops (deployment_id, kind, occurrences)
+         VALUES ('deploy-a', 'duplicate_execution', CAST(x'ff' AS TEXT));
+         PRAGMA ignore_check_constraints = OFF;",
+    );
+    assert!(
+        db.record_personal_safety_stop("deploy-a", PersonalViolation::DuplicateExecution)
+            .is_err()
+    );
 }
 
 #[test]

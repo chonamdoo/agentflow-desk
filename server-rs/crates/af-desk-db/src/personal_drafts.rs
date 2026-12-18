@@ -52,9 +52,15 @@ impl DraftCompletion {
 
 pub(crate) fn close_work(conn: &Connection, pending_status: &str) -> Result<(), DbError> {
     let now = chrono::Utc::now().timestamp_millis();
-    conn.execute("UPDATE personal_styled_drafts SET status='store_failed',generation=NULL WHERE status='pending'", [])?;
+    conn.execute(
+        "UPDATE main.personal_styled_drafts SET status='store_failed',generation=NULL WHERE status='pending'",
+        [],
+    )?;
     conn.execute(EXPIRE, [])?;
-    conn.execute("UPDATE personal_reply_drafts SET status=?1,input_mac=NULL,closed_at_ms=?2 WHERE status='pending'", params![pending_status, now])?;
+    conn.execute(
+        "UPDATE main.personal_reply_drafts SET status=?1,input_mac=NULL,closed_at_ms=?2 WHERE status='pending'",
+        params![pending_status, now],
+    )?;
     crate::personal_assist::invalidate_all_open_suggestions_on_conn(conn, now)?;
     Ok(())
 }
@@ -83,7 +89,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
     style::schema(conn)
 }
 
-const EXPIRE: &str = "UPDATE personal_reply_drafts SET status='expired', draft=NULL, input_mac=NULL,
+const EXPIRE: &str = "UPDATE main.personal_reply_drafts SET status='expired', draft=NULL, input_mac=NULL,
         created_at_ms=NULL, closed_at_ms=NULL, account_generation=NULL, feature_generation=NULL, grant_generation=NULL
         WHERE status='succeeded'";
 

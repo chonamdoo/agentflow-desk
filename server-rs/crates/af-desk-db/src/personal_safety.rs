@@ -4,8 +4,8 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use crate::personal_assist::validate_opaque_id;
 use crate::{DbError, DeskDb};
 use rusqlite::hooks::Action;
-use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::types::ValueRef;
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 
 const STOPPED: &str = "personal_safety_stopped";
 const UNREQUESTED_SAVE: &str = "personal_unrequested_save";
@@ -109,11 +109,11 @@ pub fn is_safety_error(error: &DbError) -> bool {
         || matches!(error, DbError::Conflict { code, .. } if *code == STOPPED)
 }
 
-fn is_exact_opaque_id(raw: &str) -> bool {
+fn is_exact_opaque_bytes(raw: &[u8]) -> bool {
     !raw.is_empty()
         && raw.len() <= 128
         && raw
-            .bytes()
+            .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
 }
 
@@ -180,6 +180,69 @@ fn require_examples_table(conn: &Connection) -> Result<(), DbError> {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum RawValue {
+    Null,
+    Integer(i64),
+    Real(u64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+fn raw_value(value: ValueRef<'_>) -> RawValue {
+    match value {
+        ValueRef::Null => RawValue::Null,
+        ValueRef::Integer(n) => RawValue::Integer(n),
+        ValueRef::Real(n) => RawValue::Real(n.to_bits()),
+        ValueRef::Text(bytes) => RawValue::Text(bytes.to_vec()),
+        ValueRef::Blob(bytes) => RawValue::Blob(bytes.to_vec()),
+    }
+}
+
+type TableSnapshot = Option<Vec<[RawValue; 3]>>;
+
+fn snapshot_three(
+    conn: &Connection,
+    definition: &Definition,
+    query: &str,
+) -> Result<TableSnapshot, DbError> {
+    if require_definition(conn, definition).is_err() {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(query)?;
+    let mut rows = stmt.query([])?;
+    let mut collected = Vec::new();
+    while let Some(row) = rows.next()? {
+        collected.push([
+            raw_value(row.get_ref(0)?),
+            raw_value(row.get_ref(1)?),
+            raw_value(row.get_ref(2)?),
+        ]);
+    }
+    collected.sort();
+    Ok(Some(collected))
+}
+
+fn snapshot_stops(conn: &Connection) -> Result<TableSnapshot, DbError> {
+    snapshot_three(
+        conn,
+        &STOPS,
+        "SELECT deployment_id, kind, occurrences
+         FROM main.personal_assist_safety_stops
+         ORDER BY deployment_id, kind, occurrences",
+    )
+}
+
+fn snapshot_state(conn: &Connection) -> Result<TableSnapshot, DbError> {
+    snapshot_three(
+        conn,
+        &STATE,
+        "SELECT singleton, armed_deployment, armed_session
+         FROM main.personal_assist_safety_state
+         ORDER BY singleton, armed_deployment, armed_session",
+    )
+}
+
 enum StateRow {
     Clear,
     Armed { deployment: String, session: String },
@@ -198,27 +261,28 @@ fn read_state(conn: &Connection) -> Result<StateRow, DbError> {
     let Some(first) = rows.next().map_err(|_| refused(STOPPED))? else {
         return Err(refused(STOPPED));
     };
-    let singleton: Value = first.get(0).map_err(|_| refused(STOPPED))?;
-    let deployment: Value = first.get(1).map_err(|_| refused(STOPPED))?;
-    let session: Value = first.get(2).map_err(|_| refused(STOPPED))?;
+    let singleton = first.get_ref(0).map_err(|_| refused(STOPPED))?;
+    let deployment = first.get_ref(1).map_err(|_| refused(STOPPED))?;
+    let session = first.get_ref(2).map_err(|_| refused(STOPPED))?;
+    if !matches!(singleton, ValueRef::Integer(1)) {
+        return Err(refused(STOPPED));
+    }
+    let parsed = match (deployment, session) {
+        (ValueRef::Null, ValueRef::Null) => StateRow::Clear,
+        (ValueRef::Text(deployment), ValueRef::Text(session))
+            if is_exact_opaque_bytes(deployment) && is_exact_opaque_bytes(session) =>
+        {
+            StateRow::Armed {
+                deployment: String::from_utf8(deployment.to_vec()).map_err(|_| refused(STOPPED))?,
+                session: String::from_utf8(session.to_vec()).map_err(|_| refused(STOPPED))?,
+            }
+        }
+        _ => return Err(refused(STOPPED)),
+    };
     if rows.next().map_err(|_| refused(STOPPED))?.is_some() {
         return Err(refused(STOPPED));
     }
-    if singleton != Value::Integer(1) {
-        return Err(refused(STOPPED));
-    }
-    match (deployment, session) {
-        (Value::Null, Value::Null) => Ok(StateRow::Clear),
-        (Value::Text(deployment), Value::Text(session))
-            if is_exact_opaque_id(&deployment) && is_exact_opaque_id(&session) =>
-        {
-            Ok(StateRow::Armed {
-                deployment,
-                session,
-            })
-        }
-        _ => Err(refused(STOPPED)),
-    }
+    Ok(parsed)
 }
 
 fn require_installed(conn: &Connection) -> Result<StateRow, DbError> {
@@ -293,23 +357,43 @@ fn stop_occurrences(
     deployment_id: &str,
     kind: &str,
 ) -> Result<Option<i64>, DbError> {
-    let raw: Option<Value> = conn
-        .query_row(
-            "SELECT occurrences FROM main.personal_assist_safety_stops
-             WHERE deployment_id = ?1 AND kind = ?2",
-            params![deployment_id, kind],
-            |row| row.get(0),
-        )
-        .optional()?;
-    match raw {
-        None => Ok(None),
-        Some(Value::Integer(count)) if count > 0 => Ok(Some(count)),
-        Some(_) => Err(refused(STOPPED)),
+    let mut stmt = conn.prepare(
+        "SELECT occurrences FROM main.personal_assist_safety_stops
+         WHERE deployment_id = ?1 AND kind = ?2",
+    )?;
+    let mut rows = stmt.query(params![deployment_id, kind])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    match row.get_ref(0)? {
+        ValueRef::Integer(count) if count > 0 => Ok(Some(count)),
+        _ => Err(refused(STOPPED)),
     }
 }
 
 fn total_changes(conn: &Connection) -> Result<i64, DbError> {
     Ok(conn.query_row("SELECT total_changes()", [], |row| row.get(0))?)
+}
+
+fn expected_stops_after_increment(
+    before: Option<Vec<[RawValue; 3]>>,
+    deployment_id: &str,
+    kind: &str,
+    expected_count: i64,
+) -> Option<Vec<[RawValue; 3]>> {
+    let mut rows = before?;
+    let target_dep = RawValue::Text(deployment_id.as_bytes().to_vec());
+    let target_kind = RawValue::Text(kind.as_bytes().to_vec());
+    if let Some(existing) = rows
+        .iter_mut()
+        .find(|row| row[0] == target_dep && row[1] == target_kind)
+    {
+        existing[2] = RawValue::Integer(expected_count);
+    } else {
+        rows.push([target_dep, target_kind, RawValue::Integer(expected_count)]);
+        rows.sort();
+    }
+    Some(rows)
 }
 
 struct ExampleWatch<'c> {
@@ -341,8 +425,9 @@ impl Drop for ExampleWatch<'_> {
     }
 }
 
-pub(crate) fn without_new_examples<T>(
+fn without_new_examples_inner<T>(
     conn: &mut Connection,
+    freeze_state: bool,
     action: impl FnOnce(&mut Transaction<'_>) -> Result<T, DbError>,
 ) -> Result<T, DbError> {
     let watch = ExampleWatch::start(conn)?;
@@ -350,6 +435,12 @@ pub(crate) fn without_new_examples<T>(
         .conn
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
     require_examples_table(&tx)?;
+    let before_stops = snapshot_stops(&tx)?;
+    let before_state = if freeze_state {
+        Some(snapshot_state(&tx)?)
+    } else {
+        None
+    };
     let result = action(&mut tx);
     if watch.written.load(Ordering::Relaxed) {
         let _ = tx.rollback();
@@ -357,8 +448,25 @@ pub(crate) fn without_new_examples<T>(
     }
     let value = result?;
     require_examples_table(&tx)?;
+    if snapshot_stops(&tx)? != before_stops {
+        let _ = tx.rollback();
+        return Err(refused(STOPPED));
+    }
+    if let Some(before_state) = before_state
+        && snapshot_state(&tx)? != before_state
+    {
+        let _ = tx.rollback();
+        return Err(refused(STOPPED));
+    }
     tx.commit()?;
     Ok(value)
+}
+
+pub(crate) fn without_new_examples<T>(
+    conn: &mut Connection,
+    action: impl FnOnce(&mut Transaction<'_>) -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    without_new_examples_inner(conn, true, action)
 }
 
 fn keep_durable(conn: &Connection) -> Result<(), DbError> {
@@ -385,7 +493,7 @@ impl DeskDb {
         let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         keep_durable(&conn)?;
-        without_new_examples(&mut conn, |tx| {
+        without_new_examples_inner(&mut conn, false, |tx| {
             match require_clear_state(tx)? {
                 StateRow::Clear => {}
                 StateRow::Armed {
@@ -459,7 +567,7 @@ impl DeskDb {
         let mut conn = self.conn.lock().map_err(|_| DbError::Poisoned)?;
         self.touch_access_time();
         keep_durable(&conn)?;
-        without_new_examples(&mut conn, |tx| {
+        without_new_examples_inner(&mut conn, false, |tx| {
             let owned = matches!(
                 require_clear_state(tx)?,
                 StateRow::Armed {
@@ -471,8 +579,8 @@ impl DeskDb {
                 return Err(refused(STOPPED));
             }
             let unfinished: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM personal_reply_drafts WHERE status = 'pending')
-                     OR EXISTS(SELECT 1 FROM personal_styled_drafts WHERE status = 'pending')",
+                "SELECT EXISTS(SELECT 1 FROM main.personal_reply_drafts WHERE status = 'pending')
+                     OR EXISTS(SELECT 1 FROM main.personal_styled_drafts WHERE status = 'pending')",
                 [],
                 |row| row.get(0),
             )?;
@@ -480,6 +588,9 @@ impl DeskDb {
                 return Err(refused(STOPPED));
             }
             crate::personal_drafts::close_work(tx, "cancelled")?;
+            if !marker(tx, deployment_id, session)?.owned {
+                return Err(refused(STOPPED));
+            }
             let changes_before = total_changes(tx)?;
             let cleared = tx.execute(
                 "UPDATE main.personal_assist_safety_state
@@ -506,28 +617,49 @@ impl DeskDb {
         let deployment_id = exact_opaque_id(deployment_id, "invalid_deployment_id")?;
         let mut conn = self.recovery_conn()?;
         keep_durable(&conn)?;
-        without_new_examples(&mut conn, |tx| {
-            require_definition(tx, &STOPS)?;
-            require_no_triggers(tx, STOPS.table)?;
-            let before = stop_occurrences(tx, &deployment_id, violation.as_str())?;
-            let expected = before
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or_else(|| refused(STOPPED))?;
-            let changes_before = total_changes(tx)?;
-            let saved = tx.execute(
-                "INSERT INTO main.personal_assist_safety_stops (deployment_id, kind, occurrences)
-                 VALUES (?1, ?2, 1)
-                 ON CONFLICT (deployment_id, kind) DO UPDATE SET occurrences = occurrences + 1",
-                params![deployment_id, violation.as_str()],
-            )?;
-            let changes_after = total_changes(tx)?;
-            let after = stop_occurrences(tx, &deployment_id, violation.as_str())?;
-            if saved != 1 || changes_after - changes_before != 1 || after != Some(expected) {
-                return Err(refused(STOPPED));
-            }
-            Ok(())
-        })
+        let watch = ExampleWatch::start(&mut conn)?;
+        let tx = watch
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_definition(&tx, &STOPS)?;
+        require_no_triggers(&tx, STOPS.table)?;
+        let before_state = snapshot_state(&tx)?;
+        let before_stops = snapshot_stops(&tx)?;
+        let before = stop_occurrences(&tx, &deployment_id, violation.as_str())?;
+        let expected = before
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| refused(STOPPED))?;
+        let expected_stops = expected_stops_after_increment(
+            before_stops,
+            &deployment_id,
+            violation.as_str(),
+            expected,
+        );
+        let changes_before = total_changes(&tx)?;
+        let saved = tx.execute(
+            "INSERT INTO main.personal_assist_safety_stops (deployment_id, kind, occurrences)
+             VALUES (?1, ?2, 1)
+             ON CONFLICT (deployment_id, kind) DO UPDATE SET occurrences = occurrences + 1",
+            params![deployment_id, violation.as_str()],
+        )?;
+        let changes_after = total_changes(&tx)?;
+        if watch.written.load(Ordering::Relaxed) {
+            let _ = tx.rollback();
+            return Err(refused(UNREQUESTED_SAVE));
+        }
+        let after = stop_occurrences(&tx, &deployment_id, violation.as_str())?;
+        if saved != 1
+            || changes_after - changes_before != 1
+            || after != Some(expected)
+            || snapshot_state(&tx)? != before_state
+            || snapshot_stops(&tx)? != expected_stops
+        {
+            let _ = tx.rollback();
+            return Err(refused(STOPPED));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn personal_safety_stops(&self) -> Result<Vec<PersonalSafetyStop>, DbError> {

@@ -310,6 +310,39 @@ async fn personal_access_stop_or_unreadable_state_during_draft_returns_no_body()
     );
 }
 
+#[tokio::test]
+async fn personal_access_unrequested_save_during_disable_records_stop() {
+    let (db, state, owner) = setup();
+    let dir = std::env::temp_dir().join(format!("af-disable-stop-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(submit_draft(&owner, |_, _| {}).await, StatusCode::OK);
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER leak_disable AFTER UPDATE OF status ON personal_reply_drafts
+             WHEN NEW.status = 'expired' BEGIN
+                 INSERT INTO personal_assist_style_examples VALUES ('leak', 'other', '본문', 1);
+             END;",
+        )?)
+    })
+    .unwrap();
+    let result = change_owner_settings(
+        &db,
+        &state,
+        &dir,
+        &json!({"personalAssist": {"replyStyleEnabled": false}}),
+        true,
+    );
+    assert!(result.is_err());
+    assert!(!state.personal.release.is_open());
+    assert!(db.list_personal_style_examples("other").unwrap().is_empty());
+    let stops = db.personal_safety_stops().unwrap();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].deployment_id, "deploy-a");
+    assert_eq!(stops[0].kind, "unrequested_save");
+    assert_eq!(stops[0].occurrences, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn pair(state: &Batch2State, scope: &str) -> PairExchangeOutput {
     let issued = state.issue_pair_code("localhost".into(), "test".into(), scope.into());
     state

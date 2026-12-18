@@ -447,7 +447,7 @@ pub(crate) fn invalidate_all_open_suggestions_on_conn(
     now_ms: i64,
 ) -> Result<usize, DbError> {
     Ok(conn.execute(
-        "UPDATE personal_assist_exposures SET status = 'invalidated', closed_at_ms = ?1 \
+        "UPDATE main.personal_assist_exposures SET status = 'invalidated', closed_at_ms = ?1 \
          WHERE status IN ('reserved', 'shown')",
         [now_ms],
     )?)
