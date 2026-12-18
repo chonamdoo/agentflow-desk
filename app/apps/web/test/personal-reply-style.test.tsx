@@ -21,11 +21,13 @@ const empty = { accountId: "mine", styleActive: false, examples: [] };
 const full = { accountId: "mine", styleActive: true, examples: [saved] };
 
 beforeEach(() => {
+  vi.stubGlobal("BroadcastChannel", undefined);
   useConnectionStore.setState({ auth: "ok", disconnected: false, checkingDrafts: false });
   useLocaleStore.getState().setLanguage("en");
 });
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   act(() => useConnectionStore.setState(useConnectionStore.getInitialState()));
 });
 function setup(available = true, status?: NetworkStatus) {

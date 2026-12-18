@@ -26,23 +26,23 @@ function watchVisibility(notify: () => void) {
 }
 
 export function usePersonalStyleScope() {
+  const scope = usePersonalAssistScope();
+  const hidden = useSyncExternalStore(
+    watchVisibility,
+    () => document.hidden,
+    () => true,
+  );
+  return hidden ? null : scope;
+}
+
+export function usePersonalAssistScope() {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const connected = useConnectionStore((s) => s.auth === "ok" && !s.checkingDrafts);
   const instance = useConnectionStore((s) => s.hostInstanceId);
   const scope = useConnectionStore((s) => s.draftScope);
   const account = useConnectionStore((s) => s.accountScope);
   const offline = useClientDisconnected();
-  const hidden = useSyncExternalStore(
-    watchVisibility,
-    () => document.hidden,
-    () => true,
-  );
-  if (
-    !connected ||
-    offline ||
-    hidden ||
-    !isCapabilityAvailable(capabilities, "personal_assist.reply_style")
-  )
+  if (!connected || offline || !isCapabilityAvailable(capabilities, "personal_assist.reply_style"))
     return null;
   return JSON.stringify([instance, scope, account]);
 }

@@ -170,6 +170,25 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.personalStyle.retryAccess": "권한 다시 확인",
   "settings.personalStyle.rejected":
     "예문을 저장하지 못했어요. 민감한 내용과 예문 개수 제한을 확인해 주세요.",
+  "settings.personalDraft.input": "개인 답장 초안",
+  "settings.personalDraft.help":
+    "이번만 적용을 누르면 저장한 예문과 이 초안을 AI 모델에 보내요. 답장은 발송하지 않아요. 초안을 직접 고치면 말투를 적용할 수 없어요.",
+  "settings.personalDraft.apply": "이번만 적용",
+  "settings.personalDraft.cancel": "적용 취소",
+  "settings.personalDraft.undo": "되돌리기",
+  "settings.personalDraft.pending": "말투를 적용하고 있어요.",
+  "settings.personalDraft.applied": "이 초안에 말투를 적용했어요.",
+  "settings.personalDraft.noExamples": "저장한 예문이 없어요. 예문을 저장한 뒤 적용해 주세요.",
+  "settings.personalDraft.examplesChanged": "예문이 바뀌어 적용하지 않았어요. 초안을 유지해요.",
+  "settings.personalDraft.unconfirmed": "적용 결과를 확인하지 못했어요. 다시 적용해 주세요.",
+  "settings.personalDraft.expired": "이 초안에는 더 이상 말투를 적용할 수 없어요.",
+  "settings.personalDraft.unverified":
+    "내용이 그대로인지 확인하지 못해 적용하지 않았어요. 원래 초안을 유지해요.",
+  "settings.personalDraft.cancelled": "적용을 취소했어요. 원래 초안을 유지해요.",
+  "settings.personalDraft.failed": "말투를 적용하지 못했어요. 원래 초안을 유지해요.",
+  "settings.personalDraft.ended": "연결이나 권한이 바뀌어 초안을 지웠어요.",
+  "settings.personalDraft.openFailed": "초안을 열지 못했어요.",
+  "settings.personalDraft.retryOpen": "초안 다시 열기",
   "settings.responseStyle.customLabel": "직접 입력 말투 규칙",
   "settings.responseStyle.customHelp":
     "여기에 적은 말투 규칙을 모든 프로바이더에 공통 적용합니다. 말투를 끄려면 '사용 안 함'을 선택하세요.",

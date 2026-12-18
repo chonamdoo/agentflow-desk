@@ -168,6 +168,26 @@ export const enSettings = {
   "settings.personalStyle.retryAccess": "Check access again",
   "settings.personalStyle.rejected":
     "Could not save the example. Check for sensitive information and the example limit.",
+  "settings.personalDraft.input": "Personal reply draft",
+  "settings.personalDraft.help":
+    "Apply once sends your saved examples and this draft to the AI model. It does not send the reply. You can't apply a style after editing the draft.",
+  "settings.personalDraft.apply": "Apply once",
+  "settings.personalDraft.cancel": "Cancel applying",
+  "settings.personalDraft.undo": "Undo",
+  "settings.personalDraft.pending": "Applying your style.",
+  "settings.personalDraft.applied": "Your style was applied to this draft.",
+  "settings.personalDraft.noExamples": "No saved examples. Save an example, then apply again.",
+  "settings.personalDraft.examplesChanged":
+    "Your examples changed, so the original draft was kept.",
+  "settings.personalDraft.unconfirmed": "Could not confirm the result. Apply again.",
+  "settings.personalDraft.expired": "A style can no longer be applied to this draft.",
+  "settings.personalDraft.unverified":
+    "Could not verify that the meaning stayed the same, so the original draft was kept.",
+  "settings.personalDraft.cancelled": "Applying was cancelled. The original draft was kept.",
+  "settings.personalDraft.failed": "Could not apply your style. The original draft was kept.",
+  "settings.personalDraft.ended": "The draft was cleared. Your connection or access changed.",
+  "settings.personalDraft.openFailed": "Could not open the draft.",
+  "settings.personalDraft.retryOpen": "Open draft again",
   "settings.responseStyle.customLabel": "Custom style rules",
   "settings.responseStyle.customHelp":
     "These tone rules apply across all providers. Choose None to turn off response style.",

@@ -45,3 +45,32 @@ export const PersonalStyleRevoked = z.strictObject({
   revoked: z.literal(true),
   deletedCount: z.int().nonnegative(),
 });
+const draftBody = z.string().refine((value) => value.trim().length > 0);
+export const PersonalDraft = z.strictObject({
+  requestId: id.refine((value) => value !== "." && value !== ".."),
+  draft: draftBody,
+});
+export type PersonalDraft = z.infer<typeof PersonalDraft>;
+export const PersonalStyledDraft = z.strictObject({
+  requestId: PersonalDraft.shape.requestId,
+  styledDraft: draftBody,
+});
+export const PersonalDraftStyleErrorCode = z.enum([
+  "invalid_request",
+  "invalid_request_id",
+  "draft_not_found",
+  "draft_expired",
+  "draft_pending",
+  "draft_cancelled",
+  "draft_failed",
+  "draft_store_failed",
+  "style_unavailable",
+  "style_pending",
+  "style_changed",
+  "style_failed",
+  "style_facts_unverified",
+]);
+export type PersonalDraftStyleErrorCode = z.infer<typeof PersonalDraftStyleErrorCode>;
+export const PersonalDraftStyleError = z.object({
+  error: z.object({ code: PersonalDraftStyleErrorCode }),
+});
