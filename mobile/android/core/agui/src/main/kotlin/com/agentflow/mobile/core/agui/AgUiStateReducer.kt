@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.agui
 
 import androidx.compose.runtime.Immutable
+import com.agentflow.mobile.core.model.A2UiRawJson
 import com.agentflow.mobile.core.model.BotBrowserActivityState
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.ImmutableMap
@@ -43,11 +44,16 @@ data class AgUiToolCall(
 )
 
 @Immutable
+data class AgUiRejection(val lastValidBlockId: String?)
+
+@Immutable
 data class AgUiActivity(
     val messageId: String,
     val activityType: String,
     val content: JsonObject,
     val updatedAt: Long,
+    val rejection: AgUiRejection? = null,
+    val botId: String? = null,
 )
 
 @Immutable
@@ -342,13 +348,17 @@ object AgUiStateReducer {
             }
 
             is AgUiEvent.ActivitySnapshot -> {
-                val updatedActivities = LinkedHashMap(state.activities)
-                val existing = updatedActivities[event.messageId]
-                val nextContent = if (event.replace || existing == null) {
-                    event.content
-                } else {
-                    JsonObject(existing.content + event.content)
+                val existing = state.activities[event.messageId]
+                if (crossesGenUiBoundary(existing, event.activityType)) {
+                    return state.copy(lastEventTimestamp = event.timestamp)
                 }
+                val isFull = event.replace || existing == null
+                val nextContent = if (isFull) event.content else JsonObject(existing?.content.orEmpty() + event.content)
+                if (A2UiRawJson.isGenUiActivity(event.activityType)) {
+                    val claimedBotIds = setOfNotNull(event.botId, A2UiRawJson.botId(event.content))
+                    return reduceGenUiActivity(state, event.messageId, event.activityType, claimedBotIds, event.timestamp, isFull) { nextContent }
+                }
+                val updatedActivities = LinkedHashMap(state.activities)
                 updatedActivities[event.messageId] = AgUiActivity(
                     messageId = event.messageId,
                     activityType = event.activityType,
@@ -365,7 +375,16 @@ object AgUiStateReducer {
 
             is AgUiEvent.ActivityDelta -> {
                 val existing = state.activities[event.messageId]
+                if (crossesGenUiBoundary(existing, event.activityType)) {
+                    return state.copy(lastEventTimestamp = event.timestamp)
+                }
                 val baseContent = existing?.content ?: JsonObject(emptyMap())
+                if (A2UiRawJson.isGenUiActivity(event.activityType)) {
+                    val claimedBotIds = setOfNotNull(event.botId)
+                    return reduceGenUiActivity(state, event.messageId, event.activityType, claimedBotIds, event.timestamp, isFull = false) {
+                        JsonPatchApplier.apply(baseContent, event.patch)
+                    }
+                }
                 val patched = runCatching {
                     JsonPatchApplier.apply(baseContent, event.patch)
                 }.getOrElse { error ->
@@ -388,6 +407,8 @@ object AgUiStateReducer {
                     lastEventTimestamp = event.timestamp,
                 )
             }
+
+            is AgUiEvent.GenUiRejected -> reduceGenUiRejected(state, event)
 
             is AgUiEvent.Custom -> {
                 val customObj = event.value as? JsonObject
@@ -560,6 +581,79 @@ object AgUiStateReducer {
         }
         return list.toImmutableSet()
     }
+
+    private fun crossesGenUiBoundary(existing: AgUiActivity?, activityType: String): Boolean =
+        existing != null &&
+            A2UiRawJson.isGenUiActivity(existing.activityType) != A2UiRawJson.isGenUiActivity(activityType)
+
+    private fun reduceGenUiRejected(state: AgUiStreamState, event: AgUiEvent.GenUiRejected): AgUiStreamState {
+        val existing = state.activities[event.messageId]
+        val isIgnored = crossesGenUiBoundary(existing, event.activityType) ||
+            setOfNotNull(existing?.botId, event.botId).size > 1 ||
+            existing?.rejection != null ||
+            (existing == null && !event.isTrustedSnapshot)
+        if (isIgnored) return state.copy(lastEventTimestamp = event.timestamp)
+        val closed = rejectedActivity(existing, event.messageId, event.activityType, event.botId, event.timestamp, payload = null)
+        return withGenUiActivity(state, closed)
+    }
+
+    private fun reduceGenUiActivity(
+        state: AgUiStreamState,
+        messageId: String,
+        activityType: String,
+        claimedBotIds: Set<String>,
+        timestamp: Long,
+        isFull: Boolean,
+        nextContent: () -> JsonObject,
+    ): AgUiStreamState {
+        val existing = state.activities[messageId]
+        val ignored = state.copy(lastEventTimestamp = timestamp)
+        val isClosed = existing?.rejection != null
+        val routedBotIds = claimedBotIds + setOfNotNull(existing?.botId)
+        if (routedBotIds.size > 1 || (!isFull && (existing == null || isClosed))) return ignored
+        val result = runCatching(nextContent)
+        val next = result.getOrNull()
+        val botIds = routedBotIds + setOfNotNull(next?.let(A2UiRawJson::botId))
+        val boundId = existing?.let(::boundBlockId)
+        val nextId = next?.takeIf(A2UiRawJson::acceptsBlock)?.let { A2UiRawJson.submissionId(messageId, it) }
+        val isSameBlock = nextId != null && (boundId == null || boundId == nextId)
+        val canReopen = !isClosed || existing?.botId == null || existing.botId in claimedBotIds
+        if (next != null && isSameBlock && botIds.size <= 1 && canReopen) {
+            return withGenUiActivity(state, AgUiActivity(messageId, activityType, next, timestamp, botId = botIds.singleOrNull()))
+        }
+        if (isClosed) return ignored
+        val closed = rejectedActivity(existing, messageId, activityType, routedBotIds.singleOrNull(), timestamp, payload = next)
+        val error = result.exceptionOrNull() ?: return withGenUiActivity(state, closed)
+        return withGenUiActivity(state, closed).copy(lastError = error.message ?: "ACTIVITY_DELTA patch failed")
+    }
+
+    private fun boundBlockId(activity: AgUiActivity): String? =
+        if (activity.rejection != null) {
+            activity.rejection.lastValidBlockId
+        } else {
+            A2UiRawJson.submissionId(activity.messageId, activity.content)
+        }
+
+    private fun rejectedActivity(
+        existing: AgUiActivity?,
+        messageId: String,
+        activityType: String,
+        botId: String?,
+        timestamp: Long,
+        payload: JsonObject?,
+    ): AgUiActivity = AgUiActivity(
+        messageId = messageId,
+        activityType = activityType,
+        content = A2UiRawJson.rejectedContent(existing?.content ?: payload?.let { JsonObject(it - "blockId") }),
+        updatedAt = timestamp,
+        rejection = AgUiRejection(existing?.let(::boundBlockId)),
+        botId = if (existing == null) botId else existing.botId,
+    )
+
+    private fun withGenUiActivity(state: AgUiStreamState, activity: AgUiActivity): AgUiStreamState = state.copy(
+        activities = (state.activities + (activity.messageId to activity)).toImmutableMap(),
+        lastEventTimestamp = activity.updatedAt,
+    )
 
     private fun reduceBrowserActivity(
         current: BotBrowserActivityState,

@@ -185,6 +185,7 @@ sealed interface AgUiEvent {
         val content: JsonObject,
         val replace: Boolean = true,
         override val timestamp: Long,
+        val botId: String? = null,
     ) : AgUiEvent
 
     @Immutable
@@ -192,6 +193,16 @@ sealed interface AgUiEvent {
         val messageId: String,
         val activityType: String,
         val patch: List<JsonPatchOp>,
+        override val timestamp: Long,
+        val botId: String? = null,
+    ) : AgUiEvent
+
+    @Immutable
+    data class GenUiRejected(
+        val messageId: String,
+        val activityType: String,
+        val botId: String?,
+        val isTrustedSnapshot: Boolean,
         override val timestamp: Long,
     ) : AgUiEvent
 

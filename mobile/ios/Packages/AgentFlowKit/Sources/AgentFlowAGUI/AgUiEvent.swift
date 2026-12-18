@@ -194,6 +194,7 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
         patch: [JsonPatchOp],
         timestamp: Int64
     )
+    case genUiActivity(GenUiActivityEvent)
     case custom(name: String, value: JsonValue, timestamp: Int64)
     case botBrowserStep(BotBrowserStep, timestamp: Int64)
     case botBrowserScreenshot(BotBrowserScreenshot, timestamp: Int64)
@@ -223,6 +224,7 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
         case content
         case snapshot
         case activityType
+        case botId
         case replace
         case patch
         case name
@@ -498,6 +500,9 @@ public enum AgUiEvent: Codable, Sendable, Equatable, Hashable {
             try container.encode(activityType, forKey: .activityType)
             try container.encode(patch, forKey: .patch)
             try container.encode(timestamp, forKey: .timestamp)
+        case .genUiActivity(let event):
+            try container.encodeIfPresent(event.botId, forKey: .botId)
+            try event.wireEvent.encode(to: encoder)
         case .custom(let name, let value, let timestamp):
             try container.encode("CUSTOM", forKey: .type)
             try container.encode(name, forKey: .name)

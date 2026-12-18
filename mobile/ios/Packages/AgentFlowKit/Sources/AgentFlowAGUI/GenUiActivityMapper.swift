@@ -20,43 +20,166 @@ public struct CoreGenUiBlock: Identifiable, Sendable, Equatable {
 
 public enum GenUiActivityMapper {
     public static let activityType = "genui"
+    static let messageIdPrefix = "\(activityType):"
+    static let rejectedContent: [String: JsonValue] = ["messages": .array([])]
 
-    public static func blocks(fromCoreGenuiBlocksJson json: String?, agentName: String) -> [CoreGenUiBlock] {
-        guard let json, let entries = try? JSONDecoder().decode(JsonValue.self, from: Data(json.utf8)) else { return [] }
-        return objects(entries).enumerated().compactMap { index, entry -> CoreGenUiBlock? in
-            guard case .object(var content)? = entry["block"] else { return nil }
-            let fenceIndex = number(entry["fenceIndex"]).map(Int.init) ?? index
-            let blockId = string(entry["blockId"]) ?? "core-fence-\(fenceIndex)"
-            content["blockId"] = .string(blockId)
-            content["status"] = .string("submitted")
-            let item = AgUiActivityItem(id: "\(activityType):\(blockId)", activityType: activityType, content: content, timestamp: 0)
-            return block(from: item, agentName: agentName).map { CoreGenUiBlock(fenceIndex: fenceIndex, block: $0) }
+    static func isGenUi(_ type: String) -> Bool {
+        type.utf8.map { (0x41...0x5A).contains($0) ? $0 + 0x20 : $0 } == Array(activityType.utf8)
+    }
+
+    static func verifiedBlockId(of content: [String: JsonValue], messageId: String) -> String? {
+        guard content != rejectedContent, isWellFormed(content),
+              let external = A2UiIdentity(text: messageBlockId(messageId)).value else { return nil }
+        switch A2UiIdentity(content["blockId"]) {
+        case .absent: return external
+        case .exact(let id): return id
+        case .null, .blank, .malformed: return nil
         }
     }
 
-    public static func block(from item: AgUiActivityItem, agentName: String) -> GenUiBlock? {
-        guard item.activityType.lowercased() == activityType else { return nil }
-        let c = item.content
-        let prefix = "\(activityType):"
-        let blockId = string(c["blockId"]) ?? (item.id.hasPrefix(prefix) ? String(item.id.dropFirst(prefix.count)) : item.id)
-        let isSubmitted = string(c["status"]) == "submitted"
-        let kind = string(c["kind"]) ?? ""
+    private static func messageBlockId(_ messageId: String) -> String {
+        messageId.hasPrefix(messageIdPrefix) ? String(messageId.dropFirst(messageIdPrefix.count)) : messageId
+    }
 
-        let a2uiSource: [String: JsonValue]?
-        if case .object(let embedded)? = c["a2ui"] {
-            a2uiSource = embedded
-        } else if c["components"] != nil {
-            a2uiSource = c
-        } else {
-            a2uiSource = nil
+    private static func isWellFormed(_ content: [String: JsonValue]) -> Bool {
+        A2UiSurfaceReader.isBounded(content) && isValidBotId(content["botId"])
+    }
+
+    static func isValidBotId(_ raw: JsonValue?) -> Bool {
+        raw == nil || exactBotId(raw) != nil
+    }
+
+    static func exactBotId(_ raw: JsonValue?) -> String? {
+        guard let text = raw?.stringValue, A2UiIdentity(text: text).value == text else { return nil }
+        return text
+    }
+
+    public static func blocks(fromCoreGenuiBlocksJson json: String?, agentName: String) -> [CoreGenUiBlock] {
+        guard let json, let entries = try? A2UiLosslessJson.storedEntries(in: json) else { return [] }
+        return entries.enumerated().compactMap { index, entry -> CoreGenUiBlock? in
+            guard entry.hasObjectBlock || entry.isMalformed else { return nil }
+            let fenceIndex = number(entry.fenceIndex).flatMap { Int(exactly: $0) } ?? index
+            let stored = entry.isMalformed ? nil : entry.block?.objectValue
+            guard !entry.isMalformed, !hasUnusableId(stored?["blockId"]) else {
+                let id = rejectedId("\(fenceIndex):\(string(entry.blockId) ?? "")")
+                let block = rejectedStoredBlock(id: id, code: "invalid_surface", content: stored, agentName: agentName)
+                return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
+            }
+            let blockId: String
+            switch A2UiIdentity(entry.blockId) {
+            case .absent:
+                blockId = "core-fence-\(fenceIndex)"
+            case .exact(let id):
+                blockId = id
+            case .null, .blank, .malformed:
+                let id = rejectedId("\(fenceIndex):\(string(entry.blockId) ?? "")")
+                let block = rejectedStoredBlock(id: id, code: "invalid_block_id", content: stored, agentName: agentName)
+                return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
+            }
+            guard entry.isAcceptable, var content = stored, isWellFormed(content) else {
+                let block = rejectedStoredBlock(id: blockId, code: "invalid_surface", content: stored, agentName: agentName)
+                return CoreGenUiBlock(fenceIndex: fenceIndex, block: block)
+            }
+            if isStoredChoice(content) { content = withoutSurface(content) }
+            content["blockId"] = .string(blockId)
+            content["status"] = .string("submitted")
+            let item = AgUiActivityItem(id: "\(activityType):\(blockId)", activityType: activityType, content: content, timestamp: 0)
+            return block(from: item, agentName: agentName, isVerified: true)
+                .map { CoreGenUiBlock(fenceIndex: fenceIndex, block: $0) }
         }
+    }
 
-        if let a2uiObj = a2uiSource {
-            let surface = parseA2UiSurface(a2uiObj, fallbackSurfaceId: blockId)
-            switch A2UiSurfaceValidator.validate(surface, agentName: agentName, isSubmitted: isSubmitted) {
+    private static func rejectedStoredBlock(
+        id: String, code: String, content: [String: JsonValue]?, agentName: String, isSubmitted: Bool = true
+    ) -> GenUiBlock {
+        GenUiBlock(
+            id: id,
+            rawKind: "a2ui_rejected:\(code)",
+            agentName: agentName,
+            title: string(content?["title"]) ?? "",
+            plainTextFallback: string(content?["fallback"]) ?? "유효하지 않은 A2UI 블록입니다.",
+            isSubmitted: isSubmitted
+        )
+    }
+
+    private static func hasUnusableId(_ declared: JsonValue?) -> Bool {
+        switch A2UiIdentity(declared) {
+        case .null, .blank, .malformed: return true
+        case .absent, .exact: return false
+        }
+    }
+
+    public static func storedBlocks(inSessionDetail data: Data) -> (sources: [String?], envelope: Data)? {
+        try? A2UiLosslessJson.sessionBlocks(in: data)
+    }
+
+    private static func isStoredChoice(_ block: [String: JsonValue]) -> Bool {
+        guard A2UiIdentity(block["kind"]).value?.lowercased() == GenUiAllowedKind.choiceList.rawValue else { return false }
+        let nested = block["content"]?.objectValue
+        let containers = [nested?["payload"]?.objectValue, nested, block["payload"]?.objectValue, block]
+        return containers.compactMap { $0 }.contains {
+            $0["options"]?.arrayValue != nil || $0["items"]?.arrayValue != nil
+        }
+    }
+
+    static func withoutSurface(_ block: [String: JsonValue]) -> [String: JsonValue] {
+        let removedKeys = A2UiSurfaceReader.operationNames.union(["a2ui", "components", "messages"])
+        var result = block.filter { !removedKeys.contains($0.key) }
+        switch block["content"] {
+        case .array?:
+            result["content"] = nil
+        case .object(let nested)?:
+            result["content"] = .object(nested.filter { !removedKeys.contains($0.key) })
+        default:
+            break
+        }
+        return result
+    }
+
+    private static func rejectedId(_ raw: String) -> String {
+        let digest = raw.utf8.reduce(UInt64(0xCBF2_9CE4_8422_2325)) { ($0 ^ UInt64($1)) &* 0x100_0000_01B3 }
+        return "rejected-" + String(digest, radix: 16)
+    }
+
+    public static func block(from item: AgUiActivityItem, agentName: String) -> GenUiBlock? {
+        block(from: item, agentName: agentName, isVerified: false)
+    }
+
+    private static func block(from item: AgUiActivityItem, agentName: String, isVerified: Bool) -> GenUiBlock? {
+        guard isGenUi(item.activityType) else { return nil }
+        let c = item.content
+        let messageBlockId = Self.messageBlockId(item.id)
+        let rawBlockId = string(c["blockId"]) ?? messageBlockId
+        let hasBoundedId = A2UiIdentity.fits(rawBlockId)
+        let blockId = hasBoundedId ? rawBlockId : rejectedId(rawBlockId)
+        let isSubmitted = string(c["status"]) == "submitted"
+        let rawKind = string(c["kind"]) ?? ""
+        let kind = rawKind.isEmpty || (hasBoundedId && A2UiIdentity.fits(rawKind)) ? rawKind : "unsupported"
+
+        let submissionId = item.boundBlockId ?? exactSubmissionId(declared: c["blockId"], messageBlockId: messageBlockId)
+        let safeId = submissionId ?? rejectedId(rawBlockId)
+        guard !item.isRejected, isVerified || isWellFormed(c) else {
+            return rejectedStoredBlock(
+                id: safeId, code: "invalid_surface", content: c, agentName: agentName, isSubmitted: isSubmitted
+            )
+        }
+        let read = A2UiSurfaceReader.read(c, blockId: safeId)
+        if read != .absent {
+            var result = A2UiValidationResult.rejected(
+                code: "invalid_surface", message: "Unreadable A2UI surface", fallbackText: "유효하지 않은 A2UI 블록입니다."
+            )
+            if case .ready(let surface, let replayed) = read, let submissionId {
+                result = validate(surface, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted) ?? result
+                if !replayed, case .valid(let flat) = result {
+                    result = A2UiSurfaceValidator.relabel(
+                        flat, title: string(c["title"]), submitLabel: string(c["submitLabel"])
+                    )
+                }
+            }
+            switch result {
             case .rejected(let code, _, let fallbackText):
                 return GenUiBlock(
-                    id: blockId,
+                    id: safeId,
                     rawKind: "a2ui_rejected:\(code)",
                     agentName: agentName,
                     title: string(c["title"]) ?? "",
@@ -64,13 +187,16 @@ public enum GenUiActivityMapper {
                     isSubmitted: isSubmitted
                 )
             case .valid(let validatedBlock):
-                if kind.isEmpty {
-                    return attachDecisionEvidence(to: validatedBlock, content: c)
-                }
+                return attachDecisionEvidence(to: validatedBlock, content: c)
             }
         }
 
         guard !kind.isEmpty else { return nil }
+        guard !hasBoundedId || (submissionId != nil && !hasUnusableId(c["blockId"])) else {
+            return rejectedStoredBlock(
+                id: safeId, code: "invalid_surface", content: c, agentName: agentName, isSubmitted: isSubmitted
+            )
+        }
         let title = string(c["title"]) ?? ""
         let normalizedKind = kind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let allowOptions = allowsOptions(for: normalizedKind)
@@ -109,7 +235,7 @@ public enum GenUiActivityMapper {
             fieldsSource = rootFields.isEmpty ? objects(payloadObj?["fields"]) : rootFields
         }
         let baseBlock = GenUiBlock(
-            id: blockId,
+            id: submissionId ?? blockId,
             rawKind: kind,
             agentName: agentName,
             title: title,
@@ -212,57 +338,27 @@ public enum GenUiActivityMapper {
         )
     }
 
-    private static func parseA2UiSurface(_ obj: [String: JsonValue], fallbackSurfaceId: String) -> A2UiSurface {
-        let surfaceId = string(obj["surfaceId"]) ?? fallbackSurfaceId
-        let root = string(obj["root"]) ?? string(obj["rootId"]) ?? "root"
-        let kindHint = string(obj["kindHint"]) ?? string(obj["kind"])
-        let nodes = objects(obj["components"]).compactMap { parseNode($0) }
-        let dataModel: [String: A2UiValue]
-        if case .object(let dm)? = obj["dataModel"] {
-            dataModel = dm.mapValues(toA2UiValue)
-        } else {
-            dataModel = [:]
+    private static func exactSubmissionId(declared: JsonValue?, messageBlockId: String) -> String? {
+        switch A2UiIdentity(declared) {
+        case .absent, .null: return A2UiIdentity(text: messageBlockId).value
+        case .exact(let id): return id
+        case .blank, .malformed: return nil
         }
-        return A2UiSurface(
-            surfaceId: surfaceId,
-            root: root,
-            kindHint: kindHint,
-            components: nodes,
-            dataModel: dataModel
+    }
+
+    private static func validate(
+        _ surface: A2UiSurface, submissionId: String, agentName: String, isSubmitted: Bool
+    ) -> A2UiValidationResult? {
+        let submittable = A2UiSurface(
+            surfaceId: submissionId,
+            root: surface.root,
+            kindHint: surface.kindHint,
+            components: surface.components,
+            dataModel: surface.dataModel
         )
-    }
-
-    private static func parseNode(_ obj: [String: JsonValue]) -> A2UiComponentNode? {
-        guard let id = string(obj["id"]), !id.isEmpty,
-              let comp = string(obj["component"]) ?? string(obj["type"]), !comp.isEmpty else {
-            return nil
-        }
-        let propsSource: [String: JsonValue]
-        if case .object(let nested)? = obj["props"] {
-            propsSource = nested
-        } else {
-            propsSource = obj
-        }
-        let child = string(obj["child"]) ?? string(propsSource["child"])
-        let children = strings(obj["children"] ?? propsSource["children"])
-        let excluded: Set<String> = ["id", "component", "type", "child", "children", "props"]
-        var props: [String: A2UiValue] = [:]
-        for (k, v) in propsSource where !excluded.contains(k) {
-            props[k] = toA2UiValue(v)
-        }
-        return A2UiComponentNode(id: id, component: comp, child: child, children: children, props: props)
-    }
-
-    private static func toA2UiValue(_ value: JsonValue) -> A2UiValue {
-        switch value {
-        case .string(let s): return .string(s)
-        case .double(let d): return .number(d)
-        case .int(let i): return .number(Double(i))
-        case .bool(let b): return .bool(b)
-        case .array(let arr): return .array(arr.map(toA2UiValue))
-        case .object(let dict): return .object(dict.mapValues(toA2UiValue))
-        case .null: return .null
-        }
+        let result = A2UiSurfaceValidator.validate(submittable, agentName: agentName, isSubmitted: isSubmitted)
+        if case .valid(let block) = result, let declared = surface.kindHint, declared != block.rawKind { return nil }
+        return result
     }
 
     private static func string(_ v: JsonValue?) -> String? {

@@ -44,12 +44,63 @@ public struct AgUiActivityItem: Identifiable, Sendable, Equatable {
     public let activityType: String
     public var content: [String: JsonValue]
     public var timestamp: Int64
+    private(set) var boundBlockId: String?
+    private(set) var boundBotId: String?
+    private(set) var isRejected = false
 
     public init(id: String, activityType: String, content: [String: JsonValue], timestamp: Int64) {
         self.id = id
         self.activityType = activityType
         self.content = content
         self.timestamp = timestamp
+    }
+
+    init(opening event: GenUiActivityEvent) {
+        self.init(id: event.messageId, activityType: event.activityType, content: [:], timestamp: event.timestamp)
+        boundBotId = event.claimedBotId
+    }
+
+    mutating func applyGenUi(_ event: GenUiActivityEvent) -> Bool {
+        guard isTarget(of: event) else { return false }
+        switch event.change {
+        case .rejectedSnapshot, .rejectedUpdate:
+            return rejectGenUi()
+        case .snapshot(let incoming, let replace):
+            let canRecover = replace && (boundBotId == nil || boundBotId == event.claimedBotId)
+            guard !isRejected || canRecover else { return false }
+            return commitGenUi(replace ? incoming : content.merging(incoming) { _, next in next }, from: event)
+        case .patch(let operations):
+            guard !isRejected else { return false }
+            guard A2UiSurfaceReader.isSafePatch(operations),
+                  let patched = try? JsonPatchReducer.apply(operations, to: content) else { return rejectGenUi() }
+            return commitGenUi(patched, from: event)
+        }
+    }
+
+    private func isTarget(of event: GenUiActivityEvent) -> Bool {
+        guard GenUiActivityMapper.isGenUi(activityType), id.utf8.elementsEqual(event.messageId.utf8),
+              !event.hasConflictingBotIds else { return false }
+        return boundBotId == nil || event.claimedBotId == nil || boundBotId == event.claimedBotId
+    }
+
+    private mutating func commitGenUi(_ candidate: [String: JsonValue], from event: GenUiActivityEvent) -> Bool {
+        let contentBotId = GenUiActivityMapper.exactBotId(candidate["botId"])
+        let botId = boundBotId ?? event.claimedBotId ?? contentBotId
+        guard let blockId = GenUiActivityMapper.verifiedBlockId(of: candidate, messageId: id),
+              boundBlockId == nil || boundBlockId == blockId,
+              contentBotId == nil || contentBotId == botId else { return rejectGenUi() }
+        content = candidate
+        timestamp = event.timestamp
+        boundBlockId = blockId
+        boundBotId = botId
+        isRejected = false
+        return true
+    }
+
+    private mutating func rejectGenUi() -> Bool {
+        content = GenUiActivityMapper.rejectedContent
+        isRejected = true
+        return false
     }
 }
 
@@ -302,6 +353,24 @@ public enum AgUiStateReducer {
                 next.patchFailureCount += 1
             }
 
+        case .genUiActivity(let event):
+            applyGenUi(event, to: &next)
+
+        case .activitySnapshot(let messageId, let activityType, let content, let replace, let timestamp)
+            where GenUiActivityMapper.isGenUi(activityType):
+            let change = GenUiActivityEvent.Change.snapshot(content: content, replace: replace)
+            applyGenUi(
+                GenUiActivityEvent(messageId: messageId, activityType: activityType, change: change, timestamp: timestamp),
+                to: &next
+            )
+
+        case .activityDelta(let messageId, let activityType, let patch, let timestamp)
+            where GenUiActivityMapper.isGenUi(activityType):
+            applyGenUi(
+                GenUiActivityEvent(messageId: messageId, activityType: activityType, change: .patch(patch), timestamp: timestamp),
+                to: &next
+            )
+
         case .activitySnapshot(let messageId, let activityType, let content, let replace, let timestamp):
             switch activityType {
             case "BOT_BROWSER_STEP":
@@ -323,13 +392,13 @@ public enum AgUiStateReducer {
                 break
             }
             if let index = next.activities.firstIndex(where: { $0.id == messageId }) {
-                if replace {
-                    next.activities[index].content = content
-                } else {
-                    for (key, value) in content {
-                        next.activities[index].content[key] = value
-                    }
+                guard !GenUiActivityMapper.isGenUi(next.activities[index].activityType) else {
+                    next.patchFailureCount += 1
+                    return next
                 }
+                next.activities[index].content = replace
+                    ? content
+                    : next.activities[index].content.merging(content) { _, incoming in incoming }
                 next.activities[index].timestamp = timestamp
             } else {
                 next.activities.append(
@@ -344,11 +413,12 @@ public enum AgUiStateReducer {
 
         case .activityDelta(let messageId, let activityType, let patch, let timestamp):
             if let index = next.activities.firstIndex(where: { $0.id == messageId }) {
+                guard !GenUiActivityMapper.isGenUi(next.activities[index].activityType) else {
+                    next.patchFailureCount += 1
+                    return next
+                }
                 do {
-                    next.activities[index].content = try JsonPatchReducer.apply(
-                        patch,
-                        to: next.activities[index].content
-                    )
+                    next.activities[index].content = try JsonPatchReducer.apply(patch, to: next.activities[index].content)
                     next.activities[index].timestamp = timestamp
                 } catch {
                     next.patchFailureCount += 1
@@ -575,6 +645,18 @@ public enum AgUiStateReducer {
         state.roomProgressByRoomId[progress.roomId] = progress
         state.lastProgressTimestampMs = timestamp
         state.lastHeartbeatSequence += 1
+    }
+
+    private static func applyGenUi(_ event: GenUiActivityEvent, to state: inout AgUiSessionState) {
+        var isApplied = false
+        if let index = state.activities.firstIndex(where: { $0.id == event.messageId }) {
+            isApplied = state.activities[index].applyGenUi(event)
+        } else if event.createsActivity, !event.hasConflictingBotIds {
+            var activity = AgUiActivityItem(opening: event)
+            isApplied = activity.applyGenUi(event)
+            state.activities.append(activity)
+        }
+        if !isApplied { state.patchFailureCount += 1 }
     }
 
     private static func decodeFromContent<T: Decodable>(_ type: T.Type, content: [String: JsonValue]) -> T? {

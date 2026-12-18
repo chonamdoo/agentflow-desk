@@ -413,6 +413,28 @@ public enum A2UiSurfaceValidator {
         return .rejected(code: "invalid_composition", message: "Surface does not match the 6 allowed compositions", fallbackText: fallback)
     }
 
+    public static func relabel(_ block: GenUiBlock, title: String?, submitLabel: String?) -> A2UiValidationResult {
+        func visible(_ text: String?) -> String? {
+            guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return text
+        }
+        let button = visible(submitLabel) ?? block.submitLabel
+        let lowered = (button ?? "").lowercased()
+        if forbiddenWords.contains(where: { lowered.contains($0) }) {
+            return .rejected(
+                code: "authority_mimicry", message: "Button mimics approval", fallbackText: block.plainTextFallback
+            )
+        }
+        let labeled = GenUiBlock(
+            id: block.id, rawKind: block.rawKind, agentName: block.agentName, title: visible(title) ?? block.title,
+            subtitle: block.subtitle, submitLabel: button, fields: block.fields, options: block.options,
+            progressItems: block.progressItems, columns: block.columns, rows: block.rows,
+            plainTextFallback: block.plainTextFallback, isSubmitted: block.isSubmitted,
+            blockClaims: block.blockClaims, decisionEvidence: block.decisionEvidence
+        )
+        return checkTitle(labeled, fallback: block.plainTextFallback)
+    }
+
     private static func checkTitle(_ block: GenUiBlock, fallback: String) -> A2UiValidationResult {
         let lower = block.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.contains("agentflow 검증 요약") || lower.contains("actiondescriptor") {

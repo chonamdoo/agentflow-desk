@@ -168,7 +168,21 @@ public struct SseLineParser: Sendable {
     }
 
     public static func decodeAgUiEvent(from frame: SseFrame) throws -> AgUiEvent {
-        let data = Data(frame.data.utf8)
-        return try JSONDecoder().decode(AgUiEvent.self, from: data)
+        switch A2UiLosslessJson.genUiEnvelope(in: frame.data) {
+        case .dispatch(let event): return .genUiActivity(event)
+        case .untrusted: throw GenUiEnvelopeError.untrustedIdentity
+        case .ordinary: return try decodeOrdinaryEvent(from: frame)
+        }
+    }
+
+    private static func decodeOrdinaryEvent(from frame: SseFrame) throws -> AgUiEvent {
+        let event = try JSONDecoder().decode(AgUiEvent.self, from: Data(frame.data.utf8))
+        switch event {
+        case .activitySnapshot(_, let activityType, _, _, _) where GenUiActivityMapper.isGenUi(activityType),
+             .activityDelta(_, let activityType, _, _) where GenUiActivityMapper.isGenUi(activityType):
+            throw GenUiEnvelopeError.unverifiedEnvelope
+        default:
+            return event
+        }
     }
 }

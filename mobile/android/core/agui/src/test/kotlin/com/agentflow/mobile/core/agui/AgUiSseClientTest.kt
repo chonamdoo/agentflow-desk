@@ -63,6 +63,40 @@ class AgUiSseClientTest {
     }
 
     @Test
+    fun genUiFramesOfAnotherBotAreNotDispatched() = runTest {
+        fun card(messageId: String, botId: String) =
+            """{"type":"ACTIVITY_SNAPSHOT","messageId":"$messageId",$botId"activityType":"genui","content":{"blockId":"gen_1"},"timestamp":10}"""
+        val frames = listOf(
+            card("genui:own", "\"botId\":\"bot-42\","),
+            card("genui:foreign", "\"botId\":\"bot-7\","),
+            card("genui:implicit", ""),
+        )
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream; charset=utf-8")
+                .setBody(frames.joinToString("") { "data: $it\n\n" }),
+        )
+        server.start()
+        try {
+            val signals = AgUiSseClient(httpClient = OkHttpClient()).streamBot(
+                baseUrl = server.url("/").toString().trimEnd('/'),
+                botId = "bot-42",
+                bearerToken = null,
+                once = true,
+            ).toList()
+
+            val snapshots = signals.filterIsInstance<AgUiStreamSignal.EventReceived>().map { it.event as AgUiEvent.ActivitySnapshot }
+            assertEquals(listOf("genui:own", "genui:implicit"), snapshots.map { it.messageId })
+            assertEquals(listOf("bot-42", "bot-42"), snapshots.map { it.botId })
+            assertEquals(1, signals.filterIsInstance<AgUiStreamSignal.StreamError>().size)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun encodesBotIdSlashAndRunIdQueryAndRejectsInvalidTemplates() {
         val client = AgUiSseClient(httpClient = OkHttpClient())
         val encodedUrl = client.buildStreamUrl(
