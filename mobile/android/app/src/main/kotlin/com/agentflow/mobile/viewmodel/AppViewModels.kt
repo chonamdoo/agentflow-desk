@@ -1478,7 +1478,7 @@ class BotLiveViewModel @Inject constructor(
     }
 
     fun reportChatAttachmentError(message: String) {
-        mutableComposerState.value = BotChatComposerReducer.failed(mutableComposerState.value, message)
+        mutableComposerState.value = mutableComposerState.value.copy(errorMessage = message)
     }
 
     fun sendChatMessage(botId: String) {

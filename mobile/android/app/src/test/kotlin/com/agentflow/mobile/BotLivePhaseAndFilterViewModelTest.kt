@@ -17,6 +17,7 @@ import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BotTemplateCategory
 import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
@@ -915,6 +916,62 @@ class BotLivePhaseAndFilterViewModelTest {
         runCurrent()
         assertEquals("한 번만 보낼 말", vm.composerState.value.input)
         assertFalse(vm.composerState.value.isSending)
+        vm.resetConnection()
+    }
+
+    private fun textAttachment(id: String) = ChatAttachmentDraft(
+        id = id,
+        name = "$id.txt",
+        mimeType = "text/plain",
+        dataBase64 = "YQ==",
+        sizeBytes = 1L,
+    )
+
+    @Test
+    fun deliveryWhileAnotherBotIsOpenKeepsTextAndAttachmentAddedAfterSending() = runTest(mainDispatcher) {
+        val repo = GatedSendRepository()
+        val vm = gatedViewModel(repo)
+        vm.attach(sampleBot("bot-a"))
+        runCurrent()
+        vm.editChatInput("한 번만 보낼 말")
+        vm.addChatAttachment(textAttachment("sent"))
+        vm.sendChatMessage("bot-a")
+        runCurrent()
+        vm.editChatInput("이어서 쓴 말")
+        vm.addChatAttachment(textAttachment("added"))
+        vm.attach(sampleBot("bot-b"))
+        runCurrent()
+        repo.gate.complete(delivered("bot-a"))
+        runCurrent()
+
+        vm.attach(sampleBot("bot-a"))
+        runCurrent()
+        assertEquals("이어서 쓴 말", vm.composerState.value.input)
+        assertEquals(listOf("added"), vm.composerState.value.attachments.map { it.id })
+        assertFalse(vm.composerState.value.isSending)
+        assertEquals(listOf("bot-a"), repo.sentBotIds)
+        vm.resetConnection()
+    }
+
+    @Test
+    fun attachmentErrorDuringDeliveryDoesNotAllowSecondSend() = runTest(mainDispatcher) {
+        val repo = GatedSendRepository()
+        val vm = gatedViewModel(repo)
+        vm.attach(sampleBot("bot-a"))
+        runCurrent()
+        vm.editChatInput("한 번만 보낼 말")
+        vm.sendChatMessage("bot-a")
+        runCurrent()
+        vm.reportChatAttachmentError("첨부 오류")
+        assertEquals("첨부 오류", vm.composerState.value.errorMessage)
+        assertTrue(vm.composerState.value.isSending)
+        vm.sendChatMessage("bot-a")
+        runCurrent()
+        assertEquals(listOf("bot-a"), repo.sentBotIds)
+        repo.gate.complete(delivered("bot-a"))
+        runCurrent()
+        assertFalse(vm.composerState.value.isSending)
+        assertEquals("", vm.composerState.value.input)
         vm.resetConnection()
     }
 }
