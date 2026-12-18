@@ -194,6 +194,7 @@ SERVER_TEST_TARGETS=(
   "lsp_manager_ls7_e2e"
   "personal_assist_e2e"
   "personal_assist_release_e2e"
+  "bot_delete_resend_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(

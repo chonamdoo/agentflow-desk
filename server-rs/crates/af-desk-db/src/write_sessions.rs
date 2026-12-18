@@ -2523,7 +2523,10 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let canonical_bot = canonical_bot_id_on_conn(tx, &raw_bot_id)?;
                 let effective_conv = if conv_id.is_empty() {
-                    format!("conv-{canonical_bot}")
+                    crate::write_bots::resolve_default_bot_conversation_id_on_conn(
+                        tx,
+                        &canonical_bot,
+                    )?
                 } else {
                     conv_id.clone()
                 };

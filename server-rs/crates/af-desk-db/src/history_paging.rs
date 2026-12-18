@@ -297,6 +297,10 @@ fn resolve_bot_and_effective_conversation(
                            SELECT 1 FROM history_purge hp
                            WHERE hp.kind = 'bot_conversation' AND hp.owner_id = p.conversation_id
                        )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM bot_conversations bc
+                           WHERE bc.conversation_id = p.conversation_id AND bc.archived_at IS NOT NULL
+                       )
                      ORDER BY p.page_seq DESC
                      LIMIT 1",
                     [&canonical_bot_id],
@@ -305,21 +309,30 @@ fn resolve_bot_and_effective_conversation(
                 .optional()?;
             match latest_paged {
                 Some(cid) => cid,
-                None => conn
-                    .query_row(
-                        "SELECT conversation_id FROM bot_conversations
-                         WHERE bot_id = ?1
-                           AND NOT EXISTS (
-                               SELECT 1 FROM history_purge hp
-                               WHERE hp.kind = 'bot_conversation' AND hp.owner_id = bot_conversations.conversation_id
-                           )
-                         ORDER BY updated_at DESC, conversation_id DESC
-                         LIMIT 1",
-                        [&canonical_bot_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .unwrap_or_else(|| format!("conv-{canonical_bot_id}")),
+                None => {
+                    let latest_active: Option<String> = conn
+                        .query_row(
+                            "SELECT conversation_id FROM bot_conversations
+                             WHERE bot_id = ?1
+                               AND archived_at IS NULL
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM history_purge hp
+                                   WHERE hp.kind = 'bot_conversation' AND hp.owner_id = bot_conversations.conversation_id
+                               )
+                             ORDER BY updated_at DESC, conversation_id DESC
+                             LIMIT 1",
+                            [&canonical_bot_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    match latest_active {
+                        Some(cid) => cid,
+                        None => crate::write_bots::resolve_default_bot_conversation_id_on_conn(
+                            conn,
+                            &canonical_bot_id,
+                        )?,
+                    }
+                }
             }
         }
     };

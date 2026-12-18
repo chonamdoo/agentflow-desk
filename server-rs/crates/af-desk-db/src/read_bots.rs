@@ -1084,7 +1084,9 @@ impl DeskDb {
             if let Some(owner_id) = owner {
                 return Ok(owner_id == canonical_id);
             }
-            Ok(trimmed_conv == format!("conv-{canonical_id}"))
+            let default_conv =
+                crate::write_bots::resolve_default_bot_conversation_id_on_conn(conn, canonical_id)?;
+            Ok(trimmed_conv == default_conv)
         })
     }
 
