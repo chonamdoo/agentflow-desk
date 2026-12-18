@@ -1827,19 +1827,73 @@ fn is_claude_sidechain_event(val: &Value) -> bool {
         })
 }
 
-fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot, saw_result: bool) {
-    if val.get("type").and_then(Value::as_str) != Some("assistant") {
+fn claude_usage_object_has_token_fields(usage: &Value) -> bool {
+    if !usage.is_object() {
+        return false;
+    }
+    json_i64(usage, &["input_tokens", "inputTokens"]).is_some()
+        || json_i64(usage, &["output_tokens", "outputTokens"]).is_some()
+        || json_i64(
+            usage,
+            &[
+                "cache_read_input_tokens",
+                "cacheReadInputTokens",
+                "cache_read_tokens",
+                "cached_input_tokens",
+            ],
+        )
+        .is_some()
+        || json_i64(
+            usage,
+            &[
+                "cache_creation_input_tokens",
+                "cacheCreationInputTokens",
+                "cache_write_tokens",
+            ],
+        )
+        .is_some()
+        || json_i64(
+            usage,
+            &[
+                "thinking_tokens",
+                "thinkingTokens",
+                "reasoning_tokens",
+                "reasoningTokens",
+            ],
+        )
+        .is_some()
+        || usage
+            .get("cache_creation")
+            .or_else(|| usage.get("cacheCreation"))
+            .filter(|v| v.is_object())
+            .is_some_and(|cc| {
+                json_i64(cc, &["ephemeral_5m_input_tokens", "ephemeral5mInputTokens"]).is_some()
+                    || json_i64(cc, &["ephemeral_1h_input_tokens", "ephemeral1hInputTokens"])
+                        .is_some()
+            })
+}
+
+fn claude_model_usage_has_token_fields(model_usage: &Value) -> bool {
+    let Some(map) = model_usage.as_object() else {
+        return false;
+    };
+    map.values().any(claude_usage_object_has_token_fields)
+}
+
+fn apply_claude_message_usage_record(
+    val: &Value,
+    msg_id: Option<String>,
+    model: Option<String>,
+    usage: &Value,
+    snapshot: &mut CliUsageSnapshot,
+    saw_result: bool,
+) {
+    if snapshot.model.is_none() && model.is_some() {
+        snapshot.model = model;
+    }
+    if !usage.is_object() {
         return;
     }
-    let Some(message) = val.get("message").and_then(Value::as_object) else {
-        return;
-    };
-    if snapshot.model.is_none() {
-        snapshot.model = non_empty_trimmed(message.get("model"));
-    }
-    let Some(usage) = message.get("usage").filter(|u| u.is_object()) else {
-        return;
-    };
     let inp = json_i64(usage, &["input_tokens", "inputTokens"])
         .unwrap_or(0)
         .max(0);
@@ -1884,7 +1938,6 @@ fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot, sa
         return;
     }
     let is_sidechain = is_claude_sidechain_event(val);
-    let msg_id = non_empty_trimmed(message.get("id"));
     let (delta_inp, delta_out, delta_cr, delta_cw, delta_reas) = {
         let metrics = snapshot.cache_metrics_mut();
         let is_new_message = match msg_id.as_ref() {
@@ -1946,28 +1999,84 @@ fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot, sa
     }
 }
 
-fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
-    let has_result_tokens = res.get("usage").is_some_and(Value::is_object)
-        || res.get("modelUsage").is_some_and(Value::is_object);
-    if has_result_tokens {
-        snapshot.input_tokens = 0;
-        snapshot.output_tokens = 0;
-        snapshot.cache_read_tokens = 0;
-        snapshot.cache_write_tokens = 0;
-        snapshot.reasoning_tokens = 0;
-        snapshot.usage_observed = false;
+fn apply_claude_assistant_usage(val: &Value, snapshot: &mut CliUsageSnapshot, saw_result: bool) {
+    if val.get("type").and_then(Value::as_str) != Some("assistant") {
+        return;
     }
-    snapshot.reported_cost_usd = None;
+    let Some(message) = val.get("message").and_then(Value::as_object) else {
+        return;
+    };
+    let model = non_empty_trimmed(message.get("model"));
+    if snapshot.model.is_none() && model.is_some() {
+        snapshot.model = model.clone();
+    }
+    let Some(usage) = message.get("usage").filter(|u| u.is_object()) else {
+        return;
+    };
+    let msg_id = non_empty_trimmed(message.get("id"));
+    apply_claude_message_usage_record(val, msg_id, model, usage, snapshot, saw_result);
+}
 
+fn apply_claude_stream_event_usage(val: &Value, snapshot: &mut CliUsageSnapshot, saw_result: bool) {
+    if val.get("type").and_then(Value::as_str) != Some("stream_event") {
+        return;
+    }
+    let Some(event) = val.get("event").and_then(Value::as_object) else {
+        return;
+    };
+    match event.get("type").and_then(Value::as_str) {
+        Some("message_start") => {
+            let Some(message) = event.get("message").and_then(Value::as_object) else {
+                return;
+            };
+            let msg_id = non_empty_trimmed(message.get("id"));
+            let model = non_empty_trimmed(message.get("model"));
+            if snapshot.model.is_none() && model.is_some() {
+                snapshot.model = model.clone();
+            }
+            if msg_id.is_some() {
+                snapshot.cache_metrics_mut().active_stream_message_id = msg_id.clone();
+            }
+            if let Some(usage) = message.get("usage").filter(|u| u.is_object()) {
+                apply_claude_message_usage_record(val, msg_id, model, usage, snapshot, saw_result);
+            }
+        }
+        Some("message_delta") => {
+            let Some(usage) = event.get("usage").filter(|u| u.is_object()) else {
+                return;
+            };
+            let msg_id = snapshot
+                .cache_metrics
+                .as_deref()
+                .and_then(|m| m.active_stream_message_id.clone());
+            apply_claude_message_usage_record(val, msg_id, None, usage, snapshot, saw_result);
+        }
+        Some("message_stop") => {
+            if let Some(metrics) = snapshot.cache_metrics.as_deref_mut() {
+                metrics.active_stream_message_id = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
+    let mut parsed = CliUsageSnapshot::default();
     if let Some(m) = non_empty_trimmed(res.get("model")) {
-        snapshot.model = Some(m);
+        parsed.model = Some(m);
     }
     if let Some(cost) = json_f64(res, &["total_cost_usd", "cost_usd", "costUsd"])
         && cost >= 0.0
     {
-        snapshot.reported_cost_usd = Some(cost);
+        parsed.reported_cost_usd = Some(cost);
     }
-    if let Some(usage) = res.get("usage").filter(|u| u.is_object()) {
+    let mut has_granular_cw = false;
+    let mut parsed_w5m = 0;
+    let mut parsed_w1h = 0;
+    if let Some(usage) = res
+        .get("usage")
+        .filter(|u| claude_usage_object_has_token_fields(u))
+    {
         let inp_opt = json_i64(usage, &["input_tokens", "inputTokens"]);
         let out_opt = json_i64(usage, &["output_tokens", "outputTokens"]);
         let cr_opt = json_i64(
@@ -1996,46 +2105,53 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
                 "reasoningTokens",
             ],
         );
-        if inp_opt.is_some()
-            || out_opt.is_some()
-            || cr_opt.is_some()
-            || cw_opt.is_some()
-            || reas_opt.is_some()
-        {
-            snapshot.usage_observed = true;
-        }
-        snapshot.input_tokens = inp_opt.unwrap_or(0);
-        snapshot.output_tokens = out_opt.unwrap_or(0);
-        snapshot.cache_read_tokens = cr_opt.unwrap_or(0);
-        snapshot.cache_write_tokens = cw_opt.unwrap_or(0);
-        snapshot.reasoning_tokens = reas_opt.unwrap_or(0);
+        parsed.usage_observed = true;
+        parsed.input_tokens = inp_opt.unwrap_or(0);
+        parsed.output_tokens = out_opt.unwrap_or(0);
+        parsed.cache_read_tokens = cr_opt.unwrap_or(0);
+        parsed.cache_write_tokens = cw_opt.unwrap_or(0);
+        parsed.reasoning_tokens = reas_opt.unwrap_or(0);
         let (w5m, w1h, has_granular) =
-            extract_claude_cache_creation_split(usage, snapshot.cache_write_tokens);
-        if has_granular {
+            extract_claude_cache_creation_split(usage, parsed.cache_write_tokens);
+        has_granular_cw = has_granular;
+        parsed_w5m = w5m;
+        parsed_w1h = w1h;
+        if has_granular && parsed.cache_write_tokens == 0 {
+            parsed.cache_write_tokens = w5m + w1h;
+        }
+    }
+    if let Some(model_usage) = res.get("modelUsage") {
+        apply_claude_model_usage(model_usage, &mut parsed);
+    }
+
+    if let Some(m) = parsed.model.take() {
+        snapshot.model = Some(m);
+    }
+    if let Some(cost) = parsed.reported_cost_usd {
+        snapshot.reported_cost_usd = Some(cost);
+    }
+    if parsed.usage_observed && (parsed.has_tokens() || !snapshot.has_tokens()) {
+        snapshot.input_tokens = parsed.input_tokens;
+        snapshot.output_tokens = parsed.output_tokens;
+        snapshot.cache_read_tokens = parsed.cache_read_tokens;
+        snapshot.cache_write_tokens = parsed.cache_write_tokens;
+        snapshot.reasoning_tokens = parsed.reasoning_tokens;
+        snapshot.usage_observed = true;
+        if has_granular_cw {
             let metrics = snapshot.cache_metrics_mut();
-            metrics.cache_write_5m_tokens = Some(w5m);
-            metrics.cache_write_1h_tokens = Some(w1h);
-            if snapshot.cache_write_tokens == 0 {
-                snapshot.cache_write_tokens = w5m + w1h;
-            }
-        } else if snapshot.cache_write_1h_tokens().unwrap_or(0) == 0 {
+            metrics.cache_write_5m_tokens = Some(parsed_w5m);
+            metrics.cache_write_1h_tokens = Some(parsed_w1h);
+        } else if snapshot.cache_write_1h_tokens().unwrap_or(0) == 0
+            && (res
+                .get("usage")
+                .is_some_and(claude_usage_object_has_token_fields)
+                || (snapshot.cache_write_tokens > 0 && snapshot.cache_write_5m_tokens().is_none()))
+        {
             let cw = snapshot.cache_write_tokens.max(0);
             let metrics = snapshot.cache_metrics_mut();
             metrics.cache_write_5m_tokens = Some(cw);
             metrics.cache_write_1h_tokens = Some(0);
         }
-    }
-    if let Some(model_usage) = res.get("modelUsage") {
-        apply_claude_model_usage(model_usage, snapshot);
-    }
-    if snapshot.cache_write_tokens > 0
-        && snapshot.cache_write_5m_tokens().is_none()
-        && snapshot.cache_write_1h_tokens().is_none()
-    {
-        let cw = snapshot.cache_write_tokens;
-        let metrics = snapshot.cache_metrics_mut();
-        metrics.cache_write_5m_tokens = Some(cw);
-        metrics.cache_write_1h_tokens = Some(0);
     }
 }
 
@@ -2055,15 +2171,21 @@ pub(crate) fn ingest_claude_value(
         snapshot.cache_metrics_mut().compact_boundary_seen = true;
     }
     apply_claude_assistant_usage(val, snapshot, *saw_result);
-    let is_result = val.get("type").and_then(Value::as_str) == Some("result");
-    let has_usage_fields = val.get("usage").is_some()
-        || val.get("modelUsage").is_some()
+    apply_claude_stream_event_usage(val, snapshot, *saw_result);
+    let is_result = ev_type == Some("result");
+    let has_usage_fields = val
+        .get("usage")
+        .is_some_and(claude_usage_object_has_token_fields)
+        || val
+            .get("modelUsage")
+            .is_some_and(claude_model_usage_has_token_fields)
         || val.get("total_cost_usd").is_some()
-        || val.get("cost_usd").is_some();
+        || val.get("cost_usd").is_some()
+        || val.get("costUsd").is_some();
     if is_result {
         *saw_result = true;
         apply_claude_result_object(val, snapshot);
-    } else if !*saw_result && has_usage_fields {
+    } else if !*saw_result && ev_type != Some("system") && has_usage_fields {
         apply_claude_result_object(val, snapshot);
     }
 }
@@ -3625,5 +3747,148 @@ mod tests {
         assert!(!snapshot.has_tokens());
         assert_eq!(snapshot.reported_cost_usd, Some(0.04));
         assert!(snapshot.has_usage());
+    }
+
+    #[test]
+    fn claude_system_task_notification_and_empty_or_zero_usage_do_not_clobber_assistant_tokens() {
+        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut saw_result = false;
+        super::ingest_claude_value(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg_task_1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 4400,
+                        "output_tokens": 50
+                    }
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        super::ingest_claude_value(
+            &json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "usage": {
+                    "total_tokens": 512,
+                    "tool_uses": 3,
+                    "duration_ms": 900
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        super::ingest_claude_value(
+            &json!({
+                "type": "system",
+                "subtype": "task_progress",
+                "usage": {}
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        assert_eq!(snapshot.input_tokens, 4400);
+        assert_eq!(snapshot.output_tokens, 50);
+        assert!(snapshot.usage_observed);
+
+        super::ingest_claude_value(
+            &json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0
+                },
+                "modelUsage": {}
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        assert!(saw_result);
+        assert_eq!(snapshot.input_tokens, 4400);
+        assert_eq!(snapshot.output_tokens, 50);
+        assert!(snapshot.usage_observed);
+    }
+
+    #[test]
+    fn claude_stream_event_message_start_and_delta_track_midstream_usage_and_deduplicate_assistant()
+    {
+        let mut snapshot = crate::session_runner::CliUsageSnapshot::default();
+        let mut saw_result = false;
+        super::ingest_claude_value(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_stream_1",
+                        "model": "claude-sonnet-4-6",
+                        "usage": {
+                            "input_tokens": 3200,
+                            "output_tokens": 1,
+                            "cache_read_input_tokens": 800,
+                            "cache_creation_input_tokens": 100
+                        }
+                    }
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        super::ingest_claude_value(
+            &json!({
+                "type": "stream_event",
+                "event": {
+                    "type": "message_delta",
+                    "delta": { "stop_reason": "end_turn" },
+                    "usage": { "output_tokens": 145 }
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        assert!(snapshot.has_usage());
+        assert!(snapshot.usage_observed);
+        assert_eq!(snapshot.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(snapshot.input_tokens, 3200);
+        assert_eq!(snapshot.output_tokens, 145);
+        assert_eq!(snapshot.cache_read_tokens, 800);
+        assert_eq!(snapshot.cache_write_tokens, 100);
+        assert_eq!(snapshot.last_context_tokens(), Some(4100));
+        assert_eq!(snapshot.api_request_count(), Some(1));
+
+        super::ingest_claude_value(
+            &json!({
+                "type": "stream_event",
+                "event": { "type": "message_stop" }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        super::ingest_claude_value(
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg_stream_1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 3200,
+                        "output_tokens": 145,
+                        "cache_read_input_tokens": 800,
+                        "cache_creation_input_tokens": 100
+                    }
+                }
+            }),
+            &mut snapshot,
+            &mut saw_result,
+        );
+        assert_eq!(snapshot.input_tokens, 3200);
+        assert_eq!(snapshot.output_tokens, 145);
+        assert_eq!(snapshot.cache_read_tokens, 800);
+        assert_eq!(snapshot.cache_write_tokens, 100);
+        assert_eq!(snapshot.api_request_count(), Some(1));
     }
 }

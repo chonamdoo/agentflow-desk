@@ -353,10 +353,21 @@ async fn session_cancelled_run_records_emitted_usage_and_emits_usage_updated_eve
     let ws = temp_dir("sess-cancel-ws");
     let script = format!(
         "#!/bin/sh\n\
-         trap 'printf \"%s\\n\" '\\''{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"cancelled\",\"usage\":{{\"input_tokens\":7777,\"output_tokens\":77}}}}'\\''; exit 0' TERM\n\
-         printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-sonnet-4-6\"}}'\n\
-         touch \"{}\"\n\
-         while true; do sleep 1; done\n",
+         prompt=\"$*\"\n\
+         case \"$prompt\" in\n\
+           *\"[SESS:followup]\"*)\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-sonnet-4-6\"}}'\n\
+             printf '%s\\n' '{{\"type\":\"assistant\",\"message\":{{\"id\":\"m-follow\",\"model\":\"claude-sonnet-4-6\",\"content\":[{{\"type\":\"text\",\"text\":\"followup ok\"}}],\"usage\":{{\"input_tokens\":50000,\"output_tokens\":250}}}}}}'\n\
+             printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"followup ok\",\"usage\":{{\"input_tokens\":50000,\"output_tokens\":250}}}}'\n\
+             exit 0\n\
+             ;;\n\
+           *)\n\
+             trap 'printf \"%s\\n\" '\\''{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"cancelled\",\"usage\":{{\"input_tokens\":7777,\"output_tokens\":77}}}}'\\''; exit 0' TERM\n\
+             printf '%s\\n' '{{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"claude-sonnet-4-6\"}}'\n\
+             touch \"{}\"\n\
+             while true; do sleep 1; done\n\
+             ;;\n\
+         esac\n",
         cancel_ready.display()
     );
     let fake_cli = write_fake_claude_script(&bin_root, "claude", &script);
@@ -448,6 +459,27 @@ async fn session_cancelled_run_records_emitted_usage_and_emits_usage_updated_eve
     assert_eq!(usage_event_payload["type"], "usage.updated");
     assert_eq!(usage_event_payload["usage"]["inputTokens"], 7777);
     assert_eq!(usage_event_payload["usage"]["outputTokens"], 77);
+    assert!(
+        usage_event_payload["usage"].get("contextTokens").is_none(),
+        "cancelled usage.updated must omit contextTokens so live UI does not pin context meter: {usage_event_payload}"
+    );
+
+    let (st, msg2) = fx
+        .req_json(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "[SESS:followup] normal follow-up turn" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{msg2}");
+    let usage_after = fx.wait_session_usage_turns(&sid, 2).await;
+    assert_eq!(usage_after["turns"], 2, "{usage_after}");
+    assert_eq!(usage_after["totals"]["inputTokens"], 57777, "{usage_after}");
+    assert_eq!(usage_after["totals"]["outputTokens"], 327, "{usage_after}");
+    assert_eq!(
+        usage_after["contextUsage"]["usedTokens"], 50000,
+        "{usage_after}"
+    );
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&bin_root);
