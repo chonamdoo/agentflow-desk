@@ -51,6 +51,29 @@ test("C55 updates an open inspector after remote memory revocation, addition and
     await expect(temporary).toHaveCount(0);
     await expect(forgotten).toHaveCount(0);
     await expect(kept).toBeVisible();
+
+    await page.goto("about:blank");
+    const memoryPath = new URL(memory).pathname;
+    const [refetched] = await Promise.all([
+      page.waitForResponse(
+        (response) =>
+          response.request().method() === "GET" && new URL(response.url()).pathname === memoryPath,
+      ),
+      page.goto(`${server.url}/bots/${bot.botId}`),
+    ]);
+    expect(refetched.status()).toBe(200);
+    const { notes } = (await refetched.json()) as { notes: { title: string }[] };
+    const titles = notes.map((note) => note.title);
+    expect(titles).toContain("Keep this note");
+    expect(titles).not.toContain("Temporary note");
+    expect(titles).not.toContain("Forget this note");
+
+    await page.getByTestId("toggle-inspector-btn").click();
+    const reloadedPanel = page.getByTestId("inspector-disclosure-memory");
+    await reloadedPanel.locator("summary").click();
+    await expect(reloadedPanel.getByText("Keep this note")).toBeVisible();
+    await expect(reloadedPanel.getByText("Temporary note")).toHaveCount(0);
+    await expect(reloadedPanel.getByText("Forget this note")).toHaveCount(0);
   } finally {
     await server.stop();
   }
