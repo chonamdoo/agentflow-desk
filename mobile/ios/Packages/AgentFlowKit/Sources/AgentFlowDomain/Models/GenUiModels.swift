@@ -156,6 +156,10 @@ public enum GenUiGateEvaluator {
             )
         }
 
+        if allowed == .form, block.fields.isEmpty {
+            return .fallbackToPlainText(reason: "form_without_fields", text: block.plainTextFallback)
+        }
+
         return .allowed(allowed)
     }
 }

@@ -295,6 +295,18 @@ object GenUiPolicyGate {
             )
         }
 
+        if (allowed == GenUiAllowedKind.FORM && request.payload.fields.isEmpty()) {
+            return GenUiGateResult.DegradedToProse(
+                id = request.id,
+                botDisplayName = request.botDisplayName,
+                requestedType = request.componentType,
+                forbiddenKind = null,
+                reasonKo = "입력 항목이 없는 폼은 글로 내려 표시합니다",
+                plainText = buildFallbackText(request),
+                conversationId = request.conversationId,
+            )
+        }
+
         return GenUiGateResult.Allowed(
             id = request.id,
             botDisplayName = request.botDisplayName,

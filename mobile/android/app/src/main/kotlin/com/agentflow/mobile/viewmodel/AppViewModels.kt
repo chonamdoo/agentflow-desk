@@ -99,6 +99,8 @@ import com.agentflow.mobile.domain.repository.UsageRepository
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
+import com.agentflow.mobile.domain.usecase.GenUiThread
+import com.agentflow.mobile.domain.usecase.holdUnverifiedCards
 import com.agentflow.mobile.notification.OngoingStatusNotifier
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.prefs.DevicePrefsState
@@ -171,6 +173,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
@@ -616,11 +619,16 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
+    private fun submissionThread(botId: String): GenUiThread? =
+        genUiThread?.copy(botId = botId) ?: genUi.threadFor(botId).takeIf { connectionGeneration == 0L }
+
     fun submitForm(botId: String, block: GenUiGateResult.Allowed, values: Map<String, String>) {
+        val thread = submissionThread(botId) ?: return
         val current = formsByBot[botId]?.get(block.id)
         if (
             !block.isOpen ||
             genUiAccessDeniedBotId == botId ||
+            genUi.currentHold(thread).covers(block.blockId) ||
             current is FormSubmitState.Submitting ||
             current is FormSubmitState.Accepted ||
             current is FormSubmitState.AlreadySubmitted
@@ -638,7 +646,7 @@ class BotLiveViewModel @Inject constructor(
             .filterValues { it.isNotEmpty() }
         lateinit var submitJob: Job
         submitJob = viewModelScope.launch {
-            genUi.submit(botId, block.blockId, submitted)
+            genUi.submit(thread, block.blockId, submitted)
                 .onSuccess {
                     if (connGeneration != connectionGeneration || targetBotEpoch != (botSubmitEpoch[botId] ?: 0L)) return@onSuccess
                     updateFormState(botId, block.id, FormSubmitState.Accepted(it.approvalId))
@@ -703,6 +711,8 @@ class BotLiveViewModel @Inject constructor(
 
     private var streamJob: Job? = null
     private var realtimeJob: Job? = null
+    private var genUiHoldJob: Job? = null
+    private var genUiThread: GenUiThread? = null
     private var historyJob: Job? = null
     private var historySyncJob: Job? = null
     private var genUiHydrateJob: Job? = null
@@ -752,6 +762,9 @@ class BotLiveViewModel @Inject constructor(
         streamJob = null
         realtimeJob?.cancel()
         realtimeJob = null
+        genUiHoldJob?.cancel()
+        genUiHoldJob = null
+        genUiThread = null
         historyJob?.cancel()
         historyJob = null
         historySyncJob?.cancel()
@@ -821,6 +834,9 @@ class BotLiveViewModel @Inject constructor(
         stagedHandoffDrafts.remove(botId.trim())
 
     fun attach(bot: BotSummary) {
+        val thread = genUi.threadFor(bot.botId)
+        if (genUiThread != null && genUiThread?.host != thread.host) resetConnection()
+        genUiThread = thread
         isThreadVisible = true
         val current = mutableState.value
         val sameBot = current.bot?.botId == bot.botId
@@ -867,7 +883,11 @@ class BotLiveViewModel @Inject constructor(
             historySyncJob = null
             pendingReplyPollJob?.cancel()
             pendingReplyPollJob = null
-            mutableState.value = BotLiveUiState(bot = bot, isLoadingHistory = true)
+            mutableState.value = BotLiveUiState(
+                bot = bot,
+                genUiHold = genUi.currentHold(thread),
+                isLoadingHistory = true,
+            )
             val initialDeepDrill = bot.slug.trim().lowercase().let { slug ->
                 slug == "deep-drill" || slug.startsWith("deep-drill-")
             }
@@ -933,13 +953,19 @@ class BotLiveViewModel @Inject constructor(
         }
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
-            observeBotLiveRun(bot.botId, bot.activeRunId).collect { signal ->
+            observeBotLiveRun(thread, bot.activeRunId).collect { signal ->
                 val event = (signal as? AgUiStreamSignal.EventReceived)?.event
                 if (shouldDropSseProgressEvent(event)) return@collect
+                val before = mutableState.value.streamState.activities
                 mutableState.value = BotLiveReducer.reduce(
                     mutableState.value,
                     BotLiveUiIntent.StreamUpdated(signal),
                 ).state
+                genUi.holdUnverifiedCards(thread, signal, before, mutableState.value.streamState.activities)
+                val isLive = signal == AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE)
+                if (isLive && genUi.currentHold(thread).needsRead) {
+                    hydrateGenUiBlocks(bot.botId, bot.displayName)
+                }
                 val custom = event as? AgUiEvent.Custom
                 custom?.terminalChatMessage()?.let { handleRealtimeEvent(bot.botId, it) }
                 rebuildGenUiBlocks(bot.botId, bot.displayName)
@@ -949,6 +975,24 @@ class BotLiveViewModel @Inject constructor(
         realtimeJob = viewModelScope.launch {
             deskRealtime.observeEvents().collect { event ->
                 handleRealtimeEvent(bot.botId, event)
+            }
+        }
+        genUiHoldJob?.cancel()
+        genUiHoldJob = viewModelScope.launch { recoverHeldCards(thread, bot.displayName) }
+    }
+
+    private suspend fun recoverHeldCards(thread: GenUiThread, botDisplayName: String) {
+        genUi.observeHold(thread).collectLatest { hold ->
+            mutableState.value = BotLiveReducer.reduce(
+                mutableState.value,
+                BotLiveUiIntent.GenUiHoldChanged(hold),
+            ).state
+            var waitMs = GEN_UI_RECOVERY_INITIAL_DELAY_MS
+            while (hold.needsRead && genUiAccessDeniedBotId != thread.botId) {
+                delay(waitMs)
+                hydrateGenUiBlocks(thread.botId, botDisplayName)
+                genUiHydrateJob?.join()
+                waitMs = (waitMs * 2).coerceAtMost(GEN_UI_RECOVERY_MAX_DELAY_MS)
             }
         }
     }
@@ -963,6 +1007,8 @@ class BotLiveViewModel @Inject constructor(
             streamJob = null
             realtimeJob?.cancel()
             realtimeJob = null
+            genUiHoldJob?.cancel()
+            genUiHoldJob = null
             return
         }
         val wasHidden = !isThreadVisible
@@ -989,11 +1035,13 @@ class BotLiveViewModel @Inject constructor(
     }
 
     private fun hydrateGenUiBlocks(botId: String, botDisplayName: String) {
+        val thread = genUiThread?.takeIf { it.botId == botId } ?: return
         val generation = botGeneration
         val hydrateGen = ++genUiHydrateGeneration
         genUiHydrateJob?.cancel()
         genUiHydrateJob = viewModelScope.launch {
-            val result = genUi.loadBlocks(botId)
+            val previousHold = genUi.currentHold(thread)
+            val result = genUi.loadBlocks(thread)
             if (generation != botGeneration ||
                 hydrateGen != genUiHydrateGeneration ||
                 mutableState.value.bot?.botId != botId
@@ -1007,6 +1055,15 @@ class BotLiveViewModel @Inject constructor(
                 }
                 hydratedGenUiBotId = botId
                 hydratedGenUiBlocks = GenUiActivityMapper.evaluateStoredBlocks(resolvedName, rawBlocks)
+                val hold = genUi.currentHold(thread)
+                val recovered = hydratedGenUiBlocks.map(GenUiActivityMapper::cardKey)
+                    .filterTo(mutableSetOf()) { previousHold.covers(it) && !hold.covers(it) }
+                if (recovered.isNotEmpty()) {
+                    mutableState.value = BotLiveReducer.reduce(
+                        mutableState.value,
+                        BotLiveUiIntent.GenUiRecovered(recovered),
+                    ).state
+                }
                 rebuildGenUiBlocks(botId, resolvedName)
             }.onFailure { error ->
                 if (error is UnauthorizedSessionException || error is SecurityException) {
@@ -1879,6 +1936,7 @@ class BotLiveViewModel @Inject constructor(
                     pendingReplyPollJob?.cancel()
                     streamJob?.cancel()
                     realtimeJob?.cancel()
+                    genUiHoldJob?.cancel()
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
                         BotLiveUiIntent.BotDeleted,
@@ -1932,6 +1990,8 @@ class BotLiveViewModel @Inject constructor(
         const val MAX_ACTIVE_REPLY_POLL_INTERVAL_MS = 15_000L
         const val MAX_ACTIVE_REPLY_POLLS = 240
         const val FALLBACK_EXPECT_PENDING_POLLS = 6
+        const val GEN_UI_RECOVERY_INITIAL_DELAY_MS = 250L
+        const val GEN_UI_RECOVERY_MAX_DELAY_MS = 30_000L
     }
 
     private object NoOpDeskRealtimeRepository : DeskRealtimeRepository {

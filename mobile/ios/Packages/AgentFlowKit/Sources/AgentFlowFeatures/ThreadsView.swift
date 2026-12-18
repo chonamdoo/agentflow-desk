@@ -1138,10 +1138,12 @@ public struct BotLiveRunView: View {
                         let isChecklist = block.rawKind == GenUiAllowedKind.toggleGroup.rawValue
                         let checklistKey = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: block.id)
                         let checklistSnapshot = resultChecklistsByKey[checklistKey]
+                        let isHeld = !isChecklist && viewModel.isSubmissionHeld(activity, onHost: hostId)
                         GenUiFrameView(
                             block: block,
                             isSubmitted: isChecklist ? false : (approvalId != nil || block.isSubmitted),
                             isSending: isChecklist ? false : pendingSubmissions.contains(block.id),
+                            isHeld: isHeld,
                             checklistCheckedOverrides: isChecklist ? checklistSnapshot?.checkedByItemId : nil,
                             checklistBusy: isChecklist && checklistBusyKeys.contains(checklistKey),
                             checklistSupported: isChecklist ? botsResultChecklistsSupported : false,
@@ -1151,7 +1153,7 @@ public struct BotLiveRunView: View {
                                 onToggleResultChecklistItem?(block.id, itemId, checked, activeConversationId)
                             } : nil,
                             onSubmitForReview: { values in
-                                guard !isChecklist else { return }
+                                guard !isChecklist, !viewModel.isSubmissionHeld(activity, onHost: hostId) else { return }
                                 onSubmitForm(block.id, values)
                             }
                         )
@@ -1165,8 +1167,13 @@ public struct BotLiveRunView: View {
                                     .accessibilityIdentifier("genui-open-approval")
                             } else if block.isSubmitted {
                                 InlineNotice(tone: .done, icon: "checkmark", title: "이미 보냈습니다", detail: "이 화면은 한 번만 보낼 수 있습니다.")
-                            } else if let failure = failedSubmissions[block.id] {
-                                RefusalNoticeBanner(title: "보내지 못했습니다", detail: failure)
+                            } else {
+                                if let failure = failedSubmissions[block.id] {
+                                    RefusalNoticeBanner(title: "보내지 못했습니다", detail: failure)
+                                }
+                                if isHeld, block.rawKind == GenUiAllowedKind.form.rawValue {
+                                    heldCardNotice
+                                }
                             }
                         }
                     }
@@ -1630,6 +1637,9 @@ public struct BotLiveRunView: View {
         .onChange(of: chatMessages) { _, nextMessages in
             viewModel.reconcileStream(with: nextMessages, conversationId: activeConversationId)
         }
+        .onChange(of: pendingSubmissions) { _, _ in
+            viewModel.recoverCards()
+        }
         .onChange(of: runId) { _, nextRunId in
             viewModel.connect(botId: botId, runId: nextRunId)
         }
@@ -1643,6 +1653,18 @@ public struct BotLiveRunView: View {
         .onDisappear {
             viewModel.disconnect()
             SpeechReader.shared.stop()
+        }
+    }
+
+    @ViewBuilder
+    private var heldCardNotice: some View {
+        if sessionScope == .readonly {
+            InlineNotice(tone: .needs, icon: "lock", title: "보낼 수 없습니다", detail: "보기 전용 연결에서는 카드를 보낼 수 없습니다.")
+        } else {
+            InlineNotice(tone: .needs, icon: "lock", title: "카드 상태 확인 필요", detail: "호스트에서 열린 카드로 확인되면 보낼 수 있습니다.")
+            Button("다시 확인") { viewModel.recoverCards() }
+                .buttonStyle(SurfaceSecondaryButtonStyle())
+                .accessibilityIdentifier("genui-check-card")
         }
     }
 

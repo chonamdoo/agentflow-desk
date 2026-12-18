@@ -484,6 +484,18 @@ public final class AppStores {
                         notifyIfUnauthorized(error)
                         dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
                     }
+                case .submitGenUiOnHost(let host, let botId, let blockId, let values):
+                    do {
+                        let submission = try await botRepo.submitGenUi(
+                            host: host, botId: botId, blockId: blockId, values: values
+                        )
+                        guard botConnectionIsCurrent() else { return }
+                        dispatch(.genUiSubmitted(submission))
+                    } catch {
+                        guard botConnectionIsCurrent() else { return }
+                        notifyIfUnauthorized(error)
+                        dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
+                    }
                 case .fetchResultChecklist(let botId, let blockId):
                     guard botConnectionIsCurrent() else { return }
                     do {

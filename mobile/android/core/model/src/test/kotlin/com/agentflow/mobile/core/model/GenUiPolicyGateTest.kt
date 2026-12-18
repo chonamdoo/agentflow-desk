@@ -34,6 +34,7 @@ class GenUiPolicyGateTest {
                     botDisplayName = "Research & Watch",
                     componentType = wire,
                     title = "샘플 영역",
+                    payload = GenUiPayload(fields = persistentListOf(GenUiFormField("topic", "안건"))),
                 ),
             )
             assertTrue(result is GenUiGateResult.Allowed)

@@ -31,6 +31,8 @@ sealed interface AgUiStreamSignal {
     data class EventReceived(val event: AgUiEvent) : AgUiStreamSignal
     @Immutable
     data class StreamError(val message: String, val willRetry: Boolean) : AgUiStreamSignal
+    @Immutable
+    data object GenUiAmbiguous : AgUiStreamSignal
 }
 
 @Immutable
@@ -166,10 +168,14 @@ class AgUiSseClient(
                                     }
                                     .onFailure { error ->
                                         send(
-                                            AgUiStreamSignal.StreamError(
-                                                message = error.message ?: "AG-UI parse failure",
-                                                willRetry = false,
-                                            ),
+                                            if (error is AgUiAmbiguousGenUiException) {
+                                                AgUiStreamSignal.GenUiAmbiguous
+                                            } else {
+                                                AgUiStreamSignal.StreamError(
+                                                    message = error.message ?: "AG-UI parse failure",
+                                                    willRetry = false,
+                                                )
+                                            },
                                         )
                                     }
                             },

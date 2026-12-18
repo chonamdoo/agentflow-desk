@@ -146,6 +146,7 @@ import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.mvi.McpFailureSource
 import com.agentflow.mobile.domain.mvi.formatUserFacingUnreachableBody
+import com.agentflow.mobile.domain.usecase.GenUiHold
 import com.agentflow.mobile.ui.UiFormat
 import com.agentflow.mobile.ui.components.AgentFlowTopBar
 import com.agentflow.mobile.ui.components.BotAvatar
@@ -701,7 +702,7 @@ fun BotThreadScreen(
                 inlineForm = inlineForm,
                 inlineValues = inlineValues,
                 formState = formStates[inlineForm.id] ?: FormSubmitState.Idle,
-                lockReason = composerLockReason,
+                lockReason = composerLockReason ?: genUiLockReason(live.genUiHold, inlineForm),
                 onSubmit = { submit(inlineForm, inlineValues) },
             )
         }
@@ -763,7 +764,7 @@ fun BotThreadScreen(
                     form = sheetForm,
                     values = values,
                     formState = sheetState,
-                    lockReason = composerLockReason,
+                    lockReason = composerLockReason ?: genUiLockReason(live.genUiHold, sheetForm),
                     onSubmit = { submit(sheetForm, values) },
                 )
             }
@@ -1916,6 +1917,9 @@ internal fun botComposerLockReason(grantedScope: String?): ProjectSessionCompose
     MobileScope.isMobileOwner(grantedScope) -> null
     else -> ProjectSessionComposerLockReason.READ_ONLY
 }
+
+private fun genUiLockReason(hold: GenUiHold, form: GenUiGateResult.Allowed): ProjectSessionComposerLockReason? =
+    ProjectSessionComposerLockReason.SYNCING.takeIf { hold.covers(form.blockId) }
 
 @Composable
 private fun BotChatComposerSlot(

@@ -1035,7 +1035,7 @@ data class AfOperationResponseDto(
 
 @Serializable
 data class BotGenUiBlocksResponseDto(
-    val blocks: List<JsonObject> = emptyList(),
+    val blocks: List<JsonObject>? = null,
 )
 
 @Serializable

@@ -77,6 +77,15 @@ object GenUiActivityMapper {
             conversationId = block.text("conversationId")?.trim()?.takeIf { it.isNotEmpty() },
         )
 
+    fun boundBlockId(messageId: String, activity: AgUiActivity?): String? =
+        activity?.rejection?.lastValidBlockId
+            ?: A2UiRawJson.submissionId(messageId, activity?.content ?: JsonObject(emptyMap()))
+
+    fun cardKey(card: GenUiGateResult): String = when (card) {
+        is GenUiGateResult.Allowed -> card.blockId
+        is GenUiGateResult.DegradedToProse -> card.id.removePrefix(MESSAGE_ID_PREFIX)
+    }
+
     fun evaluateStoredBlocks(botDisplayName: String, rawBlocks: List<JsonObject>): List<GenUiGateResult> =
         rawBlocks.mapIndexedNotNull { index, block ->
             if (!A2UiRawJson.acceptsBlock(block)) {
@@ -123,10 +132,7 @@ object GenUiActivityMapper {
             if (normalizedConv != null && blockConv != null && blockConv != normalizedConv) {
                 return
             }
-            val key = when (result) {
-                is GenUiGateResult.Allowed -> result.blockId
-                is GenUiGateResult.DegradedToProse -> result.id.removePrefix(MESSAGE_ID_PREFIX)
-            }
+            val key = cardKey(result)
             val prev = byKey[key]
             when {
                 prev is GenUiGateResult.Allowed && result is GenUiGateResult.Allowed -> {
@@ -192,7 +198,13 @@ object GenUiActivityMapper {
                     return@mapNotNull CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(rejected))
                 }
             }
-            val content = JsonObject(storedContent(block) + ("blockId" to JsonPrimitive(blockId)))
+            val stored = storedContent(block)
+            val settled = if (isFlatForm(stored, blockId)) withAgreedFields(stored) else stored
+            if (settled == null) {
+                val rejected = rejectedFormRequest(botDisplayName, blockId, stored)
+                return@mapNotNull CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(rejected))
+            }
+            val content = JsonObject(settled + ("blockId" to JsonPrimitive(blockId)))
             val activity = AgUiActivity("$MESSAGE_ID_PREFIX$blockId", ACTIVITY_TYPE, content, updatedAt)
             val request = toRequest(botDisplayName, activity, isPastSession = true) ?: return@mapNotNull null
             CoreGenUiBlock(fenceIndex, GenUiPolicyGate.evaluate(request))
@@ -208,6 +220,50 @@ object GenUiActivityMapper {
         val containers = listOfNotNull(nested?.get("payload") as? JsonObject, nested, block["payload"] as? JsonObject, block)
         return containers.any { it["options"] is JsonArray || it["items"] is JsonArray }
     }
+
+    private fun isFlatForm(block: JsonObject, blockId: String): Boolean {
+        val kind = (block.scalar("componentType") ?: block.scalar("kind")) ?: return false
+        return GenUiAllowedKind.fromWire(kind) == GenUiAllowedKind.FORM && A2UiSurfaceReader.check(block, blockId) == null
+    }
+
+    private fun withAgreedFields(block: JsonObject): JsonObject? {
+        val nested = block["content"] as? JsonObject
+        val nestedPayload = nested?.get("payload") as? JsonObject
+        val payload = block["payload"] as? JsonObject
+        val declared = listOfNotNull(block, payload, nested, nestedPayload)
+            .mapNotNull { it["fields"] }
+            .filterNot { it is JsonNull || (it is JsonArray && it.isEmpty()) }
+            .distinct()
+        if (declared.isEmpty()) return block
+        val fields = declared.singleOrNull() as? JsonArray ?: return null
+        if (!fields.all { it is JsonObject && it.text("id") != null && it.text("label") != null }) return null
+        val entry = "fields" to fields
+        return when {
+            nested != null && nestedPayload != null -> {
+                val filled = JsonObject(nested + ("payload" to JsonObject(nestedPayload + entry)))
+                JsonObject(block + ("content" to filled))
+            }
+            payload != null -> JsonObject(block + ("payload" to JsonObject(payload + entry)))
+            nested != null -> JsonObject(block + ("content" to JsonObject(nested + entry)))
+            else -> JsonObject(block + entry)
+        }
+    }
+
+    private fun rejectedFormRequest(botDisplayName: String, blockId: String, block: JsonObject): GenUiRequest =
+        GenUiRequest(
+            id = "$MESSAGE_ID_PREFIX$blockId",
+            botDisplayName = botDisplayName,
+            componentType = "a2ui_rejected:invalid_form_fields",
+            title = block.scalar("title").orEmpty(),
+            payload = GenUiPayload(
+                fallbackText = listOfNotNull(block.text("fallback"), block.text("title")).firstOrNull { it.isNotBlank() }
+                    ?: "유효하지 않은 A2UI 블록입니다.",
+            ),
+            blockId = blockId,
+            status = block.scalar("status")?.lowercase() ?: GenUiStatus.OPEN,
+            conversationId = block.scalar("conversationId")?.trim()?.takeIf { it.isNotEmpty() },
+            approvalId = block.scalar("approvalId")?.trim()?.takeIf { it.isNotEmpty() },
+        )
 
     private fun rejectedId(raw: String): String {
         val digest = raw.encodeToByteArray().fold(0xCBF29CE484222325uL) { hash, byte ->

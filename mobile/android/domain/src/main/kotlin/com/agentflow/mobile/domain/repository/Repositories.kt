@@ -69,7 +69,10 @@ import com.agentflow.mobile.core.model.WorkflowRunSummary
 import kotlinx.collections.immutable.ImmutableMap
 import kotlinx.coroutines.flow.Flow
 import com.agentflow.mobile.domain.mvi.Loadable
+import com.agentflow.mobile.domain.usecase.GenUiHold
+import com.agentflow.mobile.domain.usecase.GenUiThread
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOf
 import com.agentflow.mobile.core.model.VpnTransportState
 
 interface HostConnectionRepository {
@@ -124,6 +127,9 @@ interface ApprovalRepository {
 
 interface BotStreamRepository {
     fun observeBotStream(botId: String, runId: String? = null): Flow<AgUiStreamSignal>
+
+    fun observeBotStream(thread: GenUiThread, runId: String?): Flow<AgUiStreamSignal> =
+        observeBotStream(thread.botId, runId)
 }
 
 interface BotChatRepository {
@@ -214,6 +220,22 @@ interface GenUiRepository {
         Result.success(emptyList())
 
     suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission>
+
+    fun threadFor(botId: String): GenUiThread = GenUiThread(host = null, botId = botId)
+
+    suspend fun loadBlocks(thread: GenUiThread): Result<List<kotlinx.serialization.json.JsonObject>> =
+        loadBlocks(thread.botId)
+
+    suspend fun submit(thread: GenUiThread, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
+        submit(thread.botId, blockId, values)
+
+    fun currentHold(thread: GenUiThread): GenUiHold = GenUiHold()
+
+    fun observeHold(thread: GenUiThread): Flow<GenUiHold> = flowOf(GenUiHold())
+
+    fun holdThread(thread: GenUiThread) {}
+
+    fun holdBlock(thread: GenUiThread, blockId: String) {}
 }
 
 interface DeviceRepository {

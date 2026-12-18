@@ -511,6 +511,7 @@ public enum BotsIntent: Sendable, Equatable {
     case promptAccepted(botId: String, result: BotChatSendResult)
     case promptFailed(botId: String, message: String, refusal: MaterialSendRefusalKind? = nil)
     case submitGenUi(botId: String, blockId: String, values: [String: String])
+    case submitGenUiOnHost(host: RemoteHostProfile, botId: String, blockId: String, values: [String: String])
     case genUiSubmitted(GenUiSubmission)
     case genUiFailed(blockId: String, message: String)
     case loadResultChecklist(botId: String, blockId: String)
@@ -608,6 +609,7 @@ public enum BotsEffect: Sendable, Equatable {
         materialRef: MaterialRef
     )
     case submitGenUi(botId: String, blockId: String, values: [String: String])
+    case submitGenUiOnHost(host: RemoteHostProfile, botId: String, blockId: String, values: [String: String])
     case fetchResultChecklist(botId: String, blockId: String)
     case patchResultChecklistItem(
         botId: String,
@@ -875,6 +877,17 @@ public struct BotsReducer: MviReducer {
             next.pendingSubmissions.insert(blockId)
             next.failedSubmissions[blockId] = nil
             return ReduceResult(state: next, effects: [.submitGenUi(botId: botId, blockId: blockId, values: values)])
+
+        case .submitGenUiOnHost(let host, let botId, let blockId, let values):
+            guard !next.pendingSubmissions.contains(blockId), next.acceptedSubmissions[blockId] == nil else {
+                return ReduceResult(state: next)
+            }
+            next.pendingSubmissions.insert(blockId)
+            next.failedSubmissions[blockId] = nil
+            return ReduceResult(
+                state: next,
+                effects: [.submitGenUiOnHost(host: host, botId: botId, blockId: blockId, values: values)]
+            )
 
         case .genUiSubmitted(let submission):
             next.pendingSubmissions.remove(submission.blockId)

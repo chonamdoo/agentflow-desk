@@ -205,12 +205,34 @@ public final class BotLiveStreamViewModel {
     private var progressStreamTask: Task<Void, Never>?
     private var currentBotId: String?
     private var currentRunId: String?
+    private let cardClient: any GenUiCardClient
+    private let cardAuthority: GenUiSubmissionAuthority
+    private let recoveryPolicy: AgUiReconnectPolicy
+    private var cardSource: CardSource?
+    private var recoveryTask: Task<Void, Never>?
+
+    private struct CardSource {
+        let host: RemoteHostProfile
+        let thread: GenUiThread
+
+        func matches(_ other: CardSource) -> Bool {
+            let isSameEnvironment = host.environmentId == nil || other.host.environmentId == nil
+                || host.environmentId == other.host.environmentId
+            return thread == other.thread && host.baseURL == other.host.baseURL && isSameEnvironment
+        }
+    }
 
     public init(
         client: any AgUiStreamingClient = Container.shared.agUiStreamClient(),
         progressClient: any DeskProgressStreamingClient = Container.shared.deskProgressStreamClient(),
-        profileStore: RemoteProfileStore = Container.shared.remoteProfileStore()
+        profileStore: RemoteProfileStore = Container.shared.remoteProfileStore(),
+        cardClient: any GenUiCardClient = Container.shared.genUiCardClient(),
+        cardAuthority: GenUiSubmissionAuthority = Container.shared.genUiSubmissionAuthority(),
+        recoveryPolicy: AgUiReconnectPolicy = AgUiReconnectPolicy()
     ) {
+        self.cardClient = cardClient
+        self.cardAuthority = cardAuthority
+        self.recoveryPolicy = recoveryPolicy
         self.client = client
         self.progressClient = progressClient
         self.profileStore = profileStore
@@ -227,7 +249,10 @@ public final class BotLiveStreamViewModel {
                 self.sessionState.connectionStatus = .failed("연결된 Desk 호스트가 없습니다.")
                 return
             }
+            let thread = GenUiThread(hostId: profile.id, botId: botId)
             let rawToken = await self.profileStore.bearerToken(for: profile.id)
+            guard !Task.isCancelled else { return }
+            self.openCards(from: CardSource(host: profile, thread: thread))
             let isSecureTransport = profile.transport == .loopback || profile.baseURL.scheme?.lowercased() == "https"
             let token = isSecureTransport ? rawToken : nil
             var hasConnectedBefore = false
@@ -243,8 +268,13 @@ public final class BotLiveStreamViewModel {
                     if isReconnect {
                         self.sessionState.requestBotResync()
                     }
+                    if status == .connected { self.recoverCards() }
                 case .event(let event):
-                    self.sessionState = AgUiStateReducer.apply(event, to: self.sessionState)
+                    self.sessionState = self.cardAuthority.receive(event, in: thread, state: self.sessionState)
+                    if case .genUiActivity = event { self.recoverCardsIfIdle() }
+                case .unverifiedGenUi:
+                    self.cardAuthority.holdThread(thread)
+                    self.recoverCardsIfIdle()
                 }
             }
         }
@@ -255,6 +285,51 @@ public final class BotLiveStreamViewModel {
                 self.sessionState = AgUiStateReducer.apply(event, to: self.sessionState)
             }
         }
+    }
+
+    private func openCards(from source: CardSource) {
+        if let cardSource, !cardSource.matches(source) {
+            sessionState = AgUiSessionState(activeConversationId: sessionState.activeConversationId)
+        }
+        cardSource = source
+    }
+
+    public func isSubmissionHeld(_ activity: AgUiActivityItem, onHost hostId: String? = nil) -> Bool {
+        guard let cardSource, hostId == nil || hostId == cardSource.thread.hostId else { return true }
+        return cardAuthority.isHeld(activity, in: cardSource.thread)
+    }
+
+    public func recoverCards() {
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        guard let cardSource else { return }
+        recoveryTask = Task { [weak self] in
+            await self?.recoverCards(in: cardSource.thread, host: cardSource.host)
+        }
+    }
+
+    private func recoverCardsIfIdle() {
+        if recoveryTask == nil { recoverCards() }
+    }
+
+    private func recoverCards(in thread: GenUiThread, host: RemoteHostProfile) async {
+        var failures = 0
+        while !Task.isCancelled, let ticket = cardAuthority.beginRecovery(thread) {
+            do {
+                let list = try await cardClient.fetchGenUiCards(host: host, botId: thread.botId)
+                guard !Task.isCancelled else { return }
+                if cardAuthority.finishRecovery(ticket, with: list) {
+                    sessionState = AgUiStateReducer.replaceCards(with: list, in: sessionState)
+                    break
+                }
+                failures = 0
+            } catch {
+                failures += 1
+            }
+            guard failures < recoveryPolicy.maxAttempts else { break }
+            try? await Task.sleep(for: .seconds(recoveryPolicy.delaySeconds(forAttempt: failures)))
+        }
+        if !Task.isCancelled { recoveryTask = nil }
     }
 
     public func updateActiveConversationId(_ conversationId: String?) {
@@ -279,5 +354,7 @@ public final class BotLiveStreamViewModel {
         streamTask = nil
         progressStreamTask?.cancel()
         progressStreamTask = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
     }
 }

@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.serialization.json.jsonObject
 import okhttp3.mockwebserver.MockResponse
@@ -436,7 +437,7 @@ class HostFeatureRepositoriesTest {
     fun genUiSubmitSendsOnlyTheValuesAndReturnsTheApprovalTheHostCreated() = runTest {
         var seen: Triple<String, String, GenUiSubmitRequestDto>? = null
         val api = object : StubApiService() {
-            override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto): Response<GenUiSubmitResponseDto> {
+            override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto, binding: HostBinding?): Response<GenUiSubmitResponseDto> {
                 seen = Triple(botId, blockId, request)
                 return Response.success(201, GenUiSubmitResponseDto(blockId = blockId, approvalId = "apr_1", cardId = "apr:apr_1", actionClass = "write_external"))
             }
@@ -454,7 +455,7 @@ class HostFeatureRepositoriesTest {
         var code = "block_not_open"
         var status = 409
         val api = object : StubApiService() {
-            override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto): Response<GenUiSubmitResponseDto> =
+            override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto, binding: HostBinding?): Response<GenUiSubmitResponseDto> =
                 Response.error(status, """{"error":{"code":"$code","message":"m"}}""".toResponseBody())
         }
         val repo = GenUiRepositoryImpl(FakeHostRepository(), api)
