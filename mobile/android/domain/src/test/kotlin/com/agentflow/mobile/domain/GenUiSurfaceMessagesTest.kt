@@ -201,7 +201,7 @@ class GenUiSurfaceMessagesTest {
     @Test
     fun replayUsesTrimmedSurfaceMetadataAndKeepsTheStoredBlockId() {
         val history = """{"createSurface":{
-            "surfaceId":" wire-id ","root":" ","rootId":" root ","kindHint":" form ","kind":"table",$flat
+            "surfaceId":" wire-id ","root":" ","rootId":" root ","kindHint":" form ","kind":"form",$flat
         }}"""
         val body = """"messages":[$history]"""
         val surface = requireNotNull(A2UiSurfaceReader.read(block(body), "bot-form")).surface
@@ -209,5 +209,120 @@ class GenUiSurfaceMessagesTest {
         assertEquals("root", surface.root)
         assertEquals("form", surface.kindHint)
         assertEquals("bot-form", allowed(body).blockId)
+    }
+
+    @Test
+    fun nestedAndCreationHintsMustAllMatchTheFinalCard() {
+        for (key in listOf("kind", "componentType", "kindHint")) {
+            for (value in listOf(""""table"""", "0", "true", "{}", "[]")) {
+                val bad = """"$key":$value"""
+                val valid = """"messages":[$bundled]"""
+                for (body in listOf(
+                    """$bad,$valid""",
+                    """"content":{$bad,$valid}""",
+                    """"a2ui":{$bad,$valid}""",
+                    """"content":{$bad,"a2ui":{$valid}}""",
+                    """"content":{"a2ui":{$bad,$valid}}""",
+                    """$valid,"content":{"a2ui":{$bad}}""",
+                )) assertTrue(body, stored(body) is GenUiGateResult.DegradedToProse)
+                assertBlocked(bundled.replace(flat, """$bad,$flat"""))
+            }
+        }
+        assertBlocked(bundled.replace(flat, """"root":17,"rootId":"root",$flat"""))
+        assertBlocked(bundled.replace(flat, """"root":"root","rootId":"old",$flat"""))
+    }
+
+    @Test
+    fun malformedOrAmbiguousChildReferencesNeverDisappearDuringParsing() {
+        val refs = """["title","topic","send"]"""
+        val badRefs = """["title",null,"topic","send"]"""
+        val children = """"children":$refs"""
+        for (bad in listOf(
+            """"children":$badRefs""",
+            """"children":{"explicitList":$badRefs}""",
+            """"props":{"children":$badRefs}""",
+            """"children":["title","topic","send","missing"]""",
+            """"children":["title","topic","send"," "]""",
+            """"child":5,$children""",
+            """"child":"title",$children""",
+            """"props":[],$children""",
+            """"props":{$children},$children""",
+        )) assertBlocked(bundled.replace(children, bad))
+        assertBlocked(bundled.replace(""""component":"Column",$children""",
+            """"component":{"Column":{"children":{"explicitList":$badRefs}}}"""))
+        assertBlocked(bundled.replace(title, """{"id":"title","component":"Text","text":"회의 준비","children":null}"""))
+        val valid = bundled.replace(children, """"props":{"children":{"explicitList":$refs}}""")
+        assertEquals(allowed(flat), stored(""""messages":[$valid]"""))
+    }
+
+    @Test
+    fun ambiguousDataSourcesAreRejectedAtRootAndNestedPaths() {
+        for (props in listOf(
+            """"value":[],"contents":{}""",
+            """"value":{},"contents":{}""",
+            """"value":{},"contents":null""",
+            """"path":"/form/topic","value":"새 안건","contents":{}""",
+        )) assertBlocked("""$bundled,{"updateDataModel":{"surfaceId":"bot-form",$props}}""")
+        val history = """$bundled,{"dataModelUpdate":{"surfaceId":"bot-form","contents":$model}}"""
+        assertEquals(allowed(flat), stored(""""messages":[$history]"""))
+    }
+
+    @Test
+    fun emptyLegacyNamesAndDamagedChildrenDoNotOverwriteExistingNodes() {
+        for (bad in listOf(
+            """{"id":"title","component":{"":{}}}""",
+            """{"id":"title","component":{"   ":{}}}""",
+            """{"id":"title","component":"Text","text":"변경","children":[true]}""",
+        )) {
+            val batch = """{"updateComponents":{"surfaceId":"bot-form","components":[$bad]}}"""
+            assertBlocked("$bundled,$batch")
+            assertBlocked("$bundled,$batch,$update")
+            val legacy = """{"version":"0.9.1","updateComponents":{"surfaceId":"bot-form","components":[$bad]}}"""
+            assertEquals(allowed(flat), stored(""""messages":[$split,$legacy]"""))
+        }
+    }
+
+    @Test
+    fun nestedFlatSurfacesUseOneUnambiguousSourceAndCannotReviveDeletion() {
+        val expected = allowed(flat)
+        for (nested in listOf(""""content":{$flat}""", """"a2ui":{$flat}""", """"content":{"a2ui":{$flat}}""")) {
+            assertEquals(expected, stored(nested))
+            assertTrue(stored("""$flat,$nested""") is GenUiGateResult.DegradedToProse)
+            val deleted = """$nested,"messages":[$bundled,{"deleteSurface":{"surfaceId":"bot-form"}}]"""
+            assertTrue(stored(deleted) is GenUiGateResult.DegradedToProse)
+        }
+    }
+
+    @Test
+    fun explicitBrokenWrappersAndCompetingComponentFieldsCannotRestorePayload() {
+        for (invalid in listOf("null", "42", "{}", """{"kind":"form"}""")) {
+            for (wrapper in listOf(""""a2ui":$invalid""", """"content":{"a2ui":$invalid}""")) {
+                assertTrue(stored("""$wrapper,"messages":[$bundled]""") is GenUiGateResult.DegradedToProse)
+                assertTrue(stored("""$wrapper,$flat""") is GenUiGateResult.DegradedToProse)
+            }
+        }
+        for (fields in listOf(
+            """"component":"Text","type":"Text","text":"회의 준비"""",
+            """"component":{"Text":{"text":"회의 준비"}},"props":{}""",
+            """"component":"Text","props":{"id":"other","text":"회의 준비"}""",
+            """"component":"Text","props":{"text":"회의 준비"},"text":"회의 결과"""",
+        )) assertBlocked(bundled.replace(title, """{"id":"title",$fields}"""))
+        assertBlocked(bundled.replace(""""title","topic"""", """"title","title","topic""""))
+        val old = """"kind":"form","title":"이전 제목","submitLabel":"이전 버튼","payload":{"fields":[]}"""
+        assertEquals(allowed(flat), stored("""$old,"content":{"a2ui":{$flat}}"""))
+    }
+
+    @Test
+    fun nullHintsAndPaddedWrappedNamesWorkForFlatAndReplayedCards() {
+        val hints = """"kind":null,"kindHint":null,"componentType":null"""
+        val wrapped = flat.replace(title, """{"id":"title","component":{" Text ":{"text":"회의 준비"}}}""")
+            .replace(""""component":"Column","children":["title","topic","send"]""",
+                """"component":{" Column ":{"children":{"explicitList":["title","topic","send"]}}}""")
+        val creation = bundled.replace(flat, """$hints,$wrapped""")
+        for (source in listOf(wrapped, """"messages":[$creation]""")) {
+            val body = """$hints,"content":{$hints,"a2ui":{$hints,$source}}"""
+            assertEquals(allowed(flat), stored(body))
+            assertTrue(stored(""""kind":true,$source""") is GenUiGateResult.DegradedToProse)
+        }
     }
 }

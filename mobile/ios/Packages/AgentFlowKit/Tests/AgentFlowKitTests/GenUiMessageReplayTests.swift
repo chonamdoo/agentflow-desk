@@ -197,4 +197,123 @@ final class GenUiMessageReplayTests: XCTestCase {
         )
         XCTAssertEqual(try map(#"{"messages":[\#(wrapped)]}"#), try XCTUnwrap(map("{\(flat)}")))
     }
+
+    func testKindConflictsAtEveryWrapperAndInsideCreationAreRejected() throws {
+        for key in ["kind", "kindHint", "componentType"] {
+            let conflict = #""\#(key)":"table""#
+            let bad = bundled.replacingOccurrences(of: #""surfaceId":"#, with: #"\#(conflict),"surfaceId":"#)
+            for raw in [
+                #"{\#(conflict),"messages":[\#(bundled)]}"#,
+                #"{"content":{\#(conflict),"messages":[\#(bundled)]}}"#,
+                #"{"a2ui":{\#(conflict),"messages":[\#(bundled)]}}"#,
+                #"{"content":{"a2ui":{\#(conflict),"messages":[\#(bundled)]}}}"#,
+                #"{"content":{\#(conflict),"a2ui":[\#(bundled)]}}"#,
+                #"{"messages":[\#(bad)]}"#
+            ] {
+                XCTAssertNil(try map(raw))
+            }
+        }
+    }
+
+    func testFlatCardHasExactlyOneSourceAndNestedHistoryHasPriority() throws {
+        let expected = try XCTUnwrap(map("{\(flat)}"))
+        XCTAssertEqual(try map(#"{"content":{\#(flat)}}"#), expected)
+        XCTAssertEqual(try map(#"{"content":{"a2ui":{\#(flat)}}}"#), expected)
+        XCTAssertNil(try map(#"{\#(flat),"content":{\#(flat)}}"#))
+        XCTAssertNil(try map(#"{"a2ui":{\#(flat)},"content":{"a2ui":{\#(flat)}}}"#))
+        let deleted = #"{"deleteSurface":{"surfaceId":"bot-form"}}"#
+        XCTAssertNil(try map(#"{"content":{\#(flat)},"messages":[\#(bundled),\#(deleted)]}"#))
+    }
+
+    func testInvalidChildListsAndAmbiguousPropsCannotBecomeValidNodes() throws {
+        let list = #"["title","topic","send"]"#
+        for replacement in [
+            #""children":["title",null,"topic","send"]"#,
+            #""children":{"explicitList":["title",3,"topic","send"]}"#,
+            #""props":{"children":["title"," ","topic","send"]}"#,
+            #""children":\#(list),"child":"topic""#,
+            #""children":\#(list),"props":{"children":\#(list)}"#,
+            #""children":\#(list),"props":false"#
+        ] {
+            let history = bundled.replacingOccurrences(of: #""children":\#(list)"#, with: replacement)
+            XCTAssertNil(try map(#"{"messages":[\#(history)]}"#))
+        }
+        let wrapped = bundled.replacingOccurrences(of: #""component":"Column","children":\#(list)"#,
+            with: #""component":{"Column":{"children":[false,"title","topic","send"]}}"#)
+        XCTAssertNil(try map(#"{"messages":[\#(wrapped)]}"#))
+    }
+
+    func testValueAndContentsCannotCompeteForEitherRootOrPathUpdates() throws {
+        for fields in [#""value":[],"contents":{}"#, #""value":{},"contents":{}"#, #""path":"/topic","value":"일정","contents":{}"#] {
+            let update = #"{"updateDataModel":{"surfaceId":"bot-form",\#(fields)}}"#
+            XCTAssertNil(try map(#"{\#(flat),"messages":[\#(bundled),\#(update)]}"#))
+        }
+        let update = #"{"dataModelUpdate":{"surfaceId":"bot-form","contents":{"topic":"구버전"}}}"#
+        XCTAssertEqual(try map(#"{"messages":[\#(split),\#(update)]}"#)?.fields.first?.value, "구버전")
+    }
+
+    func testEmptyLegacyNameIsIgnoredOnlyInLegacyUpdates() throws {
+        let update = #""surfaceUpdate":{"surfaceId":"bot-form","components":[{"id":"title","component":{" ":{}}}]}"#
+        XCTAssertEqual(try map(#"{"messages":[\#(split),{"version":"0.9.1",\#(update)}]}"#)?.title, "회의 준비")
+        XCTAssertNil(try map(#"{"messages":[\#(split),{\#(update)}]}"#))
+    }
+
+    func testMalformedNestedSourcesCannotFallThroughToOuterKinds() throws {
+        for source in ["null", "3", "{}", #"{"kind":"form"}"#] {
+            XCTAssertNil(try map(#"{"kind":"form","a2ui":\#(source)}"#))
+            XCTAssertNil(try map(#"{"kind":"form","content":{"a2ui":\#(source)}}"#))
+        }
+        let raw = #"{"kind":"form","title":"이전","submitLabel":"이전","content":{\#(flat)}}"#
+        XCTAssertEqual(try map(raw), try XCTUnwrap(map("{\(flat)}")))
+    }
+
+    func testFlatAndMessageCardsRejectDanglingIdsAndConflictingProperties() throws {
+        for replacement in [
+            #""child":"missing""#, #""child":42"#, #""child":"col","type":"Card""#,
+            #""child":"col","props":{"component":"Card"}"#,
+            #""child":"col","props":{"title":"안"},"title":"밖""#,
+            #""children":["col","col"]"#,
+            #""children":{"explicitList":["col"],"extra":true}"#
+        ] {
+            let body = flat.replacingOccurrences(of: #""child":"col""#, with: replacement)
+            XCTAssertNil(try map(#"{"content":{"a2ui":{\#(body)}}}"#))
+            XCTAssertNil(try map(#"{"messages":[{"createSurface":{\#(body)}}]}"#))
+        }
+        let ambiguous = flat.replacingOccurrences(of: #""component":"Card""#, with: #""component":{"Card":{}},"props":{}"#)
+        XCTAssertNil(try map("{\(ambiguous)}"))
+    }
+
+    func testConflictingRootAndKindDeclarationsAreNotResolvedByOrder() throws {
+        for fields in [#""root":"root","rootId":"other""#, #""rootId":false"#, #""kindHint":"form","kind":"table""#] {
+            let body = "\(fields),\(flat)"
+            XCTAssertNil(try map("{\(body)}"))
+            XCTAssertNil(try map(#"{"messages":[{"createSurface":{\#(body)}}]}"#))
+        }
+        let fields = #""kind":"form","root":"root","rootId":" root ","kindHint":"FORM""#
+        XCTAssertEqual(try map(#"{\#(fields),\#(flat)}"#), try XCTUnwrap(map("{\(flat)}")))
+    }
+
+    func testNullHintsAreAbsentAndOtherNonStringHintsAreInvalid() throws {
+        let hints = #""kind":null,"kindHint":null,"componentType":null"#
+        let expected = try XCTUnwrap(map("{\(flat)}"))
+        let history = #"{"createSurface":{\#(hints),\#(flat)}}"#
+        XCTAssertEqual(try map(#"{\#(hints),"content":{\#(hints),"a2ui":{\#(hints),"messages":[\#(history)]}}}"#), expected)
+        XCTAssertEqual(try map(#"{"content":{"a2ui":{\#(hints),\#(flat)}}}"#), expected)
+        for value in ["0", "true", "[]", "{}"] {
+            XCTAssertNil(try map(#"{"content":{"kindHint":\#(value),"messages":[\#(history)]}}"#))
+        }
+    }
+
+    func testWrappedKeysAreTrimmedForFlatAndBundledFormsAndCannotReviveAfterInvalidUpdate() throws {
+        let wrapped = flat.replacingOccurrences(
+            of: #""component":"Column","children":["title","topic","send"]"#,
+            with: #""component":{" Column ":{"children":{"explicitList":["title","topic","send"]}}}"#
+        )
+        let expected = try XCTUnwrap(map("{\(flat)}"))
+        XCTAssertEqual(try map(#"{"content":{"a2ui":{\#(wrapped)}}}"#), expected)
+        XCTAssertEqual(try map(#"{"messages":[{"createSurface":{\#(wrapped)}}]}"#), expected)
+        let invalid = #"{"version":"1.0","updateComponents":{"surfaceId":"bot-form","components":[{"id":"title","component":{"":{}}}]}}"#
+        let update = #"{"updateComponents":{"surfaceId":"bot-form","components":\#(components)}}"#
+        XCTAssertNil(try map(#"{"messages":[\#(bundled),\#(invalid),\#(update)]}"#))
+    }
 }

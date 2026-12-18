@@ -4,6 +4,7 @@ import com.agentflow.mobile.core.model.A2UiComponentNode
 import com.agentflow.mobile.core.model.A2UiJsonPointer
 import com.agentflow.mobile.core.model.A2UiSpec
 import com.agentflow.mobile.core.model.A2UiSurface
+import com.agentflow.mobile.core.model.GenUiAllowedKind
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -19,41 +20,48 @@ internal object A2UiSurfaceReader {
     private val invalidEscape = Regex("~(?![01])")
     private val safeId = Regex("[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 
-    private class Surface(val id: String) {
+    private class Surface(val id: String, val creation: JsonObject) {
         var root = "root"
         var kind: String? = null
         val components = linkedMapOf<String, A2UiComponentNode>()
         var model = JsonObject(emptyMap())
     }
 
-    class Card(val surface: A2UiSurface, val fromMessages: Boolean)
+    class Card(val surface: A2UiSurface, private val sources: List<JsonObject>) {
+        fun matches(kind: GenUiAllowedKind): Boolean = sources.all { source ->
+            listOfNotNull(source["componentType"], source["kind"], source["kindHint"]).all { field ->
+                field is JsonNull || (field is JsonPrimitive && field.isString &&
+                    (field.content.isBlank() || GenUiAllowedKind.fromWire(field.content) == kind))
+            }
+        }
+    }
 
     fun read(block: JsonObject, blockId: String): Card? {
         val nested = embedded(block["content"])
-        val direct = embedded(block["a2ui"])
-        val sources = listOfNotNull(block, nested, direct, embedded(nested?.get("a2ui")))
+        val sources = listOfNotNull(block, nested, embedded(block["a2ui"]), embedded(nested?.get("a2ui")))
         val histories = sources.filter { "messages" in it }
-        if (histories.isNotEmpty()) {
-            val messages = histories.singleOrNull()?.get("messages") as? JsonArray
-            val state = messages?.let(::reduce)
-            val surface = A2UiSurface(
-                surfaceId = state?.id ?: blockId,
-                root = state?.root ?: "root",
-                kindHint = state?.kind,
-                components = state?.components?.values.orEmpty().toList(),
-                dataModel = state?.model?.let(::toPlainMap).orEmpty(),
-            )
-            return Card(surface, fromMessages = true)
+        val invalidWrapper = listOfNotNull(block["a2ui"], nested?.get("a2ui")).any {
+            it !is JsonArray && (it !is JsonObject || ("components" !in it && "messages" !in it))
         }
-        val source = direct ?: sources.firstOrNull { it["components"] is JsonArray } ?: return null
+        val state = if (invalidWrapper) {
+            null
+        } else if (histories.isNotEmpty()) {
+            (histories.singleOrNull()?.get("messages") as? JsonArray)?.let(::reduce)
+        } else {
+            val flat = sources.filter { "components" in it }
+            if (flat.isEmpty()) return null
+            flat.singleOrNull()?.let { create(it.text("surfaceId") ?: blockId, it) }
+        }?.takeIf { surface ->
+            surface.components.values.all { node -> node.childIds().all { it in surface.components } }
+        }
         val surface = A2UiSurface(
-            surfaceId = source.text("surfaceId") ?: blockId,
-            root = source.text("root") ?: source.text("rootId") ?: "root",
-            kindHint = source.text("kindHint") ?: source.text("kind"),
-            components = (source["components"] as? JsonArray).orEmpty().mapNotNull(::parseNode),
-            dataModel = (source["dataModel"] as? JsonObject)?.let(::toPlainMap).orEmpty(),
+            surfaceId = state?.id ?: blockId,
+            root = state?.root ?: "root",
+            kindHint = state?.kind,
+            components = state?.components?.values.orEmpty().toList(),
+            dataModel = state?.model?.let(::toPlainMap).orEmpty(),
         )
-        return Card(surface, fromMessages = false)
+        return Card(surface, if (state != null && histories.isNotEmpty()) sources + state.creation else sources)
     }
 
     private fun embedded(raw: JsonElement?): JsonObject? = when (raw) {
@@ -88,7 +96,7 @@ internal object A2UiSurfaceReader {
                 continue
             }
             state = when (action) {
-                "createSurface" -> Surface(id).takeIf { it.create(body) }
+                "createSurface" -> create(id, body)
                 "updateComponents" -> state?.takeIf { it.updateNodes(body["components"], legacy = version == "0.9.1") }
                 "updateDataModel" -> state?.takeIf { it.updateModel(body) }
                 else -> null
@@ -97,11 +105,17 @@ internal object A2UiSurfaceReader {
         return state
     }
 
-    private fun Surface.create(body: JsonObject): Boolean {
-        if ("dataModel" in body) model = body["dataModel"] as? JsonObject ?: return false
-        root = body.text("root") ?: body.text("rootId") ?: "root"
-        kind = body.text("kindHint") ?: body.text("kind")
-        return "components" !in body || updateNodes(body["components"], legacy = false)
+    private fun create(id: String, body: JsonObject): Surface? {
+        val state = Surface(id, body)
+        if ("dataModel" in body) state.model = body["dataModel"] as? JsonObject ?: return null
+        val roots = listOfNotNull(body["root"], body["rootId"]).map {
+            (it as? JsonPrimitive)?.takeIf { name -> name.isString }?.content?.trim() ?: return null
+        }.filter { it.isNotEmpty() }.distinct()
+        if (roots.size > 1) return null
+        state.root = roots.singleOrNull() ?: "root"
+        state.kind = (body.text("kindHint") ?: body.text("kind") ?: body.text("componentType"))?.lowercase()
+        if ("components" in body && !state.updateNodes(body["components"], legacy = false)) return null
+        return state
     }
 
     private fun Surface.updateNodes(raw: JsonElement?, legacy: Boolean): Boolean {
@@ -120,13 +134,14 @@ internal object A2UiSurfaceReader {
     }
 
     private fun Surface.updateModel(body: JsonObject): Boolean {
+        if ("value" in body && "contents" in body) return false
         val path = if ("path" in body) {
             (body["path"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return false
         } else {
             ""
         }
         if (path.isEmpty()) {
-            val patch = body["value"] as? JsonObject ?: body["contents"] as? JsonObject ?: return false
+            val patch = (body["value"] ?: body["contents"]) as? JsonObject ?: return false
             model = JsonObject(model + patch)
             return true
         }
@@ -152,26 +167,44 @@ internal object A2UiSurfaceReader {
     private fun parseNode(raw: JsonElement): A2UiComponentNode? {
         val obj = raw as? JsonObject ?: return null
         val id = obj.text("id") ?: return null
+        if ("component" in obj && "type" in obj) return null
         val wrapped = obj["component"] as? JsonObject
-        val component = when {
-            wrapped != null -> wrapped.keys.singleOrNull() ?: return null
-            "component" in obj -> obj.text("component") ?: return null
-            else -> obj.text("type") ?: return null
-        }
-        val props = if (wrapped != null) {
-            wrapped[component] as? JsonObject ?: return null
+        val component: String
+        val props: JsonObject
+        if (wrapped != null) {
+            if ("props" in obj) return null
+            val entry = wrapped.entries.singleOrNull() ?: return null
+            component = entry.key.trim().takeIf { it.isNotEmpty() } ?: return null
+            props = entry.value as? JsonObject ?: return null
         } else {
-            obj["props"] as? JsonObject ?: obj
+            component = obj.text("component") ?: obj.text("type") ?: return null
+            props = if ("props" in obj) obj["props"] as? JsonObject ?: return null else obj
         }
-        val children = obj["children"] ?: props["children"]
-        val list = children as? JsonArray ?: (children as? JsonObject)?.get("explicitList") as? JsonArray
+        if (props !== obj && props.keys.any { it in obj || it in setOf("id", "component", "type", "props") }) return null
+        val links = if (props === obj) listOf(obj) else listOf(obj, props)
+        val child = links.mapNotNull { it["child"] }
+        val children = links.mapNotNull { it["children"] }
+        if (child.size + children.size > 1) return null
         return A2UiComponentNode(
             id = id,
             component = component,
-            child = obj.text("child") ?: props.text("child"),
-            children = list.orEmpty().mapNotNull { (it as? JsonPrimitive)?.takeIf { child -> child.isString }?.content },
+            child = child.singleOrNull()?.let { childId(it) ?: return null },
+            children = children.singleOrNull()?.let { childList(it) ?: return null }.orEmpty(),
             props = toPlainMap(props).filterKeys { it !in setOf("id", "component", "type", "child", "children", "props") },
         )
+    }
+
+    private fun childId(raw: JsonElement): String? =
+        (raw as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf(safeId::matches)
+
+    private fun childList(raw: JsonElement): List<String>? {
+        val list = when (raw) {
+            is JsonArray -> raw
+            is JsonObject -> raw.takeIf { it.size == 1 }?.get("explicitList") as? JsonArray ?: return null
+            else -> return null
+        }
+        val ids = list.map { childId(it) ?: return null }
+        return ids.takeIf { it.distinct().size == it.size }
     }
 
     private fun toPlainMap(obj: JsonObject): Map<String, Any?> =

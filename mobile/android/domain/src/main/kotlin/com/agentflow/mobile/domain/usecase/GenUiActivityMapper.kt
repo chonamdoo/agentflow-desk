@@ -135,10 +135,8 @@ object GenUiActivityMapper {
 
         val card = A2UiSurfaceReader.read(content, blockId)
         if (card != null) {
-            val fromMessages = card.fromMessages
             val result = A2UiSurfaceValidator.validate(card.surface)
-            val mismatched = fromMessages && result is A2UiValidationResult.Valid &&
-                content.hasConflictingKind(result.kind)
+            val mismatched = result is A2UiValidationResult.Valid && !card.matches(result.kind)
             val validated = if (mismatched) {
                 A2UiValidationResult.Rejected("invalid_surface", "Inconsistent card kind", "유효하지 않은 A2UI 블록입니다.")
             } else {
@@ -159,27 +157,24 @@ object GenUiActivityMapper {
                     )
                 }
                 is A2UiValidationResult.Valid -> {
-                    if (rawComponentType.isNullOrBlank() || fromMessages) {
-                        val enrichedPayload = attachDecisionEvidence(
-                            basePayload = validated.payload,
-                            content = content,
-                            payloadObj = content["payload"] as? JsonObject,
-                            allowOptions = validated.kind == GenUiAllowedKind.SELECT_LIST,
-                        )
-                        return GenUiRequest(
-                            id = activity.messageId,
-                            botDisplayName = botDisplayName,
-                            componentType = validated.kind.wireType,
-                            title = if (fromMessages) validated.title else content.firstCleanString("title") ?: validated.title,
-                            payload = enrichedPayload,
-                            blockId = blockId,
-                            status = status,
-                            submitLabel = if (fromMessages) validated.submitLabel else content.firstCleanString("submitLabel")
-                                ?: validated.submitLabel,
-                            conversationId = conversationId,
-                            approvalId = approvalId,
-                        )
-                    }
+                    val enrichedPayload = attachDecisionEvidence(
+                        basePayload = validated.payload,
+                        content = content,
+                        payloadObj = content["payload"] as? JsonObject,
+                        allowOptions = validated.kind == GenUiAllowedKind.SELECT_LIST,
+                    )
+                    return GenUiRequest(
+                        id = activity.messageId,
+                        botDisplayName = botDisplayName,
+                        componentType = validated.kind.wireType,
+                        title = validated.title,
+                        payload = enrichedPayload,
+                        blockId = blockId,
+                        status = status,
+                        submitLabel = validated.submitLabel,
+                        conversationId = conversationId,
+                        approvalId = approvalId,
+                    )
                 }
             }
         }
@@ -242,12 +237,6 @@ object GenUiActivityMapper {
             else -> payloadObj ?: content
         }
     }
-
-    private fun JsonObject.hasConflictingKind(kind: GenUiAllowedKind): Boolean =
-        listOfNotNull(this["componentType"], this["kind"]).any { value ->
-            val name = (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return@any true
-            name.isNotBlank() && GenUiAllowedKind.fromWire(name) != kind
-        }
 
     private fun JsonObject.firstCleanString(vararg keys: String): String? = keys.firstNotNullOfOrNull { key ->
         val prim = this[key] as? JsonPrimitive ?: return@firstNotNullOfOrNull null
