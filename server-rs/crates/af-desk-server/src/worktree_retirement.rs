@@ -1,17 +1,20 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder};
-use std::io;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
+use af_desk_db::worktree_claims::WorktreeRetirementClaim;
 use af_desk_db::{DeskDb, SessionRecord};
 use af_skill_bundle::fs_no_follow::rename_no_replace;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::OwnedMutexGuard;
@@ -24,6 +27,7 @@ use crate::worktree_identity::{DirectoryId, PathBinding, WorktreeIdentity, Workt
 
 const GIT_COMMAND_LIMIT: Duration = Duration::from_secs(60);
 const GIT_KILL_LIMIT: Duration = Duration::from_secs(5);
+const OPEN_HANDLE_CHECK_LIMIT: Duration = Duration::from_secs(10);
 const STAGED_GITFILE: &str = "retired-gitfile";
 const REGISTRATION_FILES: [&str; 10] = [
     "AUTO_MERGE",
@@ -188,7 +192,7 @@ impl SessionWorktreeCleanup {
             };
         };
         if original.is_displaced() {
-            return self.keep_replaced().await;
+            return self.keep_replaced(None).await;
         }
         let (session_id, path, cutoff) = (
             self.session_id.clone(),
@@ -220,7 +224,7 @@ impl SessionWorktreeCleanup {
         };
         match (&claim.recorded_identity, original.fingerprint()) {
             (Some(recorded), Some(current)) if *recorded == current => {}
-            (Some(_), Some(_)) => return self.keep_replaced().await,
+            (Some(_), Some(_)) => return self.keep_replaced(Some(claim)).await,
             _ => {
                 return SessionWorktreeCleanupResult {
                     outcome: WorktreeRemovalOutcome::kept(
@@ -252,7 +256,7 @@ impl SessionWorktreeCleanup {
             &self.db,
             self.session_id,
             self.worktree_path,
-            claim.peer_ids.clone(),
+            Some(claim),
             original,
             &outcome,
         )
@@ -260,10 +264,13 @@ impl SessionWorktreeCleanup {
         SessionWorktreeCleanupResult { outcome, session }
     }
 
-    async fn keep_replaced(self) -> SessionWorktreeCleanupResult {
+    async fn keep_replaced(
+        self,
+        claim: Option<WorktreeRetirementClaim>,
+    ) -> SessionWorktreeCleanupResult {
         let (session_id, path) = (self.session_id, self.worktree_path);
         let session = run_db(&self.db, move |db| {
-            db.record_replaced_worktree(&session_id, &path)
+            db.record_replaced_worktree(&session_id, &path, claim.as_ref())
         })
         .await
         .ok();
@@ -280,7 +287,7 @@ async fn record_cleanup(
     db: &Arc<DeskDb>,
     session_id: String,
     worktree_path: String,
-    peer_ids: Vec<String>,
+    claim: Option<WorktreeRetirementClaim>,
     original: Arc<WorktreeIdentity>,
     outcome: &WorktreeRemovalOutcome,
 ) -> Option<SessionRecord> {
@@ -289,16 +296,17 @@ async fn record_cleanup(
     }
     let removed = outcome.is_removed();
     run_db(db, move |db| {
+        let peer_ids = claim.as_ref().map(|c| c.peer_ids.as_slice()).unwrap_or(&[]);
         if removed && original.binding() == PathBinding::Missing {
-            return db.mark_worktree_removed_for_path(&session_id, &worktree_path, &peer_ids);
+            return db.mark_worktree_removed_for_path(&session_id, &worktree_path, peer_ids);
         }
         if removed {
-            for peer_id in &peer_ids {
+            for peer_id in peer_ids {
                 db.mark_session_worktree_removed(peer_id)?;
             }
             return db.mark_session_worktree_removed(&session_id);
         }
-        db.record_replaced_worktree(&session_id, &worktree_path)
+        db.record_replaced_worktree(&session_id, &worktree_path, claim.as_ref())
     })
     .await
     .ok()
@@ -465,11 +473,14 @@ impl MovedWorktree {
                     .await;
             }
         };
-        match verify_worktree_removal(Some(&self.repo), &current).await {
-            Ok(verified) if verified.admin.same_directory(&self.admin) => {
-                self.remove_with_git().await
-            }
-            Ok(_) => {
+        let verified_same = match verify_worktree_removal(Some(&self.repo), &current).await {
+            Ok(verified) => Ok(verified.admin.same_directory(&self.admin)),
+            Err(kept) => Err(kept),
+        };
+        drop(current);
+        match verified_same {
+            Ok(true) => self.remove_with_git().await,
+            Ok(false) => {
                 self.restore("The git worktree registration changed after verification")
                     .await
             }
@@ -497,17 +508,36 @@ impl MovedWorktree {
 
     async fn remove_with_git(self) -> WorktreeRemovalOutcome {
         match self.tracked_files().await {
-            Ok(files) => self.remove_tracked(files).await,
+            Ok(snapshot) => self.remove_tracked(snapshot).await,
             Err(failure) => self.stop(failure).await,
         }
     }
 
-    async fn tracked_files(&self) -> Result<Vec<TrackedFile>, CheckFailure> {
-        if !holds_directory(&self.path, &self.original) {
+    async fn tracked_files(&self) -> Result<TrackedSnapshot, CheckFailure> {
+        if !holds_directory(&self.path, &self.original) || self.admin.binding() != PathBinding::Same
+        {
             return Err(CheckFailure::Rejected(
                 "The moved folder is not the verified worktree".to_string(),
             ));
         }
+        if entry_may_exist(&self.admin.path().join("locked"))
+            || entry_may_exist(&self.admin.path().join("index.lock"))
+            || entry_may_exist(&self.admin.path().join("modules"))
+        {
+            return Err(CheckFailure::Rejected(
+                "The git worktree registration is locked or busy".to_string(),
+            ));
+        }
+        let gitfile_path = self.path.join(".git");
+        let gitfile_raw = FileStamp::read(&gitfile_path)
+            .ok()
+            .filter(|stamp| stamp.is_regular && self.is_own_gitfile(&gitfile_path))
+            .and_then(|_| fs::read(&gitfile_path).ok())
+            .ok_or_else(|| {
+                CheckFailure::Rejected(
+                    "The worktree link changed while it was being checked".to_string(),
+                )
+            })?;
         let listed = self.pinned_git(&["ls-files", "-v", "-z"]).await?;
         let mut files = Vec::new();
         for entry in listed.split(|byte| *byte == 0) {
@@ -545,28 +575,56 @@ impl MovedWorktree {
                 "The worktree gained changes while it was being removed".to_string(),
             ));
         }
-        Ok(files)
+        let head_oid_bytes = self
+            .pinned_git(&["rev-parse", "--verify", "HEAD^{commit}"])
+            .await?;
+        let head_oid = String::from_utf8(head_oid_bytes)
+            .map_err(|err| CheckFailure::Rejected(format!("Invalid HEAD commit id: {err}")))?
+            .trim()
+            .to_string();
+        if head_oid.is_empty() {
+            return Err(CheckFailure::Rejected(
+                "Could not confirm HEAD commit for the worktree".to_string(),
+            ));
+        }
+        let head_raw = fs::read(self.admin.path().join("HEAD")).map_err(|err| {
+            CheckFailure::Rejected(format!("Could not read worktree HEAD: {err}"))
+        })?;
+        let index_state = capture_index_snapshot(&self.admin.path().join("index"))
+            .map_err(CheckFailure::Rejected)?;
+        Ok(TrackedSnapshot {
+            files,
+            head_oid,
+            head_raw,
+            gitfile_raw,
+            index_state,
+        })
     }
 
-    async fn remove_tracked(self, files: Vec<TrackedFile>) -> WorktreeRemovalOutcome {
+    async fn remove_tracked(self, snapshot: TrackedSnapshot) -> WorktreeRemovalOutcome {
         let private = self.private.path().to_path_buf();
-        match self.empty(files).await {
-            Ok((moved, Emptied::Removed)) => moved.unregister(),
+        match self.empty(snapshot).await {
+            Ok((moved, Emptied::Removed(quarantined))) => moved.unregister(quarantined),
             Ok((moved, Emptied::Returned(reason))) => moved.restore(&reason).await,
             Ok((_, Emptied::Stranded(reason))) => preserved_outcome(&reason, private),
             Err(err) => preserved_outcome(&format!("The removal stopped: {err}"), private),
         }
     }
 
-    async fn empty(self, files: Vec<TrackedFile>) -> Result<(Self, Emptied), JoinError> {
+    async fn empty(self, snapshot: TrackedSnapshot) -> Result<(Self, Emptied), JoinError> {
         tokio::task::spawn_blocking(move || {
-            let emptied = self.empty_folder(&files);
+            let emptied = self.empty_folder(&snapshot, None);
             (self, emptied)
         })
         .await
     }
 
-    fn empty_folder(&self, files: &[TrackedFile]) -> Emptied {
+    fn empty_folder(
+        &self,
+        snapshot: &TrackedSnapshot,
+        before_unlink: Option<&dyn Fn(&Path)>,
+    ) -> Emptied {
+        let files = &snapshot.files;
         let held = self
             .private
             .path()
@@ -574,19 +632,34 @@ impl MovedWorktree {
         if let Err(err) = DirBuilder::new().mode(0o700).create(&held) {
             return Emptied::Returned(format!("Could not prepare the removal: {err}"));
         }
-        let emptied = self
+        let prepared = self
             .set_aside(files, &held)
             .map_err(CheckFailure::Rejected)
             .and_then(|stamps| {
                 tokio::runtime::Handle::current().block_on(self.verify_held(&held))?;
-                ensure_held_unchanged(files, &stamps, &held)
+                ensure_held_unchanged(files, &stamps, &held).map_err(CheckFailure::Rejected)?;
+                let quarantined =
+                    tokio::runtime::Handle::current().block_on(self.quarantine_admin(snapshot))?;
+                let finalized = self
+                    .verify_open_handles(&quarantined)
+                    .and_then(|()| ensure_held_unchanged(files, &stamps, &held))
+                    .and_then(|()| verify_quarantined_index_stamp(&quarantined))
                     .and_then(|()| remove_tracked_folders(&self.path, files))
-                    .and_then(|()| self.remove_emptied_folder())
-                    .map_err(CheckFailure::Rejected)?;
-                Ok(stamps)
+                    .and_then(|()| self.remove_emptied_folder(Some(&snapshot.gitfile_raw)));
+                match finalized {
+                    Ok(()) => Ok((stamps, quarantined)),
+                    Err(reason) => {
+                        let rollback_err = quarantined.rollback().err();
+                        let combined = match rollback_err {
+                            Some(err) => format!("{reason}. {err}"),
+                            None => reason,
+                        };
+                        Err(CheckFailure::Rejected(combined))
+                    }
+                }
             });
-        let stamps = match emptied {
-            Ok(stamps) => stamps,
+        let (stamps, quarantined) = match prepared {
+            Ok(pair) => pair,
             Err(CheckFailure::GitStillRunning(reason)) => return Emptied::Stranded(reason),
             Err(CheckFailure::Rejected(reason)) => {
                 return match self.put_back(files, &held) {
@@ -598,25 +671,257 @@ impl MovedWorktree {
             }
         };
         if let Err(reason) = ensure_held_unchanged(files, &stamps, &held) {
+            let _ = quarantined.rollback();
             return Emptied::Stranded(reason);
         }
-        let mut unlinked = HashSet::new();
+        let recovery_root = self.private.path().join("recovered");
         for (file, stamp) in files.iter().zip(&stamps) {
             let path = held.join(&file.relative);
-            let shares_unlinked_inode = !unlinked.insert((stamp.device, stamp.inode));
-            let unchanged = FileStamp::read(&path).is_ok_and(|current| {
-                current == *stamp || (shares_unlinked_inode && stamp.matches_after_rename(&current))
-            });
-            if !unchanged || fs::remove_file(&path).is_err() {
-                return Emptied::Stranded(format!(
-                    "{} changed or could not be removed at the last step",
-                    file.relative.display()
-                ));
+            if let Err(reason) =
+                unlink_held_entry(&path, &file.relative, stamp, &recovery_root, before_unlink)
+            {
+                let _ = quarantined.rollback();
+                return Emptied::Stranded(reason);
             }
         }
         let _ = remove_tracked_folders(&held, files);
         let _ = fs::remove_dir(&held);
-        Emptied::Removed
+        Emptied::Removed(quarantined)
+    }
+
+    fn verify_open_handles(&self, quarantined: &QuarantinedAdmin) -> Result<(), String> {
+        let mut allowed_fds = HashSet::new();
+        allowed_fds.insert(self.original.raw_fd());
+        allowed_fds.insert(self.admin.raw_fd());
+        allowed_fds.insert(self.private.raw_fd());
+        let mut roots = vec![self.private.path().to_path_buf()];
+        if let QuarantinedAdmin::Isolated { staging_parent, .. } = quarantined {
+            roots.push(staging_parent.clone());
+        }
+        tokio::runtime::Handle::current()
+            .block_on(ensure_no_external_open_handles(&roots, &allowed_fds))
+    }
+
+    async fn quarantine_admin(
+        &self,
+        snapshot: &TrackedSnapshot,
+    ) -> Result<QuarantinedAdmin, CheckFailure> {
+        let admin = self.admin.path();
+        if self.admin.binding() != PathBinding::Same || self.private.binding() != PathBinding::Same
+        {
+            return Err(CheckFailure::Rejected(
+                "The git worktree registration changed before removal".to_string(),
+            ));
+        }
+        if entry_may_exist(&admin.join("locked"))
+            || entry_may_exist(&admin.join("index.lock"))
+            || entry_may_exist(&admin.join("modules"))
+        {
+            return Err(CheckFailure::Rejected(
+                "The git worktree registration became locked or busy".to_string(),
+            ));
+        }
+        let (Some(common), Some(admin_name), Ok(registered)) = (
+            admin.parent().and_then(Path::parent),
+            admin.file_name(),
+            fs::read_to_string(admin.join("gitdir")),
+        ) else {
+            return Err(CheckFailure::Rejected(
+                "Could not confirm the git worktree registration".to_string(),
+            ));
+        };
+        if !self.is_registered_path(&registered) {
+            return Err(CheckFailure::Rejected(
+                "The git worktree registration points elsewhere".to_string(),
+            ));
+        }
+        let staging_parent = common.join(format!(".af-retired-worktree-{}", uuid::Uuid::new_v4()));
+        DirBuilder::new()
+            .mode(0o700)
+            .create(&staging_parent)
+            .map_err(|err| {
+                CheckFailure::Rejected(format!("Could not prepare registration quarantine: {err}"))
+            })?;
+        let retired_dir = staging_parent.join(admin_name);
+        if let Err(err) = rename_no_replace(admin, &retired_dir) {
+            let _ = fs::remove_dir(&staging_parent);
+            return Err(CheckFailure::Rejected(format!(
+                "Could not quarantine git worktree registration: {err}"
+            )));
+        }
+        let verified = self
+            .verify_quarantined_admin(&retired_dir, common, &registered, snapshot)
+            .await;
+        if let Err(failure) = verified {
+            if !matches!(failure, CheckFailure::GitStillRunning(_)) {
+                let _ = rename_no_replace(&retired_dir, admin);
+                let _ = fs::remove_dir(&staging_parent);
+            }
+            return Err(failure);
+        }
+        match known_registration_files(&retired_dir) {
+            Some(files) => Ok(QuarantinedAdmin::Isolated {
+                original_admin: admin.to_path_buf(),
+                staging_parent,
+                retired_dir,
+                files,
+                index_state: snapshot.index_state,
+            }),
+            None => {
+                let returned = rename_no_replace(&retired_dir, admin).is_ok();
+                if returned {
+                    let _ = fs::remove_dir(&staging_parent);
+                }
+                Ok(QuarantinedAdmin::Preserved(if returned {
+                    admin.to_path_buf()
+                } else {
+                    retired_dir
+                }))
+            }
+        }
+    }
+
+    async fn verify_quarantined_admin(
+        &self,
+        retired_dir: &Path,
+        common: &Path,
+        registered: &str,
+        snapshot: &TrackedSnapshot,
+    ) -> Result<(), CheckFailure> {
+        if !holds_directory(retired_dir, &self.admin)
+            || fs::read_to_string(retired_dir.join("gitdir"))
+                .ok()
+                .as_deref()
+                != Some(registered)
+            || entry_may_exist(&retired_dir.join("locked"))
+            || entry_may_exist(&retired_dir.join("index.lock"))
+            || entry_may_exist(&retired_dir.join("modules"))
+        {
+            return Err(CheckFailure::Rejected(
+                "The git worktree registration changed while being quarantined".to_string(),
+            ));
+        }
+        if fs::read(retired_dir.join("HEAD")).ok().as_deref() != Some(snapshot.head_raw.as_slice())
+        {
+            return Err(CheckFailure::Rejected(
+                "HEAD changed while the worktree was being removed".to_string(),
+            ));
+        }
+        let index_path = retired_dir.join("index");
+        match &snapshot.index_state {
+            Some(expected) => {
+                VerifiedOpenFile::open(
+                    index_path.clone(),
+                    PathBuf::from("index"),
+                    &expected.stamp,
+                    Some(&expected.sha256),
+                )
+                .map_err(CheckFailure::Rejected)?;
+            }
+            None => {
+                if entry_may_exist(&index_path) {
+                    return Err(CheckFailure::Rejected(
+                        "The git index appeared while the worktree was being removed".to_string(),
+                    ));
+                }
+            }
+        }
+        let head_now = self
+            .git_on_admin(
+                retired_dir,
+                common,
+                &index_path,
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+            )
+            .await?;
+        let head_now = String::from_utf8(head_now)
+            .map_err(|err| CheckFailure::Rejected(format!("Invalid quarantined HEAD: {err}")))?;
+        if head_now.trim() != snapshot.head_oid {
+            return Err(CheckFailure::Rejected(
+                "HEAD commit changed while the worktree was being removed".to_string(),
+            ));
+        }
+        let cached_diff = self
+            .git_on_admin(
+                retired_dir,
+                common,
+                &index_path,
+                &["diff-index", "--cached", "HEAD"],
+            )
+            .await?;
+        if !cached_diff.is_empty() {
+            return Err(CheckFailure::Rejected(
+                "The real git index gained staged changes while the worktree was being removed"
+                    .to_string(),
+            ));
+        }
+        let unmerged = self
+            .git_on_admin(
+                retired_dir,
+                common,
+                &index_path,
+                &["ls-files", "--unmerged", "-z"],
+            )
+            .await?;
+        if !unmerged.is_empty() {
+            return Err(CheckFailure::Rejected(
+                "The real git index has unmerged entries".to_string(),
+            ));
+        }
+        let listed = self
+            .git_on_admin(retired_dir, common, &index_path, &["ls-files", "-v", "-z"])
+            .await?;
+        let expected_paths: HashSet<&Path> = snapshot
+            .files
+            .iter()
+            .map(|file| file.relative.as_path())
+            .collect();
+        let mut seen_paths = HashSet::new();
+        for entry in listed.split(|byte| *byte == 0) {
+            let Some((tag, [b' ', name @ ..])) = entry.split_first() else {
+                continue;
+            };
+            let relative = PathBuf::from(OsStr::from_bytes(name));
+            if *tag == b'H' {
+                if !expected_paths.contains(relative.as_path()) {
+                    return Err(CheckFailure::Rejected(format!(
+                        "The real git index gained {}",
+                        relative.display()
+                    )));
+                }
+                seen_paths.insert(relative);
+            } else if *tag != b'S' {
+                return Err(CheckFailure::Rejected(format!(
+                    "The real git index changed flags for {}",
+                    relative.display()
+                )));
+            }
+        }
+        if seen_paths.len() != expected_paths.len() {
+            return Err(CheckFailure::Rejected(
+                "The real git index entries changed while the worktree was being removed"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn git_on_admin(
+        &self,
+        admin_dir: &Path,
+        common: &Path,
+        index_path: &Path,
+        args: &[&str],
+    ) -> Result<Vec<u8>, CheckFailure> {
+        let mut cmd = git_command(admin_dir);
+        cmd.env("GIT_DIR", admin_dir)
+            .env("GIT_COMMON_DIR", common)
+            .env("GIT_INDEX_FILE", index_path)
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(["-c", "core.checkStat=default"])
+            .args(["-c", "core.trustctime=true"])
+            .args(args);
+        checked_output(run_git(cmd, GIT_COMMAND_LIMIT).await)
     }
 
     fn set_aside(&self, files: &[TrackedFile], held: &Path) -> Result<Vec<FileStamp>, String> {
@@ -698,8 +1003,8 @@ impl MovedWorktree {
         fs::remove_dir(held)
     }
 
-    fn unregister(self) -> WorktreeRemovalOutcome {
-        let registration = self.retire_registration().err();
+    fn unregister(self, quarantined: QuarantinedAdmin) -> WorktreeRemovalOutcome {
+        let registration = self.finish_quarantined_admin(quarantined).err();
         let folder = self
             .discard_staged_gitfile()
             .and_then(|()| self.discard_private())
@@ -716,46 +1021,76 @@ impl MovedWorktree {
         WorktreeRemovalOutcome::new("removed", message)
     }
 
-    fn retire_registration(&self) -> Result<(), String> {
-        let admin = self.admin.path();
-        let kept_at = |location: &Path| {
-            format!(
-                "its git registration could not be confirmed as unused and remains at {}",
-                location.display()
+    fn finish_quarantined_admin(&self, quarantined: QuarantinedAdmin) -> Result<(), String> {
+        let (staging_parent, retired_dir, files, index_state) = match quarantined {
+            QuarantinedAdmin::Preserved(location) => {
+                return Err(format!(
+                    "its git registration could not be confirmed as unused and remains at {}",
+                    location.display()
+                ));
+            }
+            QuarantinedAdmin::Isolated {
+                staging_parent,
+                retired_dir,
+                files,
+                index_state,
+                ..
+            } => (staging_parent, retired_dir, files, index_state),
+        };
+        if !holds_directory(&retired_dir, &self.admin) {
+            return Err(format!(
+                "its git registration changed and remains at {}",
+                retired_dir.display()
+            ));
+        }
+        let Some(current_files) = known_registration_files(&retired_dir) else {
+            return Err(format!(
+                "its git registration gained unknown files and remains at {}",
+                retired_dir.display()
+            ));
+        };
+        let expected_set: HashSet<&PathBuf> = files.iter().collect();
+        let current_set: HashSet<&PathBuf> = current_files.iter().collect();
+        if current_set != expected_set {
+            return Err(format!(
+                "its git registration entries changed and remain at {}",
+                retired_dir.display()
+            ));
+        }
+        let recovery_root = self.private.path().join("recovered-admin");
+        if let Some(expected_idx) = index_state {
+            let index_path = retired_dir.join("index");
+            let mut opened = VerifiedOpenFile::open(
+                index_path,
+                PathBuf::from("index"),
+                &expected_idx.stamp,
+                Some(&expected_idx.sha256),
             )
-        };
-        match self.admin.binding() {
-            PathBinding::Missing => return Ok(()),
-            PathBinding::Same => {}
-            PathBinding::Replaced | PathBinding::Unknown => return Err(kept_at(admin)),
+            .map_err(|err| {
+                format!(
+                    "its git registration index changed and remains at {}: {err}",
+                    retired_dir.display()
+                )
+            })?;
+            unlink_verified_file(&mut opened, &recovery_root, None).map_err(|err| {
+                format!(
+                    "part of its git registration remains at {}: {err}",
+                    retired_dir.display()
+                )
+            })?;
         }
-        let (Some(common), Ok(registered)) = (
-            admin.parent().and_then(Path::parent),
-            fs::read_to_string(admin.join("gitdir")),
-        ) else {
-            return Err(kept_at(admin));
-        };
-        if entry_may_exist(&self.path) || !self.is_registered_path(&registered) {
-            return Err(kept_at(admin));
-        }
-        let retired = common.join(format!("af-retired-worktree-{}", uuid::Uuid::new_v4()));
-        rename_no_replace(admin, &retired).map_err(|err| format!("{}: {err}", kept_at(admin)))?;
-        let is_original = holds_directory(&retired, &self.admin)
-            && fs::read_to_string(retired.join("gitdir")).is_ok_and(|raw| raw == registered)
-            && !entry_may_exist(&self.path);
-        let Some(files) = is_original
-            .then(|| known_registration_files(&retired))
-            .flatten()
-        else {
-            let returned = rename_no_replace(&retired, admin).is_ok();
-            return Err(kept_at(if returned { admin } else { &retired }));
-        };
-        remove_registration_files(&retired, &files).map_err(|err| {
+        let remaining: Vec<PathBuf> = files
+            .into_iter()
+            .filter(|file| file.as_os_str() != "index")
+            .collect();
+        remove_registration_files(&retired_dir, &remaining).map_err(|err| {
             format!(
                 "part of its git registration remains at {}: {err}",
-                retired.display()
+                retired_dir.display()
             )
-        })
+        })?;
+        let _ = fs::remove_dir(&staging_parent);
+        Ok(())
     }
 
     fn is_registered_path(&self, registered: &str) -> bool {
@@ -797,7 +1132,7 @@ impl MovedWorktree {
         checked_output(run_git(cmd, GIT_COMMAND_LIMIT).await)
     }
 
-    fn remove_emptied_folder(&self) -> Result<(), String> {
+    fn remove_emptied_folder(&self, expected_gitfile: Option<&[u8]>) -> Result<(), String> {
         if !holds_directory(&self.path, &self.original) {
             return Err("The worktree was replaced while it was being removed".to_string());
         }
@@ -813,7 +1148,14 @@ impl MovedWorktree {
         let held = self.staged_gitfile();
         rename_no_replace(&git_entry, &held)
             .map_err(|err| format!("The worktree link could not be set aside: {err}"))?;
-        let reason = if !self.is_own_gitfile(&held) {
+        let own_gitfile = match expected_gitfile {
+            Some(expected) => {
+                FileStamp::read(&held).is_ok_and(|stamp| stamp.is_regular)
+                    && fs::read(&held).ok().as_deref() == Some(expected)
+            }
+            None => self.is_own_gitfile(&held),
+        };
+        let reason = if !own_gitfile {
             "The worktree link was replaced while it was being removed".to_string()
         } else if let Err(err) = fs::remove_dir(&self.path) {
             format!("The emptied worktree could not be removed: {err}")
@@ -895,10 +1237,12 @@ impl MovedWorktree {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     device: u64,
     inode: u64,
+    nlink: u64,
+    is_regular: bool,
     mode: u32,
     size: u64,
     modified: (i64, i64),
@@ -906,19 +1250,33 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn read(path: &Path) -> io::Result<Self> {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.is_dir() {
+    fn from_metadata(meta: &fs::Metadata) -> io::Result<Self> {
+        let kind = meta.file_type();
+        if kind.is_dir() {
             return Err(io::Error::other("a folder took the place of a file"));
+        }
+        if !kind.is_file() && !kind.is_symlink() {
+            return Err(io::Error::other("an unsupported file type is present"));
+        }
+        if meta.nlink() != 1 {
+            return Err(io::Error::other(
+                "file has multiple hard links and may be shared elsewhere",
+            ));
         }
         Ok(Self {
             device: meta.dev(),
             inode: meta.ino(),
+            nlink: meta.nlink(),
+            is_regular: kind.is_file(),
             mode: meta.mode(),
             size: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),
             changed: (meta.ctime(), meta.ctime_nsec()),
         })
+    }
+
+    fn read(path: &Path) -> io::Result<Self> {
+        Self::from_metadata(&fs::symlink_metadata(path)?)
     }
 
     fn matches_after_rename(&self, current: &Self) -> bool {
@@ -933,6 +1291,467 @@ impl FileStamp {
 struct TrackedFile {
     relative: PathBuf,
     stamp: FileStamp,
+}
+
+#[derive(Clone, Copy)]
+struct IndexSnapshot {
+    stamp: FileStamp,
+    sha256: [u8; 32],
+}
+
+struct TrackedSnapshot {
+    files: Vec<TrackedFile>,
+    head_oid: String,
+    head_raw: Vec<u8>,
+    gitfile_raw: Vec<u8>,
+    index_state: Option<IndexSnapshot>,
+}
+
+enum QuarantinedAdmin {
+    Isolated {
+        original_admin: PathBuf,
+        staging_parent: PathBuf,
+        retired_dir: PathBuf,
+        files: Vec<PathBuf>,
+        index_state: Option<IndexSnapshot>,
+    },
+    Preserved(PathBuf),
+}
+
+impl QuarantinedAdmin {
+    fn rollback(self) -> Result<(), String> {
+        match self {
+            Self::Isolated {
+                original_admin,
+                staging_parent,
+                retired_dir,
+                ..
+            } => {
+                rename_no_replace(&retired_dir, &original_admin).map_err(|err| {
+                    format!(
+                        "Could not return git registration from {}: {err}",
+                        retired_dir.display()
+                    )
+                })?;
+                let _ = fs::remove_dir(&staging_parent);
+                Ok(())
+            }
+            Self::Preserved(_) => Ok(()),
+        }
+    }
+}
+
+struct VerifiedOpenFile {
+    path: PathBuf,
+    relative: PathBuf,
+    stamp: FileStamp,
+    sha256: [u8; 32],
+    file: File,
+}
+
+impl VerifiedOpenFile {
+    fn open(
+        path: PathBuf,
+        relative: PathBuf,
+        expected: &FileStamp,
+        expected_sha: Option<&[u8; 32]>,
+    ) -> Result<Self, String> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|err| format!("Could not open {}: {err}", relative.display()))?;
+        let before = file
+            .metadata()
+            .and_then(|meta| FileStamp::from_metadata(&meta))
+            .map_err(|err| format!("Could not inspect {}: {err}", relative.display()))?;
+        if !before.is_regular || before != *expected {
+            return Err(format!(
+                "{} changed before final removal",
+                relative.display()
+            ));
+        }
+        let sha256 = hash_file_from_start(&mut file)
+            .map_err(|err| format!("Could not hash {}: {err}", relative.display()))?;
+        if expected_sha.is_some_and(|want| *want != sha256) {
+            return Err(format!(
+                "{} content changed before final removal",
+                relative.display()
+            ));
+        }
+        let after = file
+            .metadata()
+            .and_then(|meta| FileStamp::from_metadata(&meta))
+            .map_err(|err| format!("Could not re-inspect {}: {err}", relative.display()))?;
+        let linked = FileStamp::read(&path)
+            .map_err(|err| format!("Could not verify path {}: {err}", relative.display()))?;
+        if after != *expected || linked != *expected {
+            return Err(format!(
+                "{} changed while being verified",
+                relative.display()
+            ));
+        }
+        Ok(Self {
+            path,
+            relative,
+            stamp: *expected,
+            sha256,
+            file,
+        })
+    }
+}
+
+fn hash_file_from_start(file: &mut File) -> io::Result<[u8; 32]> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn capture_index_snapshot(index_path: &Path) -> Result<Option<IndexSnapshot>, String> {
+    let stamp = match FileStamp::read(index_path) {
+        Ok(stamp) if stamp.is_regular => stamp,
+        Ok(_) => {
+            return Err("The git index is not a regular single-link file".to_string());
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("Could not inspect git index: {err}")),
+    };
+    let opened = VerifiedOpenFile::open(
+        index_path.to_path_buf(),
+        PathBuf::from("index"),
+        &stamp,
+        None,
+    )?;
+    Ok(Some(IndexSnapshot {
+        stamp: opened.stamp,
+        sha256: opened.sha256,
+    }))
+}
+
+fn verify_quarantined_index_stamp(quarantined: &QuarantinedAdmin) -> Result<(), String> {
+    let QuarantinedAdmin::Isolated {
+        retired_dir,
+        index_state,
+        ..
+    } = quarantined
+    else {
+        return Ok(());
+    };
+    let index_path = retired_dir.join("index");
+    match index_state {
+        Some(expected) => {
+            if !FileStamp::read(&index_path).is_ok_and(|current| current == expected.stamp) {
+                return Err(
+                    "The real git index changed after quarantine while the worktree was being removed"
+                        .to_string(),
+                );
+            }
+        }
+        None => {
+            if entry_may_exist(&index_path) {
+                return Err(
+                    "The real git index appeared after quarantine while the worktree was being removed"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recover_open_file(
+    file: &mut File,
+    recovery_root: &Path,
+    relative: &Path,
+) -> Result<PathBuf, String> {
+    let destination = recovery_root.join(relative);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "Could not prepare recovery folder for {}: {err}",
+                relative.display()
+            )
+        })?;
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|err| {
+        format!(
+            "Could not rewind {} for recovery: {err}",
+            relative.display()
+        )
+    })?;
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&destination)
+        .map_err(|err| {
+            format!(
+                "Could not create recovery file {}: {err}",
+                destination.display()
+            )
+        })?;
+    io::copy(file, &mut out)
+        .and_then(|_| out.sync_all())
+        .map_err(|err| {
+            format!(
+                "Could not write recovery file {}: {err}",
+                destination.display()
+            )
+        })?;
+    Ok(destination)
+}
+
+fn unlink_verified_file(
+    opened: &mut VerifiedOpenFile,
+    recovery_root: &Path,
+    before_unlink: Option<&dyn Fn(&Path)>,
+) -> Result<(), String> {
+    let before_fd = opened
+        .file
+        .metadata()
+        .and_then(|meta| FileStamp::from_metadata(&meta))
+        .map_err(|err| format!("Could not recheck {}: {err}", opened.relative.display()))?;
+    let before_path = FileStamp::read(&opened.path).map_err(|err| {
+        format!(
+            "Could not recheck path {}: {err}",
+            opened.relative.display()
+        )
+    })?;
+    if before_fd != opened.stamp || before_path != opened.stamp {
+        return Err(format!(
+            "{} changed before final unlink",
+            opened.relative.display()
+        ));
+    }
+    if let Some(hook) = before_unlink {
+        hook(&opened.path);
+    }
+    fs::remove_file(&opened.path).map_err(|err| {
+        format!(
+            "{} could not be removed at the last step: {err}",
+            opened.relative.display()
+        )
+    })?;
+    let post_meta = opened.file.metadata().ok();
+    let post_sha = hash_file_from_start(&mut opened.file).ok();
+    let intact = post_meta.as_ref().is_some_and(|meta| {
+        meta.len() == opened.stamp.size
+            && (meta.mtime(), meta.mtime_nsec()) == opened.stamp.modified
+            && meta.nlink() == 0
+    }) && post_sha.is_some_and(|sha| sha == opened.sha256);
+    if intact {
+        return Ok(());
+    }
+    match recover_open_file(&mut opened.file, recovery_root, &opened.relative) {
+        Ok(saved) => Err(format!(
+            "{} changed during final removal and its latest contents were recovered to {}",
+            opened.relative.display(),
+            saved.display()
+        )),
+        Err(err) => Err(format!(
+            "{} changed during final removal and recovery failed: {err}",
+            opened.relative.display()
+        )),
+    }
+}
+
+fn unlink_held_entry(
+    path: &Path,
+    relative: &Path,
+    stamp: &FileStamp,
+    recovery_root: &Path,
+    before_unlink: Option<&dyn Fn(&Path)>,
+) -> Result<(), String> {
+    if !stamp.is_regular {
+        let unchanged = FileStamp::read(path).is_ok_and(|current| current == *stamp);
+        if !unchanged {
+            return Err(format!("{} changed at the last step", relative.display()));
+        }
+        if let Some(hook) = before_unlink {
+            hook(path);
+        }
+        return fs::remove_file(path).map_err(|err| {
+            format!(
+                "{} could not be removed at the last step: {err}",
+                relative.display()
+            )
+        });
+    }
+    let mut opened =
+        VerifiedOpenFile::open(path.to_path_buf(), relative.to_path_buf(), stamp, None)?;
+    unlink_verified_file(&mut opened, recovery_root, before_unlink)
+}
+
+#[cfg(target_vendor = "apple")]
+fn parse_lsof_has_external_handle(
+    stdout: &[u8],
+    self_pid: u32,
+    allowed_fds: &HashSet<RawFd>,
+) -> Result<bool, String> {
+    let text = std::str::from_utf8(stdout)
+        .map_err(|err| format!("Could not parse open-handle output: {err}"))?;
+    let mut current_pid: Option<u32> = None;
+    for line in text.lines() {
+        if let Some(pid_raw) = line.strip_prefix('p') {
+            current_pid = Some(
+                pid_raw
+                    .parse::<u32>()
+                    .map_err(|err| format!("Could not parse open-handle pid: {err}"))?,
+            );
+        } else if let Some(fd_raw) = line.strip_prefix('f') {
+            let Some(pid) = current_pid else {
+                return Err("Open-handle output omitted process id".to_string());
+            };
+            if pid != self_pid {
+                return Ok(true);
+            }
+            let Ok(fd_num) = fd_raw.parse::<RawFd>() else {
+                return Ok(true);
+            };
+            if !allowed_fds.contains(&fd_num) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(target_vendor = "apple")]
+async fn ensure_no_external_open_handles(
+    roots: &[PathBuf],
+    allowed_fds: &HashSet<RawFd>,
+) -> Result<(), String> {
+    let mut cmd = crate::git_env::command_tokio_without_git_env("/usr/sbin/lsof");
+    cmd.args(["-n", "-P", "-w", "-F", "pf"]);
+    for root in roots {
+        cmd.arg("+D").arg(root);
+    }
+    let output = run_git(cmd, OPEN_HANDLE_CHECK_LIMIT).await.map_err(|err| {
+        format!("Could not verify that no process holds worktree files open: {err}")
+    })?;
+    let exit_ok = output
+        .status
+        .code()
+        .is_some_and(|code| code == 0 || code == 1);
+    if !exit_ok || !output.stderr.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Could not confirm open file handles before removal: {}",
+            stderr.trim()
+        ));
+    }
+    if parse_lsof_has_external_handle(&output.stdout, std::process::id(), allowed_fds)? {
+        return Err("Another process or handle still has files open in this worktree".to_string());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn collect_tree_inodes(root: &Path, ids: &mut HashSet<(u64, u64)>) -> io::Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    ids.insert((meta.dev(), meta.ino()));
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let child_meta = fs::symlink_metadata(&path)?;
+        ids.insert((child_meta.dev(), child_meta.ino()));
+        if child_meta.is_dir() {
+            collect_tree_inodes(&path, ids)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn ensure_no_external_open_handles(
+    roots: &[PathBuf],
+    allowed_fds: &HashSet<RawFd>,
+) -> Result<(), String> {
+    let mut target_ids = HashSet::new();
+    for root in roots {
+        collect_tree_inodes(root, &mut target_ids)
+            .map_err(|err| format!("Could not index worktree files for handle check: {err}"))?;
+    }
+    let self_pid = std::process::id();
+    let proc_entries = fs::read_dir("/proc")
+        .map_err(|err| format!("Could not inspect /proc for open handles: {err}"))?;
+    for entry in proc_entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let proc_dir = entry.path();
+        for special in ["cwd", "root"] {
+            if let Ok(meta) = fs::metadata(proc_dir.join(special))
+                && target_ids.contains(&(meta.dev(), meta.ino()))
+            {
+                return Err("Another process or handle still references this worktree".to_string());
+            }
+        }
+        let fd_dir = proc_dir.join("fd");
+        let fds = match fs::read_dir(&fd_dir) {
+            Ok(fds) => fds,
+            Err(err) if pid == self_pid => {
+                return Err(format!(
+                    "Could not inspect own open file descriptors: {err}"
+                ));
+            }
+            Err(_) => continue,
+        };
+        for fd_entry in fds.flatten() {
+            let Ok(meta) = fs::metadata(fd_entry.path()) else {
+                continue;
+            };
+            if !target_ids.contains(&(meta.dev(), meta.ino())) {
+                continue;
+            }
+            if pid == self_pid
+                && fd_entry
+                    .file_name()
+                    .to_string_lossy()
+                    .parse::<RawFd>()
+                    .is_ok_and(|fd_num| allowed_fds.contains(&fd_num))
+            {
+                continue;
+            }
+            return Err(
+                "Another process or handle still has files open in this worktree".to_string(),
+            );
+        }
+        if let Ok(maps) = fs::read_dir(proc_dir.join("map_files")) {
+            for map_entry in maps.flatten() {
+                if let Ok(meta) = fs::metadata(map_entry.path())
+                    && target_ids.contains(&(meta.dev(), meta.ino()))
+                {
+                    return Err(
+                        "Another process still has a worktree file mapped in memory".to_string()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+async fn ensure_no_external_open_handles(
+    _roots: &[PathBuf],
+    _allowed_fds: &HashSet<RawFd>,
+) -> Result<(), String> {
+    Err("Open file handle verification is unsupported on this platform".to_string())
 }
 
 fn changed_during_removal(file: &TrackedFile) -> String {
@@ -979,8 +1798,11 @@ fn known_registration_files(admin: &Path) -> Option<Vec<PathBuf>> {
     for entry in fs::read_dir(admin).ok()? {
         let entry = entry.ok()?;
         let name = entry.file_name().into_string().ok()?;
-        if !entry.file_type().ok()?.is_dir() {
-            if !REGISTRATION_FILES.contains(&name.as_str()) {
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path).ok()?;
+        if !meta.is_dir() {
+            if !REGISTRATION_FILES.contains(&name.as_str()) || !meta.is_file() || meta.nlink() != 1
+            {
                 return None;
             }
             files.push(PathBuf::from(name));
@@ -989,10 +1811,15 @@ fn known_registration_files(admin: &Path) -> Option<Vec<PathBuf>> {
         let (folder, allowed) = REGISTRATION_FOLDERS
             .iter()
             .find(|(folder, _)| *folder == name)?;
-        for nested in fs::read_dir(entry.path()).ok()? {
+        for nested in fs::read_dir(&entry_path).ok()? {
             let nested = nested.ok()?;
             let nested_name = nested.file_name().into_string().ok()?;
-            if nested.file_type().ok()?.is_dir() || !allowed.contains(&nested_name.as_str()) {
+            let nested_meta = fs::symlink_metadata(nested.path()).ok()?;
+            if nested_meta.is_dir()
+                || !nested_meta.is_file()
+                || nested_meta.nlink() != 1
+                || !allowed.contains(&nested_name.as_str())
+            {
                 return None;
             }
             files.push(Path::new(folder).join(nested_name));
@@ -1015,7 +1842,7 @@ fn remove_registration_files(admin: &Path, files: &[PathBuf]) -> io::Result<()> 
 }
 
 enum Emptied {
-    Removed,
+    Removed(QuarantinedAdmin),
     Returned(String),
     Stranded(String),
 }
@@ -1791,11 +2618,11 @@ mod tests {
     }
 
     async fn set_tracked_files_aside(moved: &MovedWorktree) {
-        let files = moved.tracked_files().await.expect("clean files");
+        let snapshot = moved.tracked_files().await.expect("clean files");
         let held = moved.private.path().join("held");
         fs::create_dir(&held).expect("held folder");
-        moved.set_aside(&files, &held).expect("set aside");
-        remove_tracked_folders(&moved.path, &files).expect("remove folders");
+        moved.set_aside(&snapshot.files, &held).expect("set aside");
+        remove_tracked_folders(&moved.path, &snapshot.files).expect("remove folders");
     }
 
     #[tokio::test]
@@ -1804,7 +2631,7 @@ mod tests {
         let moved = fixture.moved().await;
         set_tracked_files_aside(&moved).await;
 
-        moved.remove_emptied_folder().expect("remove folder");
+        moved.remove_emptied_folder(None).expect("remove folder");
 
         assert!(!moved.path.exists());
         assert!(moved.staged_gitfile().is_file());
@@ -1822,7 +2649,7 @@ mod tests {
         let git_entry = moved.path.join(".git");
         fs::write(&git_entry, "gitdir: /elsewhere\n").expect("replace link");
 
-        assert!(moved.remove_emptied_folder().is_err());
+        assert!(moved.remove_emptied_folder(None).is_err());
 
         let link = |path: &Path| fs::read_to_string(path).expect("link");
         assert_eq!(link(&git_entry), "gitdir: /elsewhere\n");
@@ -1891,14 +2718,14 @@ mod tests {
     async fn worktree_retirement_returns_a_subdirectory_swapped_after_the_last_check() {
         let fixture = Fixture::new();
         let moved = fixture.moved().await;
-        let files = moved.tracked_files().await.expect("clean files");
-        assert_eq!(files.len(), 3);
+        let snapshot = moved.tracked_files().await.expect("clean files");
+        assert_eq!(snapshot.files.len(), 3);
         let src = moved.path.join("src");
         fs::rename(&src, fixture.root.join("old-src")).expect("take subdirectory");
         fs::create_dir_all(src.join("deep")).expect("new subdirectory");
         fs::write(src.join("deep/lib.txt"), "newcome\n").expect("same name and size");
 
-        let outcome = moved.remove_tracked(files).await;
+        let outcome = moved.remove_tracked(snapshot).await;
 
         assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
         assert_eq!(
@@ -1930,10 +2757,10 @@ mod tests {
     async fn worktree_retirement_returns_a_same_size_edit_with_restored_time() {
         let fixture = Fixture::new();
         let moved = fixture.moved().await;
-        let files = moved.tracked_files().await.expect("clean files");
+        let snapshot = moved.tracked_files().await.expect("clean files");
         edit_with_restored_time(&moved.path.join("README.md"));
 
-        let outcome = moved.remove_tracked(files).await;
+        let outcome = moved.remove_tracked(snapshot).await;
 
         assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
         assert_eq!(
@@ -1949,18 +2776,18 @@ mod tests {
     async fn worktree_retirement_detects_an_edit_after_the_held_content_check() {
         let fixture = Fixture::new();
         let moved = fixture.moved().await;
-        let files = moved.tracked_files().await.expect("clean files");
+        let snapshot = moved.tracked_files().await.expect("clean files");
         let held = moved.private.path().join("held");
         fs::create_dir(&held).expect("held folder");
-        let stamps = moved.set_aside(&files, &held).expect("set aside");
+        let stamps = moved.set_aside(&snapshot.files, &held).expect("set aside");
         moved.verify_held(&held).await.expect("held content");
-        ensure_held_unchanged(&files, &stamps, &held).expect("unchanged files");
+        ensure_held_unchanged(&snapshot.files, &stamps, &held).expect("unchanged files");
 
         edit_with_restored_time(&held.join("README.md"));
 
-        assert!(ensure_held_unchanged(&files, &stamps, &held).is_err());
+        assert!(ensure_held_unchanged(&snapshot.files, &stamps, &held).is_err());
         assert!(moved.verify_held(&held).await.is_err());
-        moved.put_back(&files, &held).expect("put back");
+        moved.put_back(&snapshot.files, &held).expect("put back");
         assert_eq!(
             fs::read_to_string(moved.path.join("README.md")).expect("edit"),
             "changed\n"
@@ -1972,9 +2799,11 @@ mod tests {
         let fixture = Fixture::new();
         let moved = fixture.moved().await;
         let path = moved.path.clone();
-        let files = moved.tracked_files().await.expect("clean files");
-        let (moved, emptied) = moved.empty(files).await.expect("removal task");
-        assert!(matches!(emptied, Emptied::Removed));
+        let snapshot = moved.tracked_files().await.expect("clean files");
+        let (moved, emptied) = moved.empty(snapshot).await.expect("removal task");
+        let Emptied::Removed(quarantined) = emptied else {
+            panic!("expected emptied worktree");
+        };
         assert!(!path.exists());
         fixture.git(&[
             "worktree",
@@ -1988,7 +2817,7 @@ mod tests {
         fs::create_dir(path.join("target")).expect("ignored folder");
         fs::write(&ignored, "keep\n").expect("ignored file");
 
-        let outcome = moved.unregister();
+        let outcome = moved.unregister(quarantined);
 
         assert!(outcome.is_removed(), "{outcome:?}");
         assert!(outcome.message.is_some());
@@ -2441,7 +3270,7 @@ mod tests {
             &db,
             session_id.clone(),
             cleanup.worktree_path,
-            Vec::new(),
+            None,
             original,
             &outcome,
         )
@@ -2476,5 +3305,200 @@ mod tests {
         let removed_at = |id: &str| db.get_session(id).expect("session").worktree_removed_at;
         assert!(removed_at(&session_id).is_some());
         assert!(removed_at(&newcomer.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_hard_linked_tracked_files() {
+        let fixture = Fixture::new();
+        let alias = fixture.root.join("shared-alias.txt");
+        fs::hard_link(fixture.worktree.join("README.md"), &alias).expect("external hard link");
+
+        let outcome = fixture.verified().await.remove().await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert!(fixture.worktree.join("README.md").exists());
+        assert_eq!(fs::read_to_string(&alias).expect("alias"), "initial\n");
+        assert_eq!(fixture.private_folders(), 0);
+
+        fs::remove_file(&alias).expect("remove external alias");
+        fs::write(fixture.repo.join("COPY.md"), "initial\n").expect("second tracked file");
+        fixture.git(&["add", "COPY.md"]);
+        fixture.git(&["commit", "-m", "second"]);
+        let head_out = crate::git_env::git_std_command()
+            .arg("-C")
+            .arg(&fixture.repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("repo HEAD");
+        assert!(head_out.status.success(), "{head_out:?}");
+        let new_head = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+        let path = fixture.worktree.to_str().expect("utf8 path");
+        fixture.git(&["-C", path, "checkout", "--detach", &new_head]);
+        fs::remove_file(fixture.worktree.join("COPY.md")).expect("replace copy with link");
+        fs::hard_link(
+            fixture.worktree.join("README.md"),
+            fixture.worktree.join("COPY.md"),
+        )
+        .expect("internal hard link");
+
+        let outcome = fixture.verified().await.remove().await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert!(fixture.worktree.join("README.md").exists());
+        assert!(fixture.worktree.join("COPY.md").exists());
+        assert_eq!(fixture.private_folders(), 0);
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_worktree_with_open_file_handle() {
+        use std::io::Write;
+
+        let fixture = Fixture::new();
+        let mut handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fixture.worktree.join("README.md"))
+            .expect("open writable handle");
+
+        let outcome = fixture.verified().await.remove().await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert!(fixture.worktree.join("README.md").exists());
+        assert_eq!(fixture.private_folders(), 0);
+        handle.seek(SeekFrom::Start(0)).expect("seek");
+        handle.write_all(b"written!\n").expect("late write");
+        handle.sync_all().expect("sync");
+        drop(handle);
+        assert_eq!(
+            fs::read_to_string(fixture.worktree.join("README.md")).expect("read written"),
+            "written!\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_recovers_late_write_between_final_check_and_unlink() {
+        use std::io::Write;
+
+        let fixture = Fixture::new();
+        let moved = fixture.moved().await;
+        let private = moved.private.path().to_path_buf();
+        let snapshot = moved.tracked_files().await.expect("clean files");
+
+        let emptied = tokio::task::spawn_blocking(move || {
+            let hook = |path: &Path| {
+                if path.file_name() == Some(OsStr::new("README.md")) {
+                    let modified = fs::metadata(path)
+                        .and_then(|meta| meta.modified())
+                        .expect("mtime");
+                    let mut writer = OpenOptions::new()
+                        .write(true)
+                        .open(path)
+                        .expect("open writer");
+                    writer
+                        .write_all(b"changed\n")
+                        .expect("late same-size write");
+                    writer.sync_all().expect("sync");
+                    writer.set_modified(modified).expect("restore mtime");
+                }
+            };
+            moved.empty_folder(&snapshot, Some(&hook))
+        })
+        .await
+        .expect("empty task");
+
+        let Emptied::Stranded(reason) = emptied else {
+            panic!("late write before unlink must strand and recover");
+        };
+        assert!(reason.contains("recovered"), "{reason}");
+        let recovered = private.join("recovered/README.md");
+        assert!(
+            recovered.is_file(),
+            "recovered file must exist at {}",
+            recovered.display()
+        );
+        assert_eq!(
+            fs::read_to_string(&recovered).expect("recovered content"),
+            "changed\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_late_changes_in_the_real_git_index() {
+        let fixture = Fixture::new();
+        let moved = fixture.moved().await;
+        let admin = moved.admin.path().to_path_buf();
+        let snapshot = moved.tracked_files().await.expect("clean files");
+
+        let rm_out = crate::git_env::git_std_command()
+            .env("GIT_DIR", &admin)
+            .env("GIT_WORK_TREE", &moved.path)
+            .args(["rm", "--cached", "README.md"])
+            .output()
+            .expect("late index change");
+        assert!(rm_out.status.success(), "{rm_out:?}");
+
+        let outcome = moved.remove_tracked(snapshot).await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert!(fixture.worktree.join("README.md").exists());
+        assert!(registered_admin(&fixture.worktree).is_some());
+        assert_eq!(fixture.private_folders(), 0);
+        let diff_out = crate::git_env::git_std_command()
+            .arg("-C")
+            .arg(&fixture.worktree)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .expect("staged diff");
+        assert_eq!(
+            String::from_utf8_lossy(&diff_out.stdout).trim(),
+            "README.md"
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_retirement_keeps_late_index_lock_and_head_change() {
+        let fixture = Fixture::new();
+        let moved = fixture.moved().await;
+        let admin = moved.admin.path().to_path_buf();
+        let snapshot = moved.tracked_files().await.expect("clean files");
+        fs::write(admin.join("index.lock"), "busy").expect("late lock");
+
+        let outcome = moved.remove_tracked(snapshot).await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert!(fixture.worktree.join("README.md").exists());
+        assert!(admin.join("index.lock").exists());
+        assert_eq!(fixture.private_folders(), 0);
+
+        fs::remove_file(admin.join("index.lock")).expect("remove lock");
+        let moved = fixture.moved().await;
+        let admin = moved.admin.path().to_path_buf();
+        let snapshot = moved.tracked_files().await.expect("clean files");
+        let commit_out = crate::git_env::git_std_command()
+            .env("GIT_DIR", &admin)
+            .env("GIT_WORK_TREE", &moved.path)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "late",
+            ])
+            .output()
+            .expect("late commit");
+        assert!(commit_out.status.success(), "{commit_out:?}");
+
+        let outcome = moved.remove_tracked(snapshot).await;
+
+        assert_eq!(outcome.status, "kept_changes", "{outcome:?}");
+        assert!(fixture.worktree.join("README.md").exists());
+        assert_eq!(fixture.private_folders(), 0);
     }
 }

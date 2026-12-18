@@ -810,6 +810,85 @@ async fn archive_preserves_legacy_and_replaced_worktrees() {
 }
 
 #[tokio::test]
+async fn archive_preserves_hard_linked_and_open_handle_worktrees() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let tmp = TempDirGuard::new("open-hardlink");
+    let root = tmp.path();
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+    let worktree = root.join("wt");
+    let worktree_str = worktree.to_str().expect("wt path");
+    run_git_sync(
+        &repo,
+        &["worktree", "add", "--detach", worktree_str, "HEAD"],
+    );
+
+    let srv = spawn_test_server(root, None).await;
+    let port = srv.port();
+    let (st_proj, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "open-hardlink", "path": repo.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let (st_sess, sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj["project"]["id"],
+            "role": "worker",
+            "provider": "claude",
+            "cwd": worktree_str,
+            "worktreePath": worktree_str
+        })),
+    )
+    .await;
+    assert_eq!(st_sess, StatusCode::CREATED);
+    let session_id = sess["sessionId"].as_str().expect("session id");
+    let archive = format!("/api/sessions/{session_id}/archive");
+
+    let alias = root.join("shared-alias.txt");
+    fs::hard_link(worktree.join("README.md"), &alias).expect("hard link");
+    let (st_link, res_link) = http_req(port, Method::POST, &archive, None).await;
+    assert_eq!(st_link, StatusCode::OK);
+    assert_eq!(res_link["worktree"]["status"], "kept_changes", "{res_link}");
+    assert!(worktree.join("README.md").exists());
+    assert!(alias.exists());
+    fs::remove_file(&alias).expect("remove alias");
+
+    let original_bytes = fs::read(worktree.join("README.md")).expect("original bytes");
+    let mut open_handle = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(worktree.join("README.md"))
+        .expect("open writable handle");
+    let (st_open, res_open) = http_req(port, Method::POST, &archive, None).await;
+    assert_eq!(st_open, StatusCode::OK);
+    assert_eq!(res_open["worktree"]["status"], "kept_changes", "{res_open}");
+    assert!(worktree.join("README.md").exists());
+    open_handle.seek(SeekFrom::Start(0)).expect("seek");
+    open_handle.set_len(0).expect("truncate");
+    open_handle.write_all(b"preserved\n").expect("late write");
+    open_handle.sync_all().expect("sync");
+    drop(open_handle);
+    assert_eq!(
+        fs::read_to_string(worktree.join("README.md")).expect("preserved"),
+        "preserved\n"
+    );
+
+    fs::write(worktree.join("README.md"), &original_bytes).expect("restore clean");
+    let (st_clean, res_clean) = http_req(port, Method::POST, &archive, None).await;
+    assert_eq!(st_clean, StatusCode::OK);
+    assert_eq!(res_clean["worktree"]["status"], "removed", "{res_clean}");
+    assert!(!worktree.exists());
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     let tmp = TempDirGuard::new("worktree");
     let root = tmp.path();

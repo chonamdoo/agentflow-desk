@@ -1,6 +1,7 @@
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -49,7 +50,7 @@ impl WorktreeIdentity {
         };
         match Self::open(canonical) {
             Ok(identity) => WorktreeProbe::Present(Arc::new(identity)),
-            Err(err) => WorktreeProbe::Inaccessible(err.to_string()),
+            Err(err) => probe_from_error(&err),
         }
     }
 
@@ -74,6 +75,10 @@ impl WorktreeIdentity {
 
     pub fn id(&self) -> DirectoryId {
         self.id
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.handle.as_raw_fd()
     }
 
     pub fn fingerprint(&self) -> Option<String> {

@@ -1004,6 +1004,7 @@ async fn run_handoff_or_review(
     let (source, snapshot, checkpoints, project) = run_db(ctx.db, move |db| {
         let source = db.get_session(&sid_owned)?;
         source.validate_wire_role()?;
+        db.ensure_session_worktree_available(&sid_owned)?;
         let snapshot = db.load_derived_source_snapshot(&sid_owned)?;
         let checkpoints = db.list_session_checkpoints(&sid_owned)?;
         let project = source
@@ -2339,6 +2340,7 @@ async fn run_restore(
             let sid = sid_restore.clone();
             let guard_err = run_db(&db, move |db| {
                 let latest = db.get_session(&sid)?;
+                db.ensure_session_worktree_available(&sid)?;
                 if is_session_archived(&latest) {
                     return Ok(Some((
                         StatusCode::CONFLICT,
