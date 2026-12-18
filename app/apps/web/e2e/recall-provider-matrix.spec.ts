@@ -6,14 +6,14 @@ import { type E2eServer, startE2eServer } from "./support/server";
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
 
-function enableRecall(server: E2eServer) {
+function setRecall(server: E2eServer, approvedRecall: boolean) {
   const path = join(server.home, "settings.json");
   const settings = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
   writeFileSync(
     path,
     JSON.stringify({
       ...settings,
-      sessions: { ...settings.sessions, conversationQuote: true, approvedRecall: true },
+      sessions: { ...settings.sessions, conversationQuote: true, approvedRecall },
     }),
   );
 }
@@ -28,10 +28,10 @@ for (const surface of ["wide", "touch"] as const) {
     });
 
     for (const provider of RECALL_PROVIDERS) {
-      test(`${provider} receives a quote once and an approved memory only until revoked`, async ({
+      test(`${provider} receives a quote once and an approved memory only until revoked, across offline and restart`, async ({
         page,
       }, testInfo) => {
-        test.setTimeout(240_000);
+        test.setTimeout(300_000);
         const marker = `SC6RECALL${surface}${provider}`.toUpperCase();
         const instruction = `${marker} keep release notes short`;
         const log = testInfo.outputPath("marker-counts.jsonl");
@@ -67,14 +67,19 @@ for (const surface of ["wide", "touch"] as const) {
                 { timeout: 30_000 },
               )
               .toEqual(Array.from({ length: turns }, () => "completed"));
-            const { session } = await api("GET", `/sessions/${sessionId}`);
+            const { session, items } = await api("GET", `/sessions/${sessionId}`);
             expect(session.provider).toBe(provider);
+            const kinds: string[] = items.map((row: { item: { kind: string } }) => row.item.kind);
+            expect(kinds).toContain("assistant_message");
+            expect(
+              kinds.filter((kind) => kind === "tool_call" || kind === "approval_request"),
+            ).toEqual([]);
             const calls = readMarkerCalls(log);
             expect(calls.map((call) => call.protocol)).toEqual(expected.map(() => provider));
             expect(calls.map((call) => call.args + call.input)).toEqual(expected);
           };
 
-          enableRecall(server);
+          setRecall(server, true);
           await server.restart();
           await page.goto(server.launchUrl);
           await api("POST", "/setup/complete", {});
@@ -89,8 +94,21 @@ for (const surface of ["wide", "touch"] as const) {
           const root = page.getByTestId("new-session");
           const panel = page.getByTestId("recall-memory-panel");
           const openNew = () => page.goto(`${server.url}/projects/${project.id}/new`);
-          const send = async (text: string) => {
-            await root.getByRole("combobox", { name: /^(Message|메시지)$/ }).fill(text);
+          const input = root.getByRole("combobox", { name: /^(Message|메시지)$/ });
+          const starts: string[] = [];
+          page.on("request", (request) => {
+            const path = new URL(request.url()).pathname;
+            if (request.method() === "POST" && path === "/api/sessions") starts.push(path);
+          });
+          const refusedOffline = async (text: string) => {
+            const before = starts.length;
+            await input.press("Enter");
+            await expect(input).toHaveValue(text);
+            await expect(page).toHaveURL(new RegExp(`/projects/${project.id}/new`));
+            expect(starts).toHaveLength(before);
+            expect(readMarkerCalls(log)).toHaveLength(expected.length);
+          };
+          const submit = async () => {
             const button = root.getByRole("button", { name: /^(Send|전송|보내기)$/ });
             await expect(button).toBeEnabled();
             await activate(button);
@@ -98,6 +116,10 @@ for (const surface of ["wide", "touch"] as const) {
             const id = new URL(page.url()).pathname.split("/sessions/")[1]?.split("/")[0] ?? "";
             expect(id).toBeTruthy();
             return id;
+          };
+          const send = async (text: string) => {
+            await input.fill(text);
+            return submit();
           };
           const openSource = async () => {
             await page.goto(`${server.url}/search?q=${marker}&speaker=owner`);
@@ -120,8 +142,21 @@ for (const surface of ["wide", "touch"] as const) {
           const quote = page.getByRole("button", { name: /^(Quote this time only|이번만 인용)$/ });
           await activate(quote);
           await expect(page.getByTestId("recall-quote-text")).toHaveText(instruction);
-          const quoted = await send("quoted request");
+          await input.fill("quoted request");
+          await page.context().setOffline(true);
+          await expect(page.getByTestId("recall-quote-reason")).toHaveAttribute(
+            "data-reason",
+            "offline",
+          );
+          await refusedOffline("quoted request");
+          await page.context().setOffline(false);
+          await expect(page.getByTestId("recall-quote-text")).toHaveText(instruction, {
+            timeout: 30_000,
+          });
+          await expect(input).toHaveValue("quoted request");
+          const quoted = await submit();
           await delivered(quoted, 1, 1);
+          expect(starts).toHaveLength(1);
           await api("POST", `/sessions/${quoted}/messages`, {
             input: { text: "same chat without a quote", attachments: [] },
           });
@@ -162,19 +197,75 @@ for (const surface of ["wide", "touch"] as const) {
           expect(secondRemembered).not.toBe(firstRemembered);
           await delivered(secondRemembered, 1, 1);
 
-          await page.goto(`${server.url}/settings/memory`);
-          const row = page.getByTestId(`recall-settings-memory-${memoryId}`);
-          await activate(row.getByRole("button", { name: /^(Revoke|철회)$/ }));
-          const revocation = page.waitForResponse(
-            (response) =>
-              response.request().method() === "POST" &&
-              new URL(response.url()).pathname === `/api/recall/memories/${memoryId}/revoke`,
+          const memoryStatus = async () => {
+            const { items } = await api("GET", `/recall/memories?projectId=${project.id}`);
+            return items.find((item: { memoryId: string }) => item.memoryId === memoryId)?.status;
+          };
+          await openNew();
+          await expect(panel.getByTestId(`recall-memory-${memoryId}`)).toContainText(instruction);
+          const openDraft = "draft opened before revocation";
+          await input.fill(openDraft);
+
+          const settings = await page.context().newPage();
+          await settings.goto(`${server.url}/settings/memory`);
+          const row = settings.getByTestId(`recall-settings-memory-${memoryId}`);
+          const confirm = row.getByRole("button", { name: /^(Confirm revoke|철회 확인)$/ });
+          const openConfirm = async () => {
+            await activate(row.getByRole("button", { name: /^(Revoke|철회)$/ }));
+            await expect(confirm).toBeEnabled();
+          };
+          const revokeResponse = () =>
+            settings.waitForResponse(
+              (response) =>
+                response.request().method() === "POST" &&
+                new URL(response.url()).pathname === `/api/recall/memories/${memoryId}/revoke`,
+            );
+          await openConfirm();
+          setRecall(server, false);
+          const refusal = revokeResponse();
+          await activate(confirm);
+          expect((await refusal).status()).toBe(503);
+          await expect(row.getByTestId("recall-settings-failure")).toHaveAttribute(
+            "data-reason",
+            "disabled",
           );
-          await activate(row.getByRole("button", { name: /^(Confirm revoke|철회 확인)$/ }));
+          await expect(row).toHaveAttribute("data-status", "active");
+          setRecall(server, true);
+          expect(await memoryStatus()).toBe("active");
+          await settings.reload();
+          await openConfirm();
+
+          await page.context().setOffline(true);
+          await expect(settings.getByTestId("recall-settings-unavailable")).toHaveAttribute(
+            "data-reason",
+            "offline",
+          );
+          await expect(confirm).toBeDisabled();
+          await expect(panel.getByTestId("recall-memory-unavailable")).toHaveAttribute(
+            "data-reason",
+            "offline",
+          );
+          await refusedOffline(openDraft);
+          await page.context().setOffline(false);
+          await expect(confirm).toBeEnabled({ timeout: 30_000 });
+          expect(await memoryStatus()).toBe("active");
+
+          const revocation = revokeResponse();
+          await activate(confirm);
           expect((await revocation).status()).toBe(200);
+          await expect(row).toHaveAttribute("data-status", "revoked");
+          expect(await memoryStatus()).toBe("revoked");
+          await settings.close();
+
+          await expect(input).toHaveValue(openDraft);
+          await delivered(await submit(), 1, 0);
+
+          await server.restart();
+          await page.goto(server.launchUrl);
+          expect(await memoryStatus()).toBe("revoked");
           await openNew();
           await expect(panel).toContainText(/No memory will be added|들어갈 기억이 없습니다/);
-          await delivered(await send("chat after revocation"), 1, 0);
+          await delivered(await send("chat after revocation and restart"), 1, 0);
         } finally {
           await server.stop();
         }
