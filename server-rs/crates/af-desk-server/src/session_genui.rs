@@ -6,7 +6,8 @@ use serde_json::{Map, Value, json};
 
 use af_protocol::a2ui_express::{
     A2UI_WIRE_VERSION, A2UiCompileOptions, A2UiCompiledSurface, A2UiReplayMode, ExtractedA2UiBlock,
-    compile_a2ui_express, extract_a2ui_document_blocks, validate_wire_messages,
+    compile_a2ui_express, extract_a2ui_document_blocks, validate_stored_record,
+    validate_wire_messages,
 };
 use af_redact::strip_untrusted_control_and_bidi_chars;
 
@@ -345,25 +346,61 @@ fn hoist_root_kind(block: &mut Value, kind: DecisionKind) {
 
 const MODEL_SUPPLIED_SURFACE_KEYS: [&str; 3] = ["a2ui", "components", "messages"];
 
-fn strip_model_surface_keys(block: &mut Value, kind: DecisionKind) {
-    let Some(root) = block.as_object_mut() else {
-        return;
-    };
-    match kind {
-        DecisionKind::ChoiceList => {
-            for key in MODEL_SUPPLIED_SURFACE_KEYS {
-                root.remove(key);
-            }
+fn strip_model_surface_keys(block: &mut Value) {
+    if let Some(root) = block.as_object_mut() {
+        for key in MODEL_SUPPLIED_SURFACE_KEYS {
+            root.remove(key);
         }
-        DecisionKind::Form => {
-            if root.get("a2ui").is_some_and(|v| !v.is_object()) {
-                root.remove("a2ui");
-            }
-            for key in ["components", "messages"] {
-                if root.get(key).is_some_and(|v| !v.is_array()) {
-                    root.remove(key);
-                }
-            }
+    }
+}
+
+fn is_valid_model_surface(record: &Value) -> bool {
+    let Some(map) = record.as_object() else {
+        return false;
+    };
+    if map.contains_key("a2ui")
+        || (map.contains_key("components") && map.contains_key("messages"))
+        || has_unredacted_secret_object_key(record)
+    {
+        return false;
+    }
+    let live_messages = if let Some(messages) = map.get("messages") {
+        let Some(messages) = messages.as_array() else {
+            return false;
+        };
+        messages.clone()
+    } else if map.contains_key("components") {
+        vec![json!({ "version": A2UI_WIRE_VERSION, "createSurface": record })]
+    } else {
+        vec![record.clone()]
+    };
+    let options = A2UiCompileOptions::for_untrusted_model("session-form");
+    validate_stored_record(record, &options).is_ok()
+        && validate_wire_messages(&live_messages, &options, A2UiReplayMode::Live).is_ok()
+}
+
+fn is_valid_form_surface_key(container: &Map<String, Value>, key: &str) -> bool {
+    if key == "a2ui" {
+        return container.get(key).is_some_and(is_valid_model_surface);
+    }
+    let mut record = container.clone();
+    record.retain(|name, _| name == key || !MODEL_SUPPLIED_SURFACE_KEYS.contains(&name.as_str()));
+    is_valid_model_surface(&Value::Object(record))
+}
+
+fn strip_invalid_form_surfaces(block: &mut Value) {
+    for path in GENUI_CONTAINER_PATHS {
+        let Some(container) = container_at(block, path) else {
+            continue;
+        };
+        let rejected: Vec<&str> = MODEL_SUPPLIED_SURFACE_KEYS
+            .into_iter()
+            .filter(|key| {
+                container.contains_key(*key) && !is_valid_form_surface_key(container, key)
+            })
+            .collect();
+        for key in rejected {
+            container.remove(key);
         }
     }
 }
@@ -587,15 +624,18 @@ pub fn build_session_genui_blocks(
         let Some(kind) = decision_kind(&block) else {
             continue;
         };
-        strip_model_surface_keys(&mut block, kind);
         hoist_root_kind(&mut block, kind);
         if kind == DecisionKind::ChoiceList {
+            strip_model_surface_keys(&mut block);
             strip_option_name_controls(&mut block);
             canonicalize_choice_option_ids(&mut block);
         }
         let normalization = normalize_genui_block_agent_input(&mut block, &redact_clean_text);
         let grounding = grounder.ground_genui_block(&mut block);
         redact_block_strings(&mut block);
+        if kind == DecisionKind::Form {
+            strip_invalid_form_surfaces(&mut block);
+        }
         let mut entry = Map::new();
         entry.insert("fenceIndex".to_string(), json!(fence.index));
         if kind == DecisionKind::ChoiceList
@@ -685,7 +725,6 @@ pub async fn build_session_genui_blocks_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use af_protocol::a2ui_express::validate_stored_record;
     use std::fs;
     use std::path::Path;
 
@@ -1130,13 +1169,175 @@ mod tests {
         assert_eq!(blocks[0]["block"]["options"][0]["title"], "a");
     }
 
+    fn form_components(action: &str) -> Value {
+        json!([
+            { "id": "root", "component": "Column", "children": ["memo", "next"] },
+            { "id": "memo", "component": "TextField", "label": "메모", "value": { "@path": "/memo" } },
+            { "id": "next", "component": "Button", "label": "다음", "action": { "event": { "name": action } } }
+        ])
+    }
+
+    fn form_surface(components: &Value) -> Value {
+        json!({
+            "surfaceId": "form-1",
+            "catalogId": A2UI_CATALOG_ID,
+            "root": "root",
+            "components": components,
+            "dataModel": { "memo": "" }
+        })
+    }
+
+    fn form_with(key: &str, surface: &Value) -> Value {
+        let mut block = json!({
+            "kind": "form",
+            "title": "입력",
+            "fields": [{ "id": "memo", "label": "메모" }]
+        });
+        block[key] = surface.clone();
+        block
+    }
+
+    fn build_one(block: &Value) -> Value {
+        let blocks = build(&format!("```a2ui\n{block}\n```"));
+        assert_eq!(blocks.len(), 1, "{block}");
+        blocks[0]["block"].clone()
+    }
+
+    fn surface_variants(components: &Value) -> Vec<(&'static str, Value)> {
+        let surface = form_surface(components);
+        let bundled = json!({ "version": "1.0", "createSurface": surface });
+        let split = json!([
+            { "version": "0.9.1", "createSurface": { "surfaceId": "form-1", "catalogId": A2UI_CATALOG_ID } },
+            { "version": "0.9.1", "updateComponents": { "surfaceId": "form-1", "components": components } },
+            { "version": "0.9.1", "updateDataModel": { "surfaceId": "form-1", "path": "/memo", "value": "" } }
+        ]);
+        vec![
+            ("a2ui", surface),
+            ("a2ui", bundled.clone()),
+            ("a2ui", json!({ "messages": [bundled.clone()] })),
+            ("components", components.clone()),
+            ("messages", json!([bundled])),
+            ("messages", split),
+        ]
+    }
+
     #[test]
-    fn form_blocks_keep_model_supplied_components() {
-        let text = "```a2ui\n{\"kind\":\"form\",\"title\":\"f\",\"components\":[{\"id\":\"x\"}],\"messages\":[1],\"fields\":[]}\n```";
-        let blocks = build(text);
-        let block = blocks[0]["block"].as_object().expect("block");
-        assert!(block.contains_key("components"));
-        assert!(block.contains_key("messages"));
+    fn form_blocks_preserve_valid_model_surfaces_unchanged() {
+        for (key, surface) in surface_variants(&form_components("form.next")) {
+            let block = form_with(key, &surface);
+            assert_eq!(build_one(&block), block, "{key}");
+            let nested = json!({ "kind": "form", "title": "입력", "content": { key: surface } });
+            assert_eq!(build_one(&nested), nested, "nested {key}");
+        }
+    }
+
+    #[test]
+    fn form_blocks_drop_invalid_model_surfaces_and_keep_flat_fields() {
+        let node = |component: &str| json!([{ "id": "root", "component": component }]);
+        let cases = [
+            ("unknown component", node("CustomWidget")),
+            ("rejected component", node("Modal")),
+            ("authority component", node("approval_button")),
+            ("missing component", json!([{ "id": "root" }])),
+            ("missing root", json!([{ "id": "x", "component": "Text" }])),
+            ("empty", json!([])),
+            (
+                "dangling child",
+                json!([{ "id": "root", "component": "Card", "child": "ghost" }]),
+            ),
+            ("privileged action", form_components("approval.grant")),
+            ("invalid action", form_components("not an action")),
+            (
+                "malformed action",
+                json!([{ "id": "root", "component": "Button", "label": "다음", "action": { "open": "x" } }]),
+            ),
+            (
+                "approval copy",
+                json!([{ "id": "root", "component": "Button", "label": "승인", "action": { "event": { "name": "form.next" } } }]),
+            ),
+            (
+                "secret field",
+                json!([{ "id": "root", "component": "TextField", "label": "비밀번호" }]),
+            ),
+            (
+                "unregistered function",
+                json!([{ "id": "root", "component": "Text", "text": { "@call": "fetch", "args": {} } }]),
+            ),
+        ];
+        for (label, components) in &cases {
+            for (key, surface) in surface_variants(components) {
+                let block = build_one(&form_with(key, &surface));
+                assert!(block.get(key).is_none(), "{label} via {key}");
+                assert_eq!(block["title"], "입력", "{label} via {key}");
+                assert_eq!(block["fields"][0]["id"], "memo", "{label} via {key}");
+                let nested =
+                    json!({ "kind": "form", "title": "입력", "payload": { key: surface } });
+                assert!(
+                    build_one(&nested)["payload"].get(key).is_none(),
+                    "{label} via nested {key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn form_surface_keys_are_judged_independently_and_reject_ambiguity() {
+        let components = form_components("form.next");
+        let surface = form_surface(&components);
+        let mut mixed = form_with("a2ui", &surface);
+        mixed["components"] = json!([{ "id": "root", "component": "Tabs" }]);
+        mixed["messages"] = json!([1]);
+        let stored = build_one(&mixed);
+        assert_eq!(stored["a2ui"], surface);
+        assert!(stored.get("components").is_none());
+        assert!(stored.get("messages").is_none());
+
+        let bundled = json!({ "version": "1.0", "createSurface": surface });
+        let mut both = surface.clone();
+        both["messages"] = json!([bundled]);
+        let mut trusted = surface.clone();
+        trusted["surfaceTrust"] = json!("host_trusted");
+        for invalid in [
+            both,
+            trusted,
+            json!({ "a2ui": surface }),
+            json!({ "kind": "form", "fields": [] }),
+            json!({ "version": "9.9", "createSurface": surface }),
+            json!({ "version": "1.0", "replaceSurface": surface }),
+        ] {
+            let stored = build_one(&form_with("a2ui", &invalid));
+            assert!(stored.get("a2ui").is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn form_surface_removal_preserves_grounded_facts() {
+        let mut block = form_with("components", &json!([{ "id": "root", "component": "Map" }]));
+        block["impact"] = json!([{
+            "text": "실측 영향",
+            "evidence": [{ "kind": "measured_value", "metric": "지연", "value": "12ms" }]
+        }]);
+        let mut flat = block.clone();
+        flat.as_object_mut().expect("flat").remove("components");
+        let stored = build_one(&block);
+        assert_eq!(stored, build_one(&flat));
+        assert_eq!(stored["impact"][0]["text"], "실측 영향");
+    }
+
+    #[test]
+    fn form_surface_secrets_are_redacted_in_values_and_rejected_in_keys() {
+        let secret = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKl";
+        let mut surface = form_surface(&form_components("form.next"));
+        surface["dataModel"]["memo"] = json!(secret);
+        let stored = build_one(&form_with("a2ui", &surface));
+        assert!(stored.get("a2ui").is_some());
+        assert!(!stored.to_string().contains(secret));
+
+        let mut keyed = form_surface(&form_components("form.next"));
+        keyed["dataModel"][secret] = json!("x");
+        let stored = build_one(&form_with("a2ui", &keyed));
+        assert!(stored.get("a2ui").is_none());
+        assert!(!stored.to_string().contains(secret));
     }
 
     #[test]

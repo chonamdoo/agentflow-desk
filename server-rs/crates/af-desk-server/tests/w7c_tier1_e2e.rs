@@ -1723,3 +1723,76 @@ async fn dc3_session_inline_decision_block_is_grounded_and_stored_with_a2ui_surf
     );
     assert_eq!(entry["a2ui"]["dataModel"]["unverifiedText"], "ghost file");
 }
+
+#[tokio::test]
+async fn ax_session_form_surfaces_are_validated_before_storage_and_replay() {
+    let fx = ChildServerFixture::start("ax-form", false);
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+    let components = |action: &str| {
+        json!([
+            { "id": "root", "component": "Button", "label": "다음", "action": { "event": { "name": action } } }
+        ])
+    };
+    let fields = json!([{ "id": "memo", "label": "메모" }]);
+    let flat = json!({ "kind": "form", "title": "flat", "fields": fields });
+    let valid = json!({
+        "kind": "form",
+        "title": "valid",
+        "fields": fields,
+        "a2ui": { "root": "root", "components": components("form.next"), "dataModel": {} }
+    });
+    let invalid = json!({
+        "kind": "form",
+        "title": "invalid",
+        "fields": fields,
+        "a2ui": { "root": "root", "components": components("approval.grant"), "dataModel": {} },
+        "components": [{ "id": "root", "component": "Modal" }],
+        "messages": [{ "version": "1.0", "replaceSurface": {} }]
+    });
+    let reply = [&flat, &valid, &invalid]
+        .map(|block| format!("```a2ui\n{block}\n```"))
+        .join("\n");
+    let result_line = json!({
+        "type": "result",
+        "subtype": "success",
+        "session_id": "cl-ax-form-1",
+        "result": reply
+    })
+    .to_string();
+    let claude_bin = write_fake_claude_script(
+        &fx.bin_dir,
+        &fx.root.join("claude.log"),
+        &format!("printf '%s\\n' '{result_line}'"),
+    );
+    fx.write_tools_lock(None, &[("claude", &claude_bin)]);
+
+    let (status, created) = http_req(
+        fx.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "cwd": repo_dir.display().to_string(),
+            "input": { "text": "render forms" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    let snap = wait_for_session_turns_idle(fx.port, &sid, 1).await;
+    let blocks = &snap["items"][1]["item"]["genuiBlocks"];
+    assert_eq!(blocks.as_array().expect("blocks").len(), 3, "{snap}");
+    assert_eq!(blocks[0]["block"], flat);
+    assert_eq!(blocks[1]["block"], valid);
+    assert_eq!(
+        blocks[2]["block"],
+        json!({ "kind": "form", "title": "invalid", "fields": fields })
+    );
+
+    let path = format!("/api/sessions/{sid}");
+    let (status, reloaded) = http_req(fx.port, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{reloaded}");
+    assert_eq!(&reloaded["items"][1]["item"]["genuiBlocks"], blocks);
+}
