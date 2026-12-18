@@ -1,85 +1,72 @@
+import Accessibility
 import AgentFlowData
 import AgentFlowDesignSystem
 import SwiftUI
 
 struct ReplyStyleSettingsView: View {
     let client: WorkspaceClient
-    @State private var settings: ReplyStyleSettings?
-    @State private var draft = ""
-    @State private var failure: String?
-    @State private var busy = false
+    @Environment(\.scenePhase) private var scenePhase
     @State private var confirming = false
-    @State private var request: Task<Void, Never>?
+    @State private var authority = PersonalAssistAuthority()
 
     var body: some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            if let settings {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    SectionHeading(text: "개인 답장 예문")
-                    Text("저장한 예문 \(settings.count)개 · 허용한 내 기기에서 함께 사용해요.").font(.footnote)
-                    TextField("민감한 정보를 빼고 답장 예문을 입력하세요", text: $draft, axis: .vertical)
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: draft) { _, _ in failure = nil }
-                    if let failure { Text(failure).font(.footnote) }
-                    Button("예문 저장") { perform(.save(settings, draft)) }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!settings.canSave(draft))
-                    if settings.count > 0 {
-                        Button("모두 삭제하고 철회", role: .destructive) { confirming = true }
-                            .confirmationDialog("연결된 내 모든 기기에서 예문을 삭제할까요?", isPresented: $confirming, titleVisibility: .visible) {
-                                Button("모두 삭제하고 철회", role: .destructive) { perform(.revoke(settings)) }
-                            }
-                    }
-                }.disabled(busy).padding().agentFlowCard()
-            } else if let failure {
+            if let grant = authority.grant {
+                examples(grant)
+                PersonalDraftSection(authority: authority, grant: grant)
+            } else if let failure = authority.failure {
                 Text(failure).font(.footnote)
-                Button("다시 확인") { perform(.load) }.disabled(busy)
+                Button("다시 확인") { authority.retry() }
             }
         }
-        .onAppear { perform(.load) }
-        .onDisappear {
-            request?.cancel()
-            failure = nil
-            request = nil
-            settings = nil
-            draft = ""
-            confirming = false
-            busy = false
+        .onAppear { authority.attach(client, suspended: scenePhase == .background) }
+        .onDisappear { authority.detach() }
+        .onChange(of: authority.gate.generation) { _, _ in confirming = false }
+        .onChange(of: authority.announcement) { _, text in
+            if let text { AccessibilityNotification.Announcement(text).post() }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                authority.suspend()
+            } else if phase == .active {
+                authority.resume()
+            }
+        }
+        .task {
+            for await notice in client.personalAssistNotices() {
+                guard !Task.isCancelled else { return }
+                switch notice {
+                case .accessRevoked: authority.revokeAccess()
+                case .styleChanged: authority.stylesChanged()
+                case .reconnected: authority.refresh()
+                }
+            }
         }
     }
 
-    private func perform(_ action: ReplyStyleAction) {
-        guard !busy else { return }
-        busy = true
-        request = Task {
-            do {
-                let refreshed = try await client.replyStyle(action)
-                guard !Task.isCancelled else { return }
-                settings = refreshed
-                draft = ""
-                failure = nil
-            } catch {
-                guard !Task.isCancelled else { return }
-                let cause = error as? ReplyStyleFailure
-                if cause == .rejected, case .save = action {
-                    failure = "예문을 저장하지 못했어요. 입력 내용을 확인하세요."
-                } else {
-                    settings = nil
-                    draft = ""
-                    confirming = false
-                    if cause == .denied {
-                        failure = nil
-                    } else {
-                        switch action {
-                        case .load: failure = failure ?? "예문 설정을 확인하지 못했어요."
-                        case .save: failure = "예문 저장 결과를 확인하지 못했어요."
-                        case .revoke: failure = "예문 철회 결과를 확인하지 못했어요."
-                        }
+    private func examples(_ grant: PersonalAssistGrant) -> some View {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+            SectionHeading(text: "개인 답장 예문")
+            Text("저장한 예문 \(grant.settings.count)개 · 허용한 내 기기에서 함께 사용해요.").font(.footnote)
+            TextField(
+                "민감한 정보를 빼고 답장 예문을 입력하세요",
+                text: Binding(get: { authority.exampleText }, set: { authority.typeExample($0, as: grant) }),
+                axis: .vertical
+            )
+            .textFieldStyle(.roundedBorder)
+            if let notice = authority.exampleNotice { Text(notice).font(.footnote) }
+            Button("예문 저장") { authority.save(grant) }
+                .buttonStyle(.borderedProminent)
+                .disabled(!grant.settings.canSave(authority.exampleText))
+            if grant.settings.count > 0 {
+                Button("모두 삭제하고 철회", role: .destructive) { confirming = true }
+                    .confirmationDialog("연결된 내 모든 기기에서 예문을 삭제할까요?", isPresented: $confirming, titleVisibility: .visible) {
+                        Button("모두 삭제하고 철회", role: .destructive) { authority.revokeExamples(grant) }
                     }
-                }
             }
-            busy = false
-            request = nil
         }
+        .disabled(!authority.canChangeExamples)
+        .padding()
+        .agentFlowCard()
     }
 }

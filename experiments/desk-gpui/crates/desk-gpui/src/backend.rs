@@ -715,6 +715,10 @@ pub enum BackendMsg {
         result: Result<SelfImprovementProposalExport, String>,
     },
     ProviderFailoverToast(u64, ProviderFailoverEvent),
+    PersonalAssistChanged {
+        connection: u64,
+        revoked: bool,
+    },
     ProviderLimitReached(u64, ProviderLimitReachedNotice),
     ProviderAccountCreated(u64, Result<(), String>),
     ProviderAccountProbeStarted(u64, u64, String),
@@ -993,6 +997,10 @@ impl BackendMsg {
             | Self::ProviderCliReinstallResult { generation, .. }
             | Self::ProviderFailoverToast(generation, _)
             | Self::ProviderLimitReached(generation, _)
+            | Self::PersonalAssistChanged {
+                connection: generation,
+                ..
+            }
             | Self::SessionTurnFailed {
                 connection: generation,
                 ..
@@ -10574,6 +10582,14 @@ pub fn map_realtime_notice_to_backend_msg(
         RealtimeNotice::ProviderLimitReached(notice) => {
             Some(BackendMsg::ProviderLimitReached(connection, notice))
         }
+        RealtimeNotice::PersonalStyleChanged => Some(BackendMsg::PersonalAssistChanged {
+            connection,
+            revoked: false,
+        }),
+        RealtimeNotice::PersonalAccessRevoked => Some(BackendMsg::PersonalAssistChanged {
+            connection,
+            revoked: true,
+        }),
         RealtimeNotice::ProvidersUpdated { reason, .. } => {
             Some(BackendMsg::ProvidersUpdated { connection, reason })
         }

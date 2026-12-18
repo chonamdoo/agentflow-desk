@@ -14,13 +14,24 @@ interface ReplyStyleRepository {
     suspend fun open(host: HostProfile): ReplyStyleResult
 }
 
+private fun validPersonalText(text: String): Boolean {
+    val trimmed = text.trim()
+    return trimmed.codePointCount(0, trimmed.length) in 1..1000 &&
+        text.none { it.isISOControl() && it !in "\n\r\t" }
+}
+
 interface ReplyStyleSession {
     val count: Int
-    fun canSave(text: String): Boolean {
-        val trimmed = text.trim()
-        return count < 10 && trimmed.codePointCount(0, trimmed.length) in 1..1000 &&
-            text.none { it.isISOControl() && it !in "\n\r\t" }
-    }
+    val access: Any
+    fun canSave(text: String): Boolean = count < 10 && validPersonalText(text)
     suspend fun save(text: String): ReplyStyleResult
     suspend fun revoke(): ReplyStyleResult
+    fun canRequestDraft(input: String): Boolean = validPersonalText(input)
+    suspend fun createDraft(
+        key: String,
+        input: String,
+        isCurrent: () -> Boolean,
+    ): PersonalDraftOutcome<PersonalDraftSource>
+    suspend fun applyStyle(draft: PersonalDraftSource, isCurrent: () -> Boolean): PersonalDraftOutcome<StyledPersonalDraft>
+    suspend fun checkExamples(): PersonalDraftOutcome<List<String>>
 }

@@ -18,7 +18,11 @@ pub const ENTRIES: &[GalleryEntry] = &[
         build: typical,
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
-        sources: &["settings_pane.rs", "settings_reply_style.rs"],
+        sources: &[
+            "settings_pane.rs",
+            "settings_reply_style.rs",
+            "settings_personal_draft.rs",
+        ],
         expect: Some(|| {
             super::sv(&[
                 "id:settings-pr-feedback-row",
@@ -34,7 +38,11 @@ pub const ENTRIES: &[GalleryEntry] = &[
         build: capability_hidden_general,
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
-        sources: &["settings_pane.rs", "settings_reply_style.rs"],
+        sources: &[
+            "settings_pane.rs",
+            "settings_reply_style.rs",
+            "settings_personal_draft.rs",
+        ],
         expect: Some(|| {
             super::sv(&[
                 "!id:settings-pr-feedback-row",

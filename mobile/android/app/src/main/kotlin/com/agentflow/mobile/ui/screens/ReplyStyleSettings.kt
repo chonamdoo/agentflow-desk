@@ -18,103 +18,91 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.model.HostProfile
-import com.agentflow.mobile.domain.repository.ReplyStyleResult
-import com.agentflow.mobile.domain.repository.ReplyStyleSession
+import com.agentflow.mobile.viewmodel.PersonalAuthority
+import com.agentflow.mobile.viewmodel.PersonalGrant
 import com.agentflow.mobile.viewmodel.ReplyStyleViewModel
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 
 @Composable
 internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = hiltViewModel()) {
     key(host, model) {
         val scope = rememberCoroutineScope()
-        var session by remember { mutableStateOf<ReplyStyleSession?>(null) }
-        var draft by remember { mutableStateOf("") }
-        var busy by remember { mutableStateOf(false) }
-        var confirming by remember { mutableStateOf(false) }
-        var failure by remember { mutableStateOf<String?>(null) }
-        var pending by remember { mutableStateOf<Job?>(null) }
-        fun reset() {
-            pending?.cancel()
-            pending = null
-            session = null
-            failure = null
-            draft = ""
-            busy = false
-            confirming = false
-        }
-        DisposableEffect(model) {
-            val unsubscribe = model.onInvalidation { scope.launch { reset() } }
+        val authority = remember { model.authority(host, scope) }
+        DisposableEffect(authority) {
+            val unsubscribe = model.onInvalidation { authority.invalidate() }
             onDispose { unsubscribe() }
         }
-        fun perform(message: String, action: suspend () -> ReplyStyleResult) {
-            if (busy) return
-            busy = true
-            pending = scope.launch {
-                val result = action()
-                kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                failure = null
-                if (result == ReplyStyleResult.Rejected && session != null) {
-                    failure = "예문을 저장하지 못했어요. 입력 내용을 확인하세요."
-                } else {
-                    session = (result as? ReplyStyleResult.Ready)?.session
-                    draft = ""
-                    if (result == ReplyStyleResult.Retry) failure = message
+        LaunchedEffect(authority) { model.events().collect { authority.receive(it) } }
+        LaunchedEffect(authority) { authority.start() }
+        val lifecycle = LocalLifecycleOwner.current.lifecycle
+        DisposableEffect(lifecycle) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_STOP) {
+                    authority.enterBackground()
+                } else if (event == Lifecycle.Event.ON_START) {
+                    authority.enterForeground()
                 }
-                busy = false
             }
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer) }
         }
-        fun refresh() = perform(failure ?: "예문 설정을 확인하지 못했어요.") { model.open(host) }
-        LaunchedEffect(model) { refresh() }
-        val settings = session
-        val unavailable = pending != null && !busy && settings == null && failure == null
-        Column(if (unavailable) Modifier.testTag("reply-style-unavailable") else Modifier) {
-            if (settings == null) {
-                failure?.let { message ->
+        val grant = authority.grant
+        Column(if (authority.unavailable) Modifier.testTag("reply-style-unavailable") else Modifier) {
+            if (grant == null) {
+                authority.loadFailure?.let { message ->
                     Text(message)
-                    TextButton({ refresh() }, enabled = !busy) { Text("다시 확인") }
+                    TextButton({ authority.retry() }, enabled = authority.idle) { Text("다시 확인") }
                 }
             } else {
-                DsCard {
-                    SectionLabel("개인 답장 예문")
-                    Text("저장한 예문 ${settings.count}개 · 허용한 내 기기에서 함께 사용해요.")
-                    OutlinedTextField(
-                        value = draft,
-                        onValueChange = { draft = it; failure = null },
-                        label = { Text("민감한 정보를 빼고 답장 예문을 입력하세요") },
-                        enabled = !busy,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    failure?.let { Text(it) }
-                    PrimaryActionButton(
-                        "예문 저장",
-                        { if (session === settings) perform("예문 저장 결과를 확인하지 못했어요.") { settings.save(draft) } },
-                        enabled = !busy && settings.canSave(draft),
-                    )
-                    if (settings.count > 0) {
-                        DangerActionButton("모두 삭제하고 철회", { confirming = true }, enabled = !busy)
-                    }
-                }
-                if (confirming) {
-                    AlertDialog(
-                        onDismissRequest = { confirming = false },
-                        title = { Text("연결된 내 모든 기기에서 예문을 삭제할까요?") },
-                        confirmButton = {
-                            TextButton({
-                                confirming = false
-                                if (session === settings) perform("예문 철회 결과를 확인하지 못했어요.") { settings.revoke() }
-                            }) { Text("모두 삭제하고 철회") }
-                        },
-                        dismissButton = { TextButton({ confirming = false }) { Text("취소") } },
-                    )
-                }
+                ExampleSettings(authority, grant)
+                PersonalDraftSection(authority, grant)
             }
         }
+    }
+}
+
+@Composable
+private fun ExampleSettings(authority: PersonalAuthority, grant: PersonalGrant) {
+    var confirming by remember(grant) { mutableStateOf(false) }
+    val settings = grant.session
+    DsCard {
+        SectionLabel("개인 답장 예문")
+        Text("저장한 예문 ${settings.count}개 · 허용한 내 기기에서 함께 사용해요.")
+        OutlinedTextField(
+            value = authority.exampleText,
+            onValueChange = { authority.typeExample(grant, it) },
+            label = { Text("민감한 정보를 빼고 답장 예문을 입력하세요") },
+            enabled = authority.writable,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        authority.exampleNotice?.let { Text(it) }
+        PrimaryActionButton(
+            "예문 저장",
+            { authority.save(grant) },
+            enabled = authority.writable && settings.canSave(authority.exampleText),
+        )
+        if (settings.count > 0) {
+            DangerActionButton("모두 삭제하고 철회", { confirming = true }, enabled = authority.writable)
+        }
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("연결된 내 모든 기기에서 예문을 삭제할까요?") },
+            confirmButton = {
+                TextButton({
+                    confirming = false
+                    authority.revokeExamples(grant)
+                }) { Text("모두 삭제하고 철회") }
+            },
+            dismissButton = { TextButton({ confirming = false }) { Text("취소") } },
+        )
     }
 }

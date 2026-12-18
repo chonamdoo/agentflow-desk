@@ -1,7 +1,11 @@
 use crate::{DeskClient, DeskError, SessionGate, client::decode_json_response};
-use reqwest::{Method, RequestBuilder};
+use reqwest::{Method, RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
+
+mod drafts;
+
+pub use drafts::{PersonalDraft, PersonalDraftError};
 
 pub const EXAMPLE_LIMIT: usize = 10;
 pub const EXAMPLE_CHARS: usize = 1000;
@@ -72,12 +76,18 @@ impl PersonalStyle {
     pub fn count(&self) -> usize {
         self.count
     }
+
+    pub fn same_owner(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Example {
     account_id: String,
+    #[serde(default)]
+    example_id: String,
 }
 
 #[derive(Deserialize)]
@@ -116,12 +126,16 @@ pub fn valid_example(text: &str) -> bool {
             .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
 }
 
+fn access_lost(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 401 | 403 | 503)
+}
+
 async fn read<T: serde::de::DeserializeOwned>(request: RequestBuilder) -> Result<T, DeskError> {
     let response = request
         .send()
         .await
         .map_err(|_| DeskError::Transport("personal assist".into()))?;
-    if matches!(response.status().as_u16(), 401 | 403) {
+    if access_lost(response.status()) {
         return Err(DeskError::SessionRevoked);
     }
     decode_json_response(response)
@@ -249,6 +263,7 @@ mod tests {
                 style_active: true,
                 examples: vec![Example {
                     account_id: item.into(),
+                    example_id: "e".into(),
                 }],
             };
             assert_eq!(
