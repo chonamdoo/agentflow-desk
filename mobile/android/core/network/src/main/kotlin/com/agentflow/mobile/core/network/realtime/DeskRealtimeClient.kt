@@ -291,6 +291,10 @@ object DeskRealtimeEventParser {
                 )
             }
 
+            "personal_assist.style_changed" -> DeskRealtimeEvent.PersonalStyleChanged(timestampMs)
+
+            "personal_assist.access_revoked" -> DeskRealtimeEvent.PersonalAccessRevoked(timestampMs)
+
             "provider.failover" -> {
                 val fromObj = payload["from"] as? JsonObject
                 val toObj = payload["to"] as? JsonObject
