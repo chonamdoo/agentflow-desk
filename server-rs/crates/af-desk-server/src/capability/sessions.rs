@@ -31,21 +31,12 @@ pub(crate) fn conversation_quote_state(probe: &ProbeCtx<'_>) -> State {
     }
 }
 
-const APPROVED_RECALL_OPEN_PREREQUISITES: &[&str] = &["#817"];
-
-fn approved_recall_enabled_for_settings(
-    settings: Option<&serde_json::Value>,
-    open_prerequisites: &[&str],
-) -> bool {
-    open_prerequisites.is_empty()
-        && settings
-            .and_then(|s| s.pointer("/sessions/approvedRecall"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-}
-
 fn approved_recall_state_from(settings: Option<&serde_json::Value>) -> State {
-    if approved_recall_enabled_for_settings(settings, APPROVED_RECALL_OPEN_PREREQUISITES) {
+    if settings
+        .and_then(|s| s.pointer("/sessions/approvedRecall"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
         State::Available
     } else {
         State::Unavailable(Reason::Disabled)
@@ -142,20 +133,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prerequisite_blockers_keep_approved_recall_closed_even_when_setting_is_on() {
+    fn approved_recall_requires_explicit_boolean_opt_in() {
         let on = serde_json::json!({ "sessions": { "approvedRecall": true } });
-        let off = serde_json::json!({ "sessions": { "approvedRecall": false } });
-        assert!(APPROVED_RECALL_OPEN_PREREQUISITES.contains(&"#817"));
-        assert!(!approved_recall_enabled_for_settings(
-            Some(&on),
-            APPROVED_RECALL_OPEN_PREREQUISITES
-        ));
-        assert_eq!(
-            approved_recall_state_from(Some(&on)),
-            State::Unavailable(Reason::Disabled)
-        );
-        assert!(approved_recall_enabled_for_settings(Some(&on), &[]));
-        assert!(!approved_recall_enabled_for_settings(Some(&off), &[]));
-        assert!(!approved_recall_enabled_for_settings(None, &[]));
+        assert_eq!(approved_recall_state_from(Some(&on)), State::Available);
+        let disabled = State::Unavailable(Reason::Disabled);
+        assert_eq!(approved_recall_state_from(None), disabled);
+        for settings in [serde_json::json!({}), serde_json::json!({"sessions": {}})] {
+            assert_eq!(approved_recall_state_from(Some(&settings)), disabled);
+        }
+        for value in [
+            serde_json::json!(false),
+            serde_json::json!("true"),
+            serde_json::json!(1),
+            serde_json::Value::Null,
+        ] {
+            let settings = serde_json::json!({ "sessions": { "approvedRecall": value } });
+            assert_eq!(approved_recall_state_from(Some(&settings)), disabled);
+        }
     }
 }
