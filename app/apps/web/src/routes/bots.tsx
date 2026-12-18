@@ -1401,10 +1401,15 @@ function ScopedBotsPage({
     [triggerRefresh],
   );
 
+  const genUiSubmitsRef = useRef(new Set<string>());
   const handleSubmitGenUiForm = useCallback(
     async (botId: string, blockId: string, values: Record<string, string>) => {
+      const submitKey = `${botId}:${blockId}`;
+      if (genUiSubmitsRef.current.has(submitKey)) return;
+      genUiSubmitsRef.current.add(submitKey);
       setDispatchError(null);
       const result = await submitBotGenUiForm(botId, blockId, values);
+      genUiSubmitsRef.current.delete(submitKey);
       if (!mountedRef.current) return;
       if (!result.ok) {
         setDispatchError(result.error);

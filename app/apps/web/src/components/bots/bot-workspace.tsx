@@ -4229,6 +4229,15 @@ export function BotWorkspace({
                             void onSubmitGenUiForm?.(activeBot.botId, targetId, values);
                           }
                         }}
+                        confirmChoice={block.kind === "choice_list"}
+                        onConfirmChoice={({ blockId, choiceId }) => {
+                          const targetId = blockId ?? block.id;
+                          if (targetId) {
+                            void onSubmitGenUiForm?.(activeBot.botId, targetId, {
+                              choice: choiceId,
+                            });
+                          }
+                        }}
                         onToggle={
                           isChecklistBlock && resultChecklistsSupported && resolvedBlockId
                             ? (itemId, enabled) => {
