@@ -385,16 +385,13 @@ fn has_other_surface_form(map: &Map<String, Value>, allowed: Option<&str>) -> bo
     })
 }
 
-fn wire_payload_hides_surface(message: &Value) -> bool {
-    message.as_object().is_some_and(|envelope| {
-        envelope.iter().any(|(op, payload)| {
-            let allowed = COMPONENT_WIRE_KEYS
-                .contains(&op.as_str())
-                .then_some("components");
-            payload
-                .as_object()
-                .is_some_and(|body| has_other_surface_form(body, allowed))
-        })
+fn operation_body_hides_surface(message: &Value) -> bool {
+    MODEL_SUPPLIED_SURFACE_KEYS.into_iter().any(|op| {
+        let allowed = COMPONENT_WIRE_KEYS.contains(&op).then_some("components");
+        message
+            .get(op)
+            .and_then(Value::as_object)
+            .is_some_and(|body| has_other_surface_form(body, allowed))
     })
 }
 
@@ -424,12 +421,10 @@ fn is_valid_model_surface(record: &Value) -> bool {
         "components" => vec![json!({ "version": A2UI_WIRE_VERSION, "createSurface": record })],
         _ => vec![record.clone()],
     };
-    if live_messages.iter().any(wire_payload_hides_surface) {
-        return false;
-    }
     let options = A2UiCompileOptions::for_untrusted_model("session-form");
     validate_stored_record(record, &options).is_ok()
         && validate_wire_messages(&live_messages, &options, A2UiReplayMode::Live).is_ok()
+        && !live_messages.iter().any(operation_body_hides_surface)
 }
 
 fn is_valid_form_surface_key(container: &Map<String, Value>, key: &str) -> bool {
@@ -1523,6 +1518,117 @@ mod tests {
                 let batch = json!({ "messages": [hidden] });
                 assert!(!is_valid_model_surface(&batch), "{batch}");
             }
+        }
+    }
+
+    fn valid_message_batches() -> Vec<Vec<Value>> {
+        surface_variants(&form_components("form.next"))
+            .into_iter()
+            .filter(|(key, _)| *key == "messages")
+            .map(|(_, messages)| messages.as_array().expect("messages").clone())
+            .collect()
+    }
+
+    fn extraneous_envelope_entries() -> Vec<(&'static str, Value)> {
+        let mut entries = competing_wire_entries();
+        let surface = form_surface(&form_components("form.other"));
+        entries.extend([
+            ("a2ui", surface.clone()),
+            ("components", surface["components"].clone()),
+            (
+                "messages",
+                json!([{ "version": "1.0", "createSurface": surface }]),
+            ),
+            ("note", json!("n")),
+        ]);
+        for path in FORM_CHILD_CONTAINER_KEYS {
+            entries.push((path, json!({ "note": "n" })));
+            for (op, payload) in competing_wire_entries() {
+                entries.push((path, json!({ op: payload })));
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn wire_envelope_with_extra_keys_is_rejected_by_protocol_and_form_validation() {
+        let options = A2UiCompileOptions::for_untrusted_model("session-form");
+        for batch in valid_message_batches() {
+            for mode in [A2UiReplayMode::Live, A2UiReplayMode::ReadOnlyReplay] {
+                assert!(validate_wire_messages(&batch, &options, mode).is_ok());
+            }
+            for (index, original) in batch.iter().enumerate() {
+                for (key, value) in extraneous_envelope_entries() {
+                    if original.get(key).is_some() {
+                        continue;
+                    }
+                    let mut messages = batch.clone();
+                    messages[index][key] = value;
+                    for mode in [A2UiReplayMode::Live, A2UiReplayMode::ReadOnlyReplay] {
+                        let error = validate_wire_messages(&messages, &options, mode)
+                            .expect_err("extra envelope key");
+                        assert_eq!(
+                            error.message,
+                            "wire message must contain exactly one operation envelope",
+                            "{key} in messages[{index}]"
+                        );
+                    }
+
+                    let mut expected = form_with("messages", &json!(messages));
+                    let block = expected.clone();
+                    expected.as_object_mut().expect("form").remove("messages");
+                    assert_eq!(build_one(&block), expected, "{key} in messages[{index}]");
+                    let wrapped = form_with("a2ui", &json!({ "messages": messages }));
+                    assert_eq!(build_one(&wrapped), expected, "{key} in a2ui.messages");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn operation_body_rejects_nested_surfaces_the_protocol_ignores() {
+        let options = A2UiCompileOptions::for_untrusted_model("session-form");
+        for batch in valid_message_batches() {
+            for (index, original) in batch.iter().enumerate() {
+                let op = MODEL_SUPPLIED_SURFACE_KEYS
+                    .into_iter()
+                    .find(|key| original.get(*key).is_some())
+                    .expect("operation");
+                for path in FORM_CHILD_CONTAINER_KEYS {
+                    for (nested_op, payload) in competing_wire_entries() {
+                        let mut messages = batch.clone();
+                        messages[index][op][path] = json!({ nested_op: payload });
+                        assert!(
+                            validate_wire_messages(&messages, &options, A2UiReplayMode::Live)
+                                .is_ok(),
+                            "{nested_op} in {op}.{path}"
+                        );
+                        assert!(
+                            !is_valid_model_surface(&json!({ "messages": messages })),
+                            "{nested_op} in {op}.{path}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_form_data_beside_and_inside_valid_messages_is_preserved() {
+        for mut batch in valid_message_batches() {
+            batch.push(json!({
+                "version": "0.9.1",
+                "updateDataModel": {
+                    "surfaceId": "form-1",
+                    "path": "/info",
+                    "value": { "messages": ["안내"], "content": { "createSurface": "이름" } }
+                }
+            }));
+            let mut block = form_with("messages", &json!(batch));
+            block["note"] = json!("n");
+            block["content"] = json!({ "note": "c" });
+            block["payload"] = json!({ "note": "p" });
+            assert_eq!(build_one(&block), block);
         }
     }
 

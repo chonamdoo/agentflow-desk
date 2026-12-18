@@ -1788,6 +1788,22 @@ async fn ax_session_form_surfaces_are_validated_before_storage_and_replay() {
     let mut wire_inside_surface = valid.clone();
     wire_inside_surface["a2ui"]["updateDataModel"] =
         json!({ "surfaceId": "form-1", "path": "/memo", "value": "x" });
+    let mixed_envelope = json!({
+        "kind": "form",
+        "title": "envelope",
+        "fields": fields,
+        "content": { "note": "kept" },
+        "messages": [{
+            "version": "1.0",
+            "createSurface": {
+                "surfaceId": "form-1",
+                "root": "root",
+                "components": components("form.next"),
+                "dataModel": {}
+            },
+            "deleteSurface": { "surfaceId": "form-1" }
+        }]
+    });
     let reply = [
         &flat,
         &valid,
@@ -1796,6 +1812,7 @@ async fn ax_session_form_surfaces_are_validated_before_storage_and_replay() {
         &nested_competing,
         &wire_beside_valid,
         &wire_inside_surface,
+        &mixed_envelope,
     ]
     .map(|block| format!("```a2ui\n{block}\n```"))
     .join("\n");
@@ -1828,9 +1845,18 @@ async fn ax_session_form_surfaces_are_validated_before_storage_and_replay() {
     let sid = created["sessionId"].as_str().expect("sid").to_string();
     let snap = wait_for_session_turns_idle(fx.port, &sid, 1).await;
     let blocks = &snap["items"][1]["item"]["genuiBlocks"];
-    assert_eq!(blocks.as_array().expect("blocks").len(), 7, "{snap}");
+    assert_eq!(blocks.as_array().expect("blocks").len(), 8, "{snap}");
     assert_eq!(blocks[0]["block"], flat);
     assert_eq!(blocks[1]["block"], valid);
+    assert_eq!(
+        blocks[7]["block"],
+        json!({
+            "kind": "form",
+            "title": "envelope",
+            "fields": fields,
+            "content": { "note": "kept" }
+        })
+    );
     assert_eq!(
         blocks[2]["block"],
         json!({ "kind": "form", "title": "invalid", "fields": fields })
