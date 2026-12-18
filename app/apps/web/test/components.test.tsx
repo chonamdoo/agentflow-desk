@@ -1,4 +1,4 @@
-import type { ItemOf, UserQuestion } from "@codeden/contracts";
+import { type ItemOf, ItemStatus, type UserQuestion } from "@codeden/contracts";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -414,6 +414,22 @@ describe("SubagentCard", () => {
     description: "Find the flaky test",
     summary: "Found it in useCart.test.ts",
   };
+
+  const shown = {
+    in_progress: ["Starting…", "lucide-loader-circle", "text-status-running"],
+    completed: ["Finished", "lucide-circle-check", "text-status-done"],
+    failed: ["Failed", "lucide-circle-x", "text-status-failed"],
+    declined: ["Cancelled", "lucide-circle-slash", "text-muted-foreground"],
+    cancelled: ["Cancelled", "lucide-circle-slash", "text-muted-foreground"],
+  } satisfies Record<ItemStatus, [string, string, string]>;
+
+  it.each(ItemStatus.options)("shows the label and icon of a %s subagent", (status) => {
+    const [label, icon, tone] = shown[status];
+    renderWithClient(<SubagentCard item={{ ...sub, status, summary: undefined }} sessionId="s1" />);
+    const icons = screen.getByText(label).parentElement?.querySelectorAll("svg");
+    expect(icons).toHaveLength(1);
+    expect([...(icons?.[0]?.classList ?? [])]).toEqual(expect.arrayContaining([icon, tone]));
+  });
 
   it("shows a finished subagent's figures beside its summary, in place of the steps", () => {
     const stats = { totalTokens: 48_213, toolUses: 23, durationMs: 72_000 };
