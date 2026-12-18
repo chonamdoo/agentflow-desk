@@ -786,3 +786,245 @@ async fn bot_provider_compact_boundary_dedup_multi_conversation_routine_and_hist
     fx.shutdown().await;
     let _ = fs::remove_dir_all(&logs);
 }
+
+#[tokio::test]
+async fn round2_pm_reseed_actor_legacy_session_status_omitted_conv_alignment_and_1m_bot_threshold()
+{
+    let logs = std::env::temp_dir().join(format!("bot-c58-r2-logs-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&logs).expect("create log dir");
+    let fx = ServerFixture::start("bot-c58-r2", &fake_claude_script(&logs)).await;
+
+    fx.db
+        .record_session_compaction_event(
+            "pm-default-sess",
+            false,
+            "threshold_exceeded",
+            "provider",
+            Some(150_000),
+            Some(155_000),
+        )
+        .expect("record pm desk reseed");
+    let (st, pm_usage) = fx
+        .request(Method::GET, "/api/usage/sessions/pm-default-sess", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{pm_usage}");
+    let pm_c = &pm_usage["contextUsage"]["compaction"];
+    assert_eq!(pm_c["deskCompactCount"], 1);
+    assert_eq!(pm_c["providerCompactCount"], 0);
+    assert_eq!(pm_c["autoCompactCount"], 1);
+    assert_eq!(pm_c["countStatus"], "exact");
+
+    fx.db
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                af_desk_db::rusqlite::params![
+                    "session_compact_counts:legacy-reg-sess",
+                    r#"{"autoCompactCount":2,"manualCompactCount":0}"#,
+                    1000i64
+                ],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy regular session counts");
+    let (st, leg_unknown) = fx
+        .request(Method::GET, "/api/usage/sessions/legacy-reg-sess", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{leg_unknown}");
+    assert_eq!(
+        leg_unknown["contextUsage"]["compaction"]["autoCompactCount"],
+        2
+    );
+    assert_eq!(
+        leg_unknown["contextUsage"]["compaction"]["deskCompactCount"],
+        0
+    );
+    assert_eq!(
+        leg_unknown["contextUsage"]["compaction"]["providerCompactCount"],
+        0
+    );
+    assert_eq!(
+        leg_unknown["contextUsage"]["compaction"]["countStatus"],
+        "unknown"
+    );
+
+    fx.db
+        .record_session_compaction_event(
+            "legacy-reg-sess",
+            false,
+            "compact_boundary",
+            "provider",
+            None,
+            Some(120_000),
+        )
+        .expect("record new provider event on legacy session");
+    let (st, leg_partial) = fx
+        .request(Method::GET, "/api/usage/sessions/legacy-reg-sess", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{leg_partial}");
+    assert_eq!(
+        leg_partial["contextUsage"]["compaction"]["autoCompactCount"],
+        3
+    );
+    assert_eq!(
+        leg_partial["contextUsage"]["compaction"]["providerCompactCount"],
+        1
+    );
+    assert_eq!(
+        leg_partial["contextUsage"]["compaction"]["countStatus"],
+        "partial"
+    );
+
+    let (st, bot_res) = fx
+        .request(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-omitted",
+                "slug": "bot-omitted",
+                "displayName": "Omitted Conv Bot",
+                "role": "assistant",
+                "agentHarness": "claude",
+                "model": "claude-sonnet-4-6"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_res}");
+
+    let (st, _) = fx
+        .request(
+            Method::POST,
+            "/api/bots/bot-omitted/messages",
+            Some(json!({
+                "conversationId": "conv-old",
+                "content": "TOKENS-149999 old conversation"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    fx.wait_for_final_assistant("bot-omitted", "conv-old", 2)
+        .await;
+
+    let (st, _) = fx
+        .request(
+            Method::POST,
+            "/api/bots/bot-omitted/messages",
+            Some(json!({
+                "conversationId": "conv-latest",
+                "content": "NORMAL latest conversation"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED);
+    fx.wait_for_final_assistant("bot-omitted", "conv-latest", 2)
+        .await;
+
+    fx.db
+        .record_turn_usage(RecordTurnUsageInput {
+            session_id: "bot:bot-omitted".to_string(),
+            turn_id: "late-old-turn".to_string(),
+            thread_id: "conv-old".to_string(),
+            provider: "claude".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            role: "bot".to_string(),
+            source: "bot".to_string(),
+            input_tokens: 149_999,
+            output_tokens: 10,
+            last_context_tokens: Some(149_999),
+            usage_observed: true,
+            initiator_kind: UsageInitiatorKind::Owner,
+            ..Default::default()
+        })
+        .expect("write newer ledger row on older conv");
+
+    let (st, omitted_usage) = fx
+        .request(Method::GET, "/api/usage/sessions/bot:bot-omitted", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{omitted_usage}");
+    assert_eq!(
+        omitted_usage["contextUsage"]["compaction"]["conversationId"],
+        "conv-latest"
+    );
+    assert_eq!(omitted_usage["contextUsage"]["usedTokens"], 1200);
+    assert_eq!(omitted_usage["turns"], 3);
+
+    let (st, agy_1m_res) = fx
+        .request(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-agy-1m",
+                "slug": "bot-agy-1m",
+                "displayName": "Agy 1M Bot",
+                "role": "assistant",
+                "agentHarness": "agy",
+                "model": "claude-opus-4-6[1m]"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{agy_1m_res}");
+
+    let (st, fresh_1m) = fx
+        .request(
+            Method::GET,
+            "/api/usage/sessions/bot:bot-agy-1m?conversationId=conv-1m",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{fresh_1m}");
+    assert_eq!(
+        fresh_1m["contextUsage"]["compaction"]["source"],
+        "desk_bot_threshold"
+    );
+    assert_eq!(
+        fresh_1m["contextUsage"]["compaction"]["thresholdPercent"],
+        75
+    );
+    assert_eq!(
+        fresh_1m["contextUsage"]["compaction"]["thresholdTokens"],
+        750_000
+    );
+
+    fx.db
+        .record_turn_usage(RecordTurnUsageInput {
+            session_id: "bot:bot-agy-1m".to_string(),
+            turn_id: "agy-1m-160k".to_string(),
+            thread_id: "conv-1m".to_string(),
+            provider: "agy".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            role: "bot".to_string(),
+            source: "bot".to_string(),
+            input_tokens: 160_000,
+            output_tokens: 50,
+            last_context_tokens: Some(160_000),
+            usage_observed: true,
+            initiator_kind: UsageInitiatorKind::Owner,
+            ..Default::default()
+        })
+        .expect("record 160k turn on 1m-configured bot");
+
+    let (st, switched_1m) = fx
+        .request(
+            Method::GET,
+            "/api/usage/sessions/bot:bot-agy-1m?conversationId=conv-1m",
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{switched_1m}");
+    assert_eq!(switched_1m["contextUsage"]["model"], "claude-opus-4-6[1m]");
+    assert_eq!(
+        switched_1m["contextUsage"]["contextWindowTokens"],
+        1_000_000
+    );
+    assert_eq!(
+        switched_1m["contextUsage"]["compaction"]["thresholdTokens"],
+        750_000
+    );
+    assert_eq!(
+        switched_1m["contextUsage"]["compaction"]["wouldTrigger"],
+        false
+    );
+
+    fx.shutdown().await;
+    let _ = fs::remove_dir_all(&logs);
+}

@@ -281,6 +281,7 @@ function useContextReading(source: ContextSource) {
       : `${hasObservedUsage ? compact(used) : "—"} / ${size ? compact(size) : "—"} tokens${pctLabel !== null ? ` · ${pctLabel}` : ""}`;
   return {
     sessionId,
+    conversationId,
     session: "session" in source ? source.session : undefined,
     refetch,
     isRefetchError,
@@ -368,7 +369,16 @@ export function ContextWindow({ session }: { session: Session }) {
 function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
-  const { session, sessionId, hasObservedUsage, pct, reading, sessionUsage, compaction } = usage;
+  const {
+    session,
+    sessionId,
+    conversationId,
+    hasObservedUsage,
+    pct,
+    reading,
+    sessionUsage,
+    compaction,
+  } = usage;
   const thresholdPercent = compaction?.thresholdPercent ?? null;
   const thresholdTokens = compaction?.thresholdTokens ?? null;
   const hasCumulativeTotals =
@@ -421,7 +431,7 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
         >
           {reading}
         </span>
-        <SessionCostText sessionId={sessionId} />
+        <SessionCostText sessionId={sessionId} conversationId={conversationId} />
       </div>
       {!session && hasObservedUsage && sessionUsage?.contextUsage?.remainingTokens != null && (
         <div className="flex justify-between gap-3 text-2xs text-muted-foreground tabular-nums">
@@ -432,7 +442,7 @@ function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }
       {hasCumulativeTotals && (
         <div className="flex items-center justify-between gap-(--s3u) text-3xs text-muted-foreground tabular-nums">
           <span>{isKo ? "누적 토큰" : "Cumulative total"}</span>
-          <SessionTotalTokensText sessionId={sessionId} />
+          <SessionTotalTokensText sessionId={sessionId} conversationId={conversationId} />
         </div>
       )}
       {compaction && (session || compaction.owner === "desk") && (

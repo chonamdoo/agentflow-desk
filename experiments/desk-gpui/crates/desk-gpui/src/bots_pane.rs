@@ -5238,6 +5238,22 @@ impl BotsPane {
         }
     }
 
+    pub(crate) fn usage_conversation_id(&self) -> Option<String> {
+        if !self.connected {
+            return None;
+        }
+        match self.resolved_composer_target() {
+            ResolvedBotsComposerTarget::Bot(bot) => Some(
+                self.active_conversation_id(&bot.bot_id)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("conv-{}", bot.bot_id)),
+            ),
+            _ => None,
+        }
+    }
+
     pub(crate) fn settled_reply_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
         match self.active_room_and_messages_ref() {
             Some((_, messages)) => Box::new(settled_room_reply_ids(messages)),
@@ -5251,7 +5267,22 @@ impl BotsPane {
         result: Option<desk_protocol::UsageSessionSummary>,
         cx: &mut Context<Self>,
     ) {
+        self.apply_usage_result_for_conversation(id, None, result, cx);
+    }
+
+    pub(crate) fn apply_usage_result_for_conversation(
+        &mut self,
+        id: &str,
+        conversation_id: Option<&str>,
+        result: Option<desk_protocol::UsageSessionSummary>,
+        cx: &mut Context<Self>,
+    ) {
         if self.usage_id().as_deref() != Some(id) {
+            return;
+        }
+        if let Some(req_conv) = conversation_id
+            && self.usage_conversation_id().as_deref() != Some(req_conv)
+        {
             return;
         }
         let previous = self.usage.clone();

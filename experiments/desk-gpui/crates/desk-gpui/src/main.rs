@@ -2311,6 +2311,7 @@ struct ProjectDefaultModel {
 
 struct BotUsageFetch {
     session_id: String,
+    conversation_id: Option<String>,
     at: Instant,
     settled_replies: HashSet<String>,
 }
@@ -6404,9 +6405,11 @@ impl DeskApp {
         let Some(session_id) = pane.usage_id() else {
             return;
         };
+        let conversation_id = pane.usage_conversation_id();
         let at = Instant::now();
         if let Some(last) = &self.bots_last_usage_fetch
             && last.session_id == session_id
+            && last.conversation_id == conversation_id
             && let Some(wait) = BOT_USAGE_REFETCH_INTERVAL
                 .checked_sub(at.duration_since(last.at))
                 .filter(|wait| !wait.is_zero())
@@ -6428,10 +6431,12 @@ impl DeskApp {
         self.bots_usage_refetch = None;
         self.bots_last_usage_fetch = Some(BotUsageFetch {
             session_id: session_id.clone(),
+            conversation_id: conversation_id.clone(),
             at,
             settled_replies,
         });
-        self.backend.refresh_status_bar_session_usage(session_id);
+        self.backend
+            .refresh_status_bar_session_usage_for_conversation(session_id, conversation_id);
     }
 
     fn sync_status_bar_usage(&mut self, force: bool) {
@@ -13287,12 +13292,20 @@ impl DeskApp {
                 });
             }
             BackendMsg::StatusBarSessionUsageLoaded {
-                session_id, result, ..
+                session_id,
+                conversation_id,
+                result,
+                ..
             } => {
                 let verified = result.ok().filter(|s| s.session_id == session_id);
                 if session_id.starts_with("bot:") || session_id.starts_with("room:") {
                     self.bots_pane.update(cx, |pane, cx| {
-                        pane.apply_usage_result(&session_id, verified, cx);
+                        pane.apply_usage_result_for_conversation(
+                            &session_id,
+                            conversation_id.as_deref(),
+                            verified,
+                            cx,
+                        );
                     });
                 } else {
                     let cache = &mut self.status_bar_session_usage_cache;

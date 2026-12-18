@@ -65,10 +65,22 @@ pub(crate) fn bot_routine_compact_counts_key(bot_id: &str, conversation_id: &str
     )
 }
 
+pub(crate) fn table_exists_on_conn(conn: &Connection, table: &str) -> Result<bool, DbError> {
+    let hit: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |r| r.get(0),
+    )?;
+    Ok(hit)
+}
+
 pub(crate) fn canonical_bot_id_on_conn(conn: &Connection, bot_id: &str) -> Result<String, DbError> {
     let trimmed = bot_id.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
+    }
+    if !table_exists_on_conn(conn, "bots")? {
+        return Ok(trimmed.to_string());
     }
     let found: Option<String> = conn
         .query_row(
@@ -76,8 +88,7 @@ pub(crate) fn canonical_bot_id_on_conn(conn: &Connection, bot_id: &str) -> Resul
             [trimmed],
             |r| r.get(0),
         )
-        .optional()
-        .unwrap_or(None);
+        .optional()?;
     Ok(found.unwrap_or_else(|| trimmed.to_string()))
 }
 
@@ -2467,7 +2478,17 @@ impl DeskDb {
                     counts.manual_compact_count = counts.manual_compact_count.saturating_add(1);
                 } else {
                     counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
-                    if owner_str.eq_ignore_ascii_case("provider") {
+                    let is_desk_reseed = reason_str.eq_ignore_ascii_case("threshold_exceeded")
+                        || reason_str.eq_ignore_ascii_case("desk_bot_window")
+                        || reason_str.eq_ignore_ascii_case("desk_bot_threshold")
+                        || reason_str.to_ascii_lowercase().starts_with("desk_");
+                    let is_provider_signal = matches!(
+                        reason_str.to_ascii_lowercase().as_str(),
+                        "compact_boundary" | "context_token_drop" | "intra_turn_context_drop"
+                    );
+                    if is_desk_reseed {
+                        counts.desk_compact_count = counts.desk_compact_count.saturating_add(1);
+                    } else if is_provider_signal || owner_str.eq_ignore_ascii_case("provider") {
                         counts.provider_compact_count =
                             counts.provider_compact_count.saturating_add(1);
                     } else {

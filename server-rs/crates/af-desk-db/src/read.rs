@@ -29,7 +29,7 @@ use crate::settings::{
 };
 use crate::write_sessions::{
     bot_conv_compact_counts_key, read_compaction_counts_by_key_on_conn,
-    read_session_compaction_counts_on_conn,
+    read_session_compaction_counts_on_conn, table_exists_on_conn,
 };
 
 pub const DEFAULT_USAGE_PRICES_AS_OF: &str = "2026-11-26";
@@ -2525,6 +2525,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
             struct SessionUsageRow {
+                session_id: String,
                 provider: String,
                 model: String,
                 inp: i64,
@@ -2540,28 +2541,41 @@ impl DeskDb {
                 tokens_observed: bool,
                 thread_id: String,
             }
-            let bot_context = session_id
+            let bot_context = match session_id
                 .strip_prefix("bot:")
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|raw_bot_id| {
-                    let bot_row = crate::read_bots::get_bot_on_conn(conn, raw_bot_id).ok();
+            {
+                Some(raw_bot_id) => {
+                    let bot_row = if table_exists_on_conn(conn, "bots")? {
+                        match crate::read_bots::get_bot_on_conn(conn, raw_bot_id) {
+                            Ok(v) => Some(v),
+                            Err(DbError::NotFound { .. }) => None,
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        None
+                    };
                     let canonical_bot_id = bot_row
                         .as_ref()
                         .and_then(|v| v["botId"].as_str())
                         .unwrap_or(raw_bot_id)
                         .to_string();
-                    (canonical_bot_id, bot_row)
-                });
-            if let (Some((canonical_bot_id, _)), Some(cid)) = (bot_context.as_ref(), conv_filter) {
+                    Some((canonical_bot_id, bot_row))
+                }
+                None => None,
+            };
+            let has_bot_conversations = table_exists_on_conn(conn, "bot_conversations")?;
+            if let (Some((canonical_bot_id, _)), Some(cid)) = (bot_context.as_ref(), conv_filter)
+                && has_bot_conversations
+            {
                 let owner_bot: Option<String> = conn
                     .query_row(
                         "SELECT bot_id FROM bot_conversations WHERE conversation_id = ?1 LIMIT 1",
                         [cid],
                         |r| r.get(0),
                     )
-                    .optional()
-                    .unwrap_or(None);
+                    .optional()?;
                 if let Some(owner_id) = owner_bot
                     && owner_id != *canonical_bot_id
                 {
@@ -2573,6 +2587,26 @@ impl DeskDb {
                     });
                 }
             }
+            let pre_resolved_bot_conv: Option<String> = if let Some((canonical_bot_id, _)) =
+                bot_context.as_ref()
+            {
+                match conv_filter {
+                    Some(cid) => Some(cid.to_string()),
+                    None if has_bot_conversations => conn
+                        .query_row(
+                            "SELECT conversation_id FROM bot_conversations
+                             WHERE bot_id = ?1 AND archived_at IS NULL
+                             ORDER BY updated_at DESC, rowid DESC
+                             LIMIT 1",
+                            [canonical_bot_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?,
+                    None => None,
+                }
+            } else {
+                None
+            };
             let mut totals = empty_totals();
             let mut latest_turn_context_tokens: Option<u64> = None;
             let mut latest_turn_used_tokens: Option<i64> = None;
@@ -2582,20 +2616,21 @@ impl DeskDb {
             let mut latest_turn_thread_id: Option<String> = None;
             let map_usage_row = |r: &Row<'_>| -> rusqlite::Result<SessionUsageRow> {
                 Ok(SessionUsageRow {
-                    provider: r.get(0)?,
-                    model: r.get(1)?,
-                    inp: r.get(2)?,
-                    outp: r.get(3)?,
-                    cr: r.get(4)?,
-                    cw: r.get(5)?,
-                    reas: r.get(6)?,
-                    cost: r.get(7)?,
-                    ts: r.get(8)?,
-                    cw5m: r.get(9)?,
-                    cw1h: r.get(10)?,
-                    last_ctx: r.get(11)?,
-                    tokens_observed: r.get::<_, i64>(12)? != 0,
-                    thread_id: r.get(13)?,
+                    session_id: r.get(0)?,
+                    provider: r.get(1)?,
+                    model: r.get(2)?,
+                    inp: r.get(3)?,
+                    outp: r.get(4)?,
+                    cr: r.get(5)?,
+                    cw: r.get(6)?,
+                    reas: r.get(7)?,
+                    cost: r.get(8)?,
+                    ts: r.get(9)?,
+                    cw5m: r.get(10)?,
+                    cw1h: r.get(11)?,
+                    last_ctx: r.get(12)?,
+                    tokens_observed: r.get::<_, i64>(13)? != 0,
+                    thread_id: r.get(14)?,
                 })
             };
             let collected_rows: Vec<SessionUsageRow> = match (bot_context.as_ref(), conv_filter) {
@@ -2603,7 +2638,7 @@ impl DeskDb {
                     let canonical_sid = format!("bot:{canonical_bot_id}");
                     let legacy_conv_sid = format!("bot:{canonical_bot_id}:{cid}");
                     let mut stmt = conn.prepare(
-                        "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, '')
+                        "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, '')
                          FROM usage_ledger
                          WHERE ((session_id = ?1 OR session_id = ?2) AND thread_id = ?3)
                             OR session_id = ?4
@@ -2618,7 +2653,7 @@ impl DeskDb {
                 (Some((canonical_bot_id, _)), None) => {
                     let canonical_sid = format!("bot:{canonical_bot_id}");
                     let mut stmt = conn.prepare(
-                        "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, '')
+                        "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, '')
                          FROM usage_ledger
                          WHERE session_id = ?1 OR session_id = ?2
                          ORDER BY updated_at DESC, ts DESC, rowid DESC",
@@ -2628,7 +2663,7 @@ impl DeskDb {
                 }
                 (None, _) => {
                     let mut stmt = conn.prepare(
-                        "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, '')
+                        "SELECT session_id, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1), COALESCE(thread_id, '')
                          FROM usage_ledger WHERE session_id = ?1
                          ORDER BY updated_at DESC, ts DESC, rowid DESC",
                     )?;
@@ -2636,6 +2671,25 @@ impl DeskDb {
                         .collect::<Result<Vec<_>, _>>()?
                 }
             };
+            let effective_bot_conv: Option<String> =
+                bot_context.as_ref().map(|(canonical_bot_id, _)| {
+                    if let Some(cid) = pre_resolved_bot_conv.clone() {
+                        return cid;
+                    }
+                    collected_rows
+                        .iter()
+                        .find_map(|row| {
+                            if range.has_bounds() {
+                                let dt_utc = parse_ledger_ts_utc(&row.ts)?;
+                                if !range.contains(dt_utc) {
+                                    return None;
+                                }
+                            }
+                            let trimmed = row.thread_id.trim();
+                            (!trimmed.is_empty()).then(|| trimmed.to_string())
+                        })
+                        .unwrap_or_else(|| format!("conv-{canonical_bot_id}"))
+                });
             for row in collected_rows {
                 if range.has_bounds() {
                     let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
@@ -2645,34 +2699,48 @@ impl DeskDb {
                         continue;
                     }
                 }
-                if latest_turn_context_tokens.is_none() && row.tokens_observed && row.last_ctx > 0 {
-                    latest_turn_context_tokens = Some(row.last_ctx as u64);
-                }
-                if latest_turn_thread_id.is_none() {
-                    let trimmed_thread = row.thread_id.trim();
-                    if !trimmed_thread.is_empty() {
-                        latest_turn_thread_id = Some(trimmed_thread.to_string());
-                    }
-                }
                 let inp = uncached_ledger_input(&row.provider, row.inp, row.cw);
-                if latest_turn_provider.is_none() {
-                    latest_turn_provider = Some(row.provider.clone());
-                }
-                if latest_turn_model.is_none() {
-                    let trimmed_model = row.model.trim();
-                    if !trimmed_model.is_empty() && !trimmed_model.eq_ignore_ascii_case("default") {
-                        latest_turn_model = Some(trimmed_model.to_string());
+                let in_context_scope = match (bot_context.as_ref(), effective_bot_conv.as_deref()) {
+                    (Some((canonical_bot_id, _)), Some(scoped_conv)) => {
+                        let legacy_conv_sid = format!("bot:{canonical_bot_id}:{scoped_conv}");
+                        row.thread_id.trim() == scoped_conv || row.session_id == legacy_conv_sid
                     }
-                }
-                if !checked_latest_turn {
-                    checked_latest_turn = true;
-                    if row.tokens_observed {
-                        let turn_ctx = if row.last_ctx > 0 {
-                            row.last_ctx
-                        } else {
-                            inp.saturating_add(row.cr).saturating_add(row.cw).max(0)
-                        };
-                        latest_turn_used_tokens = Some(turn_ctx);
+                    _ => true,
+                };
+                if in_context_scope {
+                    if latest_turn_context_tokens.is_none()
+                        && row.tokens_observed
+                        && row.last_ctx > 0
+                    {
+                        latest_turn_context_tokens = Some(row.last_ctx as u64);
+                    }
+                    if latest_turn_thread_id.is_none() {
+                        let trimmed_thread = row.thread_id.trim();
+                        if !trimmed_thread.is_empty() {
+                            latest_turn_thread_id = Some(trimmed_thread.to_string());
+                        }
+                    }
+                    if latest_turn_provider.is_none() {
+                        latest_turn_provider = Some(row.provider.clone());
+                    }
+                    if latest_turn_model.is_none() {
+                        let trimmed_model = row.model.trim();
+                        if !trimmed_model.is_empty()
+                            && !trimmed_model.eq_ignore_ascii_case("default")
+                        {
+                            latest_turn_model = Some(trimmed_model.to_string());
+                        }
+                    }
+                    if !checked_latest_turn {
+                        checked_latest_turn = true;
+                        if row.tokens_observed {
+                            let turn_ctx = if row.last_ctx > 0 {
+                                row.last_ctx
+                            } else {
+                                inp.saturating_add(row.cr).saturating_add(row.cw).max(0)
+                            };
+                            latest_turn_used_tokens = Some(turn_ctx);
+                        }
                     }
                 }
                 let (cost_val, cost_source) = resolve_turn_cost_details(
@@ -2707,30 +2775,39 @@ impl DeskDb {
             let turns = totals.turns;
             finalize_summary(&mut totals, usize::from(turns > 0));
             let context_usage = if let Some((canonical_bot_id, bot_row)) = bot_context {
-                let pref = crate::read_bots::bot_provider_preference_on_conn(conn, &canonical_bot_id)
-                    .ok()
-                    .flatten();
-                let pref_provider = pref
+                let pref = if table_exists_on_conn(conn, "desk_flags")? {
+                    crate::read_bots::bot_provider_preference_on_conn(conn, &canonical_bot_id)?
+                } else {
+                    None
+                };
+                let pref_provider = match pref
                     .as_ref()
                     .and_then(|p| p.harness.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| normalize_provider_id(&s.to_ascii_lowercase()).to_string())
-                    .or_else(|| {
-                        let aid = pref.as_ref()?.account_id.as_deref()?.trim();
-                        if aid.is_empty() {
-                            return None;
+                {
+                    Some(h) => Some(normalize_provider_id(&h.to_ascii_lowercase()).to_string()),
+                    None => match pref
+                        .as_ref()
+                        .and_then(|p| p.account_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(aid) if table_exists_on_conn(conn, "provider_accounts")? => {
+                            let kind: Option<String> = conn
+                                .query_row(
+                                    "SELECT provider_kind FROM provider_accounts WHERE id = ?1 LIMIT 1",
+                                    [aid],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            kind.map(|k| {
+                                normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string()
+                            })
                         }
-                        let kind: Option<String> = conn
-                            .query_row(
-                                "SELECT provider_kind FROM provider_accounts WHERE id = ?1 LIMIT 1",
-                                [aid],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                            .unwrap_or(None);
-                        kind.map(|k| normalize_provider_id(&k.trim().to_ascii_lowercase()).to_string())
-                    });
+                        _ => None,
+                    },
+                };
                 let eff_provider = pref_provider
                     .or(latest_turn_provider)
                     .or_else(|| {
@@ -2740,9 +2817,23 @@ impl DeskDb {
                         })
                     })
                     .unwrap_or_default();
-                let eff_model = latest_turn_model;
+                let configured_model = pref
+                    .as_ref()
+                    .and_then(|p| p.model.as_deref())
+                    .or_else(|| bot_row.as_ref().and_then(|v| v["model"].as_str()))
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                    .map(ToString::to_string);
+                let policy_model = configured_model.or(latest_turn_model.clone());
+                let eff_model = if latest_turn_used_tokens.is_some() {
+                    policy_model.clone()
+                } else {
+                    latest_turn_model
+                };
                 let context_window_tokens =
                     resolve_known_model_context_window(&eff_provider, eff_model.as_deref());
+                let policy_window_tokens =
+                    resolve_known_model_context_window(&eff_provider, policy_model.as_deref());
                 let remaining_tokens = match (context_window_tokens, latest_turn_used_tokens) {
                     (Some(window), Some(used)) => Some((window - used).max(0)),
                     _ => None,
@@ -2753,25 +2844,9 @@ impl DeskDb {
                     }
                     _ => None,
                 };
-                let scoped_conv_id = match conv_filter {
-                    Some(cid) => cid.to_string(),
-                    None => {
-                        let latest_conv: Option<String> = conn
-                            .query_row(
-                                "SELECT conversation_id FROM bot_conversations
-                                 WHERE bot_id = ?1 AND archived_at IS NULL
-                                 ORDER BY updated_at DESC, rowid DESC
-                                 LIMIT 1",
-                                [&canonical_bot_id],
-                                |r| r.get(0),
-                            )
-                            .optional()
-                            .unwrap_or(None);
-                        latest_conv
-                            .or(latest_turn_thread_id)
-                            .unwrap_or_else(|| format!("conv-{canonical_bot_id}"))
-                    }
-                };
+                let scoped_conv_id = effective_bot_conv
+                    .or(latest_turn_thread_id)
+                    .unwrap_or_else(|| format!("conv-{canonical_bot_id}"));
                 let is_deep_drill = bot_row
                     .as_ref()
                     .and_then(|v| v["executionMode"].as_str())
@@ -2781,7 +2856,7 @@ impl DeskDb {
                         && !is_deep_drill;
                 let (source, threshold_percent, threshold_tokens, would_trigger) = if uses_threshold
                 {
-                    let eff_window = context_window_tokens
+                    let eff_window = policy_window_tokens
                         .filter(|&w| w > 0)
                         .unwrap_or(af_protocol::usage::DEFAULT_BOT_CONTEXT_WINDOW_TOKENS);
                     let limit =
@@ -2797,16 +2872,22 @@ impl DeskDb {
                     ("desk_bot_window", None, None, None)
                 };
                 let counts_key = bot_conv_compact_counts_key(&canonical_bot_id, &scoped_conv_id);
-                let counts = read_compaction_counts_by_key_on_conn(conn, &counts_key)
-                    .unwrap_or_default();
-                let checkpoint_through_seq: Option<i64> = conn
-                    .query_row(
-                        "SELECT through_seq FROM prompt_checkpoint WHERE kind = 'conversation' AND scope_id = ?1 LIMIT 1",
-                        [&scoped_conv_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .unwrap_or(None);
+                let counts = if table_exists_on_conn(conn, "desk_flags")? {
+                    read_compaction_counts_by_key_on_conn(conn, &counts_key)?
+                } else {
+                    Default::default()
+                };
+                let checkpoint_through_seq: Option<i64> =
+                    if table_exists_on_conn(conn, "prompt_checkpoint")? {
+                        conn.query_row(
+                            "SELECT through_seq FROM prompt_checkpoint WHERE kind = 'conversation' AND scope_id = ?1 LIMIT 1",
+                            [&scoped_conv_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                    } else {
+                        None
+                    };
                 let has_unrecorded_history = counts.has_unrecorded_history
                     || (counts.desk_compact_count == 0
                         && checkpoint_through_seq.unwrap_or(0) > 0);
@@ -2899,6 +2980,14 @@ impl DeskDb {
                     _ => None,
                 };
                 let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
+                let split_sum = counts
+                    .desk_compact_count
+                    .saturating_add(counts.provider_compact_count);
+                let session_count_status = if split_sum < counts.auto_compact_count {
+                    if split_sum == 0 { "unknown" } else { "partial" }
+                } else {
+                    "exact"
+                };
                 SessionContextUsageSummary {
                     model: eff_model,
                     usage_status: if latest_turn_used_tokens.is_some() {
@@ -2927,7 +3016,7 @@ impl DeskDb {
                             .saturating_add(counts.manual_compact_count),
                         desk_compact_count: counts.desk_compact_count,
                         provider_compact_count: counts.provider_compact_count,
-                        count_status: Some("exact".to_string()),
+                        count_status: Some(session_count_status.to_string()),
                     },
                 }
             };

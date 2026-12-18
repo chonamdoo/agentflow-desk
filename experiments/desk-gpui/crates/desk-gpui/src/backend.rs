@@ -921,6 +921,7 @@ pub enum BackendMsg {
     StatusBarSessionUsageLoaded {
         connection: u64,
         session_id: String,
+        conversation_id: Option<String>,
         result: Result<UsageSessionSummary, String>,
     },
     StatusBarTodayUsageLoaded {
@@ -2864,6 +2865,7 @@ impl BackendController {
                         .send(BackendMsg::StatusBarSessionUsageLoaded {
                             connection,
                             session_id: session_id.clone(),
+                            conversation_id: None,
                             result: usage_result,
                         })
                         .await;
@@ -3805,6 +3807,7 @@ impl BackendController {
                 .send(BackendMsg::StatusBarSessionUsageLoaded {
                     connection,
                     session_id: session_id.clone(),
+                    conversation_id: None,
                     result: usage_result,
                 })
                 .await;
@@ -7147,6 +7150,14 @@ impl BackendController {
     }
 
     pub fn refresh_status_bar_session_usage(&self, session_id: String) {
+        self.refresh_status_bar_session_usage_for_conversation(session_id, None);
+    }
+
+    pub fn refresh_status_bar_session_usage_for_conversation(
+        &self,
+        session_id: String,
+        conversation_id: Option<String>,
+    ) {
         let connection = self.connection_generation();
         let Some(client) = self.client_for_view(connection) else {
             return;
@@ -7154,13 +7165,18 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client
-                .get_usage_session_with_query(&session_id, &UsageReportQuery::default())
+                .get_usage_session_for_conversation(
+                    &session_id,
+                    conversation_id.as_deref(),
+                    &UsageReportQuery::default(),
+                )
                 .await
                 .map_err(|err| err.to_string());
             let _ = tx
                 .send(BackendMsg::StatusBarSessionUsageLoaded {
                     connection,
                     session_id,
+                    conversation_id,
                     result: res,
                 })
                 .await;
@@ -12189,6 +12205,7 @@ mod tests {
             BackendMsg::StatusBarSessionUsageLoaded {
                 connection: 3,
                 session_id: "same-session-id".into(),
+                conversation_id: None,
                 result: Ok(Default::default()),
             },
             BackendMsg::UsageSessionLoaded {
