@@ -401,10 +401,10 @@ object A2UiRawJson {
             }
         }
 
-        private fun hasColonOrEndAhead(from: Int): Boolean {
+        private fun peekNextNonSpace(from: Int): Char? {
             var cursor = from
             while (cursor < text.length && isSpaceChar(text[cursor])) cursor += 1
-            return cursor >= text.length || text[cursor] == ':'
+            return if (cursor < text.length) text[cursor] else null
         }
 
         private fun isEscapedQuote(at: Int, bound: Int): Boolean {
@@ -426,23 +426,25 @@ object A2UiRawJson {
             isReadableToken: Boolean,
         ) {
             val values = key?.let { read[it] } ?: return
-            if (start >= end) {
+            if (start >= end || text[start] in "{[") {
+                values.add(Field(start, end))
+                return
+            }
+            if (!isReadableToken) {
                 values.add(Field(start, end))
                 return
             }
             if (isStringToken) {
                 val decoded = try {
                     val content = Scanner(text, start).string(strict = false, keep = true)
-                    val isStrict = isReadableToken && passes { Scanner(text, start).string(strict = true, keep = false) }
+                    val isStrict = passes { Scanner(text, start).string(strict = true, keep = false) }
                     Field(content, isString = isStrict, isReadable = isStrict, start = start, end = end)
                 } catch (malformed: Malformed) {
                     Field(start, end)
                 }
                 values.add(decoded)
-            } else if (text[start] in "{[") {
-                values.add(Field(start, end))
             } else {
-                values.add(Field(text.substring(start, end), isString = false, isReadable = isReadableToken, start = start, end = end))
+                values.add(Field(text.substring(start, end), isString = false, isReadable = true, start = start, end = end))
             }
         }
 
@@ -532,10 +534,16 @@ object A2UiRawJson {
                         }
                         continue
                     }
-                    if (depth == 1 && char == '}') {
-                        isComplete = false
+                    if (char == '}') {
+                        if (depth == 1) isComplete = false
                         pos += 1
+                        lastStringEnd = -1
                         depth -= 1
+                        if (depth == 1 && hasOpenValue) {
+                            recordField(read, openValueKey, openValueStart, pos, isStringToken = false, isReadableToken = true)
+                            hasOpenValue = false
+                            openValueKey = null
+                        }
                         continue
                     }
                     isComplete = false
@@ -622,14 +630,20 @@ object A2UiRawJson {
                             }
                         }
                         ',', '}', ']', ':' -> {
-                            isComplete = false
-                            if (depth == 1 && (char == ',' || char == '}')) {
-                                hasDepth1Error = true
-                                flushPending(valStart)
-                                stack[0] = slotAfter.toByte()
-                            } else if (isArray && slot == slotNext && (char == ',' || char == ']')) {
+                            if (!isArray && (char == ',' || char == '}')) {
+                                if (depth == 1) {
+                                    isComplete = false
+                                    hasDepth1Error = true
+                                    flushPending(valStart)
+                                }
+                                stack[depth - 1] = slotAfter.toByte()
+                            } else if (isArray && (char == ',' || char == ']') && (
+                                    slot == slotNext || (char == ',' && peekNextNonSpace(pos + 1).let { it == ']' || it == ',' })
+                                )
+                            ) {
                                 stack[depth - 1] = (arrayFlag or slotAfter).toByte()
                             } else {
+                                isComplete = false
                                 flushPending(valStart)
                                 flushOpen()
                                 tailStart = pos
@@ -643,13 +657,9 @@ object A2UiRawJson {
                                     isComplete = false
                                     hasDepth1Error = true
                                     flushPending(valStart)
-                                    while (pos < text.length && !isSpaceChar(text[pos]) && text[pos] !in ",{}[]\"") pos += 1
-                                    stack[0] = slotAfter.toByte()
-                                } else {
-                                    isComplete = false
-                                    flushOpen()
-                                    tailStart = pos
                                 }
+                                while (pos < text.length && !isSpaceChar(text[pos]) && text[pos] !in ",{}[]\"") pos += 1
+                                stack[depth - 1] = ((if (isArray) arrayFlag else 0) or slotAfter).toByte()
                             } else {
                                 if (depth == 1) {
                                     recordField(read, pendingKeyName, valStart, pos, isStringToken = false, isReadableToken = keepsStrayValues || !hasDepth1Error)
@@ -687,7 +697,7 @@ object A2UiRawJson {
                     tailStart = lastQuotePos
                     break
                 }
-                if (char in "{}[]") {
+                if (char in "{}[]" || (isArray && char == ':')) {
                     isComplete = false
                     flushOpen()
                     tailStart = pos
@@ -698,10 +708,18 @@ object A2UiRawJson {
                     hasDepth1Error = true
                 }
                 if (char == '"') {
-                    val probe = Scanner(text, pos)
-                    if (!isArray && probe.skipStringToken() >= 0 && hasColonOrEndAhead(probe.pos)) {
-                        stack[depth - 1] = slotNext.toByte()
-                        continue
+                    val probeStart = pos
+                    val probe = Scanner(text, probeStart)
+                    if (!isArray && probe.skipStringToken() >= 0) {
+                        val afterChar = peekNextNonSpace(probe.pos)
+                        if (afterChar == null || afterChar == ':') {
+                            stack[depth - 1] = slotNext.toByte()
+                            continue
+                        }
+                        if (depth == 1 && afterChar !in ",}]") {
+                            tailStart = probeStart
+                            break
+                        }
                     }
                     val quotePos = skipStringToken()
                     if (quotePos < 0) {
@@ -755,7 +773,7 @@ object A2UiRawJson {
                     if (rest.pos == text.length) {
                         var back = at - 1
                         while (back >= 0 && isSpaceChar(text[back])) back -= 1
-                        if (back < 0 || text[back] != ':') {
+                        if (back < 0 || (text[back] != ':' && text[back] != '[')) {
                             read[key]?.add(Field(text.length, text.length))
                         }
                     } else if (text[rest.pos] !in ",]}") {

@@ -753,6 +753,10 @@ class GenUiRawFrameTest {
             """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"bot\u0049d"""",
             """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":"abc,"botId"""",
             """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 "botId"""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 "botId" "bot-b","timestamp":2}""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 "messageId";"genui:other"}""",
+            """{"messageId":"genui:saved","meta":1 2,"type":"ACTIVITY_SNAPSHOT","activityType":"genui","content":{}}""",
+            """{"type":"ACTIVITY_SNAPSHOT","messageId":"m1","meta":1 2,"activityType":"genui","content":{}}""",
         )
         for (frame in truncatedKeys) assertNotDispatched(frame)
 
@@ -767,11 +771,34 @@ class GenUiRawFrameTest {
             """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"title":"botId"""",
             """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":["botId"""",
             """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":{"a":1],"title":"say \"botId\": x"}""",
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":{"a":1],"tags":["botId"""",
         )
         for (frame in nestedTruncations) {
             assertTrue(frame, reduce(frame).activities.isEmpty())
             assertClosed("gen_1", reduce(fromA, frame))
             assertClosed("gen_1", reduce(open, frame))
+        }
+
+        val invalidEscapedEnvelope = listOf(
+            open.replace("\"timestamp\":1", "\"timestamp\":\"\\ud83d\""),
+            open.replace("\"timestamp\":1", "\"replace\":\"\\q\",\"timestamp\":1"),
+            open.replace("\"timestamp\":1", "\"patch\":\"\\ud83d\",\"timestamp\":1"),
+        )
+        for (frame in invalidEscapedEnvelope) {
+            assertTrue(frame, reduce(frame).activities.isEmpty())
+            assertClosed("gen_1", reduce(fromA, frame))
+        }
+        assertClosed(null, reduce(snapshot("\"\\ud83d\"")))
+
+        val nestedBalancedOwned = listOf(
+            snapshot("""{"options":[{"id":"a",}],"botId":"bot-a"}""", timestamp = 2),
+            snapshot("""{"options":[,],"botId":"bot-a"}""", timestamp = 2),
+            snapshot("""{"title":,"botId":"bot-a"}""", timestamp = 2),
+            snapshot("""{"a":\x,"botId":"bot-a"}""", timestamp = 2),
+        )
+        for (frame in nestedBalancedOwned) {
+            assertClosed("gen_1", reduce(fromA, frame))
+            assertEquals(frame, owned.activities, reduce(fromA, frame.replace("bot-a", "bot-b")).activities)
         }
 
         val mixedSnapshot = """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"botId":"bot-a","botId":null},"timestamp":1}"""

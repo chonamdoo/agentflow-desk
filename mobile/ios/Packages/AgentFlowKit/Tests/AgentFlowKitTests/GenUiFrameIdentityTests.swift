@@ -263,7 +263,9 @@ final class GenUiFrameIdentityTests: XCTestCase {
             #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"messageId""#,
             #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"bot\u0049d""#,
             #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":"abc,"botId""#,
-            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 "botId""#
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 "botId""#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 "botId" "bot-b","timestamp":2}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 "messageId";"genui:other"}"#
         ]
         for raw in truncatedKeys {
             assertUntrusted(raw)
@@ -277,13 +279,40 @@ final class GenUiFrameIdentityTests: XCTestCase {
             #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"meta":{"botId":"bot-b"}}"#,
             #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":1 2,"title":"botId""#,
             #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":["botId""#,
-            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":{"a":1],"title":"say \"botId\": x"}"#
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":{"a":1],"title":"say \"botId\": x"}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{},"meta":{"a":1],"tags":["botId""#
         ]
         for raw in nestedTruncations {
             XCTAssertTrue(try play(raw).activities.isEmpty, raw)
             try assertClosed(play(raw, from: owned), raw)
             try assertClosed(play(raw, from: openCard()), raw)
         }
+        let invalidEscapedEnvelope = [
+            frame(content: choice, tail: #","timestamp":"\ud83d""#),
+            frame(content: choice, tail: #","replace":"\q","timestamp":1"#),
+            frame(content: choice, tail: #","patch":"\ud83d","timestamp":1"#)
+        ]
+        for raw in invalidEscapedEnvelope {
+            XCTAssertTrue(try play(raw).activities.isEmpty, raw)
+            try assertClosed(play(raw, from: owned), raw)
+        }
+        let invalidContentString = #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":"\ud83d","timestamp":1}"#
+        try assertClosed(play(invalidContentString), invalidContentString)
+        let nestedBalancedOwned = [
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"options":[{"id":"a",}],"botId":"bot-a"},"timestamp":2}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"options":[,],"botId":"bot-a"},"timestamp":2}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"title":,"botId":"bot-a"},"timestamp":2}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"a":\x,"botId":"bot-a"},"timestamp":2}"#
+        ]
+        for raw in nestedBalancedOwned {
+            try assertClosed(play(raw, from: owned), raw)
+            try assertIgnored(raw.replacingOccurrences(of: "bot-a", with: "bot-b"), by: owned)
+        }
+        let storedSource = #"[{"blockId":"target","fenceIndex":0,"block":{"kind":"choice_list","options":[{"id":"a",}],"botId":"bot-a"}}]"#
+        let stored = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: storedSource, agentName: "봇")
+        XCTAssertEqual(stored.count, 1)
+        XCTAssertEqual(stored.first?.block.id, "target")
+        XCTAssertTrue(stored.first?.block.rawKind.hasPrefix("a2ui_rejected:") == true)
     }
 
     func testStoredBlocksReadIdentityKeysByStructure() throws {

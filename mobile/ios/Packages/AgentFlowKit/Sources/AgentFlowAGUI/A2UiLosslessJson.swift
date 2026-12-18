@@ -588,10 +588,10 @@ struct A2UiLosslessJson {
         return text
     }
 
-    private func hasColonOrEndAhead(from start: Int) -> Bool {
+    private func peekNextNonSpace(from start: Int) -> UInt8? {
         var pos = start
         while pos < end, Self.isSpace(bytes[pos]) { pos += 1 }
-        return pos >= end || bytes[pos] == 0x3A
+        return pos < end ? bytes[pos] : nil
     }
 
     private func isEscapedQuote(at pos: Int, bound: Int) -> Bool {
@@ -621,7 +621,7 @@ struct A2UiLosslessJson {
             guard let next = rest.current else {
                 var back = start - 1
                 while back >= 0, Self.isSpace(bytes[back]) { back -= 1 }
-                if back < 0 || bytes[back] != 0x3A {
+                if back < 0 || (bytes[back] != 0x3A && bytes[back] != 0x5B) {
                     visit(text, end..<end, false)
                 }
                 continue
@@ -711,10 +711,15 @@ struct A2UiLosslessJson {
                     }
                     continue
                 }
-                if depth == 1 && byte == 0x7D {
-                    isComplete = false
+                if byte == 0x7D {
+                    if depth == 1 { isComplete = false }
                     index += 1
+                    lastStringClose = nil
                     stack.removeLast()
+                    if stack.count == 1, let open = openValue {
+                        visit(open.name, open.start..<index, true)
+                        openValue = nil
+                    }
                     continue
                 }
                 isComplete = false
@@ -785,21 +790,28 @@ struct A2UiLosslessJson {
                     }
                     lastStringClose = (quotePos, index)
                     if depth == 1 {
-                        let readable = (keepsTailValues || !hasDepth1Error) && decodeStringToken(at: valStart..<index) != nil
-                        visit(pendingKeyName, valStart..<index, readable)
+                        visit(pendingKeyName, valStart..<index, keepsTailValues || !hasDepth1Error)
                         hasPendingKey = false
                         pendingKeyName = nil
                     }
                     stack[depth - 1] = (isArray ? Self.arrayFlag : 0) | Self.slotAfter
                 case 0x2C, 0x7D, 0x5D, 0x3A:
-                    isComplete = false
-                    if depth == 1 && (byte == 0x2C || byte == 0x7D) {
-                        hasDepth1Error = true
-                        flushPending(at: valStart)
-                        stack[0] = Self.slotAfter
-                    } else if isArray && slot == Self.slotNext && (byte == 0x2C || byte == 0x5D) {
+                    if !isArray && (byte == 0x2C || byte == 0x7D) {
+                        if depth == 1 {
+                            isComplete = false
+                            hasDepth1Error = true
+                            flushPending(at: valStart)
+                        }
+                        stack[depth - 1] = Self.slotAfter
+                    } else if isArray && (byte == 0x2C || byte == 0x5D) && (
+                        slot == Self.slotNext || (byte == 0x2C && {
+                            let nextByte = peekNextNonSpace(from: index + 1)
+                            return nextByte == 0x5D || nextByte == 0x2C
+                        }())
+                    ) {
                         stack[depth - 1] = Self.arrayFlag | Self.slotAfter
                     } else {
+                        isComplete = false
                         flushPending(at: valStart)
                         flushOpen()
                         tailStart = index
@@ -815,16 +827,12 @@ struct A2UiLosslessJson {
                             isComplete = false
                             hasDepth1Error = true
                             flushPending(at: valStart)
-                            while let ch = current, !Self.isSpace(ch),
-                                  ch != 0x22, ch != 0x2C, ch != 0x5B, ch != 0x5D, ch != 0x7B, ch != 0x7D {
-                                index += 1
-                            }
-                            stack[0] = Self.slotAfter
-                        } else {
-                            isComplete = false
-                            flushOpen()
-                            tailStart = index
                         }
+                        while let ch = current, !Self.isSpace(ch),
+                              ch != 0x22, ch != 0x2C, ch != 0x5B, ch != 0x5D, ch != 0x7B, ch != 0x7D {
+                            index += 1
+                        }
+                        stack[depth - 1] = (isArray ? Self.arrayFlag : 0) | Self.slotAfter
                     } else {
                         if depth == 1 {
                             visit(pendingKeyName, valStart..<index, keepsTailValues || !hasDepth1Error)
@@ -860,7 +868,7 @@ struct A2UiLosslessJson {
                 tailStart = close.quotePos
                 break
             }
-            if byte == 0x7D || byte == 0x5D || byte == 0x7B || byte == 0x5B {
+            if byte == 0x7D || byte == 0x5D || byte == 0x7B || byte == 0x5B || (isArray && byte == 0x3A) {
                 isComplete = false
                 flushOpen()
                 tailStart = index
@@ -873,9 +881,16 @@ struct A2UiLosslessJson {
             if byte == 0x22 {
                 let probeStart = index
                 var probe = A2UiLosslessJson(bytes, range: probeStart..<end)
-                if !isArray, let _ = probe.skipStringToken(), hasColonOrEndAhead(from: probe.index) {
-                    stack[depth - 1] = Self.slotNext
-                    continue
+                if !isArray, let _ = probe.skipStringToken() {
+                    let afterByte = peekNextNonSpace(from: probe.index)
+                    if afterByte == nil || afterByte == 0x3A {
+                        stack[depth - 1] = Self.slotNext
+                        continue
+                    }
+                    if depth == 1 && afterByte != 0x2C && afterByte != 0x7D && afterByte != 0x5D {
+                        tailStart = probeStart
+                        break
+                    }
                 }
                 guard let quotePos = skipStringToken() else {
                     isComplete = false
