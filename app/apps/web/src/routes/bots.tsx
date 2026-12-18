@@ -34,6 +34,7 @@ import {
   upsertLocalBotMessages,
 } from "@/components/bots/bot-chat-state";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
+import type { FindBotMessageResult } from "@/components/bots/bot-original-message";
 import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
 import {
@@ -100,6 +101,7 @@ import {
 } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
+const FIND_MESSAGE_PAGES = 10;
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
 const MAX_RECENT_BOT_EVENTS = 64;
 
@@ -800,6 +802,29 @@ function ScopedBotsPage({
       commitTranscript(botId, applied.state);
     }
   }, [commitTranscript]);
+
+  const handleFindBotMessage = useCallback(
+    async (messageId: string): Promise<FindBotMessageResult> => {
+      const botId = effectiveSelectedBotIdRef.current;
+      if (!botId) return "failed";
+      for (let page = 0; ; page += 1) {
+        const before = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+        if (before.rows.some((row) => row.messageId === messageId)) return "found";
+        if (!hasOlderBotMessages(before)) return "missing";
+        if (page === FIND_MESSAGE_PAGES) return "unfinished";
+        await handleLoadOlderMessages();
+        const after = botTranscriptsRef.current[botId];
+        if (
+          !mountedRef.current ||
+          effectiveSelectedBotIdRef.current !== botId ||
+          after?.olderCursor === before.olderCursor
+        ) {
+          return "failed";
+        }
+      }
+    },
+    [handleLoadOlderMessages],
+  );
 
   const triggerRefresh = useCallback(() => {
     void loadHydration();
@@ -2078,6 +2103,7 @@ function ScopedBotsPage({
             onLoadOlderMessages={() => {
               void handleLoadOlderMessages();
             }}
+            onFindBotMessage={handleFindBotMessage}
             streamingChatMessage={
               effectiveSelectedBotId
                 ? (streamingMessageByBotId[effectiveSelectedBotId] ?? null)
