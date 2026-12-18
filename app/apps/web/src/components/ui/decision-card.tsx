@@ -1,6 +1,7 @@
 import { cn } from "cn";
-import type * as React from "react";
+import * as React from "react";
 import { Badge, Chip } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { DsIcon } from "@/components/ui/ds-icon";
 
 type Rec = Record<string, unknown>;
@@ -821,7 +822,13 @@ function quoteChipText(raw: string | undefined): string {
   return text ? `“${text}”` : "";
 }
 
+export const OriginalMessageContext = React.createContext<{
+  readonly open: (messageId: string) => void;
+  readonly pending: boolean;
+} | null>(null);
+
 export function DecisionEvidenceItemView({ item }: { readonly item: EvidenceItem }) {
+  const original = React.use(OriginalMessageContext);
   const kind = cleanText(item.kind);
   const note = cleanText(item.note);
   if (kind === "command_output") {
@@ -866,16 +873,28 @@ export function DecisionEvidenceItemView({ item }: { readonly item: EvidenceItem
         : kind === "conversation_ref"
           ? quoteChipText(item.quote)
           : "";
+  const originalId = kind === "conversation_ref" ? cleanText(item.messageId) : "";
   return (
     <div className={WELL_ROW}>
       <Chip>{KIND_CHIPS[kind] ?? kind}</Chip>
-      {mono && (
+      {mono && originalId && original ? (
+        <Button
+          type="button"
+          variant="link"
+          title="원래 메시지로 이동"
+          disabled={original.pending}
+          onClick={() => original.open(originalId)}
+          className="h-auto min-w-0 shrink justify-start p-0 text-left t-2xs font-normal break-words whitespace-normal underline"
+        >
+          {mono}
+        </Button>
+      ) : mono ? (
         <span
           className={kind === "conversation_ref" ? "min-w-0 break-words t-2xs text-fg2" : MONO_FG2}
         >
           {mono}
         </span>
-      )}
+      ) : null}
       {title && <span className="t-2xs text-fg2">{title}</span>}
       {kind === "link" &&
         (safeUrl ? (

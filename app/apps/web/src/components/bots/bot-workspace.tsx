@@ -149,6 +149,7 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { BotDecisionCards, type FindBotMessage } from "./bot-original-message";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
 import { useBotPauseConfirmation } from "./bot-pause-dialog";
 import { BotPinnedSkillsSection } from "./bot-pinned-skills-section";
@@ -398,6 +399,7 @@ export interface BotWorkspaceProps {
   readonly hasOlderMessages?: boolean;
   readonly loadingOlderMessages?: boolean;
   readonly onLoadOlderMessages?: () => void;
+  readonly onFindBotMessage?: FindBotMessage;
   readonly streamingChatMessage?: {
     readonly messageId: string;
     readonly content: string;
@@ -1121,6 +1123,7 @@ export function BotWorkspace({
   hasOlderMessages = false,
   loadingOlderMessages = false,
   onLoadOlderMessages,
+  onFindBotMessage,
   streamingChatMessage = null,
   roomWorkingItems,
   onStopRoom,
@@ -3061,6 +3064,14 @@ export function BotWorkspace({
     scrollBotChatToBottom();
   }, [botFeedVersion, scrollBotChatToBottom]);
 
+  const findOriginalMessage: FindBotMessage | undefined = onFindBotMessage
+    ? async (messageId, signal) => {
+        const result = await onFindBotMessage(messageId, signal);
+        if (result === "found" && !signal.aborted) botScrollStickRef.current = false;
+        return result;
+      }
+    : undefined;
+
   const submitDirectRun = useCallback(() => {
     if (
       !activeBot ||
@@ -4197,7 +4208,7 @@ export function BotWorkspace({
               )}
 
               {normalizedGenUiBlocks.length > 0 ? (
-                <div data-testid="bot-genui-mount" className="flex flex-col gap-2.5 pt-1">
+                <BotDecisionCards key={activeBot.botId} onFind={findOriginalMessage}>
                   {normalizedGenUiBlocks.map((block) => {
                     const resolvedBlockId = block.id ?? block.blockId;
                     const isChecklistBlock =
@@ -4263,7 +4274,7 @@ export function BotWorkspace({
                       />
                     );
                   })}
-                </div>
+                </BotDecisionCards>
               ) : null}
 
               {activeBotCards.length > 0 ? (

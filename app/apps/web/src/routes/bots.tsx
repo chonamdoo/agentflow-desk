@@ -34,6 +34,7 @@ import {
   upsertLocalBotMessages,
 } from "@/components/bots/bot-chat-state";
 import { BotCreateModal, type CreateBotFormValues } from "@/components/bots/bot-create-modal";
+import type { FindBotMessage } from "@/components/bots/bot-original-message";
 import { resolveLocalizedPackCopy } from "@/components/bots/bot-pack-copy";
 import { BotPackGallery } from "@/components/bots/bot-pack-gallery";
 import {
@@ -100,6 +101,7 @@ import {
 } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
+const FIND_MESSAGE_PAGES = 10;
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
 const MAX_RECENT_BOT_EVENTS = 64;
 
@@ -800,6 +802,47 @@ function ScopedBotsPage({
       commitTranscript(botId, applied.state);
     }
   }, [commitTranscript]);
+
+  const olderLoadsRef = useRef(new Map<string, Promise<void>>());
+  const loadOlderOnce = useCallback(async () => {
+    const botId = effectiveSelectedBotIdRef.current;
+    if (!botId) return;
+    const loads = olderLoadsRef.current;
+    const transcript = botTranscriptsRef.current[botId];
+    const running = transcript && isLoadingOlderBotMessages(transcript) && loads.get(botId);
+    if (running) return running;
+    const load = handleLoadOlderMessages();
+    loads.set(botId, load);
+    try {
+      await load;
+    } finally {
+      if (loads.get(botId) === load) loads.delete(botId);
+    }
+  }, [handleLoadOlderMessages]);
+
+  const handleFindBotMessage = useCallback<FindBotMessage>(
+    async (messageId, signal) => {
+      const botId = effectiveSelectedBotIdRef.current;
+      if (!botId) return "failed";
+      for (let page = 0; ; page += 1) {
+        const before = botTranscriptsRef.current[botId] ?? createEmptyBotTranscript(botId);
+        if (before.rows.some((row) => row.messageId === messageId)) return "found";
+        if (!hasOlderBotMessages(before)) return "missing";
+        if (page === FIND_MESSAGE_PAGES) return "unfinished";
+        await loadOlderOnce();
+        const after = botTranscriptsRef.current[botId];
+        if (
+          signal.aborted ||
+          !mountedRef.current ||
+          effectiveSelectedBotIdRef.current !== botId ||
+          after?.olderCursor === before.olderCursor
+        ) {
+          return "failed";
+        }
+      }
+    },
+    [loadOlderOnce],
+  );
 
   const triggerRefresh = useCallback(() => {
     void loadHydration();
@@ -2076,8 +2119,9 @@ function ScopedBotsPage({
                 : false
             }
             onLoadOlderMessages={() => {
-              void handleLoadOlderMessages();
+              void loadOlderOnce();
             }}
+            onFindBotMessage={handleFindBotMessage}
             streamingChatMessage={
               effectiveSelectedBotId
                 ? (streamingMessageByBotId[effectiveSelectedBotId] ?? null)
