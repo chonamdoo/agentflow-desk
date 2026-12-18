@@ -1,0 +1,350 @@
+{
+  "class": "a2ui_replay_hostile_corpus",
+  "limits": {
+    "messages": 256,
+    "components": 128,
+    "children": 256,
+    "dataEntries": 1024,
+    "dataDepth": 12,
+    "wireDepth": 18,
+    "graphDepth": 16,
+    "graphVisits": 2048,
+    "identifierBytes": 128,
+    "pointerBytes": 256,
+    "stringBytes": 8192,
+    "replayCost": 65536
+  },
+  "identities": [
+    { "name": "absent", "expect": "absent" },
+    { "name": "null", "raw": null, "expect": "null" },
+    { "name": "empty", "raw": "", "expect": "blank" },
+    { "name": "spaces", "raw": "   ", "expect": "blank" },
+    { "name": "number", "raw": 17, "expect": "malformed" },
+    { "name": "bool", "raw": true, "expect": "malformed" },
+    { "name": "array", "raw": ["bot-K"], "expect": "malformed" },
+    { "name": "object", "raw": { "id": "bot-K" }, "expect": "malformed" },
+    { "name": "ascii", "raw": "bot-K", "expect": "exact", "value": "bot-K" },
+    { "name": "case_is_preserved", "raw": "bot-k", "expect": "exact", "value": "bot-k" },
+    { "name": "ascii_padding", "raw": " bot-K ", "expect": "exact", "value": "bot-K" },
+    { "name": "every_allowed_mark", "raw": "a.b_c:d/e-0", "expect": "exact", "value": "a.b_c:d/e-0" },
+    { "name": "kelvin_sign", "raw": "bot-\u212a", "expect": "malformed" },
+    { "name": "fullwidth", "raw": "bot-\uff2b", "expect": "malformed" },
+    { "name": "cyrillic", "raw": "bot-\u041a", "expect": "malformed" },
+    { "name": "combining_mark", "raw": "bot-K\u0301", "expect": "malformed" },
+    { "name": "zero_width", "raw": "bot-K\u200b", "expect": "malformed" },
+    { "name": "bidi", "raw": "\u202ebot-K", "expect": "malformed" },
+    { "name": "nbsp_padding", "raw": "\u00a0bot-K", "expect": "malformed" },
+    { "name": "tab_padding", "raw": "\tbot-K", "expect": "malformed" },
+    { "name": "trailing_newline", "raw": "bot-K\n", "expect": "malformed" },
+    { "name": "nul", "raw": "bot-K\u0000", "expect": "malformed" },
+    { "name": "inner_space", "raw": "bot K", "expect": "malformed" },
+    { "name": "leading_mark", "raw": "-bot", "expect": "malformed" },
+    { "name": "longest", "raw": { "$text": 128 }, "expect": "exact", "value": { "$text": 128 } },
+    { "name": "too_long", "raw": { "$text": 129 }, "expect": "malformed" }
+  ],
+  "templates": {
+    "root": { "id": "root", "component": "Card", "child": "col" },
+    "column": { "id": "col", "component": "Column", "children": ["title", "topic", "send"] },
+    "title": { "id": "title", "component": "Text", "text": "회의 준비" },
+    "newTitle": { "id": "title", "component": "Text", "text": "회의 결과" },
+    "topic": { "id": "topic", "component": "TextField", "label": "안건", "value": { "@path": "/form/topic" } },
+    "send": { "id": "send", "component": "Button", "label": "보내기" },
+    "nodes": ["$root", "$column", "$title", "$topic", "$send"],
+    "model": { "form": { "topic": "전시 일정" } },
+    "bundled": { "version": "1.0", "createSurface": { "surfaceId": "bot-form", "components": "$nodes", "dataModel": "$model" } },
+    "empty": { "createSurface": { "surfaceId": "bot-form" } },
+    "components": { "updateComponents": { "surfaceId": "bot-form", "components": "$nodes" } },
+    "data": { "updateDataModel": { "surfaceId": "bot-form", "value": "$model" } },
+    "delete": { "deleteSurface": { "surfaceId": "bot-form" } },
+    "split": [
+      { "version": "0.9.1", "createSurface": { "surfaceId": "bot-form" } },
+      { "version": "0.9.1", "updateComponents": { "surfaceId": "bot-form", "components": "$nodes" } },
+      { "version": "0.9.1", "updateDataModel": { "surfaceId": "bot-form", "value": "$model" } }
+    ],
+    "card": { "outcome": "card", "blockId": "saved", "title": "회의 준비", "value": "전시 일정" }
+  },
+  "cases": [
+    { "name": "flat_root", "content": { "components": "$nodes", "dataModel": "$model" }, "expect": "$card" },
+    { "name": "flat_wrapper", "content": { "a2ui": { "surfaceId": "wire", "components": "$nodes", "dataModel": "$model" } }, "expect": "$card" },
+    { "name": "flat_nested_content", "content": { "content": { "components": "$nodes", "dataModel": "$model" } }, "expect": "$card" },
+    { "name": "flat_null_options_are_unspecified", "content": { "blockId": null, "kind": null, "messages": null, "surfaceId": null, "root": null, "components": "$nodes", "dataModel": "$model" }, "expect": "$card" },
+    { "name": "bundled", "content": { "messages": ["$bundled"] }, "expect": "$card" },
+    { "name": "bundled_as_single_wrapper_message", "content": { "a2ui": "$bundled" }, "expect": "$card" },
+    { "name": "bundled_array_wrapper", "content": { "a2ui": ["$bundled"] }, "expect": "$card" },
+    { "name": "bundled_content_array", "content": { "content": ["$bundled"] }, "expect": "$card" },
+    { "name": "bundled_nested_wrapper", "content": { "content": { "a2ui": { "messages": ["$bundled"] } } }, "expect": "$card" },
+    { "name": "split", "content": { "messages": "$split" }, "expect": "$card" },
+    {
+      "name": "split_legacy_names",
+      "content": {
+        "messages": [
+          { "beginRendering": { "surfaceId": "bot-form" } },
+          { "surfaceUpdate": { "surfaceId": "bot-form", "components": "$nodes" } },
+          { "dataModelUpdate": { "surfaceId": "bot-form", "contents": "$model" } }
+        ]
+      },
+      "expect": "$card"
+    },
+    {
+      "name": "submission_uses_block_id_not_surface_id",
+      "content": { "blockId": "gen_1", "messages": ["$bundled"] },
+      "expect": { "outcome": "card", "blockId": "gen_1", "title": "회의 준비", "value": "전시 일정" }
+    },
+    {
+      "name": "history_wins_over_stale_outer_fields",
+      "content": {
+        "kind": "form", "title": "이전 제목", "submitLabel": "이전 버튼", "fields": [{ "id": "old", "label": "이전", "value": "이전" }],
+        "messages": [
+          "$bundled",
+          { "updateComponents": { "surfaceId": "bot-form", "components": ["$newTitle"] } },
+          { "updateDataModel": { "surfaceId": "bot-form", "path": "/form/topic", "value": "수정한 안건" } }
+        ]
+      },
+      "expect": { "outcome": "card", "blockId": "saved", "title": "회의 결과", "value": "수정한 안건" }
+    },
+    { "name": "block_id_kelvin", "content": { "blockId": "bot-\u212a", "messages": ["$bundled"] }, "expect": { "outcome": "rejected" } },
+    { "name": "block_id_blank", "content": { "blockId": " ", "messages": ["$bundled"] }, "expect": { "outcome": "rejected" } },
+    { "name": "block_id_object", "content": { "blockId": {}, "messages": ["$bundled"] }, "expect": { "outcome": "rejected" } },
+    { "name": "flat_surface_id_blank", "content": { "surfaceId": " ", "components": "$nodes", "dataModel": "$model" }, "expect": { "outcome": "rejected" } },
+    { "name": "flat_surface_id_number", "content": { "surfaceId": 3, "components": "$nodes", "dataModel": "$model" }, "expect": { "outcome": "rejected" } },
+    {
+      "name": "surface_kelvin_is_not_ascii_k",
+      "content": {
+        "messages": [
+          { "createSurface": { "surfaceId": "bot-K", "components": "$nodes", "dataModel": "$model" } },
+          { "updateDataModel": { "surfaceId": "bot-\u212a", "path": "/form/topic", "value": "위조" } }
+        ]
+      },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "surface_case_is_not_folded",
+      "content": {
+        "messages": [
+          { "createSurface": { "surfaceId": "bot-K", "components": "$nodes", "dataModel": "$model" } },
+          { "deleteSurface": { "surfaceId": "bot-k" } }
+        ]
+      },
+      "expect": { "outcome": "rejected" }
+    },
+    { "name": "message_surface_id_absent", "content": { "messages": [{ "createSurface": { "components": "$nodes" } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "message_surface_id_null", "content": { "messages": [{ "createSurface": { "surfaceId": null, "components": "$nodes" } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "message_surface_id_blank", "content": { "messages": [{ "createSurface": { "surfaceId": "", "components": "$nodes" } }] }, "expect": { "outcome": "rejected" } },
+    {
+      "name": "component_kelvin_child_does_not_resolve",
+      "content": {
+        "components": [
+          { "id": "root", "component": "Card", "child": "col" },
+          { "id": "col", "component": "Column", "children": ["title", "\u212a"] },
+          "$title",
+          { "id": "K", "component": "TextField", "label": "안건", "value": "값" }
+        ]
+      },
+      "expect": { "outcome": "rejected" }
+    },
+    { "name": "component_kelvin_id", "content": { "components": ["$root", "$column", "$title", "$topic", "$send", { "id": "\u212a", "component": "Divider" }], "dataModel": "$model" }, "expect": { "outcome": "rejected" } },
+    { "name": "component_id_null", "content": { "components": ["$root", "$column", "$title", "$topic", "$send", { "id": null, "component": "Divider" }] }, "expect": { "outcome": "rejected" } },
+    { "name": "component_entry_null", "content": { "messages": ["$bundled", { "version": "0.9.1", "updateComponents": { "surfaceId": "bot-form", "components": [null] } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "component_duplicate_in_batch", "content": { "messages": ["$bundled", { "version": "0.9.1", "updateComponents": { "surfaceId": "bot-form", "components": ["$title", "$newTitle"] } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "component_duplicate_by_padding", "content": { "messages": ["$bundled", { "updateComponents": { "surfaceId": "bot-form", "components": ["$title", { "id": " title ", "component": "Text" }] } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "component_array_null", "content": { "messages": ["$bundled", { "updateComponents": { "surfaceId": "bot-form", "components": null } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "child_missing", "content": { "components": ["$root", { "id": "col", "component": "Column", "children": ["title", "topic", "send", "gone"] }, "$title", "$topic", "$send"] }, "expect": { "outcome": "rejected" } },
+    { "name": "child_null_entry", "content": { "components": ["$root", { "id": "col", "component": "Column", "children": ["title", null, "topic"] }, "$title", "$topic"] }, "expect": { "outcome": "rejected" } },
+    { "name": "child_blank", "content": { "components": [{ "id": "root", "component": "Card", "child": " " }] }, "expect": { "outcome": "rejected" } },
+    { "name": "child_repeated", "content": { "components": ["$root", { "id": "col", "component": "Column", "children": ["title", "topic", "topic"] }, "$title", "$topic"] }, "expect": { "outcome": "rejected" } },
+    { "name": "child_and_children_compete", "content": { "components": ["$root", { "id": "col", "component": "Column", "child": "title", "children": ["topic"] }, "$title", "$topic"] }, "expect": { "outcome": "rejected" } },
+    { "name": "props_compete_with_node", "content": { "components": ["$root", "$column", { "id": "title", "component": "Text", "text": "밖", "props": { "text": "안" } }, "$topic", "$send"] }, "expect": { "outcome": "rejected" } },
+    { "name": "props_replace_identity", "content": { "components": ["$root", "$column", { "id": "title", "component": "Text", "props": { "id": "send" } }, "$topic", "$send"] }, "expect": { "outcome": "rejected" } },
+    {
+      "name": "wrapped_component_and_explicit_list",
+      "content": {
+        "components": [
+          "$root",
+          { "id": " col ", "component": { "Column": { "children": { "explicitList": ["title", "topic", "send"] } } } },
+          { "id": "title", "component": "Text", "child": null, "props": { "text": "회의 준비" } },
+          "$topic", "$send"
+        ],
+        "dataModel": "$model"
+      },
+      "expect": "$card"
+    },
+    { "name": "cycle", "content": { "components": ["$root", "$column", "$title", "$topic", { "id": "send", "component": "Button", "child": "root" }] }, "expect": { "outcome": "rejected" } },
+    { "name": "root_missing", "content": { "root": "other", "components": "$nodes" }, "expect": { "outcome": "rejected" } },
+    { "name": "root_names_conflict", "content": { "root": "root", "rootId": "col", "components": "$nodes" }, "expect": { "outcome": "rejected" } },
+    { "name": "root_names_agree", "content": { "root": "root", "rootId": " root ", "components": "$nodes", "dataModel": "$model" }, "expect": "$card" },
+    { "name": "root_malformed", "content": { "root": false, "components": "$nodes" }, "expect": { "outcome": "rejected" } },
+    { "name": "deleted", "content": { "kind": "form", "components": "$nodes", "messages": ["$bundled", "$delete"] }, "expect": { "outcome": "rejected" } },
+    { "name": "deleted_then_updated", "content": { "messages": ["$bundled", "$delete", "$components", "$data"] }, "expect": { "outcome": "rejected" } },
+    { "name": "deleted_then_recreated", "content": { "messages": ["$bundled", "$delete", "$components", "$bundled"] }, "expect": "$card" },
+    { "name": "recreated_drops_old_nodes", "content": { "messages": ["$bundled", "$empty"] }, "expect": { "outcome": "rejected" } },
+    {
+      "name": "recreated_drops_old_values",
+      "content": { "messages": ["$bundled", "$empty", "$components"] },
+      "expect": { "outcome": "card", "blockId": "saved", "title": "회의 준비", "value": "" }
+    },
+    { "name": "update_before_create", "content": { "messages": ["$components", "$bundled"] }, "expect": { "outcome": "rejected" } },
+    { "name": "empty_history", "content": { "components": "$nodes", "messages": [] }, "expect": { "outcome": "rejected" } },
+    { "name": "history_wrong_type", "content": { "components": "$nodes", "messages": {} }, "expect": { "outcome": "rejected" } },
+    { "name": "message_null", "content": { "messages": ["$bundled", null] }, "expect": { "outcome": "rejected" } },
+    { "name": "message_unknown_then_recreated", "content": { "messages": ["$bundled", { "runCode": { "surfaceId": "bot-form" } }, "$bundled"] }, "expect": { "outcome": "rejected" } },
+    { "name": "message_two_operations", "content": { "messages": [{ "createSurface": { "surfaceId": "bot-form", "components": "$nodes" }, "deleteSurface": { "surfaceId": "bot-form" } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "version_unknown", "content": { "messages": [{ "version": "2.0", "createSurface": { "surfaceId": "bot-form", "components": "$nodes" } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "version_null", "content": { "messages": [{ "version": null, "createSurface": { "surfaceId": "bot-form", "components": "$nodes" } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "two_histories", "content": { "messages": ["$bundled"], "a2ui": ["$delete"] }, "expect": { "outcome": "rejected" } },
+    { "name": "two_flat_sources", "content": { "components": "$nodes", "a2ui": { "components": "$nodes" } }, "expect": { "outcome": "rejected" } },
+    { "name": "wrapper_without_surface", "content": { "kind": "form", "a2ui": {} }, "expect": { "outcome": "rejected" } },
+    { "name": "wrapper_wrong_type", "content": { "kind": "form", "a2ui": 42 }, "expect": { "outcome": "rejected" } },
+    { "name": "kind_agrees", "content": { "kind": " FORM ", "messages": ["$bundled"] }, "expect": "$card" },
+    { "name": "kind_disagrees_with_card", "content": { "kind": "table", "messages": ["$bundled"] }, "expect": { "outcome": "rejected" } },
+    { "name": "kind_declarations_conflict", "content": { "kind": "form", "a2ui": { "componentType": "table", "messages": ["$bundled"] } }, "expect": { "outcome": "rejected" } },
+    { "name": "kind_wrong_type", "content": { "kindHint": [], "messages": ["$bundled"] }, "expect": { "outcome": "rejected" } },
+    { "name": "kind_conflict_inside_creation", "content": { "kind": "form", "messages": [{ "createSurface": { "surfaceId": "bot-form", "kind": "table", "components": "$nodes" } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "data_model_wrong_type", "content": { "components": "$nodes", "dataModel": [] }, "expect": { "outcome": "rejected" } },
+    { "name": "data_value_and_contents_compete", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "value": {}, "contents": {} } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "data_value_missing", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/form/topic" } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "data_root_not_object", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "value": [] } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "path_wrong_type", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": 7, "value": {} } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "path_without_slash", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "form", "value": {} } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "path_bad_escape", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/form/~2", "value": 1 } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "path_empty_segment", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/form//x", "value": 1 } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "path_prototype", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/__proto__/x", "value": 1 } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "path_through_scalar", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/form/topic/x", "value": 1 } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "path_sibling_is_kept", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/form/other", "value": "다른 값" } }] }, "expect": "$card" },
+    {
+      "name": "path_array_element",
+      "content": {
+        "messages": [
+          "$bundled",
+          { "updateComponents": { "surfaceId": "bot-form", "components": [{ "id": "topic", "component": "TextField", "label": "안건", "value": { "@path": "/a~1b/1" } }] } },
+          { "updateDataModel": { "surfaceId": "bot-form", "path": "/a~1b", "value": ["가", "나"] } },
+          { "updateDataModel": { "surfaceId": "bot-form", "path": "/a~1b/1", "value": "다" } }
+        ]
+      },
+      "expect": { "outcome": "card", "blockId": "saved", "title": "회의 준비", "value": "다" }
+    },
+    {
+      "name": "path_array_out_of_bounds",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/list", "value": ["가"] } }, { "updateDataModel": { "surfaceId": "bot-form", "path": "/list/1", "value": "나" } }] },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "path_array_index_not_canonical",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/list", "value": ["가"] } }, { "updateDataModel": { "surfaceId": "bot-form", "path": "/list/00", "value": "나" } }] },
+      "expect": { "outcome": "rejected" }
+    },
+    { "name": "data_key_kelvin", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "value": { "\u212a": 1 } } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "data_key_decomposed", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "value": { "e\u0301": 1 } } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "data_key_bidi", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "value": { "a\u202e": 1 } } }] }, "expect": { "outcome": "rejected" } },
+    { "name": "data_key_composed_korean", "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "value": { "안건": 1 } } }] }, "expect": "$card" },
+    {
+      "name": "limit_messages_at",
+      "content": { "messages": { "$concat": [["$bundled"], { "$repeat": { "count": 255, "item": { "updateDataModel": { "surfaceId": "bot-form", "path": "/n", "value": 1 } } } }] } },
+      "expect": "$card"
+    },
+    {
+      "name": "limit_messages_over",
+      "content": { "messages": { "$concat": [["$bundled"], { "$repeat": { "count": 256, "item": { "updateDataModel": { "surfaceId": "bot-form", "path": "/n", "value": 1 } } } }] } },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "limit_components_at",
+      "content": { "messages": ["$bundled", { "updateComponents": { "surfaceId": "bot-form", "components": { "$repeat": { "count": 123, "item": { "id": "x#", "component": "Divider" } } } } }] },
+      "expect": "$card"
+    },
+    {
+      "name": "limit_components_over_across_messages",
+      "content": { "messages": ["$bundled", { "updateComponents": { "surfaceId": "bot-form", "components": { "$repeat": { "count": 124, "item": { "id": "x#", "component": "Divider" } } } } }] },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "limit_data_entries_at",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/list", "value": { "$repeat": { "count": 1020, "item": 1 } } } }] },
+      "expect": "$card"
+    },
+    {
+      "name": "limit_data_entries_over",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/list", "value": { "$repeat": { "count": 1021, "item": 1 } } } }] },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "limit_data_entries_over_by_replacing_the_same_value",
+      "content": { "messages": { "$concat": [["$bundled"], { "$repeat": { "count": 3, "item": { "updateDataModel": { "surfaceId": "bot-form", "path": "/list", "value": { "$repeat": { "count": 400, "item": 1 } } } } } }] } },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "limit_data_depth_at",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/deep", "value": { "$nest": 11 } } }] },
+      "expect": "$card"
+    },
+    {
+      "name": "limit_data_depth_over",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/deep", "value": { "$nest": 12 } } }] },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "limit_wire_depth_far_over",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/deep", "value": { "$nest": 200 } } }] },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "limit_pointer_at",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": { "$join": ["/", { "$text": 255 }] }, "value": 1 } }] },
+      "expect": "$card"
+    },
+    {
+      "name": "limit_pointer_over",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": { "$join": ["/", { "$text": 256 }] }, "value": 1 } }] },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "limit_string_at",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/text", "value": { "$text": 8192 } } }] },
+      "expect": "$card"
+    },
+    {
+      "name": "limit_string_over",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/text", "value": { "$text": 8193 } } }] },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "limit_replay_cost_under",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/text", "value": { "$repeat": { "count": 7, "item": { "$text": 8192 } } } } }] },
+      "expect": "$card"
+    },
+    {
+      "name": "limit_replay_cost_over",
+      "content": { "messages": ["$bundled", { "updateDataModel": { "surfaceId": "bot-form", "path": "/text", "value": { "$repeat": { "count": 8, "item": { "$text": 8192 } } } } }] },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "limit_graph_depth_at",
+      "content": {
+        "components": { "$concat": [["$root", "$column", "$title", "$topic", { "id": "send", "component": "Button", "label": "보내기", "child": "c0" }, { "id": "c13", "component": "Text" }], { "$repeat": { "count": 13, "item": { "id": "c#", "component": "Column", "child": "c#+" } } }] },
+        "dataModel": "$model"
+      },
+      "expect": "$card"
+    },
+    {
+      "name": "limit_graph_depth_over",
+      "content": {
+        "components": { "$concat": [["$root", "$column", "$title", "$topic", { "id": "send", "component": "Button", "label": "보내기", "child": "c0" }, { "id": "c14", "component": "Text" }], { "$repeat": { "count": 14, "item": { "id": "c#", "component": "Column", "child": "c#+" } } }] },
+        "dataModel": "$model"
+      },
+      "expect": { "outcome": "rejected" }
+    },
+    {
+      "name": "limit_graph_visits_over_by_shared_children",
+      "content": {
+        "components": {
+          "$concat": [
+            ["$root", "$column", "$title", "$topic", { "id": "send", "component": "Button", "label": "보내기", "children": ["a0", "b0"] }, { "id": "a11", "component": "Text" }, { "id": "b11", "component": "Text" }],
+            { "$repeat": { "count": 11, "item": { "id": "a#", "component": "Row", "children": ["a#+", "b#+"] } } },
+            { "$repeat": { "count": 11, "item": { "id": "b#", "component": "Row", "children": ["a#+", "b#+"] } } }
+          ]
+        },
+        "dataModel": "$model"
+      },
+      "expect": { "outcome": "rejected" }
+    }
+  ]
+}
