@@ -793,13 +793,17 @@ class GenUiRawFrameTest {
         val nestedBalancedOwned = listOf(
             snapshot("""{"options":[{"id":"a",}],"botId":"bot-a"}""", timestamp = 2),
             snapshot("""{"options":[,],"botId":"bot-a"}""", timestamp = 2),
+            snapshot("""{"options":[1:2],"botId":"bot-a"}""", timestamp = 2),
+            snapshot("""{"meta":{"a":1,,"b":2},"botId":"bot-a"}""", timestamp = 2),
             snapshot("""{"title":,"botId":"bot-a"}""", timestamp = 2),
             snapshot("""{"a":\x,"botId":"bot-a"}""", timestamp = 2),
+            """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","meta":1 "x" 2,"content":{"botId":"bot-a"},"timestamp":2}""",
         )
         for (frame in nestedBalancedOwned) {
             assertClosed("gen_1", reduce(fromA, frame))
             assertEquals(frame, owned.activities, reduce(fromA, frame.replace("bot-a", "bot-b")).activities)
         }
+        assertClosed(null, reduce(snapshot("""{"options":[1:2]}""", timestamp = 2)))
 
         val mixedSnapshot = """{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"botId":"bot-a","botId":null},"timestamp":1}"""
         val marker = reduce(mixedSnapshot)

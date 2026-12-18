@@ -973,5 +973,28 @@
       "unchanged",
       "closed"
     ]
+  },
+  {
+    "name": "nested_colon_in_array_double_comma_and_non_routing_stray_string",
+    "frames": [
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"options\":[1:2]},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"options\":[1:2],\"botId\":\"bot-a\"},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"options\":[1:2],\"botId\":\"bot-b\"},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"content\":{\"meta\":{\"a\":1,,\"b\":2},\"botId\":\"bot-a\"},\"timestamp\":2}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"messageId\":\"genui:saved\",\"botId\":\"bot-a\",\"activityType\":\"genui\",\"content\":{\"blockId\":\"gen_1\",\"kind\":\"choice_list\",\"title\":\"Pick\",\"options\":[{\"id\":\"a\",\"title\":\"A\"}]},\"timestamp\":1}",
+      "{\"type\":\"ACTIVITY_SNAPSHOT\",\"activityType\":\"genui\",\"messageId\":\"genui:saved\",\"meta\":1 \"x\" 2,\"content\":{\"botId\":\"bot-a\"},\"timestamp\":2}"
+    ],
+    "expected": [
+      "rejected",
+      "open",
+      "closed",
+      "open",
+      "unchanged",
+      "closed",
+      "open",
+      "closed"
+    ]
   }
 ]

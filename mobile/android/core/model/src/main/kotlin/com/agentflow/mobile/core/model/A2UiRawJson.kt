@@ -534,6 +534,11 @@ object A2UiRawJson {
                         }
                         continue
                     }
+                    if (depth >= 2 && slot == slotNext && char == ',') {
+                        pos += 1
+                        lastStringEnd = -1
+                        continue
+                    }
                     if (char == '}') {
                         if (depth == 1) isComplete = false
                         pos += 1
@@ -697,7 +702,7 @@ object A2UiRawJson {
                     tailStart = lastQuotePos
                     break
                 }
-                if (char in "{}[]" || (isArray && char == ':')) {
+                if (char in "{}[]") {
                     isComplete = false
                     flushOpen()
                     tailStart = pos
@@ -716,7 +721,7 @@ object A2UiRawJson {
                             stack[depth - 1] = slotNext.toByte()
                             continue
                         }
-                        if (depth == 1 && afterChar !in ",}]") {
+                        if (depth == 1 && afterChar !in ",}]" && decodeKeyToken(probeStart, probe.pos) in strayKeys) {
                             tailStart = probeStart
                             break
                         }

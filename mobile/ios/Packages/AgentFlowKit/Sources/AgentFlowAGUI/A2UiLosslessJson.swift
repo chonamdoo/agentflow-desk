@@ -711,6 +711,11 @@ struct A2UiLosslessJson {
                     }
                     continue
                 }
+                if depth >= 2 && slot == Self.slotNext && byte == 0x2C {
+                    index += 1
+                    lastStringClose = nil
+                    continue
+                }
                 if byte == 0x7D {
                     if depth == 1 { isComplete = false }
                     index += 1
@@ -868,7 +873,7 @@ struct A2UiLosslessJson {
                 tailStart = close.quotePos
                 break
             }
-            if byte == 0x7D || byte == 0x5D || byte == 0x7B || byte == 0x5B || (isArray && byte == 0x3A) {
+            if byte == 0x7D || byte == 0x5D || byte == 0x7B || byte == 0x5B {
                 isComplete = false
                 flushOpen()
                 tailStart = index
@@ -887,7 +892,9 @@ struct A2UiLosslessJson {
                         stack[depth - 1] = Self.slotNext
                         continue
                     }
-                    if depth == 1 && afterByte != 0x2C && afterByte != 0x7D && afterByte != 0x5D {
+                    if depth == 1 && afterByte != 0x2C && afterByte != 0x7D && afterByte != 0x5D,
+                       let candidate = decodeStringToken(at: probeStart..<probe.index),
+                       routingKeys.contains(candidate) {
                         tailStart = probeStart
                         break
                     }

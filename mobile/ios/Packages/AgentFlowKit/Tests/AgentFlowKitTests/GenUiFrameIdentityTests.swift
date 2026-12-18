@@ -301,18 +301,27 @@ final class GenUiFrameIdentityTests: XCTestCase {
         let nestedBalancedOwned = [
             #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"options":[{"id":"a",}],"botId":"bot-a"},"timestamp":2}"#,
             #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"options":[,],"botId":"bot-a"},"timestamp":2}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"options":[1:2],"botId":"bot-a"},"timestamp":2}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"meta":{"a":1,,"b":2},"botId":"bot-a"},"timestamp":2}"#,
             #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"title":,"botId":"bot-a"},"timestamp":2}"#,
-            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"a":\x,"botId":"bot-a"},"timestamp":2}"#
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"a":\x,"botId":"bot-a"},"timestamp":2}"#,
+            #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","meta":1 "x" 2,"content":{"botId":"bot-a"},"timestamp":2}"#
         ]
         for raw in nestedBalancedOwned {
             try assertClosed(play(raw, from: owned), raw)
             try assertIgnored(raw.replacingOccurrences(of: "bot-a", with: "bot-b"), by: owned)
         }
-        let storedSource = #"[{"blockId":"target","fenceIndex":0,"block":{"kind":"choice_list","options":[{"id":"a",}],"botId":"bot-a"}}]"#
-        let stored = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: storedSource, agentName: "봇")
-        XCTAssertEqual(stored.count, 1)
-        XCTAssertEqual(stored.first?.block.id, "target")
-        XCTAssertTrue(stored.first?.block.rawKind.hasPrefix("a2ui_rejected:") == true)
+        let colonArrayEmpty = #"{"type":"ACTIVITY_SNAPSHOT","activityType":"genui","messageId":"genui:saved","content":{"options":[1:2]},"timestamp":2}"#
+        try assertClosed(play(colonArrayEmpty), colonArrayEmpty)
+        for storedSource in [
+            #"[{"blockId":"target","fenceIndex":0,"block":{"kind":"choice_list","options":[{"id":"a",}],"botId":"bot-a"}}]"#,
+            #"[{"blockId":"target","fenceIndex":0,"block":{"options":[1:2,{"blockId":"x"}]}}]"#
+        ] {
+            let stored = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: storedSource, agentName: "봇")
+            XCTAssertEqual(stored.count, 1, storedSource)
+            XCTAssertEqual(stored.first?.block.id, "target", storedSource)
+            XCTAssertTrue(stored.first?.block.rawKind.hasPrefix("a2ui_rejected:") == true, storedSource)
+        }
     }
 
     func testStoredBlocksReadIdentityKeysByStructure() throws {
