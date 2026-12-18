@@ -7687,8 +7687,9 @@ impl DeskApp {
                     }
                     ConnectionState::Disconnected => {
                         self.ensured_orchestrator = false;
-                        self.surface_state
-                            .on_transport_closed("realtime disconnected");
+                        self.surface_state.on_transport_closed(
+                            crate::banners::format_disconnect_reason_ko("realtime disconnected"),
+                        );
                         self.home_project_request_state.dismiss();
                         self.pending_target_suggestion = None;
                         self.factory_stop
@@ -7975,7 +7976,7 @@ impl DeskApp {
             }
             BackendMsg::StateError(err) => {
                 self.task_pane.update(cx, |pane, cx| {
-                    pane.error_message = Some(err);
+                    pane.error_message = Some(crate::banners::format_connection_error_ko(&err));
                     cx.notify();
                 });
             }
@@ -13354,7 +13355,10 @@ impl DeskApp {
         }
         .to_string();
         let resync_count = state.resync_count;
-        let last_error = state.last_error.clone();
+        let last_error = state
+            .last_error
+            .as_deref()
+            .map(crate::banners::format_disconnect_reason_ko);
         let ws_open = matches!(state.connection, ConnectionState::Open);
         self.thread_pane
             .update(cx, |pane, _| pane.set_subagents_connected(ws_open));
@@ -14974,7 +14978,9 @@ impl DeskApp {
             return;
         }
         let Some(base_url) = self.backend.current_base_url() else {
-            self.server_error = Some("Not connected to Desk server".to_string());
+            self.server_error = Some(crate::banners::format_connection_error_ko(
+                "Not connected to Desk server",
+            ));
             cx.notify();
             return;
         };
@@ -14997,14 +15003,7 @@ impl DeskApp {
 
     fn is_auth_locked_reason(raw: &str) -> bool {
         let lower = raw.to_ascii_lowercase();
-        let has_401_status = lower.match_indices("401").any(|(idx, _)| {
-            let prev = lower[..idx].chars().next_back();
-            let next = lower[idx + 3..].chars().next();
-            let prev_ok = prev.is_none_or(|c| !c.is_ascii_digit() && c != ':' && c != '.');
-            let next_ok = next.is_none_or(|c| !c.is_ascii_digit() && c != '.');
-            prev_ok && next_ok
-        });
-        has_401_status
+        crate::banners::has_http_status_token(&lower, "401")
             || lower.contains("unauthorized")
             || lower.contains("revoked")
             || lower.contains("sign_in_required")
@@ -15944,7 +15943,10 @@ impl DeskApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_color(danger_fg)
-                            .child(format!("Desk 서버 연결 오류: {err}")),
+                            .child(format!(
+                                "Desk 서버 연결 오류: {}",
+                                crate::banners::format_connection_error_ko(err)
+                            )),
                     ),
             )
             .child(
