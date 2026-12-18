@@ -22,9 +22,12 @@ const CHANGED: &str = "프로젝트나 파일이 바뀌었습니다. 파일을 �
 const INTERRUPTED: &str = "분석이 중단됐습니다. 다시 시도하세요.";
 const UNCONFIRMED: &str = "현재 미리보기의 진단을 확인할 수 없습니다. 다시 시도하세요.";
 const UNREACHABLE: &str = "이 위치로 이동할 수 없습니다.";
+const MISMATCH: &str =
+    "미리보기가 서버가 분석한 내용과 달라 이동할 수 없습니다. 그 파일을 열어 다시 분석하세요.";
 const NO_SERVER: &str = "언어 서버가 없습니다. 설치 없이 편집을 계속할 수 있습니다.";
 
 type Lines = BTreeMap<usize, String>;
+type Synced = HashMap<(String, String), Option<(u32, Vec<u8>)>>;
 type Outcome = Result<Report, &'static str>;
 
 fn fingerprint(text: &str) -> Vec<u8> {
@@ -83,6 +86,13 @@ impl Drafts {
             .or_else(|| file.content.lines().nth(ix))
     }
 
+    fn text(&self, file: &SessionFileContentResponse) -> Option<String> {
+        match self.pending(file) {
+            None => Some(file.content.clone()),
+            Some(lines) => compose(&file.content, lines).ok(),
+        }
+    }
+
     fn set(&mut self, file: &SessionFileContentResponse, ix: usize, text: &str) {
         let base = fingerprint(&file.content);
         let draft = self.0.entry(file.path.clone()).or_default();
@@ -128,6 +138,7 @@ impl Confirmed {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
     session: String,
+    root: String,
     path: String,
     preview: Vec<u8>,
     line: u32,
@@ -142,6 +153,7 @@ struct Row {
     byte: usize,
     column: usize,
     message: String,
+    text: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -162,11 +174,40 @@ fn result_paths(reply: &ReadResult, project_files: &HashSet<String>) -> HashSet<
         .collect()
 }
 
+fn agreed_text(
+    synced: &Synced,
+    root: &str,
+    pid: u32,
+    file: &SessionFileContentResponse,
+    drafts: &Drafts,
+) -> Option<Vec<u8>> {
+    let local = fingerprint(&drafts.text(file)?);
+    let server = match synced.get(&(root.to_owned(), file.path.clone())) {
+        Some(None) => return None,
+        Some(Some((last, text))) if *last == pid => text.clone(),
+        _ => fingerprint(&file.content),
+    };
+    (server == local).then_some(local)
+}
+
 fn locate(
     reply: &ReadResult,
     sources: &HashMap<String, SessionFileContentResponse>,
     drafts: &Drafts,
+    sent: &Target,
+    synced: &Synced,
 ) -> (usize, Vec<Row>) {
+    let texts: HashMap<&str, Option<Vec<u8>>> = sources
+        .iter()
+        .map(|(path, file)| {
+            let text = if *path == sent.path {
+                Some(sent.preview.clone())
+            } else {
+                agreed_text(synced, &sent.root, reply.pid, file, drafts)
+            };
+            (path.as_str(), text)
+        })
+        .collect();
     let mut total = 0;
     let mut rows = Vec::new();
     let entries = reply
@@ -177,13 +218,18 @@ fn locate(
     for (location, message) in entries {
         let line = location.range.start_line as usize;
         let byte = location.range.start_character as usize;
-        let Some(column) = sources
+        let Some(file) = sources
             .get(&location.path)
             .filter(|_| location.range.encoding == "utf-8")
-            .and_then(|file| drafts.line(file, line))
-            .and_then(|text| text.get(..byte))
-            .map(|prefix| prefix.chars().count() + 1)
         else {
+            continue;
+        };
+        let text = texts.get(location.path.as_str()).cloned().flatten();
+        let column = if text.is_none() {
+            0
+        } else if let Some(prefix) = drafts.line(file, line).and_then(|text| text.get(..byte)) {
+            prefix.chars().count() + 1
+        } else {
             continue;
         };
         total += 1;
@@ -194,6 +240,7 @@ fn locate(
                 byte,
                 column,
                 message: message.to_owned(),
+                text,
             });
         }
     }
@@ -208,6 +255,7 @@ pub(super) struct Analysis {
     task: Option<tokio::task::AbortHandle>,
     cycle: Option<u64>,
     confirmed: HashMap<String, Confirmed>,
+    synced: Synced,
     drafts: Drafts,
     line: usize,
     pub(super) draft: Option<ComposerBuffer>,
@@ -255,7 +303,17 @@ impl Analysis {
         current: Option<&Target>,
         outcome: Option<Outcome>,
     ) {
-        if !self.finish(serial) || current != Some(sent) {
+        if !self.finish(serial) {
+            return;
+        }
+        let key = (sent.root.clone(), sent.path.clone());
+        if let Some(Ok(report)) = &outcome
+            && report.reply.supported
+        {
+            self.synced
+                .insert(key.clone(), Some((report.reply.pid, sent.preview.clone())));
+        }
+        if current != Some(sent) {
             return;
         }
         let mut outcome = outcome.unwrap_or(Err(INTERRUPTED));
@@ -265,6 +323,7 @@ impl Analysis {
                 && !self.confirm(sent, &report.reply)
         });
         if unconfirmed {
+            self.synced.insert(key, None);
             outcome = Err(UNCONFIRMED);
         }
         self.outcome = Some(outcome);
@@ -324,6 +383,15 @@ impl Analysis {
         }
         compose(&file.content, &lines)
     }
+
+    fn discardable(&self, file: &SessionFileContentResponse) -> bool {
+        let original = file.content.lines().nth(self.line).unwrap_or_default();
+        self.drafts.pending(file).is_some()
+            || self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| draft.text() != original)
+    }
 }
 
 fn failure(error: DeskError) -> &'static str {
@@ -367,12 +435,12 @@ fn missing_server(error: &DeskError) -> bool {
 
 struct AnalysisRequest {
     project: String,
-    root: String,
     file: SessionFileContentResponse,
     preview: String,
     target: Target,
     cycle: u64,
     drafts: Drafts,
+    synced: Synced,
 }
 
 impl AnalysisRequest {
@@ -417,7 +485,7 @@ impl AnalysisRequest {
             .filter(|entry| entry.kind == "file")
             .map(|entry| entry.path)
             .collect();
-        if list.root != self.root || !paths.contains(&self.target.path) {
+        if list.root != self.target.root || !paths.contains(&self.target.path) {
             return Err(CHANGED);
         }
         Ok(paths)
@@ -448,7 +516,7 @@ impl AnalysisRequest {
         self.check_file(client).await?;
         let result = client
             .query_lsp(ReadQuery {
-                worktree_root: &self.root,
+                worktree_root: &self.target.root,
                 operation: self.target.operation,
                 path: &self.target.path,
                 line: self.target.line,
@@ -469,7 +537,7 @@ impl AnalysisRequest {
         };
         let sources = self.sources(client, result_paths(&reply, &paths)).await;
         self.check_file(client).await?;
-        let (total, rows) = locate(&reply, &sources, &self.drafts);
+        let (total, rows) = locate(&reply, &sources, &self.drafts, &self.target, &self.synced);
         Ok(Report { reply, total, rows })
     }
 }
@@ -560,6 +628,24 @@ impl DiffPane {
             })
     }
 
+    pub(super) fn select_analysis_row(&mut self, line: usize) {
+        let live = self
+            .analysis
+            .draft
+            .as_ref()
+            .filter(|_| self.analysis.line == line)
+            .map(|draft| draft.text());
+        let Some(text) = live.or_else(|| {
+            self.loaded_file
+                .as_ref()
+                .and_then(|file| self.analysis.drafts.line(file, line))
+        }) else {
+            return;
+        };
+        let byte = text.len() - text.trim_start().len();
+        self.select_analysis_line(line, byte);
+    }
+
     pub(super) fn select_analysis_line(&mut self, line: usize, byte: usize) {
         self.sync_analysis_connection();
         if !self.analysis_enabled() {
@@ -622,9 +708,9 @@ impl DiffPane {
         let preview = self.analysis.preview(file)?;
         Ok(AnalysisRequest {
             project: project.clone(),
-            root: list.root.clone(),
             target: Target {
                 session: session.clone(),
+                root: list.root.clone(),
                 path: file.path.clone(),
                 preview: fingerprint(&preview),
                 line,
@@ -635,6 +721,7 @@ impl DiffPane {
             preview,
             cycle: client.gate().connection_cycle(),
             drafts: self.analysis.drafts.clone(),
+            synced: self.analysis.synced.clone(),
         })
     }
 
@@ -658,6 +745,9 @@ impl DiffPane {
         };
         let serial = self.analysis.begin();
         let sent = request.target.clone();
+        self.analysis
+            .synced
+            .insert((sent.root.clone(), sent.path.clone()), None);
         let task = runtime.spawn(async move { request.execute(&client).await });
         self.analysis.task = Some(task.abort_handle());
         cx.spawn(async move |this, cx| {
@@ -676,12 +766,23 @@ impl DiffPane {
         .detach();
     }
 
-    fn follow_location(&mut self, path: String, line: usize, byte: usize, cx: &mut Context<Self>) {
+    fn follow_location(
+        &mut self,
+        path: String,
+        line: usize,
+        byte: usize,
+        expected: Option<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_analysis_connection();
         cx.notify();
         if !self.analysis_enabled() || !self.commit_analysis_draft() {
             return;
         }
+        let Some(expected) = expected else {
+            self.analysis.fail(MISMATCH);
+            return;
+        };
         if self.selected_file_path.as_ref() == Some(&path) {
             self.select_analysis_line(line, byte);
             return;
@@ -702,7 +803,7 @@ impl DiffPane {
             let _ = this.update(cx, |pane, cx| {
                 pane.sync_analysis_connection();
                 if pane.analysis.finish(serial) && pane.analysis_enabled() {
-                    pane.open_location(&path, file, line, byte);
+                    pane.open_location(&path, file, line, byte, &expected);
                 }
                 cx.notify();
             });
@@ -716,22 +817,29 @@ impl DiffPane {
         file: Option<SessionFileContentResponse>,
         line: usize,
         byte: usize,
+        expected: &[u8],
     ) {
         let reachable = file.filter(|file| {
-            file.path == path
-                && !file.truncated
-                && !file.binary
-                && self.lists_file(path)
-                && self
-                    .analysis
-                    .drafts
-                    .line(file, line)
-                    .is_some_and(|text| text.is_char_boundary(byte))
+            file.path == path && !file.truncated && !file.binary && self.lists_file(path)
         });
         let Some(file) = reachable else {
             self.analysis.fail(UNREACHABLE);
             return;
         };
+        let local = self.analysis.drafts.text(&file);
+        if local.is_none_or(|text| fingerprint(&text) != expected) {
+            self.analysis.fail(MISMATCH);
+            return;
+        }
+        if !self
+            .analysis
+            .drafts
+            .line(&file, line)
+            .is_some_and(|text| text.is_char_boundary(byte))
+        {
+            self.analysis.fail(UNREACHABLE);
+            return;
+        }
         if !self.commit_analysis_draft() {
             return;
         }
@@ -777,7 +885,7 @@ impl DiffPane {
         };
         let line = self.analysis.line;
         let column = draft.text()[..draft.cursor_utf8()].chars().count() + 1;
-        let focused = self.filter_focused && self.focus_handle.is_focused(window);
+        let focused = self.input_focused() && self.focus_handle.is_focused(window);
         let original = file.content.lines().nth(line).unwrap_or_default();
         let edited = draft.text() != original;
         if edited {
@@ -833,7 +941,7 @@ impl DiffPane {
                 ));
             }
         }
-        if edited || self.analysis.drafts.0.contains_key(&file.path) {
+        if self.analysis.discardable(file) {
             actions = actions.child(button("lsp-discard", "이 파일 변경 버리기").on_click(
                 cx.listener(|pane, _, _, cx| {
                     pane.discard_analysis_draft();
@@ -869,6 +977,12 @@ impl DiffPane {
             .max_h(px(dim::legacy::D80));
         for (ix, row) in report.rows.iter().enumerate() {
             let (path, line, byte) = (row.path.clone(), row.line, row.byte);
+            let expected = row.text.clone();
+            let place = if expected.is_some() {
+                format!("{}열", row.column)
+            } else {
+                "이동 불가(미리보기 불일치)".to_owned()
+            };
             rows = rows.child(
                 div()
                     .id(("lsp-row", ix))
@@ -877,14 +991,13 @@ impl DiffPane {
                     .on_click(cx.listener(move |pane, _, _, cx| {
                         pane.sync_analysis_connection();
                         if pane.analysis.serial == serial {
-                            pane.follow_location(path.clone(), line, byte, cx);
+                            pane.follow_location(path.clone(), line, byte, expected.clone(), cx);
                         }
                     }))
                     .child(format!(
-                        "{} · {}행 {}열 {}",
+                        "{} · {}행 {place} {}",
                         row.path,
                         line + 1,
-                        row.column,
                         row.message
                     )),
             );
@@ -902,7 +1015,11 @@ pub mod journey;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use desk_protocol::DeskConfig;
     use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
 
     fn file(path: &str, content: &str) -> SessionFileContentResponse {
         serde_json::from_value(json!({"path":path,"content":content})).unwrap()
@@ -914,23 +1031,111 @@ mod tests {
         draft
     }
 
+    fn reply(pid: u32, version: i64, generation: u64) -> Value {
+        json!({
+            "source":"afdesk_lsp_manager","language":"rust","worktreeRoot":"/project",
+            "operation":"diagnostics","supported":true,"pid":pid,
+            "documentVersion":version,"diagnosticsGeneration":generation,
+            "locations":[],"diagnostics":[]
+        })
+    }
+
     fn report(pid: u32, version: i64, generation: u64) -> Report {
         Report {
-            reply: serde_json::from_value(json!({
-                "source":"afdesk_lsp_manager","language":"rust","worktreeRoot":"/project",
-                "operation":"diagnostics","supported":true,"pid":pid,
-                "documentVersion":version,"diagnosticsGeneration":generation,
-                "locations":[],"diagnostics":[]
-            }))
-            .unwrap(),
+            reply: serde_json::from_value(reply(pid, version, generation)).unwrap(),
             total: 0,
             rows: Vec::new(),
         }
     }
 
+    fn accept_query(listener: &TcpListener) -> (TcpStream, String) {
+        let (socket, _) = listener.accept().unwrap();
+        let timeout = Some(Duration::from_secs(5));
+        socket.set_read_timeout(timeout).unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), "POST /api/lsp/query HTTP/1.1");
+        let mut size = 0;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                size = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; size];
+        reader.read_exact(&mut body).unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let text = body["bufferText"].as_str().unwrap().to_owned();
+        (reader.into_inner(), text)
+    }
+
+    async fn query(client: &DeskClient, text: &str) -> Report {
+        let reply = client
+            .query_lsp(ReadQuery {
+                worktree_root: "/project",
+                operation: Operation::Diagnostics,
+                path: "a.rs",
+                line: 0,
+                character: 0,
+                buffer_text: text,
+            })
+            .await
+            .unwrap();
+        Report {
+            reply,
+            total: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    fn overlapping_replies() -> (Report, Report) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut queries = [accept_query(&listener), accept_query(&listener)];
+            queries.sort_by(|left, right| right.1.cmp(&left.1));
+            for (mut socket, text) in queries {
+                let version: i64 = match text.as_str() {
+                    "b" => 2,
+                    "c" => 3,
+                    other => panic!("unexpected query: {other}"),
+                };
+                let body = reply(7, version, version.unsigned_abs()).to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let client = DeskClient::new(DeskConfig::new(url, "t".repeat(32)).unwrap()).unwrap();
+        let replies = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    tokio::join!(query(&client, "b"), query(&client, "c"))
+                })
+                .await
+                .unwrap()
+            });
+        server.join().unwrap();
+        replies
+    }
+
     fn target(text: &str, line: u32, character: u32) -> Target {
         Target {
             session: "s".into(),
+            root: "/project".into(),
             path: "a.rs".into(),
             preview: fingerprint(text),
             line,
@@ -1001,6 +1206,21 @@ mod tests {
         assert_eq!(state.preview(&a).as_deref(), Ok("one\nTWO\n"));
         state.drafts.set(&a, 1, "T\rWO");
         assert_eq!(state.stash(&a), Err(LINE_BREAK));
+    }
+
+    #[test]
+    fn code_analysis_offers_discard_only_for_changes_to_the_loaded_content() {
+        let (before, after) = (file("a.rs", "one\ntwo\n"), file("a.rs", "new\ntwo\n"));
+        let mut state = Analysis::default();
+        assert!(!state.discardable(&before));
+        state.drafts.set(&before, 0, "ONE");
+        assert!(state.discardable(&before));
+        assert!(state.drafts.0.contains_key(&after.path));
+        assert!(!state.discardable(&after));
+        state.draft = Some(buffer("new"));
+        assert!(!state.discardable(&after));
+        state.draft = Some(buffer("NEW"));
+        assert!(state.discardable(&after));
     }
 
     #[test]
@@ -1080,10 +1300,79 @@ mod tests {
         let source = file("a.rs", "가😀x\n");
         let sources = HashMap::from([("a.rs".to_owned(), source.clone())]);
         let mut drafts = Drafts::default();
-        let (total, rows) = locate(&reply, &sources, &drafts);
+        let (sent, synced) = (target("", 0, 0), Synced::new());
+        let (total, rows) = locate(&reply, &sources, &drafts, &sent, &synced);
         assert_eq!((total, rows.len()), (MAX_ROWS + 1, MAX_ROWS));
         assert_eq!((rows[0].byte, rows[0].column), (7, 3));
         drafts.set(&source, 0, "");
-        assert_eq!(locate(&reply, &sources, &drafts).0, 0);
+        assert_eq!(locate(&reply, &sources, &drafts, &sent, &synced).0, 0);
+    }
+
+    #[test]
+    fn code_analysis_overlapping_http_replies_stay_with_their_request() {
+        let (sent_b, sent_c) = (target("b", 0, 0), target("c", 0, 0));
+        let (reply_b, reply_c) = overlapping_replies();
+        assert_eq!(reply_b.reply.document_version, Some(2));
+        assert_eq!(reply_c.reply.document_version, Some(3));
+        let mut state = Analysis::default();
+        let serial_b = state.begin();
+        let serial_c = state.begin();
+        state.complete(serial_c, &sent_c, Some(&sent_c), Some(Ok(reply_c)));
+        state.complete(serial_b, &sent_b, Some(&sent_c), Some(Ok(reply_b)));
+        assert!(matches!(
+            &state.outcome,
+            Some(Ok(report)) if report.reply.document_version == Some(3)
+        ));
+        assert_eq!(version(&state), Some(3));
+        assert_eq!(state.confirmed["a.rs"].preview, sent_c.preview);
+
+        let (reply_b, reply_c) = overlapping_replies();
+        let mut state = Analysis::default();
+        let serial_b = state.begin();
+        let serial_c = state.begin();
+        state.complete(serial_b, &sent_b, Some(&sent_b), Some(Ok(reply_b)));
+        assert!(state.pending && state.outcome.is_none());
+        assert!(state.synced.is_empty());
+        state.complete(serial_c, &sent_c, Some(&sent_c), Some(Ok(reply_c)));
+        assert_eq!(version(&state), Some(3));
+    }
+
+    #[test]
+    fn code_analysis_http_reply_is_dropped_when_the_same_session_target_changed() {
+        let (sent_b, sent_c) = (target("b", 0, 0), target("c", 0, 0));
+        assert_eq!(sent_b.session, sent_c.session);
+        let (reply_b, reply_c) = overlapping_replies();
+        let mut state = Analysis::default();
+        let serial = state.begin();
+        state.complete(serial, &sent_b, Some(&sent_c), Some(Ok(reply_b)));
+        assert!(!state.pending && state.outcome.is_none());
+        assert_eq!(version(&state), None);
+        settle(&mut state, &sent_c, Some(Ok(reply_c)));
+        assert_eq!(version(&state), Some(3));
+        settle(&mut state, &sent_c, Some(Ok(report(7, 2, 2))));
+        assert!(matches!(state.outcome, Some(Err(UNCONFIRMED))));
+        assert_eq!(version(&state), Some(3));
+    }
+
+    #[test]
+    fn code_analysis_refuses_positions_for_text_the_server_does_not_hold() {
+        let source = file("b.rs", "one\n");
+        let key = ("/project".to_owned(), "b.rs".to_owned());
+        let mut drafts = Drafts::default();
+        let mut synced = Synced::new();
+        let agreed = |synced: &Synced, drafts: &Drafts| {
+            agreed_text(synced, "/project", 7, &source, drafts).is_some()
+        };
+        assert!(agreed(&synced, &drafts));
+        drafts.set(&source, 0, "ONE");
+        assert!(!agreed(&synced, &drafts));
+        synced.insert(key.clone(), Some((7, fingerprint("ONE\n"))));
+        assert!(agreed(&synced, &drafts));
+        drafts.unset(&source, 0);
+        assert!(!agreed(&synced, &drafts));
+        synced.insert(key.clone(), Some((6, fingerprint("ONE\n"))));
+        assert!(agreed(&synced, &drafts));
+        synced.insert(key, None);
+        assert!(!agreed(&synced, &drafts));
     }
 }

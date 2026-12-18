@@ -158,7 +158,9 @@ impl ReadResult {
             && self.pid != 0;
         let needs_revision = self.supported && request.operation == Operation::Diagnostics;
         let has_revision = self.document_version.is_some_and(|version| version >= 1)
-            && self.diagnostics_generation.is_some();
+            && self
+                .diagnostics_generation
+                .is_some_and(|generation| generation >= 1);
         let same_revision = self.diagnostics.iter().all(|item| {
             item.location.path == request.path
                 && item.document_version == self.document_version
@@ -215,6 +217,8 @@ mod tests {
             json!({"diagnosticsGeneration":4}),
             json!({"diagnostics":[],"documentVersion":null}),
             json!({"diagnostics":[],"documentVersion":0}),
+            json!({"diagnostics":[],"diagnosticsGeneration":null}),
+            json!({"diagnostics":[],"diagnosticsGeneration":0}),
         ] {
             assert!(!accepted(patch.clone()), "{patch}");
         }
@@ -225,6 +229,10 @@ mod tests {
         assert!(accepted(json!({
             "supported":false,"diagnostics":[],
             "documentVersion":null,"diagnosticsGeneration":null
+        })));
+        assert!(accepted(json!({
+            "supported":false,"diagnostics":[],
+            "documentVersion":1,"diagnosticsGeneration":0
         })));
     }
 

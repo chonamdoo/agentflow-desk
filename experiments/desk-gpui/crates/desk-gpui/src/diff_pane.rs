@@ -226,6 +226,7 @@ pub struct DiffPane {
     filter_composer: ComposerBuffer,
     changes_filter_composer: ComposerBuffer,
     filter_focused: bool,
+    draft_focused: bool,
     cursor_blink: CursorBlink,
     filter_bounds: Option<Bounds<Pixels>>,
     filter_caret_x: Option<Pixels>,
@@ -313,6 +314,7 @@ impl DiffPane {
             filter_composer: ComposerBuffer::new(),
             changes_filter_composer: ComposerBuffer::new(),
             filter_focused: false,
+            draft_focused: false,
             cursor_blink: CursorBlink::default(),
             filter_bounds: None,
             filter_caret_x: None,
@@ -971,23 +973,30 @@ impl DiffPane {
             self.analysis
                 .draft
                 .as_ref()
+                .filter(|_| self.editing_analysis_draft())
                 .unwrap_or(&self.filter_composer)
         }
     }
 
     fn active_filter_composer_mut(&mut self) -> &mut ComposerBuffer {
+        let editing_draft = self.editing_analysis_draft();
         if self.active_tab == InspectorTab::Changes {
             &mut self.changes_filter_composer
         } else {
             self.analysis
                 .draft
                 .as_mut()
+                .filter(|_| editing_draft)
                 .unwrap_or(&mut self.filter_composer)
         }
     }
 
     fn editing_analysis_draft(&self) -> bool {
-        self.active_tab != InspectorTab::Changes && self.analysis.draft.is_some()
+        self.analysis.draft.is_some() && self.analysis_enabled()
+    }
+
+    fn input_focused(&self) -> bool {
+        self.filter_focused && self.draft_focused == self.editing_analysis_draft()
     }
 
     fn accept_input(&mut self, text: &str) -> Option<String> {
@@ -1003,6 +1012,7 @@ impl DiffPane {
 
     fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_focused = true;
+        self.draft_focused = self.editing_analysis_draft();
         self.focus_handle.focus(window);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         cx.notify();
@@ -1016,7 +1026,7 @@ impl DiffPane {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &event.keystroke;
-        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) || !self.filter_focused {
+        if crate::theme::is_primary_shortcut_modifier(&ks.modifiers) || !self.input_focused() {
             return;
         }
         let editing_draft = self.editing_analysis_draft();
@@ -1099,7 +1109,7 @@ impl DiffPane {
     }
 
     fn on_paste(&mut self, _: &DiffFilterPaste, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.filter_focused
+        if self.input_focused()
             && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
         {
             let Some(text) = self.accept_input(&text) else {
@@ -1209,7 +1219,7 @@ impl EntityInputHandler for DiffPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.filter_focused {
+        if !self.input_focused() {
             return;
         }
         let Some(text) = self.accept_input(text) else {
@@ -1230,7 +1240,7 @@ impl EntityInputHandler for DiffPane {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.filter_focused {
+        if !self.input_focused() {
             return;
         }
         let Some(text) = self.accept_input(new_text) else {
@@ -2698,7 +2708,7 @@ impl DiffPane {
         let has_query = !query.trim().is_empty();
         let is_focused = self.focus_handle.is_focused(window);
         let filter_active =
-            is_focused && self.filter_focused && self.active_tab == InspectorTab::Files;
+            is_focused && self.input_focused() && self.active_tab == InspectorTab::Files;
         let filter_caret_visible = CursorBlink::sync(
             self,
             |v| &mut v.cursor_blink,
@@ -3347,14 +3357,13 @@ impl DiffPane {
                             let Some(line) = lines.get(ix) else {
                                 continue;
                             };
-                            let byte = line.len() - line.trim_start().len();
                             out.push(render_code_line_row(ix, line, palette).when(
                                 analysis_enabled,
                                 |row| {
                                     row.cursor_pointer()
                                         .hover(|s| s.bg(rgb(palette.s2)))
                                         .on_click(cx.listener(move |pane, _, window, cx| {
-                                            pane.select_analysis_line(ix, byte);
+                                            pane.select_analysis_row(ix);
                                             pane.focus_filter(window, cx);
                                         }))
                                 },
@@ -3387,7 +3396,7 @@ impl DiffPane {
         let has_query = !query.trim().is_empty();
         let is_focused = self.focus_handle.is_focused(window);
         let filter_active =
-            is_focused && self.filter_focused && self.active_tab == InspectorTab::Changes;
+            is_focused && self.input_focused() && self.active_tab == InspectorTab::Changes;
         let filter_caret_visible = CursorBlink::sync(
             self,
             |v| &mut v.cursor_blink,

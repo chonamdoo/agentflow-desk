@@ -8,7 +8,7 @@ use gpui::{
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -16,6 +16,30 @@ use std::time::{Duration, Instant};
 const SOURCE: &str = "한😀target\nsecond\n";
 const FILE: &str = "example.rs";
 const MISSING_SERVER_FILE: &str = "other.ts";
+const LINKED_FILE: &str = "linked.rs";
+const LINKED_SOURCE: &str = "    target\nsecond\n";
+const FILES: [(&str, &str); 3] = [
+    (FILE, SOURCE),
+    (MISSING_SERVER_FILE, SOURCE),
+    (LINKED_FILE, LINKED_SOURCE),
+];
+
+fn hold_changed_reply() {
+    let bin = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    if !bin.join("hold").exists() {
+        return;
+    }
+    fs::write(bin.join("seen"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bin.join("hold").exists() {
+        assert!(Instant::now() < deadline, "held reply was not released");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 fn fixture_server() {
     if std::env::args().any(|arg| arg == "--version") {
@@ -62,10 +86,19 @@ fn fixture_server() {
             }
             "textDocument/definition" | "textDocument/references" => {
                 assert_eq!(params["position"], position);
-                json!([{"uri":params["textDocument"]["uri"],"range":range}])
+                let uri = params["textDocument"]["uri"].as_str().unwrap();
+                let mut locations = vec![json!({"uri":uri,"range":range})];
+                if request["method"] == "textDocument/references"
+                    && let Some(folder) = uri.strip_suffix(FILE)
+                {
+                    let linked = format!("{folder}{LINKED_FILE}");
+                    locations.push(json!({"uri":linked,"range":range}));
+                }
+                Value::Array(locations)
             }
             "textDocument/diagnostic" => {
                 let message = if text.contains("수정") {
+                    hold_changed_reply();
                     "changed"
                 } else {
                     "original"
@@ -122,8 +155,8 @@ fn host() -> (Fixture, DeskClient, String) {
         fs::create_dir(root.join(dir)).unwrap();
     }
     let repo = root.join("repo");
-    for path in [FILE, MISSING_SERVER_FILE] {
-        fs::write(repo.join(path), SOURCE).unwrap();
+    for (path, source) in FILES {
+        fs::write(repo.join(path), source).unwrap();
     }
     fs::write(
         root.join("data/settings.json"),
@@ -300,16 +333,20 @@ pub fn run() {
         });
         cx.spawn(async move |cx| {
             check_queries(cx, &pane, window, &probe).await;
-            check_lost_reply_and_revert(cx, &pane).await;
+            let bin = fixture.root.join("bin");
+            check_abort_before_request(cx, &pane).await;
+            check_lost_reply_and_revert(cx, &pane, &bin).await;
+            check_late_reply(cx, &pane, &bin).await;
+            check_linked_draft(cx, &pane).await;
             check_drafts_and_navigation(cx, &pane).await;
             check_editing_without_server(cx, &pane, window).await;
             check_connection(cx, &pane, &client);
-            for path in [FILE, MISSING_SERVER_FILE] {
-                assert_eq!(fixture.source(path), SOURCE);
+            for (path, source) in FILES {
+                assert_eq!(fixture.source(path), source);
             }
             drop(fixture);
             println!(
-                "lsp_real_server_journey: PASSED (hidden GPUI, real server, external LSP fixture, UTF-8/16, server-confirmed versions, lost reply, revert, edit+move, line break guard, drafts across files, source unchanged, no-server editing, project and connection guard)"
+                "lsp_real_server_journey: PASSED (hidden GPUI, real server, external LSP fixture, UTF-8/16, server-confirmed versions, abort before request, lost reply after didChange, hidden draft input guard, late reply, shortened line click, unsynced draft navigation guard, revert, edit+move, line break guard, drafts across files, source unchanged, no-server editing, project and connection guard)"
             );
             std::process::exit(0);
         })
@@ -357,21 +394,80 @@ async fn check_queries(
     assert!(panel.size.width <= body.size.width && panel.size.height <= body.size.height);
 }
 
-async fn check_lost_reply_and_revert(cx: &mut AsyncApp, pane: &Entity<DiffPane>) {
+async fn start_held_change(cx: &mut AsyncApp, pane: &Entity<DiffPane>, bin: &Path) -> i64 {
+    let _ = fs::remove_file(bin.join("seen"));
+    fs::write(bin.join("hold"), "").unwrap();
+    let before = pane
+        .update(cx, |view, cx| {
+            let before = confirmed(view);
+            replace_line(view, "한😀target수정");
+            view.start_analysis(Operation::Diagnostics, cx);
+            before
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !bin.join("seen").exists() {
+        assert!(Instant::now() < deadline, "didChange was not observed");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    before
+}
+
+async fn check_abort_before_request(cx: &mut AsyncApp, pane: &Entity<DiffPane>) {
+    let idle = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
     let first = pane
         .update(cx, |view, cx| {
             let first = confirmed(view);
+            let runtime = view.live_runtime.replace(idle.clone());
             replace_line(view, "한😀target수정");
             view.start_analysis(Operation::Diagnostics, cx);
+            assert!(view.analysis.pending);
             view.analysis.task.as_ref().unwrap().abort();
+            view.live_runtime = runtime;
             first
         })
         .unwrap();
+    idle.block_on(tokio::task::yield_now());
     settled(pane, cx).await;
     pane.update(cx, |view, cx| {
         assert_eq!(error(view), INTERRUPTED);
-        assert!(view.analysis.task.is_none());
+        replace_line(view, "한😀target");
+        view.start_analysis(Operation::Diagnostics, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(report(view).rows[0].message, "original");
+        assert_eq!(report(view).reply.document_version, Some(first));
         assert_eq!(confirmed(view), first);
+    })
+    .unwrap();
+}
+
+async fn check_lost_reply_and_revert(cx: &mut AsyncApp, pane: &Entity<DiffPane>, bin: &Path) {
+    let first = start_held_change(cx, pane, bin).await;
+    pane.read_with(cx, |view, _| {
+        assert!(view.analysis.pending);
+        view.analysis.task.as_ref().unwrap().abort();
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    fs::remove_file(bin.join("hold")).unwrap();
+    pane.update(cx, |view, cx| {
+        assert_eq!(error(view), INTERRUPTED);
+        assert!(view.analysis.task.is_none());
+        assert_ne!(
+            view.analysis.confirmed[FILE].preview,
+            fingerprint("한😀target수정\nsecond\n")
+        );
+        assert!(view.analysis.synced.values().any(Option::is_none));
         replace_line(view, "한😀target");
         view.start_analysis(Operation::Diagnostics, cx);
     })
@@ -379,7 +475,7 @@ async fn check_lost_reply_and_revert(cx: &mut AsyncApp, pane: &Entity<DiffPane>)
     settled(pane, cx).await;
     pane.update(cx, |view, cx| {
         assert_eq!(report(view).rows[0].message, "original");
-        assert_eq!(confirmed(view), first);
+        assert_eq!(confirmed(view), first + 2);
         replace_line(view, "한😀target수정");
         view.start_analysis(Operation::Diagnostics, cx);
     })
@@ -403,11 +499,141 @@ async fn check_lost_reply_and_revert(cx: &mut AsyncApp, pane: &Entity<DiffPane>)
     .unwrap();
 }
 
+async fn check_late_reply(cx: &mut AsyncApp, pane: &Entity<DiffPane>, bin: &Path) {
+    let before = start_held_change(cx, pane, bin).await;
+    let late = pane
+        .update(cx, |view, cx| {
+            let late = view.analysis.task.take().unwrap();
+            replace_line(view, "한😀target");
+            view.start_analysis(Operation::Diagnostics, cx);
+            late
+        })
+        .unwrap();
+    assert!(!late.is_finished());
+    fs::remove_file(bin.join("hold")).unwrap();
+    settled(pane, cx).await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !late.is_finished() {
+        assert!(Instant::now() < deadline, "late reply did not arrive");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    cx.background_executor()
+        .timer(Duration::from_millis(50))
+        .await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(report(view).rows[0].message, "original");
+        assert_eq!(confirmed(view), before + 2);
+        assert_eq!(view.analysis.confirmed[FILE].preview, fingerprint(SOURCE));
+    })
+    .unwrap();
+}
+
+async fn follow(
+    cx: &mut AsyncApp,
+    pane: &Entity<DiffPane>,
+    path: &str,
+    byte: usize,
+    expected: Option<Vec<u8>>,
+) {
+    pane.update(cx, |view, cx| {
+        view.follow_location(path.into(), 0, byte, expected, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+}
+
+async fn linked_reference(cx: &mut AsyncApp, pane: &Entity<DiffPane>) -> Option<Vec<u8>> {
+    pane.update(cx, |view, cx| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+        view.select_analysis_line(0, 7);
+        view.start_analysis(Operation::References, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    pane.read_with(cx, |view, _| {
+        let rows = &report(view).rows;
+        let row = rows.iter().find(|row| row.path == LINKED_FILE).unwrap();
+        assert_eq!((row.line, row.byte), (0, 3));
+        row.text.clone()
+    })
+    .unwrap()
+}
+
+async fn check_linked_draft(cx: &mut AsyncApp, pane: &Entity<DiffPane>) {
+    let edited = "  edit\nsecond\n";
+    let expected = linked_reference(cx, pane).await;
+    assert_eq!(expected, Some(fingerprint(LINKED_SOURCE)));
+    follow(cx, pane, LINKED_FILE, 3, expected).await;
+    pane.update(cx, |view, _| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(LINKED_FILE));
+        let cursor = |view: &DiffPane| {
+            let draft = view.analysis.draft.as_ref().unwrap();
+            (view.analysis.line, draft.cursor_utf8())
+        };
+        view.select_analysis_row(0);
+        assert_eq!(cursor(view), (0, 4));
+        replace_line(view, "x");
+        assert_eq!(cursor(view), (0, 1));
+        view.select_analysis_row(0);
+        assert_eq!(cursor(view), (0, 0));
+        view.select_analysis_row(1);
+        assert_eq!(cursor(view), (1, 0));
+        view.select_analysis_row(0);
+        assert_eq!(cursor(view), (0, 0));
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
+        replace_line(view, "  edit");
+        view.select_analysis_row(0);
+        assert_eq!(cursor(view), (0, 2));
+    })
+    .unwrap();
+
+    follow(cx, pane, FILE, 7, Some(fingerprint(SOURCE))).await;
+    let expected = linked_reference(cx, pane).await;
+    assert_eq!(expected, None);
+    follow(cx, pane, LINKED_FILE, 3, expected).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(error(view), MISMATCH);
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+    })
+    .unwrap();
+
+    follow(cx, pane, LINKED_FILE, 3, Some(fingerprint(edited))).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(LINKED_FILE));
+        view.start_analysis(Operation::Diagnostics, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(report(view).rows[0].message, "original");
+    })
+    .unwrap();
+    follow(cx, pane, FILE, 7, Some(fingerprint(SOURCE))).await;
+    let expected = linked_reference(cx, pane).await;
+    assert_eq!(expected, Some(fingerprint(edited)));
+    follow(cx, pane, LINKED_FILE, 3, expected).await;
+    pane.update(cx, |view, _| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(LINKED_FILE));
+        let draft = view.analysis.draft.as_ref().unwrap();
+        assert_eq!((draft.text(), draft.cursor_utf8()), ("  edit", 3));
+    })
+    .unwrap();
+    follow(cx, pane, FILE, 7, Some(fingerprint(SOURCE))).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+    })
+    .unwrap();
+}
+
 async fn check_drafts_and_navigation(cx: &mut AsyncApp, pane: &Entity<DiffPane>) {
+    let original = Some(fingerprint(SOURCE));
+    let edited = Some(fingerprint("x\nsecond\n"));
     pane.update(cx, |view, cx| {
         replace_line(view, "x");
         view.start_analysis(Operation::Diagnostics, cx);
-        view.follow_location(FILE.into(), 1, 0, cx);
+        view.follow_location(FILE.into(), 1, 0, edited.clone(), cx);
         assert!(!view.analysis.pending && view.analysis.outcome.is_none());
         assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "second");
         assert_eq!(
@@ -420,7 +646,7 @@ async fn check_drafts_and_navigation(cx: &mut AsyncApp, pane: &Entity<DiffPane>)
         view.start_analysis(Operation::Diagnostics, cx);
         assert!(!view.analysis.pending);
         assert_eq!(error(view), LINE_BREAK);
-        view.follow_location(MISSING_SERVER_FILE.into(), 0, 7, cx);
+        view.follow_location(MISSING_SERVER_FILE.into(), 0, 7, original.clone(), cx);
         assert!(!view.analysis.pending);
         assert_eq!(error(view), LINE_BREAK);
         view.select_analysis_line(0, 0);
@@ -438,14 +664,14 @@ async fn check_drafts_and_navigation(cx: &mut AsyncApp, pane: &Entity<DiffPane>)
         view.select_analysis_line(0, 1);
         assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
 
-        view.follow_location(MISSING_SERVER_FILE.into(), 0, 5, cx);
+        view.follow_location(MISSING_SERVER_FILE.into(), 0, 5, original.clone(), cx);
     })
     .unwrap();
     settled(pane, cx).await;
     pane.update(cx, |view, cx| {
         assert_eq!(error(view), UNREACHABLE);
         assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
-        view.follow_location(MISSING_SERVER_FILE.into(), 0, 7, cx);
+        view.follow_location(MISSING_SERVER_FILE.into(), 0, 7, original.clone(), cx);
     })
     .unwrap();
     settled(pane, cx).await;
@@ -456,14 +682,24 @@ async fn check_drafts_and_navigation(cx: &mut AsyncApp, pane: &Entity<DiffPane>)
         );
         assert!(view.analysis.outcome.is_none());
         assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "한😀target");
-        view.follow_location(FILE.into(), 0, 1, cx);
+        view.follow_location(FILE.into(), 0, 0, original.clone(), cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(error(view), MISMATCH);
+        assert_eq!(
+            view.selected_file_path.as_deref(),
+            Some(MISSING_SERVER_FILE)
+        );
+        view.follow_location(FILE.into(), 0, 1, edited.clone(), cx);
     })
     .unwrap();
     settled(pane, cx).await;
     pane.update(cx, |view, cx| {
         assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
         assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
-        view.follow_location(MISSING_SERVER_FILE.into(), 0, 7, cx);
+        view.follow_location(MISSING_SERVER_FILE.into(), 0, 7, original.clone(), cx);
     })
     .unwrap();
     settled(pane, cx).await;
@@ -493,6 +729,34 @@ async fn check_editing_without_server(
                     assert_eq!(error(view), LINE_BREAK);
                     assert_eq!(view.active_filter_composer().text(), "한😀변경target");
                 }
+
+                let texts = |view: &DiffPane| {
+                    let draft = view.analysis.draft.as_ref().unwrap();
+                    (
+                        view.filter_composer.text().to_owned(),
+                        draft.text().to_owned(),
+                    )
+                };
+                let kept = "한😀변경target".to_owned();
+                view.file_loading = true;
+                assert!(!view.analysis_enabled());
+                view.replace_text_in_range(None, "숨김", window, cx);
+                view.replace_and_mark_text_in_range(None, "숨김", None, window, cx);
+                assert_eq!(texts(view), (String::new(), kept.clone()));
+                view.focus_filter(window, cx);
+                view.replace_text_in_range(None, "찾기", window, cx);
+                assert_eq!(view.active_filter_composer().text(), "찾기");
+                assert_eq!(texts(view), ("찾기".to_owned(), kept.clone()));
+                view.file_loading = false;
+                assert!(view.analysis_enabled());
+                view.replace_text_in_range(None, "숨김", window, cx);
+                assert_eq!(texts(view), ("찾기".to_owned(), kept.clone()));
+                view.file_loading = true;
+                view.clear_filter(cx);
+                assert_eq!(texts(view), (String::new(), kept.clone()));
+                view.file_loading = false;
+                view.focus_filter(window, cx);
+                assert_eq!(view.active_filter_composer().text(), kept);
             });
             window.draw(cx).clear();
         })
