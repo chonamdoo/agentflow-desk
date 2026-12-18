@@ -41,6 +41,8 @@ use process::{
     EnforcementGrade, LspChildProcess, MemoryEnforcementPolicy, RssSampler, SystemRssSampler,
 };
 
+use crate::routes_batch3::sessions_inbox_orch::WorktreeRemovalOutcome;
+
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 pub const LSP_OFF_ENV: &str = "AFDESK_LSP_OFF";
 pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/lsp_manager/ and its wiring in lib.rs, auth.rs, server.rs, and af-desk-db/src/lsp_install_intents.rs once all three providers expose host-bounded read-only LSP inside Class A isolation or 3-6 month / 200-turn measurements show negligible utility. Behavior after removal must equal AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1.";
@@ -368,29 +370,39 @@ impl SpawnCancellation {
 
 enum SpawnAttempt {
     Ready(Arc<ManagedInstance>, ActiveRequestGuard),
-    RemovalPending(watch::Receiver<()>),
+    RemovalPending(PendingRemoval),
     Retry,
 }
 
-pub struct WorktreeRemoval<'a> {
-    manager: &'a LspManager,
+type PendingRemoval = watch::Receiver<Option<WorktreeRemovalOutcome>>;
+
+pub(crate) struct WorktreeRemoval {
+    manager: Arc<LspManager>,
     root: PathBuf,
-    _released: watch::Sender<()>,
+    outcome: Option<WorktreeRemovalOutcome>,
+    released: watch::Sender<Option<WorktreeRemovalOutcome>>,
 }
 
-impl WorktreeRemoval<'_> {
-    pub async fn retire(self) -> usize {
+impl WorktreeRemoval {
+    pub(crate) async fn retire(&self) -> usize {
         self.manager.retire_worktree(&self.root).await
+    }
+
+    pub(crate) fn finish(mut self, outcome: WorktreeRemovalOutcome) {
+        self.outcome = Some(outcome);
     }
 }
 
-impl Drop for WorktreeRemoval<'_> {
+impl Drop for WorktreeRemoval {
     fn drop(&mut self) {
         self.manager
             .worktree_removals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.root);
+        if let Some(outcome) = self.outcome.take() {
+            self.released.send_replace(Some(outcome));
+        }
     }
 }
 
@@ -413,7 +425,7 @@ pub struct LspManager {
     db: Option<Arc<DeskDb>>,
     instances: Mutex<BTreeMap<InstanceKey, Arc<ManagedInstance>>>,
     in_flight_spawns: Mutex<HashMap<InstanceKey, Arc<InFlightSpawn>>>,
-    worktree_removals: std::sync::Mutex<HashMap<PathBuf, watch::Receiver<()>>>,
+    worktree_removals: std::sync::Mutex<HashMap<PathBuf, PendingRemoval>>,
     spawn_budget_lock: Mutex<()>,
     oom_trips: std::sync::Mutex<HashMap<InstanceKey, u32>>,
     lifecycle: Arc<RwLock<()>>,
@@ -1116,34 +1128,28 @@ impl LspManager {
         Ok(false)
     }
 
-    pub async fn begin_worktree_removal(
-        &self,
+    pub(crate) fn begin_worktree_removal(
+        self: &Arc<Self>,
         canonical_root: &std::path::Path,
-    ) -> WorktreeRemoval<'_> {
-        loop {
-            let mut pending = {
-                let mut removals = self
-                    .worktree_removals
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                match removals.get(canonical_root) {
-                    Some(pending) => pending.clone(),
-                    None => {
-                        let (released, pending) = watch::channel(());
-                        removals.insert(canonical_root.to_path_buf(), pending);
-                        return WorktreeRemoval {
-                            manager: self,
-                            root: canonical_root.to_path_buf(),
-                            _released: released,
-                        };
-                    }
-                }
-            };
-            let _ = pending.changed().await;
+    ) -> Result<WorktreeRemoval, PendingRemoval> {
+        let mut removals = self
+            .worktree_removals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = removals.get(canonical_root) {
+            return Err(pending.clone());
         }
+        let (released, pending) = watch::channel(None);
+        removals.insert(canonical_root.to_path_buf(), pending);
+        Ok(WorktreeRemoval {
+            manager: Arc::clone(self),
+            root: canonical_root.to_path_buf(),
+            outcome: None,
+            released,
+        })
     }
 
-    fn pending_worktree_removal(&self, root: &std::path::Path) -> Option<watch::Receiver<()>> {
+    fn pending_worktree_removal(&self, root: &std::path::Path) -> Option<PendingRemoval> {
         self.worktree_removals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1294,7 +1300,7 @@ impl LspManager {
                     let _ = pending.changed().await;
                     root.ensure_present()?;
                 }
-                SpawnAttempt::Retry => {}
+                SpawnAttempt::Retry => root.ensure_present()?,
             }
         }
     }

@@ -3483,7 +3483,7 @@ pub async fn run_worktree_cleanup_tick(
     db: &Arc<DeskDb>,
     data_dir: &Path,
     now_ms: i64,
-    lsp_manager: Option<&crate::lsp_manager::LspManager>,
+    lsp_manager: Option<&Arc<crate::lsp_manager::LspManager>>,
 ) -> usize {
     let wt_cfg = read_worktrees_settings(&read_settings_json(data_dir));
     if !wt_cfg.cleanup {
@@ -3587,7 +3587,7 @@ pub fn spawn_routine_scheduler(
                             &runtime.db,
                             &runtime.data_dir,
                             tick_now,
-                            lsp_manager.as_deref(),
+                            lsp_manager.as_ref(),
                         )
                         .await;
                     }

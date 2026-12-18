@@ -29,11 +29,14 @@ use super::path_guard::CanonicalWorktreeRoot;
 use super::process::{EnforcementGrade, MemoryEnforcementPolicy, RssSampler, SystemRssSampler};
 use super::routes::{LspRouteContext, try_handle_lsp};
 use super::{
-    BinarySpec, LspError, LspManager, LspManagerConfig, LspReadRequest, UNSHIP_TRIGGER,
-    parse_off_flag,
+    BinarySpec, InFlightSpawn, InstanceKey, LspError, LspManager, LspManagerConfig, LspReadRequest,
+    UNSHIP_TRIGGER, WorktreeRemoval, parse_off_flag, worktree_removed_error,
 };
 use crate::config::HostMode;
 use crate::providers::drivers::is_process_group_alive;
+use crate::routes_batch3::sessions_inbox_orch::{
+    WorktreeRemovalOutcome, remove_session_worktree_safely,
+};
 
 const FAKE_LSP_PY: &str = r#"import json, os, sys, threading, time
 
@@ -3745,10 +3748,17 @@ async fn warm_worktree(manager: &Arc<LspManager>, root: &Path, language: LspLang
     manager.query(req).await.expect("warm LSP instance").pid
 }
 
-async fn retire_worktree(manager: &LspManager, root: &Path) -> usize {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        manager.begin_worktree_removal(root).await.retire().await
-    })
+fn claim_removal(manager: &Arc<LspManager>, root: &Path) -> WorktreeRemoval {
+    manager
+        .begin_worktree_removal(root)
+        .unwrap_or_else(|_| panic!("removal already claimed for {}", root.display()))
+}
+
+async fn retire_worktree(manager: &Arc<LspManager>, root: &Path) -> usize {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        claim_removal(manager, root).retire(),
+    )
     .await
     .expect("worktree retirement must not deadlock")
 }
@@ -3816,7 +3826,7 @@ async fn worktree_recreated_during_removal_gets_fresh_lsp_after_old_one_is_gone(
     let old_pid = warm_worktree(&manager, &wt, LspLanguage::Rust).await;
     let sibling_pid = warm_worktree(&manager, &sibling, LspLanguage::Rust).await;
 
-    let removal = manager.begin_worktree_removal(&canonical).await;
+    let removal = claim_removal(&manager, &canonical);
     fs::remove_dir_all(&wt).unwrap();
     tmp.create_worktree("wt", &files);
     let mut recreated = std::pin::pin!(warm_worktree(&manager, &wt, LspLanguage::Rust));
@@ -3828,6 +3838,7 @@ async fn worktree_recreated_during_removal_gets_fresh_lsp_after_old_one_is_gone(
     assert_eq!(manager.status().await.total_spawns, 2);
 
     assert_eq!(removal.retire().await, 1);
+    drop(removal);
     assert!(!is_process_group_alive(old_pid));
     let fresh_pid = tokio::time::timeout(Duration::from_secs(10), recreated)
         .await
@@ -3851,7 +3862,7 @@ async fn abandoned_removal_keeps_lsp_and_finished_removal_rejects_missing_worktr
     let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(wrapper));
     let pid = warm_worktree(&manager, &wt, LspLanguage::Rust).await;
 
-    let kept = manager.begin_worktree_removal(&canonical).await;
+    let kept = claim_removal(&manager, &canonical);
     {
         let mut waiting = std::pin::pin!(warm_worktree(&manager, &wt, LspLanguage::Rust));
         assert!(is_pending_after_poll(waiting.as_mut()).await);
@@ -3862,12 +3873,13 @@ async fn abandoned_removal_keeps_lsp_and_finished_removal_rejects_missing_worktr
         assert_eq!(reused, pid);
     }
 
-    let removal = manager.begin_worktree_removal(&canonical).await;
+    let removal = claim_removal(&manager, &canonical);
     let req = read_request(&wt, ReadQueryKind::DocumentSymbols, "src/lib.rs", "warm\n");
     let mut waiting = std::pin::pin!(manager.query(req));
     assert!(is_pending_after_poll(waiting.as_mut()).await);
     fs::remove_dir_all(&wt).unwrap();
     assert_eq!(removal.retire().await, 1);
+    drop(removal);
     let err = tokio::time::timeout(Duration::from_secs(10), waiting)
         .await
         .expect("finished removal must release waiting queries")
@@ -3920,7 +3932,7 @@ async fn worktree_cleanup_reports_removed_only_after_starting_child_group_is_gon
     let (pending, hung_pid) = start_hung_query(&manager, &wt, &pid_file).await;
 
     let outcome = crate::routes_batch3::sessions_inbox_orch::remove_session_worktree_safely(
-        Some(&*manager),
+        Some(&manager),
         Some(&repo),
         &wt,
     )
@@ -4029,6 +4041,256 @@ fn run_fixture_git(dir: &Path, args: &[&str]) {
     );
 }
 
+fn create_repo_with_linked_worktree(tmp: &TempTestDir) -> (PathBuf, PathBuf) {
+    let repo = tmp.create_worktree("repo", &[("src/lib.rs", "warm\n")]);
+    run_fixture_git(&repo, &["init"]);
+    run_fixture_git(&repo, &["add", "."]);
+    run_fixture_git(&repo, &["commit", "-m", "init"]);
+    let wt = tmp.path().join("wt");
+    run_fixture_git(
+        &repo,
+        &["worktree", "add", "-b", "br-old", wt.to_str().unwrap()],
+    );
+    (repo, wt)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_removal_finishes_retirement_and_duplicate_keeps_recreated_worktree() {
+    let tmp = TempTestDir::new("retire-cancelled-duplicate");
+    let (repo, wt) = create_repo_with_linked_worktree(&tmp);
+    let sibling = tmp.create_worktree("wt-sibling", &[("src/lib.rs", "warm\n")]);
+    let canonical = fs::canonicalize(&wt).unwrap();
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(wrapper));
+    let old_pid = warm_worktree(&manager, &wt, LspLanguage::Rust).await;
+    let sibling_pid = warm_worktree(&manager, &sibling, LspLanguage::Rust).await;
+
+    let (caller, _callers) = tokio::sync::mpsc::channel(1);
+    let (settle_starting, outcome) = watch::channel(None);
+    let starting_stopped = watch::Sender::new(false);
+    let mut retirement_started = starting_stopped.subscribe();
+    let starting_key = InstanceKey {
+        language: LspLanguage::TypeScript,
+        worktree_root: canonical.clone(),
+    };
+    manager.in_flight_spawns.lock().await.insert(
+        starting_key.clone(),
+        Arc::new(InFlightSpawn {
+            callers: caller.downgrade(),
+            worktree_removed: starting_stopped,
+            outcome,
+        }),
+    );
+
+    let first = {
+        let (manager, repo, wt) = (Arc::clone(&manager), repo.clone(), wt.clone());
+        tokio::spawn(async move {
+            remove_session_worktree_safely(Some(&manager), Some(&repo), &wt).await
+        })
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        retirement_started.wait_for(|started| *started),
+    )
+    .await
+    .expect("removal must reach retirement")
+    .unwrap();
+    assert!(!wt.exists());
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert!(is_process_group_alive(old_pid));
+
+    run_fixture_git(
+        &repo,
+        &["worktree", "add", "-b", "br-fresh", wt.to_str().unwrap()],
+    );
+    {
+        let mut abandoned = std::pin::pin!(warm_worktree(&manager, &wt, LspLanguage::Rust));
+        assert!(is_pending_after_poll(abandoned.as_mut()).await);
+    }
+    let mut recreated = std::pin::pin!(warm_worktree(&manager, &wt, LspLanguage::Rust));
+    assert!(is_pending_after_poll(recreated.as_mut()).await);
+    let mut duplicate = std::pin::pin!(remove_session_worktree_safely(
+        Some(&manager),
+        Some(&repo),
+        &wt
+    ));
+    assert!(is_pending_after_poll(duplicate.as_mut()).await);
+    assert!(manager.begin_worktree_removal(&canonical).is_err());
+    assert_eq!(manager.status().await.total_spawns, 2);
+
+    manager.in_flight_spawns.lock().await.remove(&starting_key);
+    settle_starting.send_replace(Some(Err(worktree_removed_error())));
+    let duplicate_outcome = tokio::time::timeout(Duration::from_secs(10), duplicate)
+        .await
+        .expect("duplicate removal must settle with the first one");
+    assert_eq!(duplicate_outcome, WorktreeRemovalOutcome::none());
+    assert!(!is_process_group_alive(old_pid));
+    let fresh_pid = tokio::time::timeout(Duration::from_secs(10), recreated)
+        .await
+        .expect("recreated worktree must be released after retirement");
+    assert_ne!(fresh_pid, old_pid);
+    assert!(is_process_group_alive(fresh_pid));
+    assert!(is_process_group_alive(sibling_pid));
+    assert!(wt.join(".git").is_file());
+    assert!(wt.join("src/lib.rs").is_file());
+    let status = manager.status().await;
+    assert_eq!(status.total_spawns, 3);
+    assert_eq!(status.active_instances, 2);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_removal_shares_kept_result_and_takes_over_only_unstarted_removal() {
+    let tmp = TempTestDir::new("retire-duplicate-kept");
+    let (repo, wt) = create_repo_with_linked_worktree(&tmp);
+    let canonical = fs::canonicalize(&wt).unwrap();
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(wrapper));
+
+    let kept = WorktreeRemovalOutcome {
+        status: "kept_changes",
+        message: Some("kept by first removal".to_string()),
+    };
+    let first = claim_removal(&manager, &canonical);
+    {
+        let mut duplicate = std::pin::pin!(remove_session_worktree_safely(
+            Some(&manager),
+            Some(&repo),
+            &wt
+        ));
+        assert!(is_pending_after_poll(duplicate.as_mut()).await);
+        first.finish(kept.clone());
+        assert_eq!(duplicate.await, kept);
+        assert!(wt.exists());
+    }
+
+    let cancelled_before_git = claim_removal(&manager, &canonical);
+    let mut next = std::pin::pin!(remove_session_worktree_safely(
+        Some(&manager),
+        Some(&repo),
+        &wt
+    ));
+    assert!(is_pending_after_poll(next.as_mut()).await);
+    drop(cancelled_before_git);
+    assert_eq!(next.await.status, "removed");
+    assert!(!wt.exists());
+
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retry_after_abandoned_spawn_rejects_symlink_replaced_root() {
+    let tmp = TempTestDir::new("retire-retry-root");
+    let files = [("src/lib.rs", "warm\n")];
+    let wt = tmp.create_worktree("wt", &files);
+    let sibling = tmp.create_worktree("wt-sibling", &files);
+    let root = CanonicalWorktreeRoot::parse(&wt.display().to_string()).unwrap();
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(wrapper));
+    warm_worktree(&manager, &wt, LspLanguage::Rust).await;
+    let key = InstanceKey {
+        language: LspLanguage::Rust,
+        worktree_root: root.path().to_path_buf(),
+    };
+    let old = manager.instances.lock().await.remove(&key).unwrap();
+
+    let (caller, callers) = tokio::sync::mpsc::channel::<()>(1);
+    let (settle, outcome) = watch::channel(None);
+    manager.in_flight_spawns.lock().await.insert(
+        key.clone(),
+        Arc::new(InFlightSpawn {
+            callers: caller.downgrade(),
+            worktree_removed: watch::Sender::new(false),
+            outcome,
+        }),
+    );
+    drop((caller, callers));
+    let mut waiting = std::pin::pin!(manager.get_or_spawn_with_guard(&key, &root));
+    assert!(is_pending_after_poll(waiting.as_mut()).await);
+
+    manager.instances.lock().await.insert(key.clone(), old);
+    fs::remove_dir_all(&wt).unwrap();
+    std::os::unix::fs::symlink(&sibling, &wt).unwrap();
+    manager.in_flight_spawns.lock().await.remove(&key);
+    settle.send_replace(Some(Err(worktree_removed_error())));
+    let retried = tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("settled spawn must release waiting callers");
+    let Err(err) = retried else {
+        panic!("replaced root must not reuse the old LSP");
+    };
+    assert_eq!(err.code, "invalid_worktree_root");
+
+    manager.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn externally_deleted_worktree_retires_lsp_even_when_caller_is_cancelled() {
+    let tmp = TempTestDir::new("retire-external");
+    let (repo, wt) = create_repo_with_linked_worktree(&tmp);
+    let canonical = fs::canonicalize(&wt).unwrap();
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let (manager, _tx) = start_worktree_lifetime_manager(&tmp, config_with_fake_rust(wrapper));
+    let old_pid = warm_worktree(&manager, &wt, LspLanguage::Rust).await;
+
+    let (caller, _callers) = tokio::sync::mpsc::channel(1);
+    let (settle_starting, outcome) = watch::channel(None);
+    let starting_stopped = watch::Sender::new(false);
+    let mut retirement_started = starting_stopped.subscribe();
+    let starting_key = InstanceKey {
+        language: LspLanguage::TypeScript,
+        worktree_root: canonical.clone(),
+    };
+    manager.in_flight_spawns.lock().await.insert(
+        starting_key.clone(),
+        Arc::new(InFlightSpawn {
+            callers: caller.downgrade(),
+            worktree_removed: starting_stopped,
+            outcome,
+        }),
+    );
+
+    let mut removing = Box::pin(remove_session_worktree_safely(
+        Some(&manager),
+        Some(&repo),
+        &wt,
+    ));
+    assert!(is_pending_after_poll(removing.as_mut()).await);
+    fs::remove_dir_all(&wt).unwrap();
+    let Err(mut settled) = manager.begin_worktree_removal(&canonical) else {
+        panic!("removal must already be claimed");
+    };
+    tokio::select! {
+        outcome = &mut removing => panic!("returned before retirement: {outcome:?}"),
+        started = tokio::time::timeout(
+            Duration::from_secs(10),
+            retirement_started.wait_for(|started| *started),
+        ) => {
+            started.expect("external deletion must reach retirement").unwrap();
+        }
+    }
+    drop(removing);
+    assert!(is_process_group_alive(old_pid));
+
+    manager.in_flight_spawns.lock().await.remove(&starting_key);
+    settle_starting.send_replace(Some(Err(worktree_removed_error())));
+    let outcome = tokio::time::timeout(Duration::from_secs(10), settled.wait_for(Option::is_some))
+        .await
+        .expect("cancelled caller must not stop retirement")
+        .unwrap()
+        .clone();
+    assert_eq!(outcome, Some(WorktreeRemovalOutcome::none()));
+    assert!(!is_process_group_alive(old_pid));
+    assert_eq!(manager.status().await.active_instances, 0);
+
+    manager.shutdown().await;
+}
+
 #[tokio::test]
 async fn scheduled_worktree_cleanup_retires_only_lsp_of_removed_worktree() {
     let tmp = TempTestDir::new("retire-cleanup");
@@ -4087,7 +4349,7 @@ async fn scheduled_worktree_cleanup_retires_only_lsp_of_removed_worktree() {
         &db,
         &data_dir,
         af_desk_db::write::now_millis(),
-        Some(&*manager),
+        Some(&manager),
     )
     .await;
 

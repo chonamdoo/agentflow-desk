@@ -2892,7 +2892,7 @@ pub async fn handle(
                     } else {
                         let lsp_manager = ctx.state.lsp_manager();
                         let outcome = remove_session_worktree_safely(
-                            lsp_manager.as_deref(),
+                            lsp_manager.as_ref(),
                             approved_repo.as_deref(),
                             Path::new(wt_path),
                         )
@@ -4268,130 +4268,170 @@ async fn resolve_git_path(dir: &Path, flag: &str) -> Option<PathBuf> {
 }
 
 pub(crate) async fn remove_session_worktree_safely(
-    lsp_manager: Option<&crate::lsp_manager::LspManager>,
+    lsp_manager: Option<&Arc<crate::lsp_manager::LspManager>>,
     approved_repo_root: Option<&Path>,
     worktree_path: &Path,
 ) -> WorktreeRemovalOutcome {
-    if !worktree_path.exists() {
-        return WorktreeRemovalOutcome::none();
-    }
-    let Some(repo_root) = approved_repo_root.filter(|p| p.is_dir()) else {
-        return WorktreeRemovalOutcome {
-            status: "skipped_external",
-            message: Some(
-                "Skipped teardown for worktree without an approved project repository".to_string(),
-            ),
+    let (canon_repo, canon_wt, removal) = loop {
+        if !worktree_path.exists() {
+            return WorktreeRemovalOutcome::none();
+        }
+        let Some(repo_root) = approved_repo_root.filter(|p| p.is_dir()) else {
+            return WorktreeRemovalOutcome {
+                status: "skipped_external",
+                message: Some(
+                    "Skipped teardown for worktree without an approved project repository"
+                        .to_string(),
+                ),
+            };
         };
-    };
-    let (Ok(canon_repo), Ok(canon_wt)) =
-        (fs::canonicalize(repo_root), fs::canonicalize(worktree_path))
-    else {
-        return WorktreeRemovalOutcome {
-            status: "skipped_external",
-            message: Some(
-                "Skipped teardown because repository or worktree path could not be resolved"
-                    .to_string(),
-            ),
+        let (Ok(canon_repo), Ok(canon_wt)) =
+            (fs::canonicalize(repo_root), fs::canonicalize(worktree_path))
+        else {
+            return WorktreeRemovalOutcome {
+                status: "skipped_external",
+                message: Some(
+                    "Skipped teardown because repository or worktree path could not be resolved"
+                        .to_string(),
+                ),
+            };
         };
-    };
-    if canon_wt == canon_repo {
-        return WorktreeRemovalOutcome {
-            status: "skipped_external",
-            message: Some(
-                "Skipped teardown because worktree path points to the main repository root"
-                    .to_string(),
-            ),
+        if canon_wt == canon_repo {
+            return WorktreeRemovalOutcome {
+                status: "skipped_external",
+                message: Some(
+                    "Skipped teardown because worktree path points to the main repository root"
+                        .to_string(),
+                ),
+            };
+        }
+        let Some(manager) = lsp_manager else {
+            break (canon_repo, canon_wt, None);
         };
-    }
-    let removal = match lsp_manager {
-        Some(manager) => Some(manager.begin_worktree_removal(&canon_wt).await),
-        None => None,
+        let mut pending = match manager.begin_worktree_removal(&canon_wt) {
+            Ok(removal) => break (canon_repo, canon_wt, Some(removal)),
+            Err(pending) => pending,
+        };
+        let settled = pending
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|outcome| outcome.clone());
+        match settled {
+            Some(outcome) if outcome.status == "removed" => return WorktreeRemovalOutcome::none(),
+            Some(outcome) => return outcome,
+            None => {}
+        }
     };
+    let verified = match verify_worktree_removable(&canon_repo, &canon_wt).await {
+        Err(_) if !canon_wt.exists() => Err(WorktreeRemovalOutcome::none()),
+        verified => verified,
+    };
+    tokio::spawn(async move {
+        let outcome = match verified {
+            Ok(()) => run_git_worktree_remove(&canon_repo, &canon_wt).await,
+            Err(outcome) => outcome,
+        };
+        if let Some(removal) = removal {
+            if matches!(outcome.status, "removed" | "none") || !canon_wt.exists() {
+                removal.retire().await;
+            }
+            removal.finish(outcome.clone());
+        }
+        outcome
+    })
+    .await
+    .unwrap_or_else(|err| WorktreeRemovalOutcome {
+        status: "failed",
+        message: Some(format!("Worktree removal task ended unexpectedly: {err}")),
+    })
+}
+
+async fn verify_worktree_removable(
+    canon_repo: &Path,
+    canon_wt: &Path,
+) -> Result<(), WorktreeRemovalOutcome> {
     if !canon_wt.exists() {
-        return WorktreeRemovalOutcome::none();
+        return Err(WorktreeRemovalOutcome::none());
     }
     let git_entry = canon_wt.join(".git");
     let is_linked_gitfile = fs::symlink_metadata(&git_entry)
         .map(|meta| meta.file_type().is_file())
         .unwrap_or(false);
     if !is_linked_gitfile {
-        return WorktreeRemovalOutcome {
+        return Err(WorktreeRemovalOutcome {
             status: "skipped_external",
             message: Some(
                 "Skipped teardown because target is not a linked git worktree".to_string(),
             ),
-        };
+        });
     }
     let (Some(repo_common), Some(wt_common), Some(wt_toplevel)) = (
-        resolve_git_path(&canon_repo, "--git-common-dir").await,
-        resolve_git_path(&canon_wt, "--git-common-dir").await,
-        resolve_git_path(&canon_wt, "--show-toplevel").await,
+        resolve_git_path(canon_repo, "--git-common-dir").await,
+        resolve_git_path(canon_wt, "--git-common-dir").await,
+        resolve_git_path(canon_wt, "--show-toplevel").await,
     ) else {
-        return WorktreeRemovalOutcome {
+        return Err(WorktreeRemovalOutcome {
             status: "skipped_external",
             message: Some(
                 "Skipped teardown because git common directory could not be verified".to_string(),
             ),
-        };
+        });
     };
     if repo_common != wt_common || wt_toplevel != canon_wt {
-        return WorktreeRemovalOutcome {
+        return Err(WorktreeRemovalOutcome {
             status: "skipped_external",
             message: Some(
                 "Skipped teardown because worktree belongs to an unapproved external repository"
                     .to_string(),
             ),
-        };
+        });
     }
 
     let porcelain = git_command()
         .arg("-C")
-        .arg(&canon_wt)
+        .arg(canon_wt)
         .args(["status", "--porcelain", "--untracked-files=all"])
         .output()
         .await;
     match porcelain {
         Ok(out) if out.status.success() => {
             if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-                return WorktreeRemovalOutcome {
+                return Err(WorktreeRemovalOutcome {
                     status: "kept_changes",
                     message: Some(
                         "The worktree has uncommitted or untracked changes, so it was kept"
                             .to_string(),
                     ),
-                };
+                });
             }
+            Ok(())
         }
-        _ => {
-            return WorktreeRemovalOutcome {
-                status: "kept_changes",
-                message: Some(
-                    "Could not confirm clean git status before removal, so the worktree was kept"
-                        .to_string(),
-                ),
-            };
-        }
+        _ => Err(WorktreeRemovalOutcome {
+            status: "kept_changes",
+            message: Some(
+                "Could not confirm clean git status before removal, so the worktree was kept"
+                    .to_string(),
+            ),
+        }),
     }
+}
 
+async fn run_git_worktree_remove(canon_repo: &Path, canon_wt: &Path) -> WorktreeRemovalOutcome {
     let remove_out = git_command()
         .arg("-C")
-        .arg(&canon_repo)
+        .arg(canon_repo)
         .arg("worktree")
         .arg("remove")
         .arg("--")
-        .arg(&canon_wt)
+        .arg(canon_wt)
         .output()
         .await;
     match remove_out {
-        Ok(out) if out.status.success() => {
-            if let Some(removal) = removal {
-                removal.retire().await;
-            }
-            WorktreeRemovalOutcome {
-                status: "removed",
-                message: None,
-            }
-        }
+        Ok(out) if out.status.success() => WorktreeRemovalOutcome {
+            status: "removed",
+            message: None,
+        },
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let msg = if stderr.is_empty() {
