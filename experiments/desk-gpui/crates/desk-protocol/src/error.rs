@@ -2,6 +2,9 @@ use thiserror::Error;
 
 use crate::inbox::AF_INBOX_READ_ONLY_CODE;
 
+const DEVICE_SCOPE_CODE: &str = "forbidden";
+const DEVICE_SCOPE_MESSAGE: &str = "This endpoint is not permitted for this mobile session.";
+
 /// Errors returned by `desk-protocol` operations.
 #[derive(Debug, Error)]
 pub enum DeskError {
@@ -59,12 +62,17 @@ impl DeskError {
     }
 
     pub fn is_read_only_device(&self) -> bool {
-        matches!(
-            self,
-            Self::HttpStatus { status: 403, message }
-                if message.contains("\"forbidden\"")
-                    && message.contains("not permitted for this mobile session")
-        )
+        let Self::HttpStatus {
+            status: 403,
+            message,
+        } = self
+        else {
+            return false;
+        };
+        serde_json::from_str::<serde_json::Value>(message).is_ok_and(|body| {
+            body["error"]["code"] == DEVICE_SCOPE_CODE
+                && body["error"]["message"] == DEVICE_SCOPE_MESSAGE
+        })
     }
 
     pub fn is_attach_loop_not_running(&self) -> bool {

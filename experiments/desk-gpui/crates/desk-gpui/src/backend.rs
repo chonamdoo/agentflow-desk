@@ -9575,7 +9575,7 @@ enum BotPromptReply {
     Ticket(u64),
 }
 
-const BOT_SEND_OFFLINE_KO: &str =
+pub(crate) const BOT_SEND_OFFLINE_KO: &str =
     "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.";
 
 async fn bot_send_failure(tx: &ScopedTx, err: &DeskError) -> String {
@@ -16255,15 +16255,37 @@ Idle: 2
         let (ui_tx, rx) = async_channel::unbounded();
         let backend = BackendController::new(Arc::new(runtime), ui_tx);
         let (_, tx) = backend.scoped_client();
-        let refusal = |status, code: &str, message: &str| DeskError::HttpStatus {
-            status,
-            message: serde_json::json!({ "error": { "code": code, "message": message } })
-                .to_string(),
+        let http = |status, message: String| DeskError::HttpStatus { status, message };
+        let refusal = |status, code: &str, message: &str| {
+            http(
+                status,
+                serde_json::json!({ "error": { "code": code, "message": message } }).to_string(),
+            )
         };
         let device = "This endpoint is not permitted for this mobile session.";
         for (err, locks) in [
             (refusal(403, "forbidden", device), true),
             (refusal(403, "forbidden", "Local owner only."), false),
+            (
+                refusal(
+                    403,
+                    "forbidden",
+                    "File export is not permitted for this mobile session.",
+                ),
+                false,
+            ),
+            (
+                http(
+                    403,
+                    serde_json::json!({
+                        "error": { "code": "forbidden", "message": "Local owner only." },
+                        "detail": device,
+                    })
+                    .to_string(),
+                ),
+                false,
+            ),
+            (http(403, format!("\"forbidden\" {device}")), false),
             (refusal(403, "estop_active", device), false),
             (refusal(409, "forbidden", device), false),
             (DeskError::Transport("connection refused".into()), false),

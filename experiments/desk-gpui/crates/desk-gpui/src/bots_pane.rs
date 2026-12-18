@@ -7226,9 +7226,19 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub(crate) fn read_only_send_reason(&self) -> Option<&'static str> {
+        (self.read_only_send && self.connected).then_some(READ_ONLY_SEND_NOTICE)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn room_delivery_error(&self, room_id: &str) -> Option<&str> {
+        self.room_deliveries.get(room_id)?.error.as_deref()
+    }
+
     fn read_only_send_notice(&self, palette: &ThemePalette) -> Option<gpui::Div> {
         let probe = self.layout_probe.clone();
-        (self.read_only_send && !self.composer.text().is_empty()).then(|| {
+        let reason = self.read_only_send_reason()?;
+        (!self.composer.text().is_empty()).then(|| {
             div()
                 .when_some(probe, |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
@@ -7243,7 +7253,7 @@ impl BotsPane {
                 .pt(px(space::S2U))
                 .child(render_needs_notice(
                     "bots-read-only-send-notice",
-                    READ_ONLY_SEND_NOTICE,
+                    reason,
                     palette,
                 ))
         })
@@ -8269,7 +8279,7 @@ impl BotsPane {
         }
     }
 
-    fn retry_bot_working_turn(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn retry_bot_working_turn(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         if self.scope_is_unverified() || self.read_only_send {
             return;
         }
@@ -13867,8 +13877,8 @@ impl BotsPane {
         let submit_style =
             room_submit_button_style(palette, can_submit, is_running, active_send_mode);
         let submit_tooltip = room_submit_button_tooltip(is_running, active_send_mode);
-        let placeholder: SharedString = if self.read_only_send {
-            READ_ONLY_SEND_NOTICE.into()
+        let placeholder: SharedString = if let Some(reason) = self.read_only_send_reason() {
+            reason.into()
         } else {
             room_composer_placeholder(self.connected, self.host_mode, self.estop_active, room)
                 .into()
@@ -14637,8 +14647,8 @@ impl BotsPane {
         let (submit_bg, submit_fg) = primary_action_style(palette, can_submit);
         let current_text = self.composer.text().to_string();
 
-        let placeholder: SharedString = if self.read_only_send {
-            READ_ONLY_SEND_NOTICE.into()
+        let placeholder: SharedString = if let Some(reason) = self.read_only_send_reason() {
+            reason.into()
         } else if !self.connected {
             "원격 연결이 끊겨 새 봇 요청이 잠겨 있습니다.".into()
         } else if self.host_mode == HostMode::BootHold {
