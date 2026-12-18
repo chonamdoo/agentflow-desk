@@ -999,6 +999,10 @@ impl DiffPane {
         self.filter_focused && self.draft_focused == self.editing_analysis_draft()
     }
 
+    fn file_filter_focused(&self) -> bool {
+        self.input_focused() && !self.draft_focused && self.active_tab == InspectorTab::Files
+    }
+
     fn accept_input(&mut self, text: &str) -> Option<String> {
         if self.editing_analysis_draft() {
             if !code_analysis::is_single_line(text) {
@@ -2707,8 +2711,7 @@ impl DiffPane {
         let query = self.filter_composer.text().to_string();
         let has_query = !query.trim().is_empty();
         let is_focused = self.focus_handle.is_focused(window);
-        let filter_active =
-            is_focused && self.input_focused() && self.active_tab == InspectorTab::Files;
+        let filter_active = is_focused && self.file_filter_focused();
         let filter_caret_visible = CursorBlink::sync(
             self,
             |v| &mut v.cursor_blink,

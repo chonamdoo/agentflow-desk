@@ -24,9 +24,12 @@ const UNCONFIRMED: &str = "현재 미리보기의 진단을 확인할 수 없습
 const UNREACHABLE: &str = "이 위치로 이동할 수 없습니다.";
 const MISMATCH: &str =
     "미리보기가 서버가 분석한 내용과 달라 이동할 수 없습니다. 그 파일을 열어 다시 분석하세요.";
+const UNPROVEN: &str =
+    "서버가 분석한 내용을 알 수 없어 이동할 수 없습니다. 그 파일을 먼저 진단하세요.";
 const NO_SERVER: &str = "언어 서버가 없습니다. 설치 없이 편집을 계속할 수 있습니다.";
 
 type Lines = BTreeMap<usize, String>;
+type Proof = Result<Vec<u8>, &'static str>;
 type Synced = HashMap<(String, String), Option<(u32, Vec<u8>)>>;
 type Outcome = Result<Report, &'static str>;
 
@@ -153,7 +156,7 @@ struct Row {
     byte: usize,
     column: usize,
     message: String,
-    text: Option<Vec<u8>>,
+    proof: Proof,
 }
 
 #[derive(Debug)]
@@ -174,20 +177,22 @@ fn result_paths(reply: &ReadResult, project_files: &HashSet<String>) -> HashSet<
         .collect()
 }
 
-fn agreed_text(
+fn target_proof(
     synced: &Synced,
     root: &str,
     pid: u32,
     file: &SessionFileContentResponse,
     drafts: &Drafts,
-) -> Option<Vec<u8>> {
-    let local = fingerprint(&drafts.text(file)?);
+) -> Proof {
     let server = match synced.get(&(root.to_owned(), file.path.clone())) {
-        Some(None) => return None,
-        Some(Some((last, text))) if *last == pid => text.clone(),
-        _ => fingerprint(&file.content),
+        Some(Some((last, text))) if *last == pid => text,
+        _ => return Err(UNPROVEN),
     };
-    (server == local).then_some(local)
+    drafts
+        .text(file)
+        .map(|text| fingerprint(&text))
+        .filter(|local| local == server)
+        .ok_or(MISMATCH)
 }
 
 fn locate(
@@ -197,15 +202,15 @@ fn locate(
     sent: &Target,
     synced: &Synced,
 ) -> (usize, Vec<Row>) {
-    let texts: HashMap<&str, Option<Vec<u8>>> = sources
+    let targets: HashMap<&str, (&SessionFileContentResponse, Proof)> = sources
         .iter()
         .map(|(path, file)| {
-            let text = if *path == sent.path {
-                Some(sent.preview.clone())
+            let proof = if *path == sent.path {
+                Ok(sent.preview.clone())
             } else {
-                agreed_text(synced, &sent.root, reply.pid, file, drafts)
+                target_proof(synced, &sent.root, reply.pid, file, drafts)
             };
-            (path.as_str(), text)
+            (path.as_str(), (file, proof))
         })
         .collect();
     let mut total = 0;
@@ -218,14 +223,13 @@ fn locate(
     for (location, message) in entries {
         let line = location.range.start_line as usize;
         let byte = location.range.start_character as usize;
-        let Some(file) = sources
-            .get(&location.path)
+        let Some((file, proof)) = targets
+            .get(location.path.as_str())
             .filter(|_| location.range.encoding == "utf-8")
         else {
             continue;
         };
-        let text = texts.get(location.path.as_str()).cloned().flatten();
-        let column = if text.is_none() {
+        let column = if proof.is_err() {
             0
         } else if let Some(prefix) = drafts.line(file, line).and_then(|text| text.get(..byte)) {
             prefix.chars().count() + 1
@@ -240,7 +244,7 @@ fn locate(
                 byte,
                 column,
                 message: message.to_owned(),
-                text,
+                proof: proof.clone(),
             });
         }
     }
@@ -303,28 +307,22 @@ impl Analysis {
         current: Option<&Target>,
         outcome: Option<Outcome>,
     ) {
-        if !self.finish(serial) {
-            return;
-        }
-        let key = (sent.root.clone(), sent.path.clone());
-        if let Some(Ok(report)) = &outcome
-            && report.reply.supported
-        {
-            self.synced
-                .insert(key.clone(), Some((report.reply.pid, sent.preview.clone())));
-        }
-        if current != Some(sent) {
+        if !self.finish(serial) || current != Some(sent) {
             return;
         }
         let mut outcome = outcome.unwrap_or(Err(INTERRUPTED));
-        let unconfirmed = outcome.as_ref().is_ok_and(|report| {
-            sent.operation == Operation::Diagnostics
-                && report.reply.supported
-                && !self.confirm(sent, &report.reply)
-        });
-        if unconfirmed {
-            self.synced.insert(key, None);
-            outcome = Err(UNCONFIRMED);
+        if let Ok(report) = &outcome
+            && report.reply.supported
+        {
+            let proven =
+                sent.operation != Operation::Diagnostics || self.confirm(sent, &report.reply);
+            self.synced.insert(
+                (sent.root.clone(), sent.path.clone()),
+                proven.then(|| (report.reply.pid, sent.preview.clone())),
+            );
+            if !proven {
+                outcome = Err(UNCONFIRMED);
+            }
         }
         self.outcome = Some(outcome);
     }
@@ -571,6 +569,7 @@ impl DiffPane {
         if self.analysis.cycle != cycle {
             self.analysis.invalidate();
             self.analysis.confirmed.clear();
+            self.analysis.synced.clear();
             self.analysis.cycle = cycle;
         }
     }
@@ -771,7 +770,7 @@ impl DiffPane {
         path: String,
         line: usize,
         byte: usize,
-        expected: Option<Vec<u8>>,
+        proof: Proof,
         cx: &mut Context<Self>,
     ) {
         self.sync_analysis_connection();
@@ -779,12 +778,23 @@ impl DiffPane {
         if !self.analysis_enabled() || !self.commit_analysis_draft() {
             return;
         }
-        let Some(expected) = expected else {
-            self.analysis.fail(MISMATCH);
-            return;
+        let expected = match proof {
+            Ok(expected) => expected,
+            Err(message) => {
+                self.analysis.fail(message);
+                return;
+            }
         };
         if self.selected_file_path.as_ref() == Some(&path) {
-            self.select_analysis_line(line, byte);
+            let shown = self
+                .loaded_file
+                .as_ref()
+                .and_then(|file| self.analysis.preview(file).ok());
+            if shown.is_some_and(|text| fingerprint(&text) == expected) {
+                self.select_analysis_line(line, byte);
+            } else {
+                self.analysis.fail(MISMATCH);
+            }
             return;
         }
         let (Some(runtime), Some(client), Some(session)) = (
@@ -977,11 +987,11 @@ impl DiffPane {
             .max_h(px(dim::legacy::D80));
         for (ix, row) in report.rows.iter().enumerate() {
             let (path, line, byte) = (row.path.clone(), row.line, row.byte);
-            let expected = row.text.clone();
-            let place = if expected.is_some() {
-                format!("{}열", row.column)
-            } else {
-                "이동 불가(미리보기 불일치)".to_owned()
+            let proof = row.proof.clone();
+            let place = match proof {
+                Ok(_) => format!("{}열", row.column),
+                Err(UNPROVEN) => "이동 불가(서버 분석 내용 미확인)".to_owned(),
+                Err(_) => "이동 불가(미리보기 불일치)".to_owned(),
             };
             rows = rows.child(
                 div()
@@ -991,7 +1001,7 @@ impl DiffPane {
                     .on_click(cx.listener(move |pane, _, _, cx| {
                         pane.sync_analysis_connection();
                         if pane.analysis.serial == serial {
-                            pane.follow_location(path.clone(), line, byte, expected.clone(), cx);
+                            pane.follow_location(path.clone(), line, byte, proof.clone(), cx);
                         }
                     }))
                     .child(format!(
@@ -1357,22 +1367,80 @@ mod tests {
     #[test]
     fn code_analysis_refuses_positions_for_text_the_server_does_not_hold() {
         let source = file("b.rs", "one\n");
+        let moved = file("b.rs", "new\none\n");
         let key = ("/project".to_owned(), "b.rs".to_owned());
         let mut drafts = Drafts::default();
         let mut synced = Synced::new();
-        let agreed = |synced: &Synced, drafts: &Drafts| {
-            agreed_text(synced, "/project", 7, &source, drafts).is_some()
+        let proof = |synced: &Synced, file: &SessionFileContentResponse, drafts: &Drafts| {
+            target_proof(synced, "/project", 7, file, drafts)
         };
-        assert!(agreed(&synced, &drafts));
+        assert_eq!(proof(&synced, &source, &drafts), Err(UNPROVEN));
+        synced.insert(key.clone(), Some((7, fingerprint("one\n"))));
+        assert_eq!(proof(&synced, &source, &drafts), Ok(fingerprint("one\n")));
+        assert_eq!(proof(&synced, &moved, &drafts), Err(MISMATCH));
+        assert_eq!(
+            target_proof(&synced, "/other", 7, &source, &drafts),
+            Err(UNPROVEN)
+        );
         drafts.set(&source, 0, "ONE");
-        assert!(!agreed(&synced, &drafts));
+        assert_eq!(proof(&synced, &source, &drafts), Err(MISMATCH));
         synced.insert(key.clone(), Some((7, fingerprint("ONE\n"))));
-        assert!(agreed(&synced, &drafts));
+        assert_eq!(proof(&synced, &source, &drafts), Ok(fingerprint("ONE\n")));
         drafts.unset(&source, 0);
-        assert!(!agreed(&synced, &drafts));
-        synced.insert(key.clone(), Some((6, fingerprint("ONE\n"))));
-        assert!(agreed(&synced, &drafts));
+        assert_eq!(proof(&synced, &source, &drafts), Err(MISMATCH));
+        synced.insert(key.clone(), Some((6, fingerprint("one\n"))));
+        assert_eq!(proof(&synced, &source, &drafts), Err(UNPROVEN));
         synced.insert(key, None);
-        assert!(!agreed(&synced, &drafts));
+        assert_eq!(proof(&synced, &source, &drafts), Err(UNPROVEN));
+    }
+
+    #[test]
+    fn code_analysis_late_replies_never_replace_the_synced_proof() {
+        let (sent_b, sent_c) = (target("b", 0, 0), target("c", 0, 0));
+        let key = ("/project".to_owned(), "a.rs".to_owned());
+        let proven = Some((7, sent_c.preview.clone()));
+        let mut state = Analysis::default();
+        settle(&mut state, &sent_c, Some(Ok(report(7, 3, 3))));
+        assert_eq!(state.synced[&key], proven);
+        for (pid, revision, generation) in [(7, 2, 2), (7, 4, 4), (8, 1, 1)] {
+            for current in [Some(&sent_c), None] {
+                let serial = state.begin();
+                let late = report(pid, revision, generation);
+                state.complete(serial, &sent_b, current, Some(Ok(late)));
+                assert!(!state.pending && state.outcome.is_none());
+                assert_eq!(state.synced[&key], proven);
+                assert_eq!(version(&state), Some(3));
+            }
+        }
+        settle(&mut state, &sent_b, Some(Ok(report(7, 2, 2))));
+        assert!(matches!(state.outcome, Some(Err(UNCONFIRMED))));
+        assert_eq!(state.synced[&key], None);
+        settle(&mut state, &sent_b, Some(Ok(report(8, 1, 1))));
+        assert_eq!(state.synced[&key], Some((8, sent_b.preview.clone())));
+    }
+
+    #[test]
+    fn code_analysis_rows_carry_target_proof_or_reason() {
+        let mut reply = report(7, 1, 1).reply;
+        reply.locations = serde_json::from_value(json!([
+            {"path":"b.rs","range":{"startLine":0,"startCharacter":2,"encoding":"utf-8"}}
+        ]))
+        .unwrap();
+        let sources = HashMap::from([("b.rs".to_owned(), file("b.rs", "one\n"))]);
+        let key = ("/project".to_owned(), "b.rs".to_owned());
+        let held = fingerprint("one\n");
+        let sent = target("a", 0, 0);
+        for (entry, proof, column) in [
+            (None, Err(UNPROVEN), 0),
+            (Some(None), Err(UNPROVEN), 0),
+            (Some(Some((6, held.clone()))), Err(UNPROVEN), 0),
+            (Some(Some((7, fingerprint("old\n")))), Err(MISMATCH), 0),
+            (Some(Some((7, held.clone()))), Ok(held.clone()), 3),
+        ] {
+            let synced: Synced = entry.map(|last| (key.clone(), last)).into_iter().collect();
+            let (total, rows) = locate(&reply, &sources, &Drafts::default(), &sent, &synced);
+            assert_eq!(total, 1);
+            assert_eq!((&rows[0].proof, rows[0].column), (&proof, column));
+        }
     }
 }
