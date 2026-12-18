@@ -21,10 +21,13 @@ use crate::bot_chat_runner::{
     execute_bot_turn_with_gate, prepare_bot_chat_turn,
 };
 use crate::event_hub::{Batch4State, sync_db_events_and_notify};
+use crate::lsp_manager::LspManager;
 use crate::power_gate::{BeforeDeliveryGate, PowerGate};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::{Batch3Context, Batch3State};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
+use crate::worktree_identity::WorktreeIdentity;
+use crate::worktree_retirement::{SessionWorktreeCleanup, WorktreeRetirement};
 
 const MAX_CALENDAR_WINDOW_MS: i64 = 62 * 86_400_000;
 const DEFAULT_CALENDAR_WINDOW_MS: i64 = 7 * 86_400_000;
@@ -3479,7 +3482,12 @@ pub async fn run_routine_scheduler_tick(
     }
 }
 
-pub async fn run_worktree_cleanup_tick(db: &Arc<DeskDb>, data_dir: &Path, now_ms: i64) -> usize {
+pub async fn run_worktree_cleanup_tick(
+    db: &Arc<DeskDb>,
+    data_dir: &Path,
+    now_ms: i64,
+    lsp_manager: Option<Arc<LspManager>>,
+) -> usize {
     let wt_cfg = read_worktrees_settings(&read_settings_json(data_dir));
     if !wt_cfg.cleanup {
         return 0;
@@ -3504,41 +3512,39 @@ pub async fn run_worktree_cleanup_tick(db: &Arc<DeskDb>, data_dir: &Path, now_ms
         let sid_c = sid.clone();
         let wt_c = wt_path.clone();
         let pid_c = project_id.clone();
-        let Ok((shared, approved_repo, peers)) = run_db(db, move |d| {
-            let shared = d.has_other_live_session_in_worktree(&sid_c, &wt_c)?;
-            if shared {
-                return Ok((true, None, Vec::new()));
+        let Ok(Some((probe, approved_repo, peer_ids))) = run_db(db, move |d| {
+            let probe = WorktreeIdentity::capture(Path::new(wt_c.trim()));
+            if d.has_other_live_session_in_worktree(&sid_c, &wt_c)? {
+                return Ok(None);
             }
             let repo = pid_c
                 .as_deref()
                 .and_then(|pid| d.get_project(pid).ok())
                 .map(|p| PathBuf::from(p.path));
             let peers = d.find_sessions_referencing_worktree(&sid_c, &wt_c)?;
-            Ok((false, repo, peers))
+            Ok(Some((probe, repo, peers)))
         })
         .await
         else {
             continue;
         };
-        if shared {
-            continue;
+        let cleanup = SessionWorktreeCleanup {
+            db: Arc::clone(db),
+            session_id: sid,
+            worktree_path: wt_path,
+            peer_ids,
+            retirement: WorktreeRetirement {
+                approved_repo_root: approved_repo,
+                probe,
+                lsp_manager: lsp_manager.clone(),
+            },
         }
-        let outcome = crate::routes_batch3::sessions_inbox_orch::remove_session_worktree_safely(
-            approved_repo.as_deref(),
-            Path::new(&wt_path),
-        )
-        .await;
-        if outcome.status == "removed" {
-            let sid_m = sid.clone();
-            let wt_m = wt_path.clone();
-            if run_db(db, move |d| {
-                d.mark_worktree_removed_for_path(&sid_m, &wt_m, &peers)
-            })
+        .begin(None);
+        if cleanup
             .await
-            .is_ok()
-            {
-                removed += 1;
-            }
+            .is_ok_and(|result| result.outcome.is_removed() && result.session.is_some())
+        {
+            removed += 1;
         }
     }
     removed
@@ -3576,7 +3582,7 @@ pub fn spawn_routine_scheduler(
                     run_routine_scheduler_tick(&runtime, &power_gate, &mut sched_state, tick_now, &shutdown_rx).await;
                     if tick_now.saturating_sub(last_worktree_cleanup_ms) >= WORKTREE_CLEANUP_INTERVAL_MS {
                         last_worktree_cleanup_ms = tick_now;
-                        let _ = run_worktree_cleanup_tick(&runtime.db, &runtime.data_dir, tick_now).await;
+                        let _ = run_worktree_cleanup_tick(&runtime.db, &runtime.data_dir, tick_now, runtime.state.lsp_manager()).await;
                     }
                 }
                 ev_res = event_rx.recv(), if events_open => {

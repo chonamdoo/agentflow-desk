@@ -667,6 +667,72 @@ fi
 }
 
 #[tokio::test]
+async fn repeated_archive_never_deletes_a_same_path_same_head_replacement() {
+    let tmp = TempDirGuard::new("replacement");
+    let root = tmp.path();
+    let repo = root.join("repo");
+    init_git_repo(&repo);
+    let worktree = root.join("wt");
+    let worktree_str = worktree.to_str().expect("wt path");
+    let add_worktree = || {
+        run_git_sync(
+            &repo,
+            &["worktree", "add", "--detach", worktree_str, "HEAD"],
+        )
+    };
+    add_worktree();
+
+    let srv = spawn_test_server(root, None).await;
+    let port = srv.port();
+    let (st_proj, proj) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "replacement", "path": repo.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::CREATED);
+    let (st_sess, sess) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj["project"]["id"],
+            "role": "worker",
+            "provider": "claude",
+            "cwd": worktree_str
+        })),
+    )
+    .await;
+    assert_eq!(st_sess, StatusCode::CREATED);
+    let session_id = sess["sessionId"].as_str().expect("session id");
+    let db =
+        DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("open db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
+            af_desk_db::rusqlite::params![session_id, worktree_str],
+        )?;
+        Ok(())
+    })
+    .expect("set worktree_path");
+
+    let archive = format!("/api/sessions/{session_id}/archive");
+    let (st_first, first) = http_req(port, Method::POST, &archive, None).await;
+    assert_eq!(st_first, StatusCode::OK);
+    assert_eq!(first["worktree"]["status"], "removed", "{first}");
+    assert!(first["worktree"]["message"].is_null(), "{first}");
+    assert!(!worktree.exists());
+
+    add_worktree();
+    let (st_second, second) = http_req(port, Method::POST, &archive, None).await;
+    assert_eq!(st_second, StatusCode::OK);
+    assert_eq!(second["worktree"]["status"], "none", "{second}");
+    assert!(worktree.join("README.md").exists());
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn p0_2_worktree_coownership_fork_and_removed_cwd() {
     let tmp = TempDirGuard::new("worktree");
     let root = tmp.path();

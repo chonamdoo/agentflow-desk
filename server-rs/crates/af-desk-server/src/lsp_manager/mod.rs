@@ -10,6 +10,8 @@ pub mod routes;
 pub mod swarm_advisory;
 
 #[cfg(test)]
+mod retire_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, HashMap};
@@ -24,7 +26,9 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell, RwLock, watch};
+use tokio::task::JoinHandle;
 
+use crate::worktree_identity::{PathBinding, WorktreeIdentity, WorktreeProbe};
 use evidence::{AdvertisedLspCapabilities, LSP_EVIDENCE_SOURCE, LspCapabilityOp};
 use impact::{PreEditImpact, PreEditImpactInput, summarize_pre_edit_impact};
 use install::{
@@ -262,6 +266,7 @@ pub struct LspManagerStatus {
 
 struct ManagedInstance {
     key: InstanceKey,
+    identity: Arc<WorktreeIdentity>,
     connection: LspConnection,
     process: Mutex<Option<LspChildProcess>>,
     pid: u32,
@@ -337,7 +342,67 @@ impl Drop for ActiveRequestGuard {
     }
 }
 
-type InFlightSpawnCell = Arc<OnceCell<Result<Arc<ManagedInstance>, LspError>>>;
+struct InFlightSpawn {
+    identity: Arc<WorktreeIdentity>,
+    retired: watch::Sender<bool>,
+    cell: OnceCell<Result<Arc<ManagedInstance>, LspError>>,
+}
+
+impl InFlightSpawn {
+    fn new(identity: Arc<WorktreeIdentity>) -> Self {
+        Self {
+            identity,
+            retired: watch::Sender::new(false),
+            cell: OnceCell::new(),
+        }
+    }
+
+    fn retire(&self) {
+        self.retired.send_replace(true);
+    }
+
+    async fn wait_retired(&self) {
+        let _ = self.retired.subscribe().wait_for(|retired| *retired).await;
+    }
+
+    fn ensure_live(&self) -> Result<(), LspError> {
+        if *self.retired.borrow() {
+            return Err(worktree_replaced_error());
+        }
+        ensure_current_worktree(&self.identity)
+    }
+}
+
+fn worktree_replaced_error() -> LspError {
+    LspError::new(
+        StatusCode::CONFLICT,
+        "worktree_replaced",
+        "The worktree was retired or replaced while the language server was being prepared",
+    )
+    .with_fallback("Read/Grep/Glob")
+}
+
+fn ensure_current_worktree(identity: &WorktreeIdentity) -> Result<(), LspError> {
+    if identity.binding() == PathBinding::Same {
+        Ok(())
+    } else {
+        Err(worktree_replaced_error())
+    }
+}
+
+fn capture_worktree_identity(
+    root: &CanonicalWorktreeRoot,
+) -> Result<Arc<WorktreeIdentity>, LspError> {
+    match WorktreeIdentity::capture(root.path()) {
+        WorktreeProbe::Present(identity) if identity.path() == root.path() => Ok(identity),
+        WorktreeProbe::Present(_) | WorktreeProbe::Missing => Err(worktree_replaced_error()),
+        WorktreeProbe::Inaccessible(_) => Err(LspError::new(
+            StatusCode::FORBIDDEN,
+            "invalid_worktree_root",
+            "Worktree root directory could not be accessed",
+        )),
+    }
+}
 
 pub struct LspManager {
     data_dir: PathBuf,
@@ -349,7 +414,7 @@ pub struct LspManager {
     installs: Arc<LspInstallCoordinator>,
     db: Option<Arc<DeskDb>>,
     instances: Mutex<BTreeMap<InstanceKey, Arc<ManagedInstance>>>,
-    in_flight_spawns: Mutex<HashMap<InstanceKey, InFlightSpawnCell>>,
+    in_flight_spawns: Mutex<HashMap<InstanceKey, Arc<InFlightSpawn>>>,
     spawn_budget_lock: Mutex<()>,
     oom_trips: std::sync::Mutex<HashMap<InstanceKey, u32>>,
     lifecycle: RwLock<()>,
@@ -626,12 +691,14 @@ impl LspManager {
         let Ok(canonical) = CanonicalWorktreeRoot::parse(worktree_root) else {
             return by_lang;
         };
-        let target_root = canonical.path();
+        let Ok(identity) = capture_worktree_identity(&canonical) else {
+            return by_lang;
+        };
         let active: Vec<Arc<ManagedInstance>> = {
             let guard = self.instances.lock().await;
             guard
                 .values()
-                .filter(|inst| inst.key.worktree_root == target_root)
+                .filter(|inst| inst.identity.same_directory(&identity))
                 .cloned()
                 .collect()
         };
@@ -650,6 +717,7 @@ impl LspManager {
         }
         self.ensure_operational().await?;
         let root = CanonicalWorktreeRoot::parse(&req.worktree_root)?;
+        let identity = capture_worktree_identity(&root)?;
         let key = InstanceKey {
             language: req.language,
             worktree_root: root.path().to_path_buf(),
@@ -659,7 +727,7 @@ impl LspManager {
             .map(|ms| Duration::from_millis(ms.clamp(10, 60_000)))
             .unwrap_or(self.config.request_timeout);
 
-        let (instance, _guard) = self.get_or_spawn_with_guard(&key, &root).await?;
+        let (instance, _guard) = self.get_or_spawn_with_guard(&key, &root, &identity).await?;
         let lang_id = req.language.as_str();
         let initial_caps = instance.connection.effective_capabilities();
         let cap_op = LspCapabilityOp::from_read_query_kind(req.operation);
@@ -1051,6 +1119,63 @@ impl LspManager {
         Ok(false)
     }
 
+    pub fn begin_retire_worktree(
+        self: &Arc<Self>,
+        identity: Arc<WorktreeIdentity>,
+    ) -> JoinHandle<usize> {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let _lifecycle = manager.lifecycle.read().await;
+            manager
+                .retire_matching(|candidate| candidate.same_directory(&identity))
+                .await
+        })
+    }
+
+    pub fn begin_retire_displaced(self: &Arc<Self>) -> JoinHandle<usize> {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let _lifecycle = manager.lifecycle.read().await;
+            manager
+                .retire_matching(WorktreeIdentity::is_displaced)
+                .await
+        })
+    }
+
+    async fn retire_matching(
+        &self,
+        matches: impl Fn(&WorktreeIdentity) -> bool + Send + Sync,
+    ) -> usize {
+        self.in_flight_spawns.lock().await.retain(|_, flight| {
+            let retired = matches(&flight.identity);
+            if retired {
+                flight.retire();
+            }
+            !retired
+        });
+        let retired: Vec<Arc<ManagedInstance>> = {
+            let mut guard = self.instances.lock().await;
+            let keys: Vec<InstanceKey> = guard
+                .iter()
+                .filter(|(_, inst)| matches(&inst.identity))
+                .map(|(key, _)| key.clone())
+                .collect();
+            keys.iter().filter_map(|key| guard.remove(key)).collect()
+        };
+        let count = retired.len();
+        futures_util::future::join_all(retired.into_iter().map(|inst| async move {
+            self.record_retired_metrics(&inst);
+            inst.close_gracefully().await;
+        }))
+        .await;
+        count
+    }
+
+    fn close_displaced(&self, displaced: Arc<ManagedInstance>) {
+        self.record_retired_metrics(&displaced);
+        tokio::spawn(async move { displaced.close_gracefully().await });
+    }
+
     pub async fn shutdown(&self) {
         let _lifecycle = self.lifecycle.write().await;
         self.installs.cancel_all_active();
@@ -1069,6 +1194,11 @@ impl LspManager {
             self.shutdown_all_for_estop().await;
             return;
         }
+        self.in_flight_spawns
+            .lock()
+            .await
+            .retain(|_, flight| Arc::strong_count(flight) > 1);
+        self.retire_matching(WorktreeIdentity::is_displaced).await;
         self.enforce_rss_limits().await;
         let mut expired = Vec::new();
         {
@@ -1152,33 +1282,46 @@ impl LspManager {
         self: &Arc<Self>,
         key: &InstanceKey,
         root: &CanonicalWorktreeRoot,
+        identity: &Arc<WorktreeIdentity>,
     ) -> Result<(Arc<ManagedInstance>, ActiveRequestGuard), LspError> {
         let _lifecycle = self.lifecycle.read().await;
         {
             let mut map = self.instances.lock().await;
             if let Some(existing) = map.get(key).cloned() {
-                if !existing.is_exited().await {
+                if !existing.identity.same_directory(identity) {
+                    ensure_current_worktree(identity)?;
+                    map.remove(key);
+                    self.close_displaced(existing);
+                } else if !existing.is_exited().await {
                     let guard = existing.acquire_request_guard();
                     return Ok((existing, guard));
+                } else {
+                    map.remove(key);
+                    self.record_retired_metrics(&existing);
                 }
-                map.remove(key);
-                self.record_retired_metrics(&existing);
             }
         }
 
         self.check_circuit_breaker(key)?;
 
-        let cell = {
+        let flight = {
             let mut in_flight = self.in_flight_spawns.lock().await;
-            Arc::clone(
-                in_flight
-                    .entry(key.clone())
-                    .or_insert_with(|| Arc::new(OnceCell::new())),
-            )
+            match in_flight.get(key) {
+                Some(current) if current.identity.same_directory(identity) => Arc::clone(current),
+                _ => {
+                    ensure_current_worktree(identity)?;
+                    let fresh = Arc::new(InFlightSpawn::new(Arc::clone(identity)));
+                    if let Some(displaced) = in_flight.insert(key.clone(), Arc::clone(&fresh)) {
+                        displaced.retire();
+                    }
+                    fresh
+                }
+            }
         };
 
-        let result = cell
-            .get_or_init(|| async { self.spawn_instance_with_budget(key, root).await })
+        let result = flight
+            .cell
+            .get_or_init(|| async { self.spawn_instance_with_budget(key, root, &flight).await })
             .await
             .clone();
 
@@ -1186,7 +1329,7 @@ impl LspManager {
             let mut in_flight = self.in_flight_spawns.lock().await;
             if in_flight
                 .get(key)
-                .is_some_and(|current| Arc::ptr_eq(current, &cell))
+                .is_some_and(|current| Arc::ptr_eq(current, &flight))
             {
                 in_flight.remove(key);
             }
@@ -1201,8 +1344,10 @@ impl LspManager {
         &self,
         key: &InstanceKey,
         root: &CanonicalWorktreeRoot,
+        flight: &InFlightSpawn,
     ) -> Result<Arc<ManagedInstance>, LspError> {
         let _budget_guard = self.spawn_budget_lock.lock().await;
+        flight.ensure_live()?;
         if self.check_estop_active() {
             return Err(LspError::new(
                 StatusCode::FORBIDDEN,
@@ -1218,6 +1363,7 @@ impl LspManager {
             ));
         }
         if let Some(existing) = self.instances.lock().await.get(key).cloned()
+            && existing.identity.same_directory(&flight.identity)
             && !existing.is_exited().await
         {
             return Ok(existing);
@@ -1226,22 +1372,30 @@ impl LspManager {
         self.prepare_budget_for_new_instance().await?;
 
         let (binary, args) = self.resolve_launch_command(key.language)?;
+        flight.ensure_live()?;
         let (child, stdin, stdout) =
             LspChildProcess::spawn(&binary, &args, root, &self.data_dir, key.language.as_str())?;
         let pid = child.pid();
         let pgid = child.pgid();
         let cache_dir = child.cache_dir().to_path_buf();
+        if let Err(err) = flight.ensure_live() {
+            child.force_reap().await;
+            return Err(err);
+        }
 
-        let connection = match LspConnection::handshake(
-            root.clone(),
-            key.language,
-            stdin,
-            stdout,
-            self.config.init_timeout,
-            self.config.push_diagnostics_wait,
-        )
-        .await
-        {
+        let handshake = tokio::select! {
+            biased;
+            _ = flight.wait_retired() => Err(worktree_replaced_error()),
+            connected = LspConnection::handshake(
+                root.clone(),
+                key.language,
+                stdin,
+                stdout,
+                self.config.init_timeout,
+                self.config.push_diagnostics_wait,
+            ) => connected,
+        };
+        let connection = match handshake {
             Ok(conn) => conn,
             Err(err) => {
                 child.force_reap().await;
@@ -1251,6 +1405,7 @@ impl LspManager {
 
         let instance = Arc::new(ManagedInstance {
             key: key.clone(),
+            identity: Arc::clone(&flight.identity),
             connection,
             process: Mutex::new(Some(child)),
             pid,
@@ -1285,8 +1440,16 @@ impl LspManager {
             ));
         }
 
+        if let Err(err) = flight.ensure_live() {
+            drop(map);
+            instance.close_forcefully().await;
+            return Err(err);
+        }
+
         self.total_spawns.fetch_add(1, Ordering::Relaxed);
-        map.insert(key.clone(), Arc::clone(&instance));
+        if let Some(displaced) = map.insert(key.clone(), Arc::clone(&instance)) {
+            self.close_displaced(displaced);
+        }
         Ok(instance)
     }
 
