@@ -2881,6 +2881,61 @@ pub fn run() {
                 drop(server_guard_exit.lock().expect("server process").take().expect("running server"));
                 assert!(runtime_flow.block_on(client_flow.get_room(&room_id)).is_err(), "server must really be offline");
                 wait_for_ui(cx, &app_entity, "actual transport closes before queueing", |cx| app_entity.read_with(cx, |app,_| !app.surface_state.connection.connected).expect("offline surface")).await;
+                wait_for_ui(
+                    cx,
+                    &app_entity,
+                    "reconnect attempt records Korean sidebar disconnect error",
+                    |cx| {
+                        app_entity
+                            .read_with(cx, |app, cx| app.task_pane.read(cx).error_message.is_some())
+                            .expect("read sidebar error_message")
+                    },
+                )
+                .await;
+                let (disconnect_detail, sidebar_err) = app_entity
+                    .read_with(cx, |app, cx| {
+                        (
+                            crate::banners::disconnect_banner_detail(&app.surface_state.connection),
+                            app.task_pane
+                                .read(cx)
+                                .error_message
+                                .clone()
+                                .expect("sidebar disconnect error"),
+                        )
+                    })
+                    .expect("read disconnect copy");
+                for (label, text) in [
+                    ("disconnect_banner_detail", disconnect_detail.as_str()),
+                    ("sidebar_error_message", sidebar_err.as_str()),
+                ] {
+                    assert!(
+                        text.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+                        "{label} must be Korean: {text:?}"
+                    );
+                    for forbidden in [
+                        "IO error",
+                        "io error",
+                        "Connection refused",
+                        "os error",
+                        "realtime disconnected",
+                        "heartbeat timeout",
+                        "transport error",
+                    ] {
+                        assert!(
+                            !text.contains(forbidden),
+                            "{label} leaked raw English fragment {forbidden:?}: {text:?}"
+                        );
+                    }
+                }
+                for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                    app_entity
+                        .update(cx, |app, cx| app.set_theme_mode(mode, cx))
+                        .expect("switch theme during real disconnect");
+                    settle_and_draw(cx, any_win).await;
+                }
+                println!(
+                    "REAL_SERVER_DISCONNECT_KOREAN_COPY_VERIFIED detail={disconnect_detail:?} sidebar_err={sidebar_err:?}"
+                );
                 let queued_text = "실제 전송 중단 후 한 번만 도착할 요청";
                 set_bots_draft(cx, &app_entity, queued_text, None);
                 app_entity.update(cx, |app,cx| app.bots_pane.update(cx, |pane,cx| pane.trigger_submit(cx))).expect("send during actual outage");
