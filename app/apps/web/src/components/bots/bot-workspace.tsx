@@ -86,7 +86,7 @@ import {
 } from "@/lib/project-materials";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
-import { VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
+import { isViewOnlyReason, VIEW_ONLY_CHANGE_REASON, VIEW_ONLY_SEND_REASON } from "@/lib/view-only";
 import { type BotDraftHandle, useBotDraftStore } from "@/stores/bot-drafts";
 import { type ComposerAttachment, newSessionDraftKey, useComposerStore } from "@/stores/composer";
 import {
@@ -4863,7 +4863,7 @@ export function BotWorkspace({
               const draftLocked =
                 promptLocked ||
                 roomOutbox.restoring ||
-                estopActive ||
+                changesLocked ||
                 activeRoomSendBusy ||
                 Boolean(pendingRetry);
               const sendDisabled =
@@ -4872,7 +4872,7 @@ export function BotWorkspace({
                 botSendLocked ||
                 roomOutbox.restoring ||
                 (!scope && !onSendRoomMessage) ||
-                estopActive ||
+                changesLocked ||
                 activeRoomSendBusy ||
                 heldRetry ||
                 retryBlockedByLaunchState ||
@@ -5211,7 +5211,7 @@ export function BotWorkspace({
                                         type="button"
                                         data-testid={`room-owner-card-commit-${card.cardId}-${option.optionId}`}
                                         data-action-kind={option.actionKind}
-                                        disabled={Boolean(activeCommitKey) || estopActive}
+                                        disabled={Boolean(activeCommitKey) || changesLocked}
                                         onClick={() => {
                                           void handleCommitRoomCard(activeRoom, card, {
                                             actionKind: option.actionKind,
@@ -5232,7 +5232,7 @@ export function BotWorkspace({
                                     type="button"
                                     data-testid={`room-owner-card-dismiss-${card.cardId}`}
                                     data-action-kind="dismiss"
-                                    disabled={Boolean(activeCommitKey)}
+                                    disabled={Boolean(activeCommitKey) || viewOnly}
                                     onClick={() => {
                                       void handleCommitRoomCard(activeRoom, card, {
                                         actionKind: "dismiss",
@@ -5482,6 +5482,16 @@ export function BotWorkspace({
                           void handleAttachRoomFiles(draftKey, picked);
                         }}
                       />
+                      {viewOnly ? (
+                        <p
+                          role="status"
+                          data-testid="room-view-only-notice"
+                          style={toneSurfaceStyle("needs")}
+                          className="mx-3.5 mt-3 rounded-[var(--r-md)] px-3 py-2 text-xs text-foreground"
+                        >
+                          {VIEW_ONLY_SEND_REASON}
+                        </p>
+                      ) : null}
                       <AttachmentStrip
                         compact
                         items={activeRoomAttachments}
@@ -5539,7 +5549,7 @@ export function BotWorkspace({
                             {roomOutbox.recoveryNotice}
                           </p>
                         ) : null}
-                        {activeRoomSendError ? (
+                        {activeRoomSendError && !isViewOnlyReason(activeRoomSendError) ? (
                           <p
                             data-testid="room-composer-error"
                             className="mt-1.5 text-[11px] font-medium"
@@ -5575,7 +5585,12 @@ export function BotWorkspace({
                               <button
                                 type="button"
                                 data-testid="room-delivery-confirm"
-                                disabled={activeRoomSendBusy || deliveryLocked || checkingDelivery}
+                                disabled={
+                                  viewOnly ||
+                                  activeRoomSendBusy ||
+                                  deliveryLocked ||
+                                  checkingDelivery
+                                }
                                 onClick={() =>
                                   void handleRecheckBlockedRoomDelivery(
                                     activeRoom,
@@ -5801,6 +5816,7 @@ export function BotWorkspace({
                           <button
                             type="button"
                             data-testid="room-composer-stop-btn"
+                            disabled={viewOnly}
                             aria-label="대화 멈추기"
                             onClick={activeRoomStopHandler}
                             data-composer-stop=""

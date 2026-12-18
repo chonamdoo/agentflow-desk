@@ -385,3 +385,42 @@ test("a late refusal of the lost connection does not lock the new one", async ({
     await setupResult.server.stop();
   }
 });
+
+test("a refused group message keeps the draft and locks the group composer", async ({
+  browser,
+  request,
+}) => {
+  test.setTimeout(60_000);
+  const setupResult = await setup(request);
+  try {
+    const { api } = setupResult;
+    const { roomId } = await api("POST", "/bots/rooms", { title: "Room", memberBotIds: ["idle"] });
+    const messages = `POST /api/bots/rooms/${roomId}/messages`;
+    const device = await openDevice(browser, request, setupResult, "mobile:readonly");
+    const { page, sent, writes } = device;
+    await device.open("idle");
+    await page.goto(`${new URL(page.url()).origin}/bots?room=${encodeURIComponent(roomId)}`);
+    const input = page.getByTestId("room-composer-input");
+    const submit = page.getByTestId("room-composer-submit-btn");
+    await input.fill("room draft");
+    sent.length = 0;
+    writes.length = 0;
+    await submit.click();
+    await expect(page.getByTestId("room-view-only-notice")).toHaveText(SEND_REASON);
+    await expect(page.getByTestId("room-composer-error")).toHaveCount(0);
+    await expect(input).toHaveValue("room draft");
+    for (const control of [input, submit, page.getByTestId("room-attach-btn")]) {
+      await expect(control).toBeDisabled();
+    }
+    await submit.click({ force: true });
+    await input.press("Enter", { timeout: 1_000 }).catch(() => undefined);
+    await expect(page.locator("body")).not.toContainText(RAW_REFUSAL);
+    expect(sent).toEqual([messages]);
+    expect(writes).toEqual([`${messages} 403`]);
+    expect((await api("GET", `/bots/rooms/${roomId}/messages`)).messages).toEqual([]);
+    expect(setupResult.runCount()).toBe(0);
+    await device.context.close();
+  } finally {
+    await setupResult.server.stop();
+  }
+});
