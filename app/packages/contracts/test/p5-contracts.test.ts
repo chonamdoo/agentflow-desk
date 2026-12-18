@@ -87,6 +87,12 @@ describe("Phase-5 shared contracts (Wave 0)", () => {
     expect(parsedDryRun.externalWritesAttempted).toBe(0);
     expect(parsedDryRun.dryRun.botRunCreated).toBe(false);
     expect(parsedDryRun.dryRun.providerInvoked).toBe(false);
+    expect(
+      RoutineSafeDryRunResultSchema.parse({
+        ...dryRunSample,
+        dryRun: { ...dryRunSample.dryRun, workflowId: "wf-1" },
+      }).dryRun.workflowId,
+    ).toBe("wf-1");
     for (const field of [
       "botPaused",
       "inQuietHoursNow",
