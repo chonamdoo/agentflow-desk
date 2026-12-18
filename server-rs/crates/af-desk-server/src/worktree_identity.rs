@@ -77,7 +77,8 @@ impl WorktreeIdentity {
     }
 
     pub fn fingerprint(&self) -> Option<String> {
-        af_desk_db::worktree_claims::worktree_fingerprint(&self.handle.metadata().ok()?)
+        let meta = self.handle.metadata().ok()?;
+        af_desk_db::worktree_claims::worktree_fingerprint(&self.path, &meta)
     }
 
     pub fn same_directory(&self, other: &Self) -> bool {
@@ -180,5 +181,30 @@ mod tests {
         assert!(original.is_displaced());
         assert!(!replacement.is_displaced());
         assert!(!original.same_directory(&replacement));
+    }
+
+    #[test]
+    fn worktree_identity_fingerprint_follows_the_git_registration() {
+        let root = TempRoot::new();
+        let dir = root.0.join("wt");
+        fs::create_dir(&dir).expect("worktree");
+        let identity = present(&dir);
+        assert!(identity.fingerprint().is_none());
+
+        let register = |name: &str| {
+            let admin = root.0.join(name);
+            fs::create_dir(&admin).expect("admin folder");
+            let git_entry = dir.join(".git");
+            fs::write(&git_entry, format!("gitdir: {}\n", admin.display())).expect("gitfile");
+            fs::write(admin.join("gitdir"), git_entry.display().to_string()).expect("gitdir");
+            identity.fingerprint().expect("registered fingerprint")
+        };
+        let first = register("first");
+        assert_eq!(identity.fingerprint(), Some(first.clone()));
+        assert_ne!(register("second"), first);
+        assert_eq!(identity.binding(), PathBinding::Same);
+
+        fs::rename(&dir, root.0.join("moved")).expect("move worktree");
+        assert!(identity.fingerprint().is_none());
     }
 }

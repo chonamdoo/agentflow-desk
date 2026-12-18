@@ -995,10 +995,16 @@ mod unix_pty {
                 }
             }
             PtyConnectMode::Create(launch) => {
-                if let Err(msg) = realtime.pty_sessions.can_open_session() {
-                    send_pty_error(ws, &msg).await;
-                    return;
-                }
+                let pending_launch = match realtime
+                    .pty_sessions
+                    .begin_launch(launch.session_id.clone(), &launch.cwd)
+                {
+                    Ok(pending) => pending,
+                    Err(msg) => {
+                        send_pty_error(ws, &msg).await;
+                        return;
+                    }
+                };
 
                 let ready = resolve_pty_ready_payload(
                     &db,
@@ -1032,7 +1038,7 @@ mod unix_pty {
                 let (program, args) = resolve_shell_command(launch.command.as_deref());
                 let cmd = pty_process::Command::new(&program)
                     .args(&args)
-                    .current_dir(&launch.cwd)
+                    .current_dir(pending_launch.cwd())
                     .kill_on_drop(true);
                 let cmd = apply_pty_command_env_scrubbing(cmd, &mut ready_env)
                     .env("TERM", "xterm-256color")
@@ -1116,7 +1122,7 @@ mod unix_pty {
                     detach_notify,
                     task,
                 };
-                if let Err(rejected) = realtime.pty_sessions.insert_entry(pty_id.clone(), entry) {
+                if let Err(rejected) = pending_launch.register(pty_id.clone(), entry) {
                     PtySessionRegistry::terminate_entries(vec![rejected]).await;
                     send_pty_error(ws, "PTY session registry unavailable").await;
                     return;

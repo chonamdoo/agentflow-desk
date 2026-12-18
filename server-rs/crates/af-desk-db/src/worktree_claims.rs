@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, Metadata};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,13 +12,16 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::models::SessionRecord;
+use crate::read::get_session_on_conn;
 use crate::write::{now_iso, with_write_tx};
 use crate::write_sessions::{
     has_open_pull_request, mark_session_worktree_removed_on_conn, normalize_worktree_path_key,
     project_path_covers_cwd, resolve_existing_prefix_canonical, worktree_path_covers_cwd,
+    worktree_paths_match,
 };
 
 const IDENTITY_KEY_PREFIX: &str = "session_worktree_identity:";
+const FINGERPRINT_PREFIX: &str = "v2|";
 const OPEN_TURN_SQL: &str = "EXISTS(SELECT 1 FROM turns WHERE turns.session_id = sessions.id \
      AND turns.status IN ('running', 'starting', 'queued'))";
 
@@ -27,6 +30,7 @@ static CLAIMED: LazyLock<Mutex<Vec<ClaimedPath>>> = LazyLock::new(Mutex::default
 
 struct ClaimedPath {
     token: u64,
+    session_id: String,
     stored: String,
     canonical: String,
 }
@@ -66,12 +70,95 @@ fn paths_in_use(worktree: Option<String>, removed: bool, cwd: String) -> Vec<Str
     }
 }
 
-pub fn worktree_fingerprint(meta: &Metadata) -> Option<String> {
+fn is_absence(err: &io::Error) -> bool {
+    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+fn directory_key(meta: &Metadata) -> Option<String> {
     let created = meta.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some(format!("{}:{}", meta.ino(), created.as_nanos()))
 }
 
-pub(crate) fn ensure_paths_not_retiring(paths: &[&str]) -> Result<(), DbError> {
+fn registration_identity(worktree: &Path) -> Option<String> {
+    let git_entry = worktree.join(".git");
+    if !fs::symlink_metadata(&git_entry).ok()?.is_file() {
+        return None;
+    }
+    let link = fs::read_to_string(&git_entry).ok()?;
+    let unregistered = || Some(format!("unregistered:{}", link.trim()));
+    let Some(target) = link.trim().strip_prefix("gitdir:") else {
+        return unregistered();
+    };
+    let admin = match fs::canonicalize(worktree.join(target.trim())) {
+        Ok(admin) => admin,
+        Err(err) if is_absence(&err) => return unregistered(),
+        Err(_) => return None,
+    };
+    let registered = match fs::read_to_string(admin.join("gitdir")) {
+        Ok(registered) => registered,
+        Err(err) if is_absence(&err) => return unregistered(),
+        Err(_) => return None,
+    };
+    let actual = fs::canonicalize(&git_entry).ok()?;
+    match fs::canonicalize(admin.join(registered.trim())) {
+        Ok(path) if path == actual => {}
+        Ok(_) => return unregistered(),
+        Err(err) if is_absence(&err) => return unregistered(),
+        Err(_) => return None,
+    }
+    let meta = fs::metadata(&admin).ok()?;
+    Some(format!(
+        "{}:{}:{}",
+        meta.dev(),
+        directory_key(&meta)?,
+        admin.display()
+    ))
+}
+
+pub fn worktree_fingerprint(path: &Path, meta: &Metadata) -> Option<String> {
+    let directory = directory_key(meta)?;
+    let registration = registration_identity(path)?;
+    let current = fs::symlink_metadata(path).ok()?;
+    (current.dev() == meta.dev() && current.ino() == meta.ino()).then(|| {
+        format!(
+            "{FINGERPRINT_PREFIX}{directory}|{}|{registration}",
+            meta.dev()
+        )
+    })
+}
+
+fn holds_other_directory(path: &str, recorded: &str) -> bool {
+    let Some(expected) = recorded
+        .strip_prefix(FINGERPRINT_PREFIX)
+        .and_then(|rest| rest.split('|').next())
+    else {
+        return false;
+    };
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        !meta.is_dir() || directory_key(&meta).is_some_and(|current| current != expected)
+    })
+}
+
+fn is_same_stored_path(stored: Option<&str>, target: &str) -> bool {
+    stored.and_then(normalize_worktree_path_key).as_deref() == Some(target)
+}
+
+fn is_absent(path: &str) -> bool {
+    fs::symlink_metadata(path).is_err_and(|err| is_absence(&err))
+}
+
+fn is_claimed_by_other(path: &str, session_id: &str) -> bool {
+    claimed_paths()
+        .iter()
+        .any(|claim| claim.session_id != session_id && claim.covers(path))
+}
+
+fn may_record_removal(path: &str, recorded: Option<&str>, claim_holder: &str) -> bool {
+    !is_claimed_by_other(path, claim_holder)
+        && (is_absent(path) || recorded.is_some_and(|id| holds_other_directory(path, id)))
+}
+
+pub fn ensure_paths_not_retiring(paths: &[&str]) -> Result<(), DbError> {
     let claimed = claimed_paths();
     if claimed
         .iter()
@@ -105,20 +192,24 @@ pub(crate) fn record_worktree_identity_on_conn(
     conn: &Connection,
     session_id: &str,
     path: &str,
+    forked_from: Option<&str>,
     now: &str,
 ) -> Result<(), DbError> {
     let Some(key) = normalize_worktree_path_key(path) else {
         return Ok(());
     };
-    let git_entry = Path::new(&key).join(".git");
-    let Some(identity) = fs::symlink_metadata(git_entry)
-        .is_ok_and(|meta| meta.is_file())
-        .then(|| fs::metadata(&key).ok())
-        .flatten()
-        .and_then(|meta| worktree_fingerprint(&meta))
+    let Some(identity) = fs::symlink_metadata(&key)
+        .ok()
+        .filter(Metadata::is_dir)
+        .and_then(|meta| worktree_fingerprint(Path::new(&key), &meta))
     else {
         return Ok(());
     };
+    if let Some(forked_from) = forked_from
+        && !fork_may_record_identity_on_conn(conn, forked_from, &key, &identity)?
+    {
+        return Ok(());
+    }
     conn.execute(
         "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
@@ -129,6 +220,34 @@ pub(crate) fn record_worktree_identity_on_conn(
         ],
     )?;
     Ok(())
+}
+
+fn fork_may_record_identity_on_conn(
+    conn: &Connection,
+    forked_from: &str,
+    workspace: &str,
+    identity: &str,
+) -> Result<bool, DbError> {
+    let origin = serde_json::from_str::<Value>(forked_from)?;
+    let Some(source_id) = origin["sessionId"].as_str() else {
+        return Ok(false);
+    };
+    let source: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT worktree_path, cwd FROM sessions WHERE id = ?1",
+            [source_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((worktree, cwd)) = source else {
+        return Ok(false);
+    };
+    let shares_workspace = worktree
+        .iter()
+        .chain([&cwd])
+        .any(|path| worktree_paths_match(path, workspace));
+    Ok(!shares_workspace
+        || recorded_identity_on_conn(conn, source_id, workspace)?.as_deref() == Some(identity))
 }
 
 fn recorded_identity_on_conn(
@@ -148,7 +267,8 @@ fn recorded_identity_on_conn(
         .filter(|value| {
             value["path"].as_str() == normalize_worktree_path_key(worktree_path).as_deref()
         })
-        .and_then(|value| value["id"].as_str().map(ToString::to_string)))
+        .and_then(|value| value["id"].as_str().map(ToString::to_string))
+        .filter(|id| id.starts_with(FINGERPRINT_PREFIX)))
 }
 
 pub(crate) fn worktree_was_replaced_on_conn(
@@ -166,10 +286,7 @@ pub(crate) fn worktree_was_replaced_on_conn(
     let Some(recorded) = recorded_identity_on_conn(conn, &session.id, path)? else {
         return Ok(false);
     };
-    Ok(fs::metadata(path)
-        .ok()
-        .and_then(|meta| worktree_fingerprint(&meta))
-        .is_some_and(|current| current != recorded))
+    Ok(holds_other_directory(path, &recorded))
 }
 
 fn worktree_is_in_use_on_conn(
@@ -210,21 +327,23 @@ impl DeskDb {
             .map_or_else(|| stored.clone(), |path| path.display().to_string());
         let target = ClaimedPath {
             token: NEXT_TOKEN.fetch_add(1, Ordering::Relaxed),
+            session_id: session_id.to_string(),
             stored,
             canonical,
         };
         let claim = self.with_write_tx(|tx| {
-            let (current, removed, updated_at, pr, busy): (
+            let (current, removed, updated_at, pr, busy, archived): (
                 Option<String>,
                 bool,
                 String,
                 Option<String>,
                 bool,
+                bool,
             ) = tx.query_row(
                 &format!(
                     "SELECT worktree_path, worktree_removed_at IS NOT NULL, updated_at, pr, \
                      (archived_at IS NULL AND LOWER(status) IN ('running', 'queued', 'starting')) \
-                     OR {OPEN_TURN_SQL} FROM sessions WHERE id = ?1"
+                     OR {OPEN_TURN_SQL}, archived_at IS NOT NULL FROM sessions WHERE id = ?1"
                 ),
                 [session_id],
                 |row| {
@@ -234,19 +353,18 @@ impl DeskDb {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                     ))
                 },
             )?;
-            let moved_on = current
-                .as_deref()
-                .and_then(normalize_worktree_path_key)
-                .as_deref()
-                != Some(target.stored.as_str());
+            let restored = stale_cutoff.is_none() && !archived;
+            let moved_on = !is_same_stored_path(current.as_deref(), &target.stored);
             let no_longer_stale = stale_cutoff.is_some_and(|cutoff| {
                 updated_at.as_str() > cutoff || has_open_pull_request(pr.as_deref())
             });
             if removed
                 || busy
+                || restored
                 || moved_on
                 || no_longer_stale
                 || worktree_is_in_use_on_conn(tx, session_id, &target)?
@@ -287,10 +405,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let absent = fs::metadata(&target).is_err_and(|err| {
-                    matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-                });
-                if !absent {
+                if ensure_paths_not_retiring(&[&target]).is_err() || !is_absent(&target) {
                     return Ok(None);
                 }
                 let mut stmt = tx.prepare(&format!(
@@ -305,7 +420,7 @@ impl DeskDb {
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut session = None;
                 for (id, path) in rows {
-                    if normalize_worktree_path_key(&path).as_deref() != Some(target.as_str()) {
+                    if !is_same_stored_path(Some(&path), &target) {
                         continue;
                     }
                     let updated = mark_session_worktree_removed_on_conn(tx, &id, &now)?;
@@ -325,9 +440,19 @@ impl DeskDb {
     ) -> Result<SessionRecord, DbError> {
         let now = now_iso();
         self.with_write_tx(|tx| {
-            if let Some(identity) = recorded_identity_on_conn(tx, session_id, worktree_path)? {
+            let current = get_session_on_conn(tx, session_id)?;
+            let recorded = recorded_identity_on_conn(tx, session_id, worktree_path)?;
+            let displaced = normalize_worktree_path_key(worktree_path).is_some_and(|path| {
+                is_same_stored_path(current.worktree_path.as_deref(), &path)
+                    && may_record_removal(&path, recorded.as_deref(), session_id)
+            });
+            if !displaced {
+                return Ok(current);
+            }
+            if let Some(identity) = recorded {
                 let mut stmt = tx.prepare(
-                    "SELECT sessions.id FROM sessions \
+                    "SELECT sessions.id, json_extract(desk_flags.value, '$.path'), \
+                     sessions.worktree_path FROM sessions \
                      JOIN desk_flags ON desk_flags.key = ?1 || sessions.id \
                      WHERE sessions.id != ?2 AND sessions.archived_at IS NOT NULL \
                        AND sessions.worktree_removed_at IS NULL \
@@ -335,11 +460,19 @@ impl DeskDb {
                 )?;
                 let peers = stmt
                     .query_map(params![IDENTITY_KEY_PREFIX, session_id, identity], |row| {
-                        row.get::<_, String>(0)
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?;
-                for peer in peers {
-                    mark_session_worktree_removed_on_conn(tx, &peer, &now)?;
+                for (peer, path, stored) in peers {
+                    if is_same_stored_path(stored.as_deref(), &path)
+                        && may_record_removal(&path, Some(&identity), session_id)
+                    {
+                        mark_session_worktree_removed_on_conn(tx, &peer, &now)?;
+                    }
                 }
             }
             mark_session_worktree_removed_on_conn(tx, session_id, &now)
@@ -385,6 +518,52 @@ mod tests {
             self.add_worktree();
         }
 
+        fn register_worktree(&self) {
+            let admin = self.root.join("admin");
+            if admin.exists() {
+                fs::rename(&admin, self.root.join("old-admin")).expect("set old admin aside");
+            }
+            fs::create_dir(&admin).expect("admin folder");
+            let git_entry = self.worktree.join(".git");
+            fs::write(&git_entry, format!("gitdir: {}\n", admin.display())).expect("gitfile");
+            fs::write(admin.join("gitdir"), git_entry.display().to_string()).expect("gitdir");
+        }
+
+        fn fingerprint(&self) -> Option<String> {
+            let meta = fs::metadata(&self.worktree).expect("worktree metadata");
+            worktree_fingerprint(&self.worktree, &meta)
+        }
+
+        fn recorded(&self, id: &str) -> Option<String> {
+            self.db
+                .with_conn(|conn| recorded_identity_on_conn(conn, id, &self.path()))
+                .expect("recorded identity")
+        }
+
+        fn set_identity(&self, id: &str, identity: &str) {
+            let value = json!({ "path": self.path(), "id": identity }).to_string();
+            self.db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE desk_flags SET value = ?2 WHERE key = ?1",
+                        [format!("{IDENTITY_KEY_PREFIX}{id}"), value],
+                    )?;
+                    Ok(())
+                })
+                .expect("set identity");
+        }
+
+        fn fork(&self, id: &str) -> SessionRecord {
+            self.db
+                .fork_session(id, &json!({}), UsageInitiatorKind::Unknown)
+                .expect("fork")
+                .0
+        }
+
+        fn archive(&self, id: &str) {
+            self.db.set_session_archived(id, true).expect("archive");
+        }
+
         fn path(&self) -> String {
             self.worktree.display().to_string()
         }
@@ -407,6 +586,24 @@ mod tests {
             self.db
                 .claim_worktree_retirement(id, &self.path(), None)
                 .expect("claim")
+        }
+
+        fn claim_inactive(&self, id: &str) -> Option<WorktreeRetirementClaim> {
+            self.db
+                .claim_worktree_retirement(id, &self.path(), Some("9999-12-31T00:00:00Z"))
+                .expect("inactive claim")
+        }
+
+        fn set_worktree_path(&self, id: &str, path: &str) {
+            self.db
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE sessions SET worktree_path = ?2 WHERE id = ?1",
+                        [id, path],
+                    )?;
+                    Ok(())
+                })
+                .expect("set worktree path");
         }
 
         fn is_detached(&self, id: &str) -> bool {
@@ -440,9 +637,9 @@ mod tests {
             .db
             .set_session_archived(&peer, true)
             .expect("archive peer");
-        let claim = fixture.claim(&owner).expect("only live owner");
+        let claim = fixture.claim_inactive(&owner).expect("only live owner");
         assert_eq!(claim.peer_ids, [peer.clone()]);
-        assert!(fixture.claim(&owner).is_none());
+        assert!(fixture.claim_inactive(&owner).is_none());
 
         let sub = fixture.worktree.join("sub").display().to_string();
         let turn = || {
@@ -465,7 +662,79 @@ mod tests {
 
         drop(claim);
         turn().expect("turn after release");
+        assert!(fixture.claim_inactive(&owner).is_none());
+    }
+
+    #[test]
+    fn worktree_claim_refuses_a_session_restored_just_before_the_claim() {
+        let fixture = Fixture::new();
+        let owner = fixture.session();
+        fixture.archive(&owner);
+        fixture
+            .db
+            .set_session_archived(&owner, false)
+            .expect("restore");
+
         assert!(fixture.claim(&owner).is_none());
+        assert!(ensure_paths_not_retiring(&[&fixture.path()]).is_ok());
+        assert!(!fixture.is_detached(&owner));
+
+        fixture.archive(&owner);
+        assert!(fixture.claim(&owner).is_some());
+    }
+
+    #[test]
+    fn worktree_removal_is_not_recorded_for_sessions_that_moved_to_another_path() {
+        let fixture = Fixture::new();
+        let owner = fixture.session();
+        let peer = fixture.session();
+        fixture.archive(&owner);
+        fixture.archive(&peer);
+        let elsewhere = fixture.root.join("elsewhere").display().to_string();
+        let replaced = || {
+            fixture
+                .db
+                .record_replaced_worktree(&owner, &fixture.path())
+                .expect("record replacement")
+        };
+        fixture.set_worktree_path(&owner, &elsewhere);
+        fixture.set_worktree_path(&peer, &elsewhere);
+        fs::rename(&fixture.worktree, fixture.root.join("moved")).expect("move original");
+        let absent = fixture
+            .db
+            .record_absent_worktree(&owner, &fixture.path())
+            .expect("record absence");
+        assert!(absent.is_none());
+        fixture.add_worktree();
+        assert!(replaced().worktree_removed_at.is_none());
+
+        fixture.set_worktree_path(&owner, &fixture.path());
+        assert!(replaced().worktree_removed_at.is_some());
+        assert!(!fixture.is_detached(&peer));
+    }
+
+    #[test]
+    fn worktree_identity_does_not_follow_a_symlink_at_the_worktree_path() {
+        let fixture = Fixture::new();
+        let owner = fixture.session();
+        fixture.archive(&owner);
+        let moved = fixture.root.join("moved");
+        fs::rename(&fixture.worktree, &moved).expect("move original");
+        std::os::unix::fs::symlink(&moved, &fixture.worktree).expect("link to original");
+
+        let aliased = fixture.session();
+        assert!(fixture.recorded(&aliased).is_none());
+        let absent = fixture
+            .db
+            .record_absent_worktree(&owner, &fixture.path())
+            .expect("record absence");
+        assert!(absent.is_none());
+        let replaced = fixture
+            .db
+            .record_replaced_worktree(&owner, &fixture.path())
+            .expect("record replacement");
+        assert!(replaced.worktree_removed_at.is_some());
+        assert!(!fixture.is_detached(&aliased));
     }
 
     #[test]
@@ -479,6 +748,7 @@ mod tests {
                 .expect("stale check")
                 .is_none()
         );
+        fixture.archive(&owner);
         let sub = fixture.worktree.join("sub").display().to_string();
         let below = fixture.try_session(&sub, None).expect("nested session");
         assert!(fixture.claim(&owner).is_none());
@@ -523,6 +793,124 @@ mod tests {
             .expect("record replacement");
         assert!(fixture.is_detached(&peer));
         assert!(!fixture.is_detached(&newcomer));
+    }
+
+    #[test]
+    fn worktree_fork_never_gains_ownership_from_an_unknown_identity() {
+        let fixture = Fixture::new();
+        fixture.register_worktree();
+        let source = fixture.session();
+        let owned = fixture.fork(&source);
+        assert!(fixture.recorded(&source).is_some());
+        assert_eq!(fixture.recorded(&owned.id), fixture.recorded(&source));
+
+        fixture.set_identity(&source, "1:1");
+        let legacy_fork = fixture.fork(&source);
+        let nested_fork = fixture.fork(&legacy_fork.id);
+        for fork in [&legacy_fork, &nested_fork] {
+            assert_eq!(fork.worktree_path.as_deref(), Some(fixture.path().as_str()));
+            assert!(fixture.recorded(&fork.id).is_none());
+        }
+        for id in [&source, &owned.id, &legacy_fork.id, &nested_fork.id] {
+            fixture.archive(id);
+        }
+        let claim = fixture.claim(&legacy_fork.id).expect("claim");
+        assert!(claim.recorded_identity.is_none());
+    }
+
+    #[test]
+    fn worktree_derived_from_a_legacy_session_owns_its_own_new_folder() {
+        let fixture = Fixture::new();
+        let legacy_path = fixture.root.join("legacy").display().to_string();
+        let source = fixture
+            .try_session(&legacy_path, Some(&legacy_path))
+            .expect("legacy session");
+        let (derived, _) = fixture
+            .db
+            .create_derived_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": fixture.path(),
+                    "worktreePath": fixture.path(),
+                    "forkedFrom": { "sessionId": source, "kind": "fork" }
+                }),
+                None,
+                None,
+                UsageInitiatorKind::Unknown,
+            )
+            .expect("derived session");
+        assert!(fixture.recorded(&derived.id).is_some());
+        assert_eq!(fixture.recorded(&derived.id), fixture.fingerprint());
+    }
+
+    #[test]
+    fn worktree_identity_changes_with_its_registration_in_the_same_folder() {
+        let fixture = Fixture::new();
+        fixture.register_worktree();
+        let session = fixture.session();
+        let recorded = fixture.recorded(&session);
+        assert!(recorded.is_some());
+        assert_eq!(recorded, fixture.fingerprint());
+
+        fixture.register_worktree();
+        fixture.archive(&session);
+        let claim = fixture.claim(&session).expect("claim");
+        assert_eq!(claim.recorded_identity, recorded);
+        assert!(fixture.fingerprint().is_some());
+        assert_ne!(fixture.fingerprint(), recorded);
+        let kept = fixture
+            .db
+            .record_replaced_worktree(&session, &fixture.path())
+            .expect("same folder");
+        assert!(kept.worktree_removed_at.is_none());
+        drop(claim);
+
+        let fork = fixture.fork(&session);
+        assert_eq!(fork.worktree_path.as_deref(), Some(fixture.path().as_str()));
+        assert!(fixture.recorded(&fork.id).is_none());
+    }
+
+    #[test]
+    fn worktree_moved_by_another_claim_is_not_recorded_as_removed() {
+        let fixture = Fixture::new();
+        let owner = fixture.session();
+        let peer = fixture.session();
+        fixture.archive(&owner);
+        fixture.archive(&peer);
+        let moved = fixture.root.join("moved");
+        let replaced = |id: &str| {
+            fixture
+                .db
+                .record_replaced_worktree(id, &fixture.path())
+                .expect("record replacement")
+        };
+
+        let claim = fixture.claim(&owner).expect("claim");
+        fs::rename(&fixture.worktree, &moved).expect("move aside");
+        let sub = fixture.worktree.join("sub").display().to_string();
+        assert!(is_retiring(ensure_paths_not_retiring(&[&sub])));
+        for id in [&owner, &peer] {
+            let absent = fixture
+                .db
+                .record_absent_worktree(id, &fixture.path())
+                .expect("record absence");
+            assert!(absent.is_none());
+        }
+        assert!(replaced(&peer).worktree_removed_at.is_none());
+        fixture.add_worktree();
+        assert!(replaced(&peer).worktree_removed_at.is_none());
+        fs::remove_dir_all(&fixture.worktree).expect("remove newcomer");
+
+        fs::rename(&moved, &fixture.worktree).expect("move back");
+        drop(claim);
+        assert!(ensure_paths_not_retiring(&[&sub]).is_ok());
+        assert!(replaced(&peer).worktree_removed_at.is_none());
+        assert!(!fixture.is_detached(&owner));
+
+        let _claim = fixture.claim(&owner).expect("second claim");
+        fs::rename(&fixture.worktree, &moved).expect("lose worktree");
+        assert!(replaced(&owner).worktree_removed_at.is_some());
+        assert!(fixture.is_detached(&peer));
     }
 
     #[test]

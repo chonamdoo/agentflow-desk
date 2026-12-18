@@ -529,7 +529,7 @@ pub(crate) fn project_path_covers_cwd(base: &str, candidate: &str) -> bool {
     }
 }
 
-fn worktree_paths_match(a: &str, b: &str) -> bool {
+pub(crate) fn worktree_paths_match(a: &str, b: &str) -> bool {
     let (Some(ka), Some(kb)) = (
         normalize_worktree_path_key(a),
         normalize_worktree_path_key(b),
@@ -1906,7 +1906,7 @@ fn create_session_on_conn_with_git_refs(
     let now = now_iso();
     let workspace = requested_worktree.as_deref().unwrap_or(&cwd);
     ensure_paths_not_retiring(&[workspace, &cwd])?;
-    record_worktree_identity_on_conn(tx, &id, workspace, &now)?;
+    record_worktree_identity_on_conn(tx, &id, workspace, forked_from.as_deref(), &now)?;
 
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
@@ -4309,7 +4309,10 @@ impl DeskDb {
             }
         }
         let detached = source.worktree_removed_at.is_some()
-            || self.with_conn(|conn| worktree_was_replaced_on_conn(conn, &source))?;
+            || self.with_conn(|conn| {
+                ensure_session_worktree_available_on_conn(conn, &source.id)?;
+                worktree_was_replaced_on_conn(conn, &source)
+            })?;
         let propagated_worktree = if !detached {
             source
                 .worktree_path
