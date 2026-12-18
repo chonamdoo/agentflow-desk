@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
+use af_protocol::lsp_document::LspDocumentIdentity;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1030,6 +1031,50 @@ impl LspManager {
         }
         self.enforce_rss_limits().await;
         result
+    }
+
+    pub async fn verify_document(
+        &self,
+        expected: &LspDocumentIdentity,
+    ) -> Result<LspDocumentIdentity, LspError> {
+        self.ensure_operational().await?;
+        let language = serde_json::from_value::<LspLanguage>(json!(expected.language)).ok();
+        let (Some(language), true) = (language, expected.is_well_formed()) else {
+            return Err(LspError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_lsp_request",
+                "Invalid LSP document identity payload",
+            ));
+        };
+        let root = CanonicalWorktreeRoot::parse(&expected.worktree_root)?;
+        let doc = root.resolve_document(&expected.path)?;
+        let key = InstanceKey {
+            language,
+            worktree_root: root.path().to_path_buf(),
+        };
+        let instances = self.instances.lock().await;
+        let held = if let Some(instance) = instances.get(&key) {
+            instance.pid == expected.pid
+                && !instance.is_exited().await
+                && instance
+                    .connection
+                    .holds_document(&doc, expected.document_version, &expected.content_sha256)
+                    .await
+        } else {
+            false
+        };
+        if !held {
+            return Err(LspError::new(
+                StatusCode::CONFLICT,
+                "lsp_document_unverified",
+                "The running language server does not hold the expected document",
+            ));
+        }
+        Ok(LspDocumentIdentity {
+            worktree_root: root.path().display().to_string(),
+            path: relative_worktree_path(&root, &doc),
+            ..expected.clone()
+        })
     }
 
     pub async fn shutdown_instance(

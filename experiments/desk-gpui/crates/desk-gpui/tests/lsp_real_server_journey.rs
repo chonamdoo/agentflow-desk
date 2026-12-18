@@ -1,0 +1,953 @@
+use super::*;
+use crate::diff_pane::{DiffPaneCallbacks, DiffScopeChoice};
+use desk_protocol::{DeskConfig, StartSessionOutcome, StartSessionRequest};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Application, AsyncApp, Entity, EntityInputHandler,
+    WindowOptions,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SOURCE: &str = "한😀target\nsecond\n";
+const FILE: &str = "example.rs";
+const MISSING_SERVER_FILE: &str = "other.ts";
+const LINKED_FILE: &str = "linked.rs";
+const LINKED_SOURCE: &str = "    target\nsecond\n";
+const FILES: [(&str, &str); 3] = [
+    (FILE, SOURCE),
+    (MISSING_SERVER_FILE, SOURCE),
+    (LINKED_FILE, LINKED_SOURCE),
+];
+
+type Documents = BTreeMap<String, (String, i64)>;
+
+fn fixture_bin() -> PathBuf {
+    std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned()
+}
+
+fn record_document(documents: &mut Documents, document: &Value, text: &Value) {
+    let uri = document["uri"].as_str().unwrap();
+    let text = text.as_str().unwrap();
+    let version = document["version"].as_i64().unwrap();
+    documents.insert(uri.to_owned(), (text.to_owned(), version));
+    fs::write(
+        fixture_bin().join("documents"),
+        serde_json::to_vec(documents).unwrap(),
+    )
+    .unwrap();
+}
+
+fn server_document(bin: &Path, path: &str) -> Option<(String, i64)> {
+    let documents: Documents =
+        serde_json::from_slice(&fs::read(bin.join("documents")).unwrap()).unwrap();
+    let suffix = format!("/repo/{path}");
+    documents
+        .into_iter()
+        .find(|(uri, _)| uri.ends_with(&suffix))
+        .map(|(_, document)| document)
+}
+
+fn hold_changed_reply() {
+    let bin = fixture_bin();
+    if !bin.join("hold").exists() {
+        return;
+    }
+    fs::write(bin.join("seen"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bin.join("hold").exists() {
+        assert!(Instant::now() < deadline, "held reply was not released");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn fixture_server() {
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("rust-analyzer 1.0.0");
+        return;
+    }
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let mut documents = Documents::new();
+    loop {
+        let mut header = String::new();
+        if input.read_line(&mut header).unwrap() == 0 {
+            return;
+        }
+        let size: usize = header
+            .trim()
+            .strip_prefix("Content-Length: ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        header.clear();
+        input.read_line(&mut header).unwrap();
+        let mut body = vec![0; size];
+        input.read_exact(&mut body).unwrap();
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let params = &request["params"];
+        let position = json!({"line":0,"character":3});
+        let range = json!({"start":position,"end":position});
+        let reply = match request["method"].as_str().unwrap() {
+            "initialize" => json!({"capabilities":{
+                "positionEncoding":"utf-16","definitionProvider":true,"referencesProvider":true,
+                "diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":false}
+            }}),
+            "textDocument/didOpen" => {
+                let document = &params["textDocument"];
+                assert!(!documents.contains_key(document["uri"].as_str().unwrap()));
+                record_document(&mut documents, document, &document["text"]);
+                continue;
+            }
+            "textDocument/didChange" => {
+                let document = &params["textDocument"];
+                let (_, version) = &documents[document["uri"].as_str().unwrap()];
+                assert!(document["version"].as_i64().unwrap() > *version);
+                let text = &params["contentChanges"][0]["text"];
+                record_document(&mut documents, document, text);
+                continue;
+            }
+            "textDocument/definition" | "textDocument/references" => {
+                assert_eq!(params["position"], position);
+                let uri = params["textDocument"]["uri"].as_str().unwrap();
+                let mut locations = vec![json!({"uri":uri,"range":range})];
+                if request["method"] == "textDocument/references"
+                    && let Some(folder) = uri.strip_suffix(FILE)
+                {
+                    let linked = format!("{folder}{LINKED_FILE}");
+                    locations.push(json!({"uri":linked,"range":range}));
+                }
+                Value::Array(locations)
+            }
+            "textDocument/diagnostic" => {
+                let (text, _) = &documents[params["textDocument"]["uri"].as_str().unwrap()];
+                let message = if text.contains("수정") {
+                    hold_changed_reply();
+                    "changed"
+                } else {
+                    "original"
+                };
+                json!({"kind":"full","items":[{"message":message,"range":range}]})
+            }
+            "shutdown" => Value::Null,
+            "exit" => return,
+            _ => continue,
+        };
+        let response = json!({"jsonrpc":"2.0","id":request["id"],"result":reply}).to_string();
+        write!(
+            output,
+            "Content-Length: {}\r\n\r\n{response}",
+            response.len()
+        )
+        .unwrap();
+        output.flush().unwrap();
+    }
+}
+
+struct Fixture {
+    root: PathBuf,
+    server: Option<Child>,
+}
+
+impl Fixture {
+    fn source(&self, path: &str) -> String {
+        fs::read_to_string(self.root.join("repo").join(path)).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(mut server) = self.server.take() {
+            let _ = server.kill();
+            let _ = server.wait();
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn host() -> (Fixture, DeskClient, String) {
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("af-gpui-ls5-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let mut fixture = Fixture {
+        root: root.clone(),
+        server: None,
+    };
+    for dir in ["bin", "repo", "data", "lock", "home"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    let repo = root.join("repo");
+    for (path, source) in FILES {
+        fs::write(repo.join(path), source).unwrap();
+    }
+    fs::write(
+        root.join("data/settings.json"),
+        json!({"lsp":{"enabled":true}}).to_string(),
+    )
+    .unwrap();
+    fs::copy(
+        std::env::current_exe().unwrap(),
+        root.join("bin/rust-analyzer"),
+    )
+    .unwrap();
+    let token = format!("gpui-ls5-local-owner-{}-test-only", std::process::id());
+    let child = Command::new(crate::test_server_bin::af_desk_server_bin())
+        .env_clear()
+        .current_dir(&root)
+        .env("HOME", root.join("home"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+        )
+        .env("AFDESK_HOME", root.join("home"))
+        .env("AFDESK_TOKEN", &token)
+        .env("AFDESK_ISOLATED_BIN_DIR", root.join("bin"))
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_LSP_ENABLED", "1")
+        .args(["--host", "127.0.0.1", "--port", "0", "--attach-port", "0"])
+        .arg("--data-dir")
+        .arg(root.join("data"))
+        .arg("--lock-home")
+        .arg(root.join("lock"))
+        .arg("--migrations-dir")
+        .arg(crate::test_server_bin::migrations_dir())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    fixture.server = Some(child);
+    let mut line = String::new();
+    BufReader::new(fixture.server.as_mut().unwrap().stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    let url = ready["url"].as_str().unwrap();
+    let project = Command::new("curl")
+        .args([
+            "--disable",
+            "--noproxy",
+            "*",
+            "-fsS",
+            "-H",
+            "Content-Type: application/json",
+            "-H",
+        ])
+        .arg(format!("Authorization: Bearer {token}"))
+        .arg("-d")
+        .arg(json!({"source":{"type":"local","path":repo}}).to_string())
+        .arg(format!("{url}/api/projects"))
+        .output()
+        .unwrap();
+    assert!(project.status.success());
+    let project: Value = serde_json::from_slice(&project.stdout).unwrap();
+    let client = DeskClient::new(DeskConfig::new(url, token).unwrap()).unwrap();
+    (
+        fixture,
+        client,
+        project["project"]["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+async fn settled(pane: &Entity<DiffPane>, cx: &mut AsyncApp) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while pane.read_with(cx, |view, _| view.analysis.pending).unwrap() {
+        assert!(Instant::now() < deadline, "analysis timed out");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+}
+
+fn report(view: &DiffPane) -> &Report {
+    view.analysis.outcome.as_ref().unwrap().as_ref().unwrap()
+}
+
+fn error(view: &DiffPane) -> &'static str {
+    match view.analysis.outcome {
+        Some(Err(message)) => message,
+        _ => panic!("analysis error expected"),
+    }
+}
+
+fn proofs(view: &DiffPane) -> Proofs {
+    let root = &view.file_list.as_ref().unwrap().root;
+    view.analysis.ledger.proofs(root, view.analysis.epoch)
+}
+
+fn confirmed(view: &DiffPane) -> i64 {
+    proofs(view)[FILE].version
+}
+
+fn local(text: &str) -> Proof {
+    Ok(Held {
+        preview: fingerprint(text),
+        revision: None,
+    })
+}
+
+fn preview(proof: &Proof) -> Vec<u8> {
+    proof.as_ref().unwrap().preview.clone()
+}
+
+fn read(view: &DiffPane, path: &str) -> SessionFileContentResponse {
+    let client = view.workbench_client.as_ref().unwrap();
+    let session = view.session_id.as_ref().unwrap();
+    let runtime = view.live_runtime.as_ref().unwrap();
+    runtime
+        .block_on(client.read_session_file(session, path))
+        .unwrap()
+}
+
+fn open(cx: &mut AsyncApp, pane: &Entity<DiffPane>, path: &str, byte: usize) {
+    pane.update(cx, |view, cx| {
+        let file = read(view, path);
+        view.open_file(path.into(), cx);
+        view.apply_file_content(path, file);
+        view.select_analysis_line(0, byte);
+        assert_eq!(view.selected_file_path.as_deref(), Some(path));
+        assert!(view.analysis.draft.is_some());
+    })
+    .unwrap();
+}
+
+fn overshadow(cx: &mut AsyncApp, pane: &Entity<DiffPane>, path: &str) -> i64 {
+    pane.update(cx, |view, _| {
+        let root = &view.file_list.as_ref().unwrap().root;
+        let client = view.workbench_client.as_ref().unwrap();
+        let runtime = view.live_runtime.as_ref().unwrap();
+        let reply = runtime
+            .block_on(client.query_lsp(ReadQuery {
+                worktree_root: root,
+                operation: Operation::Diagnostics,
+                path,
+                line: 0,
+                character: 0,
+                buffer_text: "other\n",
+            }))
+            .unwrap();
+        let version = reply.document_version.unwrap();
+        assert!(version > proofs(view)[path].version);
+        version
+    })
+    .unwrap()
+}
+
+fn replace_line(view: &mut DiffPane, text: &str) {
+    let draft = view.analysis.draft.as_mut().unwrap();
+    draft.select_all();
+    draft.replace_text_in_range(None, text);
+}
+
+pub fn run() {
+    if std::env::args()
+        .next()
+        .is_some_and(|arg| arg.ends_with("rust-analyzer"))
+    {
+        fixture_server();
+        return;
+    }
+    let (fixture, client, project) = host();
+    let runtime = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let outcome = runtime
+        .block_on(client.start_session(&StartSessionRequest {
+            project_id: Some(project.clone()),
+            create_worktree: Some(false),
+            ..Default::default()
+        }))
+        .unwrap();
+    let StartSessionOutcome::Started { session_id, .. } = outcome else {
+        panic!("session creation failed")
+    };
+    let files = runtime
+        .block_on(client.list_session_files(&session_id))
+        .unwrap();
+    let file = runtime
+        .block_on(client.read_session_file(&session_id, FILE))
+        .unwrap();
+    let capabilities = runtime
+        .block_on(client.get_snapshot())
+        .unwrap()
+        .capabilities;
+    let probe = crate::bots_pane::LayoutProbe::default();
+    Application::new().run(move |cx: &mut App| {
+        let pane = cx.new(|cx| {
+            DiffPane::new(
+                cx,
+                DiffScopeChoice::Session,
+                runtime.clone(),
+                DiffPaneCallbacks {
+                    on_browser_request: Arc::new(|_, _| {}),
+                    on_reload: Arc::new(|_, _| {}),
+                    on_refresh_all: Arc::new(|_, _| {}),
+                    on_read_file: Arc::new(|_, _| {}),
+                },
+            )
+        });
+        let window: AnyWindowHandle = cx
+            .open_window(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                |_, _| pane.clone(),
+            )
+            .unwrap()
+            .into();
+        pane.update(cx, |view, cx| {
+            view.layout_probe = Some(probe.clone());
+            view.set_browser_backend_context(
+                Arc::new(Mutex::new(Some(client.clone()))),
+                runtime,
+                cx,
+            );
+            view.set_workbench_client(Some(client.clone()), cx);
+            view.set_inspector_context(true, Some(&project), cx);
+            view.begin_session_load(&session_id);
+            view.apply_file_list(files);
+            view.open_file(FILE.into(), cx);
+            view.apply_file_content(FILE, file);
+            assert!(!view.analysis_enabled());
+            view.set_capabilities(capabilities, cx);
+            assert!(view.analysis_enabled());
+            view.select_analysis_line(0, 7);
+            view.start_analysis(Operation::Definition, cx);
+        });
+        cx.spawn(async move |cx| {
+            check_queries(cx, &pane, window, &probe).await;
+            let bin = fixture.root.join("bin");
+            check_abort_before_request(cx, &pane).await;
+            check_lost_reply_and_revert(cx, &pane, &bin).await;
+            check_late_reply(cx, &pane, &bin).await;
+            let linked = fixture.root.join("repo").join(LINKED_FILE);
+            check_linked_draft(cx, &pane, &linked, &bin).await;
+            check_drafts_and_navigation(cx, &pane).await;
+            check_editing_without_server(cx, &pane, window).await;
+            check_connection(cx, &pane, &client);
+            for (path, source) in FILES {
+                assert_eq!(fixture.source(path), source);
+            }
+            drop(fixture);
+            println!(
+                "lsp_real_server_journey: PASSED (hidden GPUI, real server, external LSP fixture, UTF-8/16, server-confirmed versions, abort before request, lost reply after didChange, hidden draft input guard, late reply, shortened line click, unsynced draft navigation guard, unproven target guard, server-confirmed cross-file navigation, cancelled navigation, newer server text kept after stale navigation, external target change guard, revert, edit+move, line break guard, drafts across files, source unchanged, no-server editing, project and connection guard)"
+            );
+            std::process::exit(0);
+        })
+        .detach();
+    });
+}
+
+async fn check_queries(
+    cx: &mut AsyncApp,
+    pane: &Entity<DiffPane>,
+    window: AnyWindowHandle,
+    probe: &crate::bots_pane::LayoutProbe,
+) {
+    settled(pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(report(view).rows[0].byte, 7);
+        assert_eq!(report(view).rows[0].column, 3);
+        assert!(proofs(view).is_empty());
+        view.start_analysis(Operation::References, cx);
+        view.select_analysis_line(0, 0);
+        assert!(!view.analysis.pending && view.analysis.outcome.is_none());
+        view.select_analysis_line(0, 7);
+        view.start_analysis(Operation::References, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(report(view).rows[0].byte, 7);
+        view.start_analysis(Operation::Diagnostics, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(report(view).rows[0].message, "original");
+        assert_eq!(report(view).reply.document_version, Some(confirmed(view)));
+    })
+    .unwrap();
+    window
+        .update(cx, |_, window, cx| window.draw(cx).clear())
+        .unwrap();
+    let measurements = probe.lock().unwrap();
+    let body = measurements["diff-body"];
+    let panel = measurements["lsp-panel"];
+    assert!(panel.size.width > px(0.0) && panel.size.height > px(0.0));
+    assert!(panel.size.width <= body.size.width && panel.size.height <= body.size.height);
+}
+
+async fn start_held_change(cx: &mut AsyncApp, pane: &Entity<DiffPane>, bin: &Path) -> i64 {
+    let _ = fs::remove_file(bin.join("seen"));
+    fs::write(bin.join("hold"), "").unwrap();
+    let before = pane
+        .update(cx, |view, cx| {
+            let before = confirmed(view);
+            replace_line(view, "한😀target수정");
+            view.start_analysis(Operation::Diagnostics, cx);
+            before
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !bin.join("seen").exists() {
+        assert!(Instant::now() < deadline, "didChange was not observed");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    before
+}
+
+async fn check_abort_before_request(cx: &mut AsyncApp, pane: &Entity<DiffPane>) {
+    let idle = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let first = pane
+        .update(cx, |view, cx| {
+            let first = confirmed(view);
+            let runtime = view.live_runtime.replace(idle.clone());
+            replace_line(view, "한😀target수정");
+            view.start_analysis(Operation::Diagnostics, cx);
+            assert!(view.analysis.pending);
+            view.analysis.task.as_ref().unwrap().abort();
+            view.live_runtime = runtime;
+            first
+        })
+        .unwrap();
+    idle.block_on(tokio::task::yield_now());
+    settled(pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(error(view), INTERRUPTED);
+        replace_line(view, "한😀target");
+        view.start_analysis(Operation::Diagnostics, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(report(view).rows[0].message, "original");
+        assert_eq!(report(view).reply.document_version, Some(first));
+        assert_eq!(confirmed(view), first);
+    })
+    .unwrap();
+}
+
+async fn check_lost_reply_and_revert(cx: &mut AsyncApp, pane: &Entity<DiffPane>, bin: &Path) {
+    let first = start_held_change(cx, pane, bin).await;
+    pane.read_with(cx, |view, _| {
+        assert!(view.analysis.pending);
+        view.analysis.task.as_ref().unwrap().abort();
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(error(view), INTERRUPTED);
+        assert!(view.analysis.task.is_none());
+        assert!(!proofs(view).contains_key(FILE));
+        replace_line(view, "한😀target");
+        view.start_analysis(Operation::Diagnostics, cx);
+    })
+    .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(100))
+        .await;
+    pane.read_with(cx, |view, _| {
+        assert!(view.analysis.pending);
+        assert!(!proofs(view).contains_key(FILE));
+    })
+    .unwrap();
+    fs::remove_file(bin.join("hold")).unwrap();
+    settled(pane, cx).await;
+    pane.update(cx, |view, cx| {
+        assert_eq!(report(view).rows[0].message, "original");
+        assert_eq!(confirmed(view), first + 2);
+        replace_line(view, "한😀target수정");
+        view.start_analysis(Operation::Diagnostics, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    let changed = pane
+        .update(cx, |view, cx| {
+            assert_eq!(report(view).rows[0].message, "changed");
+            let changed = confirmed(view);
+            assert!(changed > first);
+            let edited = "한😀target수정\nsecond\n".to_owned();
+            assert_eq!(server_document(bin, FILE), Some((edited, changed)));
+            replace_line(view, "한😀target");
+            view.start_analysis(Operation::Diagnostics, cx);
+            changed
+        })
+        .unwrap();
+    settled(pane, cx).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(report(view).rows[0].message, "original");
+        assert!(confirmed(view) > changed);
+    })
+    .unwrap();
+}
+
+async fn check_late_reply(cx: &mut AsyncApp, pane: &Entity<DiffPane>, bin: &Path) {
+    let before = start_held_change(cx, pane, bin).await;
+    let late = pane
+        .update(cx, |view, cx| {
+            let late = view.analysis.task.take().unwrap();
+            replace_line(view, "한😀target");
+            view.start_analysis(Operation::Diagnostics, cx);
+            late
+        })
+        .unwrap();
+    assert!(!late.is_finished());
+    fs::remove_file(bin.join("hold")).unwrap();
+    settled(pane, cx).await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !late.is_finished() {
+        assert!(Instant::now() < deadline, "late reply did not arrive");
+        cx.background_executor()
+            .timer(Duration::from_millis(20))
+            .await;
+    }
+    cx.background_executor()
+        .timer(Duration::from_millis(50))
+        .await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(report(view).rows[0].message, "original");
+        assert_eq!(confirmed(view), before + 2);
+        assert_eq!(proofs(view)[FILE].preview, fingerprint(SOURCE));
+        assert_eq!(
+            server_document(bin, FILE),
+            Some((SOURCE.to_owned(), before + 2))
+        );
+    })
+    .unwrap();
+}
+
+fn assert_blocked(cx: &mut AsyncApp, pane: &Entity<DiffPane>, proof: Proof, reason: &'static str) {
+    pane.update(cx, |view, cx| {
+        view.follow_location(LINKED_FILE.into(), 0, 3, proof, cx);
+        assert!(!view.analysis.pending && view.analysis.task.is_none());
+        assert_eq!(error(view), reason);
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+    })
+    .unwrap();
+}
+
+async fn follow_linked(cx: &mut AsyncApp, pane: &Entity<DiffPane>, proof: Proof) {
+    pane.update(cx, |view, cx| {
+        view.follow_location(LINKED_FILE.into(), 0, 3, proof, cx);
+        assert!(view.analysis.pending);
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+    })
+    .unwrap();
+    settled(pane, cx).await;
+}
+
+async fn assert_refused(
+    cx: &mut AsyncApp,
+    pane: &Entity<DiffPane>,
+    proof: Proof,
+    reason: &'static str,
+) {
+    follow_linked(cx, pane, proof).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(error(view), reason);
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+    })
+    .unwrap();
+}
+
+async fn assert_followed(cx: &mut AsyncApp, pane: &Entity<DiffPane>, proof: Proof, text: &str) {
+    follow_linked(cx, pane, proof).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(LINKED_FILE));
+        assert!(view.analysis_enabled() && view.analysis.outcome.is_none());
+        let draft = view.analysis.draft.as_ref().unwrap();
+        assert_eq!(view.analysis.line, 0);
+        assert_eq!((draft.text(), draft.cursor_utf8()), (text, 3));
+    })
+    .unwrap();
+}
+
+async fn diagnose_linked(cx: &mut AsyncApp, pane: &Entity<DiffPane>) {
+    pane.update(cx, |view, cx| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(LINKED_FILE));
+        view.start_analysis(Operation::Diagnostics, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    pane.read_with(cx, |view, _| {
+        assert_eq!(report(view).rows[0].message, "original");
+    })
+    .unwrap();
+}
+
+async fn linked_reference(cx: &mut AsyncApp, pane: &Entity<DiffPane>) -> Proof {
+    pane.update(cx, |view, cx| {
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+        view.select_analysis_line(0, 7);
+        view.start_analysis(Operation::References, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    pane.read_with(cx, |view, _| {
+        let rows = &report(view).rows;
+        let row = rows.iter().find(|row| row.path == LINKED_FILE).unwrap();
+        assert_eq!((row.line, row.byte), (0, 3));
+        row.proof.clone()
+    })
+    .unwrap()
+}
+
+async fn check_linked_draft(cx: &mut AsyncApp, pane: &Entity<DiffPane>, linked: &Path, bin: &Path) {
+    let edited = "  edit\nsecond\n";
+    let shifted = "new line\n    target\nsecond\n";
+    let proof = linked_reference(cx, pane).await;
+    assert_eq!(proof, Err(UNPROVEN));
+    assert_blocked(cx, pane, proof, UNPROVEN);
+
+    assert_blocked(cx, pane, local(LINKED_SOURCE), UNVERIFIABLE);
+    assert_eq!(server_document(bin, LINKED_FILE), None);
+
+    open(cx, pane, LINKED_FILE, 3);
+    diagnose_linked(cx, pane).await;
+    assert_eq!(
+        server_document(bin, LINKED_FILE),
+        Some((LINKED_SOURCE.to_owned(), 1))
+    );
+    open(cx, pane, FILE, 7);
+    let proof = linked_reference(cx, pane).await;
+    assert_eq!(preview(&proof), fingerprint(LINKED_SOURCE));
+    pane.update(cx, |view, cx| {
+        view.follow_location(LINKED_FILE.into(), 0, 3, proof.clone(), cx);
+        assert!(view.analysis.pending);
+        view.select_analysis_line(1, 0);
+        assert!(!view.analysis.pending && view.analysis.outcome.is_none());
+        view.select_analysis_line(0, 7);
+    })
+    .unwrap();
+    cx.background_executor()
+        .timer(Duration::from_millis(300))
+        .await;
+    assert_followed(cx, pane, proof, "    target").await;
+    assert_eq!(
+        server_document(bin, LINKED_FILE),
+        Some((LINKED_SOURCE.to_owned(), 1))
+    );
+    open(cx, pane, FILE, 7);
+    let proof = linked_reference(cx, pane).await;
+    let newer = overshadow(cx, pane, LINKED_FILE);
+    let held = Some(("other\n".to_owned(), newer));
+    assert_eq!(server_document(bin, LINKED_FILE), held);
+    assert_refused(cx, pane, proof, UNVERIFIABLE).await;
+    assert_eq!(server_document(bin, LINKED_FILE), held);
+    let proof = linked_reference(cx, pane).await;
+    assert_eq!(server_document(bin, LINKED_FILE), held);
+    assert_eq!(overshadow(cx, pane, LINKED_FILE), newer);
+    assert_eq!(server_document(bin, LINKED_FILE), held);
+    assert_eq!(preview(&proof), fingerprint(LINKED_SOURCE));
+    fs::write(linked, shifted).unwrap();
+    assert_refused(cx, pane, proof, MISMATCH).await;
+    let proof = linked_reference(cx, pane).await;
+    assert_eq!(proof, Err(MISMATCH));
+    assert_blocked(cx, pane, proof, MISMATCH);
+    fs::write(linked, LINKED_SOURCE).unwrap();
+
+    open(cx, pane, LINKED_FILE, 3);
+    pane.update(cx, |view, _| {
+        let cursor = |view: &DiffPane| {
+            let draft = view.analysis.draft.as_ref().unwrap();
+            (view.analysis.line, draft.cursor_utf8())
+        };
+        view.select_analysis_row(0);
+        assert_eq!(cursor(view), (0, 4));
+        replace_line(view, "x");
+        assert_eq!(cursor(view), (0, 1));
+        view.select_analysis_row(0);
+        assert_eq!(cursor(view), (0, 0));
+        view.select_analysis_row(1);
+        assert_eq!(cursor(view), (1, 0));
+        view.select_analysis_row(0);
+        assert_eq!(cursor(view), (0, 0));
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
+        replace_line(view, "  edit");
+        view.select_analysis_row(0);
+        assert_eq!(cursor(view), (0, 2));
+    })
+    .unwrap();
+
+    open(cx, pane, FILE, 7);
+    let proof = linked_reference(cx, pane).await;
+    assert_eq!(proof, Err(MISMATCH));
+    assert_blocked(cx, pane, proof, MISMATCH);
+
+    open(cx, pane, LINKED_FILE, 3);
+    diagnose_linked(cx, pane).await;
+    assert_eq!(
+        server_document(bin, LINKED_FILE),
+        Some((edited.to_owned(), newer + 1))
+    );
+    open(cx, pane, FILE, 7);
+    let proof = linked_reference(cx, pane).await;
+    assert_eq!(preview(&proof), fingerprint(edited));
+    assert_followed(cx, pane, proof, "  edit").await;
+    assert_eq!(
+        server_document(bin, LINKED_FILE),
+        Some((edited.to_owned(), newer + 1))
+    );
+    open(cx, pane, FILE, 7);
+}
+
+async fn check_drafts_and_navigation(cx: &mut AsyncApp, pane: &Entity<DiffPane>) {
+    let original = local(SOURCE);
+    let edited = local("x\nsecond\n");
+    pane.update(cx, |view, cx| {
+        replace_line(view, "x");
+        view.follow_location(FILE.into(), 1, 0, original.clone(), cx);
+        assert_eq!(error(view), MISMATCH);
+        assert_eq!(view.analysis.line, 0);
+        view.start_analysis(Operation::Diagnostics, cx);
+        view.follow_location(FILE.into(), 1, 0, edited.clone(), cx);
+        assert!(!view.analysis.pending && view.analysis.outcome.is_none());
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "second");
+        assert_eq!(
+            view.analysis_request(Operation::Diagnostics)
+                .unwrap()
+                .preview,
+            "x\nsecond\n"
+        );
+        replace_line(view, "a\rb");
+        view.start_analysis(Operation::Diagnostics, cx);
+        assert!(!view.analysis.pending);
+        assert_eq!(error(view), LINE_BREAK);
+        view.follow_location(MISSING_SERVER_FILE.into(), 0, 7, original.clone(), cx);
+        assert!(!view.analysis.pending);
+        assert_eq!(error(view), LINE_BREAK);
+        view.select_analysis_line(0, 0);
+        assert_eq!(view.analysis.line, 1);
+        view.open_file(MISSING_SERVER_FILE.into(), cx);
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+        replace_line(view, "second");
+
+        let file = view.loaded_file.clone().unwrap();
+        view.analysis.drafts.set(&file, 0, "x\ry");
+        view.start_analysis(Operation::Diagnostics, cx);
+        assert!(!view.analysis.pending);
+        assert_eq!(error(view), LINE_BREAK);
+        view.analysis.drafts.set(&file, 0, "x");
+        view.select_analysis_line(0, 1);
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
+
+        view.follow_location(MISSING_SERVER_FILE.into(), 0, 7, original.clone(), cx);
+        assert!(!view.analysis.pending);
+        assert_eq!(error(view), UNVERIFIABLE);
+        assert_eq!(view.selected_file_path.as_deref(), Some(FILE));
+    })
+    .unwrap();
+    open(cx, pane, MISSING_SERVER_FILE, 7);
+    pane.read_with(cx, |view, _| {
+        assert!(view.analysis.outcome.is_none());
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "한😀target");
+    })
+    .unwrap();
+    open(cx, pane, FILE, 1);
+    pane.read_with(cx, |view, _| {
+        assert_eq!(view.analysis.draft.as_ref().unwrap().text(), "x");
+    })
+    .unwrap();
+    open(cx, pane, MISSING_SERVER_FILE, 7);
+}
+
+async fn check_editing_without_server(
+    cx: &mut AsyncApp,
+    pane: &Entity<DiffPane>,
+    window: AnyWindowHandle,
+) {
+    pane.update(cx, |view, cx| {
+        view.start_analysis(Operation::Diagnostics, cx);
+    })
+    .unwrap();
+    settled(pane, cx).await;
+    window
+        .update(cx, |_, window, cx| {
+            pane.update(cx, |view, cx| {
+                assert_eq!(error(view), NO_SERVER);
+                assert!(!proofs(view).contains_key(MISSING_SERVER_FILE));
+                view.focus_filter(window, cx);
+                assert!(view.input_focused());
+                assert!(!view.file_filter_focused());
+                view.replace_text_in_range(None, "변경", window, cx);
+                assert!(view.analysis.outcome.is_none());
+                assert_eq!(view.active_filter_composer().text(), "한😀변경target");
+                for text in ["a\rb", "a\nb", "a\r\nb"] {
+                    view.replace_text_in_range(None, text, window, cx);
+                    assert_eq!(error(view), LINE_BREAK);
+                    assert_eq!(view.active_filter_composer().text(), "한😀변경target");
+                }
+
+                let texts = |view: &DiffPane| {
+                    let draft = view.analysis.draft.as_ref().unwrap();
+                    (
+                        view.filter_composer.text().to_owned(),
+                        draft.text().to_owned(),
+                    )
+                };
+                let kept = "한😀변경target".to_owned();
+                view.file_loading = true;
+                assert!(!view.analysis_enabled());
+                view.replace_text_in_range(None, "숨김", window, cx);
+                view.replace_and_mark_text_in_range(None, "숨김", None, window, cx);
+                assert_eq!(texts(view), (String::new(), kept.clone()));
+                view.focus_filter(window, cx);
+                assert!(view.file_filter_focused());
+                view.replace_text_in_range(None, "찾기", window, cx);
+                assert_eq!(view.active_filter_composer().text(), "찾기");
+                assert_eq!(texts(view), ("찾기".to_owned(), kept.clone()));
+                view.file_loading = false;
+                assert!(view.analysis_enabled());
+                view.replace_text_in_range(None, "숨김", window, cx);
+                assert_eq!(texts(view), ("찾기".to_owned(), kept.clone()));
+                view.file_loading = true;
+                view.clear_filter(cx);
+                assert_eq!(texts(view), (String::new(), kept.clone()));
+                view.file_loading = false;
+                view.focus_filter(window, cx);
+                assert_eq!(view.active_filter_composer().text(), kept);
+            });
+            window.draw(cx).clear();
+        })
+        .unwrap();
+}
+
+fn check_connection(cx: &mut AsyncApp, pane: &Entity<DiffPane>, client: &DeskClient) {
+    pane.update(cx, |view, cx| {
+        view.start_analysis(Operation::Definition, cx);
+        assert!(view.analysis.pending);
+        client.gate().advance_connection_cycle();
+        view.sync_analysis_connection();
+        assert!(!view.analysis.pending && proofs(view).is_empty());
+        assert!(view.analysis_enabled());
+        assert_eq!(
+            view.analysis.draft.as_ref().unwrap().text(),
+            "한😀변경target"
+        );
+        view.set_inspector_context(true, Some("other"), cx);
+        assert!(view.analysis.drafts.0.is_empty());
+        assert!(view.analysis.outcome.is_none() && view.analysis.draft.is_none());
+        client.gate().revoke();
+        assert!(!view.analysis_enabled());
+        view.close_file(cx);
+        assert!(view.selected_file_path.is_none());
+    })
+    .unwrap();
+}
