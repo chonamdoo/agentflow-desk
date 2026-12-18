@@ -668,6 +668,7 @@ pub enum BackendMsg {
     BotsError(Option<String>),
     BotsActionResult(Result<(), String>),
     BotPromptResult(Result<(), String>),
+    BotSendReadOnly,
     OpenMcpMarketplaceInstall {
         entry: Box<McpCatalogEntry>,
         existing: Option<Box<McpMarketplaceInstallView>>,
@@ -966,6 +967,7 @@ impl BackendMsg {
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
                 | Self::BotPromptResult(_)
+                | Self::BotSendReadOnly
                 | Self::BotsError(_)
                 | Self::BotsBusy(_)
         )
@@ -5818,7 +5820,7 @@ impl BackendController {
             BotPromptRoute::Action | BotPromptRoute::Inline => self.tagged_client(),
         };
         let Some((client, connection)) = client else {
-            let err = "Not connected to Desk server".to_string();
+            let err = BOT_SEND_OFFLINE_KO.to_string();
             let tx = self.scoped_tx(self.connection_generation());
             let _ = tx.try_send(bot_prompt_result(reply, Err(err)));
             return;
@@ -5897,10 +5899,10 @@ impl BackendController {
                         Ok(_) => {
                             fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                         }
-                        Err(err) => Err(err.to_string()),
+                        Err(err) => Err(bot_send_failure(&tx, &err).await),
                     }
                 }
-                Err(err) => Err(err.to_string()),
+                Err(err) => Err(bot_send_failure(&tx, &err).await),
             };
             finish_bot_prompt(&tx, reply, result).await;
         });
@@ -8720,12 +8722,23 @@ impl BackendController {
         let generation = scope.generation;
         let client = self.client_for_view(generation);
         let epoch = self.realtime_gen.clone();
-        let tx = self.ui_tx.clone();
+        let tx = self.scoped_tx(generation);
         self.runtime.spawn(async move {
-            let result =
-                crate::room_outbox::deliver(client.as_ref(), &room_id, &mut scope, action, &epoch)
-                    .await
-                    .map_err(|err| err.to_string());
+            let result = match crate::room_outbox::deliver(
+                client.as_ref(),
+                &room_id,
+                &mut scope,
+                action,
+                &epoch,
+            )
+            .await
+            {
+                Ok(detail) => Ok(detail),
+                Err(err) => Err(match err.downcast_ref::<DeskError>() {
+                    Some(err) => bot_send_failure(&tx, err).await,
+                    None => err.to_string(),
+                }),
+            };
             let pending = crate::room_outbox::preview(scope.clone())
                 .await
                 .map_err(|err| err.to_string());
@@ -9560,6 +9573,20 @@ enum BotPromptReply {
     Action,
     Inline,
     Ticket(u64),
+}
+
+pub(crate) const BOT_SEND_OFFLINE_KO: &str =
+    "서버와 통신하지 못했습니다. 연결 상태를 확인한 뒤 다시 시도해 주세요.";
+
+async fn bot_send_failure(tx: &ScopedTx, err: &DeskError) -> String {
+    if err.is_read_only_device() {
+        let _ = tx.send(BackendMsg::BotSendReadOnly).await;
+        return crate::bots_pane::READ_ONLY_SEND_NOTICE.to_string();
+    }
+    match err {
+        DeskError::Transport(_) => BOT_SEND_OFFLINE_KO.to_string(),
+        _ => err.to_string(),
+    }
 }
 
 async fn finish_bot_prompt(tx: &ScopedTx, reply: BotPromptReply, result: Result<(), String>) {
@@ -16216,9 +16243,64 @@ Idle: 2
             BackendMsg::BotApprovalCardsLoaded(Vec::new()),
             BackendMsg::BotsActionResult(old_result()),
             BackendMsg::BotPromptResult(old_result()),
+            BackendMsg::BotSendReadOnly,
             BackendMsg::BotsError(Some("old connection".to_string())),
             BackendMsg::BotsBusy(true),
         ]
+    }
+
+    #[test]
+    fn only_a_device_scope_refusal_locks_bot_sending() {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let (ui_tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::new(runtime), ui_tx);
+        let (_, tx) = backend.scoped_client();
+        let http = |status, message: String| DeskError::HttpStatus { status, message };
+        let refusal = |status, code: &str, message: &str| {
+            http(
+                status,
+                serde_json::json!({ "error": { "code": code, "message": message } }).to_string(),
+            )
+        };
+        let device = "This endpoint is not permitted for this mobile session.";
+        for (err, locks) in [
+            (refusal(403, "forbidden", device), true),
+            (refusal(403, "forbidden", "Local owner only."), false),
+            (
+                refusal(
+                    403,
+                    "forbidden",
+                    "File export is not permitted for this mobile session.",
+                ),
+                false,
+            ),
+            (
+                http(
+                    403,
+                    serde_json::json!({
+                        "error": { "code": "forbidden", "message": "Local owner only." },
+                        "detail": device,
+                    })
+                    .to_string(),
+                ),
+                false,
+            ),
+            (http(403, format!("\"forbidden\" {device}")), false),
+            (refusal(403, "estop_active", device), false),
+            (refusal(409, "forbidden", device), false),
+            (DeskError::Transport("connection refused".into()), false),
+        ] {
+            let text = backend.runtime.block_on(bot_send_failure(&tx, &err));
+            let locked = matches!(
+                rx.try_recv().ok(),
+                Some(BackendMsg::Scoped { msg, .. }) if matches!(*msg, BackendMsg::BotSendReadOnly)
+            );
+            assert_eq!(locked, locks, "{err}");
+            assert_eq!(text == crate::bots_pane::READ_ONLY_SEND_NOTICE, locks);
+            if matches!(err, DeskError::Transport(_)) {
+                assert_eq!(text, BOT_SEND_OFFLINE_KO);
+            }
+        }
     }
 
     #[test]

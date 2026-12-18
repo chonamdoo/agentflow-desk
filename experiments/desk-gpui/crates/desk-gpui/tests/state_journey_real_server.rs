@@ -37,6 +37,8 @@ use crate::{CenterMode, DeskApp, build_app_keybindings};
 
 #[path = "scenarios/live_approval.rs"]
 pub(crate) mod live_approval;
+#[path = "scenarios/read_only_send.rs"]
+mod read_only_send;
 
 const APPROVAL_BOT_ID: &str = "gpui-891-approval-bot";
 
@@ -2355,6 +2357,15 @@ async fn run_all_journeys(
     ensure_approval_bot(&base_url, &owner_token)?;
     let readonly_token =
         provision_mobile_token_named(&base_url, &owner_token, "mobile:readonly", "GPUI-891-RO")?;
+    read_only_send::run(
+        cx,
+        &runtime,
+        &base_url,
+        &owner_token,
+        &readonly_token,
+        &client_home,
+    )
+    .await?;
     let initial_bots = count_server_bots(&base_url, &owner_token)?;
 
     let cfg = DeskConfig::new(base_url, owner_token).map_err(|e| format!("DeskConfig: {e}"))?;
