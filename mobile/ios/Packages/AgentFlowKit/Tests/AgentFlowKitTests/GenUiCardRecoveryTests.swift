@@ -1113,4 +1113,120 @@ final class GenUiCardRecoveryTests: XCTestCase {
         XCTAssertEqual(view.sessionState.activities.first?.content["title"], .string("최신"))
         view.disconnect()
     }
+
+    @MainActor
+    func testAFrameNamingConflictingOrUnreadableBlockIdsHoldsTheWholeThread() throws {
+        let conflictingSnapshot = try frame("genui:saved", content: content("other"))
+        let nullBlockId = try frame("genui:saved", content: #"{"blockId":null,"botId":"bot-a","status":"open","kind":"form","title":"t","fields":[{"id":"a","label":"A"}]}"#)
+        let numericBlockId = try frame("genui:saved", content: #"{"blockId":17,"botId":"bot-a","status":"open","kind":"form","title":"t","fields":[{"id":"a","label":"A"}]}"#)
+        let blankBlockId = try frame("genui:saved", content: #"{"blockId":" ","botId":"bot-a","status":"open","kind":"form","title":"t","fields":[{"id":"a","label":"A"}]}"#)
+        let conflictingPatch = try decode(#"{"type":"ACTIVITY_DELTA","activityType":"genui","botId":"bot-a","messageId":"genui:saved","patch":[{"op":"replace","path":"/blockId","value":"other"}],"timestamp":2}"#)
+        let nullPatch = try decode(#"{"type":"ACTIVITY_DELTA","activityType":"genui","botId":"bot-a","messageId":"genui:saved","patch":[{"op":"replace","path":"/blockId","value":null}],"timestamp":2}"#)
+
+        for (label, event) in [
+            ("conflictingSnapshot", conflictingSnapshot),
+            ("nullBlockId", nullBlockId),
+            ("numericBlockId", numericBlockId),
+            ("blankBlockId", blankBlockId),
+            ("conflictingPatch", conflictingPatch),
+            ("nullPatch", nullPatch)
+        ] {
+            let authority = GenUiSubmissionAuthority()
+            let before = play([try card("saved"), try card("other")], on: authority)
+            let after = authority.receive(event, in: thread, state: before)
+            XCTAssertEqual(after, before, label)
+            XCTAssertTrue(authority.isHeld(thread, blockId: "saved"), label)
+            XCTAssertTrue(authority.isHeld(thread, blockId: "other"), label)
+            XCTAssertFalse(authority.beginSubmission(thread, blockId: "saved"), label)
+            XCTAssertFalse(authority.beginSubmission(thread, blockId: "other"), label)
+            let otherBot = GenUiThread(hostId: thread.hostId, botId: "bot-b")
+            XCTAssertFalse(authority.isHeld(otherBot, blockId: "saved"), label)
+            XCTAssertTrue(authority.beginSubmission(otherBot, blockId: "saved"), label)
+        }
+
+        let matchingAuthority = GenUiSubmissionAuthority()
+        let beforeMatching = play([try card("saved"), try card("other")], on: matchingAuthority)
+        let matchingDamaged = try frame("genui:saved", content: #"{"blockId":"saved","botId":"bot-a","messages":[]}"#)
+        let afterMatching = matchingAuthority.receive(matchingDamaged, in: thread, state: beforeMatching)
+        XCTAssertEqual(afterMatching.activities, beforeMatching.activities)
+        XCTAssertTrue(matchingAuthority.isHeld(thread, blockId: "saved"))
+        XCTAssertFalse(matchingAuthority.isHeld(thread, blockId: "other"))
+        XCTAssertFalse(matchingAuthority.beginSubmission(thread, blockId: "saved"))
+        XCTAssertTrue(matchingAuthority.beginSubmission(thread, blockId: "other"))
+    }
+
+    @MainActor
+    func testACorruptHoldArchiveFailsClosedUntilServerRecoveryWithoutOverwritingEvidence() throws {
+        let payloads: [(String, Any)] = [
+            ("corrupt-bytes", Data("not-valid-json".utf8)),
+            ("wrong-type", "corrupt-string")
+        ]
+        for (label, value) in payloads {
+            let suite = "genui-corrupt-archive-\(UUID().uuidString)"
+            addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: suite) }
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defaults.set(value, forKey: GenUiHoldArchive.key)
+            let archive = GenUiHoldArchive(suiteName: suite)
+            XCTAssertEqual(archive.loadState(), .corrupt, label)
+
+            let authority = GenUiSubmissionAuthority(archive: archive)
+            let otherBot = GenUiThread(hostId: thread.hostId, botId: "bot-b")
+            let state = play([try card("gen_1"), try card("gen_2")], on: authority)
+            XCTAssertTrue(authority.isHeld(thread, blockId: "gen_1"), label)
+            XCTAssertTrue(authority.isHeld(try XCTUnwrap(state.activities.first), in: thread), label)
+            XCTAssertFalse(authority.beginSubmission(thread, blockId: "gen_1"), label)
+            XCTAssertTrue(authority.isHeld(otherBot, blockId: "gen_1"), label)
+            XCTAssertFalse(authority.beginSubmission(otherBot, blockId: "gen_1"), label)
+
+            XCTAssertTrue(try recover(authority, with: list(content("gen_1"))), label)
+            XCTAssertFalse(authority.isHeld(thread, blockId: "gen_1"), label)
+            XCTAssertTrue(authority.isHeld(thread, blockId: "gen_2"), label)
+            XCTAssertTrue(authority.beginSubmission(thread, blockId: "gen_1"), label)
+            XCTAssertTrue(authority.isHeld(otherBot, blockId: "gen_1"), label)
+
+            XCTAssertEqual(archive.loadState(), .corrupt, label)
+            let restarted = GenUiSubmissionAuthority(archive: archive)
+            XCTAssertTrue(restarted.isHeld(thread, blockId: "gen_1"), label)
+            XCTAssertTrue(restarted.isHeld(otherBot, blockId: "gen_1"), label)
+            XCTAssertFalse(restarted.beginSubmission(thread, blockId: "gen_1"), label)
+            XCTAssertFalse(restarted.beginSubmission(otherBot, blockId: "gen_1"), label)
+        }
+    }
+
+    @MainActor
+    func testAnAcceptedSubmissionBlocksResubmissionWithoutTriggeringRecoveryReads() async throws {
+        let archive = makeArchive()
+        let authority = GenUiSubmissionAuthority(archive: archive)
+        XCTAssertTrue(authority.beginSubmission(thread, blockId: "gen_1"))
+        authority.finishSubmission(thread, blockId: "gen_1", accepted: true)
+
+        XCTAssertTrue(authority.isHeld(thread, blockId: "gen_1"))
+        XCTAssertFalse(authority.beginSubmission(thread, blockId: "gen_1"))
+        XCTAssertNil(authority.beginRecovery(thread))
+        let state = play([try card("gen_1"), try card("gen_2")], on: authority)
+        XCTAssertTrue(authority.isHeld(try XCTUnwrap(state.activities.first), in: thread))
+        XCTAssertFalse(authority.isHeld(try XCTUnwrap(state.activities.last), in: thread))
+        XCTAssertNil(authority.beginRecovery(thread))
+        XCTAssertTrue(authority.beginSubmission(thread, blockId: "gen_2"))
+
+        let restarted = GenUiSubmissionAuthority(archive: archive)
+        XCTAssertTrue(restarted.isHeld(thread, blockId: "gen_1"))
+        XCTAssertFalse(restarted.beginSubmission(thread, blockId: "gen_1"))
+        XCTAssertTrue(restarted.isHeld(thread, blockId: "gen_2"))
+        XCTAssertTrue(try recover(restarted, with: list(content("gen_1"), content("gen_2"))))
+        XCTAssertFalse(restarted.beginSubmission(thread, blockId: "gen_1"))
+        XCTAssertTrue(restarted.beginSubmission(thread, blockId: "gen_2"))
+        XCTAssertNil(restarted.beginRecovery(thread))
+
+        let liveAuthority = GenUiSubmissionAuthority()
+        let (view, stream, cards) = try await makeLiveView(authority: liveAuthority)
+        XCTAssertTrue(liveAuthority.beginSubmission(thread, blockId: "gen_1"))
+        liveAuthority.finishSubmission(thread, blockId: "gen_1", accepted: true)
+        XCTAssertEqual(held(in: view), [true, false])
+        stream.emit(.status(.connected))
+        stream.emit(.event(try card("gen_2", title: "수정")))
+        try await waitUntil { view.sessionState.activities.last?.content["title"] == .string("수정") }
+        XCTAssertEqual(cards.requestCount, 0)
+        view.disconnect()
+    }
 }

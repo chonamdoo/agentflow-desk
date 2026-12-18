@@ -33,18 +33,20 @@ public final class GenUiSubmissionAuthority {
         var change = 0
         var changedBlocks: [String: Int] = [:]
 
-        init() {}
+        init(isThreadHeld: Bool = false) {
+            self.isThreadHeld = isThreadHeld
+        }
 
         init(_ record: GenUiHoldRecord) {
             isThreadHeld = record.isThreadHeld
             submittedBlocks = Set(record.submittedBlocks)
-            heldBlocks = submittedBlocks.union(record.heldBlocks)
+            heldBlocks = Set(record.heldBlocks).subtracting(submittedBlocks)
         }
 
-        var needsServerState: Bool { isThreadHeld || !heldBlocks.isEmpty || !submittedBlocks.isEmpty }
+        var needsServerState: Bool { isThreadHeld || !heldBlocks.isEmpty }
 
         func record(for thread: GenUiThread) -> GenUiHoldRecord? {
-            let unsettled = heldBlocks.union(inFlightBlocks)
+            let unsettled = heldBlocks.union(inFlightBlocks).subtracting(submittedBlocks)
             guard isThreadHeld || !unsettled.isEmpty || !submittedBlocks.isEmpty else { return nil }
             return GenUiHoldRecord(
                 hostId: thread.hostId, botId: thread.botId, isThreadHeld: isThreadHeld,
@@ -53,7 +55,8 @@ public final class GenUiSubmissionAuthority {
         }
 
         func isHeld(_ blockId: String) -> Bool {
-            heldBlocks.contains(blockId) || (isThreadHeld && restoredCards[blockId] == nil)
+            heldBlocks.contains(blockId) || submittedBlocks.contains(blockId)
+                || (isThreadHeld && restoredCards[blockId] == nil)
         }
 
         mutating func hold(_ blockIds: Set<String>) {
@@ -74,14 +77,25 @@ public final class GenUiSubmissionAuthority {
 
     private var changedThreads: [GenUiThread: ThreadState]?
     @ObservationIgnored private let restoredThreads: [GenUiThread: ThreadState]
+    @ObservationIgnored private let isArchiveCorrupt: Bool
     @ObservationIgnored private let archive: GenUiHoldArchive?
 
     public nonisolated init(archive: GenUiHoldArchive? = nil) {
         self.archive = archive
-        restoredThreads = Dictionary(
-            (archive?.load() ?? []).map { (GenUiThread(hostId: $0.hostId, botId: $0.botId), ThreadState($0)) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        switch archive?.loadState() ?? .empty {
+        case .empty:
+            restoredThreads = [:]
+            isArchiveCorrupt = false
+        case .loaded(let records):
+            restoredThreads = Dictionary(
+                records.map { (GenUiThread(hostId: $0.hostId, botId: $0.botId), ThreadState($0)) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            isArchiveCorrupt = false
+        case .corrupt:
+            restoredThreads = [:]
+            isArchiveCorrupt = true
+        }
     }
 
     private var threads: [GenUiThread: ThreadState] {
@@ -89,9 +103,14 @@ public final class GenUiSubmissionAuthority {
         set {
             let saved = Self.records(of: threads)
             changedThreads = newValue
+            guard !isArchiveCorrupt else { return }
             let next = Self.records(of: newValue)
             if next != saved { archive?.save(next) }
         }
+    }
+
+    private func existingState(for thread: GenUiThread) -> ThreadState? {
+        threads[thread] ?? (isArchiveCorrupt ? ThreadState(isThreadHeld: true) : nil)
     }
 
     private static func records(of threads: [GenUiThread: ThreadState]) -> [GenUiHoldRecord] {
@@ -100,19 +119,19 @@ public final class GenUiSubmissionAuthority {
     }
 
     public func isHeld(_ thread: GenUiThread, blockId: String) -> Bool {
-        threads[thread]?.isHeld(blockId) ?? false
+        existingState(for: thread)?.isHeld(blockId) ?? false
     }
 
     public func isHeld(_ activity: AgUiActivityItem, in thread: GenUiThread) -> Bool {
         guard let blockId = activity.submissionBlockId else { return false }
         let isForeign = activity.boundBotId != nil && activity.boundBotId != thread.botId
         guard !isForeign, !activity.isClosed else { return true }
-        guard let state = threads[thread] else { return false }
-        return state.isHeld(blockId) || state.submittedBlocks.contains(blockId)
+        guard let state = existingState(for: thread) else { return false }
+        return state.isHeld(blockId)
     }
 
     public func holdThread(_ thread: GenUiThread) {
-        var state = threads[thread] ?? ThreadState()
+        var state = existingState(for: thread) ?? ThreadState()
         state.isThreadHeld = true
         state.restoredCards = [:]
         state.epoch += 1
@@ -130,13 +149,22 @@ public final class GenUiSubmissionAuthority {
         case .valid, .missing:
             break
         }
-        let namedBlocks = frame.blockIds(in: state)
-        guard !namedBlocks.isEmpty else {
+        guard !frame.hasUnreadableBlockId,
+              let messageBlockId = GenUiActivityMapper.blockId(ofMessage: frame.messageId) else {
+            holdThread(thread)
+            return state
+        }
+        let namedBlocks = frame.blockIds(in: state, messageBlockId: messageBlockId)
+        guard namedBlocks.count == 1 else {
             holdThread(thread)
             return state
         }
         let next = AgUiStateReducer.apply(event, to: state)
-        let blockIds = namedBlocks.union(frame.blockIds(in: next))
+        let blockIds = namedBlocks.union(frame.blockIds(in: next, messageBlockId: messageBlockId))
+        guard blockIds.count == 1 else {
+            holdThread(thread)
+            return state
+        }
         let named = next.activities.first(where: frame.names)
         let isClosed = frame.isRejected || named.map { $0.isRejected || $0.isClosed } ?? false
         track(blockIds, isClosed: isClosed, shown: named, in: thread)
@@ -144,7 +172,7 @@ public final class GenUiSubmissionAuthority {
     }
 
     private func track(_ blockIds: Set<String>, isClosed: Bool, shown: AgUiActivityItem?, in thread: GenUiThread) {
-        var state = threads[thread] ?? ThreadState()
+        var state = existingState(for: thread) ?? ThreadState()
         let mustHold = isClosed || shown.map(state.differsFromRestored) ?? false
         guard mustHold || state.needsServerState else { return }
         guard mustHold || !blockIds.allSatisfy({ state.restoredCards[$0] != nil }) else { return }
@@ -155,7 +183,8 @@ public final class GenUiSubmissionAuthority {
 
     public func beginSubmission(_ thread: GenUiThread, blockId: String) -> Bool {
         var state = threads[thread] ?? ThreadState()
-        guard !state.isHeld(blockId), !state.submittedBlocks.contains(blockId),
+        guard !(isArchiveCorrupt && threads[thread] == nil),
+              !state.isHeld(blockId),
               state.inFlightBlocks.insert(blockId).inserted else { return false }
         threads[thread] = state
         return true
@@ -165,13 +194,18 @@ public final class GenUiSubmissionAuthority {
         guard var state = threads[thread] else { return }
         state.inFlightBlocks.remove(blockId)
         state.restoredCards[blockId] = nil
-        if accepted { state.submittedBlocks.insert(blockId) } else { state.hold([blockId]) }
+        if accepted {
+            state.heldBlocks.remove(blockId)
+            state.submittedBlocks.insert(blockId)
+        } else {
+            state.hold([blockId])
+        }
         state.markChanged([blockId])
         threads[thread] = state
     }
 
     public func beginRecovery(_ thread: GenUiThread) -> RecoveryTicket? {
-        guard var state = threads[thread], state.needsServerState else { return nil }
+        guard var state = existingState(for: thread), state.needsServerState else { return nil }
         state.request += 1
         threads[thread] = state
         return RecoveryTicket(thread: thread, epoch: state.epoch, request: state.request, change: state.change)
@@ -206,13 +240,58 @@ public final class GenUiSubmissionAuthority {
 extension GenUiActivityEvent {
     var isRejected: Bool { change == .rejectedSnapshot || change == .rejectedUpdate }
 
+    var hasUnreadableBlockId: Bool {
+        switch change {
+        case .snapshot(let content, _):
+            switch A2UiIdentity(content["blockId"]) {
+            case .absent, .exact: return false
+            case .null, .blank, .malformed: return true
+            }
+        case .patch(let operations):
+            return operations.contains { op in
+                switch op {
+                case .add(let path, let value), .replace(let path, let value):
+                    guard path == "/blockId" else { return false }
+                    if case .exact = A2UiIdentity(value) { return false }
+                    return true
+                case .remove:
+                    return false
+                }
+            }
+        case .rejectedSnapshot, .rejectedUpdate:
+            return false
+        }
+    }
+
+    var declaredBlockIds: Set<String> {
+        switch change {
+        case .snapshot(let content, _):
+            if case .exact(let id) = A2UiIdentity(content["blockId"]) { return [id] }
+            return []
+        case .patch(let operations):
+            var ids: Set<String> = []
+            for op in operations {
+                switch op {
+                case .add(let path, let value), .replace(let path, let value):
+                    if path == "/blockId", case .exact(let id) = A2UiIdentity(value) { ids.insert(id) }
+                case .remove:
+                    break
+                }
+            }
+            return ids
+        case .rejectedSnapshot, .rejectedUpdate:
+            return []
+        }
+    }
+
     func names(_ activity: AgUiActivityItem) -> Bool {
         GenUiActivityMapper.isGenUi(activity.activityType) && activity.id.utf8.elementsEqual(messageId.utf8)
     }
 
-    func blockIds(in state: AgUiSessionState) -> Set<String> {
+    func blockIds(in state: AgUiSessionState, messageBlockId: String) -> Set<String> {
         var ids = Set(state.activities.filter(names).compactMap(\.submissionBlockId))
-        if let named = GenUiActivityMapper.blockId(ofMessage: messageId) { ids.insert(named) }
+        ids.insert(messageBlockId)
+        ids.formUnion(declaredBlockIds)
         return ids
     }
 }
