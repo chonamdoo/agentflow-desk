@@ -3,6 +3,7 @@ import { useMemo, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { localTimezone, nextRuns } from "@/lib/cron";
 import { useOptionalSnapshotData } from "@/lib/queries";
+import { useConnectionStore } from "@/stores/connection";
 import {
   AF_BTN_ACTION,
   AF_BTN_DANGER,
@@ -245,6 +246,7 @@ export function RoutineEditor({
   };
 
   const blockedByGuard = estopActive || bootHold;
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
 
   const previewCron = computePreviewCron({
     scheduleMode,
@@ -429,8 +431,11 @@ export function RoutineEditor({
     return [...set];
   }, [defaultTz, timezoneDraft]);
 
-  const renderScheduleForm = (onSubmit: () => void, submitLabel: string, busyKey: string) => (
-    <div className="mt-1 flex flex-col gap-2 border-t border-[var(--line,var(--border))] pt-2">
+  const scheduleFields = (
+    <fieldset
+      disabled={viewOnly}
+      className="mt-1 flex min-w-0 flex-col gap-2 border-t border-[var(--line,var(--border))] pt-2"
+    >
       <label className="flex flex-col gap-1">
         <span className="font-semibold text-muted-foreground">스케줄 이름</span>
         <input
@@ -692,7 +697,12 @@ export function RoutineEditor({
           className={`${AF_INPUT_CLASS} block min-h-[84px] w-full resize-y leading-relaxed`}
         />
       </label>
-      <div className="flex justify-end gap-2">
+    </fieldset>
+  );
+  const renderScheduleForm = (onSubmit: () => void, submitLabel: string, busyKey: string) => (
+    <>
+      {scheduleFields}
+      <div className="mt-2 flex justify-end gap-2">
         <button
           type="button"
           onClick={() => {
@@ -706,14 +716,14 @@ export function RoutineEditor({
         <button
           type="button"
           data-testid="routine-save-btn"
-          disabled={busyKeys.has(busyKey)}
+          disabled={viewOnly || busyKeys.has(busyKey)}
           onClick={onSubmit}
           className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
         >
           {submitLabel}
         </button>
       </div>
-    </div>
+    </>
   );
 
   return (
@@ -725,6 +735,7 @@ export function RoutineEditor({
         <button
           type="button"
           data-testid="routine-create-btn"
+          disabled={viewOnly}
           onClick={openCreator}
           className={`${AF_BTN_ACTION} px-2.5 py-1 text-[11px]`}
         >
@@ -808,7 +819,7 @@ export function RoutineEditor({
                 <button
                   type="button"
                   data-testid={`routine-test-run-${routine.routineId}`}
-                  disabled={isDryRunning || blockedByGuard}
+                  disabled={viewOnly || isDryRunning || blockedByGuard}
                   onClick={() => {
                     void handleSafeDryRun(routine.routineId);
                   }}
@@ -819,6 +830,7 @@ export function RoutineEditor({
                 <button
                   type="button"
                   data-testid={`routine-edit-btn-${routine.routineId}`}
+                  disabled={viewOnly && !isEditing}
                   onClick={() => (isEditing ? setEditingId(null) : openEditor(routine))}
                   className={`${AF_BTN_SECONDARY} px-2 py-1 text-[11px]`}
                 >
@@ -829,7 +841,7 @@ export function RoutineEditor({
                     type="button"
                     data-testid={`routine-toggle-${routine.routineId}`}
                     aria-label={isPaused ? `Enable ${routine.name}` : `Pause ${routine.name}`}
-                    disabled={blockedByGuard && isPaused}
+                    disabled={viewOnly || (blockedByGuard && isPaused)}
                     onClick={() => onToggleRoutine(routine.routineId, !isPaused)}
                     className={`${AF_BTN_SECONDARY} px-2 py-1 text-[11px]`}
                   >
@@ -839,6 +851,7 @@ export function RoutineEditor({
                 <button
                   type="button"
                   data-testid={`routine-delete-btn-${routine.routineId}`}
+                  disabled={viewOnly && confirmDeleteId !== routine.routineId}
                   onClick={() =>
                     setConfirmDeleteId(
                       confirmDeleteId === routine.routineId ? null : routine.routineId,
@@ -865,7 +878,7 @@ export function RoutineEditor({
                   <button
                     type="button"
                     data-testid={`routine-confirm-delete-${routine.routineId}`}
-                    disabled={isDeleting}
+                    disabled={viewOnly || isDeleting}
                     onClick={() => void handleDelete(routine.routineId)}
                     className={`${AF_BTN_DANGER} px-2 py-0.5 text-[11px]`}
                   >

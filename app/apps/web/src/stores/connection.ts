@@ -29,6 +29,10 @@ interface ConnectionState {
   draftScope: DraftScope | null;
   checkingDrafts: boolean;
   accountScope: string | null;
+  viewOnly: boolean;
+  viewOnlyPeriod: number;
+  connectionPeriod: number;
+  setViewOnly: (sentInPeriod: number | undefined) => void;
   setSocket: (socket: SocketState) => void;
   setAuth: (auth: AuthState) => void;
   setAccountScope: (accountScope: string | null) => void;
@@ -63,7 +67,23 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   draftScope: null,
   checkingDrafts: false,
   accountScope: null,
-  setSocket: (socket) => set({ socket }),
+  viewOnly: false,
+  viewOnlyPeriod: 0,
+  connectionPeriod: 0,
+  setViewOnly: (sentInPeriod) =>
+    set((state) =>
+      sentInPeriod === state.connectionPeriod
+        ? { viewOnly: true, viewOnlyPeriod: sentInPeriod }
+        : state,
+    ),
+  setSocket: (socket) =>
+    set((state) => ({
+      socket,
+      connectionPeriod:
+        state.connectionPeriod + Number(state.socket === "open" && socket !== "open"),
+      viewOnly:
+        state.viewOnly && !(socket === "open" && state.viewOnlyPeriod < state.connectionPeriod),
+    })),
   setAuth: (auth) =>
     set((state) => ({
       auth,
@@ -124,7 +144,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       hostInstanceId: status.instanceId,
     }),
   resetHostConnection: () =>
-    set({
+    set((state) => ({
       disconnected: false,
       disconnectedAt: null,
       lastHealthyAt: null,
@@ -136,5 +156,7 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       draftScope: null,
       checkingDrafts: false,
       accountScope: null,
-    }),
+      viewOnly: false,
+      connectionPeriod: state.connectionPeriod + 1,
+    })),
 }));

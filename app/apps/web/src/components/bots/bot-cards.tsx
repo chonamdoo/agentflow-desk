@@ -1,5 +1,6 @@
 import type { OutboundSendPreview } from "@codeden/contracts";
 import { useState } from "react";
+import { useConnectionStore } from "@/stores/connection";
 import { ApprovalSendPreviewCard } from "./approval-send-preview-card";
 import { BotCharacter, type BotCharacterState } from "./bot-character";
 import {
@@ -174,6 +175,7 @@ export interface BotCardViewProps {
 export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: BotCardViewProps) {
   const [selectedOption, setSelectedOption] = useState<string>("");
   const [confirmedHuman, setConfirmedHuman] = useState(false);
+  const viewOnly = useConnectionStore((s) => s.viewOnly);
   const verifiedSummary = formatActionDescriptorSummary(card.descriptor);
   const isAfReadOnlyLink =
     card.isAfItem === true || card.source === "af_workflow" || card.kind === "delegation";
@@ -406,6 +408,7 @@ export function BotCardView({ card, onDispatchTicket, gateBlocked = false }: Bot
               key={act.id}
               type="button"
               disabled={
+                viewOnly ||
                 (gateBlocked && (act.action === "approve" || act.action === "signoff")) ||
                 (card.kind === "signoff" && act.action === "signoff" && !confirmedHuman) ||
                 (card.kind === "question" && act.action === "answer" && !selectedOption)
