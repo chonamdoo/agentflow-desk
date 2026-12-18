@@ -11948,6 +11948,10 @@ impl DeskApp {
             BackendMsg::BotsActionResult(result) => {
                 self.apply_bots_action_result(result, false, cx);
             }
+            BackendMsg::BotSendReadOnly => {
+                self.bots_pane
+                    .update(cx, |pane, cx| pane.lock_read_only_send(cx));
+            }
             BackendMsg::BotPromptResult(result) => {
                 self.apply_bots_action_result(result, true, cx);
             }

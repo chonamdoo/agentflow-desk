@@ -58,6 +58,15 @@ impl DeskError {
         )
     }
 
+    pub fn is_read_only_device(&self) -> bool {
+        matches!(
+            self,
+            Self::HttpStatus { status: 403, message }
+                if message.contains("\"forbidden\"")
+                    && message.contains("not permitted for this mobile session")
+        )
+    }
+
     pub fn is_attach_loop_not_running(&self) -> bool {
         matches!(
             self,
