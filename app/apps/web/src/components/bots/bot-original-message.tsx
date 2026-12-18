@@ -56,7 +56,10 @@ export function BotDecisionCards({
     const current = new AbortController();
     search.current = current;
     setPending(true);
-    const result = await onFind(messageId, current.signal).catch(() => "failed" as const);
+    let result: FindBotMessageResult = "failed";
+    try {
+      result = await onFind(messageId, current.signal);
+    } catch {}
     if (current.signal.aborted) return;
     search.current = null;
     setPending(false);

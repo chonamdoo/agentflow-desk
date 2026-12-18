@@ -17,7 +17,7 @@ type Seeded = {
 };
 
 function withDatabase(home: string, body: (db: DatabaseSync) => void) {
-  const db = new DatabaseSync(join(home, "agentflow.db"));
+  const db = new DatabaseSync(join(home, "agentflow.db"), { timeout: 5_000 });
   try {
     body(db);
   } finally {
@@ -99,6 +99,17 @@ async function withCitedMessage(
         }
         db.exec("COMMIT");
       });
+    withDatabase(server.home, (db) => {
+      db.prepare(
+        "INSERT INTO bot_conversations (conversation_id, bot_id, created_at, updated_at) VALUES ('conv-other', 'other', ?, ?)",
+      ).run(start, start);
+      const insert = db.prepare(
+        "INSERT INTO bot_chat_messages (message_id, conversation_id, bot_id, seq, role, content, created_at) VALUES (?, 'conv-other', 'other', ?, 'user', ?, ?)",
+      );
+      for (let seq = 1; seq <= PAGE_SIZE + 10; seq += 1) {
+        insert.run(`other-${seq}`, seq, `other line ${seq}`, start + seq * 60_000);
+      }
+    });
     const cardSeq = Math.min(options.total, 150);
     write(1, cardSeq);
     const stored = await call("POST", "/bots/cite/genui", {
@@ -159,20 +170,31 @@ async function switchTo(page: Page, botId: string) {
 
 async function holdOlderPages(page: Page) {
   const cdp: CDPSession = await page.context().newCDPSession(page);
-  const held: string[] = [];
-  cdp.on("Fetch.requestPaused", ({ requestId }) => {
-    held.push(requestId);
+  const held: { readonly id: string; readonly url: string }[] = [];
+  cdp.on("Fetch.requestPaused", ({ requestId, request }) => {
+    held.push({ id: requestId, url: request.url });
   });
   await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*beforeSeq=*" }] });
-  return { held, release: () => cdp.send("Fetch.disable") };
+  return {
+    held,
+    release: () => cdp.send("Fetch.disable"),
+    releaseBot: async (botId: string) => {
+      for (const { id, url } of held) {
+        if (url.includes(`/bots/${botId}/`)) {
+          await cdp.send("Fetch.continueRequest", { requestId: id });
+        }
+      }
+    },
+  };
 }
 
 function countOlderPages(page: Page) {
-  const urls: string[] = [];
+  const cursors: (string | null)[] = [];
   page.on("request", (request) => {
-    if (request.url().includes("beforeSeq=")) urls.push(request.url());
+    const cursor = new URL(request.url()).searchParams.get("beforeSeq");
+    if (cursor) cursors.push(cursor);
   });
-  return urls;
+  return cursors;
 }
 
 const original = (page: Page) => page.getByTestId(`bot-chat-msg-${ORIGINAL_ID}`);
@@ -202,6 +224,7 @@ test("after a jump the composer keeps focus, text and scroll while the page upda
   page,
 }) => {
   await withCitedMessage(page, { total: 40, originalSeq: 3 }, async ({ server, call }) => {
+    await page.setViewportSize({ width: page.viewportSize()?.width ?? 1440, height: 1_600 });
     const quote = await openCard(page, server);
     await quote.click();
     await expect(original(page)).toBeFocused();
@@ -215,7 +238,7 @@ test("after a jump the composer keeps focus, text and scroll while the page upda
       conversationId: CONVERSATION_ID,
       clientMessageId: "elsewhere",
     });
-    await expect(page.getByText("LIVE ANSWER")).toHaveCount(1, { timeout: 20_000 });
+    await expect(page.getByText("LIVE ANSWER")).toBeInViewport({ timeout: 20_000 });
     await page.keyboard.type(" and more", { delay: 30 });
     await expect(composer).toHaveValue("typed after the jump and more");
     await expect(composer).toBeFocused();
@@ -291,38 +314,48 @@ test("a failed older page is reported and can be tried again", async ({ page }) 
 test("a search left behind by a bot change stops and does not disturb a new one", async ({
   page,
 }) => {
-  await withCitedMessage(page, { total: 640, originalSeq: 140 }, async ({ server, remove }) => {
-    const olderPages = countOlderPages(page);
-    const quote = await openCard(page, server);
-    const { held, release } = await holdOlderPages(page);
-    await quote.click();
-    await expect.poll(() => held.length).toBe(1);
-    await switchTo(page, "other");
-    remove("message_id = 'filler-640'");
-    await switchTo(page, "cite");
-    await expect(page.getByTestId("bot-chat-msg-filler-639")).toBeAttached();
-    await release();
-    await page.waitForTimeout(2_000);
-    expect(olderPages).toHaveLength(1);
-    await expect(original(page)).toHaveCount(0);
-    await expect(notice(page)).toHaveText("");
+  await withCitedMessage(
+    page,
+    { total: 640, originalSeq: 140 },
+    async ({ server, call, remove }) => {
+      const olderPages = countOlderPages(page);
+      const quote = await openCard(page, server);
+      const { held, release } = await holdOlderPages(page);
+      await quote.click();
+      await expect.poll(() => held.length).toBe(1);
+      await switchTo(page, "other");
+      remove("message_id = 'filler-640'");
+      await switchTo(page, "cite");
+      await expect(page.getByTestId("bot-chat-msg-filler-639")).toBeAttached();
+      const finished = page.waitForEvent("requestfinished", (request) =>
+        request.url().includes("beforeSeq="),
+      );
+      await release();
+      expect((await (await finished).response())?.status()).toBe(200);
+      await call("PATCH", "/bots/other", { displayName: "other settled" });
+      await expect(page.getByText("other settled").first()).toBeVisible();
+      expect(olderPages).toHaveLength(1);
+      await expect(original(page)).toHaveCount(0);
+      await expect(notice(page)).toHaveText("");
 
-    const again = await holdOlderPages(page);
-    await quoteIn(page).click();
-    await expect.poll(() => again.held.length).toBe(1);
-    await switchTo(page, "other");
-    await switchTo(page, "cite");
-    await quoteIn(page).click();
-    await expect.poll(() => again.held.length).toBe(2);
-    await again.release();
-    await expect(original(page)).toBeInViewport({ timeout: 20_000 });
-    await expect(original(page)).toBeFocused();
-    await expect(notice(page)).toHaveText("");
-  });
+      const again = await holdOlderPages(page);
+      await quoteIn(page).click();
+      await expect.poll(() => again.held.length).toBe(1);
+      await switchTo(page, "other");
+      await switchTo(page, "cite");
+      await quoteIn(page).click();
+      await expect.poll(() => again.held.length).toBe(2);
+      await again.release();
+      await expect(original(page)).toBeInViewport({ timeout: 20_000 });
+      await expect(original(page)).toBeFocused();
+      await expect(notice(page)).toHaveText("");
+    },
+  );
 });
 
 test("a press joins an older page that is already loading", async ({ page }) => {
   await withCitedMessage(page, { total: 130, originalSeq: 2 }, async ({ server }) => {
+    const olderPages = countOlderPages(page);
     const quote = await openCard(page, server);
     const { held, release } = await holdOlderPages(page);
     await page.getByTestId("bot-chat-load-older-btn").click();
@@ -331,5 +364,31 @@ test("a press joins an older page that is already loading", async ({ page }) => 
     await release();
     await expect(original(page)).toBeInViewport({ timeout: 10_000 });
     await expect(notice(page)).toHaveText("");
+    expect(olderPages).toHaveLength(2);
+    expect(new Set(olderPages).size).toBe(2);
+  });
+});
+
+test("a press does not wait for an older page of another bot", async ({ page }) => {
+  await withCitedMessage(page, { total: 100, originalSeq: 2 }, async ({ server }) => {
+    await openCard(page, server);
+    const { held, releaseBot } = await holdOlderPages(page);
+    const loadOlder = page.getByTestId("bot-chat-load-older-btn");
+    const heldFor = (botId: string) =>
+      held.filter(({ url }) => url.includes(`/bots/${botId}/`)).length;
+    await loadOlder.click();
+    await expect.poll(() => heldFor("cite")).toBe(1);
+    await switchTo(page, "other");
+    await loadOlder.click();
+    await expect.poll(() => heldFor("other")).toBe(1);
+    await switchTo(page, "cite");
+    await quoteIn(page).click();
+    await expect.poll(() => heldFor("cite")).toBe(2);
+    await releaseBot("cite");
+    await expect(original(page)).toBeInViewport({ timeout: 10_000 });
+    await expect(original(page)).toBeFocused();
+    await expect(notice(page)).toHaveText("");
+    expect(heldFor("other")).toBe(1);
+    await expect(quoteIn(page)).toBeEnabled();
   });
 });

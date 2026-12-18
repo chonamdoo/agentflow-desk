@@ -50,13 +50,25 @@ it("moves once per press however often the page renders, and leaves a quote with
   expect(scrolled).toHaveBeenCalledTimes(2);
 });
 
-it("gives the buttons back and reports a failure when the search throws", async () => {
-  render(ui(() => Promise.reject(new Error("search broke"))));
-  await press();
-  expect(screen.getByRole("status").textContent).toMatch(/이전 대화를 불러오지 못했습니다/);
-  expect(screen.getByRole<HTMLButtonElement>("button").disabled).toBe(false);
-  expect(scrolled).not.toHaveBeenCalled();
-});
+const broken = new Error("search broke");
+it.each([
+  ["rejects", () => Promise.reject(broken)],
+  [
+    "throws at once",
+    () => {
+      throw broken;
+    },
+  ],
+] as const)(
+  "gives the buttons back and reports a failure when the search %s",
+  async (_, search) => {
+    render(ui(search));
+    await press();
+    expect(screen.getByRole("status").textContent).toMatch(/이전 대화를 불러오지 못했습니다/);
+    expect(screen.getByRole<HTMLButtonElement>("button").disabled).toBe(false);
+    expect(scrolled).not.toHaveBeenCalled();
+  },
+);
 
 it("cancels the search when the cards go away, not when they render again", async () => {
   const signals: AbortSignal[] = [];

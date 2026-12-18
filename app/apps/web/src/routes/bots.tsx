@@ -803,13 +803,21 @@ function ScopedBotsPage({
     }
   }, [commitTranscript]);
 
-  const olderLoadRef = useRef<Promise<void> | null>(null);
+  const olderLoadsRef = useRef(new Map<string, Promise<void>>());
   const loadOlderOnce = useCallback(async () => {
-    const transcript = botTranscriptsRef.current[effectiveSelectedBotIdRef.current ?? ""];
-    if (!transcript || !isLoadingOlderBotMessages(transcript)) {
-      olderLoadRef.current = handleLoadOlderMessages();
+    const botId = effectiveSelectedBotIdRef.current;
+    if (!botId) return;
+    const loads = olderLoadsRef.current;
+    const transcript = botTranscriptsRef.current[botId];
+    const running = transcript && isLoadingOlderBotMessages(transcript) && loads.get(botId);
+    if (running) return running;
+    const load = handleLoadOlderMessages();
+    loads.set(botId, load);
+    try {
+      await load;
+    } finally {
+      if (loads.get(botId) === load) loads.delete(botId);
     }
-    await olderLoadRef.current;
   }, [handleLoadOlderMessages]);
 
   const handleFindBotMessage = useCallback<FindBotMessage>(
