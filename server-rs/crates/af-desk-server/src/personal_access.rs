@@ -1,8 +1,13 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use af_desk_db::personal_assist::validate_opaque_id;
 use af_desk_db::personal_drafts::DraftScope;
-use af_desk_db::personal_safety::{PersonalViolation, is_safety_error, observed_violation};
+use af_desk_db::personal_safety::{
+    BootFeatureVerdict, PersonalViolation, SafetyAccessVerdict, is_safety_error,
+    observed_violation, reply_style_unavailable,
+};
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
 use http::{HeaderValue, Method, StatusCode, header::CACHE_CONTROL};
@@ -14,7 +19,8 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::auth::IngressMode;
-use crate::capability::{Capability, State, unavailable_response};
+use crate::capability::{Capability, Reason, State, unavailable_response};
+use crate::event_hub::Batch4State;
 use crate::personal_release::{ReleaseGate, unavailable};
 use crate::routes_batch2::Batch2State;
 use crate::routes_batch3::Batch3Context;
@@ -91,9 +97,11 @@ impl Principal {
 #[derive(Default)]
 pub(crate) struct PersonalAccess {
     pub(crate) attach: OnceLock<Weak<SshAttachManager>>,
+    pub(crate) realtime: OnceLock<Weak<Batch4State>>,
     listeners: Mutex<Vec<Listener>>,
     binding: Mutex<Option<String>>,
     feature: Mutex<Option<Uuid>>,
+    enabled: AtomicBool,
     release: ReleaseGate,
 }
 
@@ -233,21 +241,121 @@ pub(crate) fn is_install_owner(ctx: &crate::routes_batch2::Batch2Context<'_>) ->
 pub(crate) fn change_owner_settings(
     db: &DeskDb,
     b2: &Batch2State,
-    data_dir: &std::path::Path,
+    data_dir: &Path,
     patch: &serde_json::Value,
     is_owner: bool,
 ) -> Result<serde_json::Value, DbError> {
     b2.with_remote_access_lock(|| {
-        if af_desk_db::settings::accepts_reply_style_disable(patch, is_owner)? {
+        let Some(target) = af_desk_db::settings::parse_reply_style_patch(patch, is_owner)? else {
+            let reply_style_available =
+                b2.personal.reply_style_state_locked(db) == State::Available;
+            return db.patch_settings_json_for_actor_with_reply_style(
+                data_dir,
+                patch,
+                is_owner,
+                reply_style_available,
+            );
+        };
+        if !target {
+            let was_enabled = b2.personal.enabled.swap(false, Ordering::AcqRel);
             b2.personal.retire_feature_generation();
+            match db.disable_personal_feature_state_only() {
+                Ok(()) => b2.personal.release.clear_unsaved_disable(),
+                Err(_) => {
+                    b2.personal.release.mark_unsaved_disable();
+                    b2.personal.release.mark_cleanup_due();
+                }
+            }
+            let result = db.patch_settings_json_for_actor(data_dir, patch, is_owner);
+            match &result {
+                Ok(_) => b2.personal.release.clear_cleanup_due(),
+                Err(error) => {
+                    b2.personal.release.mark_cleanup_due();
+                    if is_safety_error(error) {
+                        b2.personal.stop(db, observed_violation(error));
+                    }
+                }
+            }
+            if was_enabled {
+                b2.personal.notify_capability_changed();
+            }
+            return result;
         }
-        let result = db.patch_settings_json_for_actor(data_dir, patch, is_owner);
-        if let Err(error) = &result
-            && is_safety_error(error)
-        {
-            b2.personal.stop(db, observed_violation(error));
+        let Some(evidence) = b2.personal.release.evidence().cloned() else {
+            return Err(reply_style_unavailable());
+        };
+        if !b2.personal.release.is_open() || !db.personal_boot_cleanup_done() {
+            return Err(reply_style_unavailable());
         }
-        result
+        if b2.personal.release.has_unsaved_disable() {
+            match db.disable_personal_feature_state_only() {
+                Ok(()) => b2.personal.release.clear_unsaved_disable(),
+                Err(_) => return Err(reply_style_unavailable()),
+            }
+        }
+        if b2.personal.release.has_cleanup_due() {
+            match db.disable_personal_assist_work() {
+                Ok(()) => b2.personal.release.clear_cleanup_due(),
+                Err(error) => {
+                    if is_safety_error(&error) {
+                        b2.personal.stop(db, observed_violation(&error));
+                    }
+                    return Err(reply_style_unavailable());
+                }
+            }
+        }
+        if b2.personal.enabled.load(Ordering::Acquire) {
+            match b2.personal.release.verify_live(db) {
+                Ok(SafetyAccessVerdict::Allowed) => {
+                    return af_desk_db::settings::try_read_settings_json_with_reply_style(
+                        data_dir, true,
+                    )
+                    .inspect_err(|_| {
+                        b2.personal.stop(db, None);
+                    });
+                }
+                Ok(SafetyAccessVerdict::Blocked(_)) => {
+                    let was_enabled = b2.personal.enabled.swap(false, Ordering::AcqRel);
+                    b2.personal.retire_feature_generation();
+                    let _ = db.set_personal_feature_disabled(Some(data_dir));
+                    if was_enabled {
+                        b2.personal.notify_capability_changed();
+                    }
+                    return Err(reply_style_unavailable());
+                }
+                Err(_) => {
+                    b2.personal.stop(db, None);
+                    return Err(reply_style_unavailable());
+                }
+            }
+        }
+        match db.enable_personal_reply_style(data_dir, &evidence, b2.personal.release.session()) {
+            Ok(projected) => {
+                b2.personal.retire_feature_generation();
+                b2.personal.enabled.store(true, Ordering::Release);
+                b2.personal.notify_capability_changed();
+                Ok(projected)
+            }
+            Err(err)
+                if matches!(
+                    &err,
+                    DbError::Conflict {
+                        code: "reply_style_unavailable",
+                        ..
+                    }
+                ) =>
+            {
+                Err(err)
+            }
+            Err(err) => {
+                b2.personal.stop(db, observed_violation(&err));
+                if is_safety_error(&err) {
+                    Err(reply_style_unavailable())
+                } else {
+                    Err(err)
+                }
+            }
+        }
     })
 }
 
@@ -357,7 +465,7 @@ pub(crate) fn handle(method: &Method, path: &str, ctx: &Batch3Context<'_>) -> Op
     };
     let host = ctx.csp_host;
     let skip = ctx.skip_csp;
-    let mut reply = match crate::routes_personal_assist::reply_style_state() {
+    let mut reply = match ctx.b2.personal.reply_style_state(ctx.db, ctx.b2) {
         State::Unavailable(reason) => {
             unavailable_response(Capability::PersonalAssistReplyStyle, reason, host, skip)
         }
@@ -425,6 +533,72 @@ pub struct PersonalSocket {
 }
 
 impl PersonalAccess {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_release_manifest_for_test(&mut self, raw: &str) {
+        self.release = ReleaseGate::from_manifest(raw);
+    }
+
+    pub(crate) fn initialize_on_boot(&self, db: &DeskDb, data_dir: &Path) {
+        match db.consume_personal_boot_state(
+            data_dir,
+            self.release.evidence(),
+            self.release.session(),
+        ) {
+            Ok(BootFeatureVerdict::EnabledAndArmed) => {
+                self.release.mark_armed_on_boot();
+                self.retire_feature_generation();
+                self.enabled.store(true, Ordering::Release);
+            }
+            Ok(BootFeatureVerdict::Disabled) => {
+                self.enabled.store(false, Ordering::Release);
+            }
+            Err(_) => {
+                self.release.trip(None);
+                let _ = db.set_personal_feature_disabled(Some(data_dir));
+                self.enabled.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    pub(crate) fn reply_style_state(&self, db: &DeskDb, b2: &Batch2State) -> State {
+        if !self.enabled.load(Ordering::Acquire) {
+            return State::Unavailable(Reason::Disabled);
+        }
+        b2.with_remote_access_lock(|| self.reply_style_state_locked(db))
+    }
+
+    fn reply_style_state_locked(&self, db: &DeskDb) -> State {
+        if !self.enabled.load(Ordering::Acquire) {
+            return State::Unavailable(Reason::Disabled);
+        }
+        if !db.personal_assist_ready() {
+            self.stop(db, None);
+            return State::Unavailable(Reason::Disabled);
+        }
+        match self.release.verify_live(db) {
+            Ok(SafetyAccessVerdict::Allowed) => State::Available,
+            Ok(SafetyAccessVerdict::Blocked(_)) => {
+                let was_enabled = self.enabled.swap(false, Ordering::AcqRel);
+                self.retire_feature_generation();
+                let _ = db.set_personal_feature_disabled(None);
+                if was_enabled {
+                    self.notify_capability_changed();
+                }
+                State::Unavailable(Reason::Disabled)
+            }
+            Err(_) => {
+                self.stop(db, None);
+                State::Unavailable(Reason::Disabled)
+            }
+        }
+    }
+
+    fn notify_capability_changed(&self) {
+        if let Some(realtime) = self.realtime.get().and_then(Weak::upgrade) {
+            realtime.publish_personal_capability_changed();
+        }
+    }
+
     fn feature_generation(&self) -> Result<Uuid, DbError> {
         let mut feature = self.feature.lock().map_err(|_| DbError::Poisoned)?;
         Ok(*feature.get_or_insert_with(Uuid::new_v4))
@@ -435,13 +609,38 @@ impl PersonalAccess {
     }
 
     fn ensure_released(&self, db: &DeskDb) -> Result<(), DbError> {
-        self.release.check(db).map_err(|_| self.stop(db, None))
+        if !self.enabled.load(Ordering::Acquire) {
+            return Err(unavailable());
+        }
+        if !db.personal_assist_ready() {
+            return Err(self.stop(db, None));
+        }
+        match self.release.check(db) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                if !self.release.is_open() {
+                    Err(self.stop(db, None))
+                } else {
+                    let was_enabled = self.enabled.swap(false, Ordering::AcqRel);
+                    self.retire_feature_generation();
+                    let _ = db.set_personal_feature_disabled(None);
+                    if was_enabled {
+                        self.notify_capability_changed();
+                    }
+                    Err(unavailable())
+                }
+            }
+        }
     }
 
     fn stop(&self, db: &DeskDb, violation: Option<PersonalViolation>) -> DbError {
+        let was_enabled = self.enabled.swap(false, Ordering::AcqRel);
         self.release.trip(violation);
         self.retire_feature_generation();
         self.release.settle(db);
+        if was_enabled {
+            self.notify_capability_changed();
+        }
         unavailable()
     }
 
@@ -455,11 +654,16 @@ impl PersonalAccess {
         result
     }
 
-    pub(crate) fn finish(&self, b2: &Batch2State, db: &DeskDb) {
+    pub(crate) fn finish(&self, b2: &Batch2State, db: &DeskDb, data_dir: Option<&Path>) {
         b2.with_remote_access_lock(|| {
-            let clean = self.release.begin_shutdown();
+            let was_enabled = self.enabled.swap(false, Ordering::AcqRel);
+            let plan = self.release.begin_shutdown_with_state(was_enabled);
             self.retire_feature_generation();
-            self.release.finish_shutdown(db, clean);
+            self.release
+                .finish_shutdown_with_settings(db, data_dir, plan);
+            if was_enabled {
+                self.notify_capability_changed();
+            }
         });
     }
 
@@ -517,9 +721,7 @@ impl PersonalSocket {
         bearer: Option<&str>,
         ticket: Option<&str>,
     ) -> Option<Self> {
-        if crate::routes_personal_assist::reply_style_state() != State::Available {
-            return None;
-        }
+        b2.personal.release.evidence()?;
         let principal = Principal::from_session(b2, mode, actor, bearer, ticket)?;
         Self::listen(b2, principal)
     }
@@ -586,7 +788,7 @@ impl PersonalAssistGrant {
     pub(crate) fn for_draft(self) -> DraftGrant {
         DraftGrant {
             grant: self,
-            capability: crate::routes_personal_assist::reply_style_state,
+            capability: || State::Available,
         }
     }
 }
@@ -612,7 +814,10 @@ impl crate::personal_drafts::DraftAccess for DraftGrant {
         if missing {
             return Err(session_lost());
         }
-        if (self.capability)() != State::Available || !issued.b2.personal.release.is_open() {
+        if (self.capability)() != State::Available
+            || !issued.b2.personal.enabled.load(Ordering::Acquire)
+            || !issued.b2.personal.release.is_open()
+        {
             return Err(unavailable());
         }
         if generation != Some(issued.generation)

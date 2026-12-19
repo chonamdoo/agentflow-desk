@@ -2,6 +2,36 @@ use super::*;
 use af_desk_db::personal_drafts::{DraftCompletion, DraftJob, DraftResult, DraftScope};
 use serde_json::{Value, json};
 
+pub(crate) fn synthetic_manifest_with(
+    deployment: &str,
+    deployment_revision: i64,
+    resolved_stops: Value,
+    resolved_recoveries: Value,
+) -> Value {
+    let app = json!({
+        "version": "1.2.3",
+        "commit": "a".repeat(40),
+        "contractRevision": CONTRACT_REVISION,
+        "result": "passed",
+        "evidenceSha256": "b".repeat(64),
+    });
+    json!({
+        "schema": MANIFEST_SCHEMA,
+        "release": {
+            "deploymentId": deployment,
+            "deploymentRevision": deployment_revision,
+            "implementation": {
+                "issue1748": "c".repeat(40),
+                "issue1749": "d".repeat(40),
+                "issue1750": "e".repeat(40),
+            },
+            "apps": {"web": app, "mac": app, "android": app, "ios": app},
+            "resolvedStops": resolved_stops,
+            "resolvedRecoveries": resolved_recoveries,
+        },
+    })
+}
+
 pub(crate) fn synthetic_manifest(deployment: &str) -> Value {
     let app = json!({
         "version": "1.2.3",
@@ -14,6 +44,7 @@ pub(crate) fn synthetic_manifest(deployment: &str) -> Value {
         "schema": MANIFEST_SCHEMA,
         "release": {
             "deploymentId": deployment,
+            "deploymentRevision": 1,
             "implementation": {
                 "issue1748": "c".repeat(40),
                 "issue1749": "d".repeat(40),
@@ -43,16 +74,23 @@ fn embedded_manifest_is_readable_and_claims_no_release() {
 #[test]
 fn release_proof_requires_every_commit_platform_and_result() {
     let valid = synthetic_manifest("deploy-a");
-    assert_eq!(
-        proven_deployment(&valid.to_string()).as_deref(),
-        Some("deploy-a")
-    );
+    let parsed = proven_release(&valid.to_string()).unwrap();
+    assert_eq!(parsed.deployment_id, "deploy-a");
+    assert_eq!(parsed.deployment_revision, 1);
+    assert!(parsed.resolved_stops.is_empty());
+    assert!(parsed.resolved_recoveries.is_empty());
     let mut broken = vec![Value::Null, json!({}), json!({"schema": 1})];
     for (path, value) in [
         ("/schema", json!(2)),
         ("/release", Value::Null),
         ("/release/deploymentId", json!("")),
         ("/release/deploymentId", json!(" deploy-a")),
+        ("/release/deploymentRevision", json!(0)),
+        ("/release/deploymentRevision", json!(-1)),
+        ("/release/deploymentRevision", json!(1.5)),
+        ("/release/deploymentRevision", json!(1.0)),
+        ("/release/deploymentRevision", json!("1")),
+        ("/release/deploymentRevision", Value::Null),
         ("/release/implementation/issue1748", json!("abc")),
         ("/release/implementation/issue1749", json!("0".repeat(40))),
         ("/release/implementation/issue1750", Value::Null),
@@ -61,6 +99,12 @@ fn release_proof_requires_every_commit_platform_and_result() {
         *changed.pointer_mut(path).unwrap() = value;
         broken.push(changed);
     }
+    let mut missing_rev = valid.clone();
+    missing_rev["release"]
+        .as_object_mut()
+        .unwrap()
+        .remove("deploymentRevision");
+    broken.push(missing_rev);
     for app in ["web", "mac", "android", "ios"] {
         for (field, value) in [
             ("version", json!("")),
@@ -86,11 +130,11 @@ fn release_proof_requires_every_commit_platform_and_result() {
     broken.push(unknown);
     for manifest in broken {
         assert!(
-            proven_deployment(&manifest.to_string()).is_none(),
+            proven_release(&manifest.to_string()).is_none(),
             "{manifest}"
         );
     }
-    assert!(proven_deployment("{").is_none());
+    assert!(proven_release("{").is_none());
 }
 
 fn positional(value: &Value, order: &[&str]) -> Value {
@@ -109,7 +153,15 @@ fn release_proof_rejects_arrays_and_duplicate_fields_at_every_level() {
     ];
     let mut arrays = vec![positional(&valid, &["schema", "release"])];
     for (path, order) in [
-        ("/release", &["deploymentId", "implementation", "apps"][..]),
+        (
+            "/release",
+            &[
+                "deploymentId",
+                "deploymentRevision",
+                "implementation",
+                "apps",
+            ][..],
+        ),
         (
             "/release/implementation",
             &["issue1748", "issue1749", "issue1750"],
@@ -127,7 +179,7 @@ fn release_proof_rejects_arrays_and_duplicate_fields_at_every_level() {
     }
     for manifest in arrays {
         assert!(
-            proven_deployment(&manifest.to_string()).is_none(),
+            proven_release(&manifest.to_string()).is_none(),
             "{manifest}"
         );
     }
@@ -135,19 +187,20 @@ fn release_proof_rejects_arrays_and_duplicate_fields_at_every_level() {
     for field in [
         r#""schema":1"#,
         r#""deploymentId":"deploy-a""#,
+        r#""deploymentRevision":1"#,
         r#""result":"passed""#,
         r#""contractRevision":1"#,
     ] {
         let repeated = raw.replacen(field, &format!("{field},{field}"), 1);
         assert_ne!(repeated, raw, "{field}");
-        assert!(proven_deployment(&repeated).is_none(), "{field}");
+        assert!(proven_release(&repeated).is_none(), "{field}");
     }
     for path in ["/release", "/release/implementation", "/release/apps"] {
         let key = path.rsplit('/').next().unwrap();
         let field = format!("\"{key}\":{}", valid.pointer(path).unwrap());
         let repeated = raw.replacen(&field, &format!("{field},{field}"), 1);
         assert_ne!(repeated, raw, "{path}");
-        assert!(proven_deployment(&repeated).is_none(), "{path}");
+        assert!(proven_release(&repeated).is_none(), "{path}");
     }
 }
 
@@ -215,7 +268,7 @@ fn open_work(db: &DeskDb) -> i64 {
 }
 
 fn owns_marker(gate: &ReleaseGate, db: &DeskDb) -> bool {
-    db.owns_personal_safety_marker(gate.deployment.as_deref().unwrap(), &gate.session)
+    db.owns_personal_safety_marker(&gate.evidence().unwrap().deployment_id, gate.session())
         .unwrap()
 }
 
@@ -527,4 +580,167 @@ fn failed_stop_save_blocks_at_once_and_is_retried_exactly_once() {
     let stops = db.personal_safety_stops().unwrap();
     assert_eq!(stops.len(), 1);
     assert_eq!(stops[0].occurrences, 1);
+}
+
+#[test]
+fn manifest_validates_resolved_stops_and_resolved_recoveries_strictly() {
+    let sha_a = "a".repeat(64);
+    let sha_b = "b".repeat(64);
+    let all_kinds = [
+        "unapproved_access",
+        "foreign_account_exposure",
+        "unrequested_save",
+        "unrequested_send",
+        "duplicate_execution",
+        "recipient_change",
+    ];
+    let stops: Vec<Value> = all_kinds
+        .iter()
+        .map(|kind| {
+            json!({
+                "deploymentId": "deploy-1",
+                "kind": kind,
+                "evidenceSha256": sha_a,
+            })
+        })
+        .collect();
+    let valid = synthetic_manifest_with(
+        "deploy-2",
+        2,
+        Value::Array(stops),
+        json!([{"deploymentId": "deploy-1", "evidenceSha256": sha_b}]),
+    );
+    let parsed = proven_release(&valid.to_string()).unwrap();
+    assert_eq!(parsed.deployment_id, "deploy-2");
+    assert_eq!(parsed.deployment_revision, 2);
+    assert_eq!(parsed.resolved_stops.len(), 6);
+    assert_eq!(parsed.resolved_recoveries.len(), 1);
+
+    let broken = [
+        synthetic_manifest_with("deploy-2", 2, Value::Null, json!([])),
+        synthetic_manifest_with("deploy-2", 2, json!({}), json!([])),
+        synthetic_manifest_with("deploy-2", 2, json!([]), Value::Null),
+        synthetic_manifest_with("deploy-2", 2, json!([]), json!({})),
+        synthetic_manifest_with(
+            "deploy-2",
+            2,
+            json!([["deploy-1", "duplicate_execution", sha_a]]),
+            json!([]),
+        ),
+        synthetic_manifest_with("deploy-2", 2, json!([]), json!([["deploy-1", sha_b]])),
+        synthetic_manifest_with(
+            "deploy-2",
+            2,
+            json!([{"deploymentId": "deploy-2", "kind": "duplicate_execution", "evidenceSha256": sha_a}]),
+            json!([]),
+        ),
+        synthetic_manifest_with(
+            "deploy-2",
+            2,
+            json!([]),
+            json!([{"deploymentId": "deploy-2", "evidenceSha256": sha_b}]),
+        ),
+        synthetic_manifest_with(
+            "deploy-2",
+            2,
+            json!([{"deploymentId": "deploy-1", "kind": "recovery", "evidenceSha256": sha_a}]),
+            json!([]),
+        ),
+        synthetic_manifest_with(
+            "deploy-2",
+            2,
+            json!([{"deploymentId": "deploy-1", "kind": "duplicate_execution", "evidenceSha256": "0".repeat(64)}]),
+            json!([]),
+        ),
+        synthetic_manifest_with(
+            "deploy-2",
+            2,
+            json!([{"deploymentId": "deploy-1", "kind": "duplicate_execution", "evidenceSha256": "A".repeat(64)}]),
+            json!([]),
+        ),
+        synthetic_manifest_with(
+            "deploy-2",
+            2,
+            json!([
+                {"deploymentId": "deploy-1", "kind": "duplicate_execution", "evidenceSha256": sha_a},
+                {"deploymentId": "deploy-1", "kind": "duplicate_execution", "evidenceSha256": sha_b}
+            ]),
+            json!([]),
+        ),
+        synthetic_manifest_with(
+            "deploy-2",
+            2,
+            json!([]),
+            json!([
+                {"deploymentId": "deploy-1", "evidenceSha256": sha_a},
+                {"deploymentId": "deploy-1", "evidenceSha256": sha_b}
+            ]),
+        ),
+        synthetic_manifest_with(
+            "deploy-2",
+            2,
+            json!([{"deploymentId": "deploy-1", "kind": "duplicate_execution", "evidenceSha256": sha_a, "extra": 1}]),
+            json!([]),
+        ),
+        synthetic_manifest_with(
+            "deploy-2",
+            2,
+            json!([]),
+            json!([{"deploymentId": "deploy-1", "evidenceSha256": sha_b, "extra": 1}]),
+        ),
+    ];
+    for manifest in broken {
+        assert!(
+            proven_release(&manifest.to_string()).is_none(),
+            "{manifest}"
+        );
+    }
+    let raw = valid.to_string();
+    for field in [
+        r#""kind":"duplicate_execution""#,
+        r#""deploymentId":"deploy-1""#,
+    ] {
+        let dup = raw.replacen(field, &format!("{field},{field}"), 1);
+        assert!(proven_release(&dup).is_none(), "{field}");
+    }
+}
+
+#[test]
+fn violation_free_transient_error_clean_shutdown_clears_marker_for_same_deployment() {
+    let db = test_db();
+    let first = gate("deploy-a");
+    first.check(&db).unwrap();
+    sql(
+        &db,
+        "CREATE TEMP TABLE personal_assist_safety_stops (x INTEGER);",
+    );
+    assert!(first.check(&db).is_err());
+    assert!(!first.is_open());
+    sql(&db, "DROP TABLE temp.personal_assist_safety_stops;");
+    assert!(first.check(&db).is_err());
+    assert!(db.personal_safety_stops().unwrap().is_empty());
+
+    let plan = first.begin_shutdown_with_state(false);
+    assert!(plan.clean_disarm);
+    assert!(plan.persist_disabled);
+    first.finish_shutdown_with_settings(&db, None, plan);
+    assert!(!owns_marker(&first, &db));
+
+    let second = gate("deploy-a");
+    second.check(&db).unwrap();
+    assert!(owns_marker(&second, &db));
+}
+
+#[test]
+fn observing_preexisting_stop_or_recovery_does_not_close_new_instance_latch() {
+    let db = test_db();
+    let crashed = gate("deploy-a");
+    crashed.check(&db).unwrap();
+    drop(crashed);
+
+    let next = ReleaseGate::from_manifest(
+        &synthetic_manifest_with("deploy-b", 2, json!([]), json!([])).to_string(),
+    );
+    assert!(next.check(&db).is_err());
+    assert!(next.is_open());
 }

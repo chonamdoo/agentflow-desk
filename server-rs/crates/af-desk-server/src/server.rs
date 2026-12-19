@@ -240,9 +240,7 @@ impl ServerState {
             },
             resume_handler,
             default_trust_anchors(),
-            None,
-            None,
-            None,
+            FromConfigOptions::default(),
         )
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
@@ -264,9 +262,7 @@ impl ServerState {
             },
             resume_handler,
             default_trust_anchors(),
-            None,
-            None,
-            None,
+            FromConfigOptions::default(),
         )
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
@@ -289,9 +285,7 @@ impl ServerState {
             },
             resume_handler,
             trust_anchors,
-            None,
-            None,
-            None,
+            FromConfigOptions::default(),
         )
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
@@ -314,9 +308,10 @@ impl ServerState {
             },
             resume_handler,
             default_trust_anchors(),
-            None,
-            publish_credential,
-            None,
+            FromConfigOptions {
+                publish_credential_override: publish_credential,
+                ..FromConfigOptions::default()
+            },
         )
         .await?;
         state.init_af_attach(Some(AfAttachConfig::default()));
@@ -417,10 +412,15 @@ impl ServerState {
         bound_addr: BoundListenAddr,
         resume_handler: Option<ResumeHandler>,
         trust_anchors: TrustAnchorsArg,
-        isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
-        publish_credential_override: Option<PublishCredentialOptions>,
-        test_tailscale_bin: Option<PathBuf>,
+        options: FromConfigOptions,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let FromConfigOptions {
+            isolated_discovery,
+            publish_credential_override,
+            test_tailscale_bin,
+            test_hooks,
+        } = options;
+        let _ = &test_hooks;
         let bound_port = bound_addr.port;
         if config.legacy_upstream.is_some()
             && (config.resume_cmd.is_some() || resume_handler.is_some())
@@ -638,8 +638,23 @@ impl ServerState {
         }
         let mut batch2_inner = Batch2State::default();
         batch2_inner.provider_update = Arc::clone(&provider_update);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(raw_manifest) = test_hooks.personal_release_manifest.as_deref() {
+            batch2_inner
+                .personal
+                .set_release_manifest_for_test(raw_manifest);
+        }
         let batch2_state = Arc::new(batch2_inner);
         let batch4_state = Arc::new(Batch4State::default());
+        let _ = batch2_state
+            .personal
+            .realtime
+            .set(Arc::downgrade(&batch4_state));
+        if config.legacy_upstream.is_none()
+            && let (Some(opened_db), Some(dir)) = (&db, &data_dir)
+        {
+            batch2_state.personal.initialize_on_boot(opened_db, dir);
+        }
         let local_mcp_active = config.legacy_upstream.is_none() && db.is_some() && bound_port > 0;
         let batch3_state = Arc::new(Batch3State {
             room_devices: Arc::downgrade(&batch2_state),
@@ -1042,6 +1057,16 @@ impl ServerState {
         });
     }
 
+    fn personal_reply_style_state(&self) -> capability::State {
+        match &self.db {
+            Some(db) => self
+                .batch2_state
+                .personal
+                .reply_style_state(db, &self.batch2_state),
+            None => capability::State::Unavailable(capability::Reason::Disabled),
+        }
+    }
+
     pub fn release_lock(&self) {
         if self.config.legacy_upstream.is_none()
             && let Some(dir) = &self.data_dir
@@ -1049,7 +1074,11 @@ impl ServerState {
             remove_owned_server_json(dir);
         }
         if let Some(db) = &self.db {
-            self.batch2_state.personal.finish(&self.batch2_state, db);
+            if self.config.legacy_upstream.is_none() {
+                self.batch2_state
+                    .personal
+                    .finish(&self.batch2_state, db, self.data_dir.as_deref());
+            }
             let _ = db.close();
         }
         if let Ok(mut guard) = self.lock.lock()
@@ -1520,6 +1549,20 @@ impl RunningServer {
         }
         let _ = self.task.await;
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn abort_for_test(self) {
+        self.task.abort();
+        let _ = self.task.await;
+        if let Some(db) = &self.state.db {
+            let _ = db.close();
+        }
+        if let Ok(mut guard) = self.state.lock.lock()
+            && let Some(mut lock) = guard.take()
+        {
+            lock.release();
+        }
+    }
 }
 
 pub async fn bind_listener(host: &str, port: u16) -> std::io::Result<TcpListener> {
@@ -1716,6 +1759,44 @@ pub async fn spawn_server_isolated(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_server_with_personal_release_manifest(
+    config: Config,
+    home: PathBuf,
+    bin_dir: PathBuf,
+    manifest_json: String,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        None,
+        default_trust_anchors(),
+        SpawnServerExtras {
+            isolated_discovery: Some((home, bin_dir, true)),
+            af_attach_config: Some(AfAttachConfig::default()),
+            disable_af_projector: true,
+            test_hooks: FromConfigTestHooks {
+                personal_release_manifest: Some(manifest_json),
+            },
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
+#[derive(Default)]
+struct FromConfigTestHooks {
+    #[cfg(any(test, feature = "test-support"))]
+    personal_release_manifest: Option<String>,
+}
+
+#[derive(Default)]
+struct FromConfigOptions {
+    isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
+    publish_credential_override: Option<PublishCredentialOptions>,
+    test_tailscale_bin: Option<PathBuf>,
+    test_hooks: FromConfigTestHooks,
+}
+
 #[derive(Default)]
 struct SpawnServerExtras {
     isolated_discovery: Option<(PathBuf, PathBuf, bool)>,
@@ -1724,6 +1805,7 @@ struct SpawnServerExtras {
     af_attach_config: Option<AfAttachConfig>,
     factory_override: Option<(FactoryPorts, FactoryLoopConfig, bool)>,
     disable_af_projector: bool,
+    test_hooks: FromConfigTestHooks,
 }
 
 async fn spawn_server_inner(
@@ -1743,9 +1825,12 @@ async fn spawn_server_inner(
         },
         resume_handler,
         trust_anchors,
-        extras.isolated_discovery,
-        extras.publish_credential,
-        extras.test_tailscale_bin,
+        FromConfigOptions {
+            isolated_discovery: extras.isolated_discovery,
+            publish_credential_override: extras.publish_credential,
+            test_tailscale_bin: extras.test_tailscale_bin,
+            test_hooks: extras.test_hooks,
+        },
     )
     .await?;
     if extras.disable_af_projector {
@@ -3165,7 +3250,7 @@ async fn handle_http_request(
             &parts.method,
             relative,
             &req,
-            crate::routes_personal_assist::reply_style_state(),
+            state.personal_reply_style_state(),
         )
         .or_else(|| {
             let grant = crate::personal_access::capture(
@@ -3636,6 +3721,7 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_lsp_runtime_disabled(
             state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
         )
+        .with_personal_reply_style(state.personal_reply_style_state())
 }
 
 fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {

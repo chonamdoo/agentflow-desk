@@ -36,6 +36,7 @@ pub struct Batch4State {
     pub ephemeral_tx: broadcast::Sender<EphemeralEvent>,
     pub frame_tx: broadcast::Sender<Arc<str>>,
     pub db_notify_tx: broadcast::Sender<()>,
+    pub personal_capability_tx: broadcast::Sender<()>,
     pub browser_relay_tx: broadcast::Sender<String>,
     pub last_broadcast_seq: AtomicI64,
     pub computer_use: Arc<ComputerUseManager>,
@@ -52,12 +53,14 @@ impl Default for Batch4State {
         let (ephemeral_tx, _) = broadcast::channel(256);
         let (frame_tx, _) = broadcast::channel(64);
         let (db_notify_tx, _) = broadcast::channel(256);
+        let (personal_capability_tx, _) = broadcast::channel(64);
         let (browser_relay_tx, _) = broadcast::channel(128);
         Self {
             events_tx,
             ephemeral_tx,
             frame_tx,
             db_notify_tx,
+            personal_capability_tx,
             browser_relay_tx,
             last_broadcast_seq: AtomicI64::new(0),
             computer_use: Arc::new(ComputerUseManager::new()),
@@ -161,6 +164,14 @@ impl Batch4State {
 
     pub fn subscribe_frames(&self) -> broadcast::Receiver<Arc<str>> {
         self.frame_tx.subscribe()
+    }
+
+    pub fn publish_personal_capability_changed(&self) {
+        let _ = self.personal_capability_tx.send(());
+    }
+
+    pub fn subscribe_personal_capability_changed(&self) -> broadcast::Receiver<()> {
+        self.personal_capability_tx.subscribe()
     }
 
     pub fn publish_records(&self, records: &[EventRecord]) {

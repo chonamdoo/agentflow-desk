@@ -501,9 +501,18 @@ impl DeskDb {
     }
 
     pub fn start_personal_drafts(&mut self) {
-        if self.personal_assist_ready && self.recover_personal_drafts().is_err() {
-            self.personal_assist_ready = false;
+        if self.personal_assist_ready {
+            if self.recover_personal_drafts().is_ok() {
+                self.personal_boot_cleanup_done = true;
+            } else {
+                self.personal_assist_ready = false;
+                self.personal_boot_cleanup_done = false;
+            }
         }
+    }
+
+    pub fn personal_boot_cleanup_done(&self) -> bool {
+        self.personal_assist_ready && self.personal_boot_cleanup_done
     }
 
     pub fn recover_personal_drafts(&self) -> Result<(), DbError> {
