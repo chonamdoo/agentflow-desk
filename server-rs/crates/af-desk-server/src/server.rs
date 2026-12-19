@@ -799,6 +799,19 @@ impl ServerState {
                     };
                     let accounts = fetch_accounts().await;
                     cache.warmup(&warmup_dir, &accounts).await;
+                    if let Some(db_arc) = &warmup_db
+                        && let Ok((limits, usage_accounts)) =
+                            crate::routes_batch1::run_db(db_arc, |d| d.usage_limits_with_accounts())
+                                .await
+                    {
+                        cache.trigger_host_quota_probe_if_needed(
+                            db_arc,
+                            &warmup_dir,
+                            &limits,
+                            &usage_accounts,
+                            &[],
+                        );
+                    }
 
                     let mut ticker = tokio::time::interval(Duration::from_secs(30 * 60));
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

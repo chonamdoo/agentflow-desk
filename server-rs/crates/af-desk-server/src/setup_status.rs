@@ -380,6 +380,16 @@ impl SetupStatusCache {
             .cloned()
     }
 
+    pub(crate) fn cached_host_provider_ready(&self, provider: SupportedProvider) -> Option<bool> {
+        let guard = self.inner.lock().ok()?;
+        let (_, status) = guard.cached.as_ref()?;
+        let check = status
+            .checks
+            .iter()
+            .find(|c| SupportedProvider::from_id(&c.id).ok() == Some(provider))?;
+        Some(check.installed && check.logged_in != Some(false))
+    }
+
     fn read_fresh_cached(&self, setup_completed: bool) -> Option<SetupStatus> {
         let guard = self
             .inner

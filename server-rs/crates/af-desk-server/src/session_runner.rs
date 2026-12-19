@@ -2249,22 +2249,62 @@ pub(crate) fn upsert_rate_limit_entry(
 }
 
 fn parse_claude_rate_limit_info(info: &Value, out: &mut Vec<CliRateLimitWindow>) {
-    if !info.is_object() {
+    let Some(obj) = info.as_object() else {
         return;
-    }
-    let raw_id = non_empty_trimmed(info.get("rateLimitType"))
+    };
+    let explicit_id = non_empty_trimmed(info.get("rateLimitType"))
         .or_else(|| non_empty_trimmed(info.get("rate_limit_type")))
         .or_else(|| non_empty_trimmed(info.get("window_id")))
         .or_else(|| non_empty_trimmed(info.get("windowId")))
-        .or_else(|| non_empty_trimmed(info.get("id")))
-        .unwrap_or_else(|| "unknown".to_string());
+        .or_else(|| non_empty_trimmed(info.get("id")));
+    if explicit_id.is_none()
+        && [
+            "five_hour",
+            "seven_day",
+            "seven_day_opus",
+            "seven_day_sonnet",
+        ]
+        .iter()
+        .any(|k| obj.get(*k).is_some_and(Value::is_object))
+    {
+        parse_generic_rate_limits(info, out);
+        return;
+    }
+    let raw_id = explicit_id.unwrap_or_else(|| "unknown".to_string());
     let window_id = normalize_claude_window_id(&raw_id);
-    let used_percent = if let Some(util) = json_f64(info, &["utilization"]) {
-        let pct = if util <= 1.0 { util * 100.0 } else { util };
-        Some(pct.clamp(0.0, 100.0))
-    } else {
-        json_f64(info, &["used_percent", "usedPercent"]).map(|pct| pct.clamp(0.0, 100.0))
-    };
+    let used_percent =
+        if let Some(util) = json_f64(info, &["utilization"]).filter(|v| v.is_finite()) {
+            let pct = if (0.0..=1.0).contains(&util) {
+                util * 100.0
+            } else {
+                util
+            };
+            Some(pct.clamp(0.0, 100.0))
+        } else if let Some(used) = json_f64(
+            info,
+            &[
+                "used_percent",
+                "usedPercent",
+                "used_percentage",
+                "usedPercentage",
+            ],
+        )
+        .filter(|v| v.is_finite())
+        {
+            Some(used.clamp(0.0, 100.0))
+        } else {
+            json_f64(
+                info,
+                &[
+                    "remaining_percent",
+                    "remainingPercent",
+                    "remaining_percentage",
+                    "remainingPercentage",
+                ],
+            )
+            .filter(|v| v.is_finite())
+            .map(|rem| (100.0 - rem).clamp(0.0, 100.0))
+        };
     let raw_status = non_empty_trimmed(info.get("status"));
     let status = normalize_rate_limit_status(raw_status.as_deref(), used_percent, false);
     let resets_at = parse_resets_at_value(info.get("resetsAt").or_else(|| info.get("resets_at")));
@@ -19811,5 +19851,79 @@ sys.stdout.flush()
             fail_closed_on_missing_registry.get("projectId").is_none(),
             "missing registry during supervised transition must omit projectId: {fail_closed_on_missing_registry}"
         );
+    }
+
+    #[test]
+    fn claude_rate_limit_info_parses_percentage_aliases_nested_windows_and_omitted_allowed() {
+        let mut out = Vec::new();
+        super::collect_rate_limits_from_value(
+            &serde_json::json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "rateLimitType": "five_hour",
+                    "status": "allowed",
+                    "resetsAt": "2099-01-01T00:00:00Z"
+                }
+            }),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].window_id, "5h");
+        assert_eq!(out[0].status, "ok");
+        assert_eq!(out[0].used_percent, None);
+
+        out.clear();
+        super::collect_rate_limits_from_value(
+            &serde_json::json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "rateLimitType": "five_hour",
+                    "status": "allowed_warning",
+                    "used_percentage": 64.5
+                }
+            }),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].window_id, "5h");
+        assert_eq!(out[0].status, "warning");
+        assert_eq!(out[0].used_percent, Some(64.5));
+
+        out.clear();
+        super::collect_rate_limits_from_value(
+            &serde_json::json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "rateLimitType": "seven_day",
+                    "status": "allowed",
+                    "remaining_percentage": 22.0
+                }
+            }),
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].window_id, "weekly");
+        assert_eq!(out[0].used_percent, Some(78.0));
+
+        out.clear();
+        super::collect_rate_limits_from_value(
+            &serde_json::json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "five_hour": { "used_percentage": 35.0, "status": "allowed" },
+                    "seven_day": { "usedPercent": 80.0, "status": "allowed_warning" }
+                }
+            }),
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        let five_h = out.iter().find(|w| w.window_id == "5h").expect("5h");
+        assert_eq!(five_h.used_percent, Some(35.0));
+        let weekly = out
+            .iter()
+            .find(|w| w.window_id == "weekly")
+            .expect("weekly");
+        assert_eq!(weekly.used_percent, Some(80.0));
+        assert_eq!(weekly.status, "warning");
     }
 }

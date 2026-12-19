@@ -104,6 +104,7 @@ pub(super) fn response(
     limits: RateLimitsResponse,
     accounts: Vec<UsageAccount>,
     dir: &Path,
+    host_providers: &[SupportedProvider],
 ) -> Response {
     let disabled = read_disabled_providers(dir);
     let probes = read_probes_map(dir);
@@ -111,10 +112,14 @@ pub(super) fn response(
     let mut entries = Vec::new();
     let mut index = BTreeMap::new();
     let mut reserved = HashSet::new();
+    let mut account_providers = HashSet::new();
     for account in &accounts {
         let provider = account.provider.as_str();
         let id = account.id.as_str();
         reserved.insert(id);
+        if let Ok(kind) = SupportedProvider::from_id(provider) {
+            account_providers.insert(kind);
+        }
         if !account.active || is_provider_disabled(provider, &disabled) {
             continue;
         }
@@ -154,6 +159,22 @@ pub(super) fn response(
         if let Some(&i) = index.get(&key) {
             apply(&mut entries[i], w, now);
         }
+    }
+    for &provider in host_providers {
+        let provider_id = provider.id();
+        if is_provider_disabled(provider_id, &disabled) || account_providers.contains(&provider) {
+            continue;
+        }
+        let default_id = format!("default:{provider_id}");
+        let host_id = format!("host:{provider_id}");
+        if reserved.contains(default_id.as_str())
+            || reserved.contains(host_id.as_str())
+            || index.contains_key(&(provider_id, default_id.as_str()))
+            || index.contains_key(&(provider_id, host_id.as_str()))
+        {
+            continue;
+        }
+        entries.push(entry(provider_id, &default_id, None, "host"));
     }
     Response {
         limits,

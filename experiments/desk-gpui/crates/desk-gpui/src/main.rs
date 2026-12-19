@@ -12524,6 +12524,10 @@ impl DeskApp {
                         );
                         self.setup_state.status = Some(status);
                         self.setup_state.error_message = None;
+                        self.backend.refresh_usage_limits();
+                        if self.center_mode == CenterMode::Reports {
+                            self.backend.load_usage_server_limits();
+                        }
                         if should_enter {
                             self.center_mode = CenterMode::Setup;
                             self.sync_sidebar_selection(cx);

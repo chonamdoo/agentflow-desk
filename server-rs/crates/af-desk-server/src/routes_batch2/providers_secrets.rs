@@ -376,14 +376,16 @@ pub async fn handle(
             Ok(list) => {
                 let secrets = read_secrets_map(ctx.data_dir);
                 let probe_env = SetupProbeEnv::for_production(ctx.data_dir);
+                let disabled = read_disabled_providers(ctx.data_dir);
                 let mut candidates: Vec<(SupportedProvider, String, Option<&Value>)> = Vec::new();
                 for provider in SupportedProvider::ALL
                     .into_iter()
                     .filter(|p| p.descriptor().quota_refresh == QuotaRefreshPolicy::AutomaticProbe)
                 {
-                    let include_host = ctx
-                        .model_discovery
-                        .is_some_and(|cache| cache.has_verified_host_quota_provider(provider))
+                    let include_host = !is_provider_disabled(provider.id(), &disabled)
+                        && ctx
+                            .model_discovery
+                            .is_some_and(|cache| cache.has_verified_host_quota_provider(provider))
                         && !list
                             .iter()
                             .any(|a| is_host_quota_subscription_for(a, provider));
