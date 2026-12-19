@@ -1983,26 +1983,49 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ### 33.1 개별 자식 멈춤 (#1747)
 
-2026-12-17 소유자가 개별 취소가 입증된 자식만 전용 경로로 제어하도록 승인했다. 서버와 앱에서 해당 제공자의 개별 취소를 검증하기 전에는 멈춤을 노출하지 않는다. 기존 `af` 실행 중단·일시정지와 부모 세션의 명령은 그대로 둔다.
+2026-12-17 소유자가 개별 취소가 입증된 자식만 전용 경로로 제어하도록 승인했고(`#1747#issuecomment-7808080373`), 2026-12-19 소유자 승인 아래 수행한 1회 실측(`#1747#issuecomment-7860673207`)으로 `claude` CLI의 `stop_task` 경로를 입증했다. `codex`와 `agy`는 Desk 전송 경로에 공식 단독 취소 API가 없어 관찰 전용(fail-closed)을 유지한다(`#1747#issuecomment-7858899667`). 기존 `af` 실행 중단·일시정지와 부모 세션의 명령은 그대로 둔다.
 
-1. **표시 조건.** 서버는 현재 로그인에 쓰기 권한이 있고 개별 취소 수단을 확인했으며 멈춤 요청 기록이 없는 실행 중 자식에만 `subagent` 항목의 `controllable: true`와 `controlId: string`을 함께 보낸다. `claude`의 `Agent`와 `codex`의 `spawn_agent`도 해당 자식만 멈출 수 있음을 어댑터별로 실증해야 한다. `agy`, 미확인 어댑터, 관찰 이벤트만 있는 자식은 두 필드를 생략한다. `liveSubagentStream`, 도구 이름, 모델이 출력한 식별자로 제어 가능 여부를 판단하지 않는다.
-2. **대상 고정.** `controlId`는 서버가 현재 인증 연결·프로젝트·부모 세션·부모 스레드·턴·항목·제공자·실제 자식 실행 세대에 연결해 발급한 불투명 식별자다. 식별자 자체는 권한을 주지 않는다. 서버는 인증한 연결에 보낼 때만 이 값을 붙인다. 이력·전체 방송·재생 데이터에는 남기지 않는다. 재연결·재시작·부모 교체·자식 ID 재사용 시 이전 식별자를 폐기한다. 전달 중이거나 요청을 접수했거나 전달 결과가 불명인 실행에는 새 권리를 발급하지 않는다.
-3. **요청.** `POST /api/sessions/:sessionId/subagents/stop`은 부모 세션 아래에서 `{"itemId":string,"controlId":string}`만 받는다. 서버는 대상과 현재 쓰기 권한을 접수 시점과 실행 직전에 대조한다. 철회·완료·재연결과 실행 확정을 직렬화한다. 같은 자식 실행의 첫 요청만 어댑터에 한 번 전달한다. 부모나 형제에 대한 `interrupt`·`stop`, `af abort`, 프로세스 신호로 대체하지 않는다.
-4. **결과.** 서버는 어댑터 호출 전 자식 실행 세대별로 진행 중인 요청을 영속 기록한다. 재시작 때 진행 중인 기록은 결과 불명으로 복원한다. 접수하면 `202 {"status":"requested"}`, 전달 결과를 확인할 수 없으면 `202 {"status":"unknown"}`을 반환한다. 중복 요청도 현재 인증·권한·대상과 완료 여부부터 검사한다. 완료된 자식은 같은 연결에서도 기존 접수 결과보다 `409 subagent_stale`이 우선한다. 실행 중 중복 요청은 첫 전달을 기다린 뒤 판정한다. 같은 인증 연결에서 접수 당시의 식별자로 요청했을 때만 기존 접수 판정을 돌려준다. 다른 유효한 연결에서 같은 자식에게 먼저 발급받았던 식별자로 요청하면 `409 subagent_stale`을 반환한다. 시간 초과·연결 해제·재시작 뒤 자동 재시도는 0회다. 서버가 확인한 동일 자식의 최종 이벤트만 항목 상태를 끝낸다. `cancelled`를 확인해야 멈춤 완료를 표시하고, 자연 종료·실패 결과는 그대로 유지한다. 부모와 형제 결과를 바꾸지 않는다.
-5. **거절.** 아래 표 위에서부터 처음 일치하는 오류를 반환한다. 같은 계정이 볼 수 있는 부모에서만 쓰기 권한과 본문을 검사한다. 거절 시 어댑터 호출과 상태 변경은 0건이다.
+1. **제공자별 지원 표.** 서버는 아래 표에서 개별 취소가 실측 입증된 제공자·버전·태스크 경로에만 제어를 연다. 버전 확인에 실패했거나 기준 미만인 제공자는 관찰 전용(fail-closed)을 유지한다. `liveSubagentStream`, 도구 이름, 모델이 출력한 식별자로 제어 가능 여부를 판단하지 않는다.
 
-   | 조건 | 응답 |
-   |---|---|
-   | 로그인 누락·인증 만료·인증 철회 | `401 unauthorized` |
-   | 다른 계정·존재하지 않거나 볼 수 없는 부모 | `404 subagent_not_found` |
-   | 보이는 부모에 대한 읽기 전용·쓰기 권한 철회 | `403 forbidden` |
-   | 본문 형식 오류·알 수 없는 필드 | `400 invalid_request` |
-   | 다른 부모의 자식·존재하지 않는 자식 | `404 subagent_not_found` |
-   | 자식 종료·실행 세대 교체·제어 식별자의 다른 연결 사용 또는 만료·인증은 유효하나 이전 실시간 연결이 끊긴 경우 | `409 subagent_stale` |
-   | 개별 제어 미지원·수단 소실 | `409 subagent_not_controllable` |
-   | 실행기 연결 끊김을 전송 전에 확인 | `503 runner_unavailable` |
+   | 제공자 | 대상 자식·전송 경로 | 단독 취소 수단 | `controllable` · `controlId` | 비고 |
+   |---|---|---|---|---|
+   | `claude` (런타임 버전 확인 `>= 2.1.353`) | `stream-json` 백그라운드 `Agent` (`system/task_started`에서 `task_type == "local_agent"`와 비어 있지 않은 `task_id`를 확인하고 활성 제어 채널을 유지 중인 `subagent` 항목) | `control_request(subtype: "stop_task", task_id)` → `control_response` → `system/task_notification(status: "stopped")` | 조건 충족 시 `true` + 불투명 `controlId` 발급 | `2026-12-19` 1회 실측 입증(`#1747#issuecomment-7860673207`: `claude 2.1.353`, 대상 취소 1건, 형제 `completed`·부모 `rc=0` 취소 0건, 중복 0건). 버전 미확인·`2.1.353` 미만·`local_bash` 등 비-자식 태스크·미확인 `task_type`·제어 채널 미보유·종료·이미 요청된 실행은 제외 |
+   | `codex` (`0.179.0`) | Desk `exec` 전송 경로의 `spawn_agent` | 없음(공식 단독 취소 API 미제공) | 생략(`false` 동등, 관찰 전용 fail-closed) | `#1747#issuecomment-7858899667`. 부모 `interrupt`·OS 프로세스 신호 우회 금지 |
+   | `agy` | 관찰 전용(`liveSubagentStream: false`) | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | §33 관찰 전용 유지 |
+   | 그 외·미확인 제공자 | 전체 | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | 어댑터별 실측 입증 전 개방 금지 |
 
-6. **화면과 수락 시험.** 앱은 두 필드가 모두 유효하고 자식이 `in_progress`일 때만 개별 멈춤을 표시한다. 오프라인·요청 중·접수 불명일 때는 보내지 않는다. 복귀하면 원래 부모의 최신 상태부터 조회한다. `controlSessionId`를 통한 일반 세션 제어로 우회하지 않는다. 실서버와 실제 앱에서 같은 부모의 두 자식 중 하나만 멈춘 뒤 창을 다시 연다. 요청한 자식 호출 1건, 부모·형제·다른 부모 0건과 각 최종 결과를 남긴다. 실행 중 같은 연결에서 중복 요청하면 같은 `202` 판정을 반환해야 한다. 두 연결에서 동시에 유효한 요청을 보내면 한 건만 접수하고 나머지는 `409 subagent_stale`로 거절한다. 취소·자연 종료·실패 뒤 같은 요청은 모두 `409 subagent_stale`이고 각 종료 결과를 보존해야 한다. 전달 결과가 불명인 상태에서 재시작하거나 재연결해도 이전 식별자는 `409 subagent_stale`이며 같은 실행에 새 권리를 발급하지 않는다. 권한 철회, 연결 끊김, ID 재사용, 동시 중복, 접수 뒤 재시작에서도 추가 호출이 없는지 확인한다. 이 증거가 없는 제공자는 관찰 전용이다.
+2. **표시 조건과 대상 고정.** 서버는 현재 로그인에 쓰기 권한이 있고, 위 표의 지원 경로(`claude >= 2.1.353` 활성 `local_agent` `task_id`·제어 채널)를 확인했으며, 아직 멈춤 요청 기록이 없는 실행 중(`in_progress`) 자식에만 `subagent` 항목의 `controllable: true`와 `controlId: string`을 함께 보낸다. 지원 대상이 아니거나 조건이 하나라도 빠지면 두 필드를 생략한다(`controllable: false`와 부재 모두 클라이언트에서 관찰 전용으로 다룬다). `controlId`는 서버가 현재 인증 연결·프로젝트·부모 세션·부모 스레드·턴·항목·제공자·실제 자식 실행 세대에 연결해 발급한 불투명 식별자다. 식별자 자체는 권한을 주지 않는다. 서버는 인증한 연결에 보낼 때만 이 값을 붙이며, 이력·전체 방송·재생 데이터에는 남기지 않는다. 재연결·재시작·부모 교체·자식 ID 재사용 시 이전 식별자를 폐기한다. 전달 중이거나 요청을 접수했거나 전달 결과가 불명인 실행에는 새 권리를 발급하지 않는다. `controlSessionId`는 사용하지 않는다.
+3. **전용 동사 요청과 직렬화.** `POST /api/sessions/:sessionId/subagents/stop`은 부모 세션 아래에서 `{"itemId":string,"controlId":string}`만 받는다(알 수 없는 필드 금지). 서버는 대상과 현재 쓰기 권한을 접수 시점과 실행 직전에 대조한다. 철회·완료·재연결·실행기 단절 판정과 실행 확정을 자식 실행 세대 단위로 직렬화한다. 같은 자식 실행의 첫 요청만 어댑터의 `control_request(subtype: "stop_task", task_id)`로 한 번 전달한다. 부모나 형제에 대한 `interrupt`·`stop`, `af abort`, OS 프로세스 신호로 대체하지 않는다.
+4. **영속 상태·결과·멱등 중복 처리.**
+   - 중복 요청도 5항의 판정 순서를 따른다. 인증·부모·쓰기 권한·본문·자식 존재·실행 중(`in_progress`) 여부·제공자 지원 여부를 먼저 확인한 뒤, 해당 실행 세대에 이미 영속 요청 기록이 있고 같은 인증 연결에서 접수 당시 `controlId`로 요청한 경우 첫 전달 완료를 기다린 뒤 기존 접수 판정(`202 {"status":"requested"}` 또는 `202 {"status":"unknown"}`)을 추가 어댑터 호출 없이 반환한다. 이 기존 접수 반환은 전송 뒤 발생한 제어 핸들 소실(`409`)과 실행기 단절(`503`) 검사보다 우선한다.
+   - 기존 접수 기록이 없는 첫 요청은 전송 전 제어 핸들과 실행기·제어 채널 연결을 먼저 확인한다. 전송 전에 단절을 확인하면 어댑터 호출 0건, 영속 요청 기록 0건으로 `503 runner_unavailable`을 반환한다.
+   - 전송이 가능하면 어댑터 `control_request` 쓰기 **직전**에 자식 실행 세대별 진행 중 요청을 SQLite에 영속 기록한다. 이 SQLite 쓰기가 실패하면 어댑터 호출 0건으로 `500 database_error`를 반환한다. 서버 재시작 시 남아 있던 진행 중·접수 미종료(`requested`) 기록은 모두 결과 불명(`unknown`)으로 복원한다.
+   - `control_response(subtype: "success")`를 확인하면 `202 {"status":"requested"}`를 반환한다. `control_response` 대기 기한은 §12 단일 lock 기한과 맞춘 **5초**(`5,000 ms`)다.
+   - 전송 뒤 `control_response(subtype: "error")` 수신, 5초 응답 대기 시간 초과, 파이프 단절, 또는 서버 재시작으로 전달 결과를 확정할 수 없으면 요청 기록을 `unknown`으로 영속화하고 `202 {"status":"unknown"}`을 반환한다. 시간 초과·오류 응답·연결 해제·재시작 뒤 자동 재시도는 0회이며, 부모 `interrupt` 대체와 낙관적 `cancelled` 전환을 금지한다.
+   - 이미 종료(`cancelled`·`completed`·`failed`)된 자식은 같은 연결·같은 `controlId`라도 기존 접수 결과보다 `409 subagent_stale`이 우선한다. 다른 유효한 연결에서 같은 자식에게 먼저 발급받았던 `controlId`로 요청하거나 재시작·재연결 뒤 이전 `controlId`로 요청하면 `409 subagent_stale`을 반환한다.
+   - 서버가 확인한 동일 자식의 최종 이벤트(`system/task_notification`)만 항목 상태를 끝낸다. `stopped`를 확인해야 `cancelled`로 확정하고, 자연 종료(`completed`)·실패(`failed`) 결과는 그대로 유지한다. 부모와 형제 결과를 바꾸지 않는다.
+5. **판정·거절 순서 (§11 정합).** 아래 표 위에서부터 처음 일치하는 항목을 적용한다. 같은 계정이 볼 수 있는 부모에서만 쓰기 권한과 본문을 검사한다. 거절 시 어댑터 호출, 영속 요청 기록, 부모·형제·자식 상태 변경은 모두 0건이다.
+
+   | 순서 | 조건 | 응답 |
+   |---|---|---|
+   | 1 | 로그인 누락·인증 만료·인증 철회 | `401 unauthorized` |
+   | 2 | 다른 계정·존재하지 않거나 볼 수 없는 부모 | `404 subagent_not_found` |
+   | 3 | 보이는 부모에 대한 읽기 전용(`mobile:readonly`·`read_only` 자율성·보관 세션/프로젝트)·쓰기 권한 철회 | `403 forbidden` |
+   | 4 | 본문 형식 오류·알 수 없는 필드·빈 `itemId`/`controlId`·앞뒤 공백 `controlId` | `400 invalid_request` |
+   | 5 | 다른 부모의 자식·존재하지 않는 자식 | `404 subagent_not_found` |
+   | 6 | 자식 종료(`status != 'in_progress'`)·실행 세대 교체 | `409 subagent_stale` |
+   | 7 | 개별 제어 미지원 제공자(`codex`·`agy`·미확인 제공자·버전 미확인 또는 `2.1.353` 미만 `claude`) | `409 subagent_not_controllable` |
+   | 8 | 지원 제공자에서 같은 인증 연결·접수 당시 `controlId`로 이미 진행 중·접수된 실행에 중복 요청 | 기존 판정 `202 {"status":"requested" \| "unknown"}` (추가 호출 0건) |
+   | 9 | 지원 제공자에서 `controlId` 불일치·만료·다른 연결 사용·이전 실시간 연결 단절·재시작/재연결 후 이전 식별자 재사용 | `409 subagent_stale` |
+   | 10 | 지원 제공자에서 활성 `local_agent` `task_id`·제어 핸들 미보유 또는 소실 | `409 subagent_not_controllable` |
+   | 11 | 실행기·제어 채널 연결 끊김을 전송 전에 확인 | `503 runner_unavailable` |
+   | 12 | 전송 전 SQLite 영속 기록 실패 | `500 database_error` |
+
+6. **화면과 실서버 수락 기준.**
+   - 앱(Mac GPUI·웹·Android·iOS)은 `controllable == true`와 비어 있지 않은 `controlId`가 모두 유효하고 자식이 `in_progress`일 때만 개별 멈춤을 표시한다. 오프라인·요청 중·접수 불명일 때는 보내지 않으며, 복귀하면 원래 부모의 최신 스냅샷부터 조회한다. `controlSessionId`를 통한 일반 세션 제어로 우회하지 않는다.
+   - 격리 실서버(`af-desk-server`)와 실제 클라이언트(자동 시험·CI에서는 유료 호출 없이 대역 `claude` 스트림 바이너리 사용)에서 같은 부모 아래 병렬 자식 2개(`child1`, `child2`) 중 `child1`만 멈춘 뒤 창·화면을 다시 연다: `child1` 단독 `stop_task` 호출 1건 및 최종 `cancelled`, `child2` 최종 `completed`(형제 취소 0건), 부모 정상 종료(부모 취소 0건), 중복 전달 0건을 확인한다.
+   - 다른 부모 세션 ID 요청 `404 subagent_not_found`(부작용 0건), 읽기 전용·권한 철회 `403 forbidden` / `401 unauthorized`(부작용 0건), `codex`·`agy` `controllable`/`controlId` 미노출 및 직접 호출 `409 subagent_not_controllable`(호출 0건), 전송 전 실행기 단절 `503 runner_unavailable`(호출·영속 기록 0건)을 확인한다.
+   - 실행 중 동일 연결 중복 요청의 동일 `202` 반환(추가 호출 0건), 동시 두 연결 경합의 1건 접수 + 나머지 `409 subagent_stale`, 취소·자연 종료·실패 뒤 재요청의 `409 subagent_stale` 및 종료 결과 보존, `unknown` 뒤 재시작·재연결의 `409 subagent_stale` 및 새 `controlId` 미발급을 확인한다. 이 증거가 없는 제공자는 관찰 전용이다.
 
 ---
 
@@ -2779,6 +2802,10 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-19 · #1747 개별 자식 멈춤 제공자 지원 표·`claude` `stop_task` 계약 및 중단 모델 선행 갱신
+
+2026-12-19 소유자 승인 실측(`#1747#issuecomment-7860673207`)으로 `claude 2.1.353` `stream-json` 백그라운드 `local_agent`의 `control_request(subtype: "stop_task", task_id)` 단독 취소와 형제·부모 보존을 확인했고, `codex 0.179.0`과 `agy`는 공식 단독 취소 API 부재로 관찰 전용(fail-closed) 유지를 확정했다(`#1747#issuecomment-7858899667`). 이에 맞춰 `design/model/src/bin/abort_model/subagent.rs`를 선행 갱신해 `ClaudeAgent` 단독 개방·`CodexSpawn`/`Agy`/`Other` 차단·병렬 형제/부모 완료 보존·전송 전 `runner_unavailable` 무영속 거절·SQLite 선행 영속 실패 차단·재시작 시 `requested→unknown` 복원·전송 뒤 단절 시 동일 연결 기존 접수 `202` 반환·`control_response(error)` `unknown` 처리(자동 재시도·부모 `interrupt` 대체 금지)를 25,344경로 반례 0건·변이 30/30 검출로 검증하고, §33.1에 제공자별 지원 표(런타임 버전 `>= 2.1.353`·`local_agent` 한정), `POST /api/sessions/:sessionId/subagents/stop`의 12단계 판정·거절 순서(`202`/`401`/`403`/`404`/`409`/`503`/`500`), 5초 응답 대기 기한과 실서버 수락 기준을 반영한다. 영향 범위는 `design/model`, `af-desk-db`, `af-desk-server`, `desk-protocol`, `desk-gpui`, `app/packages/contracts`, 웹·Android·iOS다.
 
 ### 2026-12-19 · #1751 해소 증명 스키마·`/ws` 표지 변경 알림·복구 표시 해제 계약
 
