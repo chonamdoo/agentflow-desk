@@ -34,6 +34,7 @@ pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
 const HOST_QUOTA_PROBE_COOLDOWN: Duration = Duration::from_secs(60);
+const HOST_QUOTA_MAX_BACKOFF_SHIFT: u32 = 4;
 const HOST_QUOTA_FRESH_TTL: Duration = Duration::from_secs(300);
 pub(crate) const CODEX_MAX_PAGES: usize = 10;
 
@@ -206,7 +207,7 @@ pub struct ModelDiscoveryCache {
     in_flight: Mutex<HashSet<String>>,
     failed_revalidation_cooldowns: Mutex<HashMap<String, Instant>>,
     quota_probe_in_flight: Mutex<HashSet<String>>,
-    quota_probe_last_attempt: Mutex<HashMap<String, Instant>>,
+    quota_probe_backoff: Mutex<HashMap<String, (Instant, u32)>>,
     provider_locks: [tokio::sync::Mutex<()>; SupportedProvider::ALL.len()],
     home_override: Option<PathBuf>,
     path_override: Option<String>,
@@ -244,7 +245,7 @@ impl ModelDiscoveryCache {
             in_flight: Mutex::new(HashSet::new()),
             failed_revalidation_cooldowns: Mutex::new(HashMap::new()),
             quota_probe_in_flight: Mutex::new(HashSet::new()),
-            quota_probe_last_attempt: Mutex::new(HashMap::new()),
+            quota_probe_backoff: Mutex::new(HashMap::new()),
             provider_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             home_override,
             path_override,
@@ -702,31 +703,28 @@ impl ModelDiscoveryCache {
             .filter(|p| p.descriptor().quota_refresh == QuotaRefreshPolicy::AutomaticProbe)
         {
             let provider_id = provider.id();
-            if is_provider_disabled(provider_id, &disabled) {
-                continue;
-            }
-            if !host_providers.contains(&provider)
-                && !self.has_verified_host_quota_provider(provider)
-            {
-                continue;
-            }
-            if accounts
-                .iter()
-                .any(|a| SupportedProvider::from_id(&a.provider).ok() == Some(provider))
-            {
+            if is_provider_disabled(provider_id, &disabled) || !host_providers.contains(&provider) {
                 continue;
             }
             let account_id = format!("default:{provider_id}");
+            if accounts.iter().any(|a| {
+                a.id == account_id
+                    || (a.active && SupportedProvider::from_id(&a.provider).ok() == Some(provider))
+            }) {
+                continue;
+            }
             if has_fresh_host_quota_window(limits, provider_id, &account_id, now_utc) {
                 continue;
             }
             let in_cooldown = self
-                .quota_probe_last_attempt
+                .quota_probe_backoff
                 .lock()
                 .ok()
                 .and_then(|map| map.get(provider_id).copied())
-                .is_some_and(|last| {
-                    now_instant.saturating_duration_since(last) < HOST_QUOTA_PROBE_COOLDOWN
+                .is_some_and(|(last, failures)| {
+                    let mult = 1u32 << failures.min(HOST_QUOTA_MAX_BACKOFF_SHIFT);
+                    let window = HOST_QUOTA_PROBE_COOLDOWN.saturating_mul(mult);
+                    now_instant.saturating_duration_since(last) < window
                 });
             if in_cooldown {
                 continue;
@@ -739,8 +737,9 @@ impl ModelDiscoveryCache {
             if !acquired {
                 continue;
             }
-            if let Ok(mut map) = self.quota_probe_last_attempt.lock() {
-                map.insert(provider_id.to_owned(), now_instant);
+            if let Ok(mut map) = self.quota_probe_backoff.lock() {
+                let prev_failures = map.get(provider_id).map_or(0, |(_, f)| *f);
+                map.insert(provider_id.to_owned(), (now_instant, prev_failures));
             }
             let cache = Arc::clone(self);
             let db = Arc::clone(db);
@@ -759,7 +758,7 @@ impl ModelDiscoveryCache {
                     return;
                 };
                 let observed = cache.probe_account_quota(provider, &dir, None).await;
-                let windows = observed
+                let windows: Vec<_> = observed
                     .unwrap_or_default()
                     .into_iter()
                     .map(|w| af_desk_db::RecordRateLimitWindowInput {
@@ -773,6 +772,19 @@ impl ModelDiscoveryCache {
                         session_id: None,
                     })
                     .collect();
+                if windows.is_empty() {
+                    if let Ok(mut map) = cache.quota_probe_backoff.lock() {
+                        let prev = map.get(provider_id).map_or(0, |(_, f)| *f);
+                        map.insert(
+                            provider_id.to_owned(),
+                            (Instant::now(), prev.saturating_add(1)),
+                        );
+                    }
+                    return;
+                }
+                if let Ok(mut map) = cache.quota_probe_backoff.lock() {
+                    map.insert(provider_id.to_owned(), (Instant::now(), 0));
+                }
                 let _ = crate::routes_batch1::run_db(&db, move |d| {
                     d.apply_codex_quota_probe(&account_id, generation, &started, windows)
                 })
@@ -2128,6 +2140,8 @@ mod tests {
         let home = root.join("home");
         let bin_dir = root.join("bin");
         let calls = root.join("codex-calls.log");
+        let started_marker = root.join("codex-started.marker");
+        let gate_file = root.join("codex-release.gate");
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
@@ -2136,8 +2150,10 @@ mod tests {
         write_exec(
             &codex_bin,
             &format!(
-                "#!/bin/sh\nset -eu\n[ \"$1\" = app-server ]\necho hit >> '{}'\nwhile IFS= read -r msg; do\n  case \"$msg\" in\n    *'\"method\":\"initialize\"'*) echo '{{\"id\":1,\"result\":{{}}}}' ;;\n    *'\"method\":\"initialized\"'*) ;;\n    *'\"method\":\"account/read\"'*) echo '{{\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}}}}' ;;\n    *'\"method\":\"account/rateLimits/read\"'*) echo '{{\"id\":43,\"result\":{{\"ordinaryUsageAllowed\":true,\"rateLimits\":{{\"limitId\":\"codex\",\"primary\":{{\"usedPercent\":24,\"windowDurationMins\":300,\"resetsAt\":4102444800}}}}}}}}'; break ;;\n  esac\ndone\n",
-                calls.display()
+                "#!/bin/sh\nset -eu\n[ \"$1\" = app-server ]\necho hit >> '{}'\nprintf '1\\n' > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do\n  /bin/sleep 0.02\n  i=$((i + 1))\ndone\nwhile IFS= read -r msg; do\n  case \"$msg\" in\n    *'\"method\":\"initialize\"'*) echo '{{\"id\":1,\"result\":{{}}}}' ;;\n    *'\"method\":\"initialized\"'*) ;;\n    *'\"method\":\"account/read\"'*) echo '{{\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}}}}' ;;\n    *'\"method\":\"account/rateLimits/read\"'*) echo '{{\"id\":43,\"result\":{{\"ordinaryUsageAllowed\":true,\"rateLimits\":{{\"limitId\":\"codex\",\"primary\":{{\"usedPercent\":24,\"windowDurationMins\":300,\"resetsAt\":4102444800}}}}}}}}'; break ;;\n  esac\ndone\n",
+                calls.display(),
+                started_marker.display(),
+                gate_file.display()
             ),
         );
 
@@ -2231,6 +2247,10 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(!calls.exists());
 
+        active_cache.trigger_host_quota_probe_if_needed(&db, &data_dir, &empty_limits, &[], &[]);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!calls.exists());
+
         active_cache.trigger_host_quota_probe_if_needed(
             &db,
             &data_dir,
@@ -2238,6 +2258,15 @@ mod tests {
             &[],
             &[SupportedProvider::Codex],
         );
+        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started_marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < start_deadline,
+                "timed out waiting for first host codex quota probe to start"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        active_cache.quota_probe_backoff.lock().unwrap().clear();
         active_cache.trigger_host_quota_probe_if_needed(
             &db,
             &data_dir,
@@ -2245,6 +2274,12 @@ mod tests {
             &[],
             &[SupportedProvider::Codex],
         );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            fs::read_to_string(&calls).expect("calls").lines().count(),
+            1
+        );
+        fs::write(&gate_file, "go").expect("release gate");
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
@@ -2268,6 +2303,22 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        while active_cache
+            .quota_probe_in_flight
+            .lock()
+            .unwrap()
+            .contains("codex")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        active_cache.trigger_host_quota_probe_if_needed(
+            &db,
+            &data_dir,
+            &empty_limits,
+            &[],
+            &[SupportedProvider::Codex],
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(
             fs::read_to_string(&calls).expect("calls").lines().count(),
             1

@@ -117,11 +117,11 @@ pub(super) fn response(
         let provider = account.provider.as_str();
         let id = account.id.as_str();
         reserved.insert(id);
-        if let Ok(kind) = SupportedProvider::from_id(provider) {
-            account_providers.insert(kind);
-        }
         if !account.active || is_provider_disabled(provider, &disabled) {
             continue;
+        }
+        if let Ok(kind) = SupportedProvider::from_id(provider) {
+            account_providers.insert(kind);
         }
         let label = (!account.label.is_empty()).then(|| account.label.clone());
         let mut row = entry(provider, id, label, "account");

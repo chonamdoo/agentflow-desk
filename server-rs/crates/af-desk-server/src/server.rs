@@ -804,12 +804,17 @@ impl ServerState {
                             crate::routes_batch1::run_db(db_arc, |d| d.usage_limits_with_accounts())
                                 .await
                     {
+                        let verified_host: Vec<crate::providers::SupportedProvider> =
+                            crate::providers::SupportedProvider::ALL
+                                .into_iter()
+                                .filter(|&p| cache.has_verified_host_quota_provider(p))
+                                .collect();
                         cache.trigger_host_quota_probe_if_needed(
                             db_arc,
                             &warmup_dir,
                             &limits,
                             &usage_accounts,
-                            &[],
+                            &verified_host,
                         );
                     }
 

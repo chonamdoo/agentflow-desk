@@ -808,14 +808,17 @@ impl DeskApp {
                         },
                         palette,
                     )
-                    .on_click(cx.listener(move |this, _, _, _| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         let busy = this.provider_accounts_state.probing_account_id.as_deref()
                             == Some(account_id.as_str())
                             || this.setup_state.loading;
-                        if !busy {
+                        if !busy && this.surface_state.connection.connected {
+                            this.provider_accounts_state.probing_account_id =
+                                Some(account_id.clone());
                             let connection = this.backend.connection_generation();
                             this.backend
                                 .probe_provider_account(connection, account_id.clone());
+                            cx.notify();
                         }
                     }))
                     .into_any_element()

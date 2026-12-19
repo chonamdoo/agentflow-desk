@@ -880,6 +880,29 @@ async fn host_cli_usage_summary_synthesizes_three_providers_respects_disabled_db
             .any(|e| e["accountId"] == "default:agy" && e["source"] == "host")
     );
 
+    let (st_disable_acc, _) = http_req(
+        port,
+        Method::PATCH,
+        "/api/provider-accounts/acc-claude-team",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st_disable_acc, StatusCode::OK);
+    let (_, after_inactive_db) = http_req(port, Method::GET, "/api/usage/limits", None).await;
+    let inactive_entries = after_inactive_db["summary"]["entries"]
+        .as_array()
+        .expect("entries");
+    assert!(
+        inactive_entries
+            .iter()
+            .any(|e| e["accountId"] == "default:claude" && e["source"] == "host")
+    );
+    assert!(
+        inactive_entries
+            .iter()
+            .all(|e| e["accountId"] != "acc-claude-team")
+    );
+
     let (st_auto_reject, auto_err) = http_req(
         port,
         Method::POST,
