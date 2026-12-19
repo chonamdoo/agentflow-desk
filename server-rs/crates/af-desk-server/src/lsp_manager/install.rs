@@ -83,6 +83,17 @@ impl LspLanguage {
         }
     }
 
+    fn probe_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Rust | Self::TypeScript | Self::Kotlin => &["--version"],
+            Self::Swift => &["--help"],
+        }
+    }
+
+    fn probe_outputs_version(self) -> bool {
+        !matches!(self, Self::Swift)
+    }
+
     pub fn allowed_official_url_prefixes(self) -> &'static [&'static str] {
         match self {
             Self::Rust => &[
@@ -325,7 +336,7 @@ fn probe_binary_compatibility(
     path_override: Option<&OsString>,
 ) -> Result<Option<String>, String> {
     let mut cmd = std::process::Command::new(binary);
-    cmd.arg("--version")
+    cmd.args(language.probe_args())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -375,6 +386,9 @@ fn probe_binary_compatibility(
                         "binary_probe_failed:exit_{}",
                         status.code().unwrap_or(-1)
                     ));
+                }
+                if !language.probe_outputs_version() {
+                    return Ok(None);
                 }
                 let first_line = String::from_utf8_lossy(&out_buf)
                     .lines()
@@ -3067,4 +3081,115 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_stub_binary(dir: &Path, name: &str, script: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, script).expect("write stub binary");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod stub binary");
+        path
+    }
+
+    #[test]
+    fn swift_probe_uses_help_and_omits_usage_text_from_version() {
+        let root = std::env::temp_dir().join(format!("af-swift-probe-ok-{}", Uuid::new_v4()));
+        let data = root.join("data");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data).expect("mkdir data");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+        let stub = write_stub_binary(
+            &bin_dir,
+            "sourcekit-lsp",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"Error: Unknown option '--version'\" >&2\n  exit 64\nfi\nif [ \"$1\" = \"--help\" ]; then\n  echo \"OVERVIEW: Language Server Protocol implementation for Swift and C-based\"\n  echo \"USAGE: sourcekit-lsp <options> <subcommand>\"\n  exit 0\nfi\nexit 2\n",
+        );
+
+        let probed = probe_binary_compatibility(LspLanguage::Swift, &stub, None);
+        assert_eq!(probed, Ok(None));
+
+        let path_override = OsString::from(bin_dir.as_os_str());
+        let report = probe_server_host(&data, LspLanguage::Swift, Some(&path_override), None);
+        if cfg!(target_os = "macos") {
+            assert!(report.installed, "{report:?}");
+            assert_eq!(report.origin, Some(BinaryOrigin::HostPath));
+            assert_eq!(report.compatibility, CompatibilityState::Compatible);
+            assert_eq!(report.compatibility_reason, None);
+            assert_eq!(report.detected_version, None);
+        } else {
+            assert!(!report.installed);
+            assert_eq!(
+                report.compatibility,
+                CompatibilityState::UnsupportedPlatform
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swift_probe_fails_when_help_exits_nonzero() {
+        let root = std::env::temp_dir().join(format!("af-swift-probe-fail-{}", Uuid::new_v4()));
+        let data = root.join("data");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data).expect("mkdir data");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+        let stub = write_stub_binary(
+            &bin_dir,
+            "sourcekit-lsp",
+            "#!/bin/sh\necho \"xcrun: error: unable to find utility sourcekit-lsp\" >&2\nexit 72\n",
+        );
+
+        let probed = probe_binary_compatibility(LspLanguage::Swift, &stub, None);
+        assert_eq!(probed, Err("binary_probe_failed:exit_72".to_string()));
+
+        let path_override = OsString::from(bin_dir.as_os_str());
+        let report = probe_server_host(&data, LspLanguage::Swift, Some(&path_override), None);
+        if cfg!(target_os = "macos") {
+            assert!(!report.installed, "{report:?}");
+            assert_eq!(report.compatibility, CompatibilityState::Incompatible);
+            assert_eq!(
+                report.compatibility_reason.as_deref(),
+                Some("binary_probe_failed:exit_72")
+            );
+            assert_eq!(report.detected_version, None);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_swift_probes_keep_version_flag_and_broken_rustup_detection() {
+        let root = std::env::temp_dir().join(format!("af-non-swift-probe-{}", Uuid::new_v4()));
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+
+        for (lang, expected) in [
+            (LspLanguage::Rust, "rust-analyzer 1.88.0"),
+            (LspLanguage::TypeScript, "6.0.2"),
+            (LspLanguage::Kotlin, "kotlin-lsp 0.1.0"),
+        ] {
+            let script = format!(
+                "#!/bin/sh\nif [ \"$1\" != \"--version\" ]; then\n  exit 99\nfi\necho \"{expected}\"\n"
+            );
+            let stub = write_stub_binary(&bin_dir, lang.server_name(), &script);
+            let probed = probe_binary_compatibility(lang, &stub, None);
+            assert_eq!(probed, Ok(Some(expected.to_string())));
+        }
+
+        let broken_rustup = write_stub_binary(
+            &bin_dir,
+            "rust-analyzer-broken",
+            "#!/bin/sh\necho \"error: unknown binary 'rust-analyzer' in official toolchain\" >&2\nexit 1\n",
+        );
+        let broken = probe_binary_compatibility(LspLanguage::Rust, &broken_rustup, None);
+        assert_eq!(broken, Err("broken_rustup_proxy".to_string()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
