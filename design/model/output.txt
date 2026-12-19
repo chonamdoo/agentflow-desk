@@ -134,7 +134,27 @@ run 의 review-job 소유 끔(job 주인마다 셈, max_parallel 1) 상태    11
     기대 성질 I14: 나옴
 모델 15 변이 검출: 10 / 10
 
-개별 자식 멈춤 #1747  경로 12960  반례 0
+== 모델 16: E-Stop 단일 원자 트랜잭션·롤백·커밋 후 독립 깨움·재기동 복원 ==
+설계(모든 장치 켬)                                  상태      187  전이       343  반례 0
+    성질별 반례 수: I15=0 I16=0 I17=0 I18=0 I19=0 I20=0 I21=0 I22=0 L3=0 L4=0 L5=0 C=0  순환=0
+-- 변이: 지정한 성질의 반례가 나와야 한다
+E-Stop 트랜잭션과 대기 승인 만료 분리(분리 트랜잭션 결함)         상태      181  전이       334  반례: I22
+    기대 성질 I22: 나옴
+E-Stop DB 트랜잭션 롤백 끔(부분 커밋·허위 성공 결함)          상태      187  전이       343  반례: I20
+    기대 성질 I20: 나옴
+후속 정리 오류 시 커밋된 만료 대기자 깨움 생략                  상태      257  전이       458  반례: L5
+    기대 성질 L5: 나옴
+서버 재기동 시 영속 E-Stop 복원 끔                      상태      117  전이       234  반례: I21
+    기대 성질 I21: 나옴
+도구 승인 수락 시 E-Stop 게이트 끔                      상태      187  전이       365  반례: I17
+    기대 성질 I17: 나옴
+도구 승인 소비 직전 에포크 펜스 끔                         상태      181  전이       334  반례: I18, I19, L5
+    기대 성질 I18,I19: 나옴
+턴 실행 경계 에포크 펜스 끔                             상태      187  전이       343  반례: I15, I16, L5
+    기대 성질 I15,I16: 나옴
+모델 16 변이 검출: 7 / 7
+
+개별 자식 멈춤 #1747  경로 19200  반례 0
   StreamOnly -> unauthorized
   ParentBlind -> unauthorized
   StaleIdentity -> unauthorized
@@ -142,6 +162,7 @@ run 의 review-job 소유 끔(job 주인마다 셈, max_parallel 1) 상태    11
   Duplicate -> duplicate
   StopParent -> isolation
   StopSibling -> isolation
+  FallbackParentInterrupt -> isolation
   OptimisticStop -> evidence
   DropRequest -> missed
   LoseUnknownOnRestart -> duplicate
@@ -150,9 +171,13 @@ run 의 review-job 소유 끔(job 주인마다 셈, max_parallel 1) 상태    11
   ConvertCompletion -> evidence
   ReplayAfterDone -> stale
   EnableUnsupported -> unauthorized
+  EnableCodex -> unauthorized
   StopFinished -> unauthorized
   ReplayOtherConnection -> stale
   LoseRequestedOnRestart -> duplicate
-개별 자식 멈춤 변이 검출: 18 / 18
+  SendWhenRunnerUnavailable -> unauthorized
+  PersistOnRunnerUnavailable -> corruption
+  RetryControlError -> duplicate
+개별 자식 멈춤 변이 검출: 23 / 23
 
 결과: 기대대로
