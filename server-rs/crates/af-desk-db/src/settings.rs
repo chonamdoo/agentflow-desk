@@ -1818,9 +1818,9 @@ pub fn resolve_effective_compaction_threshold(
     }
 }
 
-pub fn accepts_reply_style_disable(patch: &Value, is_owner: bool) -> Result<bool, DbError> {
+pub fn parse_reply_style_patch(patch: &Value, is_owner: bool) -> Result<Option<bool>, DbError> {
     if patch.get("personalAssist").is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     if !is_owner {
         return Err(DbError::Forbidden {
@@ -1829,18 +1829,26 @@ pub fn accepts_reply_style_disable(patch: &Value, is_owner: bool) -> Result<bool
         });
     }
     if patch == &json!({"personalAssist":{"replyStyleEnabled":true}}) {
-        return Err(DbError::Conflict {
+        return Ok(Some(true));
+    }
+    if patch == &json!({"personalAssist":{"replyStyleEnabled":false}}) {
+        return Ok(Some(false));
+    }
+    Err(DbError::InvalidInput {
+        code: "invalid_settings_patch",
+        message: "Set only personalAssist.replyStyleEnabled to a boolean.".into(),
+    })
+}
+
+pub fn accepts_reply_style_disable(patch: &Value, is_owner: bool) -> Result<bool, DbError> {
+    match parse_reply_style_patch(patch, is_owner)? {
+        None => Ok(false),
+        Some(false) => Ok(true),
+        Some(true) => Err(DbError::Conflict {
             code: "reply_style_unavailable",
             message: "Reply style is not available in this release.".into(),
-        });
+        }),
     }
-    if patch != &json!({"personalAssist":{"replyStyleEnabled":false}}) {
-        return Err(DbError::InvalidInput {
-            code: "invalid_settings_patch",
-            message: "Set only personalAssist.replyStyleEnabled to a boolean.".into(),
-        });
-    }
-    Ok(true)
 }
 
 pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
@@ -2712,9 +2720,34 @@ pub fn project_settings_for_read(raw: &Value) -> Value {
     view
 }
 
+pub fn project_settings_for_read_with_reply_style(raw: &Value, reply_style_enabled: bool) -> Value {
+    let mut view = project_settings_for_read(raw);
+    if reply_style_enabled && let Some(root) = view.as_object_mut() {
+        let assist = root
+            .entry("personalAssist".to_string())
+            .or_insert_with(|| json!({}));
+        if !assist.is_object() {
+            *assist = json!({});
+        }
+        assist["replyStyleEnabled"] = Value::Bool(true);
+    }
+    view
+}
+
 pub fn try_read_settings_json(data_dir: &Path) -> Result<Value, DbError> {
     let raw = try_read_persisted_settings_json(data_dir)?;
     Ok(project_settings_for_read(&raw))
+}
+
+pub fn try_read_settings_json_with_reply_style(
+    data_dir: &Path,
+    reply_style_enabled: bool,
+) -> Result<Value, DbError> {
+    let raw = try_read_persisted_settings_json(data_dir)?;
+    Ok(project_settings_for_read_with_reply_style(
+        &raw,
+        reply_style_enabled,
+    ))
 }
 
 fn overlay_persisted_in_place(base: &mut Value, persisted: Value) {

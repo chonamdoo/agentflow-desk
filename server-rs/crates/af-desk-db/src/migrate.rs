@@ -67,6 +67,7 @@ impl DbError {
 #[derive(Clone)]
 pub struct DeskDb {
     pub(crate) personal_assist_ready: bool,
+    pub(crate) personal_boot_cleanup_done: bool,
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) path: Option<PathBuf>,
     pub(crate) migrations_dir: Option<PathBuf>,
@@ -90,6 +91,7 @@ impl DeskDb {
         };
         Ok(Self {
             personal_assist_ready,
+            personal_boot_cleanup_done: false,
             conn: Arc::new(Mutex::new(conn)),
             path: Some(db_path.to_path_buf()),
             migrations_dir: migrations_dir.map(Path::to_path_buf),
@@ -102,6 +104,7 @@ impl DeskDb {
         let personal_assist_ready = init_connection(&conn, migrations_dir, None)?;
         Ok(Self {
             personal_assist_ready,
+            personal_boot_cleanup_done: false,
             conn: Arc::new(Mutex::new(conn)),
             path: None,
             migrations_dir: migrations_dir.map(Path::to_path_buf),

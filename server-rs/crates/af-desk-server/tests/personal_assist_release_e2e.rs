@@ -8,12 +8,19 @@ use af_desk_db::personal_assist::{FeedbackAction, SuggestionDecision};
 use af_desk_db::personal_drafts::{DraftCompletion, DraftResult, DraftScope};
 use af_desk_db::personal_safety::PersonalViolation;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
+use af_desk_server::server::{
+    RunningServer, spawn_server_with_isolated_discovery,
+    spawn_server_with_personal_release_manifest,
+};
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio::time::{Duration, timeout};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const TOKEN: &str = "personal-assist-1751-e2e-token-0123456789abcdef";
 const ACCOUNT: &str = "acct-a";
@@ -571,4 +578,776 @@ async fn unreadable_settings_never_open_reply_style_or_touch_saved_examples() {
     assert_eq!(examples.len(), 1);
     assert_eq!(examples[0].example_id, saved.example_id);
     assert_eq!(examples[0].text, saved.text);
+}
+
+fn manifest_json(
+    deployment: &str,
+    deployment_revision: i64,
+    resolved_stops: Value,
+    resolved_recoveries: Value,
+) -> String {
+    let app = json!({
+        "version": "1.2.3",
+        "commit": "a".repeat(40),
+        "contractRevision": 1,
+        "result": "passed",
+        "evidenceSha256": "b".repeat(64),
+    });
+    json!({
+        "schema": 1,
+        "release": {
+            "deploymentId": deployment,
+            "deploymentRevision": deployment_revision,
+            "implementation": {
+                "issue1748": "c".repeat(40),
+                "issue1749": "d".repeat(40),
+                "issue1750": "e".repeat(40),
+            },
+            "apps": {"web": app, "mac": app, "android": app, "ios": app},
+            "resolvedStops": resolved_stops,
+            "resolvedRecoveries": resolved_recoveries,
+        },
+    })
+    .to_string()
+}
+
+async fn start_released(root: &Path, manifest: String) -> RunningServer {
+    let config = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: root.join("home"),
+        data_dir: Some(root.join("data")),
+        web_dir: None,
+        migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+        version: "0.0.0-test".to_string(),
+        instance_id: "pa-1751-e2e-released".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    spawn_server_with_personal_release_manifest(
+        config,
+        root.join("discovery-home"),
+        root.join("discovery-bin"),
+        manifest,
+    )
+    .await
+    .expect("spawn released server")
+}
+
+async fn connect_ws(
+    port: u16,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+    let mut req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TOKEN}").parse().expect("auth header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect ws");
+    let first = timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("hello timeout")
+        .expect("hello stream")
+        .expect("hello msg");
+    let Message::Text(raw) = first else {
+        panic!("expected text hello");
+    };
+    let parsed: Value = serde_json::from_str(&raw).expect("hello json");
+    assert_eq!(parsed["type"], "hello");
+    ws
+}
+
+async fn next_capability_changed(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+) -> Value {
+    timeout(Duration::from_secs(3), async {
+        while let Some(msg) = ws.next().await {
+            let Message::Text(raw) = msg.expect("ws msg") else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(&raw).expect("frame json");
+            if frame["type"] == "events"
+                && let Some(events) = frame["events"].as_array()
+            {
+                for ev in events {
+                    if ev["type"] == "personal_assist.capability_changed" {
+                        return ev.clone();
+                    }
+                }
+            }
+        }
+        panic!("ws closed before capability_changed");
+    })
+    .await
+    .expect("capability_changed timeout")
+}
+
+async fn assert_no_capability_changed(
+    ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+) {
+    let seen = timeout(Duration::from_millis(250), async {
+        while let Some(msg) = ws.next().await {
+            let Message::Text(raw) = msg.expect("ws msg") else {
+                continue;
+            };
+            let frame: Value = serde_json::from_str(&raw).expect("frame json");
+            if frame["type"] == "events"
+                && let Some(events) = frame["events"].as_array()
+                && events
+                    .iter()
+                    .any(|ev| ev["type"] == "personal_assist.capability_changed")
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
+    assert!(
+        !matches!(seen, Ok(true)),
+        "unexpected personal_assist.capability_changed"
+    );
+}
+
+#[tokio::test]
+async fn ws_capability_changed_emitted_post_commit_bodyless_and_not_replayed() {
+    let root = TempRoot::new();
+    let server = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = server.local_addr.port();
+
+    let mut ws1 = connect_ws(port).await;
+    let (status, snap) = request(port, Method::GET, "/api/snapshot", &Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["personal_assist.reply_style"],
+        json!({"state": "unavailable", "reason": "disabled"})
+    );
+
+    let (status, enabled) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+    assert_eq!(enabled["personalAssist"]["replyStyleEnabled"], true);
+
+    let ev = next_capability_changed(&mut ws1).await;
+    assert_eq!(ev["type"], "personal_assist.capability_changed");
+    assert_eq!(ev["payload"], json!({}));
+    assert!(ev["sessionId"].is_null());
+
+    let (status, snap) = request(port, Method::GET, "/api/snapshot", &Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["personal_assist.reply_style"],
+        json!({"state": "available"})
+    );
+    let (status, ctx) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ctx}");
+
+    let (status, again) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_no_capability_changed(&mut ws1).await;
+
+    let mut ws2 = connect_ws(port).await;
+    ws2.send(Message::Text(
+        json!({"type": "subscribe", "fromSeq": 0})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .expect("subscribe");
+    assert_no_capability_changed(&mut ws2).await;
+
+    let (status, off) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": false}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{off}");
+    assert_eq!(off["personalAssist"]["replyStyleEnabled"], false);
+
+    for ws in [&mut ws1, &mut ws2] {
+        let ev = next_capability_changed(ws).await;
+        assert_eq!(ev["payload"], json!({}));
+        assert!(ev["sessionId"].is_null());
+    }
+    assert_routes_blocked(port).await;
+
+    let (status, reenabled) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reenabled}");
+    for ws in [&mut ws1, &mut ws2] {
+        let ev = next_capability_changed(ws).await;
+        assert_eq!(ev["payload"], json!({}));
+        assert!(ev["sessionId"].is_null());
+    }
+
+    let db = root.db();
+    db.record_personal_safety_stop("d1", PersonalViolation::DuplicateExecution)
+        .expect("record stop");
+    drop(db);
+
+    let (status, _) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    for ws in [&mut ws1, &mut ws2] {
+        let ev = next_capability_changed(ws).await;
+        assert_eq!(ev["payload"], json!({}));
+        assert!(ev["sessionId"].is_null());
+    }
+    assert_enable_conflicts(port, &root.settings()).await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn forced_exit_residual_recovery_and_second_incident_lifecycle_e2e() {
+    let root = TempRoot::new();
+    let sha_a = "a".repeat(64);
+    let sha_b = "b".repeat(64);
+    let sha_c = "c".repeat(64);
+
+    let server_d1 = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = server_d1.local_addr.port();
+    let (status, _) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    server_d1.abort_for_test().await;
+
+    let same_d1 = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    assert_off(same_d1.local_addr.port(), &root.settings()).await;
+    same_d1.shutdown().await;
+
+    let d2_no_rec = start_released(&root.0, manifest_json("d2", 2, json!([]), json!([]))).await;
+    assert_off(d2_no_rec.local_addr.port(), &root.settings()).await;
+    d2_no_rec.shutdown().await;
+
+    let d2_with_rec = start_released(
+        &root.0,
+        manifest_json(
+            "d2",
+            2,
+            json!([]),
+            json!([{"deploymentId": "d1", "evidenceSha256": sha_a}]),
+        ),
+    )
+    .await;
+    let port = d2_with_rec.local_addr.port();
+    assert_routes_blocked(port).await;
+    let (status, resp) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    assert_eq!(resp["personalAssist"]["replyStyleEnabled"], true);
+    let (status, _) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let db = root.db();
+    db.record_personal_safety_stop("d2", PersonalViolation::UnrequestedSave)
+        .expect("record d2 stop");
+    drop(db);
+    let (status, _) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_enable_conflicts(port, &root.settings()).await;
+    d2_with_rec.shutdown().await;
+
+    let d3 = start_released(
+        &root.0,
+        manifest_json(
+            "d3",
+            3,
+            json!([{"deploymentId": "d2", "kind": "unrequested_save", "evidenceSha256": sha_b}]),
+            json!([{"deploymentId": "d2", "evidenceSha256": sha_c}]),
+        ),
+    )
+    .await;
+    let port = d3.local_addr.port();
+    assert_routes_blocked(port).await;
+    let (status, resp) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (status, snap) = request(port, Method::GET, "/api/snapshot", &Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["personal_assist.reply_style"],
+        json!({"state": "available"})
+    );
+    let (status, _) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    d3.shutdown().await;
+
+    let d3_reused = start_released(&root.0, manifest_json("d3-alt", 3, json!([]), json!([]))).await;
+    assert_off(d3_reused.local_addr.port(), &root.settings()).await;
+    d3_reused.shutdown().await;
+
+    let d2_rollback = start_released(&root.0, manifest_json("d2", 2, json!([]), json!([]))).await;
+    assert_off(d2_rollback.local_addr.port(), &root.settings()).await;
+    d2_rollback.shutdown().await;
+
+    let d4 = start_released(&root.0, manifest_json("d4", 4, json!([]), json!([]))).await;
+    let port = d4.local_addr.port();
+    assert_routes_blocked(port).await;
+    let (status, resp) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (status, _) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    d4.shutdown().await;
+}
+
+#[tokio::test]
+async fn violation_free_transient_error_recovers_after_clean_shutdown_for_same_deployment_e2e() {
+    let root = TempRoot::new();
+    let server = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = server.local_addr.port();
+    let mut ws = connect_ws(port).await;
+
+    let (status, _) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let _ = next_capability_changed(&mut ws).await;
+    let (status, _) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let db = root.db();
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER transient_probe_block BEFORE INSERT ON personal_assist_safety_stops
+             BEGIN SELECT 1; END;",
+        )?)
+    })
+    .expect("inject transient read error");
+    drop(db);
+
+    let (status, _) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let ev = next_capability_changed(&mut ws).await;
+    assert_eq!(ev["payload"], json!({}));
+
+    let db = root.db();
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER transient_probe_block;")?))
+        .expect("restore clean state");
+    assert!(db.personal_safety_stops().expect("stops").is_empty());
+    drop(db);
+
+    assert_enable_conflicts(port, &root.settings()).await;
+    server.shutdown().await;
+
+    let restarted = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = restarted.local_addr.port();
+    assert_routes_blocked(port).await;
+    let (status, resp) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let (status, _) = request(
+        port,
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn disable_transitions_never_auto_enable_after_unreleased_or_unarmed_error_and_unrelated_patch_keeps_flag()
+ {
+    let root = TempRoot::new();
+    let server = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = server.local_addr.port();
+    let (status, enabled) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enabled}");
+
+    let (status, themed) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"theme": "dark"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{themed}");
+    assert_eq!(
+        themed["personalAssist"]["replyStyleEnabled"], true,
+        "{themed}"
+    );
+
+    let db = root.db();
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER transient_unarmed_err BEFORE INSERT ON personal_assist_safety_stops
+             BEGIN SELECT 1; END;",
+        )?)
+    })
+    .expect("inject unarmed error");
+    drop(db);
+
+    let (status, snap) = request(port, Method::GET, "/api/snapshot", &Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{snap}");
+    assert_eq!(
+        snap["capabilities"]["items"]["personal_assist.reply_style"],
+        json!({"state": "unavailable", "reason": "disabled"})
+    );
+
+    let db = root.db();
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER transient_unarmed_err;")?))
+        .expect("drop trigger");
+    drop(db);
+    server.shutdown().await;
+
+    let after_unarmed_err =
+        start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = after_unarmed_err.local_addr.port();
+    assert_routes_blocked(port).await;
+    let (status, _) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    after_unarmed_err.shutdown().await;
+
+    let unreleased = start(&root.0).await;
+    assert_off(unreleased.local_addr.port(), &root.settings()).await;
+    unreleased.shutdown().await;
+
+    let redeployed = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    assert_routes_blocked(redeployed.local_addr.port()).await;
+    redeployed.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_disable_retries_cleanup_before_reenable_allows_access() {
+    let root = TempRoot::new();
+    let server = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = server.local_addr.port();
+    let (status, _) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let db = root.db();
+    let card = seed_open_card(&db, ACCOUNT, true);
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER fail_disable_save BEFORE INSERT ON events
+             BEGIN SELECT RAISE(ABORT, 'disable save failed'); END;
+             CREATE TRIGGER fail_disable_cleanup BEFORE UPDATE ON personal_assist_exposures
+             BEGIN SELECT RAISE(ABORT, 'cleanup blocked'); END;",
+        )?)
+    })
+    .expect("inject disable failure");
+    drop(db);
+
+    let (status, _) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": false}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_routes_blocked(port).await;
+
+    let (status, resp) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "reply_style_unavailable");
+
+    let db = root.db();
+    db.with_conn(|conn| {
+        Ok(conn
+            .execute_batch("DROP TRIGGER fail_disable_save; DROP TRIGGER fail_disable_cleanup;")?)
+    })
+    .expect("clear triggers");
+    drop(db);
+
+    let (status, resp) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+    let db = root.db();
+    assert_eq!(card_state(&db, &card).0, "invalidated");
+    assert!(draft_rows(&db).iter().all(|(_, _, has_body)| !has_body));
+    drop(db);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unarmed_forced_crash_never_auto_enables_and_failed_disable_stays_off_across_restart() {
+    let root = TempRoot::new();
+    let server = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = server.local_addr.port();
+    let (status, _) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    server.abort_for_test().await;
+
+    let restarted = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let port = restarted.local_addr.port();
+    assert_routes_blocked(port).await;
+    let (status, _) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let db = root.db();
+    db.with_conn(|conn| {
+        Ok(conn.execute_batch(
+            "CREATE TRIGGER fail_events_on_disable BEFORE INSERT ON events
+             BEGIN SELECT RAISE(ABORT, 'events fail'); END;",
+        )?)
+    })
+    .expect("inject events failure");
+    drop(db);
+
+    let (status, _) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": false}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    restarted.abort_for_test().await;
+
+    let db = root.db();
+    db.with_conn(|conn| Ok(conn.execute_batch("DROP TRIGGER fail_events_on_disable;")?))
+        .expect("drop trigger");
+    drop(db);
+
+    let after_failed_disable =
+        start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    assert_routes_blocked(after_failed_disable.local_addr.port()).await;
+    after_failed_disable.shutdown().await;
+}
+
+#[tokio::test]
+async fn clean_restart_preserves_enabled_on_same_or_higher_revision_but_downgrade_or_unreleased_disables()
+ {
+    let root = TempRoot::new();
+
+    let unreleased_initial = start(&root.0).await;
+    unreleased_initial.shutdown().await;
+    let db = root.db();
+    let events_after_unreleased: i64 = db
+        .with_conn(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?))
+        .expect("count events");
+    assert_eq!(events_after_unreleased, 0);
+    drop(db);
+
+    let d1 = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let (status, _) = request(
+        d1.local_addr.port(),
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    d1.shutdown().await;
+
+    let d1_again = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    let (status, _) = request(
+        d1_again.local_addr.port(),
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    d1_again.shutdown().await;
+
+    let d2 = start_released(&root.0, manifest_json("d2", 2, json!([]), json!([]))).await;
+    let (status, _) = request(
+        d2.local_addr.port(),
+        Method::GET,
+        "/api/personal-assist/context",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    d2.shutdown().await;
+
+    let d1_downgrade = start_released(&root.0, manifest_json("d1", 1, json!([]), json!([]))).await;
+    assert_routes_blocked(d1_downgrade.local_addr.port()).await;
+    d1_downgrade.shutdown().await;
+
+    let d2_after_downgrade =
+        start_released(&root.0, manifest_json("d2", 2, json!([]), json!([]))).await;
+    let port = d2_after_downgrade.local_addr.port();
+    assert_routes_blocked(port).await;
+    let (status, _) = request(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    d2_after_downgrade.shutdown().await;
+
+    let d2_mismatch =
+        start_released(&root.0, manifest_json("d2-alt", 2, json!([]), json!([]))).await;
+    assert_routes_blocked(d2_mismatch.local_addr.port()).await;
+    d2_mismatch.shutdown().await;
+
+    let d2_re = start_released(&root.0, manifest_json("d2", 2, json!([]), json!([]))).await;
+    let (status, _) = request(
+        d2_re.local_addr.port(),
+        Method::PATCH,
+        "/api/settings",
+        &json!({"personalAssist": {"replyStyleEnabled": true}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    d2_re.shutdown().await;
+
+    let unreleased_mid = start(&root.0).await;
+    assert_off(unreleased_mid.local_addr.port(), &root.settings()).await;
+    unreleased_mid.shutdown().await;
+
+    let d2_after_unreleased =
+        start_released(&root.0, manifest_json("d2", 2, json!([]), json!([]))).await;
+    assert_routes_blocked(d2_after_unreleased.local_addr.port()).await;
+    d2_after_unreleased.shutdown().await;
 }

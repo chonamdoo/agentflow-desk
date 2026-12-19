@@ -683,10 +683,21 @@ impl DeskDb {
         patch: &Value,
         is_owner: bool,
     ) -> Result<Value, DbError> {
+        self.patch_settings_json_for_actor_with_reply_style(data_dir, patch, is_owner, false)
+    }
+
+    pub fn patch_settings_json_for_actor_with_reply_style(
+        &self,
+        data_dir: &Path,
+        patch: &Value,
+        is_owner: bool,
+        reply_style_enabled: bool,
+    ) -> Result<Value, DbError> {
         if crate::settings::accepts_reply_style_disable(patch, is_owner)? {
             let saved = self.with_conn(|conn| {
                 with_write_tx(conn, |tx| {
                     let mut current = try_read_persisted_settings_json(data_dir)?;
+                    crate::personal_safety::disable_feature_state_on_conn(tx)?;
                     if current["personalAssist"]["replyStyleEnabled"] != false {
                         merge_settings_value(&mut current, patch);
                         persist_settings_on_conn(tx, data_dir, &current)?;
@@ -710,7 +721,13 @@ impl DeskDb {
         crate::settings::validate_settings_patch(patch)?;
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                apply_settings_patch_on_conn(tx, data_dir, patch, is_owner)
+                apply_settings_patch_on_conn_with_reply_style(
+                    tx,
+                    data_dir,
+                    patch,
+                    is_owner,
+                    reply_style_enabled,
+                )
             })
         })
     }
@@ -4773,6 +4790,22 @@ fn apply_settings_patch_on_conn(
     patch: &Value,
     auto_allowlist_for_owner: bool,
 ) -> Result<Value, DbError> {
+    apply_settings_patch_on_conn_with_reply_style(
+        tx,
+        data_dir,
+        patch,
+        auto_allowlist_for_owner,
+        false,
+    )
+}
+
+fn apply_settings_patch_on_conn_with_reply_style(
+    tx: &rusqlite::Connection,
+    data_dir: &Path,
+    patch: &Value,
+    auto_allowlist_for_owner: bool,
+    reply_style_enabled: bool,
+) -> Result<Value, DbError> {
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
     validate_account_failover_accounts_on_conn(tx, patch)?;
@@ -4833,9 +4866,41 @@ fn apply_settings_patch_on_conn(
             log_allowlist_truncation("owner_provider_enable", &truncated);
         }
     }
-    persist_settings_on_conn(tx, data_dir, &base)?;
-    crate::settings::normalize_unreleased_reply_style(&mut base);
-    Ok(base)
+    persist_settings_on_conn_with_reply_style(tx, data_dir, &base, reply_style_enabled)?;
+    Ok(crate::settings::project_settings_for_read_with_reply_style(
+        &base,
+        reply_style_enabled,
+    ))
+}
+
+pub(crate) fn append_personal_reply_style_event_on_conn(
+    tx: &Connection,
+    data_dir: &Path,
+    enabled: bool,
+) -> Result<(Value, Value), DbError> {
+    #[derive(serde::Serialize)]
+    struct SettingsUpdated<'a> {
+        settings: &'a Value,
+    }
+    let mut current = try_read_persisted_settings_json(data_dir)?;
+    merge_settings_value(
+        &mut current,
+        &json!({"personalAssist": {"replyStyleEnabled": enabled}}),
+    );
+    let projected = crate::settings::project_settings_for_read_with_reply_style(&current, enabled);
+    append_serialized_event_on_conn(
+        tx,
+        None,
+        "settings.updated",
+        &SettingsUpdated {
+            settings: &projected,
+        },
+    )?;
+    Ok((current, projected))
+}
+
+pub(crate) fn write_settings_file_best_effort(data_dir: &Path, settings: &Value) {
+    let _ = write_atomic_json_file(&data_dir.join("settings.json"), settings, true);
 }
 
 fn persist_settings_on_conn(
@@ -4843,11 +4908,21 @@ fn persist_settings_on_conn(
     data_dir: &Path,
     settings: &Value,
 ) -> Result<(), DbError> {
+    persist_settings_on_conn_with_reply_style(tx, data_dir, settings, false)
+}
+
+fn persist_settings_on_conn_with_reply_style(
+    tx: &Connection,
+    data_dir: &Path,
+    settings: &Value,
+    reply_style_enabled: bool,
+) -> Result<(), DbError> {
     #[derive(serde::Serialize)]
     struct SettingsUpdated<'a> {
         settings: &'a Value,
     }
-    let projected = project_settings_for_read(settings);
+    let projected =
+        crate::settings::project_settings_for_read_with_reply_style(settings, reply_style_enabled);
     append_serialized_event_on_conn(
         tx,
         None,

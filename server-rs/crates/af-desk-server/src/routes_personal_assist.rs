@@ -31,6 +31,10 @@ pub fn reply_style_state() -> State {
     capability_state(Capability::PersonalAssistReplyStyle, &ProbeCtx::default())
 }
 
+pub(crate) fn reply_style_state_for(db: &DeskDb, b2: &crate::routes_batch2::Batch2State) -> State {
+    b2.personal.reply_style_state(db, b2)
+}
+
 pub fn is_personal_assist_path(trimmed_path: &str) -> bool {
     trimmed_path == PREFIX
         || trimmed_path
@@ -51,7 +55,7 @@ pub async fn handle_batch3(
         csp_host: ctx.csp_host,
         skip_csp: ctx.skip_csp,
     };
-    let state = reply_style_state();
+    let state = reply_style_state_for(ctx.db, ctx.b2);
     let grant = if matches!(state, State::Available) {
         Some(crate::personal_access::authorize(ctx))
     } else {

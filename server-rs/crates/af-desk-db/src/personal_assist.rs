@@ -211,7 +211,18 @@ pub(crate) fn ensure_personal_assist_schema(conn: &Connection) -> Result<(), DbE
             CHECK (length(text) BETWEEN 1 AND 1000)
         );
         CREATE INDEX IF NOT EXISTS personal_assist_style_examples_account
-            ON personal_assist_style_examples (account_id, created_at_ms);",
+            ON personal_assist_style_examples (account_id, created_at_ms);
+        CREATE TABLE IF NOT EXISTS personal_assist_feature_state (
+            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+            enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+            clean_shutdown INTEGER NOT NULL DEFAULT 0 CHECK (clean_shutdown IN (0, 1)),
+            feature_generation TEXT NOT NULL,
+            enabled_deployment TEXT,
+            enabled_revision INTEGER
+        );
+        INSERT OR IGNORE INTO personal_assist_feature_state
+            (singleton, enabled, clean_shutdown, feature_generation)
+            VALUES (1, 0, 0, 'initial');",
     )?;
     crate::personal_drafts::ensure_schema(&tx)?;
     crate::personal_safety::ensure_schema(&tx)?;

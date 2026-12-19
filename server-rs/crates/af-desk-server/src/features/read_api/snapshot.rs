@@ -1,6 +1,8 @@
 use af_desk_db::{
     ProjectionReader,
-    settings::{disabled_providers_from_settings, read_ui_locale, try_read_settings_json},
+    settings::{
+        disabled_providers_from_settings, read_ui_locale, try_read_settings_json_with_reply_style,
+    },
 };
 use bytes::Bytes;
 use chrono::Utc;
@@ -32,10 +34,13 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             let grant = ctx.grant;
             let discovery = ctx.model_discovery.cloned();
             let capabilities = snapshot_capabilities(&ctx.capability_probe);
+            let reply_style_available = ctx.capability_probe.personal_reply_style_state()
+                == crate::capability::State::Available;
             let af_view = ctx.af_attach.clone();
             let res = run_db(ctx.db, move |db| {
                 let seq = db.head_seq()?;
-                let settings = try_read_settings_json(&data_dir)?;
+                let settings =
+                    try_read_settings_json_with_reply_style(&data_dir, reply_style_available)?;
                 let matrix = crate::policy_api::execution_matrix(
                     db, &data_dir, &settings, host_mode, grant,
                 )?;
@@ -213,17 +218,27 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 ctx.skip_csp,
             ))
         }
-        "/settings" => Some(match try_read_settings_json(ctx.data_dir) {
-            Ok(settings) => {
-                let locale = read_ui_locale(&settings);
-                let mut resp =
-                    json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp);
-                resp.headers_mut()
-                    .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
-                resp
-            }
-            Err(err) => db_error_response(err, ctx),
-        }),
+        "/settings" => {
+            let reply_style_available = ctx.capability_probe.personal_reply_style_state()
+                == crate::capability::State::Available;
+            Some(
+                match try_read_settings_json_with_reply_style(ctx.data_dir, reply_style_available) {
+                    Ok(settings) => {
+                        let locale = read_ui_locale(&settings);
+                        let mut resp = json_response_opts(
+                            StatusCode::OK,
+                            &settings,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        );
+                        resp.headers_mut()
+                            .insert(CONTENT_LANGUAGE, HeaderValue::from_static(locale));
+                        resp
+                    }
+                    Err(err) => db_error_response(err, ctx),
+                },
+            )
+        }
         _ => None,
     }
 }

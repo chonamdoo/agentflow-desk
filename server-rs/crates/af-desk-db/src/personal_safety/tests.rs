@@ -150,13 +150,16 @@ fn missing_safety_records_block_after_reopen_but_initial_install_does_not() {
 const DROP_BOTH: &str = "DROP TABLE personal_assist_safety_stops;
      DROP TABLE personal_assist_safety_state;";
 const DROP_INSTALLED: &str = "DROP INDEX personal_assist_safety_installed;";
+const DROP_V2: &str = "DROP TABLE personal_assist_safety_resolutions;
+     DROP INDEX personal_assist_safety_v2_installed;";
 
 fn safety_objects(db: &DeskDb) -> Vec<String> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
             "SELECT name FROM sqlite_master
              WHERE name IN ('personal_assist_safety_stops', 'personal_assist_safety_state',
-                 'personal_assist_safety_installed') ORDER BY name",
+                 'personal_assist_safety_installed', 'personal_assist_safety_resolutions',
+                 'personal_assist_safety_v2_installed') ORDER BY name",
         )?;
         let rows = stmt.query_map([], |row| row.get(0))?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -164,10 +167,12 @@ fn safety_objects(db: &DeskDb) -> Vec<String> {
     .unwrap()
 }
 
-const INSTALLED_OBJECTS: [&str; 3] = [
+const INSTALLED_OBJECTS: [&str; 5] = [
     "personal_assist_safety_installed",
+    "personal_assist_safety_resolutions",
     "personal_assist_safety_state",
     "personal_assist_safety_stops",
+    "personal_assist_safety_v2_installed",
 ];
 
 #[test]
@@ -193,6 +198,7 @@ fn database_from_before_the_safety_feature_upgrades_and_keeps_its_data() {
     finish(&db, &begin(&db, "key"), "draft").unwrap();
     sql(&db, DROP_BOTH);
     sql(&db, DROP_INSTALLED);
+    sql(&db, DROP_V2);
     assert!(safety_objects(&db).is_empty());
     drop(db);
 
@@ -219,7 +225,14 @@ fn losing_both_safety_tables_after_a_stop_never_looks_like_a_first_install() {
     for _ in 0..2 {
         let db = files.open();
         assert!(!db.personal_assist_ready());
-        assert_eq!(safety_objects(&db), ["personal_assist_safety_installed"]);
+        assert_eq!(
+            safety_objects(&db),
+            [
+                "personal_assist_safety_installed",
+                "personal_assist_safety_resolutions",
+                "personal_assist_safety_v2_installed"
+            ]
+        );
         assert!(db.personal_safety_stops().is_err());
         for deployment in ["deploy-a", "deploy-b"] {
             assert!(db.arm_personal_safety(deployment, "next").is_err());
@@ -289,6 +302,7 @@ fn failed_first_install_leaves_no_partial_safety_schema_and_can_be_retried() {
     let db = files.open();
     sql(&db, DROP_BOTH);
     sql(&db, DROP_INSTALLED);
+    sql(&db, DROP_V2);
     sql(
         &db,
         "INSERT INTO personal_assist_exposures
@@ -1085,4 +1099,358 @@ fn poisoned_connection_still_records_the_stop_and_cleans_up() {
         )
         .unwrap();
     assert_eq!(state, (1, 0));
+}
+
+fn valid_sha(ch: char) -> String {
+    ch.to_string().repeat(64)
+}
+
+fn evidence(
+    deployment_id: &str,
+    deployment_revision: i64,
+    resolved_stops: Vec<ResolvedStopEvidence>,
+    resolved_recoveries: Vec<ResolvedRecoveryEvidence>,
+) -> ReleaseEvidence {
+    ReleaseEvidence {
+        deployment_id: deployment_id.to_owned(),
+        deployment_revision,
+        resolved_stops,
+        resolved_recoveries,
+    }
+}
+
+#[test]
+fn v1_to_v2_migration_preserves_stops_and_state_in_single_transaction() {
+    let files = Files::new();
+    let db = files.open();
+    db.record_personal_safety_stop("deploy-v1", PersonalViolation::DuplicateExecution)
+        .unwrap();
+    sql(
+        &db,
+        "UPDATE personal_assist_safety_state
+         SET armed_deployment = 'deploy-v1', armed_session = 'sess-v1'
+         WHERE singleton = 1;",
+    );
+    sql(&db, DROP_V2);
+    assert_eq!(
+        safety_objects(&db),
+        [
+            "personal_assist_safety_installed",
+            "personal_assist_safety_state",
+            "personal_assist_safety_stops",
+        ]
+    );
+    drop(db);
+
+    let upgraded = files.open();
+    assert!(upgraded.personal_assist_ready());
+    assert_eq!(safety_objects(&upgraded), INSTALLED_OBJECTS);
+    let stops = upgraded.personal_safety_stops().unwrap();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].deployment_id, "deploy-v1");
+    assert_eq!(stops[0].kind, "duplicate_execution");
+    assert_eq!(stops[0].occurrences, 1);
+    assert!(
+        upgraded
+            .owns_personal_safety_marker("deploy-v1", "sess-v1")
+            .unwrap()
+    );
+    assert!(upgraded.personal_safety_resolutions().unwrap().is_empty());
+}
+
+#[test]
+fn tampered_v1_db_fails_closed_without_creating_v2_objects() {
+    for damage in [
+        "DROP TABLE personal_assist_safety_stops;",
+        "DROP TABLE personal_assist_safety_state;",
+        "DELETE FROM personal_assist_safety_state;",
+        "ALTER TABLE personal_assist_safety_stops ADD COLUMN extra TEXT;",
+        "CREATE TRIGGER v1_stop_trig BEFORE INSERT ON personal_assist_safety_stops
+             BEGIN SELECT RAISE(ABORT, 'tamper'); END;",
+        "CREATE TRIGGER v1_state_trig BEFORE UPDATE ON personal_assist_safety_state
+             BEGIN SELECT RAISE(ABORT, 'tamper'); END;",
+    ] {
+        let files = Files::new();
+        let db = files.open();
+        sql(&db, DROP_V2);
+        sql(&db, damage);
+        let before = safety_objects(&db);
+        assert!(!before.iter().any(|name| name.contains("resolutions")));
+        assert!(!before.iter().any(|name| name.contains("v2_installed")));
+        drop(db);
+
+        let reopened = files.open();
+        assert!(!reopened.personal_assist_ready(), "{damage}");
+        assert_eq!(safety_objects(&reopened), before, "{damage}");
+    }
+}
+
+#[test]
+fn missing_or_tampered_v2_objects_fail_closed_without_repair() {
+    for damage in [
+        "DROP TABLE personal_assist_safety_resolutions;",
+        "DROP INDEX personal_assist_safety_v2_installed;",
+        "ALTER TABLE personal_assist_safety_resolutions ADD COLUMN note TEXT;",
+        "DROP INDEX personal_assist_safety_v2_installed;
+         CREATE INDEX personal_assist_safety_v2_installed
+             ON personal_assist_signals (request_id);",
+        "CREATE TRIGGER res_trig AFTER INSERT ON personal_assist_safety_resolutions
+             BEGIN SELECT 1; END;",
+        "PRAGMA ignore_check_constraints = ON;
+         INSERT INTO personal_assist_safety_resolutions
+             VALUES ('d1', 'duplicate_execution', 'd1', 1,
+                     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+         PRAGMA ignore_check_constraints = OFF;",
+        "PRAGMA ignore_check_constraints = ON;
+         INSERT INTO personal_assist_safety_resolutions
+             VALUES ('d1', 'duplicate_execution', 'd2', 0,
+                     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+         PRAGMA ignore_check_constraints = OFF;",
+        "PRAGMA ignore_check_constraints = ON;
+         INSERT INTO personal_assist_safety_resolutions
+             VALUES ('d1', 'duplicate_execution', 'd2', 2,
+                     '0000000000000000000000000000000000000000000000000000000000000000');
+         PRAGMA ignore_check_constraints = OFF;",
+    ] {
+        let files = Files::new();
+        let db = files.open();
+        sql(&db, damage);
+        let damaged = safety_objects(&db);
+        assert!(
+            db.arm_personal_safety_with_revision("deploy-x", 2, "sess")
+                .is_err(),
+            "{damage}"
+        );
+        drop(db);
+
+        let reopened = files.open();
+        assert!(!reopened.personal_assist_ready(), "{damage}");
+        assert_eq!(safety_objects(&reopened), damaged, "{damage}");
+    }
+}
+
+#[test]
+fn resolution_lifecycle_and_second_incident_do_not_self_block_d3() {
+    let files = Files::new();
+    let mut db = files.open();
+    db.start_personal_drafts();
+    let dir = files.0.clone();
+
+    db.arm_personal_safety_with_revision("d1", 1, "s1").unwrap();
+    db.record_personal_safety_stop("d1", PersonalViolation::DuplicateExecution)
+        .unwrap();
+    db.record_personal_safety_stop("d1", PersonalViolation::UnrequestedSave)
+        .unwrap();
+
+    assert_eq!(
+        db.arm_personal_safety_with_revision("d2", 2, "s2").unwrap(),
+        SafetyAccessVerdict::Blocked(SafetyPolicyBlock::UnresolvedStop)
+    );
+
+    let partial = evidence(
+        "d2",
+        2,
+        vec![ResolvedStopEvidence {
+            deployment_id: "d1".into(),
+            kind: PersonalViolation::DuplicateExecution,
+            evidence_sha256: valid_sha('a'),
+        }],
+        vec![ResolvedRecoveryEvidence {
+            deployment_id: "d1".into(),
+            evidence_sha256: valid_sha('b'),
+        }],
+    );
+    assert!(matches!(
+        db.enable_personal_reply_style(&dir, &partial, "s2"),
+        Err(DbError::Conflict {
+            code: "reply_style_unavailable",
+            ..
+        })
+    ));
+    assert!(db.personal_safety_resolutions().unwrap().is_empty());
+    assert!(db.owns_personal_safety_marker("d1", "s1").unwrap());
+
+    let missing_recovery = evidence(
+        "d2",
+        2,
+        vec![
+            ResolvedStopEvidence {
+                deployment_id: "d1".into(),
+                kind: PersonalViolation::DuplicateExecution,
+                evidence_sha256: valid_sha('a'),
+            },
+            ResolvedStopEvidence {
+                deployment_id: "d1".into(),
+                kind: PersonalViolation::UnrequestedSave,
+                evidence_sha256: valid_sha('c'),
+            },
+        ],
+        vec![],
+    );
+    assert!(matches!(
+        db.enable_personal_reply_style(&dir, &missing_recovery, "s2"),
+        Err(DbError::Conflict {
+            code: "reply_style_unavailable",
+            ..
+        })
+    ));
+    assert!(db.personal_safety_resolutions().unwrap().is_empty());
+
+    let full_d2 = evidence(
+        "d2",
+        2,
+        vec![
+            ResolvedStopEvidence {
+                deployment_id: "d1".into(),
+                kind: PersonalViolation::DuplicateExecution,
+                evidence_sha256: valid_sha('a'),
+            },
+            ResolvedStopEvidence {
+                deployment_id: "d1".into(),
+                kind: PersonalViolation::UnrequestedSave,
+                evidence_sha256: valid_sha('c'),
+            },
+        ],
+        vec![ResolvedRecoveryEvidence {
+            deployment_id: "d1".into(),
+            evidence_sha256: valid_sha('b'),
+        }],
+    );
+    let saved = db
+        .enable_personal_reply_style(&dir, &full_d2, "s2")
+        .unwrap();
+    assert_eq!(saved["personalAssist"]["replyStyleEnabled"], true);
+    assert_eq!(db.personal_safety_stops().unwrap().len(), 2);
+    assert_eq!(db.personal_safety_resolutions().unwrap().len(), 3);
+    assert!(!db.owns_personal_safety_marker("d1", "s1").unwrap());
+    assert_eq!(
+        db.arm_personal_safety_with_revision("d2", 2, "s2").unwrap(),
+        SafetyAccessVerdict::Allowed
+    );
+    finish(&db, &begin(&db, "after-d2-resolve"), "draft").unwrap();
+
+    db.record_personal_safety_stop("d2", PersonalViolation::RecipientChange)
+        .unwrap();
+    let full_d3 = evidence(
+        "d3",
+        3,
+        vec![ResolvedStopEvidence {
+            deployment_id: "d2".into(),
+            kind: PersonalViolation::RecipientChange,
+            evidence_sha256: valid_sha('d'),
+        }],
+        vec![ResolvedRecoveryEvidence {
+            deployment_id: "d2".into(),
+            evidence_sha256: valid_sha('e'),
+        }],
+    );
+    db.disable_personal_assist_work().unwrap();
+    db.enable_personal_reply_style(&dir, &full_d3, "s3")
+        .unwrap();
+    assert_eq!(db.personal_safety_stops().unwrap().len(), 3);
+    assert_eq!(db.personal_safety_resolutions().unwrap().len(), 5);
+
+    assert_eq!(
+        db.arm_personal_safety_with_revision("d3", 3, "s3").unwrap(),
+        SafetyAccessVerdict::Allowed
+    );
+    db.require_armed_personal_safety_with_revision("d3", 3, "s3")
+        .unwrap();
+    db.disarm_personal_safety_with_revision("d3", 3, "s3")
+        .unwrap();
+
+    assert_eq!(
+        db.arm_personal_safety_with_revision("d3-alt", 3, "s3x")
+            .unwrap(),
+        SafetyAccessVerdict::Blocked(SafetyPolicyBlock::RevisionBlocked)
+    );
+    assert!(matches!(
+        db.enable_personal_reply_style(&dir, &evidence("d3-alt", 3, vec![], vec![]), "s3x"),
+        Err(DbError::Conflict {
+            code: "reply_style_unavailable",
+            ..
+        })
+    ));
+    assert_eq!(
+        db.arm_personal_safety_with_revision("d2", 2, "s2b")
+            .unwrap(),
+        SafetyAccessVerdict::Blocked(SafetyPolicyBlock::DeploymentHasHistory)
+    );
+    assert_eq!(
+        db.arm_personal_safety_with_revision("d-old", 2, "s-old")
+            .unwrap(),
+        SafetyAccessVerdict::Blocked(SafetyPolicyBlock::RevisionBlocked)
+    );
+    assert!(matches!(
+        db.enable_personal_reply_style(&dir, &evidence("d-old", 2, vec![], vec![]), "s-old"),
+        Err(DbError::Conflict {
+            code: "reply_style_unavailable",
+            ..
+        })
+    ));
+    assert_eq!(
+        db.arm_personal_safety_with_revision("d4", 4, "s4").unwrap(),
+        SafetyAccessVerdict::Allowed
+    );
+}
+
+#[test]
+fn enable_rejects_unfinished_boot_cleanup_and_same_deployment_recovery() {
+    let files = Files::new();
+    let db = files.open();
+    let dir = files.0.clone();
+
+    assert!(matches!(
+        db.enable_personal_reply_style(&dir, &evidence("d1", 1, vec![], vec![]), "s1"),
+        Err(DbError::Conflict {
+            code: "reply_style_unavailable",
+            ..
+        })
+    ));
+
+    let mut db = files.open();
+    db.start_personal_drafts();
+    db.arm_personal_safety_with_revision("d1", 1, "s1").unwrap();
+    assert!(matches!(
+        db.enable_personal_reply_style(&dir, &evidence("d1", 1, vec![], vec![]), "s2"),
+        Err(DbError::Conflict {
+            code: "reply_style_unavailable",
+            ..
+        })
+    ));
+    assert!(db.owns_personal_safety_marker("d1", "s1").unwrap());
+}
+
+#[test]
+fn failed_enable_transaction_rolls_back_resolutions_and_keeps_recovery_marker() {
+    let files = Files::new();
+    let mut db = files.open();
+    db.start_personal_drafts();
+    let dir = files.0.clone();
+
+    db.arm_personal_safety_with_revision("d1", 1, "s1").unwrap();
+    db.record_personal_safety_stop("d1", PersonalViolation::DuplicateExecution)
+        .unwrap();
+    sql(
+        &db,
+        "CREATE TRIGGER fail_enable_tx BEFORE INSERT ON events
+         BEGIN SELECT RAISE(ABORT, 'enable tx failed'); END;",
+    );
+    let ev = evidence(
+        "d2",
+        2,
+        vec![ResolvedStopEvidence {
+            deployment_id: "d1".into(),
+            kind: PersonalViolation::DuplicateExecution,
+            evidence_sha256: valid_sha('a'),
+        }],
+        vec![ResolvedRecoveryEvidence {
+            deployment_id: "d1".into(),
+            evidence_sha256: valid_sha('b'),
+        }],
+    );
+    assert!(db.enable_personal_reply_style(&dir, &ev, "s2").is_err());
+    assert!(db.personal_safety_resolutions().unwrap().is_empty());
+    assert!(db.owns_personal_safety_marker("d1", "s1").unwrap());
+    assert!(!dir.join("settings.json").exists());
 }

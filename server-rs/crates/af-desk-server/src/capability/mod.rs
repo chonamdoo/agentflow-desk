@@ -98,6 +98,7 @@ pub struct ProbeCtx<'a> {
     qa_browser: Option<&'a QaBrowserManager>,
     live_browser: Option<&'a LiveBrowserManager>,
     lsp_runtime_disabled: Option<bool>,
+    personal_reply_style: Option<State>,
 }
 
 impl<'a> ProbeCtx<'a> {
@@ -109,6 +110,7 @@ impl<'a> ProbeCtx<'a> {
             qa_browser: None,
             live_browser: None,
             lsp_runtime_disabled: None,
+            personal_reply_style: None,
         }
     }
 
@@ -139,6 +141,18 @@ impl<'a> ProbeCtx<'a> {
             lsp_runtime_disabled: Some(disabled),
             ..self
         }
+    }
+
+    pub(crate) fn with_personal_reply_style(self, state: State) -> Self {
+        Self {
+            personal_reply_style: Some(state),
+            ..self
+        }
+    }
+
+    pub(crate) fn personal_reply_style_state(&self) -> State {
+        self.personal_reply_style
+            .unwrap_or(State::Unavailable(Reason::Disabled))
     }
 
     pub(crate) fn data_dir_path(&self) -> Option<&'a std::path::Path> {

@@ -314,9 +314,13 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::PersonalAssistReplyStyle,
         routes: &[route(Verb::Any, "/api/personal-assist/**")],
-        state: disabled,
+        state: personal_reply_style_state,
     },
 ];
+
+fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
+    probe.personal_reply_style_state()
+}
 
 #[cfg(test)]
 mod tests {

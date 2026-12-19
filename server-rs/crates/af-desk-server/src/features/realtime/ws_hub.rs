@@ -293,6 +293,7 @@ async fn run_main_ws(
     let mut db_rx = realtime.db_notify_tx.subscribe();
     let mut ephemeral_rx = realtime.subscribe_ephemeral();
     let mut frame_rx = realtime.subscribe_frames();
+    let mut personal_capability_rx = realtime.subscribe_personal_capability_changed();
     let head_seq = run_db(&db, |d| d.head_seq()).await.unwrap_or(0);
     let welcome = json!({
         "type": "hello",
@@ -319,6 +320,26 @@ async fn run_main_ws(
 
     loop {
         tokio::select! {
+            changed = personal_capability_rx.recv() => {
+                match changed {
+                    Ok(()) | Err(RecvError::Lagged(_)) => {
+                        let frame = json!({
+                            "type": "events",
+                            "events": [{
+                                "seq": cursor_seq.max(0),
+                                "type": "personal_assist.capability_changed",
+                                "payload": {},
+                                "sessionId": null,
+                                "ts": chrono::Utc::now().timestamp_millis()
+                            }]
+                        });
+                        if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
             private = crate::personal_access::PersonalSocket::receive(&mut personal) => {
                 use futures_util::Sink;
                 use std::pin::Pin;

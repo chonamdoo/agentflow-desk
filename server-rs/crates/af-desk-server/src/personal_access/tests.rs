@@ -4,13 +4,24 @@ use crate::routes_personal_assist::{PersonalAssistRequest, handle_with_state};
 use std::collections::VecDeque;
 
 fn setup() -> (Arc<DeskDb>, Arc<Batch2State>, PersonalAssistGrant) {
-    let db = Arc::new(
-        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap(),
-    );
+    let mut db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+    db.start_personal_drafts();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE personal_assist_feature_state
+             SET enabled = 1, clean_shutdown = 0, enabled_deployment = 'deploy-a', enabled_revision = 1
+             WHERE singleton = 1",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let db = Arc::new(db);
     let mut state = Batch2State::default();
     state.personal.release = ReleaseGate::from_manifest(
         &crate::personal_release::tests::synthetic_manifest("deploy-a").to_string(),
     );
+    state.personal.enabled.store(true, Ordering::Release);
     let state = Arc::new(state);
     let grant = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
     (db, state, grant)
@@ -207,11 +218,12 @@ async fn personal_access_second_server_state_cannot_stop_the_owners_work() {
     released.personal.release = ReleaseGate::from_manifest(
         &crate::personal_release::tests::synthetic_manifest("deploy-b").to_string(),
     );
+    released.personal.enabled.store(true, Ordering::Release);
     for other in [released, Batch2State::default()] {
         let other = Arc::new(other);
         assert!(capture(&db, &other, &IngressMode::Local, LOCAL, None).is_err());
         other.personal.stop(&db, None);
-        other.personal.finish(&other, &db);
+        other.personal.finish(&other, &db, None);
         assert_eq!(stored_draft_bodies(&db), before);
         assert!(owner.is_current());
     }
@@ -235,7 +247,7 @@ fn personal_access_stop_waits_for_a_write_in_progress_and_refuses_the_next() {
         }
     });
     confirmed.recv().unwrap();
-    state.personal.finish(&state, &db);
+    state.personal.finish(&state, &db, None);
     writer.join().unwrap().unwrap();
     assert!(owner.confirm::<()>(|| panic!("late write")).is_err());
     let next = ReleaseGate::from_manifest(
@@ -1255,17 +1267,27 @@ async fn personal_access_disable_during_draft_rejects_every_earlier_grant() {
         }
     })
     .await;
-    assert_eq!(draft.status(), StatusCode::FORBIDDEN);
+    assert_eq!(draft.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(
         before
             .confirm::<()>(|| panic!("stale feature generation"))
             .is_err()
     );
-    let stale = crate::personal_drafts::submit(&req, access(before), |_, _, _, _| {
+    let stale = crate::personal_drafts::submit(&req, access(before.clone()), |_, _, _, _| {
         panic!("stale execution")
     })
     .await;
-    assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+    assert_eq!(stale.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let on = json!({"personalAssist": {"replyStyleEnabled": true}});
+    let reenabled = change_owner_settings(&db, &state, &data_dir, &on, true).unwrap();
+    assert_eq!(reenabled["personalAssist"]["replyStyleEnabled"], true);
+    let stale_after_reenable =
+        crate::personal_drafts::submit(&req, access(before), |_, _, _, _| {
+            panic!("stale execution after reenable")
+        })
+        .await;
+    assert_eq!(stale_after_reenable.status(), StatusCode::FORBIDDEN);
 
     let after = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
     assert!(after.is_current());
@@ -1332,8 +1354,8 @@ fn personal_access_rejected_settings_changes_keep_grants_until_an_accepted_disab
     let on = json!({"personalAssist": {"replyStyleEnabled": true}});
     let rejected = [
         (off.clone(), false, "owner_required"),
+        (on.clone(), false, "owner_required"),
         (json!({"personalAssist": null}), false, "owner_required"),
-        (on, true, "reply_style_unavailable"),
         (
             json!({"personalAssist": {"replyStyleEnabled": false}, "theme": "dark"}),
             true,
@@ -1371,12 +1393,27 @@ fn personal_access_rejected_settings_changes_keep_grants_until_an_accepted_disab
         }
     };
     assert_all_rejected(&before, enabled.as_bytes());
+    let idempotent_on = change_owner_settings(&db, &state, &data_dir, &on, true).unwrap();
+    assert_eq!(idempotent_on["personalAssist"]["replyStyleEnabled"], true);
+    assert!(before.is_current());
+
+    let unreleased = Batch2State::default();
+    assert!(matches!(
+        change_owner_settings(&db, &unreleased, &data_dir, &on, true),
+        Err(DbError::Conflict {
+            code: "reply_style_unavailable",
+            ..
+        })
+    ));
 
     change_owner_settings(&db, &state, &data_dir, &off, true).unwrap();
     assert!(!before.is_current());
+    assert!(capture(&db, &state, &IngressMode::Local, LOCAL, None).is_err());
+    let reenabled = change_owner_settings(&db, &state, &data_dir, &on, true).unwrap();
+    assert_eq!(reenabled["personalAssist"]["replyStyleEnabled"], true);
     let after = capture(&db, &state, &IngressMode::Local, LOCAL, None).unwrap();
-    let disabled = std::fs::read(&settings).unwrap();
-    assert_all_rejected(&after, &disabled);
+    let saved_after_reenable = std::fs::read(&settings).unwrap();
+    assert_all_rejected(&after, &saved_after_reenable);
     assert!(
         before
             .confirm::<()>(|| panic!("stale feature generation"))
