@@ -2543,6 +2543,15 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 4. 서버는 저장소별로 한 실행 주체만 이 기능에 접근하도록 배타권을 유지한다. 배타권을 얻지 못했거나 잃은 인스턴스는 읽기와 쓰기를 모두 차단한다. 사용을 허용하기 전에 복구가 필요하다는 표시를 영속화한다. 정상 종료 시 진행 중 요청이 모두 종료되고 상태 저장과 정리가 끝나야 해당 표시를 지운다. 기동·인계 시 표시가 남았거나 정상 종료를 입증할 수 없으면 이전 활성값을 무시한다. 세대 교체와 정리를 먼저 완료하고 소유자의 재활성화까지 차단한다. 실제 위반 여부를 확인할 수 없으면 재활성화도 허용하지 않는다.
 5. 서버는 기존 연결에 본문 없는 표지 변경을 알린다. 네 앱은 비활성·표지 누락·연결 상실 또는 해당 기능의 503을 받으면 열린 카드와 임시 내용, 늦게 도착한 결과를 폐기한다. 다시 연결할 때 사용 가능 상태와 현재 권한을 확인하기 전에는 카드를 표시하지 않는다.
 
+**해소 증명·표지 변경 알림·복구 표시 해제 계약**
+
+- **위반 해소 증명 스키마 (`personal_release/manifest.json`).** `release` 객체는 선택 배열 `resolvedStops`를 둘 수 있다(생략 시 빈 배열로 본다). `null`, 비배열, 알 수 없는 필드, 중복 필드, 객체 자리의 배열은 증거 없음이다. 각 항목은 객체이며 `deploymentId`(중지 당시 배포 식별자, 1–128자 불투명 ID, 현재 `release.deploymentId`와 달라야 함), `kind`(`personal_assist_safety_stops.kind` 6종 중 하나: `unapproved_access`, `foreign_account_exposure`, `unrequested_save`, `unrequested_send`, `duplicate_execution`, `recipient_change`), `evidenceSha256`(64자리 소문자 16진수, 전부 0 제외) 세 필드를 모두 갖춘다. `(deploymentId, kind)` 중복이나 형식 오류도 증거 없음이다. `personal_assist_safety_stops`에 미해소 행이 1건 이상 있으면 모든 `(deployment_id, kind)` 행이 `resolvedStops`에 일치할 때만 `ReleaseGate`를 통과한다. 하나라도 빠지거나 현재 `release.deploymentId`와 같으면 소유자의 켜기 요청을 `409`로 거절한다.
+- **본문 없는 `/ws` 표지 변경 알림 (`personal_assist.capability_changed`).** `personal_assist.reply_style` 표지 상태가 바뀔 때(소유자 켜기·끄기, 안전 중지, 출시 근거 소실, 상태 조회 실패 전환) 서버는 기존 인증된 `/ws` 연결에 `type: "events"` 프레임의 이벤트 `type: "personal_assist.capability_changed"`, `payload: {}`, `sessionId: null`을 전송한다. 프레임에는 초안·예문·프롬프트·계정 식별자·중지 사유 등 본문을 넣지 않으며, 재접속 시 과거 이벤트를 재생하지 않는다. 알림을 받은 클라이언트는 `GET /api/snapshot`으로 `capabilities.items["personal_assist.reply_style"]`을 다시 조회한다. 표지가 비활성이거나 누락되면 열린 제안 카드, 임시 입력·초안 상태, 늦게 도착한 응답을 즉시 폐기한다.
+- **강제 종료 뒤 잔여 복구 표시 해제 조건 (`personal_assist_safety_state`).** 강제 종료·비정상 종료·인스턴스 인계로 `personal_assist_safety_state`(`singleton = 1`)에 `(armed_deployment, armed_session)`이 비어 있지 않은 채 남으면 기동·재시작·배포 교체만으로 이 표시를 자동 해제하지 않는다. 잔여 복구 표시(`armed_deployment = NULL, armed_session = NULL`)는 아래 세 조건을 모두 충족할 때만 해제한다.
+  1. 저장소 배타권을 확보한 현재 실행 주체가 재기동 정리(미완료 `pending` 초안·변환 중단·폐기, 열린 제안·표시 예약 무효화, 기능 세대 교체)와 안전 테이블·설치 표시 무결성(`personal_assist_safety_stops`, `personal_assist_safety_state`, `personal_assist_safety_installed`) 검증을 완료해 실제 위반 여부를 판독할 수 있어야 한다.
+  2. `personal_assist_safety_stops`에 미해소 위반 기록이 0건이어야 한다(남은 위반 기록이 있으면 위 `resolvedStops` 해소 검증을 먼저 모두 통과해야 한다).
+  3. `ReleaseGate`(유효한 `personal_release/manifest.json` 출시 증거 및 필요한 `resolvedStops` 검증 포함)를 통과한 상태에서, 인증된 설치 소유자의 명시적 켜기(`PATCH /api/settings` `personalAssist.replyStyleEnabled: true` 단독 변경), 새 기능 세대 확정, 검증된 중지 기록 해소, 잔여 복구 표시 해제를 한 쓰기 트랜잭션으로 완료해야 한다. 트랜잭션이 실패하면 잔여 복구 표시와 차단을 유지한다.
+
 **내장 출시 기록과 중지 기록의 1차 구현 범위**
 
 - 출시 기록은 서버 빌드에 포함한 읽기 전용 `personal_release/manifest.json`이다. `release`가 `null`이면 증거 없음이다. 배포 식별자, #1748·#1749·#1750 구현 커밋, 웹·Mac·Android·iOS의 버전·빌드 커밋·계약 판·검증 결과·증거 SHA-256이 모두 있고 모든 결과가 `passed`일 때만 증거로 인정한다. 누락, 알 수 없는 필드, 중복 필드, 객체 자리의 배열, 형식 오류, 다른 계약 판은 증거 없음이다. 실행 중에 이 기록을 바꾸는 설정·환경 변수·명령행 옵션·API는 없다. 검증 전에는 `null`을 유지한다.
@@ -2766,6 +2775,10 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-19 · #1751 해소 증명 스키마·`/ws` 표지 변경 알림·복구 표시 해제 계약
+
+§47.2.1에 후속 서버·4앱 구현 전에 고정해야 할 세부 규칙 세 가지를 추가한다: `personal_release/manifest.json`의 `release.resolvedStops`(`{deploymentId, kind, evidenceSha256}`) 스키마와 자가 해소 금지, 본문 없는 `/ws` 이벤트 `personal_assist.capability_changed`(`payload: {}`, 수신 시 `GET /api/snapshot` 재조회 및 비활성 시 초안·카드 폐기), 강제 종료 뒤 남은 `personal_assist_safety_state` 잔여 복구 표시의 3단계 해제 조건(재기동 정리 완료·미해소 위반 0건·`ReleaseGate` 통과 소유자 재활성화 단일 트랜잭션). 출시 표지는 여전히 기본 꺼짐(`release: null`)을 유지한다. 영향 범위는 `af-desk-db`, `af-desk-server`, 웹·Mac·Android·iOS다.
 
 ### 2026-12-18 · #1896 봇 대화 압축 주체·기준·대화별 횟수 계약
 
