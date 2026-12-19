@@ -70,6 +70,25 @@ EOF
   fi
 done
 
+STAGE8_TARGET_SUMMARY="$(printf '%s\n' "$EXPECTED_SSOT" | awk -F'|' '$1 == "STAGE" && $2 == "8" { split($6, parts, "::"); print parts[2] }')"
+if [ -z "$STAGE8_TARGET_SUMMARY" ]; then
+  echo "FAIL: could not extract Stage 8 server test targets from EXPECTED_SSOT" >&2
+  exit 1
+fi
+IFS='+' read -r -a STAGE8_SERVER_TEST_TARGETS <<< "$STAGE8_TARGET_SUMMARY"
+if [ "${#STAGE8_SERVER_TEST_TARGETS[@]}" -eq 0 ]; then
+  echo "FAIL: extracted empty Stage 8 server test target list" >&2
+  exit 1
+fi
+for t in "${STAGE8_SERVER_TEST_TARGETS[@]}"; do
+  case "$t" in
+    ""|*[!A-Za-z0-9_]*)
+      echo "FAIL: invalid Stage 8 server test target: $t" >&2
+      exit 1
+      ;;
+  esac
+done
+
 for req_file in \
   "server-rs/Cargo.toml" \
   "experiments/desk-gpui/Cargo.toml" \
@@ -313,9 +332,9 @@ fi
 exit 0
 EOF
 
-  cat > "$box/bin/cargo" <<'EOF'
-#!/bin/sh
-set -eu
+  {
+    printf '#!/bin/sh\nset -eu\nSTAGE8_MOCK_TARGETS="%s"\n' "${STAGE8_SERVER_TEST_TARGETS[*]}"
+    cat <<'EOF'
 log="${MOCK_LOG:?}"
 cmd="$1"
 echo "cargo:$*" >> "$log"
@@ -345,7 +364,7 @@ case "$cmd" in
         exit 0
         ;;
     esac
-    for mock_target in provider_conformance agy_ro_failclosed_e2e agy_review_home_e2e bot_resume_reseed_e2e bot_compaction_source_e2e bot_write_scope_e2e af_delegation_and_room_reply_target_e2e af_delegation_completion_seal fix_rust_sessions_audit mcp_codemode_contract_e2e pm_swarm_home_routing_e2e pm_swarm_mcp_e2e room_skill_mcp_e2e agy_pm_sandbox_e2e dc3_grounding_wiring_e2e dc4_session_turn_origin dc4_decision_metrics_e2e conversation_recall_cr1_e2e policy_shadow_e2e policy_stop_enforce_e2e policy_provider_model_enforce_e2e policy_api_e2e policy_autonomy_enforce_e2e policy_reject_and_protected_path_e2e qa_lease_evidence_session_approver_e2e af_projection_recovery_e2e response_style_redelivery_e2e turn_error_retryable_e2e setup_status_auth_invalidation_e2e mcp_filesystem_risk_tier_e2e git_dir_isolation af_start_model_selection usage_af_run_breakdown_e2e provider_cli_update_e2e c51_todo_subagent_lifecycle fork_started_by_contract_e2e bot_upload_redesign_e2e starter_issues_e2e c37_usage_unknown_vs_zero_e2e aborted_run_token_usage_e2e session_role_policy_e2e provider_contract_n02_e2e c48_project_agents_hooks_compaction_e2e lsp_manager_ls1_e2e lsp_manager_ls2_e2e lsp_manager_ls3_e2e lsp_manager_ls4_e2e lsp_swarm_advisory_ls8_e2e incidents_c36_e2e bot_dashboard_n01_e2e routine_boundaries_n03_e2e c53_swarm_parallel_retry_e2e review_quota_db_adapter project_materials_e2e review_entitlement_race review_round_parallel_merge_gate lsp_manager_ls7_e2e personal_assist_e2e personal_assist_release_e2e bot_delete_resend_e2e; do
+    for mock_target in $STAGE8_MOCK_TARGETS; do
       case " $* " in
         *" --test $mock_target "*)
           [ "${MOCK_FAIL_STAGE:-}" = "8_$mock_target" ] && exit 42
@@ -438,6 +457,7 @@ case "$cmd" in
 esac
 exit 0
 EOF
+  } > "$box/bin/cargo"
 
   cat > "$box/bin/rustfmt" <<'EOF'
 #!/bin/sh
@@ -978,7 +998,7 @@ assert_fails "neg_stage_4" "$MUT_BOX" "4" "4" "5" "[stage 4/12]" --base main
 assert_fails "neg_stage_5" "$MUT_BOX" "5" "5" "6" "[stage 5/12]" --base main
 assert_fails "neg_stage_6_gate" "$MUT_BOX" "6" "6" "7" "[stage 6/12]" --base main
 assert_fails "neg_stage_7_guards" "$MUT_BOX" "7_guards" "7" "8" "[stage 7/12]" --base main
-for t in provider_conformance agy_ro_failclosed_e2e agy_review_home_e2e bot_resume_reseed_e2e bot_compaction_source_e2e bot_write_scope_e2e af_delegation_and_room_reply_target_e2e af_delegation_completion_seal fix_rust_sessions_audit mcp_codemode_contract_e2e pm_swarm_home_routing_e2e pm_swarm_mcp_e2e room_skill_mcp_e2e agy_pm_sandbox_e2e dc3_grounding_wiring_e2e dc4_session_turn_origin dc4_decision_metrics_e2e conversation_recall_cr1_e2e policy_shadow_e2e policy_stop_enforce_e2e policy_provider_model_enforce_e2e policy_api_e2e policy_autonomy_enforce_e2e policy_reject_and_protected_path_e2e qa_lease_evidence_session_approver_e2e af_projection_recovery_e2e response_style_redelivery_e2e turn_error_retryable_e2e setup_status_auth_invalidation_e2e mcp_filesystem_risk_tier_e2e git_dir_isolation af_start_model_selection usage_af_run_breakdown_e2e provider_cli_update_e2e c51_todo_subagent_lifecycle fork_started_by_contract_e2e bot_upload_redesign_e2e starter_issues_e2e c37_usage_unknown_vs_zero_e2e aborted_run_token_usage_e2e session_role_policy_e2e provider_contract_n02_e2e c48_project_agents_hooks_compaction_e2e lsp_manager_ls1_e2e lsp_manager_ls2_e2e lsp_manager_ls3_e2e lsp_manager_ls4_e2e lsp_swarm_advisory_ls8_e2e incidents_c36_e2e bot_dashboard_n01_e2e routine_boundaries_n03_e2e c53_swarm_parallel_retry_e2e review_quota_db_adapter project_materials_e2e review_entitlement_race review_round_parallel_merge_gate lsp_manager_ls7_e2e personal_assist_e2e personal_assist_release_e2e bot_delete_resend_e2e; do
+for t in "${STAGE8_SERVER_TEST_TARGETS[@]}"; do
   assert_fails "neg_stage_8_$t" "$MUT_BOX" "8_$t" "8" "9" "[stage 8/12]" --base main
 done
 assert_fails "neg_pinned_af" "$MUT_BOX" "pinned-af" "" "" "[pinned-af]" --stage pinned-af
