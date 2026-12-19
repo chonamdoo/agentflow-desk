@@ -1758,7 +1758,7 @@ M0에서 바뀐 패키지는 `SPEC/M0.md` §9의 표에 따로 적었다(K3, K4,
 
 | 날짜 | 이슈 | 무엇을 | 모델 | 닿는 패키지 |
 |---|---|---|---|---|
-| 2026-12-19 | #1747 실측 반영 | §33.1에 제공자별 지원 표(`claude` `local_agent` `stop_task` 개방, `codex`·`agy` 관찰 전용 fail-closed), `503 runner_unavailable` 무영속 거절, `control_response(error)` `unknown` 무재시도·무대체, 실서버 수락 기준을 반영한다. | [중단 모델 결과](model/output.txt) 19,200경로 반례 0, 변이 23/23 검출 | design/model, af-desk-db, af-desk-server, desk-protocol, desk-gpui, app/packages/contracts, 웹·Android·iOS |
+| 2026-12-19 | #1747 실측 반영 | §33.1에 제공자별 지원 표(`claude >= 2.1.353` `local_agent` `stop_task` 개방, `codex`·`agy` 관찰 전용 fail-closed), 12단계 판정·거절 순서(`503`/`500` 포함), 5초 응답 기한, 재시작 `unknown` 복원, 실서버 수락 기준을 반영한다. | [중단 모델 결과](model/output.txt) 25,344경로 반례 0, 변이 30/30 검출 | design/model, af-desk-db, af-desk-server, desk-protocol, desk-gpui, app/packages/contracts, 웹·Android·iOS |
 | 2026-12-17 | #1747 소유자 승인 | §33.1 전용 경로는 개별 취소가 입증된 자식만 제어한다. 부모와 실행 세대를 고정한다. | [중단 모델 결과](model/output.txt) 12,960경로 반례 0, 변이 18건 검출 | af-desk-server, desk-protocol, desk-gpui, 웹·모바일 |
 | 2026-12-17 | #1744 | §39.7에서 접수·실행·인계·답장을 분리한다. | [수신자별 답장 모델](model/room_delivery.md) 32,736경로 반례 0, 변이 17건 검출 | af-desk-db, af-desk-server, af-journey-runner, 웹·Mac·Android·iOS |
 | 2026-12-17 | #1749 | §47에서 같은 계정의 네 앱에 예문 저장과 철회를 허용하고 기기 연결 해제 시 접근을 차단한다. | 기존 소유자 검사와 모바일 접근 요구의 불일치. §47.8에서 실서버 검증을 지정한다. | af-desk-server, af-desk-db, 웹, Mac, Android, iOS |

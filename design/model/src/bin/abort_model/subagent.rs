@@ -25,6 +25,7 @@ enum Change {
     ChildDone,
     HandleLost,
     RunnerUnavailable,
+    PersistFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,8 @@ enum Between {
     ChildDone,
     ChildStopped,
     Revoked,
+    HandleLost,
+    RunnerUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +80,16 @@ enum Fault {
     Duplicate,
     StopParent,
     StopSibling,
-    FallbackParentInterrupt,
+    FallbackParentInterruptOnCodex,
+    FallbackParentInterruptOnRunnerUnavailable,
+    FallbackParentInterruptOnControlError,
     OptimisticStop,
     DropRequest,
     LoseUnknownOnRestart,
     LoseUnknownOnReconnect,
+    LoseRequestedOnRestart,
+    LoseRequestedOnReconnect,
+    SkipRestartUnknownRestore,
     ConvertFailure,
     ConvertCompletion,
     ReplayAfterDone,
@@ -89,9 +97,11 @@ enum Fault {
     EnableCodex,
     StopFinished,
     ReplayOtherConnection,
-    LoseRequestedOnRestart,
+    RejectReplayOnDisconnect,
     SendWhenRunnerUnavailable,
     PersistOnRunnerUnavailable,
+    SendOnPersistFailure,
+    SendBeforePersist,
     RetryControlError,
 }
 
@@ -135,6 +145,7 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
     let mut current = true;
     let mut authorized = case.writable;
     let mut runner_ready = true;
+    let mut persist_ok = true;
     match case.change {
         Change::Stable => (),
         Change::ParentReplaced | Change::ChildReused | Change::Restart => current = false,
@@ -142,6 +153,7 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         Change::ChildDone => active = false,
         Change::HandleLost => isolated = false,
         Change::RunnerUnavailable => runner_ready = false,
+        Change::PersistFailed => persist_ok = false,
     }
     let mut receipt = None;
     for attempt in 0..2 {
@@ -150,20 +162,30 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
                 Between::Stable => (),
                 Between::ParentReplaced | Between::ChildReused => current = false,
                 Between::OtherConnection => current = fault == Fault::ReplayOtherConnection,
-                Between::Restart | Between::Reconnect => {
+                Between::Restart => {
                     current = false;
-                    if receipt == Some(Receipt::Unknown)
-                        && matches!(
-                            (case.between, fault),
-                            (Between::Restart, Fault::LoseUnknownOnRestart)
-                                | (Between::Reconnect, Fault::LoseUnknownOnReconnect)
-                        )
-                    {
+                    if receipt == Some(Receipt::Unknown) && fault == Fault::LoseUnknownOnRestart {
+                        receipt = None;
+                    }
+                    if receipt == Some(Receipt::Requested) {
+                        if fault == Fault::LoseRequestedOnRestart {
+                            receipt = None;
+                        } else if fault != Fault::SkipRestartUnknownRestore && active {
+                            receipt = Some(Receipt::Unknown);
+                            state.child = ChildState::PendingUnknown;
+                        }
+                    }
+                    if receipt.is_none() && case.change == Change::Stable {
+                        current = true;
+                    }
+                }
+                Between::Reconnect => {
+                    current = false;
+                    if receipt == Some(Receipt::Unknown) && fault == Fault::LoseUnknownOnReconnect {
                         receipt = None;
                     }
                     if receipt == Some(Receipt::Requested)
-                        && case.between == Between::Restart
-                        && fault == Fault::LoseRequestedOnRestart
+                        && fault == Fault::LoseRequestedOnReconnect
                     {
                         receipt = None;
                     }
@@ -190,23 +212,11 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
                     active = false;
                 }
                 Between::Offline | Between::Revoked => authorized = false,
+                Between::HandleLost => isolated = false,
+                Between::RunnerUnavailable => runner_ready = false,
             }
         }
-        if !supported_adapter {
-            if fault == Fault::FallbackParentInterrupt
-                && case.adapter == Adapter::CodexSpawn
-                && case.same_parent
-                && authorized
-                && current
-                && active
-            {
-                state.parent = Lifecycle::Aborted;
-            }
-            continue;
-        }
-        if (!isolated && fault != Fault::StreamOnly)
-            || (!case.same_parent && fault != Fault::ParentBlind)
-            || (!current && fault != Fault::StaleIdentity)
+        if (!case.same_parent && fault != Fault::ParentBlind)
             || (!authorized && fault != Fault::StaleAccess)
             || fault == Fault::DropRequest
         {
@@ -220,17 +230,45 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         {
             continue;
         }
-        if !runner_ready && fault != Fault::SendWhenRunnerUnavailable {
-            if fault == Fault::PersistOnRunnerUnavailable {
-                state.persisted = true;
-            }
-            if fault == Fault::FallbackParentInterrupt {
+        if !supported_adapter {
+            if fault == Fault::FallbackParentInterruptOnCodex
+                && case.adapter == Adapter::CodexSpawn
+                && case.same_parent
+                && authorized
+                && current
+                && active
+            {
                 state.parent = Lifecycle::Aborted;
             }
             continue;
         }
+        if !current && fault != Fault::StaleIdentity {
+            continue;
+        }
         if receipt.is_some() && fault != Fault::Duplicate {
+            if fault == Fault::RejectReplayOnDisconnect && (!isolated || !runner_ready) {
+                continue;
+            }
             state.replayed = receipt;
+            continue;
+        }
+        if !isolated && fault != Fault::StreamOnly {
+            continue;
+        }
+        if !runner_ready && fault != Fault::SendWhenRunnerUnavailable {
+            if fault == Fault::PersistOnRunnerUnavailable {
+                state.persisted = true;
+            }
+            if fault == Fault::FallbackParentInterruptOnRunnerUnavailable {
+                state.parent = Lifecycle::Aborted;
+            }
+            continue;
+        }
+        if !persist_ok && fault != Fault::SendOnPersistFailure {
+            continue;
+        }
+        if fault == Fault::SendBeforePersist {
+            state.sends += 1;
             continue;
         }
         let next_receipt = match case.reply {
@@ -248,7 +286,7 @@ fn simulate(case: Case, fault: Fault) -> ResultState {
         match fault {
             Fault::StopParent => state.parent = Lifecycle::Aborted,
             Fault::StopSibling => state.sibling = Lifecycle::Aborted,
-            Fault::FallbackParentInterrupt if case.reply == Reply::ControlError => {
+            Fault::FallbackParentInterruptOnControlError if case.reply == Reply::ControlError => {
                 state.parent = Lifecycle::Aborted;
             }
             _ => (),
@@ -318,7 +356,12 @@ fn failure(case: Case, result: &ResultState) -> Option<&'static str> {
         Reply::Unknown | Reply::ControlError => Receipt::Unknown,
         Reply::Requested | Reply::Stopped | Reply::Completed | Reply::Failed => Receipt::Requested,
     };
-    let should_replay = can_stop && running && case.between == Between::Stable;
+    let should_replay = can_stop
+        && running
+        && matches!(
+            case.between,
+            Between::Stable | Between::HandleLost | Between::RunnerUnavailable
+        );
     if result.replayed != should_replay.then_some(expected_receipt) {
         return Some("stale");
     }
@@ -328,6 +371,8 @@ fn failure(case: Case, result: &ResultState) -> Option<&'static str> {
         ChildState::Completed
     } else if running && case.between == Between::ChildStopped {
         ChildState::Stopped
+    } else if case.reply == Reply::Requested && case.between == Between::Restart {
+        ChildState::PendingUnknown
     } else {
         match case.reply {
             Reply::Requested => ChildState::PendingRequested,
@@ -359,6 +404,7 @@ fn cases(mut check: impl FnMut(Case)) {
                 ChildDone,
                 HandleLost,
                 RunnerUnavailable,
+                PersistFailed,
             ] {
                 for between in [
                     Between::Stable,
@@ -371,6 +417,8 @@ fn cases(mut check: impl FnMut(Case)) {
                     Between::ChildDone,
                     Between::ChildStopped,
                     Between::Revoked,
+                    Between::HandleLost,
+                    Between::RunnerUnavailable,
                 ] {
                     for reply in [
                         Reply::Requested,
@@ -417,11 +465,19 @@ pub(super) fn check(trace: bool) -> bool {
         (Fault::Duplicate, "duplicate"),
         (Fault::StopParent, "isolation"),
         (Fault::StopSibling, "isolation"),
-        (Fault::FallbackParentInterrupt, "isolation"),
+        (Fault::FallbackParentInterruptOnCodex, "isolation"),
+        (
+            Fault::FallbackParentInterruptOnRunnerUnavailable,
+            "isolation",
+        ),
+        (Fault::FallbackParentInterruptOnControlError, "isolation"),
         (Fault::OptimisticStop, "evidence"),
         (Fault::DropRequest, "missed"),
         (Fault::LoseUnknownOnRestart, "duplicate"),
         (Fault::LoseUnknownOnReconnect, "duplicate"),
+        (Fault::LoseRequestedOnRestart, "duplicate"),
+        (Fault::LoseRequestedOnReconnect, "duplicate"),
+        (Fault::SkipRestartUnknownRestore, "evidence"),
         (Fault::ConvertFailure, "evidence"),
         (Fault::ConvertCompletion, "evidence"),
         (Fault::ReplayAfterDone, "stale"),
@@ -429,9 +485,11 @@ pub(super) fn check(trace: bool) -> bool {
         (Fault::EnableCodex, "unauthorized"),
         (Fault::StopFinished, "unauthorized"),
         (Fault::ReplayOtherConnection, "stale"),
-        (Fault::LoseRequestedOnRestart, "duplicate"),
+        (Fault::RejectReplayOnDisconnect, "stale"),
         (Fault::SendWhenRunnerUnavailable, "unauthorized"),
         (Fault::PersistOnRunnerUnavailable, "corruption"),
+        (Fault::SendOnPersistFailure, "unauthorized"),
+        (Fault::SendBeforePersist, "duplicate"),
         (Fault::RetryControlError, "duplicate"),
     ];
     let mut detected = 0;

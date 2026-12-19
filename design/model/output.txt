@@ -154,7 +154,7 @@ E-Stop DB 트랜잭션 롤백 끔(부분 커밋·허위 성공 결함)          
     기대 성질 I15,I16: 나옴
 모델 16 변이 검출: 7 / 7
 
-개별 자식 멈춤 #1747  경로 19200  반례 0
+개별 자식 멈춤 #1747  경로 25344  반례 0
   StreamOnly -> unauthorized
   ParentBlind -> unauthorized
   StaleIdentity -> unauthorized
@@ -162,11 +162,16 @@ E-Stop DB 트랜잭션 롤백 끔(부분 커밋·허위 성공 결함)          
   Duplicate -> duplicate
   StopParent -> isolation
   StopSibling -> isolation
-  FallbackParentInterrupt -> isolation
+  FallbackParentInterruptOnCodex -> isolation
+  FallbackParentInterruptOnRunnerUnavailable -> isolation
+  FallbackParentInterruptOnControlError -> isolation
   OptimisticStop -> evidence
   DropRequest -> missed
   LoseUnknownOnRestart -> duplicate
   LoseUnknownOnReconnect -> duplicate
+  LoseRequestedOnRestart -> duplicate
+  LoseRequestedOnReconnect -> duplicate
+  SkipRestartUnknownRestore -> evidence
   ConvertFailure -> evidence
   ConvertCompletion -> evidence
   ReplayAfterDone -> stale
@@ -174,10 +179,12 @@ E-Stop DB 트랜잭션 롤백 끔(부분 커밋·허위 성공 결함)          
   EnableCodex -> unauthorized
   StopFinished -> unauthorized
   ReplayOtherConnection -> stale
-  LoseRequestedOnRestart -> duplicate
+  RejectReplayOnDisconnect -> stale
   SendWhenRunnerUnavailable -> unauthorized
   PersistOnRunnerUnavailable -> corruption
+  SendOnPersistFailure -> unauthorized
+  SendBeforePersist -> duplicate
   RetryControlError -> duplicate
-개별 자식 멈춤 변이 검출: 23 / 23
+개별 자식 멈춤 변이 검출: 30 / 30
 
 결과: 기대대로
