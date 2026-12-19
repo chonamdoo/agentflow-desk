@@ -33,6 +33,9 @@ const CACHE_SCHEMA_VERSION: u32 = 2;
 pub(crate) const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(12);
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const FAILED_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
+const HOST_QUOTA_PROBE_COOLDOWN: Duration = Duration::from_secs(60);
+const HOST_QUOTA_MAX_BACKOFF_SHIFT: u32 = 4;
+const HOST_QUOTA_FRESH_TTL: Duration = Duration::from_secs(300);
 pub(crate) const CODEX_MAX_PAGES: usize = 10;
 
 /// Binary and environment fingerprint used to invalidate cached live model discovery results.
@@ -137,6 +140,52 @@ impl Drop for InFlightGuard {
     }
 }
 
+struct QuotaProbeInFlightGuard {
+    cache: Arc<ModelDiscoveryCache>,
+    provider: String,
+}
+
+impl Drop for QuotaProbeInFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.cache.quota_probe_in_flight.lock() {
+            guard.remove(&self.provider);
+        }
+    }
+}
+
+fn is_live_provider_entry(entry: &CachedProviderModels, provider: SupportedProvider) -> bool {
+    entry.provider == provider.id() && entry.status == "live" && !entry.models.is_empty()
+}
+
+fn has_fresh_host_quota_window(
+    limits: &af_desk_db::RateLimitsResponse,
+    provider_id: &str,
+    account_id: &str,
+    now_utc: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Ok(fresh_ttl) = chrono::Duration::from_std(HOST_QUOTA_FRESH_TTL) else {
+        return false;
+    };
+    limits.windows.iter().any(|w| {
+        if w.provider != provider_id
+            || w.account_id != account_id
+            || w.stale
+            || matches!(w.status.as_str(), "stale" | "expired")
+        {
+            return false;
+        }
+        if let Some(resets_at) = w.resets_at.as_deref()
+            && !chrono::DateTime::parse_from_rfc3339(resets_at)
+                .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > now_utc)
+        {
+            return false;
+        }
+        chrono::DateTime::parse_from_rfc3339(&w.observed_at).is_ok_and(|dt| {
+            now_utc.signed_duration_since(dt.with_timezone(&chrono::Utc)) < fresh_ttl
+        })
+    })
+}
+
 /// Notification payload emitted when live model discovery updates a provider entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvidersUpdatedEvent {
@@ -157,6 +206,8 @@ pub struct ModelDiscoveryCache {
     account_models: Mutex<HashMap<String, CachedProviderModels>>,
     in_flight: Mutex<HashSet<String>>,
     failed_revalidation_cooldowns: Mutex<HashMap<String, Instant>>,
+    quota_probe_in_flight: Mutex<HashSet<String>>,
+    quota_probe_backoff: Mutex<HashMap<String, (Instant, u32)>>,
     provider_locks: [tokio::sync::Mutex<()>; SupportedProvider::ALL.len()],
     home_override: Option<PathBuf>,
     path_override: Option<String>,
@@ -193,6 +244,8 @@ impl ModelDiscoveryCache {
             account_models: Mutex::default(),
             in_flight: Mutex::new(HashSet::new()),
             failed_revalidation_cooldowns: Mutex::new(HashMap::new()),
+            quota_probe_in_flight: Mutex::new(HashSet::new()),
+            quota_probe_backoff: Mutex::new(HashMap::new()),
             provider_locks: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
             home_override,
             path_override,
@@ -604,16 +657,142 @@ impl ModelDiscoveryCache {
         join_all(requests).await.into_iter().flatten().collect()
     }
 
+    pub(crate) fn has_verified_host_provider(&self, provider: SupportedProvider) -> bool {
+        let key = format!("host:{}", provider.id());
+        let from_account_models = self.account_models.lock().is_ok_and(|entries| {
+            entries
+                .get(&key)
+                .is_some_and(|e| is_live_provider_entry(e, provider))
+        });
+        if from_account_models {
+            return true;
+        }
+        self.entries.lock().is_ok_and(|entries| {
+            entries
+                .get(provider.id())
+                .is_some_and(|e| is_live_provider_entry(e, provider))
+        })
+    }
+
     pub(crate) fn has_verified_host_quota_provider(&self, provider: SupportedProvider) -> bool {
         if provider.descriptor().quota_refresh != QuotaRefreshPolicy::AutomaticProbe {
             return false;
         }
-        let key = format!("host:{}", provider.id());
-        self.account_models.lock().is_ok_and(|entries| {
-            entries.get(&key).is_some_and(|e| {
-                e.provider == provider.id() && e.status == "live" && !e.models.is_empty()
-            })
-        })
+        self.has_verified_host_provider(provider)
+    }
+
+    pub(crate) fn trigger_host_quota_probe_if_needed(
+        self: &Arc<Self>,
+        db: &Arc<af_desk_db::DeskDb>,
+        data_dir: &Path,
+        limits: &af_desk_db::RateLimitsResponse,
+        accounts: &[af_desk_db::read::UsageAccount],
+        host_providers: &[SupportedProvider],
+    ) {
+        if self.is_live_discovery_disabled() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let disabled = read_disabled_providers(data_dir);
+        let now_utc = chrono::Utc::now();
+        let now_instant = Instant::now();
+        for provider in SupportedProvider::ALL
+            .into_iter()
+            .filter(|p| p.descriptor().quota_refresh == QuotaRefreshPolicy::AutomaticProbe)
+        {
+            let provider_id = provider.id();
+            if is_provider_disabled(provider_id, &disabled) || !host_providers.contains(&provider) {
+                continue;
+            }
+            let account_id = format!("default:{provider_id}");
+            if accounts.iter().any(|a| {
+                a.id == account_id
+                    || (a.active
+                        && matches!(a.auth_mode.as_str(), "subscription_cli" | "local_none")
+                        && SupportedProvider::from_id(&a.provider).ok() == Some(provider))
+            }) {
+                continue;
+            }
+            if has_fresh_host_quota_window(limits, provider_id, &account_id, now_utc) {
+                continue;
+            }
+            let in_cooldown = self
+                .quota_probe_backoff
+                .lock()
+                .ok()
+                .and_then(|map| map.get(provider_id).copied())
+                .is_some_and(|(last, failures)| {
+                    let mult = 1u32 << failures.min(HOST_QUOTA_MAX_BACKOFF_SHIFT);
+                    let window = HOST_QUOTA_PROBE_COOLDOWN.saturating_mul(mult);
+                    now_instant.saturating_duration_since(last) < window
+                });
+            if in_cooldown {
+                continue;
+            }
+            let acquired = self
+                .quota_probe_in_flight
+                .lock()
+                .map(|mut set| set.insert(provider_id.to_owned()))
+                .unwrap_or(false);
+            if !acquired {
+                continue;
+            }
+            if let Ok(mut map) = self.quota_probe_backoff.lock() {
+                let prev_failures = map.get(provider_id).map_or(0, |(_, f)| *f);
+                map.insert(provider_id.to_owned(), (now_instant, prev_failures));
+            }
+            let cache = Arc::clone(self);
+            let db = Arc::clone(db);
+            let dir = data_dir.to_path_buf();
+            handle.spawn(async move {
+                let _guard = QuotaProbeInFlightGuard {
+                    cache: Arc::clone(&cache),
+                    provider: provider_id.to_owned(),
+                };
+                let started = now_iso();
+                let key = account_id.clone();
+                let Ok(generation) =
+                    crate::routes_batch1::run_db(&db, move |d| d.begin_codex_quota_probe(&key))
+                        .await
+                else {
+                    return;
+                };
+                let observed = cache.probe_account_quota(provider, &dir, None).await;
+                let windows: Vec<_> = observed
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|w| af_desk_db::RecordRateLimitWindowInput {
+                        account_id: account_id.clone(),
+                        provider: provider_id.to_owned(),
+                        window_id: w.window_id,
+                        status: w.status,
+                        used_percent: w.used_percent,
+                        resets_at: w.resets_at,
+                        observed_at: Some(started.clone()),
+                        session_id: None,
+                    })
+                    .collect();
+                if windows.is_empty() {
+                    if let Ok(mut map) = cache.quota_probe_backoff.lock() {
+                        let prev = map.get(provider_id).map_or(0, |(_, f)| *f);
+                        map.insert(
+                            provider_id.to_owned(),
+                            (Instant::now(), prev.saturating_add(1)),
+                        );
+                    }
+                    return;
+                }
+                if let Ok(mut map) = cache.quota_probe_backoff.lock() {
+                    map.insert(provider_id.to_owned(), (Instant::now(), 0));
+                }
+                let _ = crate::routes_batch1::run_db(&db, move |d| {
+                    d.apply_codex_quota_probe(&account_id, generation, &started, windows)
+                })
+                .await;
+            });
+        }
     }
 
     pub(crate) async fn probe_account_quota(
@@ -1861,6 +2040,300 @@ mod tests {
             ),
             None
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn has_verified_host_quota_provider_uses_disk_cached_live_entries_and_respects_policy() {
+        use crate::providers::SupportedProvider;
+
+        let root = temp_dir("verified-host-quota-disk-cache");
+        let data_dir = root.join("data");
+        let home = root.join("home");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let fp = BinaryFingerprint {
+            binary_path: bin_dir.join("codex").display().to_string(),
+            file_size_bytes: 16,
+            mtime_unix_secs: 1,
+            active_agy_home: None,
+        };
+        let live_entry = |provider: &str, model: &str| CachedProviderModels {
+            provider: provider.to_string(),
+            fingerprint: fp.clone(),
+            status: "live".to_string(),
+            error: None,
+            fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+            models: vec![json!({ "id": model, "resolvedId": model })],
+        };
+        let cache_file = super::PersistedModelCacheFile {
+            version: 2,
+            providers: std::collections::HashMap::from([
+                ("codex".to_string(), live_entry("codex", "gpt-5.4")),
+                (
+                    "claude".to_string(),
+                    live_entry("claude", "claude-opus-4-6"),
+                ),
+                ("agy".to_string(), live_entry("agy", "agy-pro")),
+            ]),
+        };
+        fs::write(
+            data_dir.join(CACHE_FILE_NAME),
+            serde_json::to_vec(&cache_file).unwrap(),
+        )
+        .unwrap();
+
+        let cache = ModelDiscoveryCache::new_with_isolation(
+            Some(&data_dir),
+            Some(home.clone()),
+            Some(bin_dir.display().to_string()),
+            true,
+        );
+        assert!(cache.has_verified_host_provider(SupportedProvider::Claude));
+        assert!(cache.has_verified_host_provider(SupportedProvider::Codex));
+        assert!(cache.has_verified_host_provider(SupportedProvider::Agy));
+        assert!(cache.has_verified_host_quota_provider(SupportedProvider::Codex));
+        assert!(!cache.has_verified_host_quota_provider(SupportedProvider::Agy));
+        assert!(!cache.has_verified_host_quota_provider(SupportedProvider::Claude));
+
+        let failed_file = super::PersistedModelCacheFile {
+            version: 2,
+            providers: std::collections::HashMap::from([(
+                "codex".to_string(),
+                CachedProviderModels {
+                    provider: "codex".to_string(),
+                    fingerprint: fp,
+                    status: "failed".to_string(),
+                    error: Some("auth required".to_string()),
+                    fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+                    models: Vec::new(),
+                },
+            )]),
+        };
+        fs::write(
+            data_dir.join(CACHE_FILE_NAME),
+            serde_json::to_vec(&failed_file).unwrap(),
+        )
+        .unwrap();
+        let failed_cache = ModelDiscoveryCache::new_with_isolation(
+            Some(&data_dir),
+            Some(home),
+            Some(bin_dir.display().to_string()),
+            true,
+        );
+        assert!(!failed_cache.has_verified_host_provider(SupportedProvider::Codex));
+        assert!(!failed_cache.has_verified_host_quota_provider(SupportedProvider::Codex));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn trigger_host_quota_probe_is_single_flight_and_respects_guards() {
+        use crate::providers::SupportedProvider;
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let root = temp_dir("host-quota-auto-probe");
+        let data_dir = root.join("data");
+        let home = root.join("home");
+        let bin_dir = root.join("bin");
+        let calls = root.join("codex-calls.log");
+        let started_marker = root.join("codex-started.marker");
+        let gate_file = root.join("codex-release.gate");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let codex_bin = bin_dir.join("codex");
+        write_exec(
+            &codex_bin,
+            &format!(
+                "#!/bin/sh\nset -eu\n[ \"$1\" = app-server ]\necho hit >> '{}'\nprintf '1\\n' > '{}'\ni=0\nwhile [ ! -f '{}' ] && [ \"$i\" -lt 200 ]; do\n  /bin/sleep 0.02\n  i=$((i + 1))\ndone\nwhile IFS= read -r msg; do\n  case \"$msg\" in\n    *'\"method\":\"initialize\"'*) echo '{{\"id\":1,\"result\":{{}}}}' ;;\n    *'\"method\":\"initialized\"'*) ;;\n    *'\"method\":\"account/read\"'*) echo '{{\"id\":42,\"result\":{{\"account\":{{\"type\":\"chatgpt\",\"planType\":\"plus\"}}}}}}' ;;\n    *'\"method\":\"account/rateLimits/read\"'*) echo '{{\"id\":43,\"result\":{{\"ordinaryUsageAllowed\":true,\"rateLimits\":{{\"limitId\":\"codex\",\"primary\":{{\"usedPercent\":24,\"windowDurationMins\":300,\"resetsAt\":4102444800}}}}}}}}'; break ;;\n  esac\ndone\n",
+                calls.display(),
+                started_marker.display(),
+                gate_file.display()
+            ),
+        );
+
+        let fp = super::compute_fingerprint(&codex_bin, None).expect("fp");
+        let cache_file = super::PersistedModelCacheFile {
+            version: 2,
+            providers: std::collections::HashMap::from([(
+                "codex".to_string(),
+                CachedProviderModels {
+                    provider: "codex".to_string(),
+                    fingerprint: fp,
+                    status: "live".to_string(),
+                    error: None,
+                    fetched_at: Some(chrono::Utc::now().to_rfc3339()),
+                    models: vec![json!({ "id": "gpt-5.4", "resolvedId": "gpt-5.4" })],
+                },
+            )]),
+        };
+        fs::write(
+            data_dir.join(CACHE_FILE_NAME),
+            serde_json::to_vec(&cache_file).unwrap(),
+        )
+        .unwrap();
+
+        let migrations_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("af-desk-db")
+            .join("migrations");
+        let db = Arc::new(
+            af_desk_db::DeskDb::open(&data_dir.join("desk.sqlite"), Some(&migrations_dir))
+                .expect("open db"),
+        );
+        let empty_limits = af_desk_db::RateLimitsResponse {
+            windows: Vec::new(),
+            warn_percent: 85,
+            billing: BTreeMap::new(),
+        };
+
+        let disabled_cache = Arc::new(ModelDiscoveryCache::new_with_isolation(
+            Some(&data_dir),
+            Some(home.clone()),
+            Some(bin_dir.display().to_string()),
+            true,
+        ));
+        disabled_cache.trigger_host_quota_probe_if_needed(
+            &db,
+            &data_dir,
+            &empty_limits,
+            &[],
+            &[SupportedProvider::Codex],
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!calls.exists());
+
+        fs::write(
+            data_dir.join("settings.json"),
+            r#"{"providers":{"disabled":["codex"]}}"#,
+        )
+        .unwrap();
+        let active_cache = Arc::new(ModelDiscoveryCache::new_with_isolation(
+            Some(&data_dir),
+            Some(home),
+            Some(bin_dir.display().to_string()),
+            false,
+        ));
+        active_cache.trigger_host_quota_probe_if_needed(
+            &db,
+            &data_dir,
+            &empty_limits,
+            &[],
+            &[SupportedProvider::Codex],
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!calls.exists());
+
+        let _ = fs::remove_file(data_dir.join("settings.json"));
+        let existing_db_account = vec![af_desk_db::read::UsageAccount {
+            id: "acc-codex-1".to_string(),
+            provider: "codex".to_string(),
+            label: "Team".to_string(),
+            auth_mode: "subscription_cli".to_string(),
+            active: true,
+        }];
+        active_cache.trigger_host_quota_probe_if_needed(
+            &db,
+            &data_dir,
+            &empty_limits,
+            &existing_db_account,
+            &[SupportedProvider::Codex],
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!calls.exists());
+
+        active_cache.trigger_host_quota_probe_if_needed(&db, &data_dir, &empty_limits, &[], &[]);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!calls.exists());
+
+        let api_key_db_account = vec![af_desk_db::read::UsageAccount {
+            id: "acc-codex-api".to_string(),
+            provider: "codex".to_string(),
+            label: "Codex API".to_string(),
+            auth_mode: "api_key".to_string(),
+            active: true,
+        }];
+        active_cache.trigger_host_quota_probe_if_needed(
+            &db,
+            &data_dir,
+            &empty_limits,
+            &api_key_db_account,
+            &[SupportedProvider::Codex],
+        );
+        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started_marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < start_deadline,
+                "timed out waiting for first host codex quota probe to start"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        active_cache.quota_probe_backoff.lock().unwrap().clear();
+        active_cache.trigger_host_quota_probe_if_needed(
+            &db,
+            &data_dir,
+            &empty_limits,
+            &[],
+            &[SupportedProvider::Codex],
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            fs::read_to_string(&calls).expect("calls").lines().count(),
+            1
+        );
+        fs::write(&gate_file, "go").expect("release gate");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (limits, _) = db.usage_limits_with_accounts().expect("limits");
+            if limits
+                .windows
+                .iter()
+                .any(|w| w.account_id == "default:codex" && w.window_id == "5h")
+            {
+                let win = limits
+                    .windows
+                    .iter()
+                    .find(|w| w.account_id == "default:codex" && w.window_id == "5h")
+                    .expect("5h window");
+                assert_eq!(win.used_percent, Some(24.0));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background host codex quota probe"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        while active_cache
+            .quota_probe_in_flight
+            .lock()
+            .unwrap()
+            .contains("codex")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        active_cache.trigger_host_quota_probe_if_needed(
+            &db,
+            &data_dir,
+            &empty_limits,
+            &[],
+            &[SupportedProvider::Codex],
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            fs::read_to_string(&calls).expect("calls").lines().count(),
+            1
+        );
+
+        drop(db);
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -12351,9 +12351,11 @@ impl DeskApp {
                     res.is_ok(),
                 );
                 if res.is_ok() {
-                    if let Some(account_id) = recheck_account {
+                    if let Some(account_id) = recheck_account
+                        && self.backend.fetch_setup_status(connection, true)
+                    {
                         self.pending_account_reauth_recheck = Some(account_id);
-                        self.backend.fetch_setup_status(connection, true);
+                        self.setup_state.loading = true;
                     }
                     self.backend.refresh_provider_accounts();
                     if self.center_mode == CenterMode::Reports {
@@ -12524,6 +12526,10 @@ impl DeskApp {
                         );
                         self.setup_state.status = Some(status);
                         self.setup_state.error_message = None;
+                        self.backend.refresh_usage_limits();
+                        if self.center_mode == CenterMode::Reports {
+                            self.backend.load_usage_server_limits();
+                        }
                         if should_enter {
                             self.center_mode = CenterMode::Setup;
                             self.sync_sidebar_selection(cx);

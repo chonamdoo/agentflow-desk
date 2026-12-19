@@ -4062,10 +4062,10 @@ impl BackendController {
         });
     }
 
-    pub fn probe_provider_account(&self, generation: u64, account_id: String) {
+    pub fn probe_provider_account(&self, generation: u64, account_id: String) -> bool {
         let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action)
         else {
-            return;
+            return false;
         };
         let tx = self.ui_tx.clone();
         let _ = tx.try_send(BackendMsg::ProviderAccountProbeStarted(
@@ -4085,6 +4085,7 @@ impl BackendController {
                 ))
                 .await;
         });
+        true
     }
 
     pub fn fetch_account_login_command(&self, generation: u64, account_id: String) {
@@ -4114,10 +4115,10 @@ impl BackendController {
         }
     }
 
-    pub fn fetch_setup_status(&self, generation: u64, refresh: bool) {
+    pub fn fetch_setup_status(&self, generation: u64, refresh: bool) -> bool {
         let Some((request, client)) = self.quota_request(generation, &self.quota_requests.setup)
         else {
-            return;
+            return false;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
@@ -4129,6 +4130,7 @@ impl BackendController {
                 .send(BackendMsg::SetupStatusLoaded(generation, request, res))
                 .await;
         });
+        true
     }
 
     pub fn complete_setup(&self, generation: u64) {
@@ -12395,8 +12397,10 @@ mod tests {
         let b = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
         backend.delete_provider_account(a, "same-id-on-both-servers".into());
         assert_eq!(backend.quota_requests.action.load(Ordering::Acquire), 0);
-        backend.probe_provider_account(a, "default:agy".into());
+        assert!(!backend.probe_provider_account(a, "default:agy".into()));
         assert_eq!(backend.quota_requests.action.load(Ordering::Acquire), 0);
+        assert!(!backend.fetch_setup_status(a, true));
+        assert_eq!(backend.quota_requests.setup.load(Ordering::Acquire), 0);
         assert!(!backend.refresh_all_provider_usage(a, desk_protocol::ProviderRegistry::default()));
         assert!(backend.client_for_view(a).is_none());
         assert!(backend.client_for_view(b).is_some());
@@ -12555,7 +12559,7 @@ mod tests {
             .unwrap();
             let gen_id = install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
 
-            backend.probe_provider_account(gen_id, "default:agy".to_string());
+            assert!(backend.probe_provider_account(gen_id, "default:agy".to_string()));
 
             let first = rx.recv().await.unwrap();
             assert!(matches!(

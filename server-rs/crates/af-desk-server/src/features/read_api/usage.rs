@@ -197,18 +197,44 @@ pub async fn handle(
     if path == "/usage/limits" {
         let data_dir = ctx.data_dir.to_owned();
         let setup = std::sync::Arc::clone(setup);
+        let host_providers: Vec<crate::providers::SupportedProvider> =
+            crate::providers::SupportedProvider::ALL
+                .into_iter()
+                .filter(
+                    |&provider| match setup.cached_host_provider_ready(provider) {
+                        Some(ready) => ready,
+                        None => ctx
+                            .model_discovery
+                            .is_some_and(|cache| cache.has_verified_host_provider(provider)),
+                    },
+                )
+                .collect();
+        let data_dir_db = data_dir.clone();
         let res = run_db(ctx.db, move |db| {
             let (mut limits, accounts) = db.usage_limits_with_accounts()?;
             if let Some(observation) =
-                crate::providers::agy_usage_probe::host_usage_for_limits(&data_dir, &setup)
+                crate::providers::agy_usage_probe::host_usage_for_limits(&data_dir_db, &setup)
             {
                 crate::providers::agy_usage_probe::append_host_usage(&mut limits, db, observation);
             }
-            Ok(super::usage_summary::response(limits, accounts, &data_dir))
+            Ok((limits, accounts))
         })
         .await;
         return Some(match res {
-            Ok(limits) => json_response_opts(StatusCode::OK, &limits, ctx.csp_host, ctx.skip_csp),
+            Ok((limits, accounts)) => {
+                if let Some(cache) = ctx.model_discovery {
+                    cache.trigger_host_quota_probe_if_needed(
+                        ctx.db,
+                        &data_dir,
+                        &limits,
+                        &accounts,
+                        &host_providers,
+                    );
+                }
+                let payload =
+                    super::usage_summary::response(limits, accounts, &data_dir, &host_providers);
+                json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+            }
             Err(err) => db_error_response(err, ctx),
         });
     }

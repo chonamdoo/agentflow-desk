@@ -228,7 +228,12 @@ pub(super) fn compact_meter(
         ))
 }
 
-fn account_view(service: &Service, account: &StatusBarQuotaMeter, palette: &ThemePalette) -> Div {
+fn account_view(
+    service: &Service,
+    account: &StatusBarQuotaMeter,
+    refresh_button: Option<gpui::AnyElement>,
+    palette: &'static ThemePalette,
+) -> Div {
     let badge = if service.active.as_ref() == Some(&account.account_key) {
         Some("사용 중")
     } else if service.default.as_ref() == Some(&account.account_key) {
@@ -241,6 +246,35 @@ fn account_view(service: &Service, account: &StatusBarQuotaMeter, palette: &Them
         .strip_prefix(&format!("{} · ", service.title))
         .unwrap_or(&account.label)
         .to_owned();
+    let header_meta = crate::ui_components::render_wrap_row_tight()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(type_scale::legacy::T13))
+                .child(name),
+        )
+        .when_some(badge, |d, text| {
+            d.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.ring))
+                    .child(text),
+            )
+        })
+        .when_some(account.status_label_ko.clone(), |d, label| {
+            d.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(label),
+            )
+        });
+    let header = match refresh_button {
+        Some(button) => render_wrap_row_between_fit()
+            .child(header_meta)
+            .child(button),
+        None => header_meta,
+    };
     let block = div()
         .flex()
         .flex_col()
@@ -249,31 +283,7 @@ fn account_view(service: &Service, account: &StatusBarQuotaMeter, palette: &Them
         .py(px(space::S2U))
         .border_t_1()
         .border_color(rgba(palette.line))
-        .child(
-            crate::ui_components::render_wrap_row_tight()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(type_scale::legacy::T13))
-                        .child(name),
-                )
-                .when_some(badge, |d, text| {
-                    d.child(
-                        div()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.ring))
-                            .child(text),
-                    )
-                })
-                .when_some(account.status_label_ko.clone(), |d, label| {
-                    d.child(
-                        div()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .child(label),
-                    )
-                }),
-        );
+        .child(header);
     let mut limits = div()
         .flex()
         .flex_wrap()
@@ -775,8 +785,48 @@ impl DeskApp {
                         )),
                 );
             }
+            let manual_only = crate::provider_accounts_view::is_manual_refresh_only_provider(
+                &self.provider_accounts_state.registry,
+                &service.id,
+            );
             for m in &service.accounts {
-                details = details.child(account_view(service, m, palette));
+                let refresh_button = manual_only.then(|| {
+                    let probing = self.provider_accounts_state.probing_account_id.as_deref()
+                        == Some(m.account_key.as_str())
+                        || self.setup_state.loading;
+                    let account_id = m.account_key.clone();
+                    let button_id = gpui::SharedString::from(format!(
+                        "subscription-refresh-{}-{}",
+                        service.id, m.account_key
+                    ));
+                    render_secondary_button(
+                        button_id,
+                        if probing {
+                            "새로고침 중"
+                        } else {
+                            "새로고침"
+                        },
+                        palette,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let busy = this.provider_accounts_state.probing_account_id.as_deref()
+                            == Some(account_id.as_str())
+                            || this.setup_state.loading;
+                        if !busy && this.surface_state.connection.connected {
+                            let connection = this.backend.connection_generation();
+                            if this
+                                .backend
+                                .probe_provider_account(connection, account_id.clone())
+                            {
+                                this.provider_accounts_state.probing_account_id =
+                                    Some(account_id.clone());
+                                cx.notify();
+                            }
+                        }
+                    }))
+                    .into_any_element()
+                });
+                details = details.child(account_view(service, m, refresh_button, palette));
             }
         }
         let nav = |id: &'static str, label: &'static str, handle: &FocusHandle| {
@@ -1028,5 +1078,71 @@ mod tests {
         assert_eq!(visible_services(width, 4), 2);
         assert_eq!(visible_services(width - border::HAIRLINE, 3), 1);
         assert_eq!(visible_services(HIT + space::both_sides(INSET), 2), 0);
+    }
+
+    #[test]
+    fn subscription_rail_groups_all_three_host_entries_and_flags_manual_refresh_only_agy() {
+        let make = |id: &str, name: &str, manual: bool| desk_protocol::ProviderDescriptorDto {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            aliases: Vec::new(),
+            enabled: true,
+            setup_label: name.to_string(),
+            setup_subtitle: String::new(),
+            login_command: None,
+            login_deferred_to_session: manual,
+            manual_refresh_only: manual,
+            model_refresh: desk_protocol::ModelRefreshDto::Background,
+            capabilities: desk_protocol::ProviderCapabilitiesDto::default(),
+            cli_sync_supported: false,
+            cli_sync_path: None,
+            config_root: None,
+        };
+        let mut state = ProviderAccountsViewState {
+            registry: desk_protocol::ProviderRegistry::new(vec![
+                make("claude", "Claude", false),
+                make("codex", "Codex", false),
+                make("agy", "Antigravity", true),
+            ]),
+            ..Default::default()
+        };
+        let limits = serde_json::from_value(serde_json::json!({
+            "windows": [],
+            "summary": {
+                "refreshAfterSeconds": 60,
+                "entries": [
+                    {"provider": "claude", "accountId": "default:claude", "displayName": "Claude", "source": "host", "state": "unknown"},
+                    {"provider": "codex", "accountId": "default:codex", "displayName": "Codex", "source": "host", "state": "available", "remainingPercent": 76, "windowId": "5h"},
+                    {"provider": "agy", "accountId": "default:agy", "displayName": "Antigravity", "source": "host", "state": "unknown"}
+                ]
+            }
+        }))
+        .unwrap();
+        state.apply_limits(Ok(limits), std::time::Instant::now());
+        let mut meters = state.status_bar_meters();
+        let services = groups(&state, &mut meters, None);
+        assert!(meters.is_empty());
+        assert_eq!(services.len(), 3);
+        assert_eq!(services[0].id, "claude");
+        assert_eq!(services[1].id, "codex");
+        assert_eq!(services[2].id, "agy");
+        assert!(
+            !crate::provider_accounts_view::is_manual_refresh_only_provider(
+                &state.registry,
+                &services[0].id
+            )
+        );
+        assert!(
+            !crate::provider_accounts_view::is_manual_refresh_only_provider(
+                &state.registry,
+                &services[1].id
+            )
+        );
+        assert!(
+            crate::provider_accounts_view::is_manual_refresh_only_provider(
+                &state.registry,
+                &services[2].id
+            )
+        );
     }
 }

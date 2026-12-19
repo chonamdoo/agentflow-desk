@@ -104,6 +104,7 @@ pub(super) fn response(
     limits: RateLimitsResponse,
     accounts: Vec<UsageAccount>,
     dir: &Path,
+    host_providers: &[SupportedProvider],
 ) -> Response {
     let disabled = read_disabled_providers(dir);
     let probes = read_probes_map(dir);
@@ -111,6 +112,7 @@ pub(super) fn response(
     let mut entries = Vec::new();
     let mut index = BTreeMap::new();
     let mut reserved = HashSet::new();
+    let mut account_providers = HashSet::new();
     for account in &accounts {
         let provider = account.provider.as_str();
         let id = account.id.as_str();
@@ -135,6 +137,9 @@ pub(super) fn response(
             }
             _ => continue,
         }
+        if let Ok(kind) = SupportedProvider::from_id(provider) {
+            account_providers.insert(kind);
+        }
         entries.push(row);
     }
     for w in &limits.windows {
@@ -155,11 +160,93 @@ pub(super) fn response(
             apply(&mut entries[i], w, now);
         }
     }
+    for &provider in host_providers {
+        let provider_id = provider.id();
+        if is_provider_disabled(provider_id, &disabled) || account_providers.contains(&provider) {
+            continue;
+        }
+        let default_id = format!("default:{provider_id}");
+        let host_id = format!("host:{provider_id}");
+        if reserved.contains(default_id.as_str())
+            || reserved.contains(host_id.as_str())
+            || index.contains_key(&(provider_id, default_id.as_str()))
+            || index.contains_key(&(provider_id, host_id.as_str()))
+        {
+            continue;
+        }
+        entries.push(entry(provider_id, &default_id, None, "host"));
+    }
     Response {
         limits,
         summary: Summary {
             refresh_after_seconds: 60,
             entries,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_api_key_db_account_does_not_suppress_host_cli_synthesis() {
+        let dir =
+            std::env::temp_dir().join(format!("af-usage-summary-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let limits = RateLimitsResponse {
+            windows: Vec::new(),
+            warn_percent: 85,
+            billing: BTreeMap::new(),
+        };
+        let accounts = vec![
+            UsageAccount {
+                id: "acc-claude-api".to_string(),
+                provider: "claude".to_string(),
+                label: "Claude API".to_string(),
+                auth_mode: "api_key".to_string(),
+                active: true,
+            },
+            UsageAccount {
+                id: "acc-codex-api".to_string(),
+                provider: "codex".to_string(),
+                label: "Codex API".to_string(),
+                auth_mode: "api_key".to_string(),
+                active: true,
+            },
+            UsageAccount {
+                id: "acc-agy-sub".to_string(),
+                provider: "agy".to_string(),
+                label: "Team AGY".to_string(),
+                auth_mode: "subscription_cli".to_string(),
+                active: true,
+            },
+        ];
+        let res = response(
+            limits,
+            accounts,
+            &dir,
+            &[
+                SupportedProvider::Claude,
+                SupportedProvider::Codex,
+                SupportedProvider::Agy,
+            ],
+        );
+        let ids: Vec<(&str, &str)> = res
+            .summary
+            .entries
+            .iter()
+            .map(|e| (e.account_id.as_str(), e.source))
+            .collect();
+        assert!(ids.contains(&("default:claude", "host")), "{ids:?}");
+        assert!(ids.contains(&("default:codex", "host")), "{ids:?}");
+        assert!(ids.contains(&("acc-agy-sub", "account")), "{ids:?}");
+        assert!(!ids.iter().any(|(id, _)| *id == "default:agy"), "{ids:?}");
+        assert!(
+            !ids.iter().any(|(id, _)| *id == "acc-claude-api"),
+            "{ids:?}"
+        );
+        assert!(!ids.iter().any(|(id, _)| *id == "acc-codex-api"), "{ids:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
