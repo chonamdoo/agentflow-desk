@@ -120,9 +120,6 @@ pub(super) fn response(
         if !account.active || is_provider_disabled(provider, &disabled) {
             continue;
         }
-        if let Ok(kind) = SupportedProvider::from_id(provider) {
-            account_providers.insert(kind);
-        }
         let label = (!account.label.is_empty()).then(|| account.label.clone());
         let mut row = entry(provider, id, label, "account");
         match account.auth_mode.as_str() {
@@ -139,6 +136,9 @@ pub(super) fn response(
                 }
             }
             _ => continue,
+        }
+        if let Ok(kind) = SupportedProvider::from_id(provider) {
+            account_providers.insert(kind);
         }
         entries.push(row);
     }
@@ -182,5 +182,71 @@ pub(super) fn response(
             refresh_after_seconds: 60,
             entries,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_api_key_db_account_does_not_suppress_host_cli_synthesis() {
+        let dir =
+            std::env::temp_dir().join(format!("af-usage-summary-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let limits = RateLimitsResponse {
+            windows: Vec::new(),
+            warn_percent: 85,
+            billing: BTreeMap::new(),
+        };
+        let accounts = vec![
+            UsageAccount {
+                id: "acc-claude-api".to_string(),
+                provider: "claude".to_string(),
+                label: "Claude API".to_string(),
+                auth_mode: "api_key".to_string(),
+                active: true,
+            },
+            UsageAccount {
+                id: "acc-codex-api".to_string(),
+                provider: "codex".to_string(),
+                label: "Codex API".to_string(),
+                auth_mode: "api_key".to_string(),
+                active: true,
+            },
+            UsageAccount {
+                id: "acc-agy-sub".to_string(),
+                provider: "agy".to_string(),
+                label: "Team AGY".to_string(),
+                auth_mode: "subscription_cli".to_string(),
+                active: true,
+            },
+        ];
+        let res = response(
+            limits,
+            accounts,
+            &dir,
+            &[
+                SupportedProvider::Claude,
+                SupportedProvider::Codex,
+                SupportedProvider::Agy,
+            ],
+        );
+        let ids: Vec<(&str, &str)> = res
+            .summary
+            .entries
+            .iter()
+            .map(|e| (e.account_id.as_str(), e.source))
+            .collect();
+        assert!(ids.contains(&("default:claude", "host")), "{ids:?}");
+        assert!(ids.contains(&("default:codex", "host")), "{ids:?}");
+        assert!(ids.contains(&("acc-agy-sub", "account")), "{ids:?}");
+        assert!(!ids.iter().any(|(id, _)| *id == "default:agy"), "{ids:?}");
+        assert!(
+            !ids.iter().any(|(id, _)| *id == "acc-claude-api"),
+            "{ids:?}"
+        );
+        assert!(!ids.iter().any(|(id, _)| *id == "acc-codex-api"), "{ids:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

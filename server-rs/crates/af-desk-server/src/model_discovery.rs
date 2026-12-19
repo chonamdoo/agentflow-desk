@@ -709,7 +709,9 @@ impl ModelDiscoveryCache {
             let account_id = format!("default:{provider_id}");
             if accounts.iter().any(|a| {
                 a.id == account_id
-                    || (a.active && SupportedProvider::from_id(&a.provider).ok() == Some(provider))
+                    || (a.active
+                        && matches!(a.auth_mode.as_str(), "subscription_cli" | "local_none")
+                        && SupportedProvider::from_id(&a.provider).ok() == Some(provider))
             }) {
                 continue;
             }
@@ -2251,11 +2253,18 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(!calls.exists());
 
+        let api_key_db_account = vec![af_desk_db::read::UsageAccount {
+            id: "acc-codex-api".to_string(),
+            provider: "codex".to_string(),
+            label: "Codex API".to_string(),
+            auth_mode: "api_key".to_string(),
+            active: true,
+        }];
         active_cache.trigger_host_quota_probe_if_needed(
             &db,
             &data_dir,
             &empty_limits,
-            &[],
+            &api_key_db_account,
             &[SupportedProvider::Codex],
         );
         let start_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
