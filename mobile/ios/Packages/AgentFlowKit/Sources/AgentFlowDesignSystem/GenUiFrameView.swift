@@ -19,6 +19,7 @@ public struct GenUiFrameView: View {
     private let isSubmitted: Bool
     private let isSending: Bool
     private let isHeld: Bool
+    private let submittedValues: [String: String]?
     private let onSubmitForReview: ([String: String]) -> Void
     private let onSelectChoice: ((String) -> Void)?
     private let checklistCheckedOverrides: [String: Bool]?
@@ -38,6 +39,7 @@ public struct GenUiFrameView: View {
         isSubmitted: Bool = false,
         isSending: Bool = false,
         isHeld: Bool = false,
+        submittedValues: [String: String]? = nil,
         checklistCheckedOverrides: [String: Bool]? = nil,
         checklistBusy: Bool = false,
         checklistSupported: Bool = false,
@@ -60,6 +62,7 @@ public struct GenUiFrameView: View {
         self.isSubmitted = isSubmitted
         self.isSending = isSending
         self.isHeld = isHeld
+        self.submittedValues = isSubmitted ? submittedValues : nil
         self.onSubmitForReview = onSubmitForReview
         self._fieldValues = State(initialValue: Dictionary(uniqueKeysWithValues: block.fields.map { ($0.id, $0.value) }))
         self._selectedOptionIds = State(initialValue: Set(block.options.filter(\.selected).map(\.id)))
@@ -265,7 +268,10 @@ public struct GenUiFrameView: View {
                     TextField(
                         field.label,
                         text: Binding(
-                            get: { fieldValues[field.id] ?? field.value },
+                            get: {
+                                submittedValues?.first { $0.key.utf8.elementsEqual(field.id.utf8) }?.value
+                                    ?? fieldValues[field.id] ?? field.value
+                            },
                             set: { fieldValues[field.id] = $0 }
                         ),
                         prompt: Text(field.placeholder).foregroundStyle(palette.fg4)

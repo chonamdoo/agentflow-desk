@@ -1031,7 +1031,8 @@ public struct BotLiveRunView: View {
                             )
                         },
                         onOpenSettings: onOpenSettings,
-                        onUnauthorized: onUnauthorized
+                        onUnauthorized: onUnauthorized,
+                        onRefreshCards: { viewModel.requestCardRefresh() }
                     )
                 }
 
@@ -1149,6 +1150,7 @@ public struct BotLiveRunView: View {
                             isSubmitted: isChecklist ? false : (approvalId != nil || block.isSubmitted),
                             isSending: !isChecklist && isSending,
                             isHeld: isHeld,
+                            submittedValues: block.isSubmitted ? activity.content["submittedValues"]?.objectValue?.compactMapValues(\.stringValue) : nil,
                             checklistCheckedOverrides: isChecklist ? checklistSnapshot?.checkedByItemId : nil,
                             checklistBusy: isChecklist && checklistBusyKeys.contains(checklistKey),
                             checklistSupported: isChecklist ? botsResultChecklistsSupported : false,
@@ -1347,7 +1349,7 @@ public struct BotLiveRunView: View {
         }
         .refreshable {
             onRefreshMessages?()
-            await viewModel.refreshSavedCards()
+            viewModel.requestCardRefresh()
             if dashboardMemoryClient != nil {
                 await loadDashboardAndMemory()
             }
@@ -1638,9 +1640,9 @@ public struct BotLiveRunView: View {
         .onChange(of: state.activities.map(\.id)) { _, _ in
             hydrateVisibleResultChecklists(in: state.activities)
         }
-        .onChange(of: activeConversationId) { _, nextConversationId in
-            viewModel.updateActiveConversationId(nextConversationId)
-            viewModel.reconcileStream(with: chatMessages, conversationId: nextConversationId)
+        .onChange(of: activeConversationId.map { Array($0.utf8) }) { _, _ in
+            viewModel.updateActiveConversationId(activeConversationId)
+            viewModel.reconcileStream(with: chatMessages, conversationId: activeConversationId)
             hydrateVisibleResultChecklists(in: state.activities)
         }
         .onChange(of: chatMessages) { _, nextMessages in

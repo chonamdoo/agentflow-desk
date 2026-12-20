@@ -211,7 +211,8 @@ public final class BotLiveStreamViewModel {
     private var cardSource: CardSource?
     private var recoveryTask: Task<Void, Never>?
     private var savedCards: [AgUiActivityItem] = []
-    private var savedConversation: String?
+    private var savedConversation: [UInt8]?
+    private var cardRefresh = 0
     private var savedCardsUnavailable = true
     @ObservationIgnored private var cardRead = 0
 
@@ -219,12 +220,25 @@ public final class BotLiveStreamViewModel {
         let thread: GenUiThread
         let conversation: String?
         let revision: Int
+        let refresh: Int
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.thread.hostId.utf8.elementsEqual(rhs.thread.hostId.utf8)
+                && lhs.thread.botId.utf8.elementsEqual(rhs.thread.botId.utf8)
+                && lhs.conversation.map { Array($0.utf8) } == rhs.conversation.map { Array($0.utf8) }
+                && lhs.revision == rhs.revision && lhs.refresh == rhs.refresh
+        }
+    }
+
+    func requestCardRefresh() {
+        cardRefresh += 1
     }
 
     var cardQuery: CardQuery? {
         guard sessionState.connectionStatus == .connected, let cardSource else { return nil }
         return CardQuery(
-            thread: cardSource.thread, conversation: sessionState.activeConversationId, revision: sessionState.botChatRevision
+            thread: cardSource.thread, conversation: sessionState.activeConversationId, revision: sessionState.botChatRevision,
+            refresh: cardRefresh
         )
     }
 
@@ -236,10 +250,10 @@ public final class BotLiveStreamViewModel {
             let list = try await cardClient.fetchGenUiCards(host: source.host, botId: source.thread.botId)
             guard !Task.isCancelled, cardRead == request, query == cardQuery, cardSource?.matches(source) == true else { return }
             savedCards = list.activities(for: query.thread.botId, conversationId: query.conversation)
-            savedConversation = query.conversation
+            savedConversation = query.conversation.map { Array($0.utf8) }
             savedCardsUnavailable = false
         } catch {
-            guard !Task.isCancelled, cardRead == request, query == cardQuery else { return }
+            guard !Task.isCancelled, cardRead == request, query == cardQuery, cardSource?.matches(source) == true else { return }
             savedCardsUnavailable = true
             switch error {
             case DomainError.networkFailure, DomainError.transportFailure: break
@@ -250,8 +264,10 @@ public final class BotLiveStreamViewModel {
 
     func visibleActivities(hostId: String?, botId: String, conversationId: String?) -> [AgUiActivityItem] {
         let current = sessionState.activities
-        guard let source = cardSource, source.thread.hostId == hostId, source.thread.botId == botId,
-              savedConversation == conversationId, sessionState.activeConversationId == conversationId else { return current }
+        let conversation = conversationId.map { Array($0.utf8) }
+        guard let source = cardSource, let hostId, source.thread.hostId.utf8.elementsEqual(hostId.utf8),
+              source.thread.botId.utf8.elementsEqual(botId.utf8), savedConversation == conversation,
+              sessionState.activeConversationId.map({ Array($0.utf8) }) == conversation else { return current }
         let known = Set(current.map(\.exactId))
         return current + savedCards.filter { !known.contains($0.exactId) }
     }
@@ -263,7 +279,9 @@ public final class BotLiveStreamViewModel {
         func matches(_ other: CardSource) -> Bool {
             let isSameEnvironment = host.environmentId == nil || other.host.environmentId == nil
                 || host.environmentId == other.host.environmentId
-            return thread == other.thread && host.baseURL == other.host.baseURL && isSameEnvironment
+            return thread.hostId.utf8.elementsEqual(other.thread.hostId.utf8)
+                && thread.botId.utf8.elementsEqual(other.thread.botId.utf8)
+                && host.baseURL == other.host.baseURL && isSameEnvironment
         }
     }
 
@@ -340,10 +358,14 @@ public final class BotLiveStreamViewModel {
     }
 
     public func isSubmissionHeld(_ activity: AgUiActivityItem, onHost hostId: String? = nil) -> Bool {
-        guard let cardSource, hostId == nil || hostId == cardSource.thread.hostId else { return true }
-        if !sessionState.activities.contains(where: { $0.exactId == activity.exactId }) {
-            guard !savedCardsUnavailable, cardQuery != nil, savedConversation == sessionState.activeConversationId,
-                  savedCards.contains(activity) else { return true }
+        guard let cardSource, hostId.map({ $0.utf8.elementsEqual(cardSource.thread.hostId.utf8) }) ?? true else { return true }
+        if let live = sessionState.activities.first(where: { $0.exactId == activity.exactId }) {
+            guard live == activity else { return true }
+        } else {
+            guard !savedCardsUnavailable, cardQuery != nil,
+                  savedConversation == sessionState.activeConversationId.map({ Array($0.utf8) }),
+                  savedConversation == activity.content["conversationId"]?.stringValue.map({ Array($0.utf8) }),
+                  savedCards.contains(where: { $0.exactId == activity.exactId && $0 == activity }) else { return true }
         }
         return cardAuthority.isHeld(activity, in: cardSource.thread)
     }
@@ -401,6 +423,9 @@ public final class BotLiveStreamViewModel {
 
     public func disconnect() {
         cardRead += 1
+        cardRefresh += 1
+        sessionState.connectionStatus = .disconnected
+        savedConversation = nil
         savedCards = []
         savedCardsUnavailable = true
         streamTask?.cancel()
