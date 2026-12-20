@@ -83,6 +83,12 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
       body: "{}",
     });
     expect(setupRes.ok, await setupRes.text()).toBe(true);
+    const language = await fetch(`${server.url}/api/settings`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({ appearance: { language: "ko" } }),
+    });
+    expect(language.ok, await language.text()).toBe(true);
   });
 
   test.afterAll(async () => {
@@ -526,6 +532,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     }
 
     const writesBeforeRevokedUi = readExternalAfStubWriteCalls(server).length;
+    await expect(page.locator("html")).toHaveAttribute("lang", "ko");
     await page.context().clearCookies();
     const [revokedUiResumeRes] = await Promise.all([
       page.waitForResponse((res) => res.url().endsWith("/api/af/resume")),
@@ -533,7 +540,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     ]);
     expect(revokedUiResumeRes.status()).toBe(401);
     await expect(
-      page.getByRole("heading", { name: "Open AgentFlow from the terminal link" }),
+      page.getByRole("heading", { name: "호스트 접속 링크로 다시 연결하세요", exact: true }),
     ).toBeVisible();
     expect(readExternalAfStubWriteCalls(server)).toHaveLength(writesBeforeRevokedUi);
 

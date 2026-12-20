@@ -226,16 +226,14 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     ]);
     expect(doctorRes.status()).toBe(200);
     await expect(orphanCard.getByTestId("af-scope-containment")).toHaveText("landlock");
-    await expect
-      .poll(readAfCalls)
-      .toContainEqual(
-        expect.objectContaining({
-          argv: ["doctor", "--project", "proj-c13"],
-          code: 0,
-          human: false,
-          exe: server.afBin,
-        }),
-      );
+    await expect.poll(readAfCalls).toContainEqual(
+      expect.objectContaining({
+        argv: ["doctor", "--project", "proj-c13"],
+        code: 0,
+        human: false,
+        exe: server.afBin,
+      }),
+    );
     await expect(orphanCard.getByTestId("af-action-claim")).toHaveCount(0);
 
     const selectOrphanRunBtn = orphanCard.getByTestId("af-card-select-run-orphan-term");
@@ -712,18 +710,24 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(decisionEntry).not.toBeInViewport();
     await expect(decisionEntry.getByText("실행 방식을 선택하세요")).toBeVisible();
     const snapshotGate = Promise.withResolvers<void>();
+    const snapshotRequested = page.waitForRequest("**/api/snapshot");
+    const waiting = page.getByTestId("initial-connection");
     await page.route("**/api/snapshot", async (route) => {
       await snapshotGate.promise;
       await route.continue();
     });
     try {
       await page.goto(new URL(`/inbox?item=${encodeURIComponent(decisionId)}`, page.url()).href);
-      await expect(
-        page.getByRole("status", { name: /^(확인 항목 불러오는 중|Loading confirmations)$/ }),
-      ).toBeVisible();
+      await snapshotRequested;
+      await expect(waiting.getByRole("status")).toHaveText(
+        /^(서버에 연결하고 있습니다|Connecting to the server)$/,
+      );
+      await expect(decisionEntry).toHaveCount(0);
+      await expect(approveBtn).toHaveCount(0);
     } finally {
       snapshotGate.resolve();
     }
+    await expect(waiting).toHaveCount(0);
     await expect(page.locator('[data-focused="true"]')).toContainText("실행 방식을 선택하세요");
     await expect(decisionEntry).toBeInViewport();
 
@@ -770,5 +774,37 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       readAfCalls().filter((call) => call.kind === "write" && call.argv[0] === "decision"),
     ).toHaveLength(1);
     await expect(decisionEntry).toHaveCount(0);
+  });
+
+  test("INBOX shows its loading state while the conflicts list is pending", async ({ page }) => {
+    seedE2eSnapshot({ schema: "af-board/1", state_root: server.afStateDir, projects: [] });
+    await page.goto(server.launchUrl);
+    const setup = await page.request.post(`${server.url}/api/setup/complete`, { data: {} });
+    expect(setup.ok()).toBe(true);
+    const conflictsGate = Promise.withResolvers<void>();
+    const request = page.waitForRequest("**/api/conflicts");
+    const response = page.waitForResponse("**/api/conflicts");
+    await page.route(
+      "**/api/conflicts",
+      async (route) => {
+        await conflictsGate.promise;
+        await route.continue();
+      },
+      { times: 1 },
+    );
+    const loading = page.getByRole("status", {
+      name: /^(확인 항목 불러오는 중|Loading confirmations)$/,
+    });
+    try {
+      await page.goto(new URL("/inbox", server.launchUrl).href);
+      await request;
+      await expect(page.getByTestId("initial-connection")).toHaveCount(0);
+      await expect(loading).toBeVisible();
+      await expect(loading).toHaveAttribute("aria-busy", "true");
+    } finally {
+      conflictsGate.resolve();
+    }
+    expect((await response).status()).toBe(200);
+    await expect(loading).toHaveCount(0);
   });
 });
