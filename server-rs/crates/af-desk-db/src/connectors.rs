@@ -1028,6 +1028,13 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if crate::write_bots::is_estop_on_conn(tx)? {
+                    return Err(DbError::Conflict {
+                        code: "estop_active",
+                        message: "Global E-Stop is active; outbound send execution is blocked"
+                            .to_string(),
+                    });
+                }
                 let row = tx
                     .query_row(
                         "SELECT o.connector_id, o.payload_sha256, o.status, \
@@ -1098,6 +1105,48 @@ impl DeskDb {
                         message: "Outbound payload digest does not match approved preview"
                             .to_string(),
                     });
+                }
+                let connector_exists = get_connector_on_conn(tx, &rec.connector_id)?.is_some();
+                if !connector_exists {
+                    return Err(DbError::NotFound {
+                        code: "connector_not_found",
+                        message: "Connector has been removed".to_string(),
+                    });
+                }
+                let bot_active: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM bots WHERE bot_id = ?1 AND state = 'active')",
+                        [&rec.bot_id],
+                        |r| r.get(0),
+                    )?;
+                if !bot_active {
+                    return Err(DbError::Conflict {
+                        code: "bot_not_active",
+                        message: "Bot is not active".to_string(),
+                    });
+                }
+                let binding_mode: Option<String> = tx
+                    .query_row(
+                        "SELECT mode FROM bot_channel_bindings WHERE bot_id = ?1 AND connector_id = ?2",
+                        params![rec.bot_id, rec.connector_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match binding_mode.as_deref() {
+                    Some("send_with_approval" | "owner_chat") => {}
+                    Some(_) => {
+                        return Err(DbError::Forbidden {
+                            code: "binding_send_forbidden",
+                            message: "Bot channel binding no longer allows outbound sends"
+                                .to_string(),
+                        });
+                    }
+                    None => {
+                        return Err(DbError::Forbidden {
+                            code: "binding_not_found",
+                            message: "Bot is no longer bound to this connector".to_string(),
+                        });
+                    }
                 }
 
                 let updated_bot = tx.execute(

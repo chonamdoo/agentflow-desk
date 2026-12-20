@@ -4,6 +4,7 @@ use crate::write::new_uuid;
 use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 use crate::{DbError, DeskDb};
 
+pub mod actions;
 pub mod chat;
 pub mod device;
 mod management;
@@ -129,6 +130,8 @@ fn install_schema(conn: &Connection) -> Result<(), DbError> {
         END;"
     )?;
     device::install_schema(conn)?;
+    conn.execute_batch(actions::SCHEMA_SQL)?;
+    actions::ensure_schema_columns(conn)?;
     Ok(())
 }
 
@@ -359,6 +362,7 @@ impl DeskDb {
     }
 
     pub fn revoke_personal_connection(&self, owner: &str, id: &str) -> Result<bool, DbError> {
+        let now = crate::write::now_millis();
         self.with_write_tx(|tx| {
             let binding = owner_binding(tx, owner)?;
             tx.execute(
@@ -369,6 +373,7 @@ impl DeskDb {
                    AND c.status = 'active' AND e.kind = 'imap_smtp'",
                 params![id, owner, binding],
             )?;
+            actions::revoke_pending_personal_actions_for_connection_on_tx(tx, id, owner, now)?;
             tx.execute("UPDATE personal_connections SET status='pending',version=version+1,
                 connector=NULL, account=NULL WHERE id=?1 AND owner=?2 AND binding=?3 AND status='active'",
                 params![id,owner,binding])?;

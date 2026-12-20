@@ -2388,6 +2388,9 @@ impl DeskDb {
                         "UPDATE outbound_send_approvals SET status = 'rejected' WHERE status = 'pending'",
                         [],
                     )?;
+                    crate::personal_connections::actions::revoke_pending_personal_actions_on_estop_on_tx(
+                        tx, now,
+                    )?;
                     let expired_rows =
                         crate::session_tool_approvals::expire_pending_session_tool_approvals_on_conn(
                             tx,
@@ -3940,6 +3943,14 @@ impl DeskDb {
                         ),
                     });
                 }
+                if aid.starts_with("pa_appr_") {
+                    return Err(DbError::Forbidden {
+                        code: "personal_action_approval_required",
+                        message:
+                            "Personal action approvals must be decided via /api/personal-connections/actions"
+                                .to_string(),
+                    });
+                }
                 let changed = tx.execute(
                     "UPDATE bot_approvals \
                      SET status = 'approved', approved_at = ?1, approved_by = ?2 \
@@ -4024,6 +4035,14 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                if aid.starts_with("pa_appr_") {
+                    return Err(DbError::Forbidden {
+                        code: "personal_action_approval_required",
+                        message:
+                            "Personal action approvals must be decided via /api/personal-connections/actions"
+                                .to_string(),
+                    });
+                }
                 struct ApprovalRow {
                     bot_id: String,
                     run_id: String,

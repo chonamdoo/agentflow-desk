@@ -95,6 +95,7 @@ const EXPECTED_IDS: &[&str] = &[
     "personal_assist.connector_read",
     "personal_assist.web_read",
     "personal_assist.device_query",
+    "personal_assist.action",
     "personal_assist.reply_style",
     "providers.multi_account_login",
 ];

@@ -797,7 +797,7 @@ pub(crate) fn slack_bot_token(
     Some(Zeroizing::new(token.to_string()))
 }
 
-fn secret_str<'a>(secrets: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+pub(crate) fn secret_str<'a>(secrets: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     secrets
         .get(key)
         .and_then(Value::as_str)
@@ -805,7 +805,7 @@ fn secret_str<'a>(secrets: &'a Map<String, Value>, key: &str) -> Option<&'a str>
         .filter(|s| !s.is_empty())
 }
 
-fn nonsecret_base_url(rec: &ConnectorRuntimeRecord) -> Option<String> {
+pub(crate) fn nonsecret_base_url(rec: &ConnectorRuntimeRecord) -> Option<String> {
     rec.config_nonsecret
         .as_object()
         .and_then(|o| {
@@ -1266,7 +1266,7 @@ pub(super) fn random_hex(bytes_len: usize) -> Result<String, &'static str> {
     Ok(out)
 }
 
-fn base64url_no_pad(input: &[u8]) -> String {
+pub(crate) fn base64url_no_pad(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
     let mut i = 0;
@@ -2385,6 +2385,13 @@ pub async fn handle_connector_send_request(
     connector_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
+    if ctx.actor == "mobile:readonly" {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Read-only mobile session cannot request outbound sends",
+        );
+    }
     if let Err(resp) = require_connector_gate_open(ctx).await {
         return resp;
     }
@@ -2625,7 +2632,7 @@ fn build_outbound_send_spec(
     })
 }
 
-fn extract_external_message_id(body: &Value) -> Option<String> {
+pub(crate) fn extract_external_message_id(body: &Value) -> Option<String> {
     body.get("id")
         .or_else(|| body.get("ts"))
         .or_else(|| body.get("result").and_then(|r| r.get("message_id")))
@@ -2646,6 +2653,13 @@ pub async fn handle_connector_send_execute(
     connector_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
+    if ctx.actor == "mobile:readonly" {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Read-only mobile session cannot execute outbound sends",
+        );
+    }
     if let Err(resp) = require_connector_gate_open(ctx).await {
         return resp;
     }
@@ -2775,6 +2789,16 @@ pub async fn handle_connector_send_execute(
         Ok(sha) => sha,
         Err(err) => return db_error_response(err, &b1),
     };
+
+    if let Err(resp) = require_connector_gate_open(ctx).await {
+        let aid_void = approval_id.clone();
+        let cid_void = rec.id.clone();
+        let _ = run_db(ctx.db, move |db| {
+            db.void_failed_outbound_send(&aid_void, &cid_void, "gate_closed_before_dispatch")
+        })
+        .await;
+        return resp;
+    }
 
     let resp = match safe_connector_http_request(
         spec.method,

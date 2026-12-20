@@ -4,6 +4,12 @@ use crate::personal_connections::{ReadContext, ReadPermit, ReadPrincipal, read_p
 #[derive(Clone)]
 pub struct WorkflowServer(pub(crate) String);
 
+impl WorkflowServer {
+    pub fn boot_id(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Attempt {
     pub(crate) workflow: String,
@@ -88,6 +94,7 @@ impl DeskDb {
                     WHERE status='RUNNING' AND workflow_run_id IN (SELECT run_id FROM personal_workflow_attempts)",
                 [now_millis()],
             )?;
+            crate::personal_connections::actions::recover_personal_actions_on_boot_on_tx(tx, &boot)?;
             Ok(WorkflowServer(boot))
         })
     }

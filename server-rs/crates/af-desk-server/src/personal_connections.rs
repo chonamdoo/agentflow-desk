@@ -19,6 +19,7 @@ use crate::{
     routes_wave0::json_response_opts,
 };
 
+pub(crate) mod actions;
 pub(crate) mod calendar;
 pub(crate) mod chat;
 pub(crate) mod device;
@@ -56,6 +57,7 @@ pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
             || !((*method == Method::POST && matches!(path, READ | slack::LINK | WEB_READ))
                 || (*method == Method::PUT && matches!(path, WORKFLOW_PERMISSION | chat::GRANT))
                 || device::matches(method, path)
+                || actions::matches_known_path(method, path)
                 || crate::routes_batch3::personal_management::matches(method, path)
                 || revoke_id(method, path).is_some()))
 }

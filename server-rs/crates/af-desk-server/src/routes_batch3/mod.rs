@@ -89,6 +89,7 @@ pub struct Batch3State {
         Option<af_desk_db::bot_workflows::personal::WorkflowServer>,
     pub(crate) personal_oauth: personal_oauth::State,
     pub(crate) personal_reads: crate::personal_connections::ReadService,
+    pub(crate) personal_action_leases: Arc<Mutex<std::collections::HashSet<String>>>,
     pub studios: Mutex<BTreeMap<String, Value>>,
     pub recipes: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,
@@ -1312,6 +1313,17 @@ pub async fn try_handle_batch3_with_headers(
     }
     if *method == Method::POST && decoded_path == crate::personal_connections::slack::LINK {
         return Some(crate::personal_connections::slack::link_connector(ctx).await);
+    }
+    if *method == Method::PUT
+        && decoded_path == crate::personal_connections::actions::ACTION_PERMISSION
+    {
+        return Some(crate::personal_connections::actions::handle_action_permission(ctx).await);
+    }
+    if crate::personal_connections::actions::parse_action_route(method, decoded_path).is_some() {
+        return Some(
+            crate::personal_connections::actions::handle_actions_route(method, decoded_path, ctx)
+                .await,
+        );
     }
     if *method == Method::PUT && decoded_path == crate::personal_connections::chat::GRANT {
         return Some(crate::personal_connections::chat::permission(ctx).await);
