@@ -98,6 +98,7 @@ define_capability_ids!(
     ProvidersGoogleGenerateContent => "providers.google_generate_content",
     BotsMemoryRestoreReview => "bots.memory_restore_review",
     PersonalAssistReplyStyle => "personal_assist.reply_style",
+    ProvidersMultiAccountLogin => "providers.multi_account_login",
 );
 
 impl CapabilityId {
