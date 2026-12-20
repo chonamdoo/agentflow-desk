@@ -198,7 +198,16 @@
 
 | 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
 |---|---|---|---|
-| Web | `testid:sidebar-update-notice`, `testid:sidebar-rail-update-notice`, `testid:web-update-check-btn`, `testid:web-update-guide-btn`, `testid:web-update-later-btn`, `testid:web-update-notes-details`, `testid:web-update-notice-toggle`, `testid:web-refresh-guide-close`, `testid:web-refresh-guide-confirm` | 격리 로컬 서버, `/settings/updates` 진입 | 사이드바 `testid:sidebar-update-notice`(접힌 레일에서는 `testid:sidebar-rail-update-notice`) 클릭 → `testid:web-update-notes-details`로 릴리스 노트 확인 → `testid:web-update-guide-btn`으로 새로고침 안내 열고 작성 중인 초안·첨부 경고 확인 후 `testid:web-refresh-guide-confirm` 또는 `testid:web-refresh-guide-close`로 닫기(자동 새로고침·초안 손실 0건) → `testid:web-update-later-btn` 숨기기/취소, `testid:web-update-check-btn` 수동 확인·재시도, `testid:web-update-notice-toggle` 알림 켜기/끄기 동작 |
+| Web | `testid:sidebar-update-notice`, `testid:sidebar-rail-update-notice`, `testid:web-update-check-btn`, `testid:web-update-guide-btn`, `testid:web-update-later-btn`, `testid:web-update-notes-details`, `testid:web-update-notice-toggle`, `testid:web-refresh-guide-close`, `testid:web-refresh-guide-confirm`, `testid:updates-to-cli-updates-link` | 격리 로컬 서버, `/settings/updates` 진입 | 사이드바 `testid:sidebar-update-notice`(접힌 레일에서는 `testid:sidebar-rail-update-notice`) 클릭 → `testid:web-update-notes-details`로 릴리스 노트 확인 → `testid:web-update-guide-btn`으로 새로고침 안내 열고 작성 중인 초안·첨부 경고 확인 후 `testid:web-refresh-guide-confirm` 또는 `testid:web-refresh-guide-close`로 닫기(자동 새로고침·초안 손실 0건) → `testid:web-update-later-btn` 숨기기/취소, `testid:web-update-check-btn` 수동 확인·재시도, `testid:web-update-notice-toggle` 알림 켜기/끄기, `testid:updates-to-cli-updates-link`로 CLI 업데이트 탭 이동 |
+
+### 6.3 다중 계정 관리·CLI 업데이트·호스트 재연결 확인 (Multi-Account / CLI Updates / Reconnect)
+
+설정 공급자 화면(`/settings/providers`)에서 다중 계정과 CLI 업데이트 탭을 전환하고, 프로젝트별 기본 계정·별칭·개별 로그아웃·연결 해제·모바일 계정 전환 허용을 관리하며, 비인가 화면에서 호스트 재연결을 재확인하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web (공급자 계정·CLI 탭) | `testid:provider-tab-accounts`, `testid:provider-tab-cli-updates`, `testid:accounts-project-select`, `testid:change-project-default-account-btn`, `testid:connection-troubleshoot-btn`, `testid:mobile-account-switch-toggle`, `testid:detail-set-project-default-btn`, `testid:detail-rename-alias-btn`, `testid:rename-alias-save-btn`, `testid:detail-individual-logout-btn`, `testid:detail-disconnect-account-btn`, `testid:confirm-impact-action-btn` | `/settings/providers` 로컬 소유자 세션 (`provider-accounts.tsx`) | `testid:provider-tab-accounts`와 `testid:provider-tab-cli-updates`로 계정·CLI 업데이트 탭을 전환한다. 프로젝트 선택(`testid:accounts-project-select`) 후 `testid:change-project-default-account-btn` 또는 계정 상세의 `testid:detail-set-project-default-btn`으로 기본 계정을 지정하고, `testid:connection-troubleshoot-btn`과 `testid:mobile-account-switch-toggle`로 연결 점검 및 모바일 전환 허용을 조작한다. 상세 패널에서 `testid:detail-rename-alias-btn`→`testid:rename-alias-save-btn`으로 별칭을 저장하고, `testid:detail-individual-logout-btn`·`testid:detail-disconnect-account-btn` 클릭 시 영향 확인창의 `testid:confirm-impact-action-btn`으로 실행을 확정한다. |
+| Web (호스트 재연결 확인) | `testid:host-reconnect-recheck-btn` | 인증 만료·호스트 미연결 화면 (`unauthorized.tsx`) | `testid:host-reconnect-recheck-btn` 클릭 시 현재 호스트 연결과 인증 상태를 다시 조회한다. |
 
 ---
 

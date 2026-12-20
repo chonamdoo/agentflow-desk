@@ -1540,3 +1540,118 @@ impl RecoveryTestExt for CodexReauthRecoveryOutcome {
         )
     }
 }
+
+#[tokio::test]
+async fn codex_failed_probe_marks_quota_stale_and_invalidates_usage_cache_for_recovery() {
+    let root = std::env::temp_dir().join(format!("af-codex-stale-e2e-{}", uuid::Uuid::new_v4()));
+    let _guard = WorkspaceGuard(root.clone());
+    let status_log = root.join("status.log");
+    let exec_log = root.join("exec.log");
+    let logout_log = root.join("logout.log");
+    let fake_codex = root.join("bin/codex");
+    write_stateful_fake_codex(&fake_codex, &status_log, &exec_log, &logout_log);
+
+    let srv = spawn_server(
+        &root,
+        &[(
+            "AFDESK_TEST_DISCOVERY_BIN_CODEX",
+            fake_codex.to_str().unwrap(),
+        )],
+    )
+    .await;
+
+    let (created_status, _) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "codex-stale-e2e",
+            "label": "Codex Stale E2E",
+            "providerKind": "codex",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/codex-stale-e2e"
+        })),
+    )
+    .await;
+    assert_eq!(created_status, StatusCode::CREATED);
+
+    let profile_dir = root.join("data/profiles/codex-stale-e2e");
+    fs::create_dir_all(&profile_dir).expect("mkdir profile");
+    fs::write(profile_dir.join("authenticated"), "1\n").expect("write auth");
+    fs::write(
+        profile_dir.join("identity.env"),
+        "UID_VAL=uid-stale\nORG_VAL=org-stale\nEMAIL_VAL=stale@example.com\nPLAN_VAL=plus\nWS_VAL=Stale\nUSED_PCT=42\n",
+    )
+    .expect("write identity");
+
+    let (probe1_status, probe1) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/codex-stale-e2e/probe",
+        Some(json!({ "refresh": "manual" })),
+    )
+    .await;
+    assert_eq!(probe1_status, StatusCode::OK);
+    assert_eq!(probe1["ok"], true);
+
+    let (limits1_status, limits1) = api(srv.port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(limits1_status, StatusCode::OK);
+    let w1 = limits1["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["accountId"] == "codex-stale-e2e" && w["windowId"] == "5h")
+        .expect("5h window after initial probe");
+    assert_eq!(w1["usedPercent"].as_f64(), Some(42.0));
+    assert_ne!(w1["status"], "stale");
+
+    fs::remove_file(profile_dir.join("authenticated")).expect("remove auth");
+    let (probe2_status, probe2) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/codex-stale-e2e/probe",
+        Some(json!({ "refresh": "manual" })),
+    )
+    .await;
+    assert_eq!(probe2_status, StatusCode::OK);
+    assert_eq!(probe2["ok"], false);
+
+    let (limits2_status, limits2) = api(srv.port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(limits2_status, StatusCode::OK);
+    let w2 = limits2["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["accountId"] == "codex-stale-e2e" && w["windowId"] == "5h")
+        .expect("5h window after failed probe");
+    assert_eq!(w2["status"], "stale");
+
+    fs::write(profile_dir.join("authenticated"), "1\n").expect("restore auth");
+    fs::write(
+        profile_dir.join("identity.env"),
+        "UID_VAL=uid-stale\nORG_VAL=org-stale\nEMAIL_VAL=stale@example.com\nPLAN_VAL=plus\nWS_VAL=Stale\nUSED_PCT=67\n",
+    )
+    .expect("update identity");
+
+    let (probe3_status, probe3) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/codex-stale-e2e/probe",
+        Some(json!({ "refresh": "manual" })),
+    )
+    .await;
+    assert_eq!(probe3_status, StatusCode::OK);
+    assert_eq!(probe3["ok"], true);
+
+    let (limits3_status, limits3) = api(srv.port, Method::GET, "/api/usage/limits", None).await;
+    assert_eq!(limits3_status, StatusCode::OK);
+    let w3 = limits3["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["accountId"] == "codex-stale-e2e" && w["windowId"] == "5h")
+        .expect("5h window after recovery probe");
+    assert_ne!(w3["status"], "stale");
+    assert_eq!(w3["usedPercent"].as_f64(), Some(67.0));
+}
