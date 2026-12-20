@@ -47,46 +47,15 @@ public struct BoardView: View {
                     AgentFlowCircleIconButton(systemName: "gearshape", accessibilityLabel: "설정", action: onOpenSettings)
                 },
                 trailing: {
-                    AgentFlowCircleIconButton(
-                        systemName: "bell",
-                        accessibilityLabel: unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함",
-                        action: onOpenNotifications
-                    )
-                    .overlay(alignment: .topTrailing) {
-                        if unreadCount > 0 {
-                            Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
-                                .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
-                                .monospacedDigit()
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, AgentFlowSpace.u1)
-                                .frame(minWidth: 18, minHeight: 18)
-                                .background(Capsule(style: .continuous).fill(palette.failed))
-                                .overlay(Capsule(style: .continuous).strokeBorder(palette.bg, lineWidth: AgentFlowBorder.badgeCutout))
-                                .offset(x: 2, y: -2)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
+                    HStack(spacing: AgentFlowSpace.u1_5) {
+                        notificationsButton(palette: palette)
+                        haltButton(palette: palette)
                     }
                 }
             )
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    HStack(spacing: AgentFlowSpace.u2) {
-                        chips(state: state)
-                        Button(action: onOpenHalt) {
-                            HStack(spacing: AgentFlowSpace.u1) {
-                                Image(systemName: "stop.fill").font(.system(size: AgentFlowLegacyTypeSize.v11))
-                                Text(estopActive ? "정지 중" : "정지").font(AgentFlowFont.xxs.weight(.bold))
-                            }
-                            .foregroundStyle(estopActive ? Color.white : palette.stopFg)
-                            .padding(.horizontal, AgentFlowSpace.u3)
-                            .frame(minHeight: 44)
-                            .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.stopBg))
-                            .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
-                        }
-                        .buttonStyle(TactilePillButtonStyle())
-                        .accessibilityLabel(estopActive ? "전체 봇 멈춤 중" : "전체 봇 멈춤")
-                    }
+                    chips(state: state)
 
                     if connection.state.activeProfile == nil {
                         EmptyStateCard(
@@ -138,6 +107,52 @@ public struct BoardView: View {
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
         #endif
+    }
+
+    private func notificationsButton(palette: AgentFlowPalette) -> some View {
+        AgentFlowCircleIconButton(
+            systemName: "bell",
+            accessibilityLabel: unreadCount > 0 ? "알림함, 안 읽음 \(unreadCount)" : "알림함",
+            action: onOpenNotifications
+        )
+        .overlay(alignment: .topTrailing) {
+            if unreadCount > 0 {
+                Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
+                    .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, AgentFlowSpace.u1)
+                    .frame(minWidth: 18, minHeight: 18)
+                    .background(Capsule(style: .continuous).fill(palette.failed))
+                    .overlay(Capsule(style: .continuous).strokeBorder(palette.bg, lineWidth: AgentFlowBorder.badgeCutout))
+                    .offset(x: 2, y: -2)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func haltButton(palette: AgentFlowPalette) -> some View {
+        Button(action: onOpenHalt) {
+            HStack(spacing: AgentFlowSpace.u1) {
+                Image(systemName: "stop.fill").font(.system(size: AgentFlowLegacyTypeSize.v11))
+                Text(estopActive ? "전체 정지 중" : "전체 정지")
+                    .font(AgentFlowFont.xxs.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .foregroundStyle(estopActive ? Color.white : palette.stopFg)
+            .padding(.horizontal, estopActive ? AgentFlowSpace.u2 : AgentFlowSpace.u3)
+            .frame(minHeight: 34)
+            .background(Capsule(style: .continuous).fill(estopActive ? palette.failed : palette.stopBg))
+            .overlay(Capsule(style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(TactilePillButtonStyle())
+        .accessibilityLabel(estopActive ? "전체 정지 중" : "전체 정지")
+        .accessibilityHint("봇과 외부 채널의 정지 상태와 적용 범위를 확인합니다. 코딩 작업은 계속됩니다.")
+        .accessibilityIdentifier("board-global-halt")
     }
 
     private func chips(state: BoardState) -> some View {
