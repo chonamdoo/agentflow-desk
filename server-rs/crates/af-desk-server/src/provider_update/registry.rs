@@ -197,14 +197,6 @@ pub fn detect_install_method(raw_path: &Path, resolved_path: &Path) -> CliInstal
     if resolved_low.contains("/snap/") || raw_low.contains("/snap/") {
         return CliInstallMethod::Snap;
     }
-    if resolved_low.contains("/cellar/")
-        || resolved_low.contains("/caskroom/")
-        || resolved_low.contains("/.linuxbrew/")
-        || raw_low.contains("/opt/homebrew/bin/")
-        || raw_low.contains("/.linuxbrew/bin/")
-    {
-        return CliInstallMethod::Homebrew;
-    }
     if resolved_low.contains("/node_modules/")
         || resolved_low.contains("/.pnpm/")
         || resolved_low.contains("/.yarn/")
@@ -212,6 +204,13 @@ pub fn detect_install_method(raw_path: &Path, resolved_path: &Path) -> CliInstal
         || resolved_low.contains("/.volta/tools/image/packages/")
     {
         return CliInstallMethod::Npm;
+    }
+    if resolved_low.contains("/cellar/")
+        || resolved_low.contains("/caskroom/")
+        || resolved_low.contains("/.linuxbrew/cellar/")
+        || resolved_low.contains("/.linuxbrew/caskroom/")
+    {
+        return CliInstallMethod::Homebrew;
     }
     if resolved_low.starts_with("/usr/bin/")
         || resolved_low.starts_with("/bin/")
@@ -264,7 +263,11 @@ pub fn inspect_installed_cli_target(
             p.self_update_supported && !p.update_argv.is_empty(),
             p.channel,
             p.update_argv,
-            p.version_source,
+            if spec.latest_version_check {
+                p.version_source
+            } else {
+                OfficialVersionSource::None
+            },
             p.min_compatible_version,
             p.max_compatible_major,
         ),
@@ -352,6 +355,20 @@ mod tests {
                 Path::new("/opt/homebrew/Cellar/codex/0.179.0/bin/codex")
             ),
             CliInstallMethod::Homebrew
+        );
+        assert_eq!(
+            detect_install_method(
+                Path::new("/opt/homebrew/bin/codex"),
+                Path::new("/opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js")
+            ),
+            CliInstallMethod::Npm
+        );
+        assert_eq!(
+            detect_install_method(
+                Path::new("/home/linuxbrew/.linuxbrew/bin/codex"),
+                Path::new("/home/linuxbrew/.linuxbrew/lib/node_modules/@openai/codex/bin/codex.js")
+            ),
+            CliInstallMethod::Npm
         );
         assert_eq!(
             detect_install_method(

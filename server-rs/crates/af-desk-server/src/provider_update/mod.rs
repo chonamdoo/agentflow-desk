@@ -492,7 +492,8 @@ impl ProviderUpdateManager {
                             ProviderCliUpdateCheckStatus::UpdateAvailable => {
                                 ProviderCliUpdateSummaryDisplayState::UpdateAvailable
                             }
-                            ProviderCliUpdateCheckStatus::Unavailable => {
+                            ProviderCliUpdateCheckStatus::Unavailable
+                            | ProviderCliUpdateCheckStatus::Unknown => {
                                 ProviderCliUpdateSummaryDisplayState::Unavailable
                             }
                             ProviderCliUpdateCheckStatus::UnsupportedInstallMethod => {
@@ -1187,7 +1188,7 @@ impl ProviderUpdateManager {
                     exit_code: None,
                     detail: "estop_active".to_string(),
                 };
-                self.finish_persisted_update(&params.data_dir, params.provider, record, None, None);
+                self.finish_persisted_update(&params.data_dir, params.provider, record, None);
             }
             SubprocessResult::TimedOut { raw_tail } => {
                 let verdict = verdict_for_timeout();
@@ -1210,13 +1211,10 @@ impl ProviderUpdateManager {
                     exit_code: None,
                     detail,
                 };
-                self.finish_persisted_update(&params.data_dir, params.provider, record, None, None);
+                self.finish_persisted_update(&params.data_dir, params.provider, record, None);
             }
             SubprocessResult::SpawnFailed { message } => {
                 let verdict = verdict_for_spawn_failed(&message);
-                let pause_reason = (verdict.failure_class
-                    == Some(ProviderCliUpdateFailureClass::Permanent))
-                .then(|| verdict.outcome_detail.as_str().to_string());
                 let record = LastUpdateRecord {
                     started_at: params.started_at,
                     finished_at: now_iso(),
@@ -1230,13 +1228,7 @@ impl ProviderUpdateManager {
                     exit_code: None,
                     detail: format_redacted_tail_detail(&message),
                 };
-                self.finish_persisted_update(
-                    &params.data_dir,
-                    params.provider,
-                    record,
-                    None,
-                    pause_reason,
-                );
+                self.finish_persisted_update(&params.data_dir, params.provider, record, None);
             }
             SubprocessResult::Exited {
                 exit_code,
@@ -1287,10 +1279,6 @@ impl ProviderUpdateManager {
                     None
                 };
 
-                let pause_reason = (verdict.failure_class
-                    == Some(ProviderCliUpdateFailureClass::Permanent))
-                .then(|| verdict.outcome_detail.as_str().to_string());
-
                 let record = LastUpdateRecord {
                     started_at: params.started_at,
                     finished_at: now_iso(),
@@ -1315,7 +1303,7 @@ impl ProviderUpdateManager {
                             current_version: record.after_version.clone(),
                             latest_version: None,
                             check_status: ProviderCliUpdateCheckStatus::Unavailable,
-                            checked_at: Some(record.finished_at.clone()),
+                            checked_at: None,
                         },
                     );
                 }
@@ -1324,7 +1312,6 @@ impl ProviderUpdateManager {
                     params.provider,
                     record,
                     reinstall_update,
-                    pause_reason,
                 );
                 if let Some(after) = &after_target {
                     self.lookup_cache
@@ -1391,7 +1378,6 @@ impl ProviderUpdateManager {
         provider: SupportedProvider,
         record: LastUpdateRecord,
         reinstall_update: Option<Option<Vec<String>>>,
-        permanent_pause_reason: Option<String>,
     ) {
         let _lock = self
             .store_lock
@@ -1404,12 +1390,6 @@ impl ProviderUpdateManager {
             .or_default();
         entry.active_update = None;
         entry.last_update = Some(record);
-        if let Some(reason) = permanent_pause_reason {
-            let state = entry
-                .auto_update_state
-                .get_or_insert_with(AutoUpdatePersistedState::default);
-            state.auto_paused_reason = Some(reason);
-        }
         if let Some(roots_opt) = reinstall_update {
             entry.completed_reinstall_roots.clear();
             entry.af_reinstall_roots = roots_opt.map(|roots| diff_reinstall_roots(&roots, &[]));
@@ -1446,14 +1426,12 @@ impl ProviderUpdateManager {
 struct ClockAdapter(Arc<OfficialLookupCache>);
 
 impl LookupClock for ClockAdapter {
-    fn now_ms(&self) -> i64 {
-        self.0.get_clock_now_ms()
+    fn now_mono_ms(&self) -> i64 {
+        self.0.clock_mono_ms()
     }
-}
 
-impl OfficialLookupCache {
-    pub(crate) fn get_clock_now_ms(&self) -> i64 {
-        self.clock_now_ms()
+    fn now_rfc3339(&self) -> String {
+        self.0.clock_rfc3339()
     }
 }
 

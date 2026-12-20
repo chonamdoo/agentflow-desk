@@ -2,8 +2,8 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use af_protocol::provider_cli_update::ProviderCliUpdateCheckStatus;
 use bytes::Bytes;
@@ -36,50 +36,65 @@ const HTTP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const ALLOWED_PRODUCTION_HOSTS: &[&str] = &["registry.npmjs.org", "api.github.com"];
 
 pub trait LookupClock: Send + Sync {
-    fn now_ms(&self) -> i64;
-
-    fn now_rfc3339(&self) -> String {
-        let ms = self.now_ms();
-        Utc.timestamp_millis_opt(ms)
-            .single()
-            .unwrap_or_else(Utc::now)
-            .to_rfc3339_opts(SecondsFormat::Secs, true)
-    }
+    fn now_mono_ms(&self) -> i64;
+    fn now_rfc3339(&self) -> String;
 }
+
+static PROCESS_MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[derive(Debug, Default)]
 pub struct SystemLookupClock;
 
 impl LookupClock for SystemLookupClock {
-    fn now_ms(&self) -> i64 {
-        Utc::now().timestamp_millis()
+    fn now_mono_ms(&self) -> i64 {
+        let epoch = PROCESS_MONO_EPOCH.get_or_init(Instant::now);
+        Instant::now()
+            .saturating_duration_since(*epoch)
+            .as_millis()
+            .min(i64::MAX as u128) as i64
+    }
+
+    fn now_rfc3339(&self) -> String {
+        Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
     }
 }
 
 #[derive(Debug)]
 pub struct ManualLookupClock {
-    now_ms: AtomicI64,
+    wall_ms: AtomicI64,
+    mono_ms: AtomicI64,
 }
 
 impl ManualLookupClock {
     pub fn new(initial_ms: i64) -> Self {
         Self {
-            now_ms: AtomicI64::new(initial_ms),
+            wall_ms: AtomicI64::new(initial_ms),
+            mono_ms: AtomicI64::new(0),
         }
     }
 
     pub fn advance_ms(&self, delta_ms: i64) {
-        self.now_ms.fetch_add(delta_ms, AtomicOrdering::SeqCst);
+        self.wall_ms.fetch_add(delta_ms, AtomicOrdering::SeqCst);
+        self.mono_ms
+            .fetch_add(delta_ms.max(0), AtomicOrdering::SeqCst);
     }
 
     pub fn set_ms(&self, value_ms: i64) {
-        self.now_ms.store(value_ms, AtomicOrdering::SeqCst);
+        self.wall_ms.store(value_ms, AtomicOrdering::SeqCst);
     }
 }
 
 impl LookupClock for ManualLookupClock {
-    fn now_ms(&self) -> i64 {
-        self.now_ms.load(AtomicOrdering::SeqCst)
+    fn now_mono_ms(&self) -> i64 {
+        self.mono_ms.load(AtomicOrdering::SeqCst)
+    }
+
+    fn now_rfc3339(&self) -> String {
+        let ms = self.wall_ms.load(AtomicOrdering::SeqCst);
+        Utc.timestamp_millis_opt(ms)
+            .single()
+            .unwrap_or_else(Utc::now)
+            .to_rfc3339_opts(SecondsFormat::Secs, true)
     }
 }
 
@@ -233,8 +248,12 @@ impl OfficialLookupCache {
         )
     }
 
-    pub(crate) fn clock_now_ms(&self) -> i64 {
-        self.current_clock().now_ms()
+    pub(crate) fn clock_mono_ms(&self) -> i64 {
+        self.current_clock().now_mono_ms()
+    }
+
+    pub(crate) fn clock_rfc3339(&self) -> String {
+        self.current_clock().now_rfc3339()
     }
 
     fn current_config(&self) -> LookupCacheConfig {
@@ -245,7 +264,7 @@ impl OfficialLookupCache {
     }
 
     pub fn get_cached_only(&self, key: &LookupCacheKey) -> Option<RemoteReleaseMetadata> {
-        let now_ms = self.current_clock().now_ms();
+        let now_ms = self.current_clock().now_mono_ms();
         let guard = self
             .state
             .lock()
@@ -267,7 +286,7 @@ impl OfficialLookupCache {
         Fut: std::future::Future<Output = RemoteReleaseMetadata>,
     {
         loop {
-            let now_ms = self.current_clock().now_ms();
+            let now_ms = self.current_clock().now_mono_ms();
             let action = {
                 let mut guard = self
                     .state
@@ -305,7 +324,7 @@ impl OfficialLookupCache {
                         active: true,
                     };
                     let result = fetcher().await;
-                    let finished_ms = self.current_clock().now_ms();
+                    let finished_ms = self.current_clock().now_mono_ms();
                     let cfg = self.current_config();
                     {
                         let mut state = self
@@ -421,6 +440,7 @@ fn should_allow_live_network(probe_env: &SetupProbeEnv) -> bool {
     true
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn env_test_registry_override() -> Option<TestRegistryOverride> {
     let raw = std::env::var("AFDESK_PROVIDER_UPDATE_TEST_REGISTRY_URL").ok()?;
     let trimmed = raw.trim();
@@ -434,6 +454,11 @@ fn env_test_registry_override() -> Option<TestRegistryOverride> {
         base_url: trimmed.trim_end_matches('/').to_string(),
         enable_unmapped_provider_endpoint: enable_unmapped,
     })
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn env_test_registry_override() -> Option<TestRegistryOverride> {
+    None
 }
 
 pub fn resolve_snapshot_from_remote(
@@ -472,6 +497,10 @@ pub fn resolve_snapshot_from_remote(
         } else {
             ProviderCliUpdateCheckStatus::Unavailable
         };
+        let lookup_attempted = !matches!(
+            meta.error.as_deref(),
+            Some("live_network_disabled" | "no_official_version_source")
+        );
         return LatestVersionSnapshot {
             provider_id: provider_id.to_string(),
             installed: true,
@@ -484,7 +513,7 @@ pub fn resolve_snapshot_from_remote(
             compatible: meta.compatible,
             new_version_available: None,
             latest_published_at: None,
-            checked_at: Some(meta.checked_at),
+            checked_at: lookup_attempted.then_some(meta.checked_at),
             check_status: status,
             source_error: meta.error,
         };
@@ -585,7 +614,22 @@ pub async fn fetch_official_release_metadata(
                     false,
                 ),
             };
-            let body = match fetch_json_url(&npm_url, loopback).await {
+            let gh_url =
+                github_release_repo.map(|(owner, repo, _)| match effective_override.as_ref() {
+                    Some(ov) => format!("{}/github/{owner}/{repo}/releases/latest", ov.base_url),
+                    None => format!("https://api.github.com/repos/{owner}/{repo}/releases/latest"),
+                });
+            let (npm_res, gh_res) = match gh_url.as_deref() {
+                Some(url) => {
+                    let (a, b) = tokio::join!(
+                        fetch_json_url(&npm_url, loopback),
+                        fetch_json_url(url, loopback)
+                    );
+                    (a, Some(b))
+                }
+                None => (fetch_json_url(&npm_url, loopback).await, None),
+            };
+            let body = match npm_res {
                 Ok(val) => val,
                 Err(err) => return RemoteReleaseMetadata::unavailable(checked_at, err),
             };
@@ -597,25 +641,19 @@ pub async fn fetch_official_release_metadata(
             if parsed.latest_published_at.is_none()
                 && let Some((owner, repo, prefixes)) = github_release_repo
                 && let Some(expected_ver) = parsed.latest_version.as_deref()
+                && let Some(Ok(gh_body)) = gh_res
+                && let Ok(gh_meta) = validate_github_payload(
+                    &gh_body,
+                    owner,
+                    repo,
+                    prefixes,
+                    target,
+                    loopback,
+                    &checked_at,
+                )
+                && gh_meta.latest_version.as_deref() == Some(expected_ver)
             {
-                let gh_url = match effective_override.as_ref() {
-                    Some(ov) => format!("{}/github/{owner}/{repo}/releases/latest", ov.base_url),
-                    None => format!("https://api.github.com/repos/{owner}/{repo}/releases/latest"),
-                };
-                if let Ok(gh_body) = fetch_json_url(&gh_url, loopback).await
-                    && let Ok(gh_meta) = validate_github_payload(
-                        &gh_body,
-                        owner,
-                        repo,
-                        prefixes,
-                        target,
-                        loopback,
-                        &checked_at,
-                    )
-                    && gh_meta.latest_version.as_deref() == Some(expected_ver)
-                {
-                    parsed.latest_published_at = gh_meta.latest_published_at;
-                }
+                parsed.latest_published_at = gh_meta.latest_published_at;
             }
             parsed
         }
@@ -672,7 +710,7 @@ fn check_release_compatibility_and_stability(
     if payload.get("signatureValid").and_then(Value::as_bool) == Some(false) {
         return Err(RemoteReleaseMetadata::unavailable(
             checked_at.to_string(),
-            "signature_verification_failed",
+            "metadata_integrity_failed",
         ));
     }
     if payload.get("draft").and_then(Value::as_bool) == Some(true) {
@@ -779,7 +817,7 @@ fn validate_npm_payload(
         let Some(arr) = sigs.as_array() else {
             return Err(RemoteReleaseMetadata::unavailable(
                 checked_at.to_string(),
-                "signature_verification_failed",
+                "metadata_integrity_failed",
             ));
         };
         if arr.is_empty()
@@ -796,7 +834,7 @@ fn validate_npm_payload(
         {
             return Err(RemoteReleaseMetadata::unavailable(
                 checked_at.to_string(),
-                "signature_verification_failed",
+                "metadata_integrity_failed",
             ));
         }
     }
@@ -1018,6 +1056,22 @@ async fn fetch_official_https_json(url: &str) -> Result<Value, String> {
     cmd.env_clear();
     strip_publish_credential_env(&mut cmd);
     af_vault::scrub_vault_env_std(cmd.as_std_mut());
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            cmd.env(key, val);
+        }
+    }
     cmd.env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
         .args([
             "--silent",
@@ -1276,7 +1330,7 @@ mod tests {
             .unwrap_err()
             .error
             .as_deref(),
-            Some("signature_verification_failed")
+            Some("metadata_integrity_failed")
         );
 
         let prerelease = serde_json::json!({

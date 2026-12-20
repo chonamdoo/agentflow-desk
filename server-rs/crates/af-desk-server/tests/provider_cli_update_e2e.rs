@@ -2346,6 +2346,69 @@ async fn unsupported_install_methods_and_error_classification_reject_cleanly() {
     assert_eq!(brew_post["error"]["code"], "provider_update_unsupported");
     assert_eq!(read_non_empty_lines(&brew_log).len(), 0);
 
+    let brew_node_bin = fx
+        .root
+        .join("opt/homebrew/lib/node_modules/@openai/codex/bin/codex.js");
+    fs::create_dir_all(brew_node_bin.parent().expect("brew node parent")).expect("mkdir brew node");
+    let brew_node_ver = fx.root.join("brew-node-ver.txt");
+    fs::write(&brew_node_ver, "0.179.0\n").expect("write brew node ver");
+    fs::write(
+        &brew_node_bin,
+        format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then\n  /bin/cat \"{}\"\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"update\" ]; then\n  printf '0.180.0\\n' > \"{}\"\n  exit 0\nfi\nexit 0\n",
+            brew_node_ver.display(),
+            brew_node_ver.display()
+        ),
+    )
+    .expect("write brew node codex");
+    fs::set_permissions(&brew_node_bin, fs::Permissions::from_mode(0o755))
+        .expect("chmod brew node");
+    let brew_bin_dir = fx.root.join("opt/homebrew/bin");
+    fs::create_dir_all(&brew_bin_dir).expect("mkdir opt/homebrew/bin");
+    std::os::unix::fs::symlink(&brew_node_bin, brew_bin_dir.join("codex"))
+        .expect("symlink brew node");
+    fx.server().set_test_setup_probe_env(
+        Some(SetupProbeEnv::for_isolated_path(
+            brew_bin_dir,
+            fx.home_dir.clone(),
+            Duration::from_secs(5),
+        )),
+        Some(Duration::ZERO),
+    );
+    let (st, brew_node_status) = fx
+        .req(Method::GET, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{brew_node_status}");
+    assert_eq!(brew_node_status["installMethod"], "npm");
+    let (st, brew_node_post) = fx
+        .req(Method::POST, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{brew_node_post}");
+    let brew_node_done = fx.wait_update_idle("codex").await;
+    assert_eq!(brew_node_done["lastUpdate"]["outcome"], "updated");
+    assert_eq!(brew_node_done["lastUpdate"]["outcomeDetail"], "upgraded");
+    let (st, updates_after_upd) = fx.req(Method::GET, "/api/updates", None).await;
+    assert_eq!(st, StatusCode::OK, "{updates_after_upd}");
+    let codex_summary = updates_after_upd["cliUpdateSummary"]
+        .as_array()
+        .expect("summary array")
+        .iter()
+        .find(|item| item["provider"] == "codex")
+        .expect("codex summary after update");
+    assert_eq!(codex_summary["currentVersion"], "0.180.0");
+    assert!(codex_summary["latestVersion"].is_null());
+    assert_eq!(codex_summary["displayState"], "unavailable");
+    assert!(codex_summary["checkedAt"].is_null());
+
+    fx.server().set_test_setup_probe_env(
+        Some(SetupProbeEnv::for_isolated_path(
+            fx.bin_dir.clone(),
+            fx.home_dir.clone(),
+            Duration::from_secs(5),
+        )),
+        Some(Duration::ZERO),
+    );
+
     let agy_bin = fx.bin_dir.join("agy");
     let agy_err_file = fx.root.join("agy-err.txt");
     fs::write(&agy_err_file, "HTTP 503 Service Unavailable\n").expect("write err");

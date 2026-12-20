@@ -259,7 +259,7 @@ impl ProviderAdapter for CodexAdapter {
             opt_in_auto_update: false,
             update_argv: &["update"],
             disable_auto_update_env: None,
-            latest_version_source: Some("https://registry.npmjs.org/@openai/codex"),
+            latest_version_source: Some("https://registry.npmjs.org/@openai/codex/latest"),
             install_methods: crate::provider_update::CODEX_INSTALL_METHODS,
         },
     };

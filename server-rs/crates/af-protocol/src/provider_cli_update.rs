@@ -30,6 +30,8 @@ pub enum ProviderCliUpdateState {
 pub enum ProviderCliUpdateTrigger {
     Manual,
     Auto,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +41,8 @@ pub enum ProviderCliUpdateCheckStatus {
     UpdateAvailable,
     Unavailable,
     UnsupportedInstallMethod,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +53,8 @@ pub enum ProviderCliUpdateSummaryDisplayState {
     Unavailable,
     UnsupportedInstallMethod,
     Updating,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +84,8 @@ pub enum ProviderCliUpdateOutcomeDetail {
     ServerRestarted,
     NonzeroExit,
     VersionUnparseable,
+    #[serde(other)]
+    Unknown,
 }
 
 impl ProviderCliUpdateOutcomeDetail {
@@ -94,6 +102,7 @@ impl ProviderCliUpdateOutcomeDetail {
             Self::ServerRestarted => "server_restarted",
             Self::NonzeroExit => "nonzero_exit",
             Self::VersionUnparseable => "version_unparseable",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -104,6 +113,8 @@ pub enum ProviderCliUpdateFailureClass {
     Transient,
     Permanent,
     Uncertain,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +123,8 @@ pub enum ProviderCliPostUpdateCheckStatus {
     Passed,
     Degraded,
     Unverified,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,4 +229,70 @@ pub struct ProviderCliUpdateStatus {
     pub auto_update: Option<ProviderCliAutoUpdateStatus>,
     #[serde(default)]
     pub post_update_check: Option<ProviderCliPostUpdateCheck>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_wire_enum_values_decode_to_unknown_fallback() {
+        let raw = serde_json::json!({
+            "provider": "codex",
+            "installed": true,
+            "currentVersion": "0.179.0",
+            "latestVersion": "0.180.0",
+            "newVersionAvailable": true,
+            "checkStatus": "future_status",
+            "state": "idle",
+            "lastUpdate": {
+                "startedAt": "2026-12-20T00:00:00Z",
+                "finishedAt": "2026-12-20T00:00:05Z",
+                "trigger": "future_trigger",
+                "outcome": "failed",
+                "outcomeDetail": "future_detail",
+                "failureClass": "future_class",
+                "detail": null
+            },
+            "postUpdateCheck": {
+                "status": "future_post_status",
+                "issues": []
+            }
+        });
+        let status: ProviderCliUpdateStatus =
+            serde_json::from_value(raw).expect("forward-compatible decode");
+        assert_eq!(
+            status.check_status,
+            Some(ProviderCliUpdateCheckStatus::Unknown)
+        );
+        let last = status.last_update.expect("lastUpdate");
+        assert_eq!(last.trigger, Some(ProviderCliUpdateTrigger::Unknown));
+        assert_eq!(
+            last.outcome_detail,
+            Some(ProviderCliUpdateOutcomeDetail::Unknown)
+        );
+        assert_eq!(
+            last.failure_class,
+            Some(ProviderCliUpdateFailureClass::Unknown)
+        );
+        assert_eq!(last.detail, "");
+        assert_eq!(
+            status.post_update_check.expect("post").status,
+            ProviderCliPostUpdateCheckStatus::Unknown
+        );
+
+        let summary_raw = serde_json::json!({
+            "provider": "codex",
+            "currentVersion": "0.179.0",
+            "latestVersion": "0.180.0",
+            "displayState": "future_display_state",
+            "checkedAt": "2026-12-20T00:00:00Z"
+        });
+        let summary: ProviderCliUpdateSummaryItem =
+            serde_json::from_value(summary_raw).expect("forward-compatible summary decode");
+        assert_eq!(
+            summary.display_state,
+            ProviderCliUpdateSummaryDisplayState::Unknown
+        );
+    }
 }
