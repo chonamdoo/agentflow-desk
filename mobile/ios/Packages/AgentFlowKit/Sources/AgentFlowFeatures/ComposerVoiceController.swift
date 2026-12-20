@@ -1176,41 +1176,50 @@ struct ComposerVoiceToolbar: View {
     let onStop: (() -> Void)?
 
     var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        HStack(spacing: AgentFlowSpace.u2) {
+        let palette = ComposerVoicePalette(scheme: colorScheme)
+        HStack(spacing: AgentFlowSpace.u1) {
             Button(action: onCancel) {
                 ComposerCircleFace(fill: .clear) {
-                    ShellActionSymbol("xmark")
+                    ShellActionSymbol("xmark", size: AgentFlowTypeSize.xxs, weight: .regular)
                 }
-                .overlay(Circle().strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+                .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             }
             .accessibilityLabel("받아쓰기 취소")
             .accessibilityIdentifier("composer-voice-cancel")
             if finishing {
                 Text("글자로 바꾸는 중…")
-                    .font(AgentFlowFont.ui)
-                    .foregroundStyle(palette.fg2)
-                    .frame(maxWidth: .infinity)
+                    .font(.system(size: AgentFlowLegacyTypeSize.v14))
+                    .foregroundStyle(palette.sub)
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowSpace.u5 + AgentFlowSpace.u0_5)
                     .accessibilityIdentifier("composer-voice-finishing")
             } else {
                 TimelineView(.animation(minimumInterval: 1.0 / 15, paused: reduceMotion)) { timeline in
                     Canvas { context, size in
                         let phase = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate * 4
-                        for i in 0..<Int(size.width / 5) {
+                        let thickness: CGFloat = 2.5
+                        let stride = thickness + 3
+                        for i in 0..<Int(size.width / stride) {
                             let height = 3 + 20 * abs(sin(Double(i) * 0.45 + phase) * cos(Double(i) * 0.17))
-                            let bar = CGRect(x: Double(i) * 5, y: (size.height - height) / 2, width: 2, height: height)
-                            context.fill(Path(roundedRect: bar, cornerRadius: AgentFlowRadius.xs), with: .color(palette.fg3))
+                            let bar = CGRect(x: CGFloat(i) * stride, y: (size.height - height) / 2, width: thickness, height: height)
+                            context.fill(Path(roundedRect: bar, cornerRadius: AgentFlowLegacyRadius.v3), with: .color(palette.wave))
                         }
                     }
                 }
-                .frame(height: 24)
+                .frame(height: AgentFlowSpace.u7 + AgentFlowSpace.u0_5)
+                .mask(LinearGradient(stops: [
+                    .init(color: .clear, location: 0),
+                    .init(color: .primary, location: 0.06),
+                    .init(color: .primary, location: 0.94),
+                    .init(color: .clear, location: 1)
+                ], startPoint: .leading, endPoint: .trailing))
+                .padding(.horizontal, AgentFlowSpace.u3)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("음성 받아쓰기 중")
                 Button { onFinish(false) } label: {
                     ComposerCircleFace(fill: .clear) {
                         ShellActionSymbol("stop.fill", size: AgentFlowTypeSize.xxxs, weight: .semibold)
                     }
-                    .overlay(Circle().strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+                    .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 }
                 .accessibilityLabel("녹음 정지 후 초안에 넣기")
                 .accessibilityIdentifier("composer-voice-stop")
@@ -1218,20 +1227,21 @@ struct ComposerVoiceToolbar: View {
             if running {
                 Button { onStop?() } label: {
                     Text("작업 중지")
-                        .font(AgentFlowFont.ui)
+                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                         .fixedSize()
                         .padding(.horizontal, AgentFlowSpace.u2)
                         .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
-                        .overlay(Capsule().strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+                        .overlay(Capsule().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 }
+                .padding(.leading, AgentFlowSpace.u1 - AgentFlowBorder.hairline)
                 .disabled(stopping || onStop == nil)
                 .accessibilityLabel("에이전트 작업 중지")
                 .accessibilityIdentifier("composer-stop-button")
             } else if !finishing {
                 Button { onFinish(true) } label: {
-                    ComposerCircleFace(fill: palette.action) {
-                        ShellActionSymbol("arrow.up", weight: .semibold)
-                            .foregroundStyle(palette.actionInk)
+                    ComposerCircleFace(fill: palette.fg) {
+                        ShellActionSymbol("arrow.up", size: AgentFlowTypeSize.body, weight: .medium)
+                            .foregroundStyle(palette.panel)
                     }
                 }
                 .accessibilityLabel("받아쓴 내용과 초안 보내기")

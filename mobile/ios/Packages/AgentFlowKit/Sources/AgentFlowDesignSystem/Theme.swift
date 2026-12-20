@@ -12,6 +12,26 @@ private extension Color {
     }
 }
 
+public struct ComposerVoicePalette: Sendable {
+    public let fg: Color
+    public let sub: Color
+    public let chip: Color
+    public let panel: Color
+    public let line: Color
+    public let shadow = Color(shellRGBA: (21, 40, 75, 10))
+    public let chipRadius: CGFloat = 12
+    public var wave: Color { sub.opacity(0.82) }
+
+    public init(scheme: ColorScheme) {
+        let dark = scheme == .dark
+        fg = Color(shellRGBA: dark ? (242, 245, 251, 255) : (23, 36, 62, 255))
+        sub = Color(shellRGBA: dark ? (173, 186, 209, 255) : (88, 104, 128, 255))
+        chip = Color(shellRGBA: dark ? (52, 59, 74, 255) : (237, 241, 247, 255))
+        panel = dark ? Color(shellRGBA: (36, 43, 55, 255)) : .white
+        line = Color(shellRGBA: dark ? (69, 81, 103, 255) : (204, 214, 230, 255))
+    }
+}
+
 public struct AgentFlowPalette: Sendable {
     public let bg: Color
     public let sunk: Color

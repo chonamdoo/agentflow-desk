@@ -960,6 +960,38 @@ final class AppUpdateAndComposerTests: XCTestCase {
     }
 
     @MainActor
+    func testAttachedComposerKeepsTwoFilesAndDraftAboveTheToolbar() throws {
+        let files = ["app/login.ts", "screen-diff.png"].enumerated().map { index, name in
+            ChatAttachmentDraft(
+                id: "file-\(index)",
+                name: name,
+                mimeType: index == 0 ? "text/plain" : "image/png",
+                dataBase64: Data("file".utf8).base64EncodedString(),
+                sizeBytes: 4
+            )
+        }
+        for scheme in [ColorScheme.light, .dark] {
+            let frames = Self.measureComposerFrames(
+                text: "로그인 만료 후 재연결 시 기존 초안이 유지되는지 확인해 줘.",
+                attachments: files,
+                scheme: scheme
+            )
+            let first = try XCTUnwrap(frames["composer-attachment-chip-file-0"])
+            let second = try XCTUnwrap(frames["composer-attachment-chip-file-1"])
+            let draft = try XCTUnwrap(frames["composer-field"])
+            let send = try XCTUnwrap(frames["composer-send"])
+            XCTAssertEqual(first.minX, 23, accuracy: 2)
+            XCTAssertEqual(second.minX - first.maxX, 8, accuracy: 1)
+            XCTAssertLessThanOrEqual(second.maxX, 370)
+            XCTAssertEqual(draft.minX, 26, accuracy: 2)
+            XCTAssertEqual(draft.width, 338, accuracy: 2)
+            XCTAssertEqual(draft.height, 76, accuracy: 2)
+            XCTAssertEqual(draft.minY - first.maxY, 10, accuracy: 2)
+            XCTAssertEqual(send.minY - draft.maxY, 11, accuracy: 2)
+        }
+    }
+
+    @MainActor
     private static func measureComposerFrames(
         text: String,
         attachments: [ChatAttachmentDraft],
