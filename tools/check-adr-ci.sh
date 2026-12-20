@@ -210,6 +210,7 @@ SERVER_TEST_TARGETS=(
   "personal_device_query"
   "personal_action_approval"
   "personal_calendar_create"
+  "personal_reply_send"
   "personal_host_recovery"
   "personal_assist_e2e"
   "personal_assist_release_e2e"

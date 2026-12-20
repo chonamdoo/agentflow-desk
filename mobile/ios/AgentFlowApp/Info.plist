@@ -37,6 +37,10 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>승인한 캘린더와 기간의 일정 유무 시간 구간만 읽습니다. 일정 제목·메모·장소는 전송하지 않습니다.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>승인한 캘린더와 기간의 일정 유무 시간 구간만 읽습니다. 일정 제목·메모·장소는 전송하지 않습니다.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>기기 연결 QR 스캔 및 채팅 사진 첨부를 위해 카메라 권한이 필요합니다.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

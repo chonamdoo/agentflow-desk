@@ -104,6 +104,8 @@ struct ProposeBody {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EditBody {
+    #[serde(default)]
+    connection_id: Option<String>,
     payload: Value,
     #[serde(default)]
     device_scope: Option<String>,
@@ -136,7 +138,7 @@ struct ReconcileBody {
     provider_result_id: Option<String>,
 }
 
-fn resolve_action_actor(
+pub(super) fn resolve_action_actor(
     ctx: &Batch3Context<'_>,
 ) -> Result<PersonalActionActor, Box<Response<Full<Bytes>>>> {
     if ctx.actor == "mobile:readonly" {
@@ -224,7 +226,7 @@ fn active_lease_checker(leases: Arc<Mutex<HashSet<String>>>) -> impl Fn(&str) ->
     }
 }
 
-fn install_owner(db: &DeskDb) -> Result<String, DbError> {
+pub(super) fn install_owner(db: &DeskDb) -> Result<String, DbError> {
     db.personal_install_owner(false)?
         .map(|(owner, _)| owner)
         .ok_or_else(|| DbError::NotFound {
@@ -233,7 +235,10 @@ fn install_owner(db: &DeskDb) -> Result<String, DbError> {
         })
 }
 
-fn action_db_error_response(err: DbError, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+pub(super) fn action_db_error_response(
+    err: DbError,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
     match err {
         DbError::InvalidInput { code, message } => {
             ctx.err(StatusCode::UNPROCESSABLE_ENTITY, code, &message)
@@ -640,12 +645,22 @@ async fn handle_edit(
     if let Err(err) = validate_and_normalize_if_calendar(current_kind, &mut body.payload) {
         return ctx.err(StatusCode::UNPROCESSABLE_ENTITY, err.code, &err.message);
     }
+    if let Some(ref conn_id) = body.connection_id
+        && !identifier(conn_id)
+    {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid connectionId",
+        );
+    }
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
         db.edit_personal_action(EditPersonalActionInput {
             owner,
             actor,
             action_id,
+            connection_id: body.connection_id,
             raw_payload: body.payload,
             device_scope: body.device_scope,
             ttl_ms: body.ttl_ms,
@@ -789,6 +804,32 @@ struct ProviderAuth {
     bearer: String,
 }
 
+fn check_explicit_send_scope(
+    scopes_container: &Value,
+    required_scope: &str,
+    message: &str,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    let Some(arr) = scopes_container
+        .get("scopes")
+        .or_else(|| scopes_container.get("grantedScopes"))
+        .and_then(Value::as_array)
+    else {
+        return Ok(());
+    };
+    let has_scope = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|s| s.trim() == required_scope);
+    if !has_scope {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            message.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn resolve_provider_auth(
     ctx: &Batch3Context<'_>,
     connection_id: &str,
@@ -796,6 +837,7 @@ async fn resolve_provider_auth(
     is_oauth_source: bool,
     service_kind: &str,
     account_id: &str,
+    require_send_scope: bool,
 ) -> Result<ProviderAuth, (StatusCode, &'static str, String)> {
     let vault = rt::resolve_vault(ctx);
     if is_oauth_source {
@@ -832,6 +874,13 @@ async fn resolve_provider_auth(
                 "Personal OAuth credentials are unreadable".to_string(),
             )
         })?;
+        if require_send_scope && service_kind == "gmail" {
+            check_explicit_send_scope(
+                &parsed,
+                rt::GMAIL_SEND_SCOPE,
+                "Gmail send scope is required for outbound email",
+            )?;
+        }
         let bearer = parsed
             .get("accessToken")
             .or_else(|| parsed.get("access_token"))
@@ -895,6 +944,32 @@ async fn resolve_provider_auth(
                 "Connector credentials are not loaded in vault".to_string(),
             )
         })?;
+    if require_send_scope {
+        let secrets_val = Value::Object(secrets.clone());
+        if service_kind == "gmail" {
+            check_explicit_send_scope(
+                &secrets_val,
+                rt::GMAIL_SEND_SCOPE,
+                "Gmail send scope is required for outbound email",
+            )?;
+            check_explicit_send_scope(
+                &rec.config_nonsecret,
+                rt::GMAIL_SEND_SCOPE,
+                "Gmail send scope is required for outbound email",
+            )?;
+        } else if service_kind == "slack" {
+            check_explicit_send_scope(
+                &secrets_val,
+                "chat:write",
+                "Slack chat:write scope is required for outbound messages",
+            )?;
+            check_explicit_send_scope(
+                &rec.config_nonsecret,
+                "chat:write",
+                "Slack chat:write scope is required for outbound messages",
+            )?;
+        }
+    }
     let token_key = if service_kind == "slack" {
         "botToken"
     } else {
@@ -1392,6 +1467,7 @@ async fn handle_execute(
         claimed.is_oauth_source,
         &claimed.service_kind,
         &claimed.account_id,
+        true,
     )
     .await
     {
@@ -1795,6 +1871,7 @@ async fn handle_reconcile(
         target.is_oauth_source,
         &target.service_kind,
         &target.account_id,
+        false,
     )
     .await
     {

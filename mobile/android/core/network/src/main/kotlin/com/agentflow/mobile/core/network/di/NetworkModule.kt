@@ -2,6 +2,7 @@ package com.agentflow.mobile.core.network.di
 
 import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.api.PersonalAssistApi
 import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
 import com.agentflow.mobile.core.network.api.ReplyStyleApi
 import com.agentflow.mobile.core.network.api.ReviewConfigApi
@@ -127,6 +128,11 @@ object NetworkModule {
     @Singleton
     fun provideSessionWorkItemsApi(retrofit: Retrofit): SessionWorkItemsApi =
         retrofit.create(SessionWorkItemsApi::class.java)
+
+    @Provides
+    @Singleton
+    fun providePersonalAssistApi(retrofit: Retrofit): PersonalAssistApi =
+        retrofit.create(PersonalAssistApi::class.java)
 
     @Provides
     @Singleton

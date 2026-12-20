@@ -1289,6 +1289,7 @@ pub(crate) fn base64url_no_pad(input: &[u8]) -> String {
 }
 
 pub(super) const GMAIL_READ_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+pub(crate) const GMAIL_SEND_SCOPE: &str = "https://www.googleapis.com/auth/gmail.send";
 pub(super) const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
 pub(super) fn oauth_provider_defaults(
@@ -1299,7 +1300,7 @@ pub(super) fn oauth_provider_defaults(
         "gmail" => {
             let mut scopes = vec![GMAIL_READ_SCOPE.to_string()];
             if include_send_scope {
-                scopes.push("https://www.googleapis.com/auth/gmail.send".to_string());
+                scopes.push(GMAIL_SEND_SCOPE.to_string());
             }
             Some((
                 "https://accounts.google.com/o/oauth2/v2/auth",
@@ -2401,6 +2402,18 @@ pub async fn handle_connector_send_request(
         Err(r) => return *r,
     };
     let cid = connector_id.to_string();
+    let is_personal = match run_db(ctx.db, move |db| db.is_personal_connector(&cid)).await {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    if is_personal {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "personal_action_approval_required",
+            "Personal connectors must use the unified /api/personal-connections/actions approval path",
+        );
+    }
+    let cid = connector_id.to_string();
     let rec = match run_db(ctx.db, move |db| db.get_connector_runtime_record(&cid)).await {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -2466,6 +2479,15 @@ pub async fn handle_connector_send_request(
             StatusCode::BAD_REQUEST,
             "connector_id_mismatch",
             "preview.connectorId must match path connector id",
+        );
+    }
+    if matches!(rec.kind.as_str(), "gmail" | "slack")
+        && (preview.attachment_count > 0 || !preview.attachment_sha256s.is_empty())
+    {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "attachments_unsupported",
+            "Attachments are not supported for Gmail and Slack outbound sends",
         );
     }
     let ttl_ms = body.get("ttlMs").and_then(Value::as_i64);
@@ -2722,6 +2744,25 @@ pub async fn handle_connector_send_execute(
         );
     };
 
+    if approval_id.starts_with("pa_appr_") {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "personal_action_approval_required",
+            "Personal action approvals must be executed via /api/personal-connections/actions",
+        );
+    }
+    let cid_check = connector_id.to_string();
+    let is_personal = match run_db(ctx.db, move |db| db.is_personal_connector(&cid_check)).await {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    if is_personal {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "personal_action_approval_required",
+            "Personal connectors must use the unified /api/personal-connections/actions approval path",
+        );
+    }
     let exec_lock = ctx.state.card_commit_lock("outbound_send", &approval_id);
     let _exec_guard = exec_lock.lock().await;
 
@@ -2751,6 +2792,15 @@ pub async fn handle_connector_send_execute(
             StatusCode::BAD_REQUEST,
             "connector_id_mismatch",
             "preview.connectorId must match path connector id",
+        );
+    }
+    if matches!(rec.kind.as_str(), "gmail" | "slack")
+        && (preview.attachment_count > 0 || !preview.attachment_sha256s.is_empty())
+    {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "attachments_unsupported",
+            "Attachments are not supported for Gmail and Slack outbound sends",
         );
     }
 

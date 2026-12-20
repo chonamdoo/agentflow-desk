@@ -8,6 +8,7 @@ pub mod actions;
 pub mod chat;
 pub mod device;
 mod management;
+pub mod reply_drafts;
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
     crate::write::with_write_tx(conn, |tx| {
@@ -132,6 +133,7 @@ fn install_schema(conn: &Connection) -> Result<(), DbError> {
     device::install_schema(conn)?;
     conn.execute_batch(actions::SCHEMA_SQL)?;
     actions::ensure_schema_columns(conn)?;
+    reply_drafts::install_schema(conn)?;
     Ok(())
 }
 
@@ -543,4 +545,30 @@ pub(crate) fn read_permit(
         crate::bot_workflows::personal::check_attempt(tx, a, &permit, who)?;
     }
     Ok(permit)
+}
+
+pub(crate) fn is_personal_connector_on_conn(
+    tx: &Connection,
+    connector_id: &str,
+) -> Result<bool, DbError> {
+    let has_conn: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM personal_connections WHERE connector = ?1)",
+        [connector_id],
+        |r| r.get(0),
+    )?;
+    if has_conn {
+        return Ok(true);
+    }
+    let oauth_src: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM personal_oauth_sources WHERE connector = ?1)",
+        [connector_id],
+        |r| r.get(0),
+    )?;
+    Ok(oauth_src)
+}
+
+impl DeskDb {
+    pub fn is_personal_connector(&self, connector_id: &str) -> Result<bool, DbError> {
+        self.with_conn(|tx| is_personal_connector_on_conn(tx, connector_id))
+    }
 }

@@ -5880,6 +5880,12 @@ async fn handle_bot_subroute(
             if raw_body.get("personalRead").is_some() {
                 return Some(crate::personal_connections::chat::execute(ctx, bot_id).await);
             }
+            if raw_body.get("personalReplyDraft").is_some() {
+                return Some(
+                    crate::personal_connections::reply_drafts::handle_chat_message(ctx, bot_id)
+                        .await,
+                );
+            }
             if let Err(e) = crate::personal_connections::chat::interrupt(ctx).await {
                 return Some(db_error_response(e, &b1));
             }

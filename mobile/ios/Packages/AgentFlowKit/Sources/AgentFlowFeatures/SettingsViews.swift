@@ -344,6 +344,9 @@ public struct SettingsView: View {
                         clientOverride: recallClient
                     )
                 }
+                if page == .personalDevice {
+                    SettingsPersonalDeviceGate(connection: connection)
+                }
                 if page == .flow, let controls {
                     WorkflowDirectory(connection: connection, bots: bots?.state.bots ?? [], router: controls.router) {
                         controls.onSelectPage?(.connectors)

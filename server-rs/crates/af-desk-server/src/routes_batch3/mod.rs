@@ -1357,6 +1357,12 @@ pub async fn try_handle_batch3_with_headers(
                 .await,
         );
     }
+    if crate::personal_connections::reply_drafts::parse_route(method, decoded_path).is_some() {
+        return Some(
+            crate::personal_connections::reply_drafts::handle_route(method, decoded_path, ctx)
+                .await,
+        );
+    }
     if *method == Method::PUT && decoded_path == crate::personal_connections::chat::GRANT {
         return Some(crate::personal_connections::chat::permission(ctx).await);
     }
