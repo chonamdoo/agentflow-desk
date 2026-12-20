@@ -6,16 +6,19 @@ import type {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlugZap, RefreshCw, Search, Settings2, ShieldCheck, Trash2 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
+import { getCatalogCopy } from "@/components/channels/catalog-i18n";
 import {
   type ExternalConnectorKind,
   type ExternalConnectorState,
   type ExternalConnectorStatus,
   fetchUnifiedConnectors,
+  MESSENGER_PROVIDER_LABELS,
 } from "@/components/channels/channels-api";
 import { ConnectWizardModal } from "@/components/channels/connect-wizard-modal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { type BotOptionItem, McpInstallDrawer } from "./McpInstallDrawer";
 import {
   evaluateMcpInstallState,
@@ -110,6 +113,8 @@ const BUILTIN_CONNECTOR_ENTRIES: readonly BuiltinConnectorCatalogEntry[] = [
   },
 ];
 
+const slackAliases = ["슬랙"];
+
 function matchesSearchQuery(
   query: string,
   fields: readonly string[],
@@ -117,8 +122,8 @@ function matchesSearchQuery(
 ): boolean {
   if (!query) return true;
   return (
-    fields.some((field) => field.toLowerCase().includes(query)) ||
-    tags.some((tag) => tag.toLowerCase().includes(query))
+    fields.some((field) => field.normalize().toLowerCase().includes(query)) ||
+    tags.some((tag) => tag.normalize().toLowerCase().includes(query))
   );
 }
 
@@ -132,10 +137,15 @@ function connectorStatusLabel(state: ExternalConnectorState | null): string {
 
 export interface McpMarketplaceViewProps {
   readonly bots?: readonly BotOptionItem[];
+  readonly onManageChannels?: () => void;
   readonly projectId?: string | null;
 }
 
-export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketplaceViewProps) {
+export function McpMarketplaceView({
+  bots = [],
+  projectId = null,
+  onManageChannels,
+}: McpMarketplaceViewProps) {
   const client = useClient();
   const queryClient = useQueryClient();
   const [category, setCategory] = useState<MarketplaceFilterCategory>("all");
@@ -316,33 +326,40 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
     return map;
   }, [connectors]);
 
+  const copy = getCatalogCopy(useI18n().lang);
+  const query = search.trim().normalize().toLowerCase();
+  const showChannelManagement =
+    Boolean(onManageChannels) &&
+    query.length > 0 &&
+    (category === "all" || category === "collab_messenger") &&
+    matchesSearchQuery(query, [MESSENGER_PROVIDER_LABELS.slack], slackAliases);
   const filteredEntries = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    if (catalogQuery.isError) return [];
     return entries.filter((entry) => {
       if (category !== "all" && entry.category !== category) {
         return false;
       }
       return matchesSearchQuery(
-        q,
+        query,
         [entry.name, entry.titleKo, entry.summaryKo, entry.publisher],
-        entry.tags,
+        entry.id === "slack" ? [...entry.tags, ...slackAliases] : entry.tags,
       );
     });
-  }, [entries, category, search]);
+  }, [entries, category, query, catalogQuery.isError]);
 
   const filteredConnectors = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    if (catalogQuery.isError) return [];
     return BUILTIN_CONNECTOR_ENTRIES.filter((entry) => {
       if (category !== "all" && entry.category !== category) {
         return false;
       }
       return matchesSearchQuery(
-        q,
+        query,
         [entry.id, entry.titleKo, entry.summaryKo, entry.publisher],
         entry.tags,
       );
     });
-  }, [category, search]);
+  }, [category, query, catalogQuery.isError]);
 
   return (
     <div className="flex flex-col gap-5" data-testid="mcp-marketplace-view">
@@ -595,15 +612,35 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
           })}
         </div>
 
-        {catalogQuery.isError ? null : filteredEntries.length === 0 &&
-          filteredConnectors.length === 0 ? (
-          <div className="well p-4 text-xs text-fg3" data-testid="mcp-marketplace-empty">
-            {entries.length === 0 && !search.trim()
-              ? "카탈로그가 비어 있습니다. 새로고침을 눌러 주세요."
-              : "검색 조건에 맞는 MCP·커넥터가 없습니다."}
-          </div>
+        {!showChannelManagement &&
+        filteredEntries.length === 0 &&
+        filteredConnectors.length === 0 ? (
+          !catalogQuery.isError && (
+            <div className="well p-4 text-xs text-fg3" data-testid="mcp-marketplace-empty">
+              {entries.length === 0 && !search.trim()
+                ? "카탈로그가 비어 있습니다. 새로고침을 눌러 주세요."
+                : "검색 조건에 맞는 MCP·커넥터가 없습니다."}
+            </div>
+          )
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2" data-testid="mcp-catalog-grid">
+            {showChannelManagement && (
+              <div className="card flex flex-col justify-between gap-3 p-4">
+                <div className="space-y-2">
+                  <h3 className="t-ui font-semibold text-fg">{copy.slackChannelTitle}</h3>
+                  <p className="text-xs text-fg2">{copy.channelManagementHint}</p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="self-end"
+                  onClick={onManageChannels}
+                >
+                  {copy.openChannelManagement}
+                </Button>
+              </div>
+            )}
             {filteredEntries.map((entry) => {
               const existing = installs.find((i) => i.catalogId === entry.id) ?? null;
               return (

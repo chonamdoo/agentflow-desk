@@ -135,7 +135,10 @@ export function AgentsPage({ tab, projectId }: { tab: AgentTab; projectId: strin
                   </button>
                 </div>
                 {mcpSubTab === "marketplace" ? (
-                  <McpMarketplaceView projectId={scope} />
+                  <McpMarketplaceView
+                    projectId={scope}
+                    onManageChannels={() => void navigate({ to: "/channels" })}
+                  />
                 ) : (
                   <McpServers projectId={scope} />
                 )}
