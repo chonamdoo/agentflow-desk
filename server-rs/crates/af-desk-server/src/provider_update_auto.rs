@@ -1016,17 +1016,21 @@ pub enum VerificationPhase {
     PostUpdate,
 }
 
+pub struct AccountAuthProbeInput<'a> {
+    pub phase: VerificationPhase,
+    pub provider: SupportedProvider,
+    pub account_id: &'a str,
+    pub account_row: &'a Value,
+    pub data_dir: &'a Path,
+    pub bin: &'a Path,
+    pub probe_env: &'a SetupProbeEnv,
+}
+
 pub trait PostUpdateProbeHook: Send + Sync {
-    fn probe_account_auth(
-        &self,
-        phase: VerificationPhase,
-        provider: SupportedProvider,
-        account_id: &str,
-        account_row: &Value,
-        data_dir: &Path,
-        bin: &Path,
-        probe_env: &SetupProbeEnv,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + '_>>;
+    fn probe_account_auth<'a>(
+        &'a self,
+        input: AccountAuthProbeInput<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + 'a>>;
 
     fn probe_models(
         &self,
@@ -1060,19 +1064,17 @@ pub trait PostUpdateProbeHook: Send + Sync {
 pub struct DefaultPostUpdateProbeHook;
 
 impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
-    fn probe_account_auth(
-        &self,
-        _phase: VerificationPhase,
-        provider: SupportedProvider,
-        account_id: &str,
-        account_row: &Value,
-        data_dir: &Path,
-        bin: &Path,
-        probe_env: &SetupProbeEnv,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + '_>>
+    fn probe_account_auth<'a>(
+        &'a self,
+        input: AccountAuthProbeInput<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + 'a>>
     {
-        let bin = bin.to_path_buf();
-        let probe_env_owned = probe_env.clone();
+        let provider = input.provider;
+        let account_id = input.account_id;
+        let account_row = input.account_row;
+        let data_dir = input.data_dir;
+        let bin = input.bin.to_path_buf();
+        let probe_env_owned = input.probe_env.clone();
         let profile_isolation = account_row
             .get("profileIsolation")
             .and_then(Value::as_str)
@@ -1347,7 +1349,15 @@ pub async fn capture_verification_snapshot(
         provider_account_ids.insert(account_id.to_string());
         let enabled = row.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         let auth_state = hook
-            .probe_account_auth(phase, provider, account_id, row, data_dir, bin, probe_env)
+            .probe_account_auth(AccountAuthProbeInput {
+                phase,
+                provider,
+                account_id,
+                account_row: row,
+                data_dir,
+                bin,
+                probe_env,
+            })
             .await;
         accounts.insert(
             account_id.to_string(),

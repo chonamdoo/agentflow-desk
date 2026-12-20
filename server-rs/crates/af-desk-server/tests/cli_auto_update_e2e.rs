@@ -19,9 +19,9 @@ use af_desk_server::provider_update::{
 };
 use af_desk_server::provider_update_auto::{
     AUTO_UPDATE_RETRY_BACKOFF_SECS, AUTO_UPDATE_SOAK_WINDOW_SECS, AccountAuthCheckState,
-    AutoUpdateCandidateSnapshot, AutoUpdateCandidateSource, DEFAULT_AUTH_FLOW_LEASE_SECS,
-    PostUpdateProbeHook, SkillVerificationEntry, SyntheticAutoUpdateClock, VerificationPhase,
-    format_epoch_rfc3339,
+    AccountAuthProbeInput, AutoUpdateCandidateSnapshot, AutoUpdateCandidateSource,
+    DEFAULT_AUTH_FLOW_LEASE_SECS, PostUpdateProbeHook, SkillVerificationEntry,
+    SyntheticAutoUpdateClock, VerificationPhase, format_epoch_rfc3339,
 };
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
@@ -105,30 +105,24 @@ impl ControlledProbeHook {
 }
 
 impl PostUpdateProbeHook for ControlledProbeHook {
-    fn probe_account_auth(
-        &self,
-        phase: VerificationPhase,
-        _provider: SupportedProvider,
-        account_id: &str,
-        _account_row: &Value,
-        _data_dir: &Path,
-        _bin: &Path,
-        _probe_env: &SetupProbeEnv,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + '_>>
+    fn probe_account_auth<'a>(
+        &'a self,
+        input: AccountAuthProbeInput<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + 'a>>
     {
         self.auth_probe_calls.fetch_add(1, Ordering::SeqCst);
-        let state = match phase {
+        let state = match input.phase {
             VerificationPhase::PreUpdate => self
                 .pre_auth
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(account_id)
+                .get(input.account_id)
                 .cloned(),
             VerificationPhase::PostUpdate => self
                 .post_auth
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(account_id)
+                .get(input.account_id)
                 .cloned(),
         }
         .unwrap_or(AccountAuthCheckState::Authenticated { identity: None });
@@ -1694,16 +1688,10 @@ struct RevokeDuringPreUpdateHook {
 }
 
 impl PostUpdateProbeHook for RevokeDuringPreUpdateHook {
-    fn probe_account_auth(
-        &self,
-        _phase: VerificationPhase,
-        _provider: SupportedProvider,
-        _account_id: &str,
-        _account_row: &Value,
-        _data_dir: &Path,
-        _bin: &Path,
-        _probe_env: &SetupProbeEnv,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + '_>>
+    fn probe_account_auth<'a>(
+        &'a self,
+        _input: AccountAuthProbeInput<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + 'a>>
     {
         Box::pin(async move { AccountAuthCheckState::Authenticated { identity: None } })
     }
