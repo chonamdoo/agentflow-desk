@@ -14,11 +14,13 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -348,12 +350,12 @@ internal fun UnifiedChatComposer(
                     Modifier
                         .fillMaxWidth()
                         .padding(horizontal = AgentFlowLegacySpacing.dp13)
-                        .padding(top = AgentFlowSpacing.s3u),
+                        .padding(top = AgentFlowSpacing.s2_5u),
                 ) {
                     val chipWidth = if (attachments.size == 2) maxWidth * 0.47f else maxWidth
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         attachments.forEach { attachment ->
@@ -374,7 +376,7 @@ internal fun UnifiedChatComposer(
                     .padding(
                         start = sideInset,
                         end = sideInset,
-                        top = if (hasFiles) AgentFlowSpacing.s2_5u else AgentFlowComposerMetrics.topInset,
+                        top = if (hasFiles) AgentFlowSpacing.s2u else AgentFlowComposerMetrics.topInset,
                         bottom = AgentFlowComposerMetrics.controlInset,
                     ),
             ) {
@@ -677,43 +679,52 @@ private fun ComposerAttachmentChip(
     val tokens = AgentFlowTokens.colors
     val colors = tokens.voiceComposer
     val shape = RoundedCornerShape(AgentFlowRadius.md)
-    Row(
-        modifier = Modifier
-            .widthIn(max = maxWidth)
-            .testTag("composer-attachment-${attachment.id}")
-            .heightIn(min = AgentFlowLegacySpacing.dp44)
-            .clip(shape)
-            .background(colors.chip, shape)
-            .padding(start = AgentFlowSpacing.s2u, end = if (onRemove == null) AgentFlowSpacing.s2u else 0.dp),
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3),
-        verticalAlignment = Alignment.CenterVertically,
+    Box(
+        modifier = Modifier.heightIn(min = AgentFlowComponentSize.controlMd),
+        contentAlignment = Alignment.CenterStart,
     ) {
-        Icon(
-            imageVector = Icons.AutoMirrored.Outlined.InsertDriveFile,
-            contentDescription = null,
-            tint = colors.fg,
-            modifier = Modifier.size(AgentFlowSpacing.s4u),
-        )
-        Text(
-            text = attachment.name,
-            style = MaterialTheme.typography.labelMedium.copy(
-                fontSize = AgentFlowLegacyTypeScale.size12_5,
-                letterSpacing = MaterialTheme.typography.labelSmall.letterSpacing,
-                lineHeight = MaterialTheme.typography.labelLarge.lineHeight,
-                lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
-            ),
-            color = colors.fg,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false).widthIn(max = 160.dp),
-        )
+        Row(
+            modifier = Modifier
+                .padding(end = AgentFlowSpacing.s1u)
+                .widthIn(max = maxWidth)
+                .testTag("composer-attachment-${attachment.id}")
+                .heightIn(min = AgentFlowLegacySpacing.dp44)
+                .clip(shape)
+                .background(colors.chip, shape)
+                .padding(start = AgentFlowSpacing.s2u, end = if (onRemove == null) AgentFlowSpacing.s2u else 0.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Outlined.InsertDriveFile,
+                contentDescription = null,
+                tint = colors.fg,
+                modifier = Modifier.size(AgentFlowSpacing.s4u),
+            )
+            Text(
+                text = attachment.name,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontSize = AgentFlowLegacyTypeScale.size12_5,
+                    letterSpacing = MaterialTheme.typography.labelSmall.letterSpacing,
+                    lineHeight = MaterialTheme.typography.labelLarge.lineHeight,
+                    lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+                ),
+                color = colors.fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false).widthIn(max = 160.dp),
+            )
+            if (onRemove != null) {
+                Spacer(Modifier.width(AgentFlowComponentSize.controlMd - AgentFlowSpacing.s2u))
+            }
+        }
         if (onRemove != null) {
             val removeInteraction = remember { MutableInteractionSource() }
             val removeFocused by removeInteraction.collectIsFocusedAsState()
             Box(
                 modifier = Modifier
-                    .size(width = 40.dp, height = 44.dp)
-                    .clip(CircleShape)
+                    .align(Alignment.CenterEnd)
+                    .size(AgentFlowComponentSize.controlMd)
                     .then(
                         if (removeFocused) {
                             Modifier.border(AgentFlowBorder.thick, tokens.ring, CircleShape)

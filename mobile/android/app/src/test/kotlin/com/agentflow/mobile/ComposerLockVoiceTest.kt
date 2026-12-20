@@ -11,13 +11,18 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.AnnotatedString
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
@@ -102,6 +107,32 @@ class ComposerLockVoiceTest {
                     voiceController = voice,
                 )
             }
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun attachmentRemoveHitsOnlyItsOwn48dpArea() {
+        val files = listOf("first", "second").map { ChatAttachmentDraft(it, "$it.txt", "text/plain", "YQ==", 1L) }
+        val removed = mutableListOf<String>()
+        show(files) { removed += it }
+        val density = compose.density.density
+        files.forEachIndexed { index, file ->
+            val center = compose.onAllNodesWithContentDescription("첨부 삭제")[index].fetchSemanticsNode().boundsInRoot.center
+            fun tap(x: Int, y: Int) {
+                compose.onRoot().performTouchInput { click(center + Offset(x * density, y * density)) }
+                compose.waitForIdle()
+            }
+            for (x in listOf(-23, 23)) {
+                for (y in listOf(-23, 23)) {
+                    tap(x, y)
+                    assertEquals(listOf(file.id), removed)
+                    removed.clear()
+                }
+            }
+            tap(25, 0)
+            tap(-25, 0)
+            assertTrue(removed.isEmpty())
         }
     }
 
