@@ -435,7 +435,7 @@ private fun ThreadBotRow(
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            BotAvatar(seed = bot.botId, state = bot.characterState, size = 44.dp)
+            BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 44.dp)
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 Text(bot.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 Text(

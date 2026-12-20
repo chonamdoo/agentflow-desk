@@ -531,6 +531,7 @@ object DeskMappers {
                 cardState = if (pending > 0) CardState.NEEDS_YOU else state,
                 characterState = mapCharacterState(if (pending > 0) CardState.NEEDS_YOU else state, estopped),
                 pendingCount = pending,
+                identitySeed = bot.identitySeed,
             )
         }
 

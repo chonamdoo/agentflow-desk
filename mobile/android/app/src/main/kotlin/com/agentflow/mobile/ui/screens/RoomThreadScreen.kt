@@ -297,7 +297,7 @@ fun RoomThreadScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val workingCard = remember(state.activeProgress, visibleAwaitingSinceMs, room, liveNowMs, progressStartedAtMs) {
+    val workingCard = remember(state.activeProgress, visibleAwaitingSinceMs, room, memberBots, liveNowMs, progressStartedAtMs) {
         val progress = state.activeProgress
         val awaitingSinceMs = visibleAwaitingSinceMs
         when {
@@ -305,6 +305,7 @@ fun RoomThreadScreen(
                 progress = progress,
                 nowMs = liveNowMs,
                 startedAtMs = progressStartedAtMs,
+                identitySeed = memberBots.firstOrNull { it.botId == progress.botId }?.avatarSeed ?: progress.botId,
             )
             awaitingSinceMs != null && room != null -> buildRoomAwaitingWorkingCard(
                 roomId = room.roomId,
@@ -661,6 +662,7 @@ internal fun buildRoomProgressWorkingCard(
     progress: RoomProgressState,
     nowMs: Long,
     startedAtMs: Long,
+    identitySeed: String = progress.botId,
 ): WorkingCardModel {
     val silentMs = if (progress.updatedAtEpochMs > 0L) {
         (nowMs - progress.updatedAtEpochMs).coerceAtLeast(0L)
@@ -684,7 +686,7 @@ internal fun buildRoomProgressWorkingCard(
     val elapsedMs = (nowMs - startedAtMs).coerceAtLeast(0L)
     return WorkingCardModel(
         id = "room-progress-${progress.roomId}-${progress.botId}",
-        bot = WorkingBotSubject.fromSeed(progress.displayName.ifBlank { progress.botId }, progress.botId),
+        bot = WorkingBotSubject.fromSeed(progress.displayName.ifBlank { progress.botId }, identitySeed),
         plain = false,
         stage = stage,
         status = status,

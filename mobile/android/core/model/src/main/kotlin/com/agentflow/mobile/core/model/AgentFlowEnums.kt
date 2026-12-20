@@ -186,16 +186,18 @@ enum class AgentHueSlot {
 enum class BotSilhouette { CIRCLE, HEX, DROP, TRI, CLOUD, SHIELD, EGG }
 
 /** Same FNV-1a derivation as the desktop `botIdentity(seed)`, so one bot looks the same everywhere. */
-data class BotIdentity(val silhouette: BotSilhouette, val hue: AgentHueSlot) {
+data class BotIdentity(val silhouette: BotSilhouette, val hue: AgentHueSlot, val preset: Int? = null) {
     companion object {
+        private val presets = (0..15).associateBy { "preset:$it" }
+
         fun of(seed: String): BotIdentity {
             var hash = -2128831035 // 2166136261 as Int
             for (ch in seed) {
                 hash = hash xor ch.code
                 hash *= 16777619
             }
-            val index = Math.abs(hash.toLong()).toInt() % BotSilhouette.entries.size
-            return BotIdentity(BotSilhouette.entries[index], AgentHueSlot.entries[index])
+            val index = (kotlin.math.abs(hash.toLong()) % BotSilhouette.entries.size).toInt()
+            return BotIdentity(BotSilhouette.entries[index], AgentHueSlot.entries[index], presets[seed])
         }
     }
 }
