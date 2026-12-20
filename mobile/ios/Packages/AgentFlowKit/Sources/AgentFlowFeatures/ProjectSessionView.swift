@@ -178,7 +178,8 @@ public struct ProjectSessionView: View {
 
                 let choiceSession = state.session ?? cachedSession
                 let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
-                let choiceBlocked = choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
+                let disconnected = connectionStore.map { $0.state.activeProfile == nil || $0.state.requiresRepair } ?? false
+                let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
                     let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
@@ -424,7 +425,7 @@ public struct ProjectSessionView: View {
                         .textSelection(.enabled)
                     case .fence(let fenceIndex):
                         if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
-                            coreBlockView(core, canChoose: canChoose)
+                            coreBlockView(core, messageId: message.id, canChoose: canChoose)
                         }
                     }
                 }
@@ -436,17 +437,27 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func coreBlockView(_ core: CoreGenUiBlock, canChoose: Bool) -> some View {
-        let isSubmitted = submittedChoiceBlockIds.contains(core.block.id) || !core.isSelectable
-        GenUiFrameView(
-            block: core.block,
-            isSubmitted: isSubmitted,
-            onSelectChoice: core.isSelectable && canChoose ? { optionId in
-                guard let option = core.selectableOption(id: optionId) else { return }
-                pendingChoiceBlockId = core.block.id
-                store.send(.submitChoice(option.title))
-            } : nil
-        )
+    private func coreBlockView(_ core: CoreGenUiBlock, messageId: String, canChoose: Bool) -> some View {
+        let active = canChoose && !submittedChoiceBlockIds.contains(messageId)
+        let enabled = active && (core.isSelectable || core.canSubmitForm)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            GenUiFrameView(
+                block: core.block,
+                isSubmitted: !enabled,
+                onSubmitForReview: { values in
+                    guard active, let text = core.formMessage(values: values) else { return }
+                    pendingChoiceBlockId = messageId
+                    store.send(.submitChoice(text))
+                },
+                onSelectChoice: core.isSelectable && active ? { optionId in
+                    guard let option = core.selectableOption(id: optionId) else { return }
+                    pendingChoiceBlockId = messageId
+                    store.send(.submitChoice(option.title))
+                } : nil,
+                sessionInput: !core.block.isSubmitted
+            )
+            .id(messageId + ":" + core.block.id)
+        }
     }
 
     @ViewBuilder

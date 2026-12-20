@@ -709,9 +709,11 @@ impl DeskDb {
             return Ok(saved);
         }
         if !is_owner
-            && patch
-                .get("providers")
-                .is_some_and(|p| !p.is_object() || p.get("agyReadOnlySandbox").is_some())
+            && patch.get("providers").is_some_and(|p| {
+                !p.is_object()
+                    || p.get("agyReadOnlySandbox").is_some()
+                    || p.get("cliAutoUpdate").is_some()
+            })
         {
             return Err(DbError::Forbidden {
                 code: "owner_required",

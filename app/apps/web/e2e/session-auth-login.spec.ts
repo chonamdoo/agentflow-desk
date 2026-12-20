@@ -109,8 +109,17 @@ test.describe("a turn the provider rejects for authentication", () => {
 
     await page.goto(`${server.url}/sessions/${sid}`);
     const headline = (error?.message ?? "").split("\n")[0] ?? "";
-    await expect(page.getByText(headline).first()).toBeVisible();
-    const signIn = page.getByRole("button", { name: /^(Sign in|로그인)$/ });
+    expect(headline).toContain("Invalid API key");
+    const card = page
+      .getByRole("status")
+      .filter({ hasText: /Claude 로그인이 만료됐어요|Your Claude sign-in expired/ });
+    await expect(card.locator("strong")).toBeVisible();
+    const details = card.locator("details");
+    await expect(details).toHaveJSProperty("open", false);
+    const signIn = card.getByRole("button", { name: /^(Sign in again|다시 로그인)$/ });
+    await expect(signIn).toBeVisible();
+    await details.locator("summary").click();
+    await expect(details.getByText(headline).first()).toBeVisible();
     await expect(signIn).toBeVisible();
 
     await signIn.click();
