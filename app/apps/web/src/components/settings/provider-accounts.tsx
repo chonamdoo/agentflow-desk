@@ -1036,7 +1036,7 @@ export function ProviderAccountsSettings({
                                     type="button"
                                     data-testid={`provider-account-detail-btn-${account.id}`}
                                     onClick={() => setDetailAccountId(account.id)}
-                                    className="flex min-w-0 flex-1 items-center justify-between gap-[var(--s3u)] text-left"
+                                    className="flex min-w-0 grow basis-1/2 items-center justify-between gap-[var(--s3u)] text-left"
                                   >
                                     <div className="min-w-0 space-y-[var(--s0_5u)]">
                                       <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
@@ -1084,7 +1084,7 @@ export function ProviderAccountsSettings({
                                     </div>
                                     <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
                                   </button>
-                                  <div className="flex items-center gap-[var(--s1_5u)]">
+                                  <div className="ml-auto flex items-center gap-[var(--s1_5u)]">
                                     {account.authMode === "subscription_cli" && (
                                       <Button
                                         type="button"
@@ -1170,7 +1170,7 @@ export function ProviderAccountsSettings({
           {detailAccount && detailProviderId && (
             <>
               <DialogHeader>
-                <DialogTitle>
+                <DialogTitle className="mr-[var(--sz-control-lg)] leading-snug [overflow-wrap:anywhere]">
                   {providerLabel(detailProviderId)} ·{" "}
                   {effectiveAccountDisplayName(detailAccount, detailSameProvider)}
                 </DialogTitle>
