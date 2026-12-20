@@ -86,12 +86,7 @@ test("bundled v1.0 bot form keeps server values after reload without sending a s
   await page.screenshot({ path: test.info().outputPath("bundled-form-replay.png") });
 });
 
-test("w7c-1d a2ui form validation, toggle switch, approval execution, and reload persistence", async ({
-  page,
-}) => {
-  const pageErrors: string[] = [];
-  page.on("pageerror", (err) => pageErrors.push(err.message));
-
+async function createW7cBot(page: Page) {
   await authenticate(page);
 
   const botRes = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api/bots`, {
@@ -111,6 +106,93 @@ test("w7c-1d a2ui form validation, toggle switch, approval execution, and reload
   };
   const botId = botJson.bot?.botId ?? botJson.botId ?? "";
   expect(botId).toBeTruthy();
+  return botId;
+}
+
+test("legacy bot form wire rejects regex without persisting and accepts a required check", async ({
+  page,
+}) => {
+  const botId = await createW7cBot(page);
+  const url = `${env("CODEDEN_E2E_URL")}/api/bots/${encodeURIComponent(botId)}/genui`;
+  const post = (condition: Record<string, unknown>) =>
+    page.request.fetch(url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+      data: {
+        blockId: "blk-w7c-web-form",
+        content: {
+          a2ui: {
+            surfaceId: "blk-w7c-web-form",
+            catalogId: "agentflow.a2ui.v1",
+            root: "root",
+            components: [
+              { id: "root", component: "Card", child: "form_col" },
+              { id: "heading", component: "Text", text: "배포 대상 설정" },
+              {
+                id: "targetEnv",
+                component: "TextField",
+                label: "대상 환경",
+                value: { "@path": "/targetEnv" },
+                "@checks": [
+                  {
+                    condition,
+                    message: "대상 환경을 확인해 주세요.",
+                  },
+                ],
+              },
+              {
+                id: "submit_btn",
+                component: "Button",
+                label: "검토 요청 보내기",
+                action: { name: "deploy.request" },
+              },
+              {
+                id: "form_col",
+                component: "Column",
+                children: ["heading", "targetEnv", "submit_btn"],
+              },
+            ],
+            dataModel: { targetEnv: "" },
+          },
+        },
+      },
+    });
+  const rejected = await post({
+    "@call": "regex",
+    args: { value: { "@path": "/targetEnv" }, pattern: "^[a-z0-9-]{3,}$" },
+  });
+  expect(rejected.status()).toBe(400);
+  expect(await rejected.json()).toMatchObject({ error: { code: "invalid_genui_block" } });
+  const list = await page.request.get(url, {
+    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+  });
+  expect(list.status()).toBe(200);
+  expect(await list.json()).toMatchObject({ blocks: [] });
+
+  const accepted = await post({ "@call": "required", args: { value: { "@path": "/targetEnv" } } });
+  expect(accepted.status()).toBe(201);
+  expect(await accepted.json()).toMatchObject({ blockId: "blk-w7c-web-form", status: "open" });
+});
+
+test("w7c-1d a2ui form validation, toggle switch, approval execution, and reload persistence", async ({
+  page,
+}) => {
+  const pageErrors: string[] = [];
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  const botId = await createW7cBot(page);
+  const genuiPath = `/api/bots/${encodeURIComponent(botId)}/genui`;
+  const submissions: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (
+      request.method() === "POST" &&
+      path.startsWith(`${genuiPath}/`) &&
+      path.endsWith("/submit")
+    ) {
+      submissions.push(path);
+    }
+  });
 
   const togglePostRes = await page.request.fetch(
     `${env("CODEDEN_E2E_URL")}/api/bots/${encodeURIComponent(botId)}/genui`,
@@ -137,58 +219,28 @@ test("w7c-1d a2ui form validation, toggle switch, approval execution, and reload
   );
   expect(togglePostRes.status()).toBe(201);
 
-  const formPostRes = await page.request.fetch(
-    `${env("CODEDEN_E2E_URL")}/api/bots/${encodeURIComponent(botId)}/genui`,
-    {
-      method: "POST",
-      headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
-      data: {
-        blockId: "blk-w7c-web-form",
-        content: {
-          a2ui: {
-            surfaceId: "blk-w7c-web-form",
-            catalogId: "agentflow.a2ui.v1",
-            root: "root",
-            components: [
-              { id: "root", component: "Card", child: "form_col" },
-              { id: "heading", component: "Text", text: "배포 대상 설정" },
-              {
-                id: "targetEnv",
-                component: "TextField",
-                label: "대상 환경",
-                value: { "@path": "/targetEnv" },
-                "@checks": [
-                  {
-                    condition: {
-                      "@call": "regex",
-                      args: {
-                        value: { "@path": "/targetEnv" },
-                        pattern: "^[a-z0-9-]{3,}$",
-                      },
-                    },
-                    message: "대상 환경은 영문 소문자·숫자·하이픈 3자 이상이어야 합니다.",
-                  },
-                ],
-              },
-              {
-                id: "submit_btn",
-                component: "Button",
-                label: "검토 요청 보내기",
-                action: { name: "deploy.request" },
-              },
-              {
-                id: "form_col",
-                component: "Column",
-                children: ["heading", "targetEnv", "submit_btn"],
-              },
-            ],
-            dataModel: { targetEnv: "" },
-          },
-        },
-      },
+  const formPostRes = await page.request.post(`${env("CODEDEN_E2E_URL")}${genuiPath}`, {
+    headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+    data: {
+      blockId: "blk-w7c-web-form",
+      express: `<a2ui>
+$/targetEnv = ""
+targetEnv = TextField("대상 환경", $/targetEnv, required=true)
+root = Card(Column([
+  Text("배포 대상 설정"),
+  targetEnv,
+  Button(Text("검토 요청 보내기"), action=Event("deploy.request"))
+]))
+</a2ui>`,
     },
-  );
+  });
   expect(formPostRes.status()).toBe(201);
+  expect(await formPostRes.json()).toMatchObject({
+    blockId: "blk-w7c-web-form",
+    content: {
+      a2ui: { version: "1.0", surfaceId: "blk-w7c-web-form", catalogId: "agentflow.a2ui.v1" },
+    },
+  });
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/bots/${encodeURIComponent(botId)}`);
   await expect(page.getByTestId("bot-genui-mount")).toBeVisible();
@@ -202,17 +254,24 @@ test("w7c-1d a2ui form validation, toggle switch, approval execution, and reload
 
   const genUiForm = page.locator('[data-slot="genui-form"]');
   await expect(genUiForm).toBeVisible();
+  const envInput = genUiForm.locator('input[name="targetEnv"]');
+  await expect(envInput).toHaveAttribute("required", "");
+  await genUiForm.locator('button[type="submit"]').click();
+  await expect(genUiForm.locator('input[name="targetEnv"]:invalid')).toBeVisible();
+  expect(submissions).toEqual([]);
+  await envInput.fill("   ");
   await genUiForm.locator('button[type="submit"]').click();
   await expect(genUiForm.locator('[data-slot="genui-field-error"]')).toBeVisible();
   await expect(page.getByTestId("bot-inline-approvals")).toHaveCount(0);
 
-  const envInput = genUiForm.locator('input[name="targetEnv"]');
+  expect(submissions).toEqual([]);
   await envInput.fill("staging-eu");
   await expect(genUiForm.locator('[data-slot="genui-field-error"]')).toHaveCount(0);
   await genUiForm.locator('button[type="submit"]').click();
 
   const inlineApprovals = page.getByTestId("bot-inline-approvals");
   await expect(inlineApprovals).toBeVisible({ timeout: 15_000 });
+  expect(submissions).toEqual([`${genuiPath}/blk-w7c-web-form/submit`]);
   const approveButton = inlineApprovals
     .locator("article button")
     .filter({ hasText: /승인|Approve/ })
@@ -233,5 +292,6 @@ test("w7c-1d a2ui form validation, toggle switch, approval execution, and reload
     page.locator('[data-testid^="bot-chat-msg-"]').filter({ hasText: "ok" }).first(),
   ).toBeVisible({ timeout: 15_000 });
 
+  expect(submissions).toEqual([`${genuiPath}/blk-w7c-web-form/submit`]);
   expect(pageErrors).toEqual([]);
 });

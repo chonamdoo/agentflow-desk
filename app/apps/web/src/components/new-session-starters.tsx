@@ -186,7 +186,7 @@ export function NewSessionStarters({
   const guideTriggerRef = useRef<HTMLButtonElement>(null);
   const issueTriggerRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
-  const detailSectionRef = useCallback((node: HTMLElement | null) => {
+  const revealSection = useCallback((node: HTMLElement | null) => {
     node?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, []);
 
@@ -942,7 +942,7 @@ export function NewSessionStarters({
               </div>
               {selectedIssue && (
                 <section
-                  ref={detailSectionRef}
+                  ref={revealSection}
                   data-testid="starter-issue-detail"
                   data-issue-number={selectedIssue.number}
                   aria-label={copy.issueDetailTitle}
@@ -1054,7 +1054,7 @@ export function NewSessionStarters({
                 aria-expanded={guideOpen}
                 onClick={() => setGuideOpen((open) => !open)}
                 className={cn(
-                  "flex min-h-11 w-full flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border bg-[var(--s2)] p-[var(--s4u)] text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors duration-[var(--dur-1)] hover:border-[var(--line-2)] hover:bg-[var(--s3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]",
+                  "flex min-h-11 w-full flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border bg-[var(--s2)] px-[var(--s4u)] py-[var(--s2u)] sm:py-[var(--s4u)] text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors duration-[var(--dur-1)] hover:border-[var(--line-2)] hover:bg-[var(--s3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]",
                   guideOpen ? "border-[var(--line-2)] bg-[var(--s3)]" : "border-[var(--line)]",
                 )}
               >
@@ -1086,7 +1086,7 @@ export function NewSessionStarters({
                       requestStarterFill(example.prompt, null, event.currentTarget)
                     }
                     className={cn(
-                      "flex min-h-11 w-full flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] p-[var(--s4u)] text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors duration-[var(--dur-1)] hover:border-[var(--line-2)] hover:bg-[var(--s3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-50",
+                      "flex min-h-11 w-full flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s4u)] py-[var(--s2u)] sm:py-[var(--s4u)] text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors duration-[var(--dur-1)] hover:border-[var(--line-2)] hover:bg-[var(--s3)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)] disabled:cursor-not-allowed disabled:opacity-50",
                       hiddenOnCompactMobile && "hidden sm:flex",
                     )}
                   >
@@ -1144,6 +1144,7 @@ export function NewSessionStarters({
 
       {guideOpen && (
         <section
+          ref={revealSection}
           data-testid="new-session-guide"
           aria-label={copy.guideTitle}
           className="mt-[var(--s3u)] rounded-[var(--r-xl)] border border-[var(--line-2)] bg-[var(--s2)] p-[var(--s4u)] text-left shadow-[var(--lift-1)]"

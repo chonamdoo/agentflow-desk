@@ -20,15 +20,9 @@ for (const language of ["en", "ko"]) {
           return res.json();
         };
         await page.setViewportSize({ width: 1280, height: 800 });
-        await page.addInitScript((preference) => {
-          localStorage.setItem(
-            "codeden.theme",
-            JSON.stringify({ state: { preference }, version: 0 }),
-          );
-        }, theme);
         await page.goto(server.launchUrl);
         await api("POST", "/setup/complete", {});
-        await api("PATCH", "/settings", { appearance: { language } });
+        await api("PATCH", "/settings", { appearance: { language, theme } });
         const { project } = await api("POST", "/projects", { path: server.repo });
         expect(project.autonomyMode).toBe("assisted");
         const path = `/projects/${project.id}`;

@@ -54,6 +54,7 @@ pub mod project_materials;
 pub mod prompt_compaction;
 pub mod provider_secrets_store;
 pub mod provider_update;
+pub mod provider_update_auto;
 pub mod providers;
 pub mod proxy;
 pub mod pty_registry;

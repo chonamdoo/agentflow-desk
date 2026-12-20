@@ -2063,6 +2063,42 @@ mod tests {
     }
 
     #[test]
+    fn express_authoring_skill_examples_compile_and_replay_without_dispatch() {
+        let skill = af_skill_bundle::registry::reviewed_releases()
+            .expect("reviewed skills")
+            .iter()
+            .find(|s| s.id == "a2ui-express" && s.release.version == "1.0.0")
+            .expect("authoring skill");
+        let instructions = &skill.parsed.instructions_md;
+        assert!(build(instructions).is_empty());
+        let examples: Vec<_> = instructions
+            .split("```text\n")
+            .skip(1)
+            .map(|body| body.split_once("\n```").expect("complete example").0)
+            .collect();
+        assert_eq!(examples.len(), 2);
+        for (source, expected) in examples.into_iter().zip(["ChoicePicker", "TextField"]) {
+            let entries = build(source);
+            assert_eq!(entries.len(), 1);
+            let wire = &entries[0]["a2ui"];
+            assert!(
+                wire["components"]
+                    .as_array()
+                    .expect("compiled components")
+                    .iter()
+                    .any(|node| node["component"] == expected)
+            );
+            let replay = validate_stored_record(
+                wire,
+                &A2UiCompileOptions::for_untrusted_model("skill-replay"),
+            )
+            .expect("valid stored record");
+            assert_eq!(replay.surface.replay_mode, A2UiReplayMode::ReadOnlyReplay);
+            assert!(!replay.auto_dispatch_actions);
+        }
+    }
+
+    #[test]
     fn express_valid_block_compiles_validates_and_preserves_wire_surface() {
         let text = r#"다음 단계를 골라 주세요.
 <a2ui>
