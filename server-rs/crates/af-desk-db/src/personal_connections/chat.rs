@@ -99,11 +99,11 @@ impl DeskDb {
                 JOIN personal_connections c ON c.id=p.connection_id AND c.status='active'
                 JOIN personal_assist_install_owner o ON o.singleton=1 AND o.account_id=c.owner AND o.binding_id=c.binding
                 LEFT JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
-                LEFT JOIN external_connectors e ON e.id=c.connector AND e.kind='slack' AND e.state='connected'
-                WHERE p.device=?1 AND p.context_kind='direct'
-                AND ((p.operation='mail.list' AND s.kind='gmail')
+                LEFT JOIN external_connectors e ON e.id=c.connector AND e.state='connected'
+                WHERE p.device=?1 AND p.context_kind='direct' AND ((s.instance IS NOT NULL) <> (e.id IS NOT NULL))
+                AND ((p.operation='mail.list' AND (s.kind='gmail' OR e.kind='imap_smtp'))
                     OR (p.operation='calendar.availability' AND s.kind='google_calendar')
-                    OR (p.operation='channel.history' AND e.id IS NOT NULL))
+                    OR (p.operation='channel.history' AND e.kind='slack'))
                 AND NOT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=c.id)")?;
             let mut rows=query.query([DEVICE])?;
             while let Some(row)=rows.next()? {

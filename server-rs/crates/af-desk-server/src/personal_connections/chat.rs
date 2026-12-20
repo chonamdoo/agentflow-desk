@@ -1,4 +1,4 @@
-use super::{ReadError, calendar, gmail, identifier, slack};
+use super::{ReadError, calendar, gmail, identifier, imap, slack};
 use crate::{
     auth::IngressMode,
     routes_batch1::{db_error_response, run_db},
@@ -172,6 +172,22 @@ async fn fetch(
     gmail::execute(run, &read, who, || owner(ctx), |page| page).await
 }
 
+async fn fetch_imap(
+    ctx: &Batch3Context<'_>,
+    run: &imap::Run<'_>,
+    who: &ReadPrincipal,
+    request: &Request,
+    op: &str,
+    args: Value,
+) -> Result<Value, ReadError> {
+    let data=json!({"connectorId":request.connector_id,"requestId":request.request_id,"operation":op,"args":args}).to_string();
+    let read = Batch3Context {
+        body: data.as_bytes(),
+        ..*ctx
+    };
+    imap::execute(run, &read, who, || owner(ctx), |page| page).await
+}
+
 fn selection(page: &Value, target: Target) -> Option<Value> {
     if page["status"] != "ok" || page["missing"] != 0 || !page["nextCursor"].is_null() {
         return None;
@@ -248,6 +264,7 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
     };
     if !matches!(r.operation.as_str(), calendar::OP | slack::OP)
         && !gmail::valid_workflow_search(&search)
+        && !imap::valid_chat_search(&search)
     {
         return failure(ctx, ReadError::Invalid);
     }
@@ -326,25 +343,59 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
             Err(slack::SlackError::Unavailable) => return failure(ctx, ReadError::Unavailable),
         }
     } else {
-        let run = gmail::Run::new(ctx.state);
-        let page = match fetch(ctx, &run, &who, &r, "mail.list", search).await {
-            Ok(v) => v,
-            Err(e) => return failure(ctx, e),
+        let conn_owner = who.owner.clone();
+        let conn_id = connection.clone();
+        let kind = match run_db(ctx.db, move |db| {
+            db.personal_connection_kind(&conn_owner, &conn_id)
+        })
+        .await
+        {
+            Ok(Some(k)) => k,
+            Ok(None) => return failure(ctx, ReadError::NotFound),
+            Err(_) => return failure(ctx, ReadError::Unavailable),
         };
-        if let Some(target) = target {
-            let Some(selected) = selection(&page, target) else {
-                return ctx.err(
-                    StatusCode::CONFLICT,
-                    "mail_selection_required",
-                    "Refresh the list and select one matching message.",
-                );
-            };
-            match fetch(ctx, &run, &who, &r, "mail.read", selected).await {
+        if kind == "imap_smtp" {
+            let run = imap::Run::new(ctx.state);
+            let page = match fetch_imap(ctx, &run, &who, &r, "mail.list", search).await {
                 Ok(v) => v,
                 Err(e) => return failure(ctx, e),
+            };
+            if let Some(target) = target {
+                let Some(selected) = selection(&page, target) else {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "mail_selection_required",
+                        "Refresh the list and select one matching message.",
+                    );
+                };
+                match fetch_imap(ctx, &run, &who, &r, "mail.read", selected).await {
+                    Ok(v) => v,
+                    Err(e) => return failure(ctx, e),
+                }
+            } else {
+                page
             }
         } else {
-            page
+            let run = gmail::Run::new(ctx.state);
+            let page = match fetch(ctx, &run, &who, &r, "mail.list", search).await {
+                Ok(v) => v,
+                Err(e) => return failure(ctx, e),
+            };
+            if let Some(target) = target {
+                let Some(selected) = selection(&page, target) else {
+                    return ctx.err(
+                        StatusCode::CONFLICT,
+                        "mail_selection_required",
+                        "Refresh the list and select one matching message.",
+                    );
+                };
+                match fetch(ctx, &run, &who, &r, "mail.read", selected).await {
+                    Ok(v) => v,
+                    Err(e) => return failure(ctx, e),
+                }
+            } else {
+                page
+            }
         }
     };
     let count = result["items"].as_array().map_or(0, Vec::len);

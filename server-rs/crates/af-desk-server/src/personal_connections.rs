@@ -22,6 +22,7 @@ use crate::{
 pub(crate) mod calendar;
 pub(crate) mod chat;
 pub mod gmail;
+pub mod imap;
 pub(crate) mod slack;
 
 const ROOT: &str = "/api/personal-connections/";
@@ -83,22 +84,54 @@ pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<B
                 code: "personal_connection_not_found",
                 message: "Connection not found".into(),
             })?;
+        let mut imap_source = db.personal_connection_imap_source(&owner, &id)?;
         if db.revoke_personal_connection(&owner, &id)? {
             state.personal_reads.clear_connection(&id);
+            if let Some((ref connector_id, _)) = imap_source {
+                state.personal_reads.clear_connector(connector_id);
+            }
             state.personal_oauth.retire(&id);
             let vault = vault
                 .filter(|vault| vault.personal_cleanup_available())
                 .ok_or(DbError::Poisoned)?;
+            if let Some((ref connector_id, ref mut imap_host)) = imap_source
+                && imap_host.is_empty()
+                && let Some(secrets) =
+                    crate::routes_batch3::connectors_runtime::load_connector_secrets(
+                        &vault,
+                        connector_id,
+                    )
+                && let Some(host) = secrets.get("imapHost").and_then(serde_json::Value::as_str)
+            {
+                *imap_host = host.to_owned();
+            }
             vault
                 .delete_secret(&format!("personal.{id}"))
                 .map_err(|_| DbError::Poisoned)?;
+            if let Some((ref connector_id, _)) = imap_source {
+                crate::routes_batch3::connectors_runtime::delete_connector_secrets_checked(
+                    &vault,
+                    connector_id,
+                )
+                .map_err(|_| DbError::Poisoned)?;
+            }
             db.finish_personal_cleanup(&owner, &id)?;
         }
-        Ok(())
+        Ok(imap_source)
     })
     .await;
     match result {
-        Ok(()) => json_response_opts(
+        Ok(Some((_, imap_host))) => json_response_opts(
+            StatusCode::OK,
+            &serde_json::json!({
+                "revoked": true,
+                "providerRevoked": false,
+                "appPasswordRevocationGuidance": imap::app_password_revocation_guidance(&imap_host),
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Ok(None) => json_response_opts(
             StatusCode::OK,
             &serde_json::json!({"revoked":true}),
             ctx.csp_host,
@@ -210,6 +243,7 @@ struct PageReference {
 #[derive(Default)]
 pub struct ReadService {
     gmail: gmail::Cache,
+    imap: imap::Cache,
     pub(crate) slack: slack::State,
     references: Mutex<HashMap<String, PageReference>>,
 }
@@ -217,6 +251,8 @@ pub struct ReadService {
 impl ReadService {
     pub(crate) fn clear_connection(&self, id: &str) {
         self.gmail.clear(|permit| permit.connection == id);
+        self.imap.clear(|permit| permit.connection == id);
+        self.imap.clear_connection_id(id);
         self.slack.clear_connection(id);
         self.references
             .lock()
@@ -226,6 +262,8 @@ impl ReadService {
 
     pub(crate) fn clear_connector(&self, id: &str) {
         self.gmail.clear(|permit| permit.connector == id);
+        self.imap.clear(|permit| permit.connector == id);
+        self.imap.clear_connection_id(id);
         self.slack.clear_connector(id);
         self.references
             .lock()

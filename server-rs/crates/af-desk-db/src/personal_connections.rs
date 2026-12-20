@@ -103,6 +103,10 @@ fn install_schema(conn: &Connection) -> Result<(), DbError> {
             boot TEXT NOT NULL, connection_id TEXT NOT NULL, permission_version INTEGER NOT NULL,
             stop_epoch INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS personal_pending_connector_cleanup (
+            connection_id TEXT PRIMARY KEY NOT NULL REFERENCES personal_connections(id) ON DELETE CASCADE,
+            connector_id TEXT NOT NULL
+        );
         CREATE TRIGGER IF NOT EXISTS personal_clear_permissions
         AFTER UPDATE OF status ON personal_connections WHEN NEW.status <> 'active'
         BEGIN
@@ -279,11 +283,25 @@ impl DeskDb {
                         [id],
                         |r| r.get::<_, bool>(0),
                     )?
-                } else {
+                } else if operation == "calendar.availability" {
                     tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM personal_connections c JOIN personal_oauth_sources s
-                        ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding WHERE c.id=?1 AND s.kind=?2)",
-                        params![id, if operation == "calendar.availability" { "google_calendar" } else { "gmail" }],
+                         ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding
+                         WHERE c.id=?1 AND s.kind='google_calendar')",
+                        [id],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                } else {
+                    tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM personal_connections c
+                            LEFT JOIN personal_oauth_sources s
+                              ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding
+                            LEFT JOIN external_connectors e
+                              ON e.id=c.connector AND e.state='connected'
+                            WHERE c.id=?1 AND (s.kind='gmail' OR e.kind='imap_smtp')
+                        )",
+                        [id],
                         |r| r.get::<_, bool>(0),
                     )?
                 };
@@ -341,12 +359,99 @@ impl DeskDb {
     pub fn revoke_personal_connection(&self, owner: &str, id: &str) -> Result<bool, DbError> {
         self.with_write_tx(|tx| {
             let binding = owner_binding(tx, owner)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO personal_pending_connector_cleanup(connection_id, connector_id)
+                 SELECT c.id, e.id FROM personal_connections c
+                 JOIN external_connectors e ON e.id = c.connector
+                 WHERE c.id = ?1 AND c.owner = ?2 AND c.binding = ?3
+                   AND c.status = 'active' AND e.kind = 'imap_smtp'",
+                params![id, owner, binding],
+            )?;
             tx.execute("UPDATE personal_connections SET status='pending',version=version+1,
                 connector=NULL, account=NULL WHERE id=?1 AND owner=?2 AND binding=?3 AND status='active'",
                 params![id,owner,binding])?;
             tx.query_row("SELECT status='pending' FROM personal_connections
                 WHERE id=?1 AND owner=?2 AND binding=?3",params![id,owner,binding], |r|r.get(0))
                 .optional()?.ok_or_else(missing)
+        })
+    }
+
+    pub fn personal_connection_kind(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|tx| {
+            let Some(binding) = tx
+                .query_row(
+                    "SELECT binding_id FROM personal_assist_install_owner
+                     WHERE singleton = 1 AND account_id = ?1",
+                    [owner],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            Ok(tx
+                .query_row(
+                    "SELECT COALESCE(e.kind, s.kind)
+                     FROM personal_connections c
+                     LEFT JOIN external_connectors e ON e.id = c.connector
+                     LEFT JOIN personal_oauth_sources s
+                       ON s.connector = c.connector AND s.owner = c.owner AND s.binding = c.binding
+                     WHERE c.id = ?1 AND c.owner = ?2 AND c.binding = ?3 AND c.status = 'active'
+                       AND ((e.id IS NOT NULL) <> (s.instance IS NOT NULL))",
+                    params![id, owner, binding],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn personal_connection_imap_source(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<Option<(String, String)>, DbError> {
+        self.with_conn(|tx| {
+            let Some(binding) = tx
+                .query_row(
+                    "SELECT binding_id FROM personal_assist_install_owner
+                     WHERE singleton = 1 AND account_id = ?1",
+                    [owner],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let active = tx
+                .query_row(
+                    "SELECT e.id, COALESCE(json_extract(e.config_json_nonsecret, '$.imapHost'), '')
+                     FROM personal_connections c
+                     JOIN external_connectors e ON e.id = c.connector
+                     WHERE c.id = ?1 AND c.owner = ?2 AND c.binding = ?3
+                       AND c.status = 'active' AND e.kind = 'imap_smtp'",
+                    params![id, owner, binding],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            if active.is_some() {
+                return Ok(active);
+            }
+            Ok(tx
+                .query_row(
+                    "SELECT p.connector_id, COALESCE(json_extract(e.config_json_nonsecret, '$.imapHost'), '')
+                     FROM personal_pending_connector_cleanup p
+                     JOIN personal_connections c ON c.id = p.connection_id
+                     LEFT JOIN external_connectors e ON e.id = p.connector_id
+                     WHERE p.connection_id = ?1 AND c.owner = ?2 AND c.binding = ?3
+                       AND c.status = 'pending'",
+                    params![id, owner, binding],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?)
         })
     }
 
@@ -361,6 +466,10 @@ impl DeskDb {
             {
                 return Err(missing());
             }
+            tx.execute(
+                "DELETE FROM personal_pending_connector_cleanup WHERE connection_id = ?1",
+                [id],
+            )?;
             Ok(())
         })
     }

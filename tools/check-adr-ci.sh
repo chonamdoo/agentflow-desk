@@ -204,6 +204,7 @@ SERVER_TEST_TARGETS=(
   "personal_calendar_availability"
   "personal_management"
   "personal_slack_read"
+  "personal_imap_read"
   "personal_assist_e2e"
   "personal_assist_release_e2e"
   "bot_delete_resend_e2e"
