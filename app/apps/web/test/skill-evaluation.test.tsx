@@ -267,3 +267,23 @@ it("reserves the final slot for the approved import", async () => {
     false,
   );
 });
+
+it("distinguishes successful reads from catalog exposure and failed reads", async () => {
+  const results = (["listed", "read", "failed"] as const).map((status) => ({
+    provider: "claude" as const,
+    model: "fixed",
+    decision: "insufficient" as const,
+    rounds: 0,
+    pairs: 1,
+    reducedTasks: [],
+    before: { passed: 1, tokens: 100, elapsedMs: 900 },
+    after: { passed: 1, tokens: 80, elapsedMs: 800 },
+    mcp: { skillId: "diagnosing-bugs", skillHash: "a".repeat(64), status },
+  }));
+  await setup({ ...live, history: [{ at: "2026-12-17T08:00:00Z", reason: "records", results }] });
+  await screen.findByText(/목차만 제공/);
+  expect(screen.getByText(/본문 조회 성공/).textContent).toContain("diagnosing-bugs");
+  expect(screen.getByText(/본문 조회 실패/).textContent).toContain("aaaaaaaaaaaa");
+  expect(screen.getAllByText("근거 부족")).toHaveLength(3);
+  expect(screen.queryByText("스킬 축소 검토")).toBeNull();
+});
