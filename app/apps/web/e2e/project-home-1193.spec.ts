@@ -36,9 +36,9 @@ async function visibleBox(item: Locator) {
   await expect(item).toBeVisible();
   await expect(item).toBeInViewport({ ratio: 1 });
   const box = await item.evaluate((el) => {
-    const { left, right, top, bottom } = el.getBoundingClientRect();
+    const { left, right, top, bottom, width, height } = el.getBoundingClientRect();
     const center = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
-    return { left, right, top, bottom, covered: !el.contains(center) };
+    return { left, right, top, bottom, width, height, covered: !el.contains(center) };
   });
   expect(box.covered, `${item} is covered`).toBe(false);
   return box;
@@ -56,8 +56,8 @@ async function readableBox(item: Locator) {
 
 async function touchBox(button: Locator) {
   const box = await readableBox(button);
-  expect(box.right - box.left, `${button} width`).toBeGreaterThanOrEqual(44);
-  expect(box.bottom - box.top, `${button} height`).toBeGreaterThanOrEqual(44);
+  expect(box.width, `${button} width`).toBeGreaterThanOrEqual(44);
+  expect(box.height, `${button} height`).toBeGreaterThanOrEqual(44);
   return box;
 }
 

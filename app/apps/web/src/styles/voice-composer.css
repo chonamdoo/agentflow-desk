@@ -15,7 +15,6 @@
   -webkit-font-smoothing: auto;
   text-rendering: auto;
   gap: 0;
-  min-height: 0;
   padding: var(--voice-inset);
   border: var(--border-hairline) solid var(--voice-line);
   border-radius: var(--s6u);
@@ -259,6 +258,13 @@
   :is(.composer-file button, .composer-file summary, .voice-toolbar button):focus-visible {
   outline: var(--border-thick) solid var(--ring);
   outline-offset: var(--s0_5u);
+}
+@container entry (width <= 38.75rem) {
+  .voice-composer
+    .message-responsive[data-expanded="false"]:has(.message-options, .home-target)
+    .message-shortcuts {
+    order: -2;
+  }
 }
 @container writing (width <= 556px) {
   .voice-composer .message-responsive[data-expanded="false"] {

@@ -94,16 +94,17 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   expect(desktopMetrics.barFontSize).toBe("14px");
   expect(desktopMetrics.footerGap).toBe("8px");
   expect(desktopMetrics.starterJustify).toBe("flex-start");
-  expect(desktopMetrics.starterTextareaHeight).toBe(38);
+  expect(desktopMetrics.starterTextareaHeight).toBe(65);
   const frame = page.locator(".message-box").first();
   const add = frame.locator("button.message-attach");
   const submit = frame.locator("button[data-composer-submit]");
-  await expect(frame).toHaveCSS("width", "780px");
+  await expect(frame).toHaveCSS("width", "810px");
   await expect(frame).toHaveCSS("min-height", "108px");
-  await expect(frame).toHaveCSS("border-radius", "16px");
+  await expect(frame).toHaveCSS("height", "155px");
+  await expect(frame).toHaveCSS("border-radius", "24px");
   for (const control of [add, submit]) {
-    await expect(control).toHaveCSS("width", "36px");
-    await expect(control).toHaveCSS("height", "36px");
+    await expect(control).toHaveCSS("width", "44px");
+    await expect(control).toHaveCSS("height", "44px");
   }
   await frame.screenshot({ path: info.outputPath("desktop-initial.png"), animations: "disabled" });
 
@@ -118,9 +119,12 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
     .locator(".message-box")
     .first()
     .evaluate((box) => box.getBoundingClientRect().width);
-  expect(panelWidth).toBe(594.828125);
-  await expect(frame).toHaveCSS("height", "146px");
-  expect((await requireBox(frame, "session composer")).y).toBeCloseTo(568, 1);
+  expect(panelWidth).toBe(626.828125);
+  const attachButton = await requireBox(add, "session attachment");
+  const submitButton = await requireBox(submit, "session submit");
+  expect(attachButton.y).toBe(submitButton.y);
+  await expect(frame).toHaveCSS("height", "193px");
+  expect((await requireBox(frame, "session composer")).y).toBeCloseTo(521, 1);
   const sessionInput = frame.locator(".message-body");
   await sessionInput.fill("초안");
   await frame.getByRole("button", { name: /^@ / }).click();
@@ -135,12 +139,10 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   await expect(panelGrip).toHaveAttribute("aria-valuenow", "394");
   await page.setViewportSize({ width: 1440, height: 800 });
   await expect(panelGrip).toHaveAttribute("aria-valuenow", "444");
-  await expect.poll(async () => (await requireBox(frame, "wide composer")).width).toBe(676.171875);
+  await expect.poll(async () => (await requireBox(frame, "wide composer")).width).toBe(708.171875);
   await page.setViewportSize({ width: 1280, height: 800 });
   await expect(panelGrip).toHaveAttribute("aria-valuenow", "394");
-  expect(Math.round(sessionTextareaBox.height)).toBe(
-    panelWidth <= 556 ? 44 : desktopMetrics.starterTextareaHeight,
-  );
+  expect(Math.round(sessionTextareaBox.height)).toBe(desktopMetrics.starterTextareaHeight);
 
   const grip = await requireBox(panelGrip, "panel resize grip");
   const pointerX = grip.x + grip.width / 2;
@@ -193,8 +195,8 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   const mobileTextarea = page.locator(".message-body").first();
   const mobileBox = await requireBox(mobileTextarea, "mobile home textarea");
   for (const control of [add, submit]) {
-    await expect(control).toHaveCSS("width", "40px");
-    await expect(control).toHaveCSS("height", "40px");
+    await expect(control).toHaveCSS("width", "44px");
+    await expect(control).toHaveCSS("height", "44px");
   }
   await frame.screenshot({ path: info.outputPath("narrow-initial.png"), animations: "disabled" });
   expect(mobileBox.height).toBeGreaterThanOrEqual(44);
@@ -209,15 +211,17 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
       boxRowGap: box ? getComputedStyle(box).rowGap : null,
       boxBorderRadius: box ? getComputedStyle(box).borderTopLeftRadius : null,
       bodyMinHeight: body ? getComputedStyle(body).minHeight : null,
+      bodyMarginBottom: body ? getComputedStyle(body).marginBottom : null,
       bodyPaddingTop: body ? getComputedStyle(body).paddingTop : null,
     };
   });
-  expect(mobileComposerStyle.dockPaddingLeft).toBe("14px");
-  expect(mobileComposerStyle.boxPaddingTop).toBe("8px");
-  expect(mobileComposerStyle.boxPaddingLeft).toBe("10px");
-  expect(mobileComposerStyle.boxRowGap).toBe("8px");
-  expect(mobileComposerStyle.boxBorderRadius).toBe("16px");
-  expect(mobileComposerStyle.bodyMinHeight).toBe("44px");
+  expect(mobileComposerStyle.dockPaddingLeft).toBe("8px");
+  expect(mobileComposerStyle.boxPaddingTop).toBe("9px");
+  expect(mobileComposerStyle.boxPaddingLeft).toBe("9px");
+  expect(mobileComposerStyle.boxRowGap).toBe("0px");
+  expect(mobileComposerStyle.boxBorderRadius).toBe("24px");
+  expect(mobileComposerStyle.bodyMinHeight).toBe("65px");
+  expect(mobileComposerStyle.bodyMarginBottom).toBe("10px");
   expect(mobileComposerStyle.bodyPaddingTop).toBe("0px");
   await mobileTextarea.click();
   await mobileTextarea.fill("모바일 초안 보존");
