@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import Foundation
 import SwiftUI
 
@@ -34,17 +35,50 @@ public struct QrScannerGate: Sendable, Equatable {
     }
 }
 
+enum PairingCameraAccess: Equatable {
+    case unavailable
+    case denied
+    case ready
+
+    @MainActor
+    static func current() async -> Self {
+        #if os(iOS)
+        return await resolve(
+            status: AVCaptureDevice.authorizationStatus(for: .video),
+            hasCamera: { AVCaptureDevice.default(for: .video) != nil },
+            request: { await AVCaptureDevice.requestAccess(for: .video) }
+        )
+        #else
+        return .unavailable
+        #endif
+    }
+
+    @MainActor
+    static func resolve(
+        status: AVAuthorizationStatus,
+        hasCamera: () -> Bool,
+        request: () async -> Bool
+    ) async -> Self {
+        switch status {
+        case .restricted, .denied:
+            return .denied
+        case .authorized:
+            return hasCamera() ? .ready : .unavailable
+        case .notDetermined:
+            guard !Task.isCancelled, hasCamera() else { return .unavailable }
+            return await request() ? .ready : .denied
+        @unknown default:
+            return .unavailable
+        }
+    }
+}
+
 #if os(iOS)
-@preconcurrency import AVFoundation
 import UIKit
 
 /// Camera QR reader. Reports the first QR payload it sees; re-arms after a short debounce if rejected.
 struct QrScannerView: UIViewRepresentable {
     let onCode: (String) -> Bool
-
-    static var isAvailable: Bool {
-        AVCaptureDevice.default(for: .video) != nil
-    }
 
     func makeCoordinator() -> Coordinator { Coordinator(onCode: onCode) }
 
@@ -121,7 +155,6 @@ struct QrScannerView: UIViewRepresentable {
 #else
 struct QrScannerView: View {
     let onCode: (String) -> Bool
-    static var isAvailable: Bool { false }
     var body: some View { EmptyView() }
 }
 #endif

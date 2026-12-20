@@ -17,6 +17,8 @@ public struct PairingFlowView: View {
         }
     }
 
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var cameraAccess = PairingCameraAccess.unavailable
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let connection: ConnectionStore
@@ -121,14 +123,31 @@ public struct PairingFlowView: View {
             }
 
             if entryMode == .uri {
-                if QrScannerView.isAvailable {
+                if cameraAccess == .denied {
+                    InlineNotice(
+                        tone: .failed,
+                        icon: "camera",
+                        title: "카메라 권한이 없습니다",
+                        detail: "직접 입력으로 연결할 수 있습니다."
+                    )
+                } else if cameraAccess == .ready && scenePhase == .active {
                     QrScannerView { code in startPairing(code) }
                         .frame(height: 240)
                         .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
                 }
-                Text("데스크톱의 기기 연결 화면에 뜬 QR을 읽거나, 연결 주소를 붙여 넣으세요.")
+                Text(cameraAccess == .ready ? "데스크톱의 기기 연결 화면에 뜬 QR을 읽거나, 연결 주소를 붙여 넣으세요." : "데스크톱의 기기 연결 화면에 뜬 연결 주소를 붙여 넣으세요.")
                     .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
+                    .task(id: scenePhase) {
+                        guard scenePhase == .active else {
+                            cameraAccess = .unavailable
+                            return
+                        }
+                        let updated = await PairingCameraAccess.current()
+                        guard !Task.isCancelled else { return }
+                        cameraAccess = updated
+                    }
+                    .onDisappear { cameraAccess = .unavailable }
                 TextField("agentflow://pair?…", text: $pasted, axis: .vertical)
                     .urlInputTraits()
                     .font(AgentFlowFont.monoSmall)
