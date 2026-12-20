@@ -399,6 +399,30 @@ function merge(cfg, number, head, base) {
   return {merged:true,mergeCommit:landed}
 }
 
+function revokeReceipts(item) {
+  item.outcome='verification_failed'
+  delete item.receiptDigest
+  delete item.receipts
+  delete item.receiptBase
+}
+
+function receiptId(envelope) {
+  return digest(JSON.stringify([envelope.payload,envelope.signature]))
+}
+
+function previousReceipts(item, base) {
+  if (item?.outcome!=='passed') return {}
+  if (item.receipts===undefined) return item.receiptDigest ? {legacy:item.receiptDigest} : {}
+  return item.receiptBase===base ? item.receipts : {}
+}
+
+function matchesReceipt(item, base, task, envelope) {
+  const receipts = previousReceipts(item,base)
+  const id = digest(task)
+  if (Object.hasOwn(receipts,id)) return receipts[id]===receiptId(envelope)
+  return receipts.legacy===digest(envelope.payload)
+}
+
 function current(cfg, {number,head,task,file,stateFile,key}) {
   const base = status(cfg,number,head)
   const last = readHistory(stateFile,key,number).attempts.at(-1)
@@ -410,7 +434,7 @@ function current(cfg, {number,head,task,file,stateFile,key}) {
   const age = epoch()-proof.issued
   check(proof.repo===cfg.repo && proof.branch===cfg.branch && proof.base===base && proof.pr===number &&
     target.head===head && target.project===cfg.project && target.run===task && age>=0 && age<=86400,'not_current')
-  check(last.round===proof.round && last.receiptDigest===digest(envelope.payload),'not_current')
+  check(last.round===proof.round && matchesReceipt(last,base,task,envelope),'not_current')
   check(Number.isSafeInteger(regressions) && regressions>0,'missing_regressions')
   checkCheckout(head)
   return {base,regressions,round:proof.round,payload:envelope.payload}
@@ -424,7 +448,8 @@ async function execute(cfg, {action,provider,number,task}, shadowing) {
   const file = targetFile(dir,cfg.project,task,head)
   const stateFile = join(binDir,'pr-'+number+'.json')
   const held = []
-  let folder, isolation, pending=false, item, planned
+  let folder, isolation, pending=false, item, planned, record
+  const persist = () => save(stateFile,seal(record,readFileSync(join(binDir,'signing.pem'))))
   const spent = {plan:null,review:null,regression:null}
   const measure = async (name, work) => {
     const start = performance.now()
@@ -455,14 +480,19 @@ async function execute(cfg, {action,provider,number,task}, shadowing) {
       check(again.pins===pins && again.policy.key===policy.key,'integrity_mismatch')
       return {...bound,...merge(cfg,number,head,base)}
     }
+    record = readHistory(stateFile,policy.key,number)
+    const previous = record.attempts.at(-1)
+    const passed = previous?.outcome==='passed' ? {...previous} : null
+    if (passed && passed.head===head) {
+      revokeReceipts(previous)
+      persist()
+    }
     rmSync(file,{force:true})
     const base = status(cfg,number,head)
     const report = (state, reason) => post(cfg.repo,head,state,'PR #'+number+' '+reason)
     report('pending','Independent reviews and regression checks')
     pending=true
     checkCheckout(head)
-    const record = readHistory(stateFile,policy.key,number)
-    const persist = () => save(stateFile,seal(record,readFileSync(join(binDir,'signing.pem'))))
     git('fetch','--quiet','--no-tags','--no-recurse-submodules','origin',base)
     const mergeBase = git('merge-base',base,head)
     const next = nextReview(record.attempts,head,mergeBase)
@@ -476,7 +506,7 @@ async function execute(cfg, {action,provider,number,task}, shadowing) {
     planned = plan
     if (next.approvals) {
       item = record.attempts.at(-1)
-      check(item.manifest === plan.manifest_sha256, 'review_scope_changed')
+      check(item.approvals===next.approvals && item.manifest===plan.manifest_sha256, 'review_scope_changed')
     } else {
       item = {round:next.round,head,mergeBase,paths:plan.paths,manifest:plan.manifest_sha256,started:epoch(),outcome:'incomplete'}
       phase('Review round '+round+' of 3')
@@ -505,14 +535,19 @@ async function execute(cfg, {action,provider,number,task}, shadowing) {
     const execution = await measure('regression',()=>tool(['--round',round,base,cfg.project,task,...files],folder,isolation.env))
     check(execution.head_sha===head && execution.base_sha===mergeBase && execution.regressions>0,'wrong_execution')
     const receipt = readFileSync(targetFile(folder,cfg.project,task,head),'utf8')
-    check(JSON.parse(receipt).report===execution.report_sha256,'wrong_report')
+    const {target,regressions,report:reportDigest} = JSON.parse(receipt)
+    check(target?.head===head && target.project===cfg.project && target.run===task &&
+      Number.isSafeInteger(regressions) && regressions===execution.regressions,'wrong_execution')
+    check(reportDigest===execution.report_sha256,'wrong_report')
     check(status(cfg,number,head)===base,'target_changed')
     checkCheckout(head)
     check(integrity(cfg,policy.key)===pins,'integrity_mismatch')
     const envelope = seal({repo:cfg.repo,branch:cfg.branch,base,pr:number,issued:epoch(),round:item.round,receipt},
       readFileSync(join(binDir,'signing.pem')))
     check(authentic(envelope,policy.key),'key_mismatch')
-    item.receiptDigest=digest(envelope.payload)
+    const retained = next.approvals ? previousReceipts(passed,base) : {}
+    item.receiptBase=base
+    item.receipts={...retained,[digest(task)]:receiptId(envelope)}
     item.outcome='passed'
     item.regressions=execution.regressions
     item.finished=epoch()
@@ -523,6 +558,10 @@ async function execute(cfg, {action,provider,number,task}, shadowing) {
   } catch(error) {
     if (pending) {
       rmSync(file,{force:true})
+      if (item?.outcome==='passed') {
+        revokeReceipts(item)
+        persist()
+      }
       const human = error.message==='human_review_required' || item?.round===3 && !item.approvals
       post(cfg.repo,head,'failure',human?'Manual review required after hold':'Verification incomplete, merge held')
       if (human) phase('Human review required. Stop and reconsider the approach.')
