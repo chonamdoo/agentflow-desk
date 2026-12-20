@@ -25,10 +25,11 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
                 DROP TABLE personal_oauth_mail_legacy;",
             )?;
         }
-        tx.execute("INSERT INTO personal_connection_display(connection_id)
-            SELECT c.id FROM personal_connections c JOIN personal_oauth_sources s
-            ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
-            WHERE c.status='active' AND NOT EXISTS(SELECT 1 FROM personal_connection_display d WHERE d.connection_id=c.id)
+        tx.execute("INSERT OR IGNORE INTO personal_connection_display(connection_id)
+            SELECT c.id FROM personal_connections c
+            LEFT JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
+            LEFT JOIN external_connectors e ON e.id=c.connector AND e.kind='slack' AND e.state='connected'
+            WHERE c.status='active' AND (s.connector IS NOT NULL OR e.id IS NOT NULL)
             ORDER BY c.rowid;",[])?;
         Ok(())
     })
@@ -134,7 +135,7 @@ pub enum ReadContext {
 }
 
 impl ReadContext {
-    fn parts(&self) -> (&'static str, &str) {
+    pub fn parts(&self) -> (&'static str, &str) {
         match self {
             Self::Chat(turn) => ("direct", &turn.conversation),
             Self::Direct(id) => ("direct", id),
@@ -217,6 +218,10 @@ impl DeskDb {
                 ON CONFLICT(connector, account) WHERE status='active' DO NOTHING",
                 params![id,owner,binding,connector,account])?;
             if n != 1 { return Err(missing()); }
+            tx.execute(
+                "INSERT OR IGNORE INTO personal_connection_display(connection_id) VALUES(?1)",
+                [&id],
+            )?;
             Ok(id)
         })
     }
@@ -233,7 +238,7 @@ impl DeskDb {
             && !(matches!(operation, "mail.list" | "mail.read")
                 || (who.device == chat::DEVICE
                     && kind == "direct"
-                    && operation == "calendar.availability"))
+                    && matches!(operation, "calendar.availability" | "channel.history")))
         {
             return Err(denied());
         }
@@ -267,8 +272,24 @@ impl DeskDb {
             }
             if allow && kind=="direct" && who.device==chat::DEVICE {
                 chat::check_conversation(tx,&who.bot,context)?;
-                if !tx.query_row("SELECT EXISTS(SELECT 1 FROM personal_connections c JOIN personal_oauth_sources s
-                    ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding WHERE c.id=?1 AND s.kind=?2)", params![id,if operation=="calendar.availability" {"google_calendar"}else{"gmail"}],|r|r.get::<_,bool>(0))?{return Err(denied());}
+                let kind_ok = if operation == "channel.history" {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM personal_connections c JOIN external_connectors e
+                        ON e.id=c.connector AND e.kind='slack' AND e.state='connected' WHERE c.id=?1)",
+                        [id],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                } else {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM personal_connections c JOIN personal_oauth_sources s
+                        ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding WHERE c.id=?1 AND s.kind=?2)",
+                        params![id, if operation == "calendar.availability" { "google_calendar" } else { "gmail" }],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                };
+                if !kind_ok {
+                    return Err(denied());
+                }
             }
             if kind=="workflow" && who.device.starts_with("local:") {
                 if allow {

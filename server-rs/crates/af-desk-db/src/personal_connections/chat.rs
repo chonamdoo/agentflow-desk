@@ -27,6 +27,7 @@ pub enum Operation {
     List,
     Detail,
     Calendar,
+    ChannelHistory,
 }
 
 impl Operation {
@@ -34,6 +35,7 @@ impl Operation {
         match self {
             Self::List | Self::Detail => "mail.list",
             Self::Calendar => "calendar.availability",
+            Self::ChannelHistory => "channel.history",
         }
     }
 }
@@ -96,9 +98,12 @@ impl DeskDb {
                 JOIN bots b ON b.bot_id=p.bot AND b.state='active' AND b.policy_epoch=p.policy_epoch AND b.binding_generation=p.binding_generation
                 JOIN personal_connections c ON c.id=p.connection_id AND c.status='active'
                 JOIN personal_assist_install_owner o ON o.singleton=1 AND o.account_id=c.owner AND o.binding_id=c.binding
-                JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
-                WHERE p.device=?1 AND p.context_kind='direct' AND ((p.operation='mail.list' AND s.kind='gmail')
-                    OR (p.operation='calendar.availability' AND s.kind='google_calendar'))
+                LEFT JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
+                LEFT JOIN external_connectors e ON e.id=c.connector AND e.kind='slack' AND e.state='connected'
+                WHERE p.device=?1 AND p.context_kind='direct'
+                AND ((p.operation='mail.list' AND s.kind='gmail')
+                    OR (p.operation='calendar.availability' AND s.kind='google_calendar')
+                    OR (p.operation='channel.history' AND e.id IS NOT NULL))
                 AND NOT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=c.id)")?;
             let mut rows=query.query([DEVICE])?;
             while let Some(row)=rows.next()? {

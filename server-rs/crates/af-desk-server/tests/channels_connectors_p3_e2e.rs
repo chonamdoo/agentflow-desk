@@ -2241,3 +2241,110 @@ async fn c16_revocation_readonly_disconnect_and_offline_retry_zero_side_effects(
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn pa09_slack_connector_sync_management_and_chat_read_e2e() {
+    let root = temp_root("pa09-slack-e2e");
+    let (srv, _vault, _data_dir) =
+        spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let upstream = spawn_mock_upstream().await;
+    srv.set_connector_egress_override("mock-upstream.example:80", upstream.addr);
+
+    let (st_create, _, body_create) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-pa09-e2e",
+            "kind": "slack",
+            "label": "Slack PA09 E2E",
+            "apiBaseUrl": "http://mock-upstream.example/api",
+            "scopes": ["channels:read"],
+            "allowlist": {
+                "allowlistedSenders": [],
+                "allowlistedChannels": ["C1"]
+            },
+            "secrets": {
+                "botToken": "mock-slack-token-pa09"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED, "{body_create}");
+
+    let (st_test, _, body_test) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-pa09-e2e/test",
+        None,
+    )
+    .await;
+    assert_eq!(st_test, StatusCode::OK, "{body_test}");
+    assert_eq!(body_test["ok"], true);
+
+    let (st_sync, _, body_sync) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/connectors/slack-pa09-e2e/sync",
+        None,
+    )
+    .await;
+    assert_eq!(st_sync, StatusCode::OK, "{body_sync}");
+    assert_eq!(body_sync["ok"], true);
+
+    let db = srv.state().db.clone().expect("db");
+    let owner = db.personal_install_owner(true).unwrap().unwrap().0;
+    db.create_bot(&json!({
+        "botId": "bot-pa09-e2e",
+        "slug": "bot-pa09-e2e",
+        "displayName": "PA09 E2E Bot",
+        "agentHarness": "codex",
+        "subagentConfig": {"mode": "off"}
+    }))
+    .unwrap();
+    let conn_id = db
+        .link_verified_personal_account(&owner, "slack-pa09-e2e", "T_PA09_E2E")
+        .unwrap();
+
+    let (st_grant, _, body_grant) = http_req(
+        srv.port(),
+        Method::PUT,
+        "/api/personal-connections/chat-permission",
+        Some(json!({
+            "botId": "bot-pa09-e2e",
+            "connectorId": conn_id,
+            "conversationId": "conv-bot-pa09-e2e",
+            "operation": "channel.history",
+            "allow": true
+        })),
+    )
+    .await;
+    assert_eq!(st_grant, StatusCode::OK, "{body_grant}");
+
+    let (st_mgmt, _, body_mgmt) = http_req(
+        srv.port(),
+        Method::GET,
+        "/api/personal-connections/management",
+        None,
+    )
+    .await;
+    assert_eq!(st_mgmt, StatusCode::OK, "{body_mgmt}");
+    let row = body_mgmt["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["connectionId"] == conn_id)
+        .unwrap();
+    assert_eq!(row["authMode"], "bot_token");
+    assert_eq!(row["status"], "insufficient_scope");
+    assert!(
+        row["remediation"]
+            .as_str()
+            .unwrap()
+            .contains("channels:history")
+    );
+    assert_eq!(upstream.sent_messages.load(Ordering::SeqCst), 0);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

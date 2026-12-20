@@ -22,6 +22,7 @@ use crate::{
 pub(crate) mod calendar;
 pub(crate) mod chat;
 pub mod gmail;
+pub(crate) mod slack;
 
 const ROOT: &str = "/api/personal-connections/";
 pub(crate) const WORKFLOW_PERMISSION: &str = "/api/personal-connections/workflow-permission";
@@ -209,12 +210,14 @@ struct PageReference {
 #[derive(Default)]
 pub struct ReadService {
     gmail: gmail::Cache,
+    pub(crate) slack: slack::State,
     references: Mutex<HashMap<String, PageReference>>,
 }
 
 impl ReadService {
     pub(crate) fn clear_connection(&self, id: &str) {
         self.gmail.clear(|permit| permit.connection == id);
+        self.slack.clear_connection(id);
         self.references
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -223,6 +226,7 @@ impl ReadService {
 
     pub(crate) fn clear_connector(&self, id: &str) {
         self.gmail.clear(|permit| permit.connector == id);
+        self.slack.clear_connector(id);
         self.references
             .lock()
             .unwrap_or_else(|e| e.into_inner())

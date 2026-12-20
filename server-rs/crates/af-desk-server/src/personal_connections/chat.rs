@@ -1,4 +1,4 @@
-use super::{ReadError, calendar, gmail, identifier};
+use super::{ReadError, calendar, gmail, identifier, slack};
 use crate::{
     auth::IngressMode,
     routes_batch1::{db_error_response, run_db},
@@ -123,7 +123,7 @@ pub(crate) async fn permission(ctx: &Batch3Context<'_>) -> Reply {
     if ctx.raw_query.is_some()
         || !matches!(
             p.operation.as_str(),
-            "mail.list" | "mail.read" | calendar::OP
+            "mail.list" | "mail.read" | calendar::OP | slack::OP
         )
         || !identifier(&p.connector_id)
         || !identifier(&p.bot_id)
@@ -231,7 +231,7 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
         return failure(ctx, ReadError::Invalid);
     }
     let (search, target) = match r.operation.as_str() {
-        "mail.list" | calendar::OP => (r.args.clone(), None),
+        "mail.list" | calendar::OP | slack::OP => (r.args.clone(), None),
         "mail.read" => {
             let Ok(d) = serde_json::from_value::<Detail>(r.args.clone()) else {
                 return failure(ctx, ReadError::Invalid);
@@ -246,12 +246,15 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
         }
         _ => return failure(ctx, ReadError::Invalid),
     };
-    if r.operation != calendar::OP && !gmail::valid_workflow_search(&search) {
+    if !matches!(r.operation.as_str(), calendar::OP | slack::OP)
+        && !gmail::valid_workflow_search(&search)
+    {
         return failure(ctx, ReadError::Invalid);
     }
     let conversation = input.conversation_id.clone();
     let operation = match r.operation.as_str() {
         calendar::OP => Operation::Calendar,
+        slack::OP => Operation::ChannelHistory,
         "mail.read" => Operation::Detail,
         _ => Operation::List,
     };
@@ -273,6 +276,54 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
         match calendar::execute(ctx, &who, &connection, search).await {
             Ok(answer) => answer,
             Err(e) => return failure(ctx, e),
+        }
+    } else if operation == Operation::ChannelHistory {
+        match slack::execute(ctx, &who, &connection, search).await {
+            Ok(answer) => answer,
+            Err(slack::SlackError::InsufficientScope {
+                missing,
+                remediation,
+            }) => {
+                return crate::routes_batch3::connectors_runtime::with_no_store(
+                    json_response_opts(
+                        StatusCode::FORBIDDEN,
+                        &json!({
+                            "error": {
+                                "code": "insufficient_scope",
+                                "message": remediation,
+                                "missingPermissions": missing,
+                                "remediation": remediation,
+                            }
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                );
+            }
+            Err(slack::SlackError::RateLimited) => {
+                return crate::routes_batch3::connectors_runtime::with_no_store(
+                    json_response_opts(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &json!({
+                            "error": {
+                                "code": "source_unavailable",
+                                "reason": "rate_limited",
+                                "message": "Slack rate limit reached. Wait before trying again.",
+                                "remediation": "Slack rate limit reached. Wait before trying again.",
+                            }
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                );
+            }
+            Err(slack::SlackError::Invalid) => return failure(ctx, ReadError::Invalid),
+            Err(slack::SlackError::Denied) => return failure(ctx, ReadError::Denied),
+            Err(slack::SlackError::Changed) => return failure(ctx, ReadError::Changed),
+            Err(slack::SlackError::Reauthenticate) => {
+                return failure(ctx, ReadError::Reauthenticate);
+            }
+            Err(slack::SlackError::Unavailable) => return failure(ctx, ReadError::Unavailable),
         }
     } else {
         let run = gmail::Run::new(ctx.state);
@@ -302,6 +353,18 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
             "기본 달력의 일정을 확인하지 못해 빈 시간을 확정할 수 없습니다.".to_owned()
         } else {
             format!("기본 달력에서 조건에 맞는 빈 시간 {count}개를 확인했습니다.")
+        }
+    } else if operation == Operation::ChannelHistory {
+        if count == 0 && result["deletedCount"].as_u64().unwrap_or(0) > 0 {
+            "허용된 Slack 채널의 조회 구간 메시지가 삭제되어 표시할 대화가 없습니다.".to_owned()
+        } else if count == 0 {
+            "허용된 Slack 채널에서 조건에 맞는 메시지가 없습니다.".to_owned()
+        } else if !result["nextCursor"].is_null() {
+            format!(
+                "허용된 Slack 채널에서 봇 권한으로 메시지 {count}건을 확인했습니다. 다음 페이지가 있습니다."
+            )
+        } else {
+            format!("허용된 Slack 채널에서 봇 권한으로 메시지 {count}건을 확인했습니다.")
         }
     } else if result["status"] == "partial" {
         format!("메일 {count}건을 확인했습니다. 일부 메일은 가져오지 못했습니다.")

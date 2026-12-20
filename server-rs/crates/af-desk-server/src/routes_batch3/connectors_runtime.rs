@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
@@ -84,6 +84,7 @@ pub struct StoredSecretsMeta {
 
 pub(crate) struct ConnectorHttpResponse {
     pub(crate) status: u16,
+    pub(crate) headers: HashMap<String, String>,
     pub(crate) body: Vec<u8>,
 }
 
@@ -502,6 +503,7 @@ fn build_safe_curl_args(allow_http: bool, connect_to: &str) -> Vec<String> {
         "--connect-to".to_string(),
         connect_to.to_string(),
         "-sS".to_string(),
+        "-i".to_string(),
         "--write-out".to_string(),
         "\n%{http_code}".to_string(),
         "--config".to_string(),
@@ -654,7 +656,7 @@ pub(crate) async fn guarded_connector_request(
         code: "egress_exec_failed",
         message: "Outbound HTTP stream unavailable".to_string(),
     })?;
-    let limit = MAX_CONNECTOR_HTTP_BODY_BYTES + 64;
+    let limit = MAX_CONNECTOR_HTTP_BODY_BYTES + 16 * 1024 + 64;
     let mut raw = Vec::new();
     let read_res = tokio::time::timeout(
         Duration::from_secs(CONNECTOR_HTTP_TIMEOUT_SECS + 2),
@@ -717,7 +719,75 @@ pub(crate) async fn guarded_connector_request(
         message: "Malformed upstream HTTP status code".to_string(),
     })?;
     raw.truncate(nl_pos);
-    Ok(ConnectorHttpResponse { status, body: raw })
+    let (headers, body) =
+        split_http_response_headers(&raw).ok_or_else(|| ConnectorHttpFailure {
+            status: StatusCode::BAD_GATEWAY,
+            code: "upstream_malformed",
+            message: "Malformed upstream HTTP headers".to_string(),
+        })?;
+    Ok(ConnectorHttpResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+fn split_http_response_headers(raw: &[u8]) -> Option<(HashMap<String, String>, Vec<u8>)> {
+    let mut slice = raw;
+    loop {
+        let (head, rest) = if let Some(pos) = slice.windows(4).position(|w| w == b"\r\n\r\n") {
+            (&slice[..pos], &slice[pos + 4..])
+        } else if let Some(pos) = slice.windows(2).position(|w| w == b"\n\n") {
+            (&slice[..pos], &slice[pos + 2..])
+        } else {
+            return None;
+        };
+        let head_str = std::str::from_utf8(head).ok()?;
+        let mut lines = head_str.lines();
+        let status_line = lines.next()?;
+        let code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok());
+        if matches!(code, Some(100..=199)) {
+            slice = rest;
+            continue;
+        }
+        let mut headers = HashMap::new();
+        for line in lines {
+            if headers.len() >= 64 {
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':') {
+                let key = name.trim().to_ascii_lowercase();
+                let value = val.trim().to_string();
+                headers
+                    .entry(key)
+                    .and_modify(|existing: &mut String| {
+                        existing.push_str(", ");
+                        existing.push_str(&value);
+                    })
+                    .or_insert(value);
+            }
+        }
+        return Some((headers, rest.to_vec()));
+    }
+}
+
+pub(crate) fn connector_api_base(rec: &ConnectorRuntimeRecord) -> String {
+    nonsecret_base_url(rec).unwrap_or_else(|| default_api_base(&rec.kind).to_string())
+}
+
+pub(crate) fn slack_bot_token(
+    vault: &ServerVault,
+    connector_id: &str,
+) -> Option<Zeroizing<String>> {
+    let secrets = load_connector_secrets(vault, connector_id)?;
+    let token = secret_str(&secrets, "botToken")?;
+    if af_redact::is_slack_user_token(token) {
+        return None;
+    }
+    Some(Zeroizing::new(token.to_string()))
 }
 
 fn secret_str<'a>(secrets: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
