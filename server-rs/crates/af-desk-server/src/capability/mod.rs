@@ -105,6 +105,7 @@ pub struct ProbeCtx<'a> {
     lsp_runtime_disabled: Option<bool>,
     personal_reply_style: Option<State>,
     personal_connector_read: Option<PersonalConnectorProbe<'a>>,
+    db: Option<&'a af_desk_db::DeskDb>,
     cli_auto_update: Option<State>,
 }
 
@@ -119,6 +120,7 @@ impl<'a> ProbeCtx<'a> {
             lsp_runtime_disabled: None,
             personal_reply_style: None,
             personal_connector_read: None,
+            db: None,
             cli_auto_update: None,
         }
     }
@@ -160,6 +162,14 @@ impl<'a> ProbeCtx<'a> {
             personal_connector_read: enabled,
             ..self
         }
+    }
+
+    pub(crate) fn with_db(self, db: Option<&'a af_desk_db::DeskDb>) -> Self {
+        Self { db, ..self }
+    }
+
+    pub(crate) fn db(&self) -> Option<&'a af_desk_db::DeskDb> {
+        self.db
     }
 
     pub(crate) fn with_personal_reply_style(self, state: State) -> Self {
