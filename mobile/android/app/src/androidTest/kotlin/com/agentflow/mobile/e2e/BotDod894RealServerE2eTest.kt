@@ -271,12 +271,17 @@ class BotDod894RealServerE2eTest {
             waitForTag("composer-input", 15_000L)
             composeRule.onNodeWithTag("composer-input").assertIsDisplayed().assertIsEnabled()
 
+            val draft = "해지 전 초안 $nonce"
+            composeRule.onNodeWithTag("composer-input").performTextInput(draft)
+            Espresso.closeSoftKeyboard()
+            composeRule.waitForIdle()
+            assertEquals(draft, editableTextOfTag("composer-input"))
+            val sendPosition = composeRule.onNodeWithContentDescription("보내기")
+                .assertIsDisplayed().assertIsEnabled().fetchSemanticsNode().boundsInRoot.center
+
             val revokeOutcome = rawCall(args.serverUrl, args.ownerToken, "DELETE", "/api/network/devices")
             assertEquals("Revoking paired device on real server must succeed", 200, revokeOutcome.status)
-
-            val revokedAttempt = "해지 뒤 전송 시도 $nonce"
-            composeRule.onNodeWithTag("composer-input").performTextInput(revokedAttempt)
-            composeRule.onNodeWithContentDescription("보내기").performClick()
+            composeRule.onRoot().performTouchInput { click(sendPosition) }
 
             waitForText("다시 연결이 필요합니다", 25_000L)
             composeRule.onNodeWithText("다시 연결이 필요합니다").assertIsDisplayed()
