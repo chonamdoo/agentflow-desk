@@ -2917,8 +2917,26 @@ pub(crate) async fn resolve_account_runtime_env(
     let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
     let mut env_remove = Vec::new();
     let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        if subscription_only {
+        if subscription_only || norm_provider == SupportedProvider::Claude.id() {
             env_remove = provider_subscription_env_removals(&norm_provider, false);
+        }
+        if norm_provider == SupportedProvider::Claude.id()
+            && crate::providers::claude_auth::should_run_live_claude_preflight(
+                data_dir,
+                "default:claude",
+            )
+        {
+            let probe_env = crate::setup_status::SetupProbeEnv::for_production(data_dir);
+            let default_acc = crate::providers::claude_auth::host_default_claude_account_value();
+            if let Err(pre_err) = crate::providers::claude_auth::preflight_claude_subscription_turn(
+                &default_acc,
+                data_dir,
+                &probe_env,
+            )
+            .await
+            {
+                return Err(CliTurnError::new(pre_err.code, pre_err.message));
+            }
         }
         return Ok(ProviderAccountRuntimeEnv { env, env_remove });
     };
@@ -3010,8 +3028,20 @@ pub(crate) async fn resolve_account_runtime_env(
             &api_key,
             endpoint,
         )?;
-    } else if subscription_only {
+    } else if subscription_only || norm_provider == SupportedProvider::Claude.id() {
         env_remove = provider_subscription_env_removals(&norm_provider, is_isolated_dir);
+        if norm_provider == SupportedProvider::Claude.id()
+            && crate::providers::claude_auth::should_run_live_claude_preflight(data_dir, aid)
+        {
+            let probe_env = crate::setup_status::SetupProbeEnv::for_production(data_dir);
+            if let Err(pre_err) = crate::providers::claude_auth::preflight_claude_subscription_turn(
+                acc, data_dir, &probe_env,
+            )
+            .await
+            {
+                return Err(CliTurnError::new(pre_err.code, pre_err.message));
+            }
+        }
     } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
         env_remove.extend(provider_isolated_subscription_env_removals(&norm_provider));
     }

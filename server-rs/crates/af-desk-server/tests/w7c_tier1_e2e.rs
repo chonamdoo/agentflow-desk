@@ -1236,28 +1236,16 @@ esac"#,
         "/api/bots/bot-w7c-g66/genui",
         Some(json!({
             "blockId": "blk-w7c-g66",
-            "content": {
-                "a2ui": {
-                    "surfaceId": "blk-w7c-g66",
-                    "catalogId": "agentflow.a2ui.v1",
-                    "root": "form-root",
-                    "components": [
-                        {
-                            "id": "form-root",
-                            "component": "Form",
-                            "title": "Release Target",
-                            "fields": [
-                                { "id": "env", "label": "Environment", "required": true }
-                            ],
-                            "submitLabel": "Apply"
-                        }
-                    ]
-                }
-            }
+            "express": "<a2ui>\n$/title = \"Release Target\"\n$/fields/env = \"\"\nroot = Card(Column([Text($/title), TextField(\"Environment\", $/fields/env, required=true), Button(Text(\"Apply\"), action=Event(\"form.submit\", { env: $/fields/env }))]))\n</a2ui>"
         })),
     )
     .await;
     assert_eq!(gen_st, StatusCode::CREATED, "{gen_body}");
+    assert_eq!(gen_body["content"]["a2ui"]["surfaceId"], "blk-w7c-g66");
+    assert_eq!(
+        gen_body["content"]["a2ui"]["catalogId"],
+        "agentflow.a2ui.v1"
+    );
 
     fx.restart();
     fx.write_tools_lock(None, &[("claude", &claude_bin), ("codex", &codex_bin)]);

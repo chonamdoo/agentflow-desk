@@ -47,6 +47,7 @@ import { NetworkSettings } from "@/components/settings/sections-network";
 import { VoiceSettings } from "@/components/settings/sections-voice";
 import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
+import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation";
 import { UpdateCheck } from "@/components/settings/update-check";
 import { WebUpdateSection } from "@/components/settings/web-update-card";
 import { Logo } from "@/components/shell/logo";
@@ -271,9 +272,15 @@ const SECTIONS: SettingsSectionDef[] = [
     group: "workspace",
     labelKey: "settings.nav.autonomy",
     descKey: "settings.desc.autonomy",
-    keywords: "자율 권한 프로젝트 승인 정책 autonomy permissions approvals",
+    keywords:
+      "자율 권한 프로젝트 승인 정책 스킬 자동 평가 힐클라이밍 autonomy permissions approvals skill evaluation",
     icon: ShieldCheck,
-    render: () => <AutonomySettings />,
+    render: () => (
+      <>
+        <AutonomySettings />
+        <SkillEvaluationSettings />
+      </>
+    ),
   },
   {
     id: "code-review",

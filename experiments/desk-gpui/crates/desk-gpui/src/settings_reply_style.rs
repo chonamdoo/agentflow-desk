@@ -451,8 +451,6 @@ impl SettingsPane {
         }
         if !self.personal_available() {
             self.reset_personal_style();
-        } else {
-            self.reconcile_personal_connection(cx);
         }
         cx.notify();
     }
@@ -484,11 +482,6 @@ impl SettingsPane {
         self.personal.confirming_revoke = true;
         self.personal.draft.seed_open_for_test(request, body);
         self.active_field = Some(SettingsTextField::PersonalDraftBody);
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn personal_trigger_load_for_test(&mut self, cx: &mut Context<Self>) {
-        self.run_personal_action(Action::Load, cx);
     }
 
     fn refresh_personal_style(&mut self, cx: &mut Context<Self>) {

@@ -859,6 +859,16 @@ impl ServerState {
                 && let Some(sched_db) = &db
             {
                 executed_startup_steps.push(StartupStep::SpawnRoutineScheduler);
+                if config.host_mode == HostMode::Normal && config.legacy_upstream.is_none() {
+                    crate::skill_evaluation::spawn(
+                        Arc::clone(sched_db),
+                        dir.clone(),
+                        Arc::clone(&model_discovery),
+                        Arc::clone(&power_gate),
+                        host_state.mode_handle(),
+                        shutdown_tx.subscribe(),
+                    );
+                }
                 crate::schedule::spawn_routine_scheduler(
                     Arc::clone(sched_db),
                     Arc::clone(&batch3_state),
@@ -1504,6 +1514,34 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_test_provider_update_timeout(&self, timeout: Option<Duration>) {
         self.state.provider_update.set_timeout_override(timeout);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_provider_update_registry(
+        &self,
+        ov: Option<crate::provider_update::TestRegistryOverride>,
+    ) {
+        self.state
+            .provider_update
+            .set_registry_override_for_test(ov);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_provider_update_lookup_cache_config(
+        &self,
+        config: crate::provider_update::LookupCacheConfig,
+    ) {
+        self.state
+            .provider_update
+            .set_lookup_cache_config_for_test(config);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_provider_update_lookup_clock(
+        &self,
+        clock: Arc<dyn crate::provider_update::LookupClock>,
+    ) {
+        self.state.provider_update.set_lookup_clock_for_test(clock);
     }
 
     #[cfg(any(test, feature = "test-support"))]

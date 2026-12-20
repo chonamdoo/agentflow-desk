@@ -3206,7 +3206,7 @@ impl SettingsPane {
             ));
         col = col.child(appearance);
         col = col.child(self.render_response_style_card(palette, is_focused, caret_visible, cx));
-        if self.personal_available() {
+        if self.is_capability_available(CapabilityId::PersonalAssistReplyStyle) {
             self.reconcile_personal_connection(cx);
             if let Some(personal) =
                 self.render_personal_style(palette, is_focused, caret_visible, cx)

@@ -5,6 +5,7 @@ pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
 pub mod agy_usage_probe;
 pub mod claude;
+pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
 pub mod contract;
@@ -794,11 +795,65 @@ pub struct InstallHint {
     pub docs_url: Option<&'static str>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CliInstallMethod {
+    Native,
+    Npm,
+    Homebrew,
+    Nix,
+    Snap,
+    SystemPackage,
+    Unknown,
+}
+
+impl CliInstallMethod {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Npm => "npm",
+            Self::Homebrew => "homebrew",
+            Self::Nix => "nix",
+            Self::Snap => "snap",
+            Self::SystemPackage => "system_package",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficialVersionSource {
+    NpmRegistry {
+        package: &'static str,
+        github_release_repo: Option<(&'static str, &'static str, &'static [&'static str])>,
+    },
+    GithubReleases {
+        owner: &'static str,
+        repo: &'static str,
+        tag_prefixes: &'static [&'static str],
+    },
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliInstallMethodSpec {
+    pub method: CliInstallMethod,
+    pub version_source: OfficialVersionSource,
+    pub channel: &'static str,
+    pub self_update_supported: bool,
+    pub update_argv: &'static [&'static str],
+    pub min_compatible_version: Option<&'static str>,
+    pub max_compatible_major: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CliUpdateSpec {
+    pub managed_local_cli: bool,
+    pub latest_version_check: bool,
+    pub opt_in_auto_update: bool,
     pub update_argv: &'static [&'static str],
     pub disable_auto_update_env: Option<(&'static str, &'static str)>,
     pub latest_version_source: Option<&'static str>,
+    pub install_methods: &'static [CliInstallMethodSpec],
 }
 
 /// How setup probes verify login status for a provider.
