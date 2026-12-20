@@ -4,10 +4,10 @@ import { expect, type Page, test } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 let server: E2eServer;
-let fakeBin = "";
+type Rejection = "OAuth token has expired" | "Invalid API key";
 let loginLog = "";
 
-function writeRejectedClaude(bin: string, log: string): string {
+function writeRejectedClaude(bin: string, log: string, reason: Rejection): string {
   mkdirSync(bin, { recursive: true });
   const path = join(bin, "claude");
   writeFileSync(
@@ -27,7 +27,7 @@ function writeRejectedClaude(bin: string, log: string): string {
       "  echo 'fake sign-in finished'",
       "  exit 0",
       "fi",
-      `echo '{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login","session_id":"cl-auth-1","api_error_status":401}'`,
+      `echo '{"type":"result","subtype":"success","is_error":true,"result":"${reason} · Please run /login","session_id":"cl-auth-1","api_error_status":401}'`,
       "exit 1",
       "",
     ].join("\n"),
@@ -51,14 +51,14 @@ interface SnapshotRow {
 }
 
 test.describe("a turn the provider rejects for authentication", () => {
-  test.beforeAll(async () => {
+  async function rejectedTurn(page: Page, reason: Rejection) {
     test.setTimeout(120_000);
     server = await startE2eServer({
       pinPath: true,
       env: (base, env) => {
-        fakeBin = join(base, "fake-bin");
+        const fakeBin = join(base, "fake-bin");
         loginLog = join(base, "login.log");
-        const claude = writeRejectedClaude(fakeBin, loginLog);
+        const claude = writeRejectedClaude(fakeBin, loginLog, reason);
         const out: NodeJS.ProcessEnv = {};
         for (const [key, value] of Object.entries(env)) {
           if (key.toLowerCase() !== "path") out[key] = value;
@@ -70,13 +70,6 @@ test.describe("a turn the provider rejects for authentication", () => {
         };
       },
     });
-  });
-
-  test.afterAll(async () => {
-    await server?.stop();
-  });
-
-  test("offers the provider sign-in on the error card", async ({ page }) => {
     await page.goto(server.launchUrl);
     await api(page, "POST", "/setup/complete", {});
     const project = await api<{ project: { id: string } }>(page, "POST", "/projects", {
@@ -105,11 +98,29 @@ test.describe("a turn the provider rejects for authentication", () => {
         },
         { timeout: 60_000 },
       )
-      .toBe("auth_required");
+      .toBe(reason === "Invalid API key" ? "auth_check_delayed" : "auth_required");
 
     await page.goto(`${server.url}/sessions/${sid}`);
     const headline = (error?.message ?? "").split("\n")[0] ?? "";
-    expect(headline).toContain("Invalid API key");
+    expect(headline).toContain(reason);
+    return { headline, sid };
+  }
+
+  test.afterEach(async () => {
+    await server?.stop();
+  });
+
+  test("keeps an ambiguous 401 separate from expired sign-in for subscriptions", async ({
+    page,
+  }) => {
+    const { headline } = await rejectedTurn(page, "Invalid API key");
+    await expect(page.getByText(headline).first()).toBeVisible();
+    await expect(page.locator(".auth-recovery")).toHaveCount(0);
+    expect(readFileSync(loginLog, { encoding: "utf8", flag: "a+" })).toBe("");
+  });
+
+  test("offers the provider sign-in on the error card", async ({ page }) => {
+    const { headline, sid } = await rejectedTurn(page, "OAuth token has expired");
     const card = page
       .getByRole("status")
       .filter({ hasText: /Claude 로그인이 만료됐어요|Your Claude sign-in expired/ });
@@ -122,6 +133,8 @@ test.describe("a turn the provider rejects for authentication", () => {
     await expect(details.getByText(headline).first()).toBeVisible();
     await expect(signIn).toBeVisible();
 
+    const draft = page.locator(".message-box textarea.message-body");
+    await draft.fill("확인 후 이어서 작업해 줘");
     await signIn.click();
     const dialog = page.getByRole("dialog");
     await expect(dialog).toContainText(/(Sign in|로그인) · Claude Code/);
@@ -134,5 +147,7 @@ test.describe("a turn the provider rejects for authentication", () => {
     await dialog.getByRole("button", { name: /^(Done, re-check|완료, 다시 확인)$/ }).click();
     await recheck;
     await expect(dialog).toBeHidden();
+    await expect(page).toHaveURL(`${server.url}/sessions/${sid}`);
+    await expect(draft).toHaveValue("확인 후 이어서 작업해 줘");
   });
 });
