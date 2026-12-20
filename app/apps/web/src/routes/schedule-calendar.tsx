@@ -200,7 +200,7 @@ export function ScheduleCalendar({
         <div className="flex items-center gap-[var(--s1_5u)]">
           <fieldset
             aria-label={ko ? "일정 보기" : "View"}
-            className="grid min-w-0 flex-1 grid-cols-3 rounded-[var(--r-lg)] bg-muted p-[var(--s1u)]"
+            className="grid min-w-0 flex-1 grid-cols-3 rounded-[var(--r-lg)] bg-muted p-[var(--s1u)] max-md:gap-[var(--s2u)] max-md:bg-transparent"
           >
             {(["day", "week", "month"] as const).map((value) => (
               <button
@@ -208,7 +208,7 @@ export function ScheduleCalendar({
                 type="button"
                 aria-pressed={mode === value}
                 onClick={() => setMode(value)}
-                className="min-h-11 rounded-[var(--r-md)] text-sm font-semibold text-muted-foreground aria-pressed:bg-card aria-pressed:text-primary"
+                className="min-h-11 rounded-[var(--r-md)] text-sm font-semibold text-muted-foreground aria-pressed:bg-card aria-pressed:text-primary max-md:border max-md:border-transparent max-md:bg-muted max-md:aria-pressed:border-primary max-md:aria-pressed:bg-accent"
               >
                 {modes[value]}
               </button>
