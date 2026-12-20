@@ -1,9 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import http from "node:http";
-import type { AddressInfo } from "node:net";
 import { dirname, join, resolve } from "node:path";
-import { expect, type Page, test } from "@playwright/test";
+import { expect, type Page, test, type WebSocketRoute } from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const repoRoot = resolve(import.meta.dirname, "../../../..");
@@ -288,95 +286,89 @@ test.describe("HealthStudio real server E2E", () => {
     await expect(page.getByTestId("hill-climb-stat-total")).toContainText("1");
   });
 
-  test("preserves direct hill-climb tab form input without remounting during snapshot hydration", async ({
+  test("waits on direct hill-climb entry and preserves the form node during snapshot resync", async ({
     page,
   }) => {
-    let holdSnapshot = false;
-    let releaseSnapshot: () => void = () => {};
-    let snapshotGate = new Promise<void>((resolveGate) => {
-      releaseSnapshot = resolveGate;
-    });
-    let markSnapshotArrived: () => void = () => {};
-    const snapshotArrived = new Promise<void>((resolveArrived) => {
-      markSnapshotArrived = resolveArrived;
+    await openHealthStudio(page, server);
+    const socket = Promise.withResolvers<WebSocketRoute>();
+    await page.routeWebSocket(/\/ws(\?|$)/, (connection) => {
+      connection.connectToServer();
+      socket.resolve(connection);
     });
 
-    const upstream = new URL(server.url);
-    let proxyOrigin = "";
-    const proxy = http.createServer(async (req, res) => {
-      const reqUrl = req.url ?? "/";
-      if (holdSnapshot && reqUrl.startsWith("/api/snapshot")) {
-        markSnapshotArrived();
-        await snapshotGate;
-      }
-      const headers: http.IncomingHttpHeaders = { ...req.headers, host: upstream.host };
-      if (typeof headers.origin === "string") {
-        headers.origin = upstream.origin;
-      }
-      if (typeof headers.referer === "string" && proxyOrigin) {
-        headers.referer = headers.referer.replace(proxyOrigin, upstream.origin);
-      }
-      const upstreamReq = http.request(
-        {
-          hostname: upstream.hostname,
-          port: upstream.port,
-          path: reqUrl,
-          method: req.method,
-          headers,
+    const waiting = page.getByTestId("initial-connection");
+    const skillInput = page.getByTestId("hill-climb-skill-id-input");
+    const holdRead = async () => {
+      const gate = Promise.withResolvers<void>();
+      const arrived = Promise.withResolvers<void>();
+      await page.route(
+        "**/api/snapshot*",
+        async (route) => {
+          arrived.resolve();
+          await gate.promise;
+          await route.continue();
         },
-        (upstreamRes) => {
-          res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
-          upstreamRes.pipe(res);
-        },
+        { times: 1 },
       );
-      upstreamReq.on("error", () => {
-        if (!res.headersSent) res.writeHead(502);
-        res.end();
-      });
-      req.pipe(upstreamReq);
-    });
-
-    await new Promise<void>((resolveListen) => proxy.listen(0, "127.0.0.1", resolveListen));
-    proxyOrigin = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
-
+      return { arrived: arrived.promise, release: gate.resolve };
+    };
+    const resumeRead = async (release: () => void) => {
+      const snapshot = page.waitForResponse("**/api/snapshot*");
+      const repro = page.waitForResponse(
+        (res) => res.url().includes("/api/oncall/repro-runs") && res.request().method() === "GET",
+      );
+      release();
+      const [snapshotRes, reproRes] = await Promise.all([snapshot, repro]);
+      expect(snapshotRes.status()).toBe(200);
+      expect(reproRes.status()).toBe(200);
+      return snapshotRes.json();
+    };
+    const initial = await holdRead();
     try {
-      await page.goto(`${proxyOrigin}/?token=${server.token}`);
-      await page.evaluate(async () => {
-        await fetch("/api/setup/complete", {
-          method: "POST",
-          credentials: "include",
-          headers: { "content-type": "application/json" },
-          body: "{}",
-        });
+      await page.goto(new URL("/health-studio?tab=hill-climb", server.launchUrl).href, {
+        waitUntil: "domcontentloaded",
       });
-
-      holdSnapshot = true;
-      snapshotGate = new Promise<void>((resolveGate) => {
-        releaseSnapshot = resolveGate;
-      });
-
-      await page.goto(`${proxyOrigin}/health-studio?tab=hill-climb`);
-      const skillInput = page.getByTestId("hill-climb-skill-id-input");
+      await initial.arrived;
+      await expect(waiting).toBeVisible();
+      await expect(skillInput).toHaveCount(0);
+      const { seq } = await resumeRead(initial.release);
+      await expect(waiting).toHaveCount(0);
       await expect(skillInput).toBeVisible();
-      await snapshotArrived;
-      await skillInput.fill("ops-audit-draft");
-      await expect(skillInput).toHaveValue("ops-audit-draft");
-
-      const reproResponsePromise = page.waitForResponse(
-        (res) =>
-          res.url().includes("/api/oncall/repro-runs") &&
-          res.request().method() === "GET" &&
-          res.status() === 200,
-      );
-      holdSnapshot = false;
-      releaseSnapshot();
-      await reproResponsePromise;
-
-      await expect(skillInput).toHaveValue("ops-audit-draft");
+      const reproTab = page.getByTestId("health-studio-tab-repro");
+      await expect(reproTab).toHaveText("온콜 자동 재현");
+      const inputNode = await skillInput.elementHandle();
+      await skillInput.fill("ops-audit");
+      const live = await socket.promise;
+      const refresh = await holdRead();
+      try {
+        live.send(JSON.stringify({ type: "resync", reason: "projection_updated", seq }));
+        await refresh.arrived;
+        await expect(waiting).toHaveCount(0);
+        await expect(skillInput).toHaveValue("ops-audit");
+        await skillInput.fill("ops-audit-draft");
+        await expect(skillInput).toHaveValue("ops-audit-draft");
+        const plan = await page.request.post(`${server.url}/api/oncall/repro-plan`, {
+          headers: { authorization: `Bearer ${server.token}` },
+          data: {
+            title: "갱신 중 입력 보존",
+            incidentSummary: "운영 점검 화면을 갱신할 때 편집 내용이 유지되는지 점검합니다.",
+            affectedRoute: "/health-studio",
+          },
+        });
+        expect(plan.status()).toBe(201);
+        await expect(reproTab).toHaveText("온콜 자동 재현");
+        await resumeRead(refresh.release);
+        await expect(reproTab).toHaveText("온콜 자동 재현 (1)");
+        await expect(waiting).toHaveCount(0);
+        await expect(skillInput).toHaveValue("ops-audit-draft");
+        expect(await skillInput.evaluate((node, original) => node === original, inputNode)).toBe(
+          true,
+        );
+      } finally {
+        refresh.release();
+      }
     } finally {
-      releaseSnapshot();
-      proxy.closeAllConnections();
-      await new Promise<void>((resolveClose) => proxy.close(() => resolveClose()));
+      initial.release();
     }
   });
 });
