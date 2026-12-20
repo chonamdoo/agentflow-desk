@@ -748,7 +748,7 @@ describe("ProjectGroup sidebar narrow layout", () => {
     });
   });
 
-  it.each([
+  it.for([
     { name: "unverified READY_TO_MERGE", state: "READY_TO_MERGE", desired: "live", hasRun: true },
     { name: "unverified MERGED", state: "MERGED", desired: "live", hasRun: true },
     { name: "unverified DONE", state: "DONE", desired: "live", hasRun: true },
@@ -778,7 +778,7 @@ describe("ProjectGroup sidebar narrow layout", () => {
       hasRun: true,
       stale: true,
     },
-  ])("shows sidebar completion only with run.done: $name", async (input) => {
+  ])("shows sidebar completion only with run.done: $name", async (input, { task }) => {
     const { state, desired, hasRun } = input;
     const linked = "linked" in input && input.linked;
     const baseClient = createMockClient();
@@ -838,6 +838,7 @@ describe("ProjectGroup sidebar narrow layout", () => {
       .queryByTestId("sidebar-project-status")
       ?.getAttribute("data-status");
 
+    Object.assign(task.meta, { tone, projectStatus });
     if (desired === "done") {
       expect(tone).toBe("done");
       expect(projectStatus).toBe("ready");

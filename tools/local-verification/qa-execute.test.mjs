@@ -147,3 +147,19 @@ test('invalid inputs are rejected before anything runs',t=>{
   assert.equal(existsSync(marker),false)
   assert.deepEqual(readdirSync(evidence),[])
 })
+
+test('a supported file cannot borrow a missing probe from a different target',t=>{
+  const {cwd,commit,run,evidence}=setup(t)
+  const sidebar='app/apps/web/test/sidebar-project-group-layout.test.tsx'
+  commit(sidebar,'test input')
+  const path='tools/local-verification/qa-execute.mjs'
+  const text=readFileSync(join(cwd,path),'utf8')
+  const restricted=text.replace("checks:['focused','pair','mutation']","checks:['focused','pair']")
+  assert.notEqual(text,restricted)
+  const {status,result}=run(commit(path,restricted))
+  assert.equal(status,1)
+  assert.equal(result.state,'held')
+  assert.ok(result.reasons.includes('uncovered:mutation:'+sidebar))
+  assert.equal(result.metrics.started,0)
+  assert.deepEqual(probeFolders(evidence),[])
+})

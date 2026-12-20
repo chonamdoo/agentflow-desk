@@ -1,7 +1,7 @@
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { copyFileSync, cpSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { runQa } from './qa-run.mjs'
@@ -106,23 +106,11 @@ function completionProbes({root,scratch,changes}) {
     }
     return {checks:{block:3},failures}
   }
-  const screen = changes.some(({path}) => path===sidebar || path===sidebarTest)
   return {
-    focused:{rules:['tests','smoke',...(screen ? ['sidebar'] : [])],timeoutMs:120000,run:async signal => {
-      const result = await runTests(root,scratch,[adapterTest],signal)
-      const run = promisify(execFile)
-      const options = {cwd:root,env,signal,encoding:'utf8',maxBuffer:8000000}
-      const {stdout} = await run('/bin/sh',[smoke],options)
+    focused:{rules:['smoke'],timeoutMs:120000,run:async signal => {
+      const {stdout} = await promisify(execFile)('/bin/sh',[smoke],{cwd:root,env,signal,encoding:'utf8',maxBuffer:8000000})
       check(stdout.includes('g7-hook-smoke PASS'),'hook_not_executed')
-      result.checks.smoke = 1
-      if (screen) {
-        const report = join(scratch,'vitest.json')
-        await run('node_modules/.bin/vitest',['run',sidebarTest.slice(4),'--reporter=json','--outputFile',report],{...options,cwd:join(root,'app')})
-        const counts = JSON.parse(readFileSync(report,'utf8'))
-        check(counts.numTotalTests>0 && counts.numPassedTests===counts.numTotalTests && counts.success===true,'sidebar_not_verified')
-        result.checks.sidebar = counts.numPassedTests
-      }
-      return result
+      return {checks:{smoke:1},failures:[]}
     }},
     pair:{rule:'managed',subjects:{stop:flag => stop(source,flag)},
       positive:{input:'0',expected:{status:0,output:false,diagnostic:false}},
@@ -154,15 +142,158 @@ function completionProbes({root,scratch,changes}) {
   }
 }
 
+function contractProbes({root,scratch}, {file,test,observe,valid,invalid,corrupt,kind}) {
+  const source = join(root,file)
+  const audit = async path => {
+    const failures = []
+    for (const [value,expected] of [[valid,true],...[...invalid].map(value => [value,false])])
+      if ((await observe(path,value))!==expected) failures.push({rule:kind,kind:'wrong_decision'})
+    return {checks:{[kind]:1+invalid.length},failures}
+  }
+  let folder
+  return {
+    focused:{rules:['tests'],timeoutMs:120000,run:signal => runTests(root,scratch,[test],signal)},
+    pair:{rule:kind,subjects:{[kind]:async value => ({accepted:await observe(source,value)})},
+      positive:{input:valid,expected:{accepted:true}},negative:{input:invalid[0],expected:{accepted:false}}},
+    property:{rules:[kind],run:()=>audit(source)},
+    mutation:{source,intended:[{rule:kind,kind:'wrong_decision'}],
+      create:from=>{
+        folder=mkdtempSync(join(scratch,'contract-'))
+        const copy=join(folder,file)
+        mkdirSync(dirname(copy),{recursive:true})
+        if (file===commandFiles[0]) {
+          for (const name of ['tools/local-verification','tools/skill-eval-loop/qa-behavior.mjs',
+            'tools/skill-eval-loop/qa-behavior-replay.mjs','skills/skills.lock.json'])
+            cpSync(join(root,name),join(folder,name),{recursive:true})
+        } else copyFileSync(from,copy)
+        return copy
+      },
+      digest:path=>digest(readFileSync(path)),mutate:path=>writeFileSync(path,corrupt(readFileSync(path,'utf8'))),
+      restore:path=>copyFileSync(source,path),run:audit,dispose:()=>rmSync(folder,{recursive:true,force:true})},
+    model:{normal:{reuse:false},defect:{reuse:true},intended:[{rule:'reject',kind:'stale'}],
+      rules:{safety:['reject'],recovery:['recover']},run:async ({reuse})=>{
+        const failures=[]
+        const trace=[]
+        let previous=false
+        for (const [value,expected] of [[valid,true],[invalid[0],false],[valid,true]]) {
+          const current=await observe(source,value)
+          trace.push(current)
+          if ((current || (reuse && previous))!==expected)
+            failures.push({rule:expected?'recover':'reject',kind:expected?'stuck':'stale',trace:[...trace]})
+          previous=current
+        }
+        return {states:3,bounds:{requests:3},complete:true,checks:{reject:1,recover:2},failures}
+      }}
+  }
+}
+
+function adapterProbes(context) {
+  const {root,scratch}=context
+  const env={HOME:scratch,PATH:process.env.PATH,AF_VERIFY_PROJECT:'desk',AF_VERIFY_TASK:'probe'}
+  const cwd=mkdtempSync(join(scratch,'adapter-'))
+  git(cwd,'init','-q')
+  return contractProbes(context,{file:completion,test:adapterTest,kind:'pr_validation',valid:'7',invalid:['0','7a','01',''],
+    corrupt:text=>text.replace('fail "AF_VERIFY_PR must be a positive decimal"',':'),
+    observe:(path,value)=>{
+      const result=spawnSync('/bin/sh',[path,'--preflight','claude'],{cwd,encoding:'utf8',timeout:10000,
+        env:{...env,AF_VERIFY_PR:value}})
+      check(result.status===1 && !result.stdout,'unexpected_preflight')
+      if (result.stderr.includes('AF_VERIFY_PR must be a positive decimal')) return false
+      check(result.stderr.includes('alias.af-verify is not the verifier installed'),'unexpected_rejection')
+      return true
+    }})
+}
+
+function commandProbes(context) {
+  const example=readFileSync(join(context.root,commandFiles[2]),'utf8').split('\n')
+    .find(line=>line.startsWith('node '+commandFiles[0]+' '))
+  check(example,'missing_example')
+  const args=example.split(' ').slice(2).map(word=>({BASE_SHA:context.base,HEAD_SHA:context.head})[word] ?? word)
+  const slot=args.indexOf('--provider')+1
+  check(slot>0 && args[slot]==='claude','invalid_example')
+  return contractProbes(context,{file:commandFiles[0],test:executionTest,kind:'provider_validation',
+    valid:'codex',invalid:['invalid','','Claude','--provider'],
+    corrupt:text=>text.replace("includes(values.provider),'invalid_provider'","includes(values.provider) || true,'invalid_provider'"),
+    observe:async (path,value)=>{
+      const {parseRequest:parse}=await load(path)
+      try { return parse(args.with(slot,value)).provider===value }
+      catch (error) { if (error.message==='invalid_provider') return false; throw error }
+    }})
+}
+
+function sidebarProbes({root,scratch}) {
+  const source=join(root,sidebar)
+  const app=join(root,'app')
+  const yes='confirmed run.done', no='unverified READY_TO_MERGE'
+  const run=async (folder,signal)=>{
+    const report=join(scratch,randomUUID()+'.json')
+    const options={cwd:join(folder,'apps/web'),env:{HOME:scratch,TMPDIR:scratch,PATH:process.env.PATH},signal,
+      timeout:90000,encoding:'utf8',maxBuffer:8000000}
+    try {
+      await promisify(execFile)(join(app,'node_modules/.bin/vitest'),
+        ['run',sidebarTest.slice(13),'--reporter=json','--outputFile',report],options)
+    } catch (error) { if (error.code!==1) throw error }
+    const data=JSON.parse(readFileSync(report,'utf8'))
+    const rows=data.testResults.flatMap(file=>file.assertionResults)
+    check(rows.length===data.numTotalTests && rows.length>0 && rows.every(row=>['passed','failed'].includes(row.status)),
+      'sidebar_not_executed')
+    const failed=rows.filter(row=>row.status==='failed')
+    check(data.success===(failed.length===0),'sidebar_inconsistent')
+    return {rows,failed}
+  }
+  let rendered, folder
+  const assertion=(rows,name)=>{
+    const found=rows.filter(row=>row.title.endsWith(': '+name))
+    check(found.length===1,'missing_sidebar_case')
+    return found[0].status==='passed'
+  }
+  return {
+    focused:{rules:['sidebar'],timeoutMs:120000,run:async signal=>{
+      rendered=await run(app,signal)
+      return {checks:{sidebar:rendered.rows.length},failures:rendered.failed.map(()=>({rule:'sidebar',kind:'render'}))}
+    }},
+    pair:{rule:'completion',subjects:{sidebar:name=>{
+      check(assertion(rendered.rows,name),'wrong_sidebar_state')
+      const {tone,projectStatus}=rendered.rows.find(row=>row.title.endsWith(': '+name)).meta
+      check(tone && projectStatus,'missing_sidebar_observation')
+      return {tone,projectStatus}
+    }},positive:{input:yes,expected:{tone:'done',projectStatus:'ready'}},negative:{input:no,expected:{tone:'running',projectStatus:'working'}}},
+    mutation:{source,intended:[{rule:'sidebar',kind:'false_done'}],
+      create:()=>{
+        folder=mkdtempSync(join(scratch,'web-'))
+        for (const path of ['apps/web/src','apps/web/test','apps/web/vitest.config.ts','apps/web/tsconfig.json',
+          'apps/web/package.json','tsconfig.base.json','package.json'])
+          cpSync(join(app,path),join(folder,path),{recursive:true})
+        for (const path of ['node_modules','apps/web/node_modules'])
+          symlinkSync(join(app,path),join(folder,path),'dir')
+        return join(folder,sidebar.slice(4))
+      },
+      digest:path=>digest(readFileSync(path)),
+      mutate:path=>writeFileSync(path,readFileSync(path,'utf8').replace('runs.set(run.run, run)','runs.set(run.run, { ...run, desired: "done" })')),
+      restore:path=>copyFileSync(source,path),
+      run:async (path,signal)=>{
+        const {rows,failed}=await run(folder,signal)
+        check(assertion(rows,yes),'broken_positive_control')
+        if (failed.length) check(!assertion(rows,no) && failed.every(row=>row.title.includes('only with run.done:')),'unexpected_failure')
+        return {checks:{sidebar:rows.length},failures:failed.length?[{rule:'sidebar',kind:'false_done'}]:[]}
+      },dispose:()=>rmSync(folder,{recursive:true,force:true})}
+  }
+}
+
 const catalog = [{
-  id:'completion',files:[hook,smoke,completion,adapterTest,sidebar,sidebarTest],probes:completionProbes
+  id:'stop',files:[hook,smoke],checks:every,probes:completionProbes
 },{
-  id:'qa-selection',files:[scopeFile,scopeTest,...commandFiles],
+  id:'adapter',files:[completion,adapterTest],checks:every,probes:adapterProbes
+},{
+  id:'sidebar',files:[sidebar,sidebarTest],checks:['focused','pair','mutation'],probes:sidebarProbes
+},{
+  id:'execution',files:commandFiles,checks:every,probes:commandProbes
+},{
+  id:'qa-selection',files:[scopeFile,scopeTest],checks:every,
   probes:({root,scratch,base,head,changes}) => {
     const source = join(root,scopeFile)
     return {
-      focused:{rules:['tests'],timeoutMs:120_000,run:signal => runTests(root,scratch,
-        changes.some(({path})=>commandFiles.includes(path)) ? [scopeTest,executionTest] : [scopeTest],signal)},
+      focused:{rules:['tests'],timeoutMs:120_000,run:signal => runTests(root,scratch,[scopeTest],signal)},
       pair:{rule:'selection',subjects:{planQa:async input => {
         const {extra,blocked} = (await load(source)).planQa(input)
         return {extra,blocked}
@@ -192,26 +323,32 @@ const catalog = [{
 }]
 
 function coverage(changes, fixtures) {
-  const targets = new Set(), uncovered = new Set()
+  const requested = new Map(), uncovered = new Set()
   for (const item of changes) {
     const extra = planQa({changes:[item],fixtures}).extra
-    if (!extra.length) continue
     for (const path of new Set([item.oldPath ?? item.path,item.path])) {
-      const target = catalog.find(({files}) => files.includes(path))
-      if (target) targets.add(target)
-      else for (const id of extra) uncovered.add(`uncovered:${id}:${path}`)
+      for (const id of extra) {
+        const target = catalog.find(entry=>entry.files.includes(path) && entry.checks.includes(id))
+        if (!target) { uncovered.add(`uncovered:${id}:${path}`); continue }
+        if (!requested.has(target)) requested.set(target,new Set())
+        requested.get(target).add(id)
+      }
     }
   }
-  return {targets:[...targets],uncovered:[...uncovered].sort()}
+  const targets = [...requested].map(([target,ids])=>({...target,ids:[...ids]}))
+  return {targets,uncovered:[...uncovered].sort()}
 }
 
 function handlersFor(targets, ids, context) {
-  const built = targets.map(target => target.probes(context))
-  const files = ['tools/local-verification/qa-execute.mjs',...targets.flatMap(target => target.files.filter(path => path!==sidebar && path!==sidebarTest ||
-    context.changes.some(change => change.path===sidebar || change.path===sidebarTest)))]
+  const built = targets.map(target => ({...target,handlers:target.probes(context)}))
+  const files = [...new Set([commandFiles[0],...targets.flatMap(target => target.files)])]
   const tools = {node:process.version,...Object.fromEntries(files.map(file => [file,digest(readFileSync(join(context.root,file)))]))}
-  return Object.fromEntries(ids.map(id => [id,{command:`qa-execute ${id} ${targets.map(target => target.id).join(',')}`,tools,
-    probes:built.map(probes => probes[id])}]))
+  return Object.fromEntries(ids.map(id => {
+    const owners=built.filter(target=>target.ids.includes(id))
+    check(owners.length && owners.every(target=>target.handlers[id]),'missing_handler')
+    return [id,{command:`qa-execute ${id} ${owners.map(target=>target.id).join(',')}`,tools,
+      probes:owners.map(target=>target.handlers[id])}]
+  }))
 }
 
 export function parseRequest([action, ...rest]) {
@@ -247,6 +384,7 @@ export async function executeQa(request, cwd) {
   const {targets,uncovered} = coverage(changes,fixtureList(base,root))
   const holds = [...uncovered,touched.every(path => known.has(path)) ? null : 'changes_mismatch',
     touched.some(executor) && extra.length!==every.length ? 'selector_weakened' : null].filter(Boolean)
+  if (targets.some(target=>target.ids.some(id=>!extra.includes(id)))) holds.push('selection_mismatch')
   const selectionMs = elapsed(started), scratch = mkdtempSync(join(folder,'work-'))
   let report
   try {
@@ -260,6 +398,7 @@ export async function executeQa(request, cwd) {
   const result = {
     scope:'additional-local-checks',authoritative:false,state,reasons:idle ? [] : [...new Set([...holds,...report.reasons])],
     task:{provider,id:task},base,head,record:record.id,selected:extra,targets:targets.map(({id}) => id),
+    coverage:targets.map(({id,ids})=>({target:id,checks:ids})),
     requiredChecks:{status:'not_executed_here',ids:existingChecks},
     metrics:{changes:changes.length,selected:extra.length,started:report.counts.started,shared:report.counts.shared,
       passed:report.counts.passed,failed:report.counts.failed,blocked:report.counts.blocked,missing:report.counts.missing,
