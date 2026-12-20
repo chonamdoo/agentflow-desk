@@ -537,6 +537,9 @@ if (command === "review") {
   handleReviewCommand();
 } else if (command === "state-root") {
   process.stdout.write(`${stateRoot}\n`);
+} else if (command === "cost" && existsSync(join(stateRoot, "cost.json"))) {
+  const summary = JSON.parse(readFileSync(join(stateRoot, "cost.json"), "utf8"));
+  output({ format: "af-cost/1", by: "run", groups: [], summary });
 } else if (command === "host" && args[0] === "id") {
   process.stdout.write(`${hostId}\n`);
 } else if (command === "status" && args.includes("--watch")) {
