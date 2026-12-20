@@ -40,7 +40,9 @@ import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emitAll
@@ -66,7 +68,8 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
 
     override fun observeEvents(): Flow<DeskRealtimeEvent> = observeStream(includeDisconnects = false)
 
-    override fun observePersonalEvents(): Flow<DeskRealtimeEvent> = observeStream(includeDisconnects = true)
+    override fun observePersonalEvents(): Flow<DeskRealtimeEvent> =
+        observeStream(includeDisconnects = true).buffer(Channel.UNLIMITED)
 
     private fun observeStream(includeDisconnects: Boolean): Flow<DeskRealtimeEvent> =
         combine(hostRepository.activeProfile, sessionExpiry.epochs) { profile, _ ->
@@ -93,35 +96,38 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
                         emptyFlow()
                     }
                 }
-                kotlinx.coroutines.flow.channelFlow {
+                flow {
                     val token = hostRepository.activeBearerToken()
                     val endpoint = registry.snapshot()?.takeIf { it.baseUrl == profile.baseUrl }
-                    realtimeClient.observeEvents(
-                        baseUrl = profile.baseUrl,
-                        bearerToken = token,
-                        binding = endpoint?.binding,
-                        onUnauthorized = {
-                            val current = hostRepository.activeProfile.value
-                            val matchesActive = current != null &&
-                                current.id == profile.id &&
-                                current.baseUrl == profile.baseUrl &&
-                                current.pairedAtEpochMs == profile.pairedAtEpochMs
-                            val matchesEndpoint = endpoint == null || registry.snapshot() === endpoint
-                            if (matchesActive && matchesEndpoint) {
-                                endpoint?.let(registry::notifyUnauthorized)
-                                sessionExpiry.expire(profile)
-                            }
-                        },
-                        onDisconnected = if (includeDisconnects) {
-                            { reason ->
-                                trySend(DeskRealtimeEvent.Disconnected(reason, System.currentTimeMillis()))
-                            }
-                        } else {
-                            null
-                        },
-                    ).collect { event ->
-                        send(event)
+                    val onUnauthorized = {
+                        val current = hostRepository.activeProfile.value
+                        val matchesActive = current != null &&
+                            current.id == profile.id &&
+                            current.baseUrl == profile.baseUrl &&
+                            current.pairedAtEpochMs == profile.pairedAtEpochMs
+                        val matchesEndpoint = endpoint == null || registry.snapshot() === endpoint
+                        if (matchesActive && matchesEndpoint) {
+                            endpoint?.let(registry::notifyUnauthorized)
+                            sessionExpiry.expire(profile)
+                        }
                     }
+                    emitAll(
+                        if (includeDisconnects) {
+                            realtimeClient.observePersonalEvents(
+                                baseUrl = profile.baseUrl,
+                                bearerToken = token,
+                                binding = endpoint?.binding,
+                                onUnauthorized = onUnauthorized,
+                            )
+                        } else {
+                            realtimeClient.observeEvents(
+                                baseUrl = profile.baseUrl,
+                                bearerToken = token,
+                                binding = endpoint?.binding,
+                                onUnauthorized = onUnauthorized,
+                            )
+                        },
+                    )
                 }
             }
 }

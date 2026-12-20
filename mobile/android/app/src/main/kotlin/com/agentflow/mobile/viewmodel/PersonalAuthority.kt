@@ -53,6 +53,7 @@ internal class PersonalAuthority(
     private var exampleFloor = 0L
     private var owner: Any? = null
     private var foreground = true
+    private var disconnected by mutableStateOf(false)
     private var request = newRequest()
     private var typing: IntRange? = null
     private var started by mutableStateOf(false)
@@ -80,7 +81,7 @@ internal class PersonalAuthority(
     val writable: Boolean get() = !refreshWanted && (running == null || running?.work == Work.APPLY)
     val creating: Boolean get() = running?.work == Work.CREATE
     val pendingApply: PersonalApply? get() = running?.takeIf { it.work == Work.APPLY }
-    val unavailable: Boolean get() = started && idle && grant == null && loadFailure == null
+    val unavailable: Boolean get() = started && (disconnected || idle) && grant == null && loadFailure == null
 
     private fun newRequest() = PersonalDraftRequest { UUID.randomUUID().toString() }
 
@@ -151,7 +152,7 @@ internal class PersonalAuthority(
     }
 
     private fun pump() {
-        if (!foreground || !refreshWanted || running != null) return
+        if (!foreground || disconnected || !refreshWanted || running != null) return
         refreshWanted = false
         launchWork(Work.LOAD, ::load)
     }
@@ -215,7 +216,7 @@ internal class PersonalAuthority(
     }
 
     fun retry() = synchronized(lock) {
-        if (idle && grant == null) requestRefresh()
+        if (idle && !disconnected && grant == null) requestRefresh()
     }
 
     fun receive(event: DeskRealtimeEvent) {
@@ -228,6 +229,7 @@ internal class PersonalAuthority(
                 requestRefresh()
             }
             is DeskRealtimeEvent.Reconnected -> synchronized(lock) {
+                disconnected = false
                 cover()
                 requestRefresh()
             }
@@ -242,6 +244,7 @@ internal class PersonalAuthority(
     }
 
     fun disconnect() = synchronized(lock) {
+        disconnected = true
         refreshWanted = false
         preempt()
         purge()

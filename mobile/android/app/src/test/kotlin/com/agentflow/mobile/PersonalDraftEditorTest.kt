@@ -975,6 +975,14 @@ class PersonalDraftEditorTest {
         assertNull(authority.state)
         assertEquals(opensBeforeDisconnect, server.opens)
 
+        authority.enterBackground()
+        authority.enterForeground()
+        authority.retry()
+        runCurrent()
+        assertNull(authority.grant)
+        assertTrue(authority.unavailable)
+        assertEquals(opensBeforeDisconnect, server.opens)
+
         val checkGate = hold()
         session.checkGate = checkGate
         authority.receive(reconnected)

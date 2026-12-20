@@ -272,11 +272,62 @@ class ReplyStyleBoundaryTest {
             )
             val repo = DeskRealtimeRepositoryImpl(hostRepository, client, registry, SessionExpiry())
             val collected = withTimeout(5_000L) {
-                async { repo.observePersonalEvents().take(3).toList() }.await()
+                async { repo.observePersonalEvents().take(4).toList() }.await()
             }
-            assertTrue(collected[0] is DeskRealtimeEvent.PersonalCapabilityChanged)
-            assertTrue(collected[1] is DeskRealtimeEvent.Disconnected)
-            assertTrue(collected[2] is DeskRealtimeEvent.Reconnected)
+            assertEquals("ws_connected", (collected[0] as DeskRealtimeEvent.Reconnected).reason)
+            assertTrue(collected[1] is DeskRealtimeEvent.PersonalCapabilityChanged)
+            assertTrue(collected[2] is DeskRealtimeEvent.Disconnected)
+            assertEquals("ws_reconnected", (collected[3] as DeskRealtimeEvent.Reconnected).reason)
+        }
+    }
+
+    @Test
+    fun personalRealtimeStreamPreservesOrderAndDeliversCapabilityChangedThroughBurst() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send("""{"type":"hello","seq":1}""")
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, text: String) {
+                            if (text.contains("\"subscribe\"")) {
+                                repeat(80) { index ->
+                                    webSocket.send(
+                                        """{"type":"events","events":[{"seq":${index + 2},"type":"personal_assist.style_changed","payload":{},"sessionId":null,"ts":1766000000000}]}""",
+                                    )
+                                }
+                                webSocket.send(
+                                    """{"type":"events","events":[{"seq":0,"type":"personal_assist.capability_changed","payload":{},"sessionId":null,"ts":1766000000001}]}""",
+                                )
+                                webSocket.close(1001, "going_away")
+                            }
+                        }
+                    },
+                ),
+            )
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val hostRepository = FakeHostRepository()
+            val host = requireNotNull(hostRepository.activeProfile.value).copy(baseUrl = baseUrl)
+            hostRepository.activeProfile.value = host
+            val registry = ActiveHostRegistry()
+            registry.update(baseUrl, null, host.id, host.pairedAtEpochMs)
+            val client = DeskRealtimeClient(
+                httpClient = OkHttpClient(),
+                initialReconnectDelayMs = 20L,
+                maxReconnectDelayMs = 40L,
+            )
+            val repo = DeskRealtimeRepositoryImpl(hostRepository, client, registry, SessionExpiry())
+            val collected = withTimeout(5_000L) {
+                async { repo.observePersonalEvents().take(83).toList() }.await()
+            }
+            assertEquals("ws_connected", (collected[0] as DeskRealtimeEvent.Reconnected).reason)
+            for (index in 1..80) {
+                assertTrue(collected[index] is DeskRealtimeEvent.PersonalStyleChanged)
+            }
+            assertTrue(collected[81] is DeskRealtimeEvent.PersonalCapabilityChanged)
+            assertTrue(collected[82] is DeskRealtimeEvent.Disconnected)
         }
     }
 
@@ -309,7 +360,7 @@ class ReplyStyleBoundaryTest {
                 async { repo.observePersonalEvents().take(2).toList() }.await()
             }
             assertTrue(collected[0] is DeskRealtimeEvent.Disconnected)
-            assertTrue(collected[1] is DeskRealtimeEvent.Reconnected)
+            assertEquals("ws_connected", (collected[1] as DeskRealtimeEvent.Reconnected).reason)
         }
     }
 

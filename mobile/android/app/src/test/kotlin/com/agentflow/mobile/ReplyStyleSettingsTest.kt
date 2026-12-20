@@ -546,5 +546,12 @@ class ReplyStyleSettingsTest {
         compose.waitForIdle()
         compose.onNodeWithTag("reply-style-unavailable").assertExists()
         compose.onNodeWithText("개인 답장 예문").assertDoesNotExist()
+
+        returnToForeground()
+        compose.onNodeWithTag("reply-style-unavailable").assertExists()
+        compose.onNodeWithText("개인 답장 예문").assertDoesNotExist()
+
+        reconnect()
+        compose.onNodeWithText("개인 답장 예문").assertExists()
     }
 }
