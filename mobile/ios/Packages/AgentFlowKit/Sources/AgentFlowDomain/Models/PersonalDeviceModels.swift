@@ -270,12 +270,13 @@ public enum PersonalActionKind: String, Codable, CaseIterable, Sendable, Equatab
 
 public enum PersonalActionState: String, Sendable, Equatable, Hashable {
     case proposed = "proposed"
-    case awaitingApproval = "awaiting_approval"
+    case pendingApproval = "pending_approval"
     case approved = "approved"
-    case rejected = "rejected"
-    case executing = "executing"
+    case claimed = "claimed"
     case succeeded = "succeeded"
-    case failed = "failed"
+    case failedConfirmed = "failed_confirmed"
+    case outcomeUncertain = "outcome_uncertain"
+    case rejected = "rejected"
     case expired = "expired"
     case revoked = "revoked"
     case unknown = "unknown"
@@ -285,14 +286,14 @@ public enum PersonalActionState: String, Sendable, Equatable, Hashable {
     }
 
     public var isActionable: Bool {
-        self == .awaitingApproval
+        self == .pendingApproval
     }
 
     public var isTerminalOrResolved: Bool {
         switch self {
-        case .approved, .rejected, .executing, .succeeded, .failed, .expired, .revoked:
+        case .approved, .claimed, .succeeded, .failedConfirmed, .outcomeUncertain, .rejected, .expired, .revoked:
             return true
-        case .proposed, .awaitingApproval, .unknown:
+        case .proposed, .pendingApproval, .unknown:
             return false
         }
     }
@@ -300,12 +301,13 @@ public enum PersonalActionState: String, Sendable, Equatable, Hashable {
     public var localizedLabelKo: String {
         switch self {
         case .proposed: return "초안 제안됨"
-        case .awaitingApproval: return "승인 대기"
+        case .pendingApproval: return "승인 대기"
         case .approved: return "승인됨"
-        case .rejected: return "거절됨"
-        case .executing: return "실행 중"
+        case .claimed: return "실행 예약됨"
         case .succeeded: return "완료됨"
-        case .failed: return "실패"
+        case .failedConfirmed: return "실패 확인됨"
+        case .outcomeUncertain: return "결과 확인 필요"
+        case .rejected: return "거절됨"
         case .expired: return "만료됨"
         case .revoked: return "권한 철회됨"
         case .unknown: return "상태 확인 필요"
@@ -681,6 +683,12 @@ public enum PersonalDiscardReason: String, Sendable, Equatable {
     case scopeBlocked
 }
 
+public enum PersonalScenePhase: Sendable, Equatable {
+    case active
+    case inactive
+    case background
+}
+
 public struct PersonalResponseGate: Sendable, Equatable {
     public private(set) var epoch: Int = 0
     public private(set) var lastDiscardReason: PersonalDiscardReason?
@@ -693,6 +701,10 @@ public struct PersonalResponseGate: Sendable, Equatable {
 
     public func isCurrent(_ token: PersonalResponseToken) -> Bool {
         token.epoch == epoch
+    }
+
+    public mutating func recordDiscard(_ reason: PersonalDiscardReason) {
+        lastDiscardReason = reason
     }
 
     public mutating func invalidate(reason: PersonalDiscardReason) {

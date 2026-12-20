@@ -100,7 +100,7 @@ public final class EventKitCalendarBusyProvider: PersonalCalendarBusyProviding, 
         case .notDetermined:
             return .notDetermined
         @unknown default:
-            return .limited
+            return .restricted
         }
         #else
         return .restricted

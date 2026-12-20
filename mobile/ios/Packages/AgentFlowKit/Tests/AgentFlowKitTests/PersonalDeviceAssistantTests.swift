@@ -101,18 +101,23 @@ private actor MockPersonalDeviceClient: PersonalDeviceClientProtocol {
     var rejectCallCount = 0
     var fetchActionCallCount = 0
     var handoffStatusCallCount = 0
+    var overviewDelayNs: UInt64 = 0
     var respondError: Error?
     var respondDelayNs: UInt64 = 0
     var webHandoffResult: PersonalWebHandoffStatus = .ownerHostGuidance(capability: .available)
 
     func setOverview(_ next: PersonalOverviewPayload) { overview = next }
+    func setOverviewDelayNs(_ ns: UInt64) { overviewDelayNs = ns }
     func setAction(_ action: PersonalActionRecord) { actionById[action.actionId] = action }
     func setRespondError(_ error: Error?) { respondError = error }
     func setRespondDelayNs(_ ns: UInt64) { respondDelayNs = ns }
     func setWebHandoffResult(_ status: PersonalWebHandoffStatus) { webHandoffResult = status }
 
     func fetchOverview(webSessionId: String?) async throws -> PersonalOverviewPayload {
-        overview
+        if overviewDelayNs > 0 {
+            try await Task.sleep(nanoseconds: overviewDelayNs)
+        }
+        return overview
     }
 
     func updatePresence(
@@ -324,11 +329,12 @@ final class PersonalDeviceAssistantTests: XCTestCase {
 
     private func makeAction(
         id: String = "act-1",
-        state: PersonalActionState = .awaitingApproval,
+        state: PersonalActionState = .pendingApproval,
         approvalId: String? = "appr-1",
         accountId: String = "owner@example.com",
         permissionVersion: Int64 = 1,
-        approvedDevice: String? = nil
+        approvedDevice: String? = nil,
+        previewSummaryLines: [String] = ["to: recipient@example.com", "subject: 일정 확인", "body: 내일 오전 10시에 가능합니다."]
     ) -> PersonalActionRecord {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         return PersonalActionRecord(
@@ -354,7 +360,7 @@ final class PersonalDeviceAssistantTests: XCTestCase {
             expiresAtMs: nowMs + 300_000,
             confirmRepeat: false,
             targetRef: "recipient@example.com",
-            previewSummaryLines: ["to: recipient@example.com", "subject: 일정 확인"],
+            previewSummaryLines: previewSummaryLines,
             approvedAtMs: nil,
             approvedBy: nil,
             approvedDevice: approvedDevice,
@@ -528,7 +534,7 @@ final class PersonalDeviceAssistantTests: XCTestCase {
     @MainActor
     func testActionApprovalRefetchesBeforeConfirmAndConvergesAcrossTwoDevices() async {
         let client = MockPersonalDeviceClient()
-        let pendingAction = makeAction(id: "act-two-dev", state: .awaitingApproval)
+        let pendingAction = makeAction(id: "act-two-dev", state: .pendingApproval)
         let resolvedOnDeviceA = makeAction(
             id: "act-two-dev",
             state: .approved,
@@ -559,7 +565,7 @@ final class PersonalDeviceAssistantTests: XCTestCase {
             biometrics: bio
         )
         await store.refreshOverview()
-        XCTAssertEqual(store.actions.first?.state, .awaitingApproval)
+        XCTAssertEqual(store.actions.first?.state, .pendingApproval)
 
         await store.confirmActionApproval(pendingAction)
 
@@ -575,7 +581,7 @@ final class PersonalDeviceAssistantTests: XCTestCase {
     @MainActor
     func testBiometricFailureBlocksActionApprovalWithZeroServerCalls() async {
         let client = MockPersonalDeviceClient()
-        let pendingAction = makeAction(id: "act-bio-fail", state: .awaitingApproval)
+        let pendingAction = makeAction(id: "act-bio-fail", state: .pendingApproval)
         await client.setAction(pendingAction)
         let bio = StubBiometricAuth(result: .failure(.biometricFailed("cancelled")))
         let store = PersonalDeviceStore(
@@ -612,8 +618,174 @@ final class PersonalDeviceAssistantTests: XCTestCase {
         XCTAssertTrue(store.webHandoffStatus.guidanceKo.contains("소유자 데스크톱"))
     }
 
+    func testServerWireActionJsonDecodesPendingApprovalAndAllPreviewFields() throws {
+        let mailJson = """
+        {
+          "actionId": "act-wire-1",
+          "approvalId": "appr-wire-1",
+          "owner": "owner-1",
+          "deviceScope": "any_standard_mobile",
+          "botId": "bot-1",
+          "conversationId": "conv-1",
+          "connectionId": "conn-1",
+          "connectorId": "gmail",
+          "serviceKind": "gmail",
+          "accountId": "owner@example.com",
+          "actionKind": "mail.send",
+          "state": "pending_approval",
+          "canonicalPayloadSha256": "sha-1",
+          "effectFingerprint": "fp-1",
+          "effectId": "eff-1",
+          "permissionVersion": 3,
+          "policyEpoch": 2,
+          "expiresAt": 1899999999000,
+          "confirmRepeat": true,
+          "targetRef": "gmail:rcpt:hash",
+          "preview": {
+            "to": ["alice@example.com"],
+            "subject": "회의 안내",
+            "body": "오후 3시에 진행합니다."
+          },
+          "createdAt": 1800000000000,
+          "updatedAt": 1800000000000
+        }
+        """
+        let decoded = try LivePersonalDeviceClient.decodeActionRecord(from: Data(mailJson.utf8))
+        XCTAssertEqual(decoded.state, .pendingApproval)
+        XCTAssertTrue(decoded.state.isActionable)
+        XCTAssertTrue(decoded.confirmRepeat)
+        XCTAssertTrue(decoded.previewSummaryLines.contains("body: 오후 3시에 진행합니다."))
+        XCTAssertEqual(PersonalActionState(wire: "claimed"), .claimed)
+        XCTAssertEqual(PersonalActionState(wire: "failed_confirmed"), .failedConfirmed)
+        XCTAssertEqual(PersonalActionState(wire: "outcome_uncertain"), .outcomeUncertain)
+        XCTAssertTrue(PersonalActionState.claimed.isTerminalOrResolved)
+        XCTAssertTrue(PersonalActionState.failedConfirmed.isTerminalOrResolved)
+        XCTAssertTrue(PersonalActionState.outcomeUncertain.isTerminalOrResolved)
+    }
+
+    func testMergeOverlappingBusyIntervalsBeforeCap() throws {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        let a = try XCTUnwrap(PersonalBusyInterval(start: base, end: base.addingTimeInterval(3600)))
+        let b = try XCTUnwrap(PersonalBusyInterval(start: base.addingTimeInterval(1800), end: base.addingTimeInterval(5400)))
+        let c = try XCTUnwrap(PersonalBusyInterval(start: base.addingTimeInterval(7200), end: base.addingTimeInterval(9000)))
+        let merged = LivePersonalDeviceClient.mergeBusyIntervals([c, b, a])
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(merged[0].start, base)
+        XCTAssertEqual(merged[0].end, base.addingTimeInterval(5400))
+        XCTAssertEqual(merged[1].start, base.addingTimeInterval(7200))
+        XCTAssertEqual(merged[1].end, base.addingTimeInterval(9000))
+    }
+
     @MainActor
-    func testObservationSlicesAreEquatableAndLargeDynamicTypeLayoutRendersCleanly() {
+    func testActionApprovalSuccessPathWithInactiveFaceIdTransitionAndBackgroundDiscard() async {
+        let client = MockPersonalDeviceClient()
+        let listItemWithoutPreview = makeAction(
+            id: "act-approve-ok",
+            state: .pendingApproval,
+            previewSummaryLines: []
+        )
+        let fullDetail = makeAction(
+            id: "act-approve-ok",
+            state: .pendingApproval,
+            previewSummaryLines: ["to: alice@example.com", "subject: 확인", "body: 승인 본문"]
+        )
+        await client.setAction(fullDetail)
+        let bio = StubBiometricAuth(result: .success(()))
+        let store = PersonalDeviceStore(
+            boundary: makeStandardBoundary(),
+            client: client,
+            calendarProvider: StubCalendarBusyProvider(),
+            biometrics: bio
+        )
+        bio.onAuthenticate = {
+            await MainActor.run {
+                store.observeScenePhase(.inactive)
+            }
+        }
+
+        await store.openActionReview(listItemWithoutPreview)
+        XCTAssertEqual(store.reviewingAction?.previewSummaryLines.count, 3)
+
+        await store.confirmActionApproval(store.reviewingAction ?? fullDetail)
+        let approveCalls = await client.approveCallCount
+        XCTAssertEqual(approveCalls, 1)
+        XCTAssertEqual(store.actions.first?.state, .approved)
+
+        let secondAction = makeAction(id: "act-bg-cancel", state: .pendingApproval)
+        await client.setAction(secondAction)
+        store.observeScenePhase(.active)
+        bio.onAuthenticate = {
+            await MainActor.run {
+                store.observeScenePhase(.background)
+            }
+        }
+        await store.openActionReview(secondAction)
+        await store.confirmActionApproval(secondAction)
+        let approveCallsAfterBg = await client.approveCallCount
+        XCTAssertEqual(approveCallsAfterBg, 1)
+        XCTAssertNil(store.reviewingAction)
+    }
+
+    @MainActor
+    func testLateOverviewResponseDoesNotOverwriteNewerApprovedAction() async {
+        let client = MockPersonalDeviceClient()
+        let pending = makeAction(id: "act-race", state: .pendingApproval)
+        await client.setAction(pending)
+        await client.setOverview(PersonalOverviewPayload(
+            capabilities: PersonalCapabilitiesSnapshot(
+                schemaVerified: true,
+                connectorRead: .available,
+                webRead: .available,
+                webHandoff: .available,
+                deviceQuery: .available,
+                assistAction: .available
+            ),
+            connections: [],
+            pendingQueries: [],
+            actions: [pending],
+            webHandoffStatus: .ownerHostGuidance(capability: .available),
+            deviceId: "dev-ios-1"
+        ))
+        await client.setOverviewDelayNs(150_000_000)
+
+        let store = PersonalDeviceStore(
+            boundary: makeStandardBoundary(),
+            client: client,
+            calendarProvider: StubCalendarBusyProvider(),
+            biometrics: StubBiometricAuth(result: .success(()))
+        )
+
+        let slowOverviewTask = Task { await store.refreshOverview() }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        await store.confirmActionApproval(pending)
+        XCTAssertEqual(store.actions.first?.state, .approved)
+
+        await slowOverviewTask.value
+        XCTAssertEqual(store.actions.first?.state, .approved)
+        XCTAssertFalse(store.isLoading)
+    }
+
+    @MainActor
+    func testExpiredRequestDuringOverviewRefreshDoesNotStrandBusyFlags() async {
+        let client = MockPersonalDeviceClient()
+        await client.setOverviewDelayNs(80_000_000)
+        let store = PersonalDeviceStore(
+            boundary: makeStandardBoundary(),
+            client: client,
+            calendarProvider: StubCalendarBusyProvider(),
+            biometrics: StubBiometricAuth()
+        )
+        let overviewTask = Task { await store.refreshOverview() }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        store.prepareCalendarConsent(for: makeCalendarRequest(id: "req-exp", expiresAt: Date().addingTimeInterval(-5)))
+        await overviewTask.value
+        XCTAssertFalse(store.isLoading)
+        XCTAssertFalse(store.isSubmittingQuery)
+        XCTAssertNil(store.busyActionId)
+    }
+
+    @MainActor
+    func testObservationSlicesTrackChangesAndLargeDynamicTypeLayoutRendersCleanly() async {
         let client = MockPersonalDeviceClient()
         let store = PersonalDeviceStore(
             boundary: makeStandardBoundary(),
@@ -621,12 +793,11 @@ final class PersonalDeviceAssistantTests: XCTestCase {
             calendarProvider: StubCalendarBusyProvider(),
             biometrics: StubBiometricAuth()
         )
-        let sliceA = store.headerSlice
-        let sliceB = store.headerSlice
-        XCTAssertEqual(sliceA, sliceB)
-        XCTAssertEqual(store.queriesSlice, store.queriesSlice)
-        XCTAssertEqual(store.actionsSlice, store.actionsSlice)
-        XCTAssertEqual(store.webHandoffSlice, store.webHandoffSlice)
+        let beforeHeader = store.headerSlice
+        let beforeHandoff = store.webHandoffSlice
+        await store.setPresenceOnline(true)
+        XCTAssertNotEqual(beforeHeader, store.headerSlice)
+        XCTAssertEqual(beforeHandoff, store.webHandoffSlice)
 
         let view = PersonalDeviceHubView(store: store)
             .environment(\.sizeCategory, .accessibilityExtraExtraExtraLarge)
@@ -634,7 +805,8 @@ final class PersonalDeviceAssistantTests: XCTestCase {
         let host = NSHostingController(rootView: view)
         host.view.frame = NSRect(x: 0, y: 0, width: 320, height: 844)
         host.view.layoutSubtreeIfNeeded()
-        XCTAssertGreaterThanOrEqual(host.view.fittingSize.width, 0)
+        XCTAssertGreaterThan(host.view.bounds.width, 0)
+        XCTAssertGreaterThan(host.view.bounds.height, 0)
         #endif
     }
 }

@@ -9,6 +9,7 @@ public struct PersonalConsentPreview: Identifiable, Sendable, Equatable, CustomS
     public let token: PersonalResponseToken
     public let windowDescription: String?
     public let sharedFieldLabels: [String]
+    public let sharedFieldValues: [String]
     public let busyIntervalCount: Int?
 
     public var id: String { request.requestId }
@@ -19,6 +20,7 @@ public struct PersonalConsentPreview: Identifiable, Sendable, Equatable, CustomS
         token: PersonalResponseToken,
         windowDescription: String?,
         sharedFieldLabels: [String],
+        sharedFieldValues: [String] = [],
         busyIntervalCount: Int?
     ) {
         self.request = request
@@ -26,6 +28,7 @@ public struct PersonalConsentPreview: Identifiable, Sendable, Equatable, CustomS
         self.token = token
         self.windowDescription = windowDescription
         self.sharedFieldLabels = sharedFieldLabels
+        self.sharedFieldValues = sharedFieldValues
         self.busyIntervalCount = busyIntervalCount
     }
 
@@ -141,19 +144,29 @@ public final class PersonalDeviceStore {
     public private(set) var isLoading = false
     public private(set) var isSubmittingQuery = false
     public private(set) var isRefreshingHandoff = false
+    public private(set) var isLoadingActionDetail = false
     public private(set) var busyActionId: String?
     public private(set) var activeConsentPreview: PersonalConsentPreview?
     public private(set) var activeContactPickerRequest: PersonalDevicePendingRequest?
+    public private(set) var reviewingAction: PersonalActionRecord?
     public private(set) var statusBanner: String?
     public private(set) var errorBanner: String?
-    public private(set) var isSceneActive = true
+    public private(set) var scenePhase: PersonalScenePhase = .active
     public private(set) var trackedWebSessionId: String?
+
+    public var isSceneActive: Bool { scenePhase == .active }
 
     @ObservationIgnored private let client: any PersonalDeviceClientProtocol
     @ObservationIgnored private let calendarProvider: any PersonalCalendarBusyProviding
     @ObservationIgnored private let biometrics: any BiometricAuthenticator
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var activeCancels: [UUID: @Sendable () -> Void] = [:]
+    @ObservationIgnored private var isBiometricPromptActive = false
+    @ObservationIgnored private var overviewSeq: UInt64 = 0
+    @ObservationIgnored private var activeOverviewCount = 0
+    @ObservationIgnored private var presenceSeq: UInt64 = 0
+    @ObservationIgnored private var handoffSeq: UInt64 = 0
+    @ObservationIgnored private var actionDetailSeq: UInt64 = 0
 
     public init(
         boundary: PersonalDeviceBoundaryKey,
@@ -177,7 +190,7 @@ public final class PersonalDeviceStore {
     }
 
     public var canPerformMutations: Bool {
-        boundary.isStandardVerified && isSceneActive
+        boundary.isStandardVerified && (scenePhase == .active || (scenePhase == .inactive && isBiometricPromptActive))
     }
 
     public var headerSlice: PersonalDeviceHeaderSlice {
@@ -233,14 +246,25 @@ public final class PersonalDeviceStore {
         invalidateAndDiscard(reason: reason, clearLoadedState: true)
     }
 
-    public func observeScenePhase(isActive: Bool) {
-        guard isActive != isSceneActive else { return }
-        isSceneActive = isActive
-        if !isActive {
+    public func observeScenePhase(_ phase: PersonalScenePhase) {
+        guard phase != scenePhase else { return }
+        scenePhase = phase
+        switch phase {
+        case .background:
             invalidateAndDiscard(reason: .sceneBackgrounded, clearLoadedState: false)
-        } else {
+        case .inactive:
+            if !isBiometricPromptActive {
+                activeConsentPreview = nil
+                activeContactPickerRequest = nil
+                gate.recordDiscard(.sceneBackgrounded)
+            }
+        case .active:
             refreshCalendarAuthorization()
         }
+    }
+
+    public func observeScenePhase(isActive: Bool) {
+        observeScenePhase(isActive ? .active : .background)
     }
 
     public func handlePermissionRevoked() {
@@ -304,14 +328,21 @@ public final class PersonalDeviceStore {
             return
         }
         let token = gate.begin()
+        overviewSeq &+= 1
+        let mySeq = overviewSeq
+        activeOverviewCount += 1
         isLoading = true
         errorBanner = nil
         let sessionToCheck = trackedWebSessionId
+        defer {
+            activeOverviewCount = max(0, activeOverviewCount - 1)
+            isLoading = activeOverviewCount > 0
+        }
         do {
             let payload = try await runTracked { [client] in
                 try await client.fetchOverview(webSessionId: sessionToCheck)
             }
-            guard gate.isCurrent(token) else { return }
+            guard gate.isCurrent(token), overviewSeq == mySeq else { return }
             let currentTime = now()
             capabilities = payload.capabilities
             connections = payload.connections
@@ -319,21 +350,21 @@ public final class PersonalDeviceStore {
             actions = payload.actions
             webHandoffStatus = payload.webHandoffStatus
             deviceId = payload.deviceId
-            isLoading = false
         } catch {
-            guard gate.isCurrent(token) else { return }
-            isLoading = false
+            guard gate.isCurrent(token), overviewSeq == mySeq else { return }
             handleNetworkError(error)
         }
     }
 
     public func setPresenceOnline(_ online: Bool, ttlSecs: UInt64 = 60) async {
         guard canPerformMutations else {
-            gate.invalidate(reason: .scopeBlocked)
+            gate.recordDiscard(.scopeBlocked)
             errorBanner = "보기 전용 또는 권한 미확인 기기에서는 기기 조회 상태를 변경할 수 없습니다."
             return
         }
         let token = gate.begin()
+        presenceSeq &+= 1
+        let mySeq = presenceSeq
         errorBanner = nil
         let supported: [PersonalQueryKind] = calendarAuth.canReadBusyIntervals
             ? [.calendarBusy, .contactSelected]
@@ -346,19 +377,19 @@ public final class PersonalDeviceStore {
                     ttlSecs: ttlSecs
                 )
             }
-            guard gate.isCurrent(token) else { return }
+            guard gate.isCurrent(token), presenceSeq == mySeq else { return }
             deviceId = state.deviceId
             isPresenceOnline = state.online
             statusBanner = state.online ? "이 기기에서 조회 요청을 받을 수 있습니다." : "기기 조회 수신을 중지했습니다."
         } catch {
-            guard gate.isCurrent(token) else { return }
+            guard gate.isCurrent(token), presenceSeq == mySeq else { return }
             handleNetworkError(error)
         }
     }
 
     public func prepareCalendarConsent(for request: PersonalDevicePendingRequest) {
         guard canPerformMutations else {
-            gate.invalidate(reason: .scopeBlocked)
+            gate.recordDiscard(.scopeBlocked)
             errorBanner = "보기 전용 또는 권한 미확인 기기에서는 일정을 공유할 수 없습니다."
             return
         }
@@ -391,6 +422,7 @@ public final class PersonalDeviceStore {
                 token: token,
                 windowDescription: "\(scope.startISO) ~ \(scope.endISO) (\(scope.timeZone))",
                 sharedFieldLabels: ["일정 유무 시간 구간만 (제목·메모·장소 제외)"],
+                sharedFieldValues: [],
                 busyIntervalCount: intervals.count
             )
             errorBanner = nil
@@ -401,7 +433,7 @@ public final class PersonalDeviceStore {
 
     public func beginContactSelection(for request: PersonalDevicePendingRequest) {
         guard canPerformMutations else {
-            gate.invalidate(reason: .scopeBlocked)
+            gate.recordDiscard(.scopeBlocked)
             errorBanner = "보기 전용 또는 권한 미확인 기기에서는 연락처를 공유할 수 없습니다."
             return
         }
@@ -423,7 +455,7 @@ public final class PersonalDeviceStore {
     ) {
         activeContactPickerRequest = nil
         guard canPerformMutations else {
-            gate.invalidate(reason: .scopeBlocked)
+            gate.recordDiscard(.scopeBlocked)
             errorBanner = "보기 전용 또는 권한 미확인 기기에서는 연락처를 공유할 수 없습니다."
             return
         }
@@ -433,7 +465,12 @@ public final class PersonalDeviceStore {
         }
         switch outcome {
         case .selected(let payload):
-            let labels = payload.sortedFieldKeys.map(\.localizedLabelKo)
+            let sortedKeys = payload.sortedFieldKeys
+            let labels = sortedKeys.map(\.localizedLabelKo)
+            let valueLines = sortedKeys.compactMap { field -> String? in
+                guard let value = payload.fields[field] else { return nil }
+                return "\(field.localizedLabelKo): \(value)"
+            }
             let token = gate.begin()
             activeConsentPreview = PersonalConsentPreview(
                 request: request,
@@ -441,6 +478,7 @@ public final class PersonalDeviceStore {
                 token: token,
                 windowDescription: nil,
                 sharedFieldLabels: labels,
+                sharedFieldValues: valueLines,
                 busyIntervalCount: nil
             )
             errorBanner = nil
@@ -465,7 +503,7 @@ public final class PersonalDeviceStore {
         guard let preview = activeConsentPreview else { return }
         guard canPerformMutations else {
             activeConsentPreview = nil
-            gate.invalidate(reason: .scopeBlocked)
+            gate.recordDiscard(.scopeBlocked)
             errorBanner = "보기 전용 또는 권한 미확인 기기에서는 자료를 공유할 수 없습니다."
             return
         }
@@ -489,6 +527,7 @@ public final class PersonalDeviceStore {
         }
         isSubmittingQuery = true
         errorBanner = nil
+        defer { isSubmittingQuery = false }
         do {
             let outcome = try await runTracked { [client] in
                 try await client.respondToQuery(
@@ -498,7 +537,7 @@ public final class PersonalDeviceStore {
                 )
             }
             guard gate.isCurrent(preview.token) else { return }
-            isSubmittingQuery = false
+            overviewSeq &+= 1
             activeConsentPreview = nil
             pendingQueries.removeAll { $0.requestId == preview.request.requestId }
             statusBanner = outcome.recorded
@@ -506,7 +545,6 @@ public final class PersonalDeviceStore {
                 : "요청 응답 상태를 확인하세요."
         } catch {
             guard gate.isCurrent(preview.token) else { return }
-            isSubmittingQuery = false
             activeConsentPreview = nil
             handleQuerySubmissionError(error, requestId: preview.request.requestId)
         }
@@ -514,7 +552,7 @@ public final class PersonalDeviceStore {
 
     public func denyPendingQuery(_ request: PersonalDevicePendingRequest) async {
         guard canPerformMutations else {
-            gate.invalidate(reason: .scopeBlocked)
+            gate.recordDiscard(.scopeBlocked)
             errorBanner = "보기 전용 또는 권한 미확인 기기에서는 요청을 처리할 수 없습니다."
             return
         }
@@ -525,6 +563,7 @@ public final class PersonalDeviceStore {
         let token = gate.begin()
         isSubmittingQuery = true
         errorBanner = nil
+        defer { isSubmittingQuery = false }
         do {
             _ = try await runTracked { [client] in
                 try await client.respondToQuery(
@@ -534,7 +573,7 @@ public final class PersonalDeviceStore {
                 )
             }
             guard gate.isCurrent(token) else { return }
-            isSubmittingQuery = false
+            overviewSeq &+= 1
             if activeConsentPreview?.request.requestId == request.requestId {
                 activeConsentPreview = nil
             }
@@ -542,14 +581,46 @@ public final class PersonalDeviceStore {
             statusBanner = "기기 자료 조회 요청을 거절했습니다."
         } catch {
             guard gate.isCurrent(token) else { return }
-            isSubmittingQuery = false
             handleQuerySubmissionError(error, requestId: request.requestId)
         }
     }
 
+    public func openActionReview(_ action: PersonalActionRecord) async {
+        reviewingAction = action
+        guard boundary.isStandardVerified else { return }
+        let token = gate.begin()
+        actionDetailSeq &+= 1
+        let mySeq = actionDetailSeq
+        isLoadingActionDetail = true
+        defer {
+            if actionDetailSeq == mySeq {
+                isLoadingActionDetail = false
+            }
+        }
+        do {
+            let detailed = try await runTracked { [client] in
+                try await client.fetchPersonalAction(actionId: action.actionId)
+            }
+            guard gate.isCurrent(token), actionDetailSeq == mySeq else { return }
+            replaceAction(detailed)
+            if reviewingAction?.actionId == detailed.actionId {
+                reviewingAction = detailed
+            }
+        } catch {
+            guard gate.isCurrent(token), actionDetailSeq == mySeq else { return }
+            handleNetworkError(error)
+        }
+    }
+
+    public func closeActionReview() {
+        actionDetailSeq &+= 1
+        isLoadingActionDetail = false
+        reviewingAction = nil
+    }
+
     public func confirmActionApproval(_ action: PersonalActionRecord) async {
         guard canPerformMutations else {
-            gate.invalidate(reason: .scopeBlocked)
+            gate.recordDiscard(.scopeBlocked)
             errorBanner = "보기 전용 또는 권한 미확인 기기에서는 외부 작업을 승인할 수 없습니다."
             return
         }
@@ -564,12 +635,19 @@ public final class PersonalDeviceStore {
         let token = gate.begin()
         busyActionId = action.actionId
         errorBanner = nil
+        defer {
+            isBiometricPromptActive = false
+            if busyActionId == action.actionId {
+                busyActionId = nil
+            }
+        }
 
         let reason = "\(action.actionKind?.localizedLabelKo ?? action.rawActionKind) 외부 작업 승인 확인"
+        isBiometricPromptActive = true
         let bioResult = await biometrics.authenticate(reason: reason)
-        guard gate.isCurrent(token) else { return }
+        isBiometricPromptActive = false
+        guard gate.isCurrent(token), scenePhase != .background else { return }
         if case .failure(let bioError) = bioResult {
-            busyActionId = nil
             errorBanner = bioError.userFacingMessageKo
             return
         }
@@ -579,14 +657,20 @@ public final class PersonalDeviceStore {
                 try await client.fetchPersonalAction(actionId: action.actionId)
             }
             guard gate.isCurrent(token) else { return }
+            overviewSeq &+= 1
             replaceAction(latest)
+            if reviewingAction?.actionId == latest.actionId {
+                reviewingAction = latest
+            }
             guard latest.state.isActionable else {
-                busyActionId = nil
                 statusBanner = "다른 기기에서 이미 처리되었습니다: \(latest.state.localizedLabelKo)"
                 return
             }
+            guard !latest.isExpired(at: now()) else {
+                errorBanner = "승인 요청이 만료되었습니다."
+                return
+            }
             guard action.matchesApprovalBinding(latest) else {
-                busyActionId = nil
                 errorBanner = "승인 직전 계정 또는 작업 내용이 변경되어 승인을 중단했습니다. 내용을 다시 확인하세요."
                 return
             }
@@ -594,19 +678,33 @@ public final class PersonalDeviceStore {
                 try await client.approvePersonalAction(latest)
             }
             guard gate.isCurrent(token) else { return }
+            overviewSeq &+= 1
             replaceAction(approved)
-            busyActionId = nil
+            if reviewingAction?.actionId == approved.actionId {
+                reviewingAction = approved
+            }
             statusBanner = "외부 작업을 승인했습니다: \(approved.state.localizedLabelKo)"
         } catch {
             guard gate.isCurrent(token) else { return }
-            busyActionId = nil
+            if isConflictError(error) {
+                if let converged = try? await client.fetchPersonalAction(actionId: action.actionId),
+                   gate.isCurrent(token) {
+                    overviewSeq &+= 1
+                    replaceAction(converged)
+                    if reviewingAction?.actionId == converged.actionId {
+                        reviewingAction = converged
+                    }
+                    statusBanner = "최신 서버 상태로 갱신했습니다: \(converged.state.localizedLabelKo)"
+                    return
+                }
+            }
             handleNetworkError(error)
         }
     }
 
     public func rejectAction(_ action: PersonalActionRecord, reason: String? = nil) async {
         guard canPerformMutations else {
-            gate.invalidate(reason: .scopeBlocked)
+            gate.recordDiscard(.scopeBlocked)
             errorBanner = "보기 전용 또는 권한 미확인 기기에서는 외부 작업을 거절할 수 없습니다."
             return
         }
@@ -617,14 +715,22 @@ public final class PersonalDeviceStore {
         let token = gate.begin()
         busyActionId = action.actionId
         errorBanner = nil
+        defer {
+            if busyActionId == action.actionId {
+                busyActionId = nil
+            }
+        }
         do {
             let latest = try await runTracked { [client] in
                 try await client.fetchPersonalAction(actionId: action.actionId)
             }
             guard gate.isCurrent(token) else { return }
+            overviewSeq &+= 1
             replaceAction(latest)
+            if reviewingAction?.actionId == latest.actionId {
+                reviewingAction = latest
+            }
             guard latest.state.isActionable else {
-                busyActionId = nil
                 statusBanner = "다른 기기에서 이미 처리되었습니다: \(latest.state.localizedLabelKo)"
                 return
             }
@@ -632,12 +738,14 @@ public final class PersonalDeviceStore {
                 try await client.rejectPersonalAction(actionId: latest.actionId, reason: reason)
             }
             guard gate.isCurrent(token) else { return }
+            overviewSeq &+= 1
             replaceAction(rejected)
-            busyActionId = nil
+            if reviewingAction?.actionId == rejected.actionId {
+                reviewingAction = rejected
+            }
             statusBanner = "외부 작업을 거절했습니다."
         } catch {
             guard gate.isCurrent(token) else { return }
-            busyActionId = nil
             handleNetworkError(error)
         }
     }
@@ -651,7 +759,14 @@ public final class PersonalDeviceStore {
             return
         }
         let token = gate.begin()
+        handoffSeq &+= 1
+        let mySeq = handoffSeq
         isRefreshingHandoff = true
+        defer {
+            if handoffSeq == mySeq {
+                isRefreshingHandoff = false
+            }
+        }
         let targetSessionId = trackedWebSessionId
         let currentCapability = capabilities.webHandoff
         do {
@@ -661,12 +776,10 @@ public final class PersonalDeviceStore {
                     capability: currentCapability
                 )
             }
-            guard gate.isCurrent(token) else { return }
+            guard gate.isCurrent(token), handoffSeq == mySeq else { return }
             webHandoffStatus = latest
-            isRefreshingHandoff = false
         } catch {
-            guard gate.isCurrent(token) else { return }
-            isRefreshingHandoff = false
+            guard gate.isCurrent(token), handoffSeq == mySeq else { return }
             webHandoffStatus = .ownerHostGuidance(
                 capability: capabilities.webHandoff,
                 webSessionId: trackedWebSessionId
@@ -676,15 +789,23 @@ public final class PersonalDeviceStore {
 
     private func invalidateAndDiscard(reason: PersonalDiscardReason, clearLoadedState: Bool) {
         gate.invalidate(reason: reason)
+        overviewSeq &+= 1
+        presenceSeq &+= 1
+        handoffSeq &+= 1
+        actionDetailSeq &+= 1
         for cancel in activeCancels.values {
             cancel()
         }
         activeCancels.removeAll()
         activeConsentPreview = nil
         activeContactPickerRequest = nil
+        reviewingAction = nil
+        isBiometricPromptActive = false
+        activeOverviewCount = 0
         isLoading = false
         isSubmittingQuery = false
         isRefreshingHandoff = false
+        isLoadingActionDetail = false
         busyActionId = nil
         if clearLoadedState {
             capabilities = .unverified
@@ -700,7 +821,7 @@ public final class PersonalDeviceStore {
     }
 
     private func discardExpiredRequest(_ requestId: String) {
-        gate.invalidate(reason: .timedOut)
+        gate.recordDiscard(.timedOut)
         pendingQueries.removeAll { $0.requestId == requestId }
         if activeConsentPreview?.request.requestId == requestId {
             activeConsentPreview = nil
@@ -714,6 +835,18 @@ public final class PersonalDeviceStore {
         } else {
             actions.insert(updated, at: 0)
         }
+    }
+
+    private func isConflictError(_ error: Error) -> Bool {
+        guard let domain = error as? DomainError else { return false }
+        if case .serverRefused(let code, _) = domain {
+            return code == "conflict"
+                || code == "already_decided"
+                || code == "permission_changed"
+                || code == "action_not_pending"
+                || code == "calendar_conflict_reconfirm_required"
+        }
+        return false
     }
 
     private func handleQuerySubmissionError(_ error: Error, requestId: String) {

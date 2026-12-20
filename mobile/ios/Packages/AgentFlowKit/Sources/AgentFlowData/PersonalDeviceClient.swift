@@ -303,25 +303,33 @@ public final class LivePersonalDeviceClient: PersonalDeviceClientProtocol, Senda
             var pendingQueries: [PersonalDevicePendingRequest] = []
             var deviceId: String?
             if isStandard {
-                if let pendingResponse: PendingDeviceQueriesResponseDTO = try? await api.get(
-                    baseURL: context.profile.baseURL,
-                    path: "/api/personal-connections/device/pending",
-                    bearerToken: context.token,
-                    cachePolicy: .reloadIgnoringLocalCacheData
-                ) {
+                do {
+                    let pendingResponse: PendingDeviceQueriesResponseDTO = try await api.get(
+                        baseURL: context.profile.baseURL,
+                        path: "/api/personal-connections/device/pending",
+                        bearerToken: context.token,
+                        cachePolicy: .reloadIgnoringLocalCacheData
+                    )
                     deviceId = pendingResponse.deviceId
                     pendingQueries = pendingResponse.requests.compactMap(Self.mapPendingRequest)
+                } catch let error as DomainError {
+                    if case .unauthorized = error { throw error }
+                    if capabilities.deviceQuery == .available { throw error }
                 }
             }
             var actions: [PersonalActionRecord] = []
             if isStandard && capabilities.assistAction == .available {
-                if let actionsResponse: PersonalActionsListResponseDTO = try? await api.get(
-                    baseURL: context.profile.baseURL,
-                    path: "/api/personal-connections/actions",
-                    bearerToken: context.token,
-                    cachePolicy: .reloadIgnoringLocalCacheData
-                ) {
+                do {
+                    let actionsResponse: PersonalActionsListResponseDTO = try await api.get(
+                        baseURL: context.profile.baseURL,
+                        path: "/api/personal-connections/actions",
+                        bearerToken: context.token,
+                        cachePolicy: .reloadIgnoringLocalCacheData
+                    )
                     actions = actionsResponse.actions.map(Self.mapAction)
+                } catch let error as DomainError {
+                    if case .unauthorized = error { throw error }
+                    throw error
                 }
             }
             let connections = Self.buildConnectionSummaries(
@@ -644,13 +652,6 @@ public final class LivePersonalDeviceClient: PersonalDeviceClientProtocol, Senda
                 observedAt: dto.observedAt,
                 guidanceKo: guidance
             )
-        } catch let error as DomainError {
-            switch error {
-            case .serverRefused(let code, _) where code == "owner_required" || code == "forbidden":
-                return .ownerHostGuidance(capability: capability, webSessionId: sessionId)
-            default:
-                return .ownerHostGuidance(capability: capability, webSessionId: sessionId)
-            }
         } catch {
             return .ownerHostGuidance(capability: capability, webSessionId: sessionId)
         }
@@ -794,11 +795,45 @@ public final class LivePersonalDeviceClient: PersonalDeviceClientProtocol, Senda
         )
     }
 
+    package static func decodeActionRecord(from data: Data) throws -> PersonalActionRecord {
+        let dto = try JSONDecoder().decode(PersonalActionSummaryDTO.self, from: data)
+        return mapAction(dto)
+    }
+
+    package static func mergeBusyIntervals(_ intervals: [PersonalBusyInterval]) -> [PersonalBusyInterval] {
+        let sorted = intervals.sorted()
+        var merged: [PersonalBusyInterval] = []
+        for interval in sorted {
+            if let last = merged.last, interval.start <= last.end {
+                let combinedEnd = max(last.end, interval.end)
+                if let combined = PersonalBusyInterval(start: last.start, end: combinedEnd) {
+                    merged[merged.count - 1] = combined
+                }
+            } else {
+                merged.append(interval)
+            }
+        }
+        return merged
+    }
+
     private static func formatPreviewLines(_ preview: PersonalJSONValue?) -> [String] {
         guard case .object(let dict) = preview else { return [] }
-        let orderedKeys = ["to", "cc", "subject", "channelId", "calendarId", "title", "start", "end", "timeZone", "attendees"]
+        let orderedKeys = [
+            "to", "cc", "subject", "body", "replyToMessageId", "threadId",
+            "channelId", "threadTs", "text",
+            "calendarId", "title", "start", "end", "timeZone", "allDay",
+            "attendees", "sendInvites", "description", "reminderMinutes", "allowConflicts"
+        ]
+        var seen = Set<String>()
         var lines: [String] = []
         for key in orderedKeys {
+            guard let value = dict[key] else { continue }
+            seen.insert(key)
+            if let formatted = formatPreviewValue(value) {
+                lines.append("\(key): \(formatted)")
+            }
+        }
+        for key in dict.keys.sorted() where !seen.contains(key) {
             guard let value = dict[key] else { continue }
             if let formatted = formatPreviewValue(value) {
                 lines.append("\(key): \(formatted)")
@@ -842,10 +877,8 @@ public final class LivePersonalDeviceClient: PersonalDeviceClientProtocol, Senda
             let end = min(item.end, scope.endDate)
             return PersonalBusyInterval(start: start, end: end)
         }
-        .sorted()
-        .prefix(256)
-        .map { $0 }
-        return clipped.map { interval in
+        let merged = mergeBusyIntervals(clipped).prefix(256)
+        return merged.map { interval in
             DeviceBusyIntervalDTO(
                 start: formatter.string(from: interval.start),
                 end: formatter.string(from: interval.end)

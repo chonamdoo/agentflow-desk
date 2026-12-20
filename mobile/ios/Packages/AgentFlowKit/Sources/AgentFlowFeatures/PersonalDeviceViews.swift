@@ -72,7 +72,6 @@ public struct PersonalDeviceHubView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     private let store: PersonalDeviceStore
-    @State private var selectedActionForReview: PersonalActionRecord?
     @State private var rejectionReason = ""
 
     public init(store: PersonalDeviceStore) {
@@ -124,7 +123,7 @@ public struct PersonalDeviceHubView: View {
                     slice: store.actionsSlice,
                     onReviewAction: { action in
                         rejectionReason = ""
-                        selectedActionForReview = action
+                        Task { await store.openActionReview(action) }
                     }
                 )
                 .equatable()
@@ -145,7 +144,14 @@ public struct PersonalDeviceHubView: View {
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .onChange(of: scenePhase) { _, next in
-            store.observeScenePhase(isActive: next == .active)
+            let mapped: PersonalScenePhase
+            switch next {
+            case .active: mapped = .active
+            case .inactive: mapped = .inactive
+            case .background: mapped = .background
+            @unknown default: mapped = .background
+            }
+            store.observeScenePhase(mapped)
         }
         .sheet(
             item: Binding(
@@ -161,11 +167,17 @@ public struct PersonalDeviceHubView: View {
                 onCancel: { store.cancelConsentPreview() }
             )
         }
-        .sheet(item: $selectedActionForReview) { action in
+        .sheet(
+            item: Binding(
+                get: { store.reviewingAction },
+                set: { if $0 == nil { store.closeActionReview() } }
+            )
+        ) { action in
             let latest = store.actions.first(where: { $0.actionId == action.actionId }) ?? action
             PersonalActionReviewSheet(
                 action: latest,
                 canApprove: store.canPerformMutations,
+                isLoadingDetail: store.isLoadingActionDetail,
                 isBusy: store.busyActionId == latest.actionId,
                 rejectionReason: $rejectionReason,
                 onApprove: {
@@ -179,7 +191,7 @@ public struct PersonalDeviceHubView: View {
                         await store.rejectAction(latest, reason: reason)
                     }
                 },
-                onClose: { selectedActionForReview = nil }
+                onClose: { store.closeActionReview() }
             )
         }
         #if os(iOS) && canImport(ContactsUI)
@@ -630,6 +642,11 @@ public struct PersonalConsentPreviewSheet: View {
                                 .font(AgentFlowFont.xxs)
                                 .foregroundStyle(palette.fg2)
                         }
+                        ForEach(preview.sharedFieldValues, id: \.self) { line in
+                            Text(line)
+                                .font(AgentFlowFont.xxs)
+                                .foregroundStyle(palette.fg)
+                        }
                         Text("만료 시각: \(preview.request.expiresAtISO)")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg3)
@@ -666,6 +683,7 @@ private struct PersonalActionReviewSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let action: PersonalActionRecord
     let canApprove: Bool
+    let isLoadingDetail: Bool
     let isBusy: Bool
     @Binding var rejectionReason: String
     let onApprove: () -> Void
@@ -691,6 +709,14 @@ private struct PersonalActionReviewSheet: View {
                             title: "생체 확인 후 서버 최신 상태 재조회",
                             detail: "승인 직전 계정과 작업 상태를 다시 확인한 뒤 1회 승인을 실행합니다."
                         )
+                        if action.confirmRepeat {
+                            InlineNotice(
+                                tone: .failed,
+                                icon: "exclamationmark.triangle",
+                                title: "반복 실행 재확인 요청",
+                                detail: "이전에 처리한 것과 같은 외부 작업을 다시 실행하도록 요청되었습니다. 내용을 꼼꼼히 확인하세요."
+                            )
+                        }
                     }
 
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
@@ -703,10 +729,18 @@ private struct PersonalActionReviewSheet: View {
                         Text("대상: \(action.targetRef)")
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg2)
-                        ForEach(action.previewSummaryLines, id: \.self) { line in
-                            Text(line)
+                        if isLoadingDetail && action.previewSummaryLines.isEmpty {
+                            ProgressView("작업 상세 미리보기를 불러오는 중...")
+                        } else if action.previewSummaryLines.isEmpty {
+                            Text("미리보기 내용을 불러오지 못해 승인을 차단했습니다.")
                                 .font(AgentFlowFont.xxs)
-                                .foregroundStyle(palette.fg2)
+                                .foregroundStyle(palette.failed)
+                        } else {
+                            ForEach(action.previewSummaryLines, id: \.self) { line in
+                                Text(line)
+                                    .font(AgentFlowFont.xxs)
+                                    .foregroundStyle(palette.fg)
+                            }
                         }
                     }
                     .fixedSize(horizontal: false, vertical: true)
@@ -720,7 +754,7 @@ private struct PersonalActionReviewSheet: View {
                             Button(isBusy ? "확인 중..." : "생체 확인 후 승인", action: onApprove)
                                 .buttonStyle(.borderedProminent)
                                 .frame(maxWidth: .infinity, minHeight: 44)
-                                .disabled(isBusy)
+                                .disabled(isBusy || isLoadingDetail || action.previewSummaryLines.isEmpty)
                             Button("거절", role: .destructive, action: onReject)
                                 .buttonStyle(.bordered)
                                 .frame(maxWidth: .infinity, minHeight: 44)
