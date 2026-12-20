@@ -1096,8 +1096,10 @@ pub async fn handle(
                     let payload = ctx
                         .state
                         .provider_update
-                        .get_status(
+                        .get_status_with_context(
                             provider,
+                            ctx.db,
+                            ctx.host_state.current_mode(),
                             ctx.data_dir,
                             &ctx.state.setup_status_cache,
                             publish_cred.as_deref(),

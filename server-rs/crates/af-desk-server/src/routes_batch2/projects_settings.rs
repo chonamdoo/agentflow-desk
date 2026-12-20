@@ -431,6 +431,7 @@ pub async fn handle(
                     || p.contains_key("defaultModels")
                     || p.contains_key("blackboxModels")
                     || p.contains_key("httpEndpointHosts")
+                    || p.contains_key("cliAutoUpdate")
             }
             Some(_) => true,
         };
@@ -461,12 +462,15 @@ pub async fn handle(
             ));
         }
         let data_dir = ctx.data_dir.to_path_buf();
+        let before_settings = af_desk_db::read_settings_json(&data_dir);
+        let before_auto_update = af_desk_db::read_provider_cli_auto_update_map(&before_settings);
         let personal_state = std::sync::Arc::clone(ctx.state);
+        let data_dir_for_write = data_dir.clone();
         let res = run_db(ctx.db, move |db| {
             crate::personal_access::change_owner_settings(
                 db,
                 &personal_state,
-                &data_dir,
+                &data_dir_for_write,
                 &body,
                 is_owner,
             )
@@ -474,6 +478,26 @@ pub async fn handle(
         .await;
         return Some(match res {
             Ok(settings) => {
+                let after_auto_update = af_desk_db::read_provider_cli_auto_update_map(&settings);
+                for provider in crate::providers::SupportedProvider::ALL {
+                    let was_enabled = before_auto_update
+                        .get(provider.id())
+                        .copied()
+                        .unwrap_or(false);
+                    let is_enabled = after_auto_update
+                        .get(provider.id())
+                        .copied()
+                        .unwrap_or(false);
+                    if was_enabled != is_enabled {
+                        ctx.state.provider_update.on_auto_update_consent_changed(
+                            &data_dir,
+                            provider,
+                            was_enabled,
+                            is_enabled,
+                            "owner",
+                        );
+                    }
+                }
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),

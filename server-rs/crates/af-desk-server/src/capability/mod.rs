@@ -99,6 +99,7 @@ pub struct ProbeCtx<'a> {
     live_browser: Option<&'a LiveBrowserManager>,
     lsp_runtime_disabled: Option<bool>,
     personal_reply_style: Option<State>,
+    cli_auto_update: Option<State>,
 }
 
 impl<'a> ProbeCtx<'a> {
@@ -111,6 +112,7 @@ impl<'a> ProbeCtx<'a> {
             live_browser: None,
             lsp_runtime_disabled: None,
             personal_reply_style: None,
+            cli_auto_update: None,
         }
     }
 
@@ -152,6 +154,18 @@ impl<'a> ProbeCtx<'a> {
 
     pub(crate) fn personal_reply_style_state(&self) -> State {
         self.personal_reply_style
+            .unwrap_or(State::Unavailable(Reason::Disabled))
+    }
+
+    pub(crate) fn with_cli_auto_update(self, state: State) -> Self {
+        Self {
+            cli_auto_update: Some(state),
+            ..self
+        }
+    }
+
+    pub(crate) fn cli_auto_update_state(&self) -> State {
+        self.cli_auto_update
             .unwrap_or(State::Unavailable(Reason::Disabled))
     }
 

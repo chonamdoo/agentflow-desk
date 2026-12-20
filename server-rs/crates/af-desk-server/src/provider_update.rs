@@ -9,11 +9,15 @@ use std::time::Duration;
 use af_desk_db::write::now_iso;
 use af_desk_db::{
     DbError, DeskDb, ProjectionReader, is_provider_disabled, read_disabled_providers,
+    read_provider_cli_auto_update_enabled, read_settings_json,
 };
 use af_protocol::host_mode::HostMode;
 pub use af_protocol::provider_cli_update::{
-    ProviderCliUpdateOutcome as UpdateOutcome, ProviderCliUpdateRecord as LastUpdateRecord,
-    ProviderCliUpdateState, ProviderCliUpdateStatus as ProviderUpdateStatusResponse,
+    ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
+    ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason, ProviderCliUpdateFailureClass,
+    ProviderCliUpdateOutcome as UpdateOutcome, ProviderCliUpdateOutcomeDetail,
+    ProviderCliUpdateRecord as LastUpdateRecord, ProviderCliUpdateState,
+    ProviderCliUpdateStatus as ProviderUpdateStatusResponse, ProviderCliUpdateTrigger,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use bytes::Bytes;
@@ -29,6 +33,18 @@ use tokio::sync::oneshot;
 use crate::features::af_cli::cli::{
     AfCallKind, AfInvokeOptions, default_xdg_af_state_root_if_locked_from, invoke_af_with_env,
     invoke_af_with_options, resolve_af_executable_with_default_xdg, resolve_af_executable_with_env,
+};
+use crate::provider_update_auto::{
+    AutoUpdateCandidateSource, AutoUpdateClock, AutoUpdatePersistedState,
+    FinishAutoUpdateTransition, PostUpdateProbeHook, ProviderAutoUpdateContext,
+    ProviderUpdateAuditEntry, UnifiedUpdateDecision, UnifiedUpdateDecisionInput, VerificationPhase,
+    VerificationSnapshotInput, VersionOrder, append_audit_entry, apply_consent_re_enabled,
+    apply_consent_revoked, apply_server_restart_recovery, apply_update_finished,
+    build_auto_update_status, canonicalize_exec_path, capture_verification_snapshot,
+    classify_detailed_update_outcome, compare_stable_versions, compare_verification_snapshots,
+    decide_provider_update_v2, inspect_provider_busy_state, mark_auto_attempt_starting,
+    parse_rfc3339_epoch_secs, reconcile_target_version, sha256_path_hash,
+    unified_decision_rejection_response,
 };
 use crate::providers::drivers::{
     ProcessGroupGuard, apply_isolated_env_clear, isolated_bin_dir_from_env,
@@ -216,6 +232,12 @@ pub fn provider_update_in_progress_db_error() -> DbError {
 pub struct ActiveUpdateRecord {
     pub started_at: String,
     pub before_version: Option<String>,
+    #[serde(default)]
+    pub trigger: Option<ProviderCliUpdateTrigger>,
+    #[serde(default)]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub executable_path: Option<String>,
 }
 
 fn default_reinstall_roots() -> Option<Vec<String>> {
@@ -233,6 +255,12 @@ pub struct ProviderUpdatePersistedEntry {
     pub af_reinstall_roots: Option<Vec<String>>,
     #[serde(default)]
     pub completed_reinstall_roots: Vec<String>,
+    #[serde(default)]
+    pub auto_update_state: Option<AutoUpdatePersistedState>,
+    #[serde(default)]
+    pub post_update_check: Option<ProviderCliPostUpdateCheck>,
+    #[serde(default)]
+    pub audit_log: Vec<ProviderUpdateAuditEntry>,
 }
 
 impl Default for ProviderUpdatePersistedEntry {
@@ -242,6 +270,9 @@ impl Default for ProviderUpdatePersistedEntry {
             last_update: None,
             af_reinstall_roots: Some(Vec::new()),
             completed_reinstall_roots: Vec::new(),
+            auto_update_state: None,
+            post_update_check: None,
+            audit_log: Vec::new(),
         }
     }
 }
@@ -276,6 +307,7 @@ struct ActiveUpdateSlot {
 struct ActiveUpdateSlotGuard {
     manager: Arc<ProviderUpdateManager>,
     provider: SupportedProvider,
+    executable_key: Option<PathBuf>,
     done_tx: Option<oneshot::Sender<()>>,
     armed: bool,
 }
@@ -284,11 +316,13 @@ impl ActiveUpdateSlotGuard {
     fn new(
         manager: Arc<ProviderUpdateManager>,
         provider: SupportedProvider,
+        executable_key: Option<PathBuf>,
         done_tx: oneshot::Sender<()>,
     ) -> Self {
         Self {
             manager,
             provider,
+            executable_key,
             done_tx: Some(done_tx),
             armed: true,
         }
@@ -301,7 +335,8 @@ impl ActiveUpdateSlotGuard {
     fn clear_now(&mut self) {
         if self.armed {
             self.armed = false;
-            self.manager.clear_active_slot(self.provider);
+            self.manager
+                .clear_active_slot(self.provider, self.executable_key.as_deref());
             if let Some(tx) = self.done_tx.take() {
                 let _ = tx.send(());
             }
@@ -318,7 +353,26 @@ impl Drop for ActiveUpdateSlotGuard {
 #[derive(Default)]
 struct RuntimeState {
     active_updates: [Option<ActiveUpdateSlot>; SupportedProvider::ALL.len()],
+    active_executables: HashSet<PathBuf>,
     running_turns: [usize; SupportedProvider::ALL.len()],
+    in_progress_auth_flows: [usize; SupportedProvider::ALL.len()],
+}
+
+pub struct ProviderAuthFlowGuard {
+    manager: Arc<ProviderUpdateManager>,
+    provider: SupportedProvider,
+}
+
+impl Drop for ProviderAuthFlowGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .manager
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let idx = self.provider.ordinal();
+        guard.in_progress_auth_flows[idx] = guard.in_progress_auth_flows[idx].saturating_sub(1);
+    }
 }
 
 pub struct ProviderTurnGuard {
@@ -357,11 +411,192 @@ pub struct ProviderUpdateManager {
     runtime: Mutex<RuntimeState>,
     store_lock: Mutex<()>,
     timeout_override: Mutex<Option<Duration>>,
+    auto_ctx: ProviderAutoUpdateContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoUpdateTickOutcome {
+    Started {
+        target_version: String,
+    },
+    Deferred {
+        reason: String,
+        next_eligible_at: Option<String>,
+    },
+    Skipped {
+        reason: String,
+    },
+}
+
+pub struct AutoUpdateTickRequest<'a> {
+    pub provider: SupportedProvider,
+    pub db: &'a Arc<DeskDb>,
+    pub data_dir: &'a Path,
+    pub host_mode: HostMode,
+    pub setup_cache: &'a Arc<SetupStatusCache>,
+    pub publish_credential: Option<Arc<PublishCredentialHandle>>,
 }
 
 impl ProviderUpdateManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn cli_auto_update_capability_state(&self) -> crate::capability::State {
+        self.auto_ctx.capability_state()
+    }
+
+    pub fn is_cli_auto_update_capability_available(&self) -> bool {
+        self.auto_ctx.capability_state() == crate::capability::State::Available
+    }
+
+    pub fn set_auto_update_clock(&self, clock: Arc<dyn AutoUpdateClock>) {
+        self.auto_ctx.set_clock(clock);
+    }
+
+    pub fn set_auto_update_candidate_source(&self, source: Arc<dyn AutoUpdateCandidateSource>) {
+        self.auto_ctx.set_candidate_source(source);
+    }
+
+    pub fn set_post_update_probe_hook(&self, hook: Arc<dyn PostUpdateProbeHook>) {
+        self.auto_ctx.set_probe_hook(hook);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_cli_auto_update_capability_override(
+        &self,
+        state: Option<crate::capability::State>,
+    ) {
+        self.auto_ctx.set_capability_override(state);
+    }
+
+    pub fn begin_auth_flow(self: &Arc<Self>, provider: SupportedProvider) -> ProviderAuthFlowGuard {
+        let mut guard = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let idx = provider.ordinal();
+        guard.in_progress_auth_flows[idx] = guard.in_progress_auth_flows[idx].saturating_add(1);
+        ProviderAuthFlowGuard {
+            manager: Arc::clone(self),
+            provider,
+        }
+    }
+
+    pub fn active_auth_flow_count(&self, provider: SupportedProvider) -> usize {
+        let guard = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.in_progress_auth_flows[provider.ordinal()]
+    }
+
+    pub fn begin_verification_probe_epoch(&self, provider: SupportedProvider) -> u64 {
+        self.auto_ctx.current_verification_epoch(provider)
+    }
+
+    pub fn commit_post_update_check_if_current(
+        &self,
+        data_dir: &Path,
+        provider: SupportedProvider,
+        captured_epoch: u64,
+        check: ProviderCliPostUpdateCheck,
+    ) -> bool {
+        if !self
+            .auto_ctx
+            .is_verification_epoch_current(provider, captured_epoch)
+        {
+            return false;
+        }
+        let _lock = self
+            .store_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self
+            .auto_ctx
+            .is_verification_epoch_current(provider, captured_epoch)
+        {
+            return false;
+        }
+        let mut store = read_store_unlocked(data_dir);
+        let entry = store
+            .providers
+            .entry(provider.id().to_string())
+            .or_default();
+        let persisted_gen = entry
+            .auto_update_state
+            .as_ref()
+            .map(|s| s.last_verified_generation)
+            .unwrap_or(0);
+        if captured_epoch < persisted_gen {
+            return false;
+        }
+        entry.post_update_check = Some(check);
+        entry
+            .auto_update_state
+            .get_or_insert_with(AutoUpdatePersistedState::default)
+            .last_verified_generation = captured_epoch;
+        let _ = write_store_unlocked(data_dir, &store);
+        true
+    }
+
+    pub fn on_auto_update_consent_changed(
+        &self,
+        data_dir: &Path,
+        provider: SupportedProvider,
+        was_enabled: bool,
+        is_enabled: bool,
+        actor_kind: &str,
+    ) {
+        if was_enabled == is_enabled {
+            return;
+        }
+        let _lock = self
+            .store_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut store = read_store_unlocked(data_dir);
+        let entry = store
+            .providers
+            .entry(provider.id().to_string())
+            .or_default();
+        let state = entry
+            .auto_update_state
+            .get_or_insert_with(AutoUpdatePersistedState::default);
+        let (outcome, reason_code) = if !is_enabled {
+            apply_consent_revoked(state);
+            ("consent_revoked", Some("consent_disabled".to_string()))
+        } else {
+            apply_consent_re_enabled(state);
+            ("consent_enabled", Some("consent_enabled".to_string()))
+        };
+        let target_version = state.target_version.clone();
+        append_audit_entry(
+            &mut entry.audit_log,
+            ProviderUpdateAuditEntry {
+                audit_id: uuid::Uuid::new_v4().to_string(),
+                at: now_iso(),
+                actor_kind: actor_kind.to_string(),
+                provider: provider.id().to_string(),
+                executable_path_hash: None,
+                trigger: ProviderCliUpdateTrigger::Auto,
+                target_version,
+                before_version: None,
+                after_version: None,
+                outcome: outcome.to_string(),
+                outcome_detail: None,
+                reason_code,
+            },
+        );
+        let _ = write_store_unlocked(data_dir, &store);
+    }
+
+    pub fn read_persisted_entry_for_test(
+        &self,
+        data_dir: &Path,
+        provider: SupportedProvider,
+    ) -> ProviderUpdatePersistedEntry {
+        self.read_entry(data_dir, provider)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -429,17 +664,48 @@ impl ProviderUpdateManager {
         let mut store = read_store_unlocked(data_dir);
         let mut changed = false;
         let now = now_iso();
-        for entry in store.providers.values_mut() {
+        for (provider_id, entry) in store.providers.iter_mut() {
             if let Some(active) = entry.active_update.take() {
+                let trigger = active.trigger.unwrap_or(ProviderCliUpdateTrigger::Manual);
+                let target_version = active.target_version.clone();
+                let exec_hash = active
+                    .executable_path
+                    .as_deref()
+                    .map(|p| sha256_path_hash(Path::new(p)));
                 entry.last_update = Some(LastUpdateRecord {
                     started_at: active.started_at,
                     finished_at: now.clone(),
+                    trigger: Some(trigger),
+                    target_version: target_version.clone(),
                     outcome: UpdateOutcome::Failed,
-                    before_version: active.before_version,
+                    outcome_detail: Some(ProviderCliUpdateOutcomeDetail::ServerRestarted),
+                    failure_class: Some(ProviderCliUpdateFailureClass::Uncertain),
+                    before_version: active.before_version.clone(),
                     after_version: None,
                     exit_code: None,
                     detail: "server_restarted".to_string(),
                 });
+                let auto_state = entry
+                    .auto_update_state
+                    .get_or_insert_with(AutoUpdatePersistedState::default);
+                apply_server_restart_recovery(auto_state, target_version.as_deref());
+                append_audit_entry(
+                    &mut entry.audit_log,
+                    ProviderUpdateAuditEntry {
+                        audit_id: uuid::Uuid::new_v4().to_string(),
+                        at: now.clone(),
+                        actor_kind: "system".to_string(),
+                        provider: provider_id.clone(),
+                        executable_path_hash: exec_hash,
+                        trigger,
+                        target_version,
+                        before_version: active.before_version,
+                        after_version: None,
+                        outcome: "failed".to_string(),
+                        outcome_detail: Some("server_restarted".to_string()),
+                        reason_code: Some("server_restarted".to_string()),
+                    },
+                );
                 changed = true;
             }
         }
@@ -529,9 +795,50 @@ impl ProviderUpdateManager {
         setup_cache: &SetupStatusCache,
         publish_credential: Option<&PublishCredentialHandle>,
     ) -> ProviderUpdateStatusResponse {
+        self.get_status_inner(
+            provider,
+            None,
+            HostMode::Normal,
+            data_dir,
+            setup_cache,
+            publish_credential,
+        )
+        .await
+    }
+
+    pub async fn get_status_with_context(
+        &self,
+        provider: SupportedProvider,
+        db: &Arc<DeskDb>,
+        host_mode: HostMode,
+        data_dir: &Path,
+        setup_cache: &SetupStatusCache,
+        publish_credential: Option<&PublishCredentialHandle>,
+    ) -> ProviderUpdateStatusResponse {
+        self.get_status_inner(
+            provider,
+            Some(db),
+            host_mode,
+            data_dir,
+            setup_cache,
+            publish_credential,
+        )
+        .await
+    }
+
+    async fn get_status_inner(
+        &self,
+        provider: SupportedProvider,
+        db: Option<&Arc<DeskDb>>,
+        host_mode: HostMode,
+        data_dir: &Path,
+        setup_cache: &SetupStatusCache,
+        publish_credential: Option<&PublishCredentialHandle>,
+    ) -> ProviderUpdateStatusResponse {
         let probe_env = setup_cache.probe_env(data_dir);
         let executable = find_executable(provider.descriptor().binary_name, &probe_env);
         let installed = executable.is_some();
+        let canonical_exec = executable.as_deref().map(canonicalize_exec_path);
         let current_version = match &executable {
             Some(bin) => probe_current_version(bin, &probe_env).await,
             None => None,
@@ -545,10 +852,131 @@ impl ProviderUpdateManager {
             entry = self.fill_pending_reinstall_roots(data_dir, provider, &listed);
         }
 
+        let candidate = self.auto_ctx.candidate_source().fetch_candidate(
+            provider,
+            data_dir,
+            current_version.as_deref(),
+        );
+        let settings = read_settings_json(data_dir);
+        let owner_enabled = read_provider_cli_auto_update_enabled(&settings, provider.id());
+        let cap_available = self.is_cli_auto_update_capability_available();
+        let disabled_list = read_disabled_providers(data_dir);
+        let provider_disabled = is_provider_disabled(provider.id(), &disabled_list);
+        let estop_active = match db {
+            Some(d) => run_db(d, |db_conn| {
+                Ok(crate::policy_shadow::read_estop_fail_closed(db_conn))
+            })
+            .await
+            .unwrap_or(true),
+            None => false,
+        };
+        let persisted_auto = entry.auto_update_state.clone().unwrap_or_default();
+        let (now_wall_secs, clock_healthy) = self
+            .auto_ctx
+            .observe_wall_secs(persisted_auto.last_observed_wall_secs);
+        let af_active_runs = query_af_active_runs(data_dir, &probe_env);
+        let (update_in_progress, running_turns, auth_flows) = {
+            let guard = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let idx = provider.ordinal();
+            let exec_busy = canonical_exec
+                .as_ref()
+                .is_some_and(|c| guard.active_executables.contains(c));
+            (
+                guard.active_updates[idx].is_some() || exec_busy,
+                guard.running_turns[idx],
+                guard.in_progress_auth_flows[idx],
+            )
+        };
+        let busy_defer = match (db, now_wall_secs) {
+            (Some(d), Some(now_secs)) => {
+                let auth_count = auth_flows;
+                run_db(d, move |db_conn| {
+                    Ok(inspect_provider_busy_state(
+                        db_conn, provider, auth_count, now_secs,
+                    ))
+                })
+                .await
+                .unwrap_or(Some(
+                    crate::provider_update_auto::BusyDeferReason::StateUnknown,
+                ))
+            }
+            _ if auth_flows > 0 => {
+                Some(crate::provider_update_auto::BusyDeferReason::AuthInProgress)
+            }
+            _ => None,
+        };
+        let same_target = candidate
+            .latest_version
+            .as_deref()
+            .zip(persisted_auto.target_version.as_deref())
+            .is_some_and(|(a, b)| compare_stable_versions(b, a) == VersionOrder::Equal);
+        let decision_input = UnifiedUpdateDecisionInput {
+            trigger: ProviderCliUpdateTrigger::Auto,
+            update_argv: provider.descriptor().cli_update.update_argv,
+            capability_auto_update_available: cap_available,
+            owner_auto_update_enabled: owner_enabled,
+            opt_in_auto_update_supported: candidate.opt_in_auto_update_supported,
+            host_mode,
+            estop_active,
+            provider_disabled,
+            installed,
+            install_method_supported: candidate.install_method_supported,
+            current_version: current_version.clone(),
+            candidate: Some(candidate.clone()),
+            now_wall_secs,
+            clock_healthy,
+            auto_paused_reason: persisted_auto.auto_paused_reason.clone(),
+            same_target_last_failure_class: if same_target {
+                persisted_auto.last_failure_class
+            } else {
+                None
+            },
+            same_target_retry_count: if same_target {
+                persisted_auto.retry_count
+            } else {
+                0
+            },
+            same_target_last_transient_failure_secs: if same_target {
+                persisted_auto
+                    .last_transient_failure_at
+                    .as_deref()
+                    .and_then(parse_rfc3339_epoch_secs)
+            } else {
+                None
+            },
+            update_in_progress,
+            af_active_runs,
+            running_provider_turns: running_turns,
+            busy_defer,
+        };
+        let auto_decision = decide_provider_update_v2(&decision_input);
+        let auto_status = build_auto_update_status(
+            owner_enabled,
+            cap_available,
+            candidate.opt_in_auto_update_supported,
+            &auto_decision,
+            &persisted_auto,
+        );
+
         let state = if self.is_provider_updating(provider) {
             ProviderCliUpdateState::Updating
         } else {
             ProviderCliUpdateState::Idle
+        };
+
+        let new_version_available = match (
+            current_version.as_deref(),
+            candidate.latest_version.as_deref(),
+            candidate.check_status,
+        ) {
+            (Some(cur), Some(lat), ProviderCliUpdateCheckStatus::UpdateAvailable) => {
+                Some(compare_stable_versions(cur, lat) == VersionOrder::Upgraded)
+            }
+            (_, _, ProviderCliUpdateCheckStatus::UpToDate) => Some(false),
+            _ => None,
         };
 
         let af_reinstall_needed = entry.af_reinstall_needed();
@@ -556,12 +984,19 @@ impl ProviderUpdateManager {
             provider: provider.id().to_string(),
             installed,
             current_version,
-            latest_version: None,
-            new_version_available: None,
+            latest_version: candidate.latest_version,
+            new_version_available,
+            check_status: Some(candidate.check_status),
+            latest_published_at: candidate.published_at,
+            checked_at: candidate.checked_at,
+            install_method: candidate.install_method,
+            executable_path: canonical_exec.map(|p| p.display().to_string()),
             state,
             last_update: entry.last_update,
             af_reinstall_needed,
             af_reinstall_roots: entry.af_reinstall_roots,
+            auto_update: Some(auto_status),
+            post_update_check: entry.post_update_check,
         }
     }
 
@@ -570,6 +1005,12 @@ impl ProviderUpdateManager {
         req: StartUpdateRequest<'_>,
     ) -> Response<Full<Bytes>> {
         let probe_env = req.setup_cache.probe_env(req.data_dir);
+        let initial_executable = find_executable(req.provider.descriptor().binary_name, &probe_env);
+        let _exec_lock = match initial_executable.as_deref() {
+            Some(bin) => Some(self.auto_ctx.executable_lock_for(bin).lock_owned().await),
+            None => None,
+        };
+
         let estop_active = run_db(req.db, |db| {
             Ok(crate::policy_shadow::read_estop_fail_closed(db))
         })
@@ -579,7 +1020,30 @@ impl ProviderUpdateManager {
         let provider_disabled = is_provider_disabled(req.provider.id(), &disabled_list);
         let executable = find_executable(req.provider.descriptor().binary_name, &probe_env);
         let installed = executable.is_some();
+        let canonical_exec = executable.as_deref().map(canonicalize_exec_path);
+        let candidate =
+            self.auto_ctx
+                .candidate_source()
+                .fetch_candidate(req.provider, req.data_dir, None);
         let af_active_runs = query_af_active_runs(req.data_dir, &probe_env);
+        let auth_flows = self.active_auth_flow_count(req.provider);
+        let now_wall_secs = self
+            .auto_ctx
+            .clock()
+            .now_wall_secs()
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        let busy_defer = run_db(req.db, move |db_conn| {
+            Ok(inspect_provider_busy_state(
+                db_conn,
+                req.provider,
+                auth_flows,
+                now_wall_secs,
+            ))
+        })
+        .await
+        .unwrap_or(Some(
+            crate::provider_update_auto::BusyDeferReason::StateUnknown,
+        ));
 
         let (decision, reserved) = {
             let mut guard = self
@@ -587,25 +1051,44 @@ impl ProviderUpdateManager {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let idx = req.provider.ordinal();
-            let input = ProviderUpdateDecisionInput {
-                spec: req.provider.descriptor().cli_update,
-                requested_by_human: true,
+            let exec_busy = canonical_exec
+                .as_ref()
+                .is_some_and(|c| guard.active_executables.contains(c));
+            let input = UnifiedUpdateDecisionInput {
+                trigger: ProviderCliUpdateTrigger::Manual,
+                update_argv: req.provider.descriptor().cli_update.update_argv,
+                capability_auto_update_available: true,
+                owner_auto_update_enabled: true,
+                opt_in_auto_update_supported: true,
                 host_mode: req.host_mode,
                 estop_active,
                 provider_disabled,
                 installed,
-                update_in_progress: guard.active_updates[idx].is_some(),
+                install_method_supported: candidate.install_method_supported,
+                current_version: None,
+                candidate: None,
+                now_wall_secs: Some(now_wall_secs),
+                clock_healthy: true,
+                auto_paused_reason: None,
+                same_target_last_failure_class: None,
+                same_target_retry_count: 0,
+                same_target_last_transient_failure_secs: None,
+                update_in_progress: guard.active_updates[idx].is_some() || exec_busy,
                 af_active_runs,
                 running_provider_turns: guard.running_turns[idx],
+                busy_defer,
             };
-            let decision = decide_provider_update(&input);
-            if matches!(decision, ProviderUpdateDecision::Run { .. }) {
+            let decision = decide_provider_update_v2(&input);
+            if matches!(decision, UnifiedUpdateDecision::Run { .. }) {
                 let (stop_tx, stop_rx) = oneshot::channel();
                 let (done_tx, done_rx) = oneshot::channel();
                 guard.active_updates[idx] = Some(ActiveUpdateSlot {
                     stop_tx: Some(stop_tx),
                     done_rx: Some(done_rx),
                 });
+                if let Some(canon) = canonical_exec.clone() {
+                    guard.active_executables.insert(canon);
+                }
                 (decision, Some((stop_rx, done_tx)))
             } else {
                 (decision, None)
@@ -614,14 +1097,19 @@ impl ProviderUpdateManager {
         let reserved = reserved.map(|(stop_rx, done_tx)| {
             (
                 stop_rx,
-                ActiveUpdateSlotGuard::new(Arc::clone(self), req.provider, done_tx),
+                ActiveUpdateSlotGuard::new(
+                    Arc::clone(self),
+                    req.provider,
+                    canonical_exec.clone(),
+                    done_tx,
+                ),
             )
         });
 
         let argv = match decision {
-            ProviderUpdateDecision::Run { argv } => argv,
+            UnifiedUpdateDecision::Run { argv } => argv,
             other => {
-                return decision_rejection_response(other, req.csp_host, req.skip_csp)
+                return unified_decision_rejection_response(&other, req.csp_host, req.skip_csp)
                     .expect("human provider update rejection always produces an HTTP response");
             }
         };
@@ -639,6 +1127,369 @@ impl ProviderUpdateManager {
 
         self.finalize_reserved_update(req, bin, argv, probe_env, stop_rx, slot_guard)
             .await
+    }
+
+    pub async fn run_auto_update_tick_for_provider(
+        self: &Arc<Self>,
+        req: AutoUpdateTickRequest<'_>,
+    ) -> AutoUpdateTickOutcome {
+        let settings = read_settings_json(req.data_dir);
+        let owner_enabled = read_provider_cli_auto_update_enabled(&settings, req.provider.id());
+        let cap_available = self.is_cli_auto_update_capability_available();
+        if !cap_available || !owner_enabled {
+            return AutoUpdateTickOutcome::Skipped {
+                reason: "skip_auto_disabled".to_string(),
+            };
+        }
+
+        let probe_env = req.setup_cache.probe_env(req.data_dir);
+        let initial_executable = find_executable(req.provider.descriptor().binary_name, &probe_env);
+        let Some(initial_bin) = initial_executable else {
+            return AutoUpdateTickOutcome::Deferred {
+                reason: "not_installed".to_string(),
+                next_eligible_at: None,
+            };
+        };
+
+        let canonical_initial = canonicalize_exec_path(&initial_bin);
+        let _exec_lock = self
+            .auto_ctx
+            .executable_lock_for(&canonical_initial)
+            .lock_owned()
+            .await;
+
+        let fresh_settings = read_settings_json(req.data_dir);
+        let fresh_owner_enabled =
+            read_provider_cli_auto_update_enabled(&fresh_settings, req.provider.id());
+        let fresh_cap_available = self.is_cli_auto_update_capability_available();
+        let current_executable = find_executable(req.provider.descriptor().binary_name, &probe_env);
+        let Some(bin) = current_executable else {
+            return AutoUpdateTickOutcome::Deferred {
+                reason: "not_installed".to_string(),
+                next_eligible_at: None,
+            };
+        };
+        let canonical_bin = canonicalize_exec_path(&bin);
+        if canonical_bin != canonical_initial {
+            return AutoUpdateTickOutcome::Skipped {
+                reason: "binary_path_changed".to_string(),
+            };
+        }
+
+        let current_version = probe_update_version(&bin, &probe_env).await;
+        let candidate = self.auto_ctx.candidate_source().fetch_candidate(
+            req.provider,
+            req.data_dir,
+            current_version.as_deref(),
+        );
+        let estop_active = run_db(req.db, |db| {
+            Ok(crate::policy_shadow::read_estop_fail_closed(db))
+        })
+        .await
+        .unwrap_or(true);
+        let disabled_list = read_disabled_providers(req.data_dir);
+        let provider_disabled = is_provider_disabled(req.provider.id(), &disabled_list);
+        let af_active_runs = query_af_active_runs(req.data_dir, &probe_env);
+
+        let entry = self.read_entry(req.data_dir, req.provider);
+        let mut auto_state = entry.auto_update_state.unwrap_or_default();
+        let (now_wall_secs, clock_healthy) = self
+            .auto_ctx
+            .observe_wall_secs(auto_state.last_observed_wall_secs);
+        if clock_healthy && let Some(now_secs) = now_wall_secs {
+            auto_state.last_observed_wall_secs = Some(now_secs);
+        }
+        if candidate.is_stable
+            && candidate.compatible
+            && let Some(latest_ver) = candidate.latest_version.as_deref()
+        {
+            reconcile_target_version(
+                &mut auto_state,
+                latest_ver,
+                candidate.published_at.as_deref(),
+            );
+        }
+        self.persist_auto_state_snapshot(req.data_dir, req.provider, auto_state.clone());
+
+        let auth_flows = self.active_auth_flow_count(req.provider);
+        let busy_defer = match now_wall_secs {
+            Some(now_secs) => run_db(req.db, move |db_conn| {
+                Ok(inspect_provider_busy_state(
+                    db_conn,
+                    req.provider,
+                    auth_flows,
+                    now_secs,
+                ))
+            })
+            .await
+            .unwrap_or(Some(
+                crate::provider_update_auto::BusyDeferReason::StateUnknown,
+            )),
+            None => Some(crate::provider_update_auto::BusyDeferReason::StateUnknown),
+        };
+
+        let same_target = candidate
+            .latest_version
+            .as_deref()
+            .zip(auto_state.target_version.as_deref())
+            .is_some_and(|(a, b)| compare_stable_versions(b, a) == VersionOrder::Equal);
+
+        let (decision, reserved) = {
+            let mut guard = self
+                .runtime
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let idx = req.provider.ordinal();
+            let exec_busy = guard.active_executables.contains(&canonical_bin);
+            let input = UnifiedUpdateDecisionInput {
+                trigger: ProviderCliUpdateTrigger::Auto,
+                update_argv: req.provider.descriptor().cli_update.update_argv,
+                capability_auto_update_available: fresh_cap_available,
+                owner_auto_update_enabled: fresh_owner_enabled,
+                opt_in_auto_update_supported: candidate.opt_in_auto_update_supported,
+                host_mode: req.host_mode,
+                estop_active,
+                provider_disabled,
+                installed: true,
+                install_method_supported: candidate.install_method_supported,
+                current_version: current_version.clone(),
+                candidate: Some(candidate.clone()),
+                now_wall_secs,
+                clock_healthy,
+                auto_paused_reason: auto_state.auto_paused_reason.clone(),
+                same_target_last_failure_class: if same_target {
+                    auto_state.last_failure_class
+                } else {
+                    None
+                },
+                same_target_retry_count: if same_target {
+                    auto_state.retry_count
+                } else {
+                    0
+                },
+                same_target_last_transient_failure_secs: if same_target {
+                    auto_state
+                        .last_transient_failure_at
+                        .as_deref()
+                        .and_then(parse_rfc3339_epoch_secs)
+                } else {
+                    None
+                },
+                update_in_progress: guard.active_updates[idx].is_some() || exec_busy,
+                af_active_runs,
+                running_provider_turns: guard.running_turns[idx],
+                busy_defer,
+            };
+            let decision = decide_provider_update_v2(&input);
+            if matches!(decision, UnifiedUpdateDecision::Run { .. }) {
+                let (stop_tx, stop_rx) = oneshot::channel();
+                let (done_tx, done_rx) = oneshot::channel();
+                guard.active_updates[idx] = Some(ActiveUpdateSlot {
+                    stop_tx: Some(stop_tx),
+                    done_rx: Some(done_rx),
+                });
+                guard.active_executables.insert(canonical_bin.clone());
+                (decision, Some((stop_rx, done_tx)))
+            } else {
+                (decision, None)
+            }
+        };
+
+        let argv = match decision {
+            UnifiedUpdateDecision::Run { argv } => argv,
+            UnifiedUpdateDecision::DeferReleaseSoakPending { next_eligible_at } => {
+                return AutoUpdateTickOutcome::Deferred {
+                    reason: "release_soak_pending".to_string(),
+                    next_eligible_at: Some(next_eligible_at),
+                };
+            }
+            UnifiedUpdateDecision::DeferRetryBackoff { next_eligible_at } => {
+                return AutoUpdateTickOutcome::Deferred {
+                    reason: "retry_backoff".to_string(),
+                    next_eligible_at: Some(next_eligible_at),
+                };
+            }
+            UnifiedUpdateDecision::SkipBootHold => {
+                return AutoUpdateTickOutcome::Deferred {
+                    reason: "host_boot_hold".to_string(),
+                    next_eligible_at: None,
+                };
+            }
+            UnifiedUpdateDecision::SkipEstopActive => {
+                return AutoUpdateTickOutcome::Deferred {
+                    reason: "estop_active".to_string(),
+                    next_eligible_at: None,
+                };
+            }
+            UnifiedUpdateDecision::SkipProviderDisabled => {
+                return AutoUpdateTickOutcome::Deferred {
+                    reason: "provider_disabled".to_string(),
+                    next_eligible_at: None,
+                };
+            }
+            UnifiedUpdateDecision::DeferUpdateInProgress => {
+                return AutoUpdateTickOutcome::Deferred {
+                    reason: "update_in_progress".to_string(),
+                    next_eligible_at: None,
+                };
+            }
+            UnifiedUpdateDecision::DeferAfRunActive => {
+                return AutoUpdateTickOutcome::Deferred {
+                    reason: "af_run_active".to_string(),
+                    next_eligible_at: None,
+                };
+            }
+            UnifiedUpdateDecision::DeferProviderTurnRunning => {
+                return AutoUpdateTickOutcome::Deferred {
+                    reason: "provider_turn_running".to_string(),
+                    next_eligible_at: None,
+                };
+            }
+            UnifiedUpdateDecision::DeferApprovalOrAuthPending(busy) => {
+                return AutoUpdateTickOutcome::Deferred {
+                    reason: busy.wire_str().to_string(),
+                    next_eligible_at: None,
+                };
+            }
+            other => {
+                let reason = match other {
+                    UnifiedUpdateDecision::SkipAutoDisabled => "skip_auto_disabled",
+                    UnifiedUpdateDecision::SkipNotInstalled => "skip_not_installed",
+                    UnifiedUpdateDecision::SkipUnsupportedInstallMethod => {
+                        "skip_unsupported_install_method"
+                    }
+                    UnifiedUpdateDecision::SkipNoEligibleUpgrade => "skip_no_eligible_upgrade",
+                    UnifiedUpdateDecision::SkipClockOrPublishTimeUncertain => {
+                        "skip_clock_or_publish_time_uncertain"
+                    }
+                    UnifiedUpdateDecision::SkipAutoPausedOrRetryExhausted => {
+                        "skip_auto_paused_or_retry_exhausted"
+                    }
+                    _ => "skipped",
+                };
+                return AutoUpdateTickOutcome::Skipped {
+                    reason: reason.to_string(),
+                };
+            }
+        };
+
+        let (mut stop_rx, done_tx) = reserved.expect("reserved active auto update slot");
+        let slot_guard = ActiveUpdateSlotGuard::new(
+            Arc::clone(self),
+            req.provider,
+            Some(canonical_bin.clone()),
+            done_tx,
+        );
+
+        if Self::estop_or_stop_before_spawn(req.db, &mut stop_rx)
+            .await
+            .is_some()
+        {
+            slot_guard.release();
+            return AutoUpdateTickOutcome::Deferred {
+                reason: "estop_active".to_string(),
+                next_eligible_at: None,
+            };
+        }
+
+        let target_version = candidate.latest_version.clone().unwrap_or_default();
+        let started_at = now_iso();
+        self.record_active_auto_update(
+            req.data_dir,
+            req.provider,
+            ActiveUpdateRecord {
+                started_at: started_at.clone(),
+                before_version: current_version.clone(),
+                trigger: Some(ProviderCliUpdateTrigger::Auto),
+                target_version: Some(target_version.clone()),
+                executable_path: Some(canonical_bin.display().to_string()),
+            },
+            &target_version,
+        );
+
+        let manager = Arc::clone(self);
+        let db = Arc::clone(req.db);
+        let provider = req.provider;
+        let data_dir = req.data_dir.to_path_buf();
+        let setup_cache = Arc::clone(req.setup_cache);
+        let publish_credential = req.publish_credential;
+        let timeout = self.effective_timeout();
+        let tv_for_task = target_version.clone();
+
+        tokio::spawn(async move {
+            manager
+                .execute_update_task(UpdateTaskParams {
+                    db,
+                    provider,
+                    trigger: ProviderCliUpdateTrigger::Auto,
+                    target_version: Some(tv_for_task),
+                    bin,
+                    argv,
+                    probe_env,
+                    data_dir,
+                    setup_cache,
+                    publish_credential,
+                    started_at,
+                    before_version: current_version,
+                    timeout,
+                    stop_rx,
+                    slot_guard,
+                })
+                .await;
+        });
+
+        AutoUpdateTickOutcome::Started { target_version }
+    }
+
+    pub fn spawn_auto_update_scheduler(
+        self: &Arc<Self>,
+        db: Arc<DeskDb>,
+        data_dir: PathBuf,
+        host_mode: crate::routes_wave0::HostModeHandle,
+        setup_cache: Arc<SetupStatusCache>,
+        publish_credential: Option<Arc<PublishCredentialHandle>>,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = interval.tick() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        if !manager.is_cli_auto_update_capability_available() {
+                            continue;
+                        }
+                        let mode = host_mode.current_mode();
+                        for provider in SupportedProvider::ALL {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            let _ = manager
+                                .run_auto_update_tick_for_provider(AutoUpdateTickRequest {
+                                    provider,
+                                    db: &db,
+                                    data_dir: &data_dir,
+                                    host_mode: mode,
+                                    setup_cache: &setup_cache,
+                                    publish_credential: publish_credential.clone(),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
     }
 
     async fn estop_or_stop_before_spawn(
@@ -700,12 +1551,16 @@ impl ProviderUpdateManager {
             return Self::stop_before_spawn_response(reason, req.csp_host, req.skip_csp);
         }
 
+        let canonical_bin = canonicalize_exec_path(&bin);
         let entry_snapshot = self.record_active_update(
             req.data_dir,
             req.provider,
             ActiveUpdateRecord {
                 started_at: started_at.clone(),
                 before_version: before_version.clone(),
+                trigger: Some(ProviderCliUpdateTrigger::Manual),
+                target_version: None,
+                executable_path: Some(canonical_bin.display().to_string()),
             },
         );
 
@@ -723,6 +1578,8 @@ impl ProviderUpdateManager {
                 .execute_update_task(UpdateTaskParams {
                     db,
                     provider,
+                    trigger: ProviderCliUpdateTrigger::Manual,
+                    target_version: None,
                     bin,
                     argv,
                     probe_env,
@@ -745,15 +1602,37 @@ impl ProviderUpdateManager {
             current_version: response_current_version,
             latest_version: None,
             new_version_available: None,
+            check_status: None,
+            latest_published_at: None,
+            checked_at: None,
+            install_method: None,
+            executable_path: Some(canonical_bin.display().to_string()),
             state: ProviderCliUpdateState::Updating,
             last_update: entry_snapshot.last_update,
             af_reinstall_needed,
             af_reinstall_roots: entry_snapshot.af_reinstall_roots,
+            auto_update: None,
+            post_update_check: entry_snapshot.post_update_check,
         };
         json_response_opts(StatusCode::ACCEPTED, &payload, req.csp_host, req.skip_csp)
     }
 
     async fn execute_update_task(&self, mut params: UpdateTaskParams) {
+        let probe_hook = self.auto_ctx.probe_hook();
+        let pre_epoch = self.auto_ctx.current_verification_epoch(params.provider);
+        let pre_snapshot = capture_verification_snapshot(VerificationSnapshotInput {
+            phase: VerificationPhase::PreUpdate,
+            generation: pre_epoch,
+            provider: params.provider,
+            bin: &params.bin,
+            version: params.before_version.clone(),
+            db: &params.db,
+            data_dir: &params.data_dir,
+            probe_env: &params.probe_env,
+            hook: probe_hook.as_ref(),
+        })
+        .await;
+
         let outcome = match Self::estop_or_stop_before_spawn(&params.db, &mut params.stop_rx).await
         {
             Some(reason) => SubprocessResult::Stopped(reason),
@@ -769,6 +1648,13 @@ impl ProviderUpdateManager {
             }
         };
 
+        let now_wall_secs = self
+            .auto_ctx
+            .clock()
+            .now_wall_secs()
+            .unwrap_or_else(|| chrono::Utc::now().timestamp());
+        let exec_hash = Some(sha256_path_hash(&pre_snapshot.canonical_executable));
+
         match outcome {
             SubprocessResult::Stopped(StopReason::Shutdown) => {
                 params.slot_guard.release();
@@ -778,13 +1664,26 @@ impl ProviderUpdateManager {
                 let record = LastUpdateRecord {
                     started_at: params.started_at,
                     finished_at: now_iso(),
+                    trigger: Some(params.trigger),
+                    target_version: params.target_version.clone(),
                     outcome: UpdateOutcome::Failed,
+                    outcome_detail: Some(ProviderCliUpdateOutcomeDetail::EstopActive),
+                    failure_class: Some(ProviderCliUpdateFailureClass::Uncertain),
                     before_version: params.before_version,
                     after_version: None,
                     exit_code: None,
                     detail: "estop_active".to_string(),
                 };
-                self.finish_persisted_update(&params.data_dir, params.provider, record, None);
+                self.finish_persisted_update(FinishPersistedUpdateArgs {
+                    data_dir: &params.data_dir,
+                    provider: params.provider,
+                    record,
+                    reinstall_update: None,
+                    post_check: None,
+                    now_secs: now_wall_secs,
+                    executable_path_hash: exec_hash,
+                    verified_epoch: None,
+                });
             }
             SubprocessResult::TimedOut { raw_tail } => {
                 let tail = format_redacted_tail_detail(&raw_tail);
@@ -796,36 +1695,101 @@ impl ProviderUpdateManager {
                 let record = LastUpdateRecord {
                     started_at: params.started_at,
                     finished_at: now_iso(),
+                    trigger: Some(params.trigger),
+                    target_version: params.target_version.clone(),
                     outcome: UpdateOutcome::Failed,
+                    outcome_detail: Some(ProviderCliUpdateOutcomeDetail::Timeout),
+                    failure_class: Some(ProviderCliUpdateFailureClass::Uncertain),
                     before_version: params.before_version,
                     after_version: None,
                     exit_code: None,
                     detail,
                 };
-                self.finish_persisted_update(&params.data_dir, params.provider, record, None);
+                self.finish_persisted_update(FinishPersistedUpdateArgs {
+                    data_dir: &params.data_dir,
+                    provider: params.provider,
+                    record,
+                    reinstall_update: None,
+                    post_check: None,
+                    now_secs: now_wall_secs,
+                    executable_path_hash: exec_hash,
+                    verified_epoch: None,
+                });
             }
             SubprocessResult::SpawnFailed { message } => {
                 let record = LastUpdateRecord {
                     started_at: params.started_at,
                     finished_at: now_iso(),
+                    trigger: Some(params.trigger),
+                    target_version: params.target_version.clone(),
                     outcome: UpdateOutcome::Failed,
+                    outcome_detail: Some(ProviderCliUpdateOutcomeDetail::NonzeroExit),
+                    failure_class: Some(ProviderCliUpdateFailureClass::Uncertain),
                     before_version: params.before_version,
                     after_version: None,
                     exit_code: None,
                     detail: format_redacted_tail_detail(&message),
                 };
-                self.finish_persisted_update(&params.data_dir, params.provider, record, None);
+                self.finish_persisted_update(FinishPersistedUpdateArgs {
+                    data_dir: &params.data_dir,
+                    provider: params.provider,
+                    record,
+                    reinstall_update: None,
+                    post_check: None,
+                    now_secs: now_wall_secs,
+                    executable_path_hash: exec_hash,
+                    verified_epoch: None,
+                });
             }
             SubprocessResult::Exited {
                 exit_code,
                 raw_tail,
             } => {
-                let after_version = probe_update_version(&params.bin, &params.probe_env).await;
-                let update_outcome = classify_update_outcome(
+                let after_executable =
+                    find_executable(params.provider.descriptor().binary_name, &params.probe_env);
+                let after_version = match after_executable.as_deref() {
+                    Some(bin) => probe_update_version(bin, &params.probe_env).await,
+                    None => None,
+                };
+                let verdict = classify_detailed_update_outcome(
                     exit_code,
                     params.before_version.as_deref(),
                     after_version.as_deref(),
+                    &params.bin,
+                    after_executable.as_deref(),
+                    &raw_tail,
                 );
+                let update_outcome = verdict.outcome;
+                let post_epoch = self.auto_ctx.bump_verification_epoch(params.provider);
+                let post_check = if matches!(
+                    update_outcome,
+                    UpdateOutcome::Updated | UpdateOutcome::Unchanged
+                ) {
+                    let post_bin = after_executable.as_deref().unwrap_or(&params.bin);
+                    let post_snapshot = capture_verification_snapshot(VerificationSnapshotInput {
+                        phase: VerificationPhase::PostUpdate,
+                        generation: post_epoch,
+                        provider: params.provider,
+                        bin: post_bin,
+                        version: after_version.clone(),
+                        db: &params.db,
+                        data_dir: &params.data_dir,
+                        probe_env: &params.probe_env,
+                        hook: probe_hook.as_ref(),
+                    })
+                    .await;
+                    let after_startup_ok = after_version.is_some();
+                    Some((
+                        post_epoch,
+                        compare_verification_snapshots(
+                            &pre_snapshot,
+                            &post_snapshot,
+                            after_startup_ok,
+                        ),
+                    ))
+                } else {
+                    None
+                };
                 let reinstall_update = if matches!(
                     update_outcome,
                     UpdateOutcome::Updated | UpdateOutcome::Unknown
@@ -844,18 +1808,30 @@ impl ProviderUpdateManager {
                 let record = LastUpdateRecord {
                     started_at: params.started_at,
                     finished_at: now_iso(),
+                    trigger: Some(params.trigger),
+                    target_version: params.target_version.clone(),
                     outcome: update_outcome,
+                    outcome_detail: Some(verdict.outcome_detail),
+                    failure_class: verdict.failure_class,
                     before_version: params.before_version,
                     after_version,
                     exit_code,
                     detail: format_redacted_tail_detail(&raw_tail),
                 };
-                self.finish_persisted_update(
-                    &params.data_dir,
-                    params.provider,
+                let (check_val, check_epoch) = match post_check {
+                    Some((ep, chk)) => (Some(chk), Some(ep)),
+                    None => (None, None),
+                };
+                self.finish_persisted_update(FinishPersistedUpdateArgs {
+                    data_dir: &params.data_dir,
+                    provider: params.provider,
                     record,
                     reinstall_update,
-                );
+                    post_check: check_val,
+                    now_secs: now_wall_secs,
+                    executable_path_hash: exec_hash,
+                    verified_epoch: check_epoch,
+                });
             }
         }
 
@@ -863,12 +1839,15 @@ impl ProviderUpdateManager {
         params.slot_guard.release();
     }
 
-    fn clear_active_slot(&self, provider: SupportedProvider) {
+    fn clear_active_slot(&self, provider: SupportedProvider, executable_key: Option<&Path>) {
         let mut guard = self
             .runtime
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.active_updates[provider.ordinal()] = None;
+        if let Some(key) = executable_key {
+            guard.active_executables.remove(key);
+        }
     }
 
     fn read_entry(
@@ -888,6 +1867,25 @@ impl ProviderUpdateManager {
             .unwrap_or_default()
     }
 
+    fn persist_auto_state_snapshot(
+        &self,
+        data_dir: &Path,
+        provider: SupportedProvider,
+        auto_state: AutoUpdatePersistedState,
+    ) {
+        let _lock = self
+            .store_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut store = read_store_unlocked(data_dir);
+        let entry = store
+            .providers
+            .entry(provider.id().to_string())
+            .or_default();
+        entry.auto_update_state = Some(auto_state);
+        let _ = write_store_unlocked(data_dir, &store);
+    }
+
     fn record_active_update(
         &self,
         data_dir: &Path,
@@ -903,19 +1901,46 @@ impl ProviderUpdateManager {
             .providers
             .entry(provider.id().to_string())
             .or_default();
+        let exec_hash = active
+            .executable_path
+            .as_deref()
+            .map(|p| sha256_path_hash(Path::new(p)));
+        let trigger = active.trigger.unwrap_or(ProviderCliUpdateTrigger::Manual);
+        let target_version = active.target_version.clone();
+        let before_version = active.before_version.clone();
         entry.active_update = Some(active);
+        append_audit_entry(
+            &mut entry.audit_log,
+            ProviderUpdateAuditEntry {
+                audit_id: uuid::Uuid::new_v4().to_string(),
+                at: now_iso(),
+                actor_kind: match trigger {
+                    ProviderCliUpdateTrigger::Manual => "owner".to_string(),
+                    ProviderCliUpdateTrigger::Auto => "scheduler".to_string(),
+                },
+                provider: provider.id().to_string(),
+                executable_path_hash: exec_hash,
+                trigger,
+                target_version,
+                before_version,
+                after_version: None,
+                outcome: "started".to_string(),
+                outcome_detail: None,
+                reason_code: None,
+            },
+        );
         let snapshot = entry.clone();
         let _ = write_store_unlocked(data_dir, &store);
         snapshot
     }
 
-    fn finish_persisted_update(
+    fn record_active_auto_update(
         &self,
         data_dir: &Path,
         provider: SupportedProvider,
-        record: LastUpdateRecord,
-        reinstall_update: Option<Option<Vec<String>>>,
-    ) {
+        active: ActiveUpdateRecord,
+        target_version: &str,
+    ) -> ProviderUpdatePersistedEntry {
         let _lock = self
             .store_lock
             .lock()
@@ -925,13 +1950,117 @@ impl ProviderUpdateManager {
             .providers
             .entry(provider.id().to_string())
             .or_default();
+        let auto_state = entry
+            .auto_update_state
+            .get_or_insert_with(AutoUpdatePersistedState::default);
+        mark_auto_attempt_starting(auto_state, target_version);
+        let exec_hash = active
+            .executable_path
+            .as_deref()
+            .map(|p| sha256_path_hash(Path::new(p)));
+        let before_version = active.before_version.clone();
+        entry.active_update = Some(active);
+        append_audit_entry(
+            &mut entry.audit_log,
+            ProviderUpdateAuditEntry {
+                audit_id: uuid::Uuid::new_v4().to_string(),
+                at: now_iso(),
+                actor_kind: "scheduler".to_string(),
+                provider: provider.id().to_string(),
+                executable_path_hash: exec_hash,
+                trigger: ProviderCliUpdateTrigger::Auto,
+                target_version: Some(target_version.to_string()),
+                before_version,
+                after_version: None,
+                outcome: "started".to_string(),
+                outcome_detail: None,
+                reason_code: None,
+            },
+        );
+        let snapshot = entry.clone();
+        let _ = write_store_unlocked(data_dir, &store);
+        snapshot
+    }
+
+    fn finish_persisted_update(&self, args: FinishPersistedUpdateArgs<'_>) {
+        let _lock = self
+            .store_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut store = read_store_unlocked(args.data_dir);
+        let entry = store
+            .providers
+            .entry(args.provider.id().to_string())
+            .or_default();
         entry.active_update = None;
-        entry.last_update = Some(record);
-        if let Some(roots_opt) = reinstall_update {
+        let trigger = args
+            .record
+            .trigger
+            .unwrap_or(ProviderCliUpdateTrigger::Manual);
+        let outcome_detail = args
+            .record
+            .outcome_detail
+            .unwrap_or(ProviderCliUpdateOutcomeDetail::NonzeroExit);
+        let auto_state = entry
+            .auto_update_state
+            .get_or_insert_with(AutoUpdatePersistedState::default);
+        apply_update_finished(
+            auto_state,
+            &FinishAutoUpdateTransition {
+                trigger,
+                target_version: args.record.target_version.as_deref(),
+                outcome: args.record.outcome,
+                outcome_detail,
+                failure_class: args.record.failure_class,
+                post_check: args.post_check.as_ref(),
+                now_secs: args.now_secs,
+            },
+        );
+        if let Some(ep) = args.verified_epoch
+            && ep >= auto_state.last_verified_generation
+            && self
+                .auto_ctx
+                .is_verification_epoch_current(args.provider, ep)
+        {
+            auto_state.last_verified_generation = ep;
+            entry.post_update_check = args.post_check;
+        }
+        let outcome_str = serde_json::to_value(args.record.outcome)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_else(|| "unknown".to_string());
+        let detail_str = args
+            .record
+            .outcome_detail
+            .and_then(|d| serde_json::to_value(d).ok())
+            .and_then(|v| v.as_str().map(str::to_string));
+        let reason_code = auto_state.auto_paused_reason.clone();
+        append_audit_entry(
+            &mut entry.audit_log,
+            ProviderUpdateAuditEntry {
+                audit_id: uuid::Uuid::new_v4().to_string(),
+                at: args.record.finished_at.clone(),
+                actor_kind: match trigger {
+                    ProviderCliUpdateTrigger::Manual => "owner".to_string(),
+                    ProviderCliUpdateTrigger::Auto => "scheduler".to_string(),
+                },
+                provider: args.provider.id().to_string(),
+                executable_path_hash: args.executable_path_hash,
+                trigger,
+                target_version: args.record.target_version.clone(),
+                before_version: args.record.before_version.clone(),
+                after_version: args.record.after_version.clone(),
+                outcome: outcome_str,
+                outcome_detail: detail_str,
+                reason_code,
+            },
+        );
+        entry.last_update = Some(args.record);
+        if let Some(roots_opt) = args.reinstall_update {
             entry.completed_reinstall_roots.clear();
             entry.af_reinstall_roots = roots_opt.map(|roots| diff_reinstall_roots(&roots, &[]));
         }
-        let _ = write_store_unlocked(data_dir, &store);
+        let _ = write_store_unlocked(args.data_dir, &store);
     }
 
     fn fill_pending_reinstall_roots(
@@ -960,9 +2089,22 @@ impl ProviderUpdateManager {
     }
 }
 
+struct FinishPersistedUpdateArgs<'a> {
+    data_dir: &'a Path,
+    provider: SupportedProvider,
+    record: LastUpdateRecord,
+    reinstall_update: Option<Option<Vec<String>>>,
+    post_check: Option<ProviderCliPostUpdateCheck>,
+    now_secs: i64,
+    executable_path_hash: Option<String>,
+    verified_epoch: Option<u64>,
+}
+
 struct UpdateTaskParams {
     db: Arc<DeskDb>,
     provider: SupportedProvider,
+    trigger: ProviderCliUpdateTrigger,
+    target_version: Option<String>,
     bin: PathBuf,
     argv: &'static [&'static str],
     probe_env: SetupProbeEnv,
@@ -988,21 +2130,6 @@ enum SubprocessResult {
     SpawnFailed {
         message: String,
     },
-}
-
-fn classify_update_outcome(
-    exit_code: Option<i32>,
-    before_version: Option<&str>,
-    after_version: Option<&str>,
-) -> UpdateOutcome {
-    if exit_code != Some(0) {
-        return UpdateOutcome::Failed;
-    }
-    match (before_version, after_version) {
-        (Some(before), Some(after)) if before != after => UpdateOutcome::Updated,
-        (Some(_), Some(_)) => UpdateOutcome::Unchanged,
-        _ => UpdateOutcome::Unknown,
-    }
 }
 
 async fn run_update_subprocess(
@@ -1624,6 +2751,9 @@ mod tests {
             ActiveUpdateRecord {
                 started_at: "2026-12-12T00:00:00Z".to_string(),
                 before_version: Some("1.0.0".to_string()),
+                trigger: Some(ProviderCliUpdateTrigger::Manual),
+                target_version: None,
+                executable_path: None,
             },
         );
         mgr.recover_stale_active_updates(&dir);
@@ -1706,8 +2836,12 @@ mod tests {
                 done_rx: Some(done_rx),
             });
         }
-        let slot_guard =
-            ActiveUpdateSlotGuard::new(Arc::clone(&manager), SupportedProvider::Claude, done_tx);
+        let slot_guard = ActiveUpdateSlotGuard::new(
+            Arc::clone(&manager),
+            SupportedProvider::Claude,
+            None,
+            done_tx,
+        );
         assert!(manager.is_provider_updating(SupportedProvider::Claude));
         let mut waiter = {
             let mut guard = manager
@@ -1766,8 +2900,12 @@ mod tests {
                 done_rx: Some(done_rx),
             });
         }
-        let slot_guard =
-            ActiveUpdateSlotGuard::new(Arc::clone(&manager), SupportedProvider::Claude, done_tx);
+        let slot_guard = ActiveUpdateSlotGuard::new(
+            Arc::clone(&manager),
+            SupportedProvider::Claude,
+            None,
+            done_tx,
+        );
         assert!(manager.is_provider_updating(SupportedProvider::Claude));
 
         db.set_estop(true).expect("enable estop");
@@ -1846,14 +2984,21 @@ mod tests {
                 done_rx: Some(done_rx),
             });
         }
-        let slot_guard =
-            ActiveUpdateSlotGuard::new(Arc::clone(&manager), SupportedProvider::Claude, done_tx);
+        let slot_guard = ActiveUpdateSlotGuard::new(
+            Arc::clone(&manager),
+            SupportedProvider::Claude,
+            None,
+            done_tx,
+        );
         manager.record_active_update(
             &root,
             SupportedProvider::Claude,
             ActiveUpdateRecord {
                 started_at: "2026-12-12T00:00:00Z".to_string(),
                 before_version: Some("1.0.0".to_string()),
+                trigger: Some(ProviderCliUpdateTrigger::Manual),
+                target_version: None,
+                executable_path: None,
             },
         );
         db.set_estop(true).expect("enable estop");
@@ -1862,6 +3007,8 @@ mod tests {
             .execute_update_task(UpdateTaskParams {
                 db: Arc::clone(&db),
                 provider: SupportedProvider::Claude,
+                trigger: ProviderCliUpdateTrigger::Manual,
+                target_version: None,
                 bin,
                 argv: SupportedProvider::Claude
                     .descriptor()
