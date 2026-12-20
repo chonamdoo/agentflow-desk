@@ -314,4 +314,100 @@ class PersonalAssistRepositoryImplTest {
             assertTrue(result is PersonalAssistResult.Offline)
         }
     }
+
+    @Test
+    fun concurrentApprove409RaceRefetchesAndReturnsLatestResolvedAction() = runBlocking {
+        MockWebServer().use { server ->
+            var getActionCalls = 0
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path == "/api/snapshot" -> MockResponse().setBody(
+                            """{"hostMode":"normal","capabilities":{"schema":1,"items":{"personal_assist.action":{"state":"available"}}}}""",
+                        )
+                        path == "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
+                        path == "/api/personal-connections/actions/act-1" && request.method == "GET" -> {
+                            getActionCalls += 1
+                            if (getActionCalls == 1) {
+                                MockResponse().setBody(
+                                    """
+                                    {
+                                      "action": {
+                                        "actionId": "act-1",
+                                        "approvalId": "apr-1",
+                                        "actionKind": "mail.send",
+                                        "state": "pending_approval",
+                                        "canonicalPayloadSha256": "sha-v1",
+                                        "effectId": "eff-1",
+                                        "permissionVersion": 2,
+                                        "approvedAt": null
+                                      }
+                                    }
+                                    """.trimIndent(),
+                                )
+                            } else {
+                                MockResponse().setBody(
+                                    """
+                                    {
+                                      "action": {
+                                        "actionId": "act-1",
+                                        "approvalId": "apr-1",
+                                        "actionKind": "mail.send",
+                                        "state": "pending_approval",
+                                        "canonicalPayloadSha256": "sha-v1",
+                                        "effectId": "eff-1",
+                                        "permissionVersion": 2,
+                                        "approvedAt": 1800000012000,
+                                        "approvedDevice": "mobile:winner-device"
+                                      }
+                                    }
+                                    """.trimIndent(),
+                                )
+                            }
+                        }
+                        path == "/api/personal-connections/actions/act-1/approve" -> MockResponse()
+                            .setResponseCode(409)
+                            .setBody("""{"error":{"code":"approval_already_decided","message":"Already decided"}}""")
+                        else -> MockResponse().setResponseCode(500)
+                    }
+                }
+            }
+            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
+            val res = repo.approvePersonalAction(sampleAction())
+            assertTrue(res is PersonalAssistResult.AlreadyDecided)
+            val decided = res as PersonalAssistResult.AlreadyDecided
+            assertEquals(PersonalActionState.APPROVED_AWAITING_EXECUTE, decided.latestAction?.effectiveState)
+            assertEquals("mobile:winner-device", decided.latestAction?.approvedDevice)
+            assertEquals(2, getActionCalls)
+        }
+    }
+
+    @Test
+    fun utf8MultibyteContactFieldExceeding256BytesIsFilteredOut() = runBlocking {
+        MockWebServer().use { server ->
+            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
+            val req = PendingDeviceQueryRequest(
+                requestId = "req-utf8",
+                deviceId = "dev-1",
+                botId = "bot-pa",
+                conversationId = "conv-1",
+                queryKind = PersonalQueryKind.CONTACT_SELECTED,
+                scope = PersonalDeviceScope.ContactSelected(
+                    allowedFields = listOf(PersonalContactField.DISPLAY_NAME),
+                ),
+                expiresAtIso = "2026-12-20T12:00:00Z",
+                permissionVersion = 1L,
+            )
+            val overLimitKorean = "가".repeat(90)
+            val res = repo.respondToDeviceQuery(
+                request = req,
+                accepted = true,
+                selectedContact = SelectedContactShare(
+                    fields = mapOf(PersonalContactField.DISPLAY_NAME to overLimitKorean),
+                ),
+            )
+            assertTrue(res is PersonalAssistResult.InvalidPayload)
+        }
+    }
 }

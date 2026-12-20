@@ -28,12 +28,17 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 sealed interface DeviceConsentPreview {
     val request: PendingDeviceQueryRequest
@@ -114,23 +119,22 @@ class PersonalAssistantViewModel @Inject constructor(
 
     private val generation = AtomicLong(0L)
     private var calendarPreviouslyGranted = false
+    private var calendarSelectionExplicitlyModified = false
     private var activeLoadJob: Job? = null
     private var activeQueryJob: Job? = null
     private var activeActionJob: Job? = null
     private var activeHandoffJob: Job? = null
+    private var pollingJob: Job? = null
     private val removeInvalidationListener: () -> Unit
+
+    internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 
     init {
         val granted = calendarProvider.hasCalendarPermission()
         if (granted) {
             calendarPreviouslyGranted = true
-            val calendars = calendarProvider.listCalendars()
             _state.update {
-                it.copy(
-                    calendarPermissionStatus = DevicePermissionStatus.GRANTED,
-                    availableCalendars = calendars,
-                    selectedCalendarIds = calendars.map { c -> c.calendarId }.toSet(),
-                )
+                it.copy(calendarPermissionStatus = DevicePermissionStatus.GRANTED)
             }
         }
         removeInvalidationListener = repository.onHostInvalidated {
@@ -139,6 +143,7 @@ class PersonalAssistantViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        pollingJob?.cancel()
         removeInvalidationListener()
         super.onCleared()
     }
@@ -149,12 +154,71 @@ class PersonalAssistantViewModel @Inject constructor(
         activeQueryJob?.cancel()
         activeActionJob?.cancel()
         activeHandoffJob?.cancel()
+        pollingJob?.cancel()
         return next
     }
 
     private fun isCurrentGeneration(expected: Long): Boolean = generation.get() == expected
 
+    private fun supportedKindsNow(): List<PersonalQueryKind> = buildList {
+        if (calendarProvider.hasCalendarPermission() && _state.value.selectedCalendarIds.isNotEmpty()) {
+            add(PersonalQueryKind.CALENDAR_BUSY)
+        }
+        add(PersonalQueryKind.CONTACT_SELECTED)
+    }
+
+    fun startForegroundPolling() {
+        if (pollingJob?.isActive == true) return
+        val gen = generation.get()
+        pollingJob = viewModelScope.launch {
+            var ticks = 0
+            while (isActive && isCurrentGeneration(gen)) {
+                delay(3_000L)
+                if (!isCurrentGeneration(gen)) break
+                pruneExpiredPendingQueries()
+                if (!_state.value.canShareDeviceData) continue
+                ticks += 1
+                if (ticks % 10 == 0) {
+                    repository.updateDevicePresence(
+                        online = true,
+                        supportedKinds = supportedKindsNow(),
+                    )
+                }
+                if (!isCurrentGeneration(gen)) break
+                when (val pendingRes = repository.fetchPendingDeviceQueries()) {
+                    is PersonalAssistResult.Success -> {
+                        if (!isCurrentGeneration(gen)) break
+                        val fresh = pendingRes.value.filterNot { isRequestExpired(it.expiresAtIso) }
+                        _state.update { it.copy(pendingDeviceQueries = fresh) }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    fun stopForegroundPolling() {
+        pollingJob?.cancel()
+        pollingJob = null
+    }
+
+    private fun pruneExpiredPendingQueries() {
+        _state.update { current ->
+            val valid = current.pendingDeviceQueries.filterNot { isRequestExpired(it.expiresAtIso) }
+            val previewExpired = current.consentPreview?.let { isRequestExpired(it.request.expiresAtIso) } == true
+            if (valid.size == current.pendingDeviceQueries.size && !previewExpired) {
+                current
+            } else {
+                current.copy(
+                    pendingDeviceQueries = valid,
+                    consentPreview = if (previewExpired) null else current.consentPreview,
+                )
+            }
+        }
+    }
+
     fun onAppBackgrounded() {
+        val wasShareable = _state.value.canShareDeviceData
         advanceGenerationAndCancelWork()
         _state.update {
             it.copy(
@@ -163,6 +227,11 @@ class PersonalAssistantViewModel @Inject constructor(
                 busyQueryRequestIds = emptySet(),
                 busyActionIds = emptySet(),
             )
+        }
+        if (wasShareable) {
+            viewModelScope.launch {
+                repository.updateDevicePresence(online = false, supportedKinds = emptyList())
+            }
         }
     }
 
@@ -187,20 +256,26 @@ class PersonalAssistantViewModel @Inject constructor(
     fun onCalendarPermissionResult(granted: Boolean, restricted: Boolean = false) {
         if (granted) {
             calendarPreviouslyGranted = true
-            val calendars = calendarProvider.listCalendars()
-            _state.update {
-                it.copy(
-                    calendarPermissionStatus = if (calendars.isEmpty()) {
-                        DevicePermissionStatus.EMPTY_NO_TARGET
-                    } else {
-                        DevicePermissionStatus.GRANTED
-                    },
-                    availableCalendars = calendars,
-                    selectedCalendarIds = calendars.map { c -> c.calendarId }.toSet(),
-                )
+            calendarSelectionExplicitlyModified = false
+            val gen = generation.get()
+            viewModelScope.launch {
+                val calendars = withContext(ioDispatcher) { calendarProvider.listCalendars() }
+                if (!isCurrentGeneration(gen)) return@launch
+                _state.update {
+                    it.copy(
+                        calendarPermissionStatus = if (calendars.isEmpty()) {
+                            DevicePermissionStatus.EMPTY_NO_TARGET
+                        } else {
+                            DevicePermissionStatus.GRANTED
+                        },
+                        availableCalendars = calendars,
+                        selectedCalendarIds = calendars.map { c -> c.calendarId }.toSet(),
+                    )
+                }
             }
         } else {
             val revoked = calendarPreviouslyGranted
+            val wasShareable = _state.value.canShareDeviceData
             val nextStatus = when {
                 revoked -> DevicePermissionStatus.GRANTED_THEN_REVOKED
                 restricted -> DevicePermissionStatus.RESTRICTED_LIMITED
@@ -220,17 +295,33 @@ class PersonalAssistantViewModel @Inject constructor(
                     notice = if (revoked) "일정 권한이 철회되어 대기 응답을 즉시 폐기했습니다." else current.notice,
                 )
             }
+            if (revoked && wasShareable) {
+                viewModelScope.launch {
+                    repository.updateDevicePresence(
+                        online = true,
+                        supportedKinds = listOf(PersonalQueryKind.CONTACT_SELECTED),
+                    )
+                }
+            }
         }
     }
 
     fun toggleCalendarSelection(calendarId: Long) {
+        calendarSelectionExplicitlyModified = true
         _state.update { current ->
             val updated = if (calendarId in current.selectedCalendarIds) {
                 current.selectedCalendarIds - calendarId
             } else {
                 current.selectedCalendarIds + calendarId
             }
-            current.copy(selectedCalendarIds = updated)
+            current.copy(
+                selectedCalendarIds = updated,
+                consentPreview = if (updated.isEmpty() && current.consentPreview is DeviceConsentPreview.CalendarBusy) {
+                    null
+                } else {
+                    current.consentPreview
+                },
+            )
         }
     }
 
@@ -254,7 +345,12 @@ class PersonalAssistantViewModel @Inject constructor(
                     if (calendarGrantedNow) {
                         calendarPreviouslyGranted = true
                     }
-                    val calendars = if (calendarGrantedNow) calendarProvider.listCalendars() else emptyList()
+                    val calendars = if (calendarGrantedNow) {
+                        withContext(ioDispatcher) { calendarProvider.listCalendars() }
+                    } else {
+                        emptyList()
+                    }
+                    if (!isCurrentGeneration(gen)) return@launch
                     val calendarStatus = when {
                         calendarGrantedNow && calendars.isEmpty() -> DevicePermissionStatus.EMPTY_NO_TARGET
                         calendarGrantedNow -> DevicePermissionStatus.GRANTED
@@ -262,11 +358,11 @@ class PersonalAssistantViewModel @Inject constructor(
                         else -> DevicePermissionStatus.DENIED
                     }
                     _state.update { current ->
-                        val nextSelection = if (current.selectedCalendarIds.isEmpty()) {
-                            calendars.map { it.calendarId }.toSet()
-                        } else {
-                            current.selectedCalendarIds.intersect(calendars.map { it.calendarId }.toSet())
-                                .ifEmpty { calendars.map { it.calendarId }.toSet() }
+                        val allIds = calendars.map { it.calendarId }.toSet()
+                        val nextSelection = when {
+                            !calendarSelectionExplicitlyModified && current.selectedCalendarIds.isEmpty() -> allIds
+                            calendarSelectionExplicitlyModified -> current.selectedCalendarIds.intersect(allIds)
+                            else -> current.selectedCalendarIds.intersect(allIds)
                         }
                         current.copy(
                             loading = false,
@@ -287,19 +383,16 @@ class PersonalAssistantViewModel @Inject constructor(
                         )
                     }
                     if (canShare) {
-                        val supported = buildList {
-                            if (calendarGrantedNow) add(PersonalQueryKind.CALENDAR_BUSY)
-                            add(PersonalQueryKind.CONTACT_SELECTED)
-                        }
                         repository.updateDevicePresence(
                             online = true,
-                            supportedKinds = supported,
+                            supportedKinds = supportedKindsNow(),
                         )
                         if (!isCurrentGeneration(gen)) return@launch
                         when (val pendingRes = repository.fetchPendingDeviceQueries()) {
                             is PersonalAssistResult.Success -> {
                                 if (!isCurrentGeneration(gen)) return@launch
-                                _state.update { it.copy(pendingDeviceQueries = pendingRes.value) }
+                                val fresh = pendingRes.value.filterNot { isRequestExpired(it.expiresAtIso) }
+                                _state.update { it.copy(pendingDeviceQueries = fresh) }
                             }
                             else -> Unit
                         }
@@ -358,37 +451,53 @@ class PersonalAssistantViewModel @Inject constructor(
             return
         }
         val selectedIds = current.selectedCalendarIds
-        val result = calendarProvider.readBusyIntervals(
-            calendarIds = selectedIds,
-            windowStartIso = scope.startIso,
-            windowEndIso = scope.endIso,
-            previouslyGranted = calendarPreviouslyGranted,
-        )
-        when (result) {
-            is CalendarBusyReadResult.Success -> {
-                val chosenCalendars = current.availableCalendars.filter { it.calendarId in selectedIds }
-                _state.update {
-                    it.copy(
-                        calendarPermissionStatus = DevicePermissionStatus.GRANTED,
-                        consentPreview = DeviceConsentPreview.CalendarBusy(
-                            request = request,
-                            selectedCalendars = chosenCalendars,
-                            intervals = result.intervals,
-                        ),
-                        error = null,
-                    )
-                }
+        if (selectedIds.isEmpty()) {
+            _state.update {
+                it.copy(
+                    calendarPermissionStatus = DevicePermissionStatus.EMPTY_NO_TARGET,
+                    consentPreview = null,
+                    error = "조회할 캘린더를 하나 이상 선택하세요.",
+                )
             }
-            is CalendarBusyReadResult.Unavailable -> {
-                if (result.status == DevicePermissionStatus.GRANTED_THEN_REVOKED) {
-                    advanceGenerationAndCancelWork()
+            return
+        }
+        val gen = generation.get()
+        viewModelScope.launch {
+            val result = withContext(ioDispatcher) {
+                calendarProvider.readBusyIntervals(
+                    calendarIds = selectedIds,
+                    windowStartIso = scope.startIso,
+                    windowEndIso = scope.endIso,
+                    previouslyGranted = calendarPreviouslyGranted,
+                )
+            }
+            if (!isCurrentGeneration(gen)) return@launch
+            when (result) {
+                is CalendarBusyReadResult.Success -> {
+                    val chosenCalendars = _state.value.availableCalendars.filter { it.calendarId in selectedIds }
+                    _state.update {
+                        it.copy(
+                            calendarPermissionStatus = DevicePermissionStatus.GRANTED,
+                            consentPreview = DeviceConsentPreview.CalendarBusy(
+                                request = request,
+                                selectedCalendars = chosenCalendars,
+                                intervals = result.intervals,
+                            ),
+                            error = null,
+                        )
+                    }
                 }
-                _state.update {
-                    it.copy(
-                        calendarPermissionStatus = result.status,
-                        consentPreview = null,
-                        error = "일정 조회 불가: ${result.status.labelKo}",
-                    )
+                is CalendarBusyReadResult.Unavailable -> {
+                    if (result.status == DevicePermissionStatus.GRANTED_THEN_REVOKED) {
+                        advanceGenerationAndCancelWork()
+                    }
+                    _state.update {
+                        it.copy(
+                            calendarPermissionStatus = result.status,
+                            consentPreview = null,
+                            error = "일정 조회 불가: ${result.status.labelKo}",
+                        )
+                    }
                 }
             }
         }
@@ -593,6 +702,20 @@ class PersonalAssistantViewModel @Inject constructor(
                             notice = result.message,
                         )
                     }
+                    if (refreshed == null) {
+                        refreshActionStatus(action.actionId)
+                    }
+                }
+                is PersonalAssistResult.Expired,
+                is PersonalAssistResult.PermissionChanged,
+                -> {
+                    _state.update { state ->
+                        state.copy(
+                            busyActionIds = state.busyActionIds - action.actionId,
+                            error = describeResultFailure(result),
+                        )
+                    }
+                    refreshActionStatus(action.actionId)
                 }
                 else -> {
                     _state.update { state ->
@@ -648,6 +771,20 @@ class PersonalAssistantViewModel @Inject constructor(
                             notice = result.message,
                         )
                     }
+                    if (refreshed == null) {
+                        refreshActionStatus(action.actionId)
+                    }
+                }
+                is PersonalAssistResult.Expired,
+                is PersonalAssistResult.PermissionChanged,
+                -> {
+                    _state.update { state ->
+                        state.copy(
+                            busyActionIds = state.busyActionIds - action.actionId,
+                            error = describeResultFailure(result),
+                        )
+                    }
+                    refreshActionStatus(action.actionId)
                 }
                 else -> {
                     _state.update { state ->

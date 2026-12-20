@@ -348,6 +348,7 @@ fun PersonalAssistantScreen(
                 PendingDeviceQueryCard(
                     request = req,
                     canShare = state.canShareDeviceData,
+                    hasSelectedCalendar = state.selectedCalendarIds.isNotEmpty(),
                     busy = req.requestId in state.busyQueryRequestIds,
                     onPrepareCalendar = { onPrepareCalendarPreview(req) },
                     onPickContact = {
@@ -473,6 +474,7 @@ private fun ConsentPreviewCard(
 private fun PendingDeviceQueryCard(
     request: PendingDeviceQueryRequest,
     canShare: Boolean,
+    hasSelectedCalendar: Boolean,
     busy: Boolean,
     onPrepareCalendar: () -> Unit,
     onPickContact: () -> Unit,
@@ -516,7 +518,7 @@ private fun PendingDeviceQueryCard(
                 PrimaryActionButton(
                     label = "일정 바쁨 구간 미리보기",
                     onClick = onPrepareCalendar,
-                    enabled = canShare && !busy,
+                    enabled = canShare && hasSelectedCalendar && !busy,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("personal_preview_calendar_${request.requestId}"),

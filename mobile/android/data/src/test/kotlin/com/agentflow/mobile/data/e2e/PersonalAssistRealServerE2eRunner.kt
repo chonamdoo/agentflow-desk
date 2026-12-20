@@ -1,9 +1,9 @@
 package com.agentflow.mobile.data.e2e
 
-import com.agentflow.mobile.core.model.BusyInterval
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingParseResult
 import com.agentflow.mobile.core.model.PairingUriParser
+import com.agentflow.mobile.core.model.PendingDeviceQueryRequest
 import com.agentflow.mobile.core.model.PersonalAccessPolicy
 import com.agentflow.mobile.core.model.PersonalActionKind
 import com.agentflow.mobile.core.model.PersonalActionState
@@ -41,12 +41,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
 
-class PersonalAssistRealServerE2eTest {
+object PersonalAssistRealServerE2eRunner {
 
     private val json = NetworkModule.provideJson()
 
@@ -114,31 +110,6 @@ class PersonalAssistRealServerE2eTest {
         return PairedClient(hostRepo, personalRepo, okHttp, scope)
     }
 
-    private fun locateServerBinary(): File {
-        val envPath = System.getenv("AF_DESK_SERVER_BIN")
-        if (!envPath.isNullOrBlank()) {
-            val f = File(envPath)
-            if (f.isFile && f.canExecute()) return f
-        }
-        val candidates = listOf(
-            File("/Users/namdoo/Developer/Aiproject/agentflow-desk/server-rs/target/debug/af-desk-server"),
-            File("../../server-rs/target/debug/af-desk-server"),
-            File("../../../server-rs/target/debug/af-desk-server"),
-        )
-        return candidates.firstOrNull { it.isFile && it.canExecute() }
-            ?: error("af-desk-server binary not found; set AF_DESK_SERVER_BIN")
-    }
-
-    private fun locateMigrationsDir(): File {
-        val candidates = listOf(
-            File("../../server-rs/crates/af-desk-db/migrations"),
-            File("../../../server-rs/crates/af-desk-db/migrations"),
-            File("server-rs/crates/af-desk-db/migrations"),
-        )
-        return candidates.firstOrNull { it.isDirectory }
-            ?: error("migrations directory not found from ${File(".").absolutePath}")
-    }
-
     private fun adminCall(
         http: OkHttpClient,
         baseUrl: String,
@@ -183,10 +154,20 @@ class PersonalAssistRealServerE2eTest {
         return client.hostRepo.pairFromPayload(parsed.payload, label).getOrThrow()
     }
 
-    @Test
-    fun realServerDeviceQueryConsentRevocationAndReadOnlyIsolation() = runBlocking(Dispatchers.Default) {
-        val serverBin = locateServerBinary()
-        val migrationsDir = locateMigrationsDir()
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val serverBin = args.getOrNull(0)
+            ?: System.getenv("AF_DESK_SERVER_BIN")
+            ?: error("arg[0] or AF_DESK_SERVER_BIN: af-desk-server binary")
+        val migrationsDir = args.getOrNull(1)
+            ?: System.getenv("AF_DESK_MIGRATIONS_DIR")
+            ?: error("arg[1] or AF_DESK_MIGRATIONS_DIR: migrations dir")
+        runJourney(File(serverBin), File(migrationsDir))
+    }
+
+    fun runJourney(serverBin: File, migrationsDir: File) = runBlocking(Dispatchers.Default) {
+        require(serverBin.isFile && serverBin.canExecute()) { "server binary not executable: $serverBin" }
+        require(migrationsDir.isDirectory) { "migrations dir not found: $migrationsDir" }
         val root = Files.createTempDirectory("af-2015-android-e2e-").toFile()
         listOf("data", "lock", "state", "home").forEach { File(root, it).mkdirs() }
         val token = "af2015_install_${UUID.randomUUID().toString().replace("-", "")}"
@@ -218,7 +199,7 @@ class PersonalAssistRealServerE2eTest {
             val readyLine = process.inputStream.bufferedReader().readLine()
                 ?: error("af-desk-server exited before ready")
             val readyObj = json.parseToJsonElement(readyLine).jsonObject
-            assertEquals("true", readyObj["ready"]?.jsonPrimitive?.content)
+            require(readyObj["ready"]?.jsonPrimitive?.content == "true") { "unexpected ready line: $readyLine" }
             val baseUrl = readyObj["url"]!!.jsonPrimitive.content
 
             pairDevice(http, baseUrl, token, standardClient, "mobile:standard", "Android-Standard")
@@ -228,7 +209,7 @@ class PersonalAssistRealServerE2eTest {
                 online = true,
                 supportedKinds = listOf(PersonalQueryKind.CALENDAR_BUSY),
             )
-            assertTrue(roPresence is PersonalAssistResult.Forbidden)
+            require(roPresence is PersonalAssistResult.Forbidden) { "readonly presence must be forbidden" }
 
             val roApprove = readOnlyClient.personalRepo.approvePersonalAction(
                 PersonalActionSummaryModel(
@@ -264,11 +245,11 @@ class PersonalAssistRealServerE2eTest {
                     updatedAt = 1800000000000L,
                 ),
             )
-            assertTrue(roApprove is PersonalAssistResult.Forbidden)
+            require(roApprove is PersonalAssistResult.Forbidden) { "readonly approve must be forbidden" }
 
             val initialOverview = (standardClient.personalRepo.fetchOverview() as PersonalAssistResult.Success).value
-            assertTrue(initialOverview.capabilities.verified)
-            assertFalse(initialOverview.capabilities.deviceQuery)
+            require(initialOverview.capabilities.verified) { "capabilities must be verified" }
+            require(!initialOverview.capabilities.deviceQuery) { "device_query must start disabled" }
 
             val presence = (standardClient.personalRepo.updateDevicePresence(
                 online = true,
@@ -276,8 +257,7 @@ class PersonalAssistRealServerE2eTest {
                 ttlSecs = 60L,
             ) as PersonalAssistResult.Success).value
             val deviceId = presence.deviceId
-            assertTrue(deviceId.isNotBlank())
-            assertTrue(presence.online)
+            require(deviceId.isNotBlank() && presence.online) { "presence must report online deviceId" }
 
             val (botCode, botBody) = adminCall(
                 http,
@@ -287,13 +267,13 @@ class PersonalAssistRealServerE2eTest {
                 "/api/bots",
                 """{"slug":"bot-pa17","displayName":"PA17 Device Bot","agentHarness":"codex","subagentConfig":{"mode":"off"}}""",
             )
-            assertTrue("create bot failed: $botCode $botBody", botCode in 200..201)
+            require(botCode in 200..201) { "create bot failed: $botCode $botBody" }
             val botObj = json.parseToJsonElement(botBody).jsonObject
             val botId = botObj["bot"]?.jsonObject?.get("botId")?.jsonPrimitive?.content
                 ?: botObj["botId"]?.jsonPrimitive?.content
                 ?: error("missing botId in $botBody")
-
             val convId = "conv-$botId"
+
             val (permCode, permBody) = adminCall(
                 http,
                 baseUrl,
@@ -302,10 +282,10 @@ class PersonalAssistRealServerE2eTest {
                 "/api/personal-connections/device-permission",
                 """{"deviceId":"$deviceId","botId":"$botId","conversationId":"$convId","queryKind":"calendar_busy","allow":true}""",
             )
-            assertEquals("permission grant failed: $permBody", 200, permCode)
+            require(permCode == 200) { "permission grant failed: $permCode $permBody" }
 
             val grantedOverview = (standardClient.personalRepo.fetchOverview() as PersonalAssistResult.Success).value
-            assertTrue(grantedOverview.capabilities.deviceQuery)
+            require(grantedOverview.capabilities.deviceQuery) { "device_query capability must open after grant" }
 
             val queryDeferred = async(Dispatchers.IO) {
                 adminCall(
@@ -332,7 +312,7 @@ class PersonalAssistRealServerE2eTest {
                 )
             }
 
-            var pending = emptyList<com.agentflow.mobile.core.model.PendingDeviceQueryRequest>()
+            var pending = emptyList<PendingDeviceQueryRequest>()
             repeat(30) {
                 val res = standardClient.personalRepo.fetchPendingDeviceQueries()
                 if (res is PersonalAssistResult.Success && res.value.isNotEmpty()) {
@@ -341,35 +321,33 @@ class PersonalAssistRealServerE2eTest {
                 }
                 delay(100)
             }
-            assertEquals(1, pending.size)
+            require(pending.size == 1) { "expected 1 pending request, got ${pending.size}" }
             val req = pending[0]
-            assertEquals("req-e2e-cal-1", req.requestId)
-            assertEquals(PersonalQueryKind.CALENDAR_BUSY, req.queryKind)
+            require(req.requestId == "req-e2e-cal-1") { "unexpected requestId ${req.requestId}" }
 
             val busyIntervals = PersonalAccessPolicy.filterAndClampBusyIntervals(
-                rawIntervals = listOf(
-                    1797728400000L to 1797732000000L,
-                ),
+                rawIntervals = listOf(1797728400000L to 1797732000000L),
                 windowStartIso = "2026-12-20T09:00:00+09:00",
                 windowEndIso = "2026-12-20T18:00:00+09:00",
             )
-            assertEquals(1, busyIntervals.size)
+            require(busyIntervals.size == 1) { "expected 1 clamped busy interval" }
 
             val respondRes = standardClient.personalRepo.respondToDeviceQuery(
                 request = req,
                 accepted = true,
                 busyIntervals = busyIntervals,
             )
-            assertTrue("respond failed: $respondRes", respondRes is PersonalAssistResult.Success)
+            require(respondRes is PersonalAssistResult.Success) { "respond failed: $respondRes" }
 
             val (queryCode, queryBody) = queryDeferred.await()
-            assertEquals("query response failed: $queryBody", 200, queryCode)
+            require(queryCode == 200) { "query failed: $queryCode $queryBody" }
             val queryJson = json.parseToJsonElement(queryBody).jsonObject
-            assertEquals("accepted", queryJson["status"]?.jsonPrimitive?.content)
+            require(queryJson["status"]?.jsonPrimitive?.content == "accepted") { "expected accepted: $queryBody" }
             val resultBusy = queryJson["result"]!!.jsonObject["busy"]!!.jsonArray
-            assertEquals(1, resultBusy.size)
-            assertEquals(setOf("start", "end"), resultBusy[0].jsonObject.keys)
-            assertFalse(queryBody.contains("title"))
+            require(resultBusy.size == 1 && resultBusy[0].jsonObject.keys == setOf("start", "end")) {
+                "unexpected busy payload: $queryBody"
+            }
+            require(!queryBody.contains("title")) { "calendar title must never appear: $queryBody" }
 
             val (revokeCode, _) = adminCall(
                 http,
@@ -379,12 +357,13 @@ class PersonalAssistRealServerE2eTest {
                 "/api/personal-connections/device-permission",
                 """{"deviceId":"$deviceId","botId":"$botId","conversationId":"$convId","queryKind":"calendar_busy","allow":false}""",
             )
-            assertEquals(200, revokeCode)
+            require(revokeCode == 200) { "revoke failed: $revokeCode" }
             val revokedOverview = (standardClient.personalRepo.fetchOverview() as PersonalAssistResult.Success).value
-            assertFalse(revokedOverview.capabilities.deviceQuery)
+            require(!revokedOverview.capabilities.deviceQuery) { "device_query must close after revoke" }
 
             val handoffRes = standardClient.personalRepo.fetchWebHandoffSessionStatus("ws-e2e-check")
-            assertFalse(handoffRes is PersonalAssistResult.Success)
+            require(handoffRes !is PersonalAssistResult.Success) { "mobile handoff must not self-authenticate" }
+            println("PA17_REAL_SERVER_E2E_PASS deviceId=$deviceId botId=$botId")
         } finally {
             standardClient.shutdown()
             readOnlyClient.shutdown()

@@ -376,10 +376,14 @@ class PersonalAssistRepositoryImpl @Inject constructor(
                     "현재 호스트 상태(${hostMode.labelKo})에서는 승인할 수 없습니다.",
                 )
             }
-            val estopActive = runCatching {
-                val statusResp = api.getBotsStatus(bound.binding)
-                if (statusResp.isSuccessful) statusResp.body()?.estop == true else false
-            }.getOrDefault(false)
+            val statusResp = api.getBotsStatus(bound.binding)
+            if (!isStillBound(bound)) return PersonalAssistResult.Offline("호스트 연결이 변경되었습니다.")
+            if (statusResp.code() == 401) {
+                expiry.expire(bound.profile)
+                return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
+            }
+            if (!statusResp.isSuccessful) return mapErrorResponse(statusResp)
+            val estopActive = statusResp.body()?.estop == true
             if (estopActive) {
                 return PersonalAssistResult.Forbidden("estop_active", "전체 봇 멈춤이 켜져 있어 승인할 수 없습니다.")
             }
@@ -423,7 +427,19 @@ class PersonalAssistRepositoryImpl @Inject constructor(
                 expiry.expire(bound.profile)
                 return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
             }
-            if (!approveResp.isSuccessful) return mapErrorResponse(approveResp)
+            if (!approveResp.isSuccessful) {
+                val mapped = mapErrorResponse(approveResp)
+                if (approveResp.code() == 409) {
+                    val latest = fetchLatestActionSafe(fresh.actionId, bound)
+                    if (latest != null && !latest.isAwaitingDecision) {
+                        return PersonalAssistResult.AlreadyDecided(
+                            message = "다른 기기에서 이미 처리되었습니다 (${latest.effectiveState.labelKo}).",
+                            latestAction = latest,
+                        )
+                    }
+                }
+                return mapped
+            }
             val approvedBody = approveResp.body()
                 ?: return PersonalAssistResult.Failure("승인 응답이 비어 있습니다.")
             PersonalAssistResult.Success(mapAction(approvedBody.action))
@@ -451,7 +467,19 @@ class PersonalAssistRepositoryImpl @Inject constructor(
                 expiry.expire(bound.profile)
                 return PersonalAssistResult.Forbidden("unauthorized", "기기 세션 인증이 만료되었습니다.")
             }
-            if (!response.isSuccessful) return mapErrorResponse(response)
+            if (!response.isSuccessful) {
+                val mapped = mapErrorResponse(response)
+                if (response.code() == 409) {
+                    val latest = fetchLatestActionSafe(actionId, bound)
+                    if (latest != null && !latest.isAwaitingDecision) {
+                        return PersonalAssistResult.AlreadyDecided(
+                            message = "다른 기기에서 이미 처리되었습니다 (${latest.effectiveState.labelKo}).",
+                            latestAction = latest,
+                        )
+                    }
+                }
+                return mapped
+            }
             val body = response.body()
                 ?: return PersonalAssistResult.Failure("거절 응답이 비어 있습니다.")
             PersonalAssistResult.Success(mapAction(body.action))
@@ -710,6 +738,15 @@ class PersonalAssistRepositoryImpl @Inject constructor(
         }
     }
 
+    private suspend fun fetchLatestActionSafe(
+        actionId: String,
+        bound: BoundHost,
+    ): PersonalActionSummaryModel? = runCatching {
+        val resp = api.getPersonalAction(actionId, bound.binding)
+        if (!isStillBound(bound)) return null
+        if (resp.isSuccessful) resp.body()?.action?.let(::mapAction) else null
+    }.getOrNull()
+
     private fun mapErrorResponse(response: Response<*>): PersonalAssistResult<Nothing> {
         val rawBody = runCatching { response.errorBody()?.string() }.getOrNull().orEmpty()
         val errorObj = runCatching {
@@ -725,10 +762,31 @@ class PersonalAssistRepositoryImpl @Inject constructor(
                     code = code.ifBlank { "forbidden" },
                     message = "권한이 없어 요청이 거부되었습니다.",
                 )
-            response.code() == 409 && (code == "approval_already_decided" || code == "duplicate_response") ->
+            response.code() == 409 && (
+                code == "approval_already_decided" ||
+                    code == "approval_not_pending" ||
+                    code == "duplicate_response"
+                ) ->
                 PersonalAssistResult.AlreadyDecided("이미 처리된 요청입니다.")
-            response.code() == 409 && code == "permission_changed" ->
-                PersonalAssistResult.PermissionChanged("권한이 변경되거나 철회되어 요청이 무효화되었습니다.")
+            response.code() == 409 && (
+                code == "approval_expired" ||
+                    code == "request_expired"
+                ) ->
+                PersonalAssistResult.Expired("요청 시간이 만료되었습니다.")
+            response.code() == 409 && (
+                code == "permission_changed" ||
+                    code == "approval_binding_mismatch" ||
+                    code == "payload_hash_mismatch"
+                ) ->
+                PersonalAssistResult.PermissionChanged("권한 또는 승인 내용이 변경되어 다시 확인해야 합니다.")
+            response.code() == 409 && (
+                code == "estop_active" ||
+                    code == "host_boot_hold"
+                ) ->
+                PersonalAssistResult.Forbidden(
+                    code = code,
+                    message = "호스트 안전 잠금 상태($code)에서는 승인할 수 없습니다.",
+                )
             response.code() == 410 || code == "request_expired" ->
                 PersonalAssistResult.Expired("요청 시간이 만료되었습니다.")
             response.code() == 422 ->

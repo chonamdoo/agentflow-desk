@@ -96,6 +96,9 @@ class AndroidDeviceCalendarBusyProvider @Inject constructor(
             }
             return CalendarBusyReadResult.Unavailable(status)
         }
+        if (calendarIds.isEmpty()) {
+            return CalendarBusyReadResult.Unavailable(DevicePermissionStatus.EMPTY_NO_TARGET)
+        }
         val winStartMs = parseIsoMillis(windowStartIso)
             ?: return CalendarBusyReadResult.Unavailable(DevicePermissionStatus.EMPTY_NO_TARGET)
         val winEndMs = parseIsoMillis(windowEndIso)
@@ -111,13 +114,15 @@ class AndroidDeviceCalendarBusyProvider @Inject constructor(
             CalendarContract.Instances.END,
             CalendarContract.Instances.AVAILABILITY,
             CalendarContract.Instances.CALENDAR_ID,
+            CalendarContract.Instances.STATUS,
         )
+        val selection = "${CalendarContract.Instances.VISIBLE} = 1"
         return try {
             val raw = mutableListOf<Pair<Long, Long>>()
             context.contentResolver.query(
                 builder.build(),
                 projection,
-                null,
+                selection,
                 null,
                 "${CalendarContract.Instances.BEGIN} ASC",
             )?.use { cursor ->
@@ -125,10 +130,17 @@ class AndroidDeviceCalendarBusyProvider @Inject constructor(
                 val endIdx = cursor.getColumnIndex(CalendarContract.Instances.END)
                 val availIdx = cursor.getColumnIndex(CalendarContract.Instances.AVAILABILITY)
                 val calIdIdx = cursor.getColumnIndex(CalendarContract.Instances.CALENDAR_ID)
+                val statusIdx = cursor.getColumnIndex(CalendarContract.Instances.STATUS)
                 while (cursor.moveToNext()) {
-                    if (beginIdx < 0 || endIdx < 0) continue
-                    val calId = if (calIdIdx >= 0) cursor.getLong(calIdIdx) else -1L
-                    if (calendarIds.isNotEmpty() && calId !in calendarIds) continue
+                    if (beginIdx < 0 || endIdx < 0 || calIdIdx < 0) continue
+                    val calId = cursor.getLong(calIdIdx)
+                    if (calId !in calendarIds) continue
+                    val eventStatus = if (statusIdx >= 0) {
+                        cursor.getInt(statusIdx)
+                    } else {
+                        CalendarContract.Events.STATUS_CONFIRMED
+                    }
+                    if (eventStatus == CalendarContract.Events.STATUS_CANCELED) continue
                     val availability = if (availIdx >= 0) {
                         cursor.getInt(availIdx)
                     } else {

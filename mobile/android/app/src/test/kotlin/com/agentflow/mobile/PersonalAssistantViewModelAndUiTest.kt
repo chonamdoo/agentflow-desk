@@ -133,6 +133,7 @@ class PersonalAssistantViewModelAndUiTest {
         var respondGate: CompletableDeferred<Unit>? = null
         var respondCalls: Int = 0
         var approveCalls: Int = 0
+        val presenceOnlineHistory = mutableListOf<Boolean>()
         var approveResult: PersonalAssistResult<PersonalActionSummaryModel>? = null
         var handoffResult: PersonalAssistResult<PersonalWebHandoffStatusModel> =
             PersonalAssistResult.OwnerHostRequired(PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE)
@@ -173,9 +174,12 @@ class PersonalAssistantViewModelAndUiTest {
             online: Boolean,
             supportedKinds: List<PersonalQueryKind>,
             ttlSecs: Long,
-        ): PersonalAssistResult<DevicePresenceState> = PersonalAssistResult.Success(
-            DevicePresenceState("dev-1", online, supportedKinds),
-        )
+        ): PersonalAssistResult<DevicePresenceState> {
+            presenceOnlineHistory += online
+            return PersonalAssistResult.Success(
+                DevicePresenceState("dev-1", online, supportedKinds),
+            )
+        }
 
         override suspend fun fetchPendingDeviceQueries(): PersonalAssistResult<List<PendingDeviceQueryRequest>> =
             PersonalAssistResult.Success(pendingQueries)
@@ -300,7 +304,9 @@ class PersonalAssistantViewModelAndUiTest {
         val repo = FakePersonalAssistRepository()
         val cal = FakeCalendarProvider().apply { granted = false }
         val contact = FakeContactReader()
-        val vm = PersonalAssistantViewModel(repo, cal, contact)
+        val vm = PersonalAssistantViewModel(repo, cal, contact).apply {
+            ioDispatcher = testDispatcher
+        }
 
         vm.onCalendarPermissionResult(granted = false, restricted = false)
         assertEquals(DevicePermissionStatus.DENIED, vm.state.value.calendarPermissionStatus)
@@ -310,6 +316,7 @@ class PersonalAssistantViewModelAndUiTest {
 
         cal.granted = true
         vm.onCalendarPermissionResult(granted = true)
+        advanceUntilIdle()
         assertEquals(DevicePermissionStatus.GRANTED, vm.state.value.calendarPermissionStatus)
 
         val req = sampleCalendarRequest()
@@ -317,7 +324,15 @@ class PersonalAssistantViewModelAndUiTest {
         vm.refreshAll()
         advanceUntilIdle()
 
+        vm.toggleCalendarSelection(1L)
+        assertTrue(vm.state.value.selectedCalendarIds.isEmpty())
         vm.prepareCalendarConsentPreview(req)
+        advanceUntilIdle()
+        assertNull(vm.state.value.consentPreview)
+
+        vm.toggleCalendarSelection(1L)
+        vm.prepareCalendarConsentPreview(req)
+        advanceUntilIdle()
         assertNotNull(vm.state.value.consentPreview)
         assertEquals(0, repo.respondCalls)
 
@@ -328,7 +343,9 @@ class PersonalAssistantViewModelAndUiTest {
 
         cal.granted = true
         vm.onCalendarPermissionResult(granted = true)
+        advanceUntilIdle()
         vm.prepareCalendarConsentPreview(req)
+        advanceUntilIdle()
         assertNotNull(vm.state.value.consentPreview)
         val gate = CompletableDeferred<Unit>()
         repo.respondGate = gate
@@ -340,6 +357,7 @@ class PersonalAssistantViewModelAndUiTest {
         advanceUntilIdle()
         assertNull(vm.state.value.consentPreview)
         assertTrue(vm.state.value.busyQueryRequestIds.isEmpty())
+        assertTrue(repo.presenceOnlineHistory.contains(false))
 
         repo.triggerInvalidation()
         assertFalse(vm.state.value.connected)
@@ -353,7 +371,9 @@ class PersonalAssistantViewModelAndUiTest {
             pendingQueries = listOf(sampleCalendarRequest())
             actions = listOf(sampleAction())
         }
-        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader())
+        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader()).apply {
+            ioDispatcher = testDispatcher
+        }
         vm.refreshAll()
         advanceUntilIdle()
 

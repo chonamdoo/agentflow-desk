@@ -1017,6 +1017,12 @@ fun AgentFlowAppShell(
                             personalAssistantViewModel.onDeviceDisconnected()
                         }
                     }
+                    DisposableEffect(Unit) {
+                        personalAssistantViewModel.startForegroundPolling()
+                        onDispose {
+                            personalAssistantViewModel.stopForegroundPolling()
+                        }
+                    }
                     PersonalAssistantScreen(
                         state = personalAssistantState,
                         onRefresh = personalAssistantViewModel::refreshAll,

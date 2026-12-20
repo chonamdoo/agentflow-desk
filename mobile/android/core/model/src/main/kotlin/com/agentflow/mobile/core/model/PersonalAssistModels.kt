@@ -354,7 +354,7 @@ object PersonalAccessPolicy {
         for (field in allowedFields) {
             if (field !in allowed) continue
             val value = rawFields[field]?.trim().orEmpty()
-            if (value.isEmpty() || value.length > MAX_CONTACT_FIELD_LENGTH) continue
+            if (value.isEmpty() || value.toByteArray(Charsets.UTF_8).size > MAX_CONTACT_FIELD_LENGTH) continue
             if (value.any { it.isISOControl() }) continue
             sanitized[field] = value
         }
