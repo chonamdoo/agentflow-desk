@@ -1108,6 +1108,12 @@ pub enum WsServerMessage {
         #[serde(rename = "serverVersion")]
         server_version: String,
         seq: u64,
+        #[serde(
+            default,
+            rename = "connectionId",
+            skip_serializing_if = "Option::is_none"
+        )]
+        connection_id: Option<String>,
     },
     Events {
         events: Vec<RawEventEnvelope>,
