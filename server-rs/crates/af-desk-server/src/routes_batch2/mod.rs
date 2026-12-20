@@ -172,6 +172,7 @@ pub struct Batch2State {
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
     pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
     pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
+    pub logging_out_accounts: Arc<Mutex<std::collections::HashSet<String>>>,
     account_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
@@ -200,7 +201,30 @@ fn default_direct_api_keystore() -> Arc<dyn af_vault::keystore::MasterKeyStore> 
     Arc::new(af_vault::os_keystore::OsKeyringMasterKeyStore::new())
 }
 
+pub(crate) struct AccountLogoutInProgressGuard {
+    set: Arc<Mutex<std::collections::HashSet<String>>>,
+    account_id: String,
+}
+
+impl Drop for AccountLogoutInProgressGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.account_id);
+        }
+    }
+}
+
 impl Batch2State {
+    pub(crate) fn begin_account_logout(&self, account_id: &str) -> AccountLogoutInProgressGuard {
+        if let Ok(mut guard) = self.logging_out_accounts.lock() {
+            guard.insert(account_id.to_string());
+        }
+        AccountLogoutInProgressGuard {
+            set: Arc::clone(&self.logging_out_accounts),
+            account_id: account_id.to_string(),
+        }
+    }
+
     pub(crate) fn account_op_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut guard = self
             .account_op_locks

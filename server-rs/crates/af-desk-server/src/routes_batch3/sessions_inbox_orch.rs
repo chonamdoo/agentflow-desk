@@ -463,7 +463,9 @@ async fn dispatch_session_turn_action_locked(
     let turn_provenance = crate::policy_shadow::TurnProvenance::for_actor(env.actor);
     let provider_update_action = Arc::clone(&env.state.provider_update);
     let state_for_concurrency = Arc::clone(env.state);
-    let reserved_account_turn = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reserved_account_turn: Arc<
+        std::sync::Mutex<Option<crate::routes_batch3::ActiveAccountTurnReservation>>,
+    > = Arc::new(std::sync::Mutex::new(None));
     let reserved_account_turn_db = Arc::clone(&reserved_account_turn);
     let (val, spawn_info) = match run_db(env.db, move |db| {
         if is_control {
@@ -587,19 +589,31 @@ async fn dispatch_session_turn_action_locked(
                         crate::providers::SupportedProvider::from_id(req_provider)
                             .ok()
                             .is_none_or(|p| p.multi_account_capabilities().concurrent_multi_account);
-                    if !state_for_concurrency.try_reserve_active_account_turn(
+                    match state_for_concurrency.try_reserve_active_account_turn(
                         req_provider,
                         &sid_c,
                         aid,
                         allow_concurrent,
                     ) {
-                        return Err(DbError::Conflict {
-                            code: "account_concurrent_unsupported",
-                            message: "This provider does not support concurrent execution across different accounts"
-                                .to_string(),
-                        });
+                        Ok(reservation) => {
+                            if let Ok(mut slot) = reserved_account_turn_db.lock() {
+                                *slot = Some(reservation);
+                            }
+                        }
+                        Err(crate::routes_batch3::AccountTurnReserveError::ConcurrentUnsupported) => {
+                            return Err(DbError::Conflict {
+                                code: "account_concurrent_unsupported",
+                                message: "This provider does not support concurrent execution across different accounts"
+                                    .to_string(),
+                            });
+                        }
+                        Err(crate::routes_batch3::AccountTurnReserveError::LogoutInProgress) => {
+                            return Err(DbError::Conflict {
+                                code: "account_switch_blocked",
+                                message: "Account logout is currently in progress".to_string(),
+                            });
+                        }
                     }
-                    reserved_account_turn_db.store(true, std::sync::atomic::Ordering::SeqCst);
                 } else {
                     let lower_prov = req_provider.trim().to_ascii_lowercase();
                     let norm_prov = af_desk_db::normalize_provider_id(&lower_prov);
@@ -808,20 +822,22 @@ async fn dispatch_session_turn_action_locked(
     {
         Ok(Ok(pair)) => pair,
         Ok(Err(recall_err)) => {
-            if reserved_account_turn.load(std::sync::atomic::Ordering::SeqCst) {
-                env.state.unregister_active_account_turn(&sid);
+            if let Some(res) = reserved_account_turn.lock().ok().and_then(|mut g| g.take()) {
+                env.state.rollback_active_account_turn_reservation(res);
             }
             return Err(SessionTurnDispatchError::Recall(recall_err));
         }
         Err(db_err) => {
-            if reserved_account_turn.load(std::sync::atomic::Ordering::SeqCst) {
-                env.state.unregister_active_account_turn(&sid);
+            if let Some(res) = reserved_account_turn.lock().ok().and_then(|mut g| g.take()) {
+                env.state.rollback_active_account_turn_reservation(res);
             }
             return Err(SessionTurnDispatchError::Db(db_err));
         }
     };
-    if spawn_info.is_none() && reserved_account_turn.load(std::sync::atomic::Ordering::SeqCst) {
-        env.state.unregister_active_account_turn(&sid);
+    if spawn_info.is_none()
+        && let Some(res) = reserved_account_turn.lock().ok().and_then(|mut g| g.take())
+    {
+        env.state.rollback_active_account_turn_reservation(res);
     }
     if !is_control {
         env.state.bump_session_limit_retry_epoch(&sid);

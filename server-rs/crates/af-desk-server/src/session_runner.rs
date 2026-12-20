@@ -8297,6 +8297,9 @@ pub fn spawn_session_turn_with_provenance(
                 params.session.id
             );
         }
+        params
+            .state
+            .unregister_active_account_turn_if_idle(&params.session.id);
         params.state.clear_queued_turn_wakes(&params.session.id);
         crate::policy_shadow::clear_queued_turn_provenance_db(&params.db, &params.session.id);
         let (db, realtime) = (params.db, params.realtime);
@@ -8447,6 +8450,9 @@ pub fn spawn_session_turn_with_provenance(
             }),
             TurnOrigin::Host,
         );
+        params
+            .state
+            .unregister_active_account_turn_if_idle(&params.session.id);
         params.state.clear_queued_turn_wakes(&params.session.id);
         crate::policy_shadow::clear_queued_turn_provenance_db(&params.db, &params.session.id);
         let (db, realtime) = (params.db, params.realtime);

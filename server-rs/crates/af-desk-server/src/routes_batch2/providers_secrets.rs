@@ -859,6 +859,7 @@ pub async fn handle(
                         }
                     }
                     let check_id = id.clone();
+                    let _logout_in_progress_guard = ctx.state.begin_account_logout(&id);
                     let active_in_memory = ctx
                         .state
                         .active_account_turns
@@ -3934,8 +3935,11 @@ async fn persist_checked_probe_outcome(
     let prev_bound_org = prev.as_ref().and_then(|p| p.bound_org.clone());
     match outcome {
         crate::account_auth_runtime::AuthCommitOutcome::Committed(res) => {
+            let Some(mut snap) = local_snapshot else {
+                return res.verification_state
+                    == crate::account_auth_runtime::AccountVerificationState::Verified;
+            };
             let backoff = ctx.state.auth_checks.backoff_state(account_id);
-            let mut snap = local_snapshot.unwrap_or_else(|| auth_check_result_to_snapshot(&res));
             snap.auth_generation = Some(snap.auth_generation.unwrap_or(acc_gen).max(acc_gen));
             snap.recheck_attempt = backoff.as_ref().map(|b| b.attempt);
             snap.next_retry_at = backoff.and_then(|b| b.next_retry_at);
@@ -3961,6 +3965,9 @@ async fn persist_checked_probe_outcome(
             expected,
             observed,
         } => {
+            if local_snapshot.is_none() {
+                return false;
+            }
             let effective_gen = local_snapshot
                 .as_ref()
                 .and_then(|s| s.auth_generation)
@@ -3978,37 +3985,8 @@ async fn persist_checked_probe_outcome(
             persist_probe_entry(ctx.data_dir, account_id, &mismatch_snap);
             false
         }
-        crate::account_auth_runtime::AuthCommitOutcome::RejectedStaleGeneration { .. } => false,
-    }
-}
-
-fn auth_check_result_to_snapshot(
-    res: &crate::account_auth_runtime::AuthCheckResult,
-) -> AccountProbeSnapshot {
-    let auth_state = match res.verification_state {
-        crate::account_auth_runtime::AccountVerificationState::Verified => "ready",
-        crate::account_auth_runtime::AccountVerificationState::NeedsLogin => "needs_login",
-        crate::account_auth_runtime::AccountVerificationState::Unsupported => "unknown",
-        crate::account_auth_runtime::AccountVerificationState::Unverified => "error",
-    };
-    AccountProbeSnapshot {
-        auth_state: auth_state.to_string(),
-        account_email: res.identity_subject.clone(),
-        login_expires_at: None,
-        last_checked_at: now_iso(),
-        error_message: res.error_message.clone(),
-        quota_status: None,
-        verification_state: Some(res.verification_state.as_str().to_string()),
-        isolation_status: Some(res.isolation_status.as_str().to_string()),
-        identity_source: Some(res.identity_source.as_str().to_string()),
-        identity_subject: res.identity_subject.clone(),
-        identity_org: res.identity_org.clone(),
-        bound_subject: None,
-        bound_org: None,
-        auth_generation: Some(res.auth_generation),
-        failure_class: res.failure_class.map(|c| c.as_str().to_string()),
-        recheck_attempt: None,
-        next_retry_at: None,
+        crate::account_auth_runtime::AuthCommitOutcome::Cancelled
+        | crate::account_auth_runtime::AuthCommitOutcome::RejectedStaleGeneration { .. } => false,
     }
 }
 
@@ -4120,9 +4098,6 @@ async fn probe_account_quota(
                         .is_some_and(|p| p.effective_verification_state() == "needs_login")
                     {
                         Some("auth_failed".to_string())
-                    } else if provider.descriptor().quota_refresh == QuotaRefreshPolicy::ManualOnly
-                    {
-                        Some("manual_only".to_string())
                     } else {
                         Some("fetch_failed".to_string())
                     };
@@ -4756,6 +4731,7 @@ async fn handle_provider_account_logout(
         None
     };
 
+    let _logout_in_progress_guard = ctx.state.begin_account_logout(&id);
     let active_in_memory = ctx
         .state
         .active_account_turns

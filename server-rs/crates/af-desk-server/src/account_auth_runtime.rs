@@ -479,6 +479,7 @@ pub struct AuthCheckResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthCommitOutcome {
     Committed(AuthCheckResult),
+    Cancelled,
     RejectedStaleGeneration { expected: i64, observed: i64 },
     RejectedAccountMismatch { expected: String, observed: String },
     RejectedOrgMismatch { expected: String, observed: String },
@@ -609,6 +610,9 @@ impl AuthCheckCoordinator {
             entry.backoff_attempt = 0;
             entry.next_retry_at = None;
             entry.last_committed = None;
+            entry.pinned_subject = None;
+            entry.pinned_org = None;
+            entry.offline = false;
         }
         if let Ok(mut map) = self.in_flight.lock() {
             map.retain(|k, _| k.account_id != account_id);
@@ -745,6 +749,12 @@ impl AuthCheckCoordinator {
             };
         }
         entry.current_generation = result.auth_generation;
+        if result.failure_class == Some(AccountFailureClass::HostDisconnect) {
+            entry.offline = true;
+            entry.next_retry_at = None;
+            entry.last_committed = Some(result.clone());
+            return AuthCommitOutcome::Committed(result);
+        }
         let is_transient = result
             .failure_class
             .is_some_and(AccountFailureClass::is_transient_recheckable);
@@ -763,6 +773,7 @@ impl AuthCheckCoordinator {
             entry.backoff_attempt = 0;
             entry.next_retry_at = None;
             if result.verification_state == AccountVerificationState::Verified {
+                entry.offline = false;
                 if entry.pinned_subject.is_none() {
                     entry.pinned_subject = result.identity_subject.clone();
                 }
@@ -811,20 +822,7 @@ impl AuthCheckCoordinator {
                         .lock()
                         .ok()
                         .and_then(|g| g.clone())
-                        .unwrap_or_else(|| {
-                            AuthCommitOutcome::Committed(AuthCheckResult {
-                                account_id: key.account_id.clone(),
-                                auth_generation: key.auth_generation,
-                                verification_state: AccountVerificationState::Unverified,
-                                isolation_status: AccountIsolationStatus::Unverified,
-                                identity_source: AccountIdentitySource::None,
-                                identity_subject: None,
-                                identity_org: None,
-                                failure_class: Some(AccountFailureClass::AuthCheckDelayed),
-                                error_message: Some("Concurrent auth check cancelled".to_string()),
-                                retry_after_secs: None,
-                            })
-                        })
+                        .unwrap_or(AuthCommitOutcome::Cancelled)
                 }
             };
             let current_gen = self.current_generation(&key.account_id);
@@ -1485,11 +1483,28 @@ mod tests {
             .await
             .expect("follower must wake when leader is cancelled")
             .expect("join");
-        assert!(matches!(
-            follower_res,
-            AuthCommitOutcome::Committed(ref r)
-                if r.verification_state == AccountVerificationState::Unverified
-        ));
+        assert!(matches!(follower_res, AuthCommitOutcome::Cancelled));
+
+        let host_down = coord.commit_result(
+            "acc-cancel",
+            AuthCheckResult {
+                account_id: "acc-cancel".to_string(),
+                auth_generation: 1,
+                verification_state: AccountVerificationState::Unverified,
+                isolation_status: AccountIsolationStatus::IsolatedVerified,
+                identity_source: AccountIdentitySource::None,
+                identity_subject: None,
+                identity_org: None,
+                failure_class: Some(AccountFailureClass::HostDisconnect),
+                error_message: Some("host disconnected".to_string()),
+                retry_after_secs: None,
+            },
+            0,
+        );
+        assert!(matches!(host_down, AuthCommitOutcome::Committed(_)));
+        assert!(!coord.can_auto_recheck_now("acc-cancel"));
+        coord.invalidate_account("acc-cancel", 2);
+        assert!(coord.can_auto_recheck_now("acc-cancel"));
 
         coord.pin_expected_identity(
             "acc-org",
