@@ -2712,6 +2712,7 @@ pub(crate) enum ResolvedBotsComposerTarget<'a> {
 }
 
 pub struct BotsPane {
+    profile: Option<bot_profile::Profile>,
     pause_target: Option<String>,
     pause_focus: crate::ui_components::decision::DecisionFocus,
     pub focus_handle: FocusHandle,
@@ -2919,6 +2920,7 @@ impl BotsPane {
         Self {
             focus_handle: cx.focus_handle(),
             room_retry_focus: cx.focus_handle().tab_stop(true),
+            profile: None,
             pause_target: None,
             pause_focus: crate::ui_components::decision::DecisionFocus::new(cx, 0),
             room_discard_focus: cx.focus_handle().tab_stop(true),
@@ -7179,51 +7181,6 @@ impl BotsPane {
         cx.notify();
     }
 
-    fn open_bot_avatar_picker(&mut self, bot_id: String, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("캐릭터 이미지 선택".into()),
-        });
-        let on_update = self.callbacks.on_update_bot_avatar.clone();
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let imported = cx
-                .background_executor()
-                .spawn(async move { crate::bot_avatars::import_custom_avatar_file(&path) })
-                .await;
-            match imported {
-                Ok((seed, _img)) => {
-                    let seed_for_cb = seed.clone();
-                    let bot_id_for_cb = bot_id.clone();
-                    let _ = this.update(cx, |pane, cx| {
-                        if let Some(bot) = pane.bots.iter_mut().find(|b| b.bot_id == bot_id) {
-                            bot.avatar_seed = Some(seed);
-                            cx.notify();
-                        }
-                    });
-                    on_update(bot_id_for_cb, seed_for_cb);
-                }
-                Err(err) => {
-                    let _ = this.update(cx, |pane, cx| {
-                        pane.error_message = Some(err);
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
     fn open_bot_tone_picker(&mut self, bot_id: String, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -10176,9 +10133,12 @@ impl Render for BotsPane {
                 self.finish_pause(false, window, cx);
             }
         }
-        root
+        root.children(self.profile_view(window, palette, cx))
     }
 }
+
+#[path = "bot_profile.rs"]
+mod bot_profile;
 
 #[cfg(test)]
 fn merge_chat_snapshot(
@@ -10406,44 +10366,43 @@ impl BotsPane {
         } else {
             "이 봇 멈추기"
         };
-        let bot_id = bot.bot_id.clone();
-
         let busy = self.busy;
         let inspector_open = self.inspector_open;
         let state_tone = badge_spec.tone;
 
-        let bot_id_for_avatar = bot_id.clone();
-        let avatar_picker_trigger = div()
-            .id("bots-edit-avatar-btn")
-            .relative()
-            .flex_shrink_0()
-            .rounded_full()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_bot_avatar_picker(bot_id_for_avatar.clone(), cx);
-            }))
-            .child(render_bot_avatar(
-                bot, state_tone, 36.0, palette.s1, palette,
-            ))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(-space::legacy::PX3))
-                    .bottom(px(-space::legacy::PX3))
-                    .size(px(space::legacy::PX15))
-                    .rounded_full()
-                    .bg(rgb(palette.s2))
-                    .border_1()
-                    .border_color(rgba(palette.line2))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon_svg(
-                        IconName::Pencil,
-                        8.5,
-                        Hsla::from(rgb(palette.fg2)),
-                    )),
-            );
+        let avatar_target = bot.clone();
+        let avatar_picker_trigger =
+            div()
+                .id("bots-edit-avatar-btn")
+                .relative()
+                .flex_shrink_0()
+                .rounded_full()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.edit_profile(&avatar_target, window, cx)
+                }))
+                .child(render_bot_avatar(
+                    bot, state_tone, 36.0, palette.s1, palette,
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(-space::legacy::PX3))
+                        .bottom(px(-space::legacy::PX3))
+                        .size(px(space::legacy::PX15))
+                        .rounded_full()
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_svg(
+                            IconName::Pencil,
+                            8.5,
+                            Hsla::from(rgb(palette.fg2)),
+                        )),
+                );
 
         let identity = div()
             .flex()
