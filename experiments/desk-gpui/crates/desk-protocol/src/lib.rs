@@ -288,8 +288,11 @@ pub use provider_accounts::{
     parse_provider_failover_event,
 };
 pub use provider_cli_update::{
-    ProviderCliUpdateOutcome, ProviderCliUpdateRecord, ProviderCliUpdateState,
-    ProviderCliUpdateStatus, format_provider_cli_update_error,
+    ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
+    ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason, ProviderCliUpdateFailureClass,
+    ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
+    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateSummaryDisplayState,
+    ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger, format_provider_cli_update_error,
     format_provider_cli_update_error_body,
 };
 pub use pty::{

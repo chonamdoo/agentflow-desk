@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod a2ui_express;
+pub mod a2ui_templates;
 pub mod bots;
 pub mod capabilities;
 pub mod delegation;
@@ -34,9 +35,17 @@ pub use a2ui_express::{
     A2UiWireMessage, A2UiWorkBudgetLimits, ExtractedA2UiBlock, ExtractedDocumentBlocks,
     authorize_privileged_action, canonical_number_string, coerce_a2ui_string, compile_a2ui_express,
     evaluate_a2ui_expression, extract_a2ui_document_blocks, is_forbidden_approval_copy,
-    is_forbidden_component_name, is_forbidden_title, is_privileged_action_name,
-    is_rejected_catalog_component, is_secret_field_hint, resolve_json_pointer,
-    revalidate_surface_with_data_update, validate_stored_record, validate_wire_messages,
+    is_forbidden_component_name, is_forbidden_title, is_forbidden_trust_field_key,
+    is_privileged_action_name, is_rejected_catalog_component, is_secret_field_hint,
+    resolve_json_pointer, revalidate_surface_with_data_update, validate_stored_record,
+    validate_wire_messages,
+};
+pub use a2ui_templates::{
+    A2UI_TEMPLATE_MAX_UNVERIFIED_TEXT_CHARS, compile_choice_picker_a2ui_express,
+    compile_form_a2ui_express, compile_preview_card_a2ui_express,
+    compile_progress_group_a2ui_express, compile_room_action_proposal_a2ui_express,
+    compile_table_a2ui_express, compile_toggle_group_a2ui_express,
+    has_conflicting_non_empty_body_containers, has_forbidden_trust_field_key_in_value,
 };
 pub use bots::{BotDirectWriteScope, BotEffectiveWriteScope, BotWriteScopeReason};
 pub use capabilities::{
@@ -56,8 +65,11 @@ pub use policy::{
     normalize_provider_key, provider_decision, resolve_model, stop_decision, stop_sweep,
 };
 pub use provider_cli_update::{
-    ProviderCliUpdateOutcome, ProviderCliUpdateRecord, ProviderCliUpdateState,
-    ProviderCliUpdateStatus,
+    ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
+    ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason, ProviderCliUpdateFailureClass,
+    ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
+    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateSummaryDisplayState,
+    ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger,
 };
 pub use settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,

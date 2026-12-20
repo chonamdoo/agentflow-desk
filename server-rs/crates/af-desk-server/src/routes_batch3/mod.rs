@@ -1290,6 +1290,14 @@ pub async fn try_handle_batch3_with_headers(
     {
         return channels_connectors::handle_with_headers(method, trimmed, headers, ctx).await;
     }
+    if let Some(project) = trimmed
+        .strip_prefix("/projects/")
+        .and_then(|tail| tail.strip_suffix("/skill-evaluation"))
+        && !project.is_empty()
+        && !project.contains('/')
+    {
+        return Some(crate::skill_evaluation::handle(ctx, method, project).await);
+    }
     if trimmed.starts_with("/projects/")
         && trimmed.contains("/self-improvement")
         && let Some(resp) =

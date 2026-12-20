@@ -133,6 +133,7 @@ SERVER_TEST_TARGETS=(
   "provider_conformance"
   "agy_ro_failclosed_e2e"
   "agy_review_home_e2e"
+  "agy_multi_login_e2e"
   "bot_resume_reseed_e2e"
   "bot_compaction_source_e2e"
   "bot_write_scope_e2e"

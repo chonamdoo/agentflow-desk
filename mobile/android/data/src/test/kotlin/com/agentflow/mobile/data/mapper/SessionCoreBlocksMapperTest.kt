@@ -77,6 +77,21 @@ class SessionCoreBlocksMapperTest {
     }
 
     @Test
+    fun reopenedSessionUsesOnlyTheStoredFormAndKeepsItsText() {
+        val text = "앞<a2ui>root = Card(Column([TextField(\"안건\", \"전시\")]))</a2ui>뒤"
+        val surface = """{"version":"1.0","surfaceId":"express-0","catalogId":"agentflow.a2ui.v1","root":"root","components":[
+            {"id":"root","component":"Card","child":"col"},{"id":"col","component":"Column","children":["topic"]},
+            {"id":"topic","component":"TextField","label":"안건","value":"전시"}],"dataModel":{}}"""
+        val blocks = """[{"blockId":"i3:0","fenceIndex":0,"block":$surface,"a2ui":$surface}]"""
+        val message = DeskMappers.mapSessionDetail(dtoFor(text, blocks), "s1").messages.single()
+        assertTrue(message.genuiBlocks.single() is GenUiGateResult.Allowed)
+        assertEquals(listOf(0), message.renderedFenceIndices)
+        assertEquals("앞뒤", message.displayContent)
+        assertEquals(text, message.content)
+        assertEquals(text, DeskMappers.mapSessionDetail(dtoFor(text, "[]"), "s1").messages.single().displayContent)
+    }
+
+    @Test
     fun onlyFencesOfActuallyRenderedBlocksAreStrippedFromDisplayText() {
         val text = "앞\n~~~a2ui\n{\"x\":1}\n~~~\n중간\n```a2ui\n{\"y\":2}\n```\n뒤"
         val blocks = """[
