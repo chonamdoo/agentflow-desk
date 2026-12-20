@@ -4035,6 +4035,14 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 ensure_not_estopped_on_conn(tx)?;
+                if aid.starts_with("pa_appr_") {
+                    return Err(DbError::Forbidden {
+                        code: "personal_action_approval_required",
+                        message:
+                            "Personal action approvals must be decided via /api/personal-connections/actions"
+                                .to_string(),
+                    });
+                }
                 struct ApprovalRow {
                     bot_id: String,
                     run_id: String,

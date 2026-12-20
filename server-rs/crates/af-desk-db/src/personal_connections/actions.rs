@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -145,6 +145,7 @@ pub struct PersonalActionSummary {
     pub permission_version: i64,
     pub policy_epoch: i64,
     pub expires_at: i64,
+    pub confirm_repeat: bool,
     pub target_ref: String,
     pub preview: Option<Value>,
     pub approved_at: Option<i64>,
@@ -200,6 +201,7 @@ pub struct EditPersonalActionInput {
     pub raw_payload: Value,
     pub device_scope: Option<String>,
     pub ttl_ms: Option<i64>,
+    pub confirm_repeat: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +228,7 @@ pub struct ClaimPersonalActionInput {
     pub owner: String,
     pub actor: PersonalActionActor,
     pub boot_id: String,
+    pub lease_id: String,
     pub action_id: String,
     pub approval_id: String,
     pub canonical_payload_sha256: String,
@@ -325,6 +328,7 @@ CREATE TABLE IF NOT EXISTS personal_action_approvals (
     binding_generation INTEGER NOT NULL,
     estop_epoch INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
+    confirm_repeat INTEGER NOT NULL DEFAULT 0 CHECK(confirm_repeat IN (0, 1)),
     target_ref TEXT NOT NULL,
     reconcile_scope TEXT NOT NULL,
     payload_json TEXT,
@@ -382,6 +386,21 @@ BEGIN
         WHERE connection_id = NEW.id AND state IN ('proposed','pending_approval');
 END;
 ";
+
+pub(super) fn ensure_schema_columns(conn: &Connection) -> Result<(), DbError> {
+    let has_confirm_repeat: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('personal_action_approvals') WHERE name = 'confirm_repeat')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_confirm_repeat {
+        conn.execute(
+            "ALTER TABLE personal_action_approvals ADD COLUMN confirm_repeat INTEGER NOT NULL DEFAULT 0 CHECK(confirm_repeat IN (0, 1))",
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 fn invalid_input(code: &'static str, msg: impl Into<String>) -> DbError {
     DbError::InvalidInput {
@@ -1032,6 +1051,7 @@ struct StoredActionRow {
     binding_generation: i64,
     estop_epoch: i64,
     expires_at: i64,
+    confirm_repeat: bool,
     target_ref: String,
     reconcile_scope: String,
     payload_json: Option<String>,
@@ -1078,6 +1098,7 @@ impl StoredActionRow {
             permission_version: self.permission_version,
             policy_epoch: self.policy_epoch,
             expires_at: self.expires_at,
+            confirm_repeat: self.confirm_repeat,
             target_ref: self.target_ref.clone(),
             preview,
             approved_at: self.approved_at,
@@ -1104,10 +1125,10 @@ fn load_action_row(
         "SELECT action_id, approval_id, owner, device_scope, bot_id, conversation_id, \
                 connection_id, connector_id, service_kind, account_id, action_kind, state, \
                 canonical_payload_sha256, effect_fingerprint, effect_id, permission_version, \
-                policy_epoch, binding_generation, estop_epoch, expires_at, target_ref, \
-                reconcile_scope, payload_json, approved_at, approved_by, approved_device, \
-                lease_id, lease_boot_id, claimed_at, dispatch_attempted_at, completed_at, \
-                outcome_code, external_ref, created_at, updated_at \
+                policy_epoch, binding_generation, estop_epoch, expires_at, confirm_repeat, \
+                target_ref, reconcile_scope, payload_json, approved_at, approved_by, \
+                approved_device, lease_id, lease_boot_id, claimed_at, dispatch_attempted_at, \
+                completed_at, outcome_code, external_ref, created_at, updated_at \
          FROM personal_action_approvals \
          WHERE action_id = ?1 AND owner = ?2 AND binding = ?3",
         params![action_id, owner, binding],
@@ -1133,21 +1154,22 @@ fn load_action_row(
                 binding_generation: r.get(17)?,
                 estop_epoch: r.get(18)?,
                 expires_at: r.get(19)?,
-                target_ref: r.get(20)?,
-                reconcile_scope: r.get(21)?,
-                payload_json: r.get(22)?,
-                approved_at: r.get(23)?,
-                approved_by: r.get(24)?,
-                approved_device: r.get(25)?,
-                lease_id: r.get(26)?,
-                lease_boot_id: r.get(27)?,
-                claimed_at: r.get(28)?,
-                dispatch_attempted_at: r.get(29)?,
-                completed_at: r.get(30)?,
-                outcome_code: r.get(31)?,
-                external_ref: r.get(32)?,
-                created_at: r.get(33)?,
-                updated_at: r.get(34)?,
+                confirm_repeat: r.get::<_, i64>(20)? != 0,
+                target_ref: r.get(21)?,
+                reconcile_scope: r.get(22)?,
+                payload_json: r.get(23)?,
+                approved_at: r.get(24)?,
+                approved_by: r.get(25)?,
+                approved_device: r.get(26)?,
+                lease_id: r.get(27)?,
+                lease_boot_id: r.get(28)?,
+                claimed_at: r.get(29)?,
+                dispatch_attempted_at: r.get(30)?,
+                completed_at: r.get(31)?,
+                outcome_code: r.get(32)?,
+                external_ref: r.get(33)?,
+                created_at: r.get(34)?,
+                updated_at: r.get(35)?,
             })
         },
     )
@@ -1162,13 +1184,13 @@ pub(crate) fn recover_personal_actions_on_boot_on_tx(
     tx: &Connection,
     boot: &str,
 ) -> Result<usize, DbError> {
-    recover_stale_claimed_actions_on_tx(tx, boot, &HashSet::new())
+    recover_stale_claimed_actions_on_tx(tx, boot, |_| false)
 }
 
 pub(crate) fn recover_stale_claimed_actions_on_tx(
     tx: &Connection,
     boot: &str,
-    active_leases: &HashSet<String>,
+    is_lease_active: impl Fn(&str) -> bool,
 ) -> Result<usize, DbError> {
     struct StaleClaimRow {
         action_id: String,
@@ -1206,12 +1228,7 @@ pub(crate) fn recover_stale_claimed_actions_on_tx(
     let mut recovered = 0usize;
     for row in claimed_rows {
         let same_boot = row.lease_boot_id.as_deref() == Some(boot);
-        if same_boot
-            && row
-                .lease_id
-                .as_deref()
-                .is_some_and(|lid| active_leases.contains(lid))
-        {
+        if same_boot && row.lease_id.as_deref().is_some_and(&is_lease_active) {
             continue;
         }
         recovered += 1;
@@ -1736,10 +1753,10 @@ impl DeskDb {
                  (action_id, approval_id, owner, binding, device_scope, bot_id, conversation_id, \
                   connection_id, connector_id, service_kind, account_id, action_kind, state, \
                   canonical_payload_sha256, effect_fingerprint, effect_id, permission_version, \
-                  policy_epoch, binding_generation, estop_epoch, expires_at, target_ref, \
-                  reconcile_scope, payload_json, created_at, updated_at) \
+                  policy_epoch, binding_generation, estop_epoch, expires_at, confirm_repeat, \
+                  target_ref, reconcile_scope, payload_json, created_at, updated_at) \
                  VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'proposed', \
-                         ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23)",
+                         ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?24)",
                 params![
                     action_id,
                     input.owner,
@@ -1760,6 +1777,7 @@ impl DeskDb {
                     live.binding_generation,
                     live.estop_epoch,
                     expires_at,
+                    i64::from(input.confirm_repeat),
                     normalized.target_ref,
                     normalized.reconcile_scope,
                     normalized.canonical_json,
@@ -1823,6 +1841,7 @@ impl DeskDb {
                 action_kind,
                 &normalized.canonical_value,
             )?;
+            let next_confirm_repeat = input.confirm_repeat.unwrap_or(rec.confirm_repeat);
             check_effect_dedup_on_tx(
                 tx,
                 &input.owner,
@@ -1830,7 +1849,7 @@ impl DeskDb {
                 &live.account_id,
                 &effect_fingerprint,
                 Some(&rec.action_id),
-                false,
+                next_confirm_repeat,
             )?;
             let ttl = input
                 .ttl_ms
@@ -1864,9 +1883,9 @@ impl DeskDb {
                  SET state = 'proposed', approval_id = NULL, device_scope = ?2, \
                      canonical_payload_sha256 = ?3, effect_fingerprint = ?4, effect_id = ?5, \
                      permission_version = ?6, policy_epoch = ?7, binding_generation = ?8, \
-                     estop_epoch = ?9, expires_at = ?10, target_ref = ?11, reconcile_scope = ?12, \
-                     payload_json = ?13, approved_at = NULL, approved_by = NULL, \
-                     approved_device = NULL, updated_at = ?14 \
+                     estop_epoch = ?9, expires_at = ?10, confirm_repeat = ?11, target_ref = ?12, \
+                     reconcile_scope = ?13, payload_json = ?14, approved_at = NULL, \
+                     approved_by = NULL, approved_device = NULL, updated_at = ?15 \
                  WHERE action_id = ?1 AND state IN ('proposed', 'pending_approval')",
                 params![
                     rec.action_id,
@@ -1879,6 +1898,7 @@ impl DeskDb {
                     live.binding_generation,
                     live.estop_epoch,
                     expires_at,
+                    i64::from(next_confirm_repeat),
                     normalized.target_ref,
                     normalized.reconcile_scope,
                     normalized.canonical_json,
@@ -1981,7 +2001,7 @@ impl DeskDb {
                 &live.account_id,
                 &rec.effect_fingerprint,
                 Some(&rec.action_id),
-                true,
+                rec.confirm_repeat,
             )?;
             let approval_id = format!("pa_appr_{}", new_uuid());
             tx.execute(
@@ -2150,6 +2170,15 @@ impl DeskDb {
                     message: "Permission or estop epoch changed since approval request".into(),
                 });
             }
+            check_effect_dedup_on_tx(
+                tx,
+                &input.owner,
+                &live.service_kind,
+                &live.account_id,
+                &rec.effect_fingerprint,
+                Some(&rec.action_id),
+                rec.confirm_repeat,
+            )?;
             let updated_bot = tx.execute(
                 "UPDATE bot_approvals \
                  SET status = 'approved', approved_at = ?2, approved_by = ?3 \
@@ -2268,12 +2297,12 @@ impl DeskDb {
     pub fn claim_personal_action_lease(
         &self,
         input: ClaimPersonalActionInput,
-        active_leases: &HashSet<String>,
+        is_lease_active: impl Fn(&str) -> bool,
     ) -> Result<ClaimedPersonalAction, DbError> {
         let now = now_millis();
         self.with_write_tx(|tx| {
             current(tx, &input.boot_id)?;
-            recover_stale_claimed_actions_on_tx(tx, &input.boot_id, active_leases)?;
+            recover_stale_claimed_actions_on_tx(tx, &input.boot_id, &is_lease_active)?;
             let rec = load_action_row(tx, &input.owner, &input.action_id)?;
             if !device_scope_allows(&rec.device_scope, &input.actor) {
                 return Err(DbError::Forbidden {
@@ -2465,9 +2494,13 @@ impl DeskDb {
                 &rec.account_id,
                 &rec.effect_fingerprint,
                 Some(&rec.action_id),
-                true,
+                rec.confirm_repeat,
             )?;
-            let lease_id = format!("pa_lease_{}", new_uuid());
+            let lease_id = if input.lease_id.trim().is_empty() {
+                format!("pa_lease_{}", new_uuid())
+            } else {
+                input.lease_id.clone()
+            };
             consume_single_use_approval_on_tx(
                 tx,
                 &rec,
@@ -2726,11 +2759,11 @@ impl DeskDb {
         actor: &PersonalActionActor,
         boot_id: &str,
         action_id: &str,
-        active_leases: &HashSet<String>,
+        is_lease_active: impl Fn(&str) -> bool,
     ) -> Result<ReconcileTarget, DbError> {
         self.with_write_tx(|tx| {
             current(tx, boot_id)?;
-            recover_stale_claimed_actions_on_tx(tx, boot_id, active_leases)?;
+            recover_stale_claimed_actions_on_tx(tx, boot_id, &is_lease_active)?;
             if is_estop_on_conn(tx)? {
                 return Ok(Err(DbError::Conflict {
                     code: "estop_active",
@@ -2872,11 +2905,11 @@ impl DeskDb {
         owner: &str,
         boot_id: &str,
         action_id: &str,
-        active_leases: &HashSet<String>,
+        is_lease_active: impl Fn(&str) -> bool,
     ) -> Result<PersonalActionSummary, DbError> {
         self.with_write_tx(|tx| {
             current(tx, boot_id)?;
-            recover_stale_claimed_actions_on_tx(tx, boot_id, active_leases)?;
+            recover_stale_claimed_actions_on_tx(tx, boot_id, &is_lease_active)?;
             let rec = load_action_row(tx, owner, action_id)?;
             Ok(rec.to_summary(true))
         })
@@ -2886,11 +2919,11 @@ impl DeskDb {
         &self,
         owner: &str,
         boot_id: &str,
-        active_leases: &HashSet<String>,
+        is_lease_active: impl Fn(&str) -> bool,
     ) -> Result<Vec<PersonalActionSummary>, DbError> {
         self.with_write_tx(|tx| {
             current(tx, boot_id)?;
-            recover_stale_claimed_actions_on_tx(tx, boot_id, active_leases)?;
+            recover_stale_claimed_actions_on_tx(tx, boot_id, &is_lease_active)?;
             let binding = owner_binding(tx, owner)?;
             let mut stmt = tx.prepare(
                 "SELECT action_id FROM personal_action_approvals \

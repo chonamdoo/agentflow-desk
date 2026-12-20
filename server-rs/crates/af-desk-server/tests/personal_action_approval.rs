@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -235,6 +235,7 @@ struct MutableSyntheticProvider {
     lookup_count: Arc<AtomicUsize>,
     records: Arc<Mutex<SyntheticProviderRecords>>,
     stall_signal: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    stall_release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -249,12 +250,14 @@ impl MutableSyntheticProvider {
         let lookup_count = Arc::new(AtomicUsize::new(0));
         let records = Arc::new(Mutex::new(SyntheticProviderRecords::default()));
         let stall_signal: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
+        let stall_release: Arc<Mutex<Option<oneshot::Receiver<()>>>> = Arc::new(Mutex::new(None));
 
         let m_bg = Arc::clone(&mode);
         let w_bg = Arc::clone(&write_count);
         let l_bg = Arc::clone(&lookup_count);
         let r_bg = Arc::clone(&records);
         let s_bg = Arc::clone(&stall_signal);
+        let sr_bg = Arc::clone(&stall_release);
         let (tx, mut rx) = oneshot::channel::<()>();
 
         tokio::spawn(async move {
@@ -268,6 +271,7 @@ impl MutableSyntheticProvider {
                         let l = Arc::clone(&l_bg);
                         let r = Arc::clone(&r_bg);
                         let s = Arc::clone(&s_bg);
+                        let sr = Arc::clone(&sr_bg);
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
@@ -276,6 +280,7 @@ impl MutableSyntheticProvider {
                                 let l = Arc::clone(&l);
                                 let r = Arc::clone(&r);
                                 let s = Arc::clone(&s);
+                                let sr = Arc::clone(&sr);
                                 async move {
                                     let method = req.method().clone();
                                     let path = req.uri().path().to_string();
@@ -491,11 +496,24 @@ impl MutableSyntheticProvider {
                                             if let Some(sig) = s.lock().expect("lock sig").take() {
                                                 let _ = sig.send(());
                                             }
-                                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                                            let rel_rx = sr.lock().expect("lock rel").take();
+                                            if let Some(rel) = rel_rx {
+                                                let _ = tokio::time::timeout(
+                                                    std::time::Duration::from_secs(30),
+                                                    rel,
+                                                )
+                                                .await;
+                                            } else {
+                                                tokio::time::sleep(
+                                                    std::time::Duration::from_secs(30),
+                                                )
+                                                .await;
+                                            }
+                                            let body = json!({ "id": ext_id });
                                             Ok(Response::builder()
                                                 .status(StatusCode::OK)
                                                 .header("content-type", "application/json")
-                                                .body(Full::new(Bytes::from(r#"{"id":"late"}"#)))
+                                                .body(Full::new(Bytes::from(body.to_string())))
                                                 .expect("late resp"))
                                         }
                                         ProviderWriteMode::Normal => {
@@ -532,6 +550,7 @@ impl MutableSyntheticProvider {
             lookup_count,
             records,
             stall_signal,
+            stall_release,
             shutdown_tx: Some(tx),
         }
     }
@@ -552,6 +571,12 @@ impl MutableSyntheticProvider {
         let (tx, rx) = oneshot::channel();
         *self.stall_signal.lock().expect("lock sig") = Some(tx);
         rx
+    }
+
+    fn arm_stall_release(&self) -> oneshot::Sender<()> {
+        let (tx, rx) = oneshot::channel();
+        *self.stall_release.lock().expect("lock rel") = Some(rx);
+        tx
     }
 
     fn write_count(&self) -> usize {
@@ -1379,6 +1404,7 @@ async fn zero_execution_gates_readonly_expired_tampered_edited_revoked_rejected_
                 owner: scope.owner.clone(),
                 actor: local_actor.clone(),
                 boot_id: current_boot.clone(),
+                lease_id: "pa_lease_test_reval".to_string(),
                 action_id: aid_reval.clone(),
                 approval_id: action_reval["approvalId"].as_str().unwrap().to_string(),
                 canonical_payload_sha256: action_reval["canonicalPayloadSha256"]
@@ -1388,7 +1414,7 @@ async fn zero_execution_gates_readonly_expired_tampered_edited_revoked_rejected_
                 permission_version: action_reval["permissionVersion"].as_i64().unwrap(),
                 effect_id: action_reval["effectId"].as_str().unwrap().to_string(),
             },
-            &HashSet::new(),
+            |_| false,
         )
         .expect("claim lease before mid-flight revoke");
     let (st, _) = grant_action(
@@ -1462,32 +1488,80 @@ async fn zero_execution_gates_readonly_expired_tampered_edited_revoked_rejected_
     let aid_estop = action_estop["actionId"].as_str().unwrap();
     let proof_estop = bound_body(&action_estop);
 
+    let estop_appr_id = action_estop["approvalId"].as_str().unwrap();
+    let legacy_only_err = db
+        .approve_bot_approval_only(&scope.bot_id, estop_appr_id, "desktop_owner:local-human")
+        .expect_err("legacy approve_bot_approval_only must reject pa_appr_*");
+    assert!(
+        format!("{legacy_only_err:?}").contains("personal_action_approval_required"),
+        "unexpected legacy_only_err: {legacy_only_err:?}"
+    );
+
     let (st_tkt, issued_tkt) = owner_req(
         h.port(),
         "POST",
         "/api/bots/tickets/issue",
         Some(json!({
-            "approvalId": action_estop["approvalId"],
+            "approvalId": estop_appr_id,
             "action": "approve",
             "payloadSha256": action_estop["canonicalPayloadSha256"],
             "policyEpoch": action_estop["policyEpoch"]
         })),
     )
     .await;
-    if st_tkt == StatusCode::CREATED {
-        let (st_disp, disp_err) = owner_req(
-            h.port(),
-            "POST",
-            "/api/bots/tickets/dispatch",
-            Some(json!({ "kind": "ticket", "ticket": issued_tkt["ticket"] })),
-        )
-        .await;
-        assert_eq!(st_disp, StatusCode::FORBIDDEN, "{disp_err}");
-        assert_eq!(
-            disp_err["error"]["code"],
-            "personal_action_approval_required"
-        );
-    }
+    assert_eq!(st_tkt, StatusCode::CREATED, "{issued_tkt}");
+    let (st_disp, disp_err) = owner_req(
+        h.port(),
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticket": issued_tkt["ticket"] })),
+    )
+    .await;
+    assert_eq!(st_disp, StatusCode::FORBIDDEN, "{disp_err}");
+    assert_eq!(
+        disp_err["error"]["code"],
+        "personal_action_approval_required"
+    );
+
+    let action_legacy_deny = propose_and_request_approval(
+        h.port(),
+        &scope.gmail_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "mail.send",
+        "owner_devices",
+        json!({
+            "to": ["deny-test@example.test"],
+            "subject": "Legacy deny audit test",
+            "body": "Must record operator_denied audit"
+        }),
+    )
+    .await;
+    let aid_legacy_deny = action_legacy_deny["actionId"].as_str().unwrap();
+    let appr_legacy_deny = action_legacy_deny["approvalId"].as_str().unwrap();
+    let (st_deny, deny_resp) = owner_req(
+        h.port(),
+        "POST",
+        &format!(
+            "/api/bots/{}/approvals/{appr_legacy_deny}/deny",
+            scope.bot_id
+        ),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_deny, StatusCode::OK, "{deny_resp}");
+    let legacy_deny_audit_count: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM personal_action_audit \
+                 WHERE action_id = ?1 AND event_kind = 'rejected' AND outcome_code = 'operator_denied'",
+                [aid_legacy_deny],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("check legacy deny audit");
+    assert_eq!(legacy_deny_audit_count, 1);
 
     let (st, _) = owner_req(
         h.port(),
@@ -1533,6 +1607,42 @@ async fn zero_execution_gates_readonly_expired_tampered_edited_revoked_rejected_
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{post_estop_exec}");
+
+    let action_conn_rev = propose_and_request_approval(
+        h.port(),
+        &scope.gmail_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "mail.send",
+        "owner_devices",
+        json!({
+            "to": ["conn-rev@example.test"],
+            "subject": "Connection revoke audit test",
+            "body": "Must record connection_revoked audit"
+        }),
+    )
+    .await;
+    let aid_conn_rev = action_conn_rev["actionId"].as_str().unwrap();
+    let (st_crev, crev_resp) = owner_req(
+        h.port(),
+        "DELETE",
+        &format!("/api/personal-connections/revoke/{}", scope.gmail_conn_id),
+        None,
+    )
+    .await;
+    assert_eq!(st_crev, StatusCode::OK, "{crev_resp}");
+    let conn_rev_audit_count: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM personal_action_audit \
+                 WHERE action_id = ?1 AND event_kind = 'revoked' AND outcome_code = 'connection_revoked'",
+                [aid_conn_rev],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("check connection_revoked audit");
+    assert_eq!(conn_rev_audit_count, 1);
 
     assert_eq!(
         provider.write_count(),
@@ -2021,6 +2131,7 @@ async fn in_boot_abandoned_claim_recovers_to_outcome_uncertain_without_restart()
                 owner: scope.owner.clone(),
                 actor: local_actor.clone(),
                 boot_id: boot.clone(),
+                lease_id: "pa_lease_test_abandoned".to_string(),
                 action_id: aid.clone(),
                 approval_id: action["approvalId"].as_str().unwrap().to_string(),
                 canonical_payload_sha256: action["canonicalPayloadSha256"]
@@ -2030,7 +2141,7 @@ async fn in_boot_abandoned_claim_recovers_to_outcome_uncertain_without_restart()
                 permission_version: action["permissionVersion"].as_i64().unwrap(),
                 effect_id: action["effectId"].as_str().unwrap().to_string(),
             },
-            &HashSet::new(),
+            |_| false,
         )
         .expect("claim in-boot lease");
     db.revalidate_and_mark_dispatch_attempted(
@@ -2400,5 +2511,264 @@ async fn audit_record_captures_actor_timestamp_target_ref_outcome_with_zero_raw_
     }
 
     let _unused_path_check: &Path = &h.data_dir;
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_in_flight_lease_is_never_recovered_by_concurrent_get_or_list() {
+    let h = TestHarness::start("live-lease").await;
+    let provider = MutableSyntheticProvider::start(ProviderWriteMode::StallAfterWrite).await;
+    let scope = seed_personal_scope(&h, provider.addr).await;
+
+    let (st, _) = grant_action(
+        h.port(),
+        &scope.gcal_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "calendar.create",
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let action = propose_and_request_approval(
+        h.port(),
+        &scope.gcal_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "calendar.create",
+        "local_only",
+        json!({
+            "calendarId": "primary",
+            "title": "Live In-Flight Lease Guard",
+            "start": "2026-12-25T10:00:00+09:00",
+            "end": "2026-12-25T11:00:00+09:00",
+            "timeZone": "Asia/Seoul",
+            "sendInvites": false
+        }),
+    )
+    .await;
+    let aid = action["actionId"].as_str().unwrap().to_string();
+    let proof = bound_body(&action);
+    let (st, _) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid}/approve"),
+        Some(proof.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let written_rx = provider.arm_stall_signal();
+    let release_tx = provider.arm_stall_release();
+    let port = h.port();
+    let exec_path = format!("/api/personal-connections/actions/{aid}/execute");
+    let bg_exec =
+        tokio::spawn(
+            async move { send_http(port, "POST", &exec_path, Some(TOKEN), Some(proof)).await },
+        );
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), written_rx)
+        .await
+        .expect("provider received live dispatch")
+        .expect("stall signal alive");
+    assert_eq!(provider.write_count(), 1);
+
+    let (st_list, list_resp) =
+        owner_req(h.port(), "GET", "/api/personal-connections/actions", None).await;
+    assert_eq!(st_list, StatusCode::OK, "{list_resp}");
+    let listed = list_resp["actions"]
+        .as_array()
+        .expect("actions array")
+        .iter()
+        .find(|a| a["actionId"] == aid)
+        .expect("action in list");
+    assert_eq!(listed["state"], "claimed");
+
+    let (st_get, get_resp) = owner_req(
+        h.port(),
+        "GET",
+        &format!("/api/personal-connections/actions/{aid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK, "{get_resp}");
+    assert_eq!(get_resp["action"]["state"], "claimed");
+
+    let _ = release_tx.send(());
+    let (st_exec, exec_resp) = bg_exec.await.expect("join execute task");
+    assert_eq!(st_exec, StatusCode::OK, "{exec_resp}");
+    assert_eq!(exec_resp["state"], "succeeded");
+    assert_eq!(exec_resp["externalRef"], "evt-crash-1");
+    assert_eq!(provider.write_count(), 1);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn duplicate_preproposed_actions_and_confirm_repeat_edit_enforce_dedup() {
+    let h = TestHarness::start("dedup-preproposed").await;
+    let provider = MutableSyntheticProvider::start(ProviderWriteMode::Normal).await;
+    let scope = seed_personal_scope(&h, provider.addr).await;
+
+    let (st, _) = grant_action(
+        h.port(),
+        &scope.gmail_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "mail.send",
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let payload = json!({
+        "to": ["dedup@example.test"],
+        "subject": "Pre-proposed duplicate guard",
+        "body": "Only one send without confirmRepeat"
+    });
+
+    let action_a = propose_and_request_approval(
+        h.port(),
+        &scope.gmail_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "mail.send",
+        "local_only",
+        payload.clone(),
+    )
+    .await;
+    let action_b = propose_and_request_approval(
+        h.port(),
+        &scope.gmail_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "mail.send",
+        "local_only",
+        payload.clone(),
+    )
+    .await;
+    let (st_c, prop_c) = owner_req(
+        h.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": scope.gmail_conn_id,
+            "botId": scope.bot_id,
+            "conversationId": scope.conversation_id,
+            "actionKind": "mail.send",
+            "deviceScope": "local_only",
+            "payload": payload.clone()
+        })),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::CREATED, "{prop_c}");
+    let cid = prop_c["action"]["actionId"].as_str().unwrap().to_string();
+
+    let aid_a = action_a["actionId"].as_str().unwrap();
+    let proof_a = bound_body(&action_a);
+    let aid_b = action_b["actionId"].as_str().unwrap();
+    let proof_b = bound_body(&action_b);
+
+    let (st, _) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid_a}/approve"),
+        Some(proof_a.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid_b}/approve"),
+        Some(proof_b.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st_ea, resp_ea) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid_a}/execute"),
+        Some(proof_a),
+    )
+    .await;
+    assert_eq!(st_ea, StatusCode::OK, "{resp_ea}");
+    assert_eq!(resp_ea["state"], "succeeded");
+    assert_eq!(provider.write_count(), 1);
+
+    let (st_eb, resp_eb) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid_b}/execute"),
+        Some(proof_b),
+    )
+    .await;
+    assert_eq!(st_eb, StatusCode::CONFLICT, "{resp_eb}");
+    assert_eq!(resp_eb["error"]["code"], "effect_already_succeeded");
+    assert_eq!(provider.write_count(), 1);
+
+    let (st_req_c, req_c_err) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{cid}/request-approval"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_req_c, StatusCode::CONFLICT, "{req_c_err}");
+    assert_eq!(req_c_err["error"]["code"], "effect_already_succeeded");
+
+    let (st_edit_c, edit_c_resp) = owner_req(
+        h.port(),
+        "PUT",
+        &format!("/api/personal-connections/actions/{cid}"),
+        Some(json!({
+            "payload": payload.clone(),
+            "confirmRepeat": true
+        })),
+    )
+    .await;
+    assert_eq!(st_edit_c, StatusCode::OK, "{edit_c_resp}");
+    assert_eq!(edit_c_resp["action"]["confirmRepeat"], true);
+
+    let (st_edit_keep, edit_keep_resp) = owner_req(
+        h.port(),
+        "PUT",
+        &format!("/api/personal-connections/actions/{cid}"),
+        Some(json!({ "payload": payload })),
+    )
+    .await;
+    assert_eq!(st_edit_keep, StatusCode::OK, "{edit_keep_resp}");
+    assert_eq!(edit_keep_resp["action"]["confirmRepeat"], true);
+
+    let (st_rc2, rc2) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{cid}/request-approval"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_rc2, StatusCode::OK, "{rc2}");
+    let proof_c = bound_body(&rc2["action"]);
+    let (st, _) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{cid}/approve"),
+        Some(proof_c.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st_ec, resp_ec) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{cid}/execute"),
+        Some(proof_c),
+    )
+    .await;
+    assert_eq!(st_ec, StatusCode::OK, "{resp_ec}");
+    assert_eq!(resp_ec["state"], "succeeded");
+    assert_eq!(provider.write_count(), 2);
+
     h.shutdown().await;
 }

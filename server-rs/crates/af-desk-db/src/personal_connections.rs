@@ -131,6 +131,7 @@ fn install_schema(conn: &Connection) -> Result<(), DbError> {
     )?;
     device::install_schema(conn)?;
     conn.execute_batch(actions::SCHEMA_SQL)?;
+    actions::ensure_schema_columns(conn)?;
     Ok(())
 }
 

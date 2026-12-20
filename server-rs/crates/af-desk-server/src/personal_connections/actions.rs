@@ -109,6 +109,8 @@ struct EditBody {
     device_scope: Option<String>,
     #[serde(default)]
     ttl_ms: Option<i64>,
+    #[serde(default)]
+    confirm_repeat: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -217,12 +219,13 @@ impl Drop for ActiveLeaseGuard {
     }
 }
 
-fn snapshot_active_leases(ctx: &Batch3Context<'_>) -> HashSet<String> {
-    ctx.state
-        .personal_action_leases
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+fn active_lease_checker(leases: Arc<Mutex<HashSet<String>>>) -> impl Fn(&str) -> bool {
+    move |lease_id: &str| {
+        leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(lease_id)
+    }
 }
 
 fn install_owner(db: &DeskDb) -> Result<String, DbError> {
@@ -387,11 +390,11 @@ async fn handle_list(ctx: &Batch3Context<'_>, actor: PersonalActionActor) -> Res
         Ok(b) => b,
         Err(r) => return *r,
     };
-    let active_leases = snapshot_active_leases(ctx);
+    let leases = Arc::clone(&ctx.state.personal_action_leases);
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
         let actions = db
-            .list_personal_actions(&owner, &boot, &active_leases)?
+            .list_personal_actions(&owner, &boot, active_lease_checker(leases))?
             .into_iter()
             .filter(|a| device_scope_allows(&a.device_scope, &actor))
             .collect::<Vec<_>>();
@@ -425,10 +428,11 @@ async fn handle_get(
         Ok(b) => b,
         Err(r) => return *r,
     };
-    let active_leases = snapshot_active_leases(ctx);
+    let leases = Arc::clone(&ctx.state.personal_action_leases);
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
-        let action = db.get_personal_action(&owner, &boot, &action_id, &active_leases)?;
+        let action =
+            db.get_personal_action(&owner, &boot, &action_id, active_lease_checker(leases))?;
         if !device_scope_allows(&action.device_scope, &actor) {
             return Err(DbError::Forbidden {
                 code: "device_scope_denied",
@@ -465,10 +469,11 @@ async fn handle_audit(
         Ok(b) => b,
         Err(r) => return *r,
     };
-    let active_leases = snapshot_active_leases(ctx);
+    let leases = Arc::clone(&ctx.state.personal_action_leases);
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
-        let action = db.get_personal_action(&owner, &boot, &action_id, &active_leases)?;
+        let action =
+            db.get_personal_action(&owner, &boot, &action_id, active_lease_checker(leases))?;
         if !device_scope_allows(&action.device_scope, &actor) {
             return Err(DbError::Forbidden {
                 code: "device_scope_denied",
@@ -594,10 +599,11 @@ async fn handle_edit(
         Err(r) => return *r,
     };
     let aid_check = action_id.clone();
-    let active_leases = snapshot_active_leases(ctx);
+    let leases = Arc::clone(&ctx.state.personal_action_leases);
     let current_kind = match run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
-        let cur = db.get_personal_action(&owner, &boot, &aid_check, &active_leases)?;
+        let cur =
+            db.get_personal_action(&owner, &boot, &aid_check, active_lease_checker(leases))?;
         Ok(PersonalActionKind::parse(&cur.action_kind))
     })
     .await
@@ -628,6 +634,7 @@ async fn handle_edit(
             raw_payload: body.payload,
             device_scope: body.device_scope,
             ttl_ms: body.ttl_ms,
+            confirm_repeat: body.confirm_repeat,
         })
     })
     .await;
@@ -1176,10 +1183,16 @@ async fn handle_execute(
     let exec_lock = ctx.state.card_commit_lock("personal_action", &action_id);
     let _exec_guard = exec_lock.lock().await;
 
+    let lease_id = format!("pa_lease_{}", uuid::Uuid::new_v4());
+    let _lease_guard = ActiveLeaseGuard::acquire(
+        Arc::clone(&ctx.state.personal_action_leases),
+        lease_id.clone(),
+    );
+
     let actor_claim = actor.clone();
     let boot_claim = boot.clone();
     let aid_claim = action_id.clone();
-    let active_leases = snapshot_active_leases(ctx);
+    let leases = Arc::clone(&ctx.state.personal_action_leases);
     let (owner, claimed) = match run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
         let claimed = db.claim_personal_action_lease(
@@ -1187,13 +1200,14 @@ async fn handle_execute(
                 owner: owner.clone(),
                 actor: actor_claim,
                 boot_id: boot_claim,
+                lease_id,
                 action_id: aid_claim,
                 approval_id: body.approval_id,
                 canonical_payload_sha256: body.canonical_payload_sha256,
                 permission_version: body.permission_version,
                 effect_id: body.effect_id,
             },
-            &active_leases,
+            active_lease_checker(leases),
         )?;
         Ok((owner, claimed))
     })
@@ -1202,10 +1216,6 @@ async fn handle_execute(
         Ok(pair) => pair,
         Err(err) => return action_db_error_response(err, ctx),
     };
-    let _lease_guard = ActiveLeaseGuard::acquire(
-        Arc::clone(&ctx.state.personal_action_leases),
-        claimed.lease_id.clone(),
-    );
 
     let auth = match resolve_provider_auth(
         ctx,
@@ -1271,32 +1281,59 @@ async fn handle_execute(
         }
     };
 
-    if let Err(resp) = rt::require_connector_gate_open(ctx).await {
-        let code = if ctx.host_state.current_mode().as_str() != "normal" {
-            "host_boot_hold"
-        } else {
-            "estop_active"
-        };
-        let o = owner.clone();
-        let a = actor.clone();
-        let aid = claimed.action_id.clone();
-        let lid = claimed.lease_id.clone();
-        if let Err(err) = run_db(ctx.db, move |db| {
-            db.finalize_personal_action_outcome(FinalizePersonalActionInput {
-                owner: &o,
-                actor: &a,
-                action_id: &aid,
-                lease_id: &lid,
-                outcome: PersonalActionOutcome::FailedConfirmed,
-                outcome_code: code,
-                external_ref: None,
+    match rt::build_connector_gate_state(ctx).await {
+        Ok(gate) if gate.get("blocked").and_then(Value::as_bool) == Some(true) => {
+            let (code, msg) = match gate.get("code").and_then(Value::as_str) {
+                Some("host_boot_hold") => (
+                    "host_boot_hold",
+                    "Host is in boot hold; connector mutations and deliveries are blocked",
+                ),
+                _ => (
+                    "estop_active",
+                    "Global E-Stop is active; connector mutations and deliveries are blocked",
+                ),
+            };
+            let o = owner.clone();
+            let a = actor.clone();
+            let aid = claimed.action_id.clone();
+            let lid = claimed.lease_id.clone();
+            if let Err(err) = run_db(ctx.db, move |db| {
+                db.finalize_personal_action_outcome(FinalizePersonalActionInput {
+                    owner: &o,
+                    actor: &a,
+                    action_id: &aid,
+                    lease_id: &lid,
+                    outcome: PersonalActionOutcome::FailedConfirmed,
+                    outcome_code: code,
+                    external_ref: None,
+                })
             })
-        })
-        .await
-        {
-            return action_db_error_response(err, ctx);
+            .await
+            {
+                return action_db_error_response(err, ctx);
+            }
+            return ctx.err(StatusCode::CONFLICT, code, msg);
         }
-        return resp;
+        Err(resp) => {
+            let o = owner.clone();
+            let a = actor.clone();
+            let aid = claimed.action_id.clone();
+            let lid = claimed.lease_id.clone();
+            let _ = run_db(ctx.db, move |db| {
+                db.finalize_personal_action_outcome(FinalizePersonalActionInput {
+                    owner: &o,
+                    actor: &a,
+                    action_id: &aid,
+                    lease_id: &lid,
+                    outcome: PersonalActionOutcome::FailedConfirmed,
+                    outcome_code: "db_error",
+                    external_ref: None,
+                })
+            })
+            .await;
+            return resp;
+        }
+        Ok(_) => {}
     }
 
     let o_reval = owner.clone();
@@ -1466,7 +1503,7 @@ async fn handle_reconcile(
 
     let a_load = actor.clone();
     let aid_load = action_id.clone();
-    let active_leases = snapshot_active_leases(ctx);
+    let leases = Arc::clone(&ctx.state.personal_action_leases);
     let (owner, target) = match run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
         let target = db.load_personal_action_for_reconcile(
@@ -1474,7 +1511,7 @@ async fn handle_reconcile(
             &a_load,
             &boot,
             &aid_load,
-            &active_leases,
+            active_lease_checker(leases),
         )?;
         Ok((owner, target))
     })
