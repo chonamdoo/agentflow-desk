@@ -1,5 +1,5 @@
 import { MessageSquare, Plus, RefreshCw } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ActionTicketsPanel } from "@/components/channels/action-tickets-panel";
 import { getCatalogCopy } from "@/components/channels/catalog-i18n";
 import {
@@ -62,6 +62,7 @@ export interface ChannelsPageProps {
 export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = {}) {
   const { lang, t } = useI18n();
   const catalogCopy = getCatalogCopy(lang);
+  const manageTab = useRef<HTMLButtonElement>(null);
   const [activeTab, setActiveTab] = useState<ChannelsTab>(initialTab);
   const [previewEmail, setPreviewEmail] = useState(false);
   const [connectors, setConnectors] = useState<MessengerAdapterStatus[]>([]);
@@ -192,6 +193,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
             <button
               key={tab.id}
               type="button"
+              ref={tab.id === "connectors" ? manageTab : undefined}
               data-testid={`channels-tab-${tab.id}`}
               aria-current={active ? "page" : undefined}
               onClick={() => {
@@ -315,7 +317,16 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
           />
         ) : null}
 
-        {activeTab === "catalog" ? <ConnectorCatalog previewEmail={previewEmail} /> : null}
+        {activeTab === "catalog" ? (
+          <ConnectorCatalog
+            previewEmail={previewEmail}
+            onManageChannels={() => {
+              setPreviewEmail(false);
+              setActiveTab("connectors");
+              manageTab.current?.focus();
+            }}
+          />
+        ) : null}
       </div>
       <ConnectWizardModal
         open={wizardOpen}

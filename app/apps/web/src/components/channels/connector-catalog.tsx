@@ -105,7 +105,13 @@ function focusEmailFrom(input: HTMLInputElement | null) {
   input?.focus();
 }
 
-export function ConnectorCatalog({ previewEmail = false }: { previewEmail?: boolean }) {
+export function ConnectorCatalog({
+  previewEmail = false,
+  onManageChannels,
+}: {
+  previewEmail?: boolean;
+  onManageChannels?: () => void;
+}) {
   const { lang } = useI18n();
   const copy = getCatalogCopy(lang);
   const client = useClient();
@@ -590,7 +596,7 @@ export function ConnectorCatalog({ previewEmail = false }: { previewEmail?: bool
         ) : null}
 
         <div className="mb-3">
-          <McpMarketplaceView />
+          <McpMarketplaceView onManageChannels={onManageChannels} />
         </div>
 
         <div className="flex flex-col gap-2">

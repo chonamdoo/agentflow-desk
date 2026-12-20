@@ -146,6 +146,29 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
     vi.restoreAllMocks();
   });
 
+  it("finds channel management only for matching messenger searches", async () => {
+    const { client } = setupMockClient();
+    const open = vi.fn();
+    renderWithClient(<McpMarketplaceView onManageChannels={open} />, client);
+    const input = await screen.findByTestId("mcp-marketplace-search");
+    const action = () => screen.queryByRole("button", { name: "연결 관리 열기" });
+    await screen.findByTestId("mcp-card-github");
+    for (const query of ["", "   ", "Other"]) {
+      fireEvent.change(input, { target: { value: query } });
+      expect(action()).toBeNull();
+    }
+    for (const query of ["  sLaCk ", "슬랙", "슬랙".normalize("NFD")]) {
+      fireEvent.change(input, { target: { value: query } });
+      expect(action()).toBeTruthy();
+      expect(screen.queryByTestId("mcp-marketplace-empty")).toBeNull();
+    }
+    fireEvent.click(screen.getByTestId("mcp-cat-data_db"));
+    expect(action()).toBeNull();
+    fireEvent.click(screen.getByTestId("mcp-cat-collab_messenger"));
+    fireEvent.click(screen.getByRole("button", { name: "연결 관리 열기" }));
+    expect(open).toHaveBeenCalledOnce();
+  });
+
   it("filters catalog entries by category and search query", async () => {
     const { client } = setupMockClient();
     renderWithClient(<McpMarketplaceView />, client);

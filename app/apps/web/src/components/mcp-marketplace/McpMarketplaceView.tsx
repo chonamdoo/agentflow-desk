@@ -11,6 +11,7 @@ import {
   type ExternalConnectorState,
   type ExternalConnectorStatus,
   fetchUnifiedConnectors,
+  MESSENGER_PROVIDER_LABELS,
 } from "@/components/channels/channels-api";
 import { ConnectWizardModal } from "@/components/channels/connect-wizard-modal";
 import { Button } from "@/components/ui/button";
@@ -132,10 +133,15 @@ function connectorStatusLabel(state: ExternalConnectorState | null): string {
 
 export interface McpMarketplaceViewProps {
   readonly bots?: readonly BotOptionItem[];
+  readonly onManageChannels?: () => void;
   readonly projectId?: string | null;
 }
 
-export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketplaceViewProps) {
+export function McpMarketplaceView({
+  bots = [],
+  projectId = null,
+  onManageChannels,
+}: McpMarketplaceViewProps) {
   const client = useClient();
   const queryClient = useQueryClient();
   const [category, setCategory] = useState<MarketplaceFilterCategory>("all");
@@ -316,6 +322,12 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
     return map;
   }, [connectors]);
 
+  const query = search.trim().normalize().toLowerCase();
+  const showChannelManagement =
+    Boolean(onManageChannels) &&
+    query.length > 0 &&
+    (category === "all" || category === "collab_messenger") &&
+    matchesSearchQuery(query, [MESSENGER_PROVIDER_LABELS.slack], ["슬랙"]);
   const filteredEntries = useMemo(() => {
     const q = search.trim().toLowerCase();
     return entries.filter((entry) => {
@@ -595,7 +607,8 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
           })}
         </div>
 
-        {catalogQuery.isError ? null : filteredEntries.length === 0 &&
+        {catalogQuery.isError ? null : !showChannelManagement &&
+          filteredEntries.length === 0 &&
           filteredConnectors.length === 0 ? (
           <div className="well p-4 text-xs text-fg3" data-testid="mcp-marketplace-empty">
             {entries.length === 0 && !search.trim()
@@ -604,6 +617,25 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2" data-testid="mcp-catalog-grid">
+            {showChannelManagement && (
+              <div className="card flex flex-col justify-between gap-3 p-4">
+                <div className="space-y-2">
+                  <h3 className="t-ui font-semibold text-fg">
+                    {MESSENGER_PROVIDER_LABELS.slack} 채널
+                  </h3>
+                  <p className="text-xs text-fg2">연결·채널에서 연결 상태와 설정을 확인하세요.</p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="self-end"
+                  onClick={onManageChannels}
+                >
+                  연결 관리 열기
+                </Button>
+              </div>
+            )}
             {filteredEntries.map((entry) => {
               const existing = installs.find((i) => i.catalogId === entry.id) ?? null;
               return (
