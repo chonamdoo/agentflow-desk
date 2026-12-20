@@ -90,7 +90,9 @@ async function authenticateAndCompleteSetup(page: Page): Promise<void> {
   await api(page, "POST", "/setup/complete", {});
 }
 
-test("S-01: first-run setup checklist and full navigation across core routes", async ({ page }) => {
+const koQA = test.extend({ locale: "ko-KR" });
+
+koQA("S-01: first-run setup checklist and full navigation across core routes", async ({ page }) => {
   const errors = trackErrors(page);
 
   await test.step("verify setup checklist and skip setup into orchestrator home", async () => {
@@ -517,9 +519,7 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
   expect(errors).toEqual([]);
 });
 
-test("S-06: Channels tabs and Inbox filter pills render cleanly without console/page errors", async ({
-  page,
-}) => {
+koQA("S-06: Channels and Inbox filters have no console or page errors", async ({ page }) => {
   const errors = trackErrors(page);
   await authenticateAndCompleteSetup(page);
 
@@ -577,9 +577,7 @@ test("S-06: Channels tabs and Inbox filter pills render cleanly without console/
   expect(errors).toEqual([]);
 });
 
-test("S-07: real-server incidents overview/tracking contract and deterministic codex session resolution", async ({
-  page,
-}) => {
+koQA("S-07: incident contract and deterministic codex session", async ({ page }) => {
   const errors = trackErrors(page);
   await authenticateAndCompleteSetup(page);
   await api(page, "PATCH", "/settings", {
@@ -649,6 +647,7 @@ test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K pale
   await test.step("1440x900 desktop: Command Palette navigation and dark/light theme toggle", async () => {
     const context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
+      locale: "ko-KR",
       colorScheme: "dark",
     });
     const page = await context.newPage();

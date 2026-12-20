@@ -1,4 +1,5 @@
 import { expect, type Page, test } from "@playwright/test";
+import { startE2eServer } from "./support/server";
 
 const launchUrl = () => {
   const url = process.env.CODEDEN_E2E_LAUNCH_URL;
@@ -16,20 +17,62 @@ const terminalText = (page: Page) =>
 test("without the launch token the server stays locked", async ({ page }) => {
   const origin = new URL(launchUrl()).origin;
   await page.goto(origin);
-  await expect(page.getByText("CodeDen is locked")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "AgentFlow is locked" })).toBeVisible();
   const res = await page.request.get(`${origin}/api/snapshot`);
   expect(res.status()).toBe(401);
 });
 
-test("an expired cookie shows the open-from-terminal screen", async ({ page, context }) => {
-  await page.goto(launchUrl());
-  await expect(page).toHaveURL(/\/setup$/);
-  await context.clearCookies();
-  // Any API call now answers 401, and the app swaps to the friendly screen.
-  await page.getByRole("button", { name: "Re-check" }).click();
-  await expect(page.getByTestId("unauthorized")).toBeVisible();
-  await expect(page.getByText("Open CodeDen from the terminal link")).toBeVisible();
-});
+for (const language of ["ko", "en"]) {
+  test(`an expired cookie shows the open-from-terminal screen (${language})`, async ({
+    page,
+    context,
+  }) => {
+    const server = await startE2eServer({ legacyFixture: true });
+    try {
+      const origin = new URL(server.launchUrl).origin;
+      const preference = await page.request.patch(`${origin}/api/settings`, {
+        headers: { authorization: `Bearer ${server.token}` },
+        data: { appearance: { language } },
+      });
+      expect(preference.ok()).toBe(true);
+      await page.goto(server.launchUrl);
+      await expect(page).toHaveURL(`${origin}/setup`);
+      await expect(page.getByTestId("setup-checklist")).toBeVisible();
+      const recheck = page.getByRole("button", {
+        name: language === "ko" ? "다시 확인" : "Re-check",
+        exact: true,
+      });
+      await expect(recheck).toBeEnabled();
+      expect((await page.request.get(`${origin}/api/snapshot`)).status()).toBe(200);
+      const refreshed = page.waitForResponse(
+        (res) => res.url() === `${origin}/api/setup/status?refresh=1`,
+      );
+      await recheck.click();
+      const authenticated = await refreshed;
+      expect(authenticated.status()).toBe(200);
+      expect(Boolean(await authenticated.request().headerValue("cookie"))).toBe(true);
+      await expect(recheck).toBeEnabled();
+      await recheck.focus();
+      await expect(recheck).toBeFocused();
+      const rejected = page.waitForResponse(
+        async (res) =>
+          res.url().startsWith(`${origin}/api/`) &&
+          res.status() === 401 &&
+          (await res.request().headerValue("cookie")) === null,
+      );
+      await context.clearCookies();
+      await page.keyboard.press("Enter");
+      await rejected;
+      expect((await page.request.get(`${origin}/api/snapshot`)).status()).toBe(401);
+      await expect(page.getByTestId("unauthorized")).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "Open AgentFlow from the terminal link" }),
+      ).toBeVisible();
+    } finally {
+      await server.stop();
+    }
+  });
+}
 
 test("M1 flow with the Fake provider", async ({ page }) => {
   await test.step("setup screen renders the detection checks", async () => {

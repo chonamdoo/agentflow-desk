@@ -293,7 +293,7 @@ object GenUiActivityMapper {
 
         val submissionId = exactSubmissionId(content, activity.messageId)
         val safeId = submissionId ?: exactMessageId(activity.messageId) ?: rejectedId(rawBlockId)
-        val surface = A2UiSurfaceReader.check(content, submissionId)
+        val surface = A2UiSurfaceReader.check(content, submissionId, session = isPastSession)
         if (surface != null) {
             val isFinished = GenUiStatus.rank(status) >= GenUiStatus.rank(GenUiStatus.SUBMITTED)
             val surfaceStatus = if (isPastSession && surface.replayed && !isFinished) GenUiStatus.SUBMITTED else status
