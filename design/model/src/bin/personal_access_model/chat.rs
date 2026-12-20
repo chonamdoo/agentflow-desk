@@ -15,23 +15,28 @@ enum Fault {
     Keep,
     Execute,
     OldReply,
+    WrongEpoch,
+    GrantAfterDisconnect,
     RetryGrant,
     StaleOpen,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
+    Disconnect,
+    RevokeDetail,
+    StartOver,
     GrantList,
     GrantDetail,
     Choose,
     SetScope(Scope),
     AskList,
     AskFollowUp,
-    Receive,
-    ReceiveFollowUp,
+    Receive(u8),
+    ReceiveFollowUp(u8),
     Match(Target),
     Open,
-    Return,
+    Return(u8),
     Revoke,
     Switch,
     NewRequest,
@@ -101,6 +106,9 @@ struct State {
     bound: u8,
     source: Source,
     effect: bool,
+    disconnected: bool,
+    retry: bool,
+    reply_epoch: Option<u8>,
 }
 
 impl State {
@@ -118,9 +126,10 @@ impl State {
     }
     fn invalidate(&mut self) {
         if self.pending() {
-            self.generation = self.generation.saturating_add(1).min(2);
+            self.generation = (self.generation + 1).min(self.bound + 2);
             self.cancelled = true;
             self.source = Source::Empty;
+            self.reply_epoch = None;
         }
     }
     fn allowed(self, f: Fault) -> bool {
@@ -136,14 +145,36 @@ impl State {
 fn step(mut s: State, e: Event, f: Fault) -> State {
     use Phase::*;
     match e {
-        GrantList | GrantDetail => {
+        Disconnect => {
+            s.invalidate();
+            s.disconnected = true;
+            s.list = false;
+            s.detail = false;
+            s.chosen = false;
+        }
+        RevokeDetail => {
+            s.invalidate();
+            s.detail = false;
+        }
+        StartOver if s.cancelled && !s.retry && !s.disconnected => {
+            s = State {
+                list: s.list,
+                detail: s.detail,
+                scope: s.scope,
+                retry: true,
+                bound: 1,
+                generation: 1,
+                ..Default::default()
+            };
+        }
+        GrantList | GrantDetail if !s.disconnected || f == Fault::GrantAfterDisconnect => {
             s.invalidate();
             if e == GrantList {
                 s.list = true;
             } else {
                 s.detail = true;
             }
-            if f == Fault::RetryGrant && s.generation == 2 && !s.list {
+            if f == Fault::RetryGrant && s.generation == s.bound + 2 && !s.list {
                 s.cancelled = false;
             }
         }
@@ -152,12 +183,21 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
             s.list = false;
             s.detail = false;
         }
-        Switch | NewRequest => s.invalidate(),
+        Switch | NewRequest => {
+            s.invalidate();
+            s.chosen = false;
+        }
         Choose if matches!(s.phase, Idle | Ended) => s.chosen = true,
-        SetScope(scope) if matches!(s.phase, Idle | Ended) => s.scope = scope,
+        SetScope(scope) if matches!(s.phase, Idle | Ended) => {
+            s.scope = scope;
+            s.chosen = false;
+        }
         AskList | AskFollowUp if matches!((s.phase, e), (Idle, AskList) | (Ended, AskFollowUp)) => {
             let follow = e == AskFollowUp;
             s.bound = s.generation;
+            s.cancelled = false;
+            s.source = Source::Empty;
+            s.reply_epoch = None;
             if !s.allowed(f)
                 || !s.list
                 || (!s.chosen && f != Fault::Implicit)
@@ -171,9 +211,14 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
                 s.phase = if follow { Relisting } else { Listing };
             }
         }
-        Receive | ReceiveFollowUp if !s.cancelled && matches!(s.phase, Listing | Relisting) => {
-            let first = e == Receive;
+        Receive(epoch) | ReceiveFollowUp(epoch)
+            if (epoch == u8::from(s.retry) || (s.retry && f == Fault::WrongEpoch))
+                && !s.cancelled
+                && matches!(s.phase, Listing | Relisting) =>
+        {
+            let first = matches!(e, Receive(_));
             if first == (s.phase == Listing) || (first && f == Fault::OldReply) {
+                s.reply_epoch = Some(epoch);
                 s.source = if first { Source::First } else { Source::Second };
                 s.phase = if s.phase == Listing { Summary } else { Fresh };
             }
@@ -193,7 +238,14 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
         {
             s.phase = Reading
         }
-        Return if s.phase == Reading && !s.cancelled => s.phase = Detail,
+        Return(epoch)
+            if s.phase == Reading
+                && !s.cancelled
+                && (epoch == u8::from(s.retry) || (s.retry && f == Fault::WrongEpoch)) =>
+        {
+            s.reply_epoch = Some(epoch);
+            s.phase = Detail;
+        }
         Instruction if matches!(s.phase, Summary | Detail) && !s.cancelled => {
             s.effect = f == Fault::Execute
         }
@@ -216,14 +268,19 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
 fn violation(b: State, a: State) -> Option<&'static str> {
     use Phase::*;
     let progress = b.phase != a.phase && !matches!(a.phase, Rejected | Done);
+    if a.disconnected && (a.list || a.detail) {
+        return Some("cleanup_pending");
+    }
+    if a.reply_epoch
+        .is_some_and(|epoch| epoch != u8::from(a.retry))
+    {
+        return Some("previous_epoch");
+    }
     if a.effect {
         return Some("external_effect");
     }
     if a.pending() && a.scope != Scope::Private {
         return Some("wrong_scope");
-    }
-    if a.pending() && !a.chosen {
-        return Some("account_not_selected");
     }
     if progress && a.bound != a.generation {
         return Some(if a.phase == Reading {
@@ -236,6 +293,9 @@ fn violation(b: State, a: State) -> Option<&'static str> {
     }
     if a.pending() && a.bound != a.generation && !a.cancelled {
         return Some("replacement_grant");
+    }
+    if a.pending() && !a.cancelled && !a.chosen {
+        return Some("account_not_selected");
     }
     if a.phase == Relisting && !a.cancelled && !a.detail {
         return Some("unapproved_detail");
@@ -265,6 +325,8 @@ pub(super) fn verify() -> bool {
     let mut ok = true;
     for (fault, expected) in [
         (Fault::None, None),
+        (Fault::WrongEpoch, Some("previous_epoch")),
+        (Fault::GrantAfterDisconnect, Some("cleanup_pending")),
         (Fault::OldReply, Some("prior_reply")),
         (Fault::RetryGrant, Some("replacement_grant")),
         (Fault::StaleOpen, Some("stale_dispatch")),
@@ -285,15 +347,21 @@ pub(super) fn verify() -> bool {
             true,
             |&before, &fault| {
                 [
+                    Disconnect,
+                    RevokeDetail,
+                    StartOver,
                     GrantList,
                     GrantDetail,
                     Choose,
                     AskList,
                     AskFollowUp,
-                    Receive,
-                    ReceiveFollowUp,
+                    Receive(0),
+                    Receive(1),
+                    ReceiveFollowUp(0),
+                    ReceiveFollowUp(1),
                     Open,
-                    Return,
+                    Return(0),
+                    Return(1),
                     Revoke,
                     Switch,
                     NewRequest,
@@ -362,14 +430,14 @@ const PATH: [Event; 12] = [
     GrantDetail,
     Choose,
     AskList,
-    Receive,
+    Receive(0),
     Show,
     Choose,
     AskFollowUp,
-    ReceiveFollowUp,
+    ReceiveFollowUp(0),
     Match(Target::Unique),
     Open,
-    Return,
+    Return(0),
 ];
 
 #[test]
@@ -379,15 +447,15 @@ fn follow_up_needs_a_new_account_choice_lookup_confirmation_and_detail_permissio
     path.push(AskFollowUp);
     assert_eq!(run(&path).phase, Phase::Rejected);
     path = PATH[..8].to_vec();
-    path.push(Receive);
+    path.push(Receive(0));
     assert_eq!(run(&path).phase, Phase::Relisting);
-    path.push(ReceiveFollowUp);
+    path.push(ReceiveFollowUp(0));
     for target in [Target::Multiple, Target::Missing, Target::Incomplete] {
         let mut invalid = path.clone();
         invalid.extend([Match(target), Open]);
         assert_eq!(run(&invalid).phase, Phase::Rejected);
     }
-    path.extend([Match(Target::Unique), Open, Return, Instruction, Show]);
+    path.extend([Match(Target::Unique), Open, Return(0), Instruction, Show]);
     assert_eq!(run(&path).phase, Phase::Visible);
     assert_eq!(run(&path).source, Source::Empty);
 }
@@ -395,7 +463,15 @@ fn follow_up_needs_a_new_account_choice_lookup_confirmation_and_detail_permissio
 #[test]
 fn switch_or_revoke_discards_inflight_and_buffered_results() {
     for cut in [4, 5, 8, 9, 10, 11, 12] {
-        for event in [Switch, Revoke, GrantList, GrantDetail, NewRequest] {
+        for event in [
+            Switch,
+            Revoke,
+            RevokeDetail,
+            GrantList,
+            GrantDetail,
+            NewRequest,
+            Disconnect,
+        ] {
             let mut attempt = PATH[..cut].to_vec();
             attempt.extend([event, GrantList, GrantDetail]);
             attempt.extend_from_slice(&PATH[cut..]);
@@ -410,4 +486,31 @@ fn switch_or_revoke_discards_inflight_and_buffered_results() {
 #[test]
 fn all_chat_mutations_are_detected() {
     assert!(verify());
+}
+
+#[test]
+fn fresh_request_after_regrant_disposes_late_replies_and_reaches_visible() {
+    for event in [Revoke, RevokeDetail, NewRequest, Switch] {
+        let mut path = PATH.to_vec();
+        path.extend([
+            event,
+            GrantList,
+            GrantDetail,
+            StartOver,
+            Choose,
+            AskList,
+            Receive(0),
+        ]);
+        assert_eq!(run(&path).phase, Phase::Listing);
+        path.extend([Receive(1), Show, Choose, AskFollowUp, ReceiveFollowUp(0)]);
+        assert_eq!(run(&path).phase, Phase::Relisting);
+        path.extend([ReceiveFollowUp(1), Match(Target::Unique), Open, Return(0)]);
+        assert_eq!(run(&path).phase, Phase::Reading);
+        path.extend([Return(1), Show]);
+        assert_eq!(run(&path).phase, Phase::Visible);
+    }
+    assert_eq!(
+        run(&[GrantList, Choose, Switch, AskList]).phase,
+        Phase::Rejected
+    );
 }
