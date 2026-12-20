@@ -15,6 +15,7 @@ enum Fault {
     Alias,
     Superseded,
     Restore,
+    RestoreAlias,
 }
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
@@ -41,9 +42,10 @@ const CREDENTIALS: u8 = 8;
 struct State {
     access: Access,
     pending: Option<Snapshot>,
-    superseded: bool,
+    older: [Option<Snapshot>; 2],
+    prior_alias: bool,
     prior_grant: bool,
-    visible: Option<Access>,
+    visible: Option<(Snapshot, bool)>,
     switched: bool,
     changed: bool,
     editing: bool,
@@ -57,7 +59,7 @@ enum Event {
     RemoteList,
     ForeignList,
     Reply,
-    EarlierReply,
+    EarlierReply(usize),
     Reconnect,
     Allow,
     Withdraw,
@@ -68,6 +70,7 @@ enum Event {
 }
 
 fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str> {
+    let before = s;
     match event {
         List | RemoteList | ForeignList => {
             let local = event != RemoteList || fault == Fault::Remote;
@@ -95,7 +98,12 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
                 if reply.fields & (SUBJECT | CREDENTIALS) != 0 {
                     return Err("private_fields");
                 }
-                s.superseded |= s.pending.is_some();
+                if let Some(old) = s.pending {
+                    let Some(slot) = s.older.iter_mut().find(|x| x.is_none()) else {
+                        return Ok(s);
+                    };
+                    *slot = Some(old);
+                }
                 s.pending = Some(reply);
                 s.visible = None;
                 s.switched = false;
@@ -104,25 +112,19 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
                 return Err("management_blocked");
             }
         }
-        EarlierReply if s.superseded => {
-            if fault == Fault::Superseded {
-                return Err("superseded_reply");
+        EarlierReply(index) => {
+            if let Some(old) = s.older[index].take()
+                && fault == Fault::Superseded
+            {
+                s.visible = Some((old, false));
             }
-            s.superseded = false;
         }
         Reply => {
-            let Some(reply) = s.pending.take() else {
-                return Ok(s);
-            };
-            if (!s.switched || fault == Fault::Selection) && (!s.changed || fault == Fault::Version)
+            if let Some(reply) = s.pending.take()
+                && (!s.switched || fault == Fault::Selection)
+                && (!s.changed || fault == Fault::Version)
             {
-                if s.switched || s.changed {
-                    return Err("old_reply");
-                }
-                if reply.readable != (s.access == Access::Allowed) {
-                    return Err("false_permission");
-                }
-                s.visible = Some(reply.access);
+                s.visible = Some((reply, true));
             }
         }
         Allow | Withdraw | Disconnect | Switch | Reconnect => {
@@ -130,14 +132,19 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
                 (Access::Connected, Allow) => Access::Allowed,
                 (Access::Allowed, Withdraw) => Access::Connected,
                 (Access::Removed, Reconnect) => {
-                    if s.prior_grant && fault == Fault::Restore {
-                        return Err("grant_restored");
-                    }
+                    s.renamed = s.prior_alias && fault == Fault::RestoreAlias;
+                    let restore = s.prior_grant && fault == Fault::Restore;
                     s.prior_grant = false;
-                    Access::Connected
+                    s.prior_alias = false;
+                    if restore {
+                        Access::Allowed
+                    } else {
+                        Access::Connected
+                    }
                 }
                 (Access::Connected | Access::Allowed, Disconnect) => {
                     s.prior_grant = s.access == Access::Allowed;
+                    s.prior_alias = s.renamed;
                     s.renamed = false;
                     Access::Removed
                 }
@@ -156,21 +163,15 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
             if fault != Fault::Clear {
                 s.visible = None;
             }
-            if s.visible.is_some() {
-                return Err("stale_view");
-            }
         }
-        BeginEdit if matches!(s.visible, Some(Access::Connected | Access::Allowed)) => {
+        BeginEdit if s.visible.is_some() && s.access != Access::Removed => {
             s.editing = true;
             s.edit_expired = false;
         }
         Save if s.editing => {
             s.editing = false;
             if !s.edit_expired || fault == Fault::Alias {
-                if s.edit_expired {
-                    return Err("stale_alias");
-                }
-                s.renamed = true;
+                s.renamed = !s.renamed;
                 s.visible = None;
                 s.changed |= s.pending.is_some();
             }
@@ -178,7 +179,37 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
         }
         _ => {}
     }
+    check(before, event, s)?;
     Ok(s)
+}
+
+fn check(before: State, event: Event, after: State) -> Result<(), &'static str> {
+    if event == Reconnect && before.access == Access::Removed {
+        if after.access != Access::Connected {
+            return Err("grant_restored");
+        }
+        if after.renamed {
+            return Err("alias_restored");
+        }
+    }
+    if event == Save && before.edit_expired && before.renamed != after.renamed {
+        return Err("stale_alias");
+    }
+    if let Some((snapshot, latest)) = after.visible {
+        if !latest {
+            return Err("superseded_reply");
+        }
+        if event == Switch || before.access != after.access {
+            return Err("stale_view");
+        }
+        if event == Reply && (before.changed || before.switched) {
+            return Err("old_reply");
+        }
+        if snapshot.readable != (after.access == Access::Allowed) {
+            return Err("false_permission");
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn verify() -> bool {
@@ -195,6 +226,7 @@ pub(super) fn verify() -> bool {
         (Fault::Clear, Some("stale_view")),
         (Fault::Alias, Some("stale_alias")),
         (Fault::Restore, Some("grant_restored")),
+        (Fault::RestoreAlias, Some("alias_restored")),
         (Fault::Superseded, Some("superseded_reply")),
     ] {
         let result = explore(
@@ -207,7 +239,8 @@ pub(super) fn verify() -> bool {
                     RemoteList,
                     ForeignList,
                     Reply,
-                    EarlierReply,
+                    EarlierReply(0),
+                    EarlierReply(1),
                     Reconnect,
                     Allow,
                     Withdraw,
@@ -272,12 +305,27 @@ mod tests {
             Disconnect,
             Reconnect,
             List,
-            EarlierReply,
+            EarlierReply(0),
         ];
         let s = run(&path);
         assert!(s.visible.is_none() && !s.renamed);
-        path.extend([Reply, EarlierReply]);
-        assert_eq!(run(&path).visible, Some(Access::Connected));
+        path.extend([Reply]);
+        assert_eq!(
+            run(&path).visible.map(|v| v.0.access),
+            Some(Access::Connected)
+        );
+    }
+
+    #[test]
+    fn two_old_replies_do_not_replace_the_latest() {
+        for (first, last) in [(0, 1), (1, 0)] {
+            let mut path = vec![List, Allow, List, Disconnect, List, EarlierReply(first)];
+            assert!(run(&path).visible.is_none());
+            path.extend([Reply, EarlierReply(last)]);
+            let s = run(&path);
+            assert_eq!(s.visible.map(|v| v.0.access), Some(Access::Removed));
+            assert_eq!(s.older, [None, None]);
+        }
     }
 
     #[test]
@@ -285,13 +333,22 @@ mod tests {
         let mut path = vec![List, Reply, BeginEdit, Save, List, Reply];
         let s = run(&path);
         assert!(s.renamed);
-        assert_eq!(s.visible, Some(Access::Connected));
+        assert_eq!(s.visible.map(|v| v.0.access), Some(Access::Connected));
         path.extend([Allow, List, Reply]);
-        assert_eq!(run(&path).visible, Some(Access::Allowed));
+        assert_eq!(
+            run(&path).visible.map(|v| v.0.access),
+            Some(Access::Allowed)
+        );
         path.extend([Withdraw, List, Reply]);
-        assert_eq!(run(&path).visible, Some(Access::Connected));
+        assert_eq!(
+            run(&path).visible.map(|v| v.0.access),
+            Some(Access::Connected)
+        );
         path.extend([Disconnect, List, Reply]);
-        assert_eq!(run(&path).visible, Some(Access::Removed));
+        assert_eq!(
+            run(&path).visible.map(|v| v.0.access),
+            Some(Access::Removed)
+        );
     }
 
     #[test]
