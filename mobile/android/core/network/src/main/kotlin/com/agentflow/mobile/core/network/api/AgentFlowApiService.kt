@@ -71,6 +71,8 @@ import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SignOutResponseDto
 import com.agentflow.mobile.core.network.dto.StopRoomRequestDto
+import com.agentflow.mobile.core.network.dto.StopSubagentRequestDto
+import com.agentflow.mobile.core.network.dto.StopSubagentResponseDto
 import com.agentflow.mobile.core.network.dto.SessionUsageDto
 import com.agentflow.mobile.core.network.dto.UsageReportDto
 import com.agentflow.mobile.core.network.dto.WorkflowDefinitionsResponseDto
@@ -343,6 +345,12 @@ interface AgentFlowApiService {
         @Path("id") sessionId: String,
         @Body body: EmptyJsonBodyDto = EmptyJsonBodyDto(),
     ): Response<SendMessageResponseDto>
+
+    @POST("/api/sessions/{id}/subagents/stop")
+    suspend fun stopSubagent(
+        @Path("id") sessionId: String,
+        @Body request: StopSubagentRequestDto,
+    ): Response<StopSubagentResponseDto>
 
     @GET("/api/orchestration/orchestrator")
     suspend fun getOrchestratorSession(): Response<OrchestratorSessionResponseDto>
