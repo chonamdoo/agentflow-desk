@@ -144,6 +144,53 @@ final class CloudDeskQaTests: XCTestCase {
 
     // MARK: - 1. Overall verdict aggregation (§8.8)
 
+    func testResultsFilterBindsLatestReportAndKeepsApprovalList() {
+        let reducer = QaReducer()
+        let pass = makeAttempt(platform: .android, state: .reported, verdict: .pass)
+        let fail = makeAttempt(platform: .ios, state: .reported, verdict: .fail)
+        let report = makeRequest(attempts: [fail, pass])
+        let draft = makeRequest(requestId: "draft", state: .draft)
+        let pending = makeRequest(requestId: "pending")
+        for scope in [MobileScope.readonly, .standard] {
+            let state = QaState(requests: [draft, pending, report], sessionScope: scope)
+            let selected = reducer.reduce(state: state, intent: .selectFilter(.results))
+            XCTAssertTrue(selected.effects.isEmpty)
+            XCTAssertEqual(selected.state.count(for: .results), 1)
+            XCTAssertEqual(selected.state.visibleRequests, [report])
+            XCTAssertEqual(report.reportedResults, [pass, fail])
+            XCTAssertEqual(report.overallVerdict, .fail)
+            let approval = reducer.reduce(state: selected.state, intent: .selectFilter(.awaitingApproval))
+            XCTAssertEqual(approval.state.visibleRequests, [draft])
+            XCTAssertEqual(approval.state.canApprove(draft), scope == .standard)
+            XCTAssertEqual(reducer.reduce(state: selected.state, intent: .selectFilter(.all)).state, state)
+        }
+    }
+
+    func testResultsRejectStaleForeignDuplicateAndIncompleteReports() {
+        let pass = makeAttempt(platform: .ios, state: .reported, verdict: .pass)
+        let foreign = makeAttempt(requestId: "other", platform: .android, state: .reported, verdict: .pass)
+        let invalid = [
+            makeRequest(state: .draft, attempts: [pass]),
+            makeRequest(requiredPlatforms: [.android], attempts: [pass]),
+            makeRequest(attempts: [pass, foreign]),
+            makeRequest(attempts: [pass, pass]),
+            makeRequest(attempts: [makeAttempt(platform: .ios, state: .reported)]),
+            makeRequest(attempts: [makeAttempt(platform: .ios, attempt: 2, state: .running), pass]),
+            makeRequest(attempts: [makeAttempt(platform: .ios, state: .unknown, verdict: .pass)]),
+            makeRequest(attempts: [makeAttempt(platform: .ios, state: .cancelled)])
+        ]
+        let state = QaState(requests: invalid, filter: .results)
+        XCTAssertEqual(state.count(for: .results), 0)
+        XCTAssertTrue(state.visibleRequests.isEmpty)
+        let blocked = makeAttempt(platform: .android, state: .reported, verdict: .blocked)
+        let retry = makeAttempt(platform: .ios, attempt: 2, state: .queued)
+        let request = makeRequest(state: .closed, attempts: [pass, retry, blocked])
+        let loaded = QaReducer().reduce(state: state, intent: .requestsLoaded([request])).state
+        XCTAssertEqual(loaded.visibleRequests, [request])
+        XCTAssertEqual(request.reportedResults, [blocked])
+        XCTAssertEqual(loaded.count(for: .results), 1)
+    }
+
     func testQaOverallVerdictRequiresAllRequiredPlatformsLatestAttemptToPass() {
         let androidPass = makeAttempt(platform: .android, attempt: 1, state: .reported, verdict: .pass)
         let iosPass = makeAttempt(platform: .ios, attempt: 1, state: .reported, verdict: .pass)

@@ -87,6 +87,8 @@ public struct QaRequestListView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = qa.state
+        let showingResults = state.filter == .results
+        let requests = state.visibleRequests
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -107,7 +109,7 @@ public struct QaRequestListView: View {
                     QaNodeOfflineBanner()
                 }
 
-                if !state.nodes.isEmpty {
+                if !showingResults && !state.nodes.isEmpty {
                     QaNodesSummaryCard(nodes: state.nodes)
                 }
 
@@ -124,15 +126,22 @@ public struct QaRequestListView: View {
                         actionTitle: "기기 연결",
                         action: onPair
                     )
-                } else if state.isLoading && state.requests.isEmpty {
+                } else if state.isLoading && requests.isEmpty {
                     ProgressView().frame(maxWidth: .infinity)
-                } else if state.visibleRequests.isEmpty {
+                } else if showingResults && requests.isEmpty {
+                    if state.errorMessage == nil {
+                        EmptyStateCard(
+                            title: "실행 결과가 없습니다",
+                            detail: "테스트를 실행하면 기기별 결과를 표시합니다."
+                        )
+                    }
+                } else if requests.isEmpty {
                     EmptyStateCard(
                         title: "표시할 QA 요청이 없습니다",
                         detail: "데스크톱에서 커밋과 suite를 고르면 여기에 표시됩니다."
                     )
                 } else {
-                    ForEach(state.visibleRequests) { request in
+                    ForEach(requests) { request in
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                             Button {
                                 if request.state == .draft && !request.isDiscarded {
@@ -168,6 +177,17 @@ public struct QaRequestListView: View {
                                         }
                                         Spacer(minLength: 0)
                                     }
+                                    if showingResults {
+                                        ForEach(request.reportedResults) { attempt in
+                                            HStack {
+                                                Text(attempt.platform.displayName)
+                                                    .font(AgentFlowFont.ui)
+                                                    .foregroundStyle(palette.fg)
+                                                Spacer(minLength: 0)
+                                                QaVerdictBadge(status: attempt.effectiveStatus)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             .buttonStyle(TactileCardButtonStyle())
@@ -187,11 +207,13 @@ public struct QaRequestListView: View {
                     }
                 }
 
-                QaDenyNotice(
-                    icon: "desktopcomputer",
-                    title: "여기서 새 요청을 만들지 않습니다",
-                    detail: "커밋과 suite를 고르는 일은 데스크톱에서 합니다. 폰은 승인하고 결과를 봅니다."
-                )
+                if !showingResults {
+                    QaDenyNotice(
+                        icon: "desktopcomputer",
+                        title: "여기서 새 요청을 만들지 않습니다",
+                        detail: "커밋과 suite를 고르는 일은 데스크톱에서 합니다. 폰은 승인하고 결과를 봅니다."
+                    )
+                }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
             .padding(.top, AgentFlowSpace.u4)

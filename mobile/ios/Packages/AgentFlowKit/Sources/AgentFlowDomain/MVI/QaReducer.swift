@@ -2,14 +2,30 @@ import Foundation
 
 public enum QaListFilter: String, CaseIterable, Sendable, Equatable, Hashable {
     case all
+    case results
     case awaitingApproval
     case unfinished
 
     public var labelKo: String {
         switch self {
         case .all: return "전체"
+        case .results: return "실행 결과"
         case .awaitingApproval: return "내 승인 대기"
         case .unfinished: return "안 끝남"
+        }
+    }
+}
+
+extension QaRequest {
+    public var reportedResults: [QaAttempt] {
+        guard state != .draft, !isDiscarded,
+              attempts.allSatisfy({ $0.requestId == requestId }),
+              Set(attempts.map(\.id)).count == attempts.count else { return [] }
+        return QaPlatform.allCases.compactMap { platform in
+            guard requiredPlatforms.contains(platform),
+                  let latest = latestAttempt(for: platform),
+                  latest.state == .reported, latest.result != nil else { return nil }
+            return latest
         }
     }
 }
@@ -97,6 +113,7 @@ public struct QaState: Sendable, Equatable {
     public func count(for filter: QaListFilter) -> Int {
         switch filter {
         case .all: return requests.count
+        case .results: return requests.filter { !$0.reportedResults.isEmpty }.count
         case .awaitingApproval: return awaitingApprovalCount
         case .unfinished: return unfinishedCount
         }
@@ -105,6 +122,7 @@ public struct QaState: Sendable, Equatable {
     public var visibleRequests: [QaRequest] {
         switch filter {
         case .all: return requests
+        case .results: return requests.filter { !$0.reportedResults.isEmpty }
         case .awaitingApproval: return requests.filter { $0.state == .draft && !$0.isDiscarded }
         case .unfinished: return requests.filter { $0.state != .closed && !$0.isDiscarded && $0.overallVerdict != .pass }
         }
