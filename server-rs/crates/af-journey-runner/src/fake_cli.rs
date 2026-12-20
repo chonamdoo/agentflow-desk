@@ -955,6 +955,28 @@ fn codex_home_is_authenticated_at(home: Option<&str>) -> bool {
     dir.join("auth.json").is_file() || dir.join("credentials.json").is_file()
 }
 
+fn read_codex_credentials_store(home: Option<&str>) -> String {
+    let Some(trimmed) = home.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "auto".to_string();
+    };
+    let Ok(raw) = fs::read_to_string(Path::new(trimmed).join("config.toml")) else {
+        return "auto".to_string();
+    };
+    for line in raw.lines() {
+        let cleaned = line.split('#').next().unwrap_or("").trim();
+        let Some((key, val)) = cleaned.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "cli_auth_credentials_store" {
+            let parsed = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if !parsed.is_empty() {
+                return parsed.to_string();
+            }
+        }
+    }
+    "auto".to_string()
+}
+
 fn codex_home_is_authenticated() -> bool {
     let env_home = std::env::var("CODEX_HOME").ok();
     codex_home_is_authenticated_at(env_home.as_deref())
@@ -997,7 +1019,7 @@ fn run_codex_app_server_io_with_home<R: BufRead, W: Write>(
                 Value::Object(map)
             }
             "config/read" => json!({
-                "config": { "cli_auth_credentials_store": "file" }
+                "config": { "cli_auth_credentials_store": read_codex_credentials_store(codex_home) }
             }),
             "account/read" => {
                 if codex_home_is_authenticated_at(codex_home) {
@@ -1017,7 +1039,7 @@ fn run_codex_app_server_io_with_home<R: BufRead, W: Write>(
                             "email": format!("{acct}@fake.local"),
                             "userId": format!("uid-{acct}")
                         },
-                        "requiresOpenaiAuth": false
+                        "requiresOpenaiAuth": true
                     })
                 } else {
                     json!({
@@ -2935,7 +2957,7 @@ mod tests {
         fs::write(seeded_home.join("credentials.json"), br#"{"token":"ok"}"#).expect("seed creds");
         fs::write(
             canary_home.join("config.toml"),
-            b"cli_auth_credentials_store = \"file\"\n",
+            b"cli_auth_credentials_store = \"keyring\"\n",
         )
         .expect("canary config");
 
@@ -2984,14 +3006,14 @@ mod tests {
         );
         assert_eq!(
             seeded_lines[1]["result"]["config"]["cli_auth_credentials_store"],
-            "file"
+            "auto"
         );
         assert_eq!(
             seeded_lines[2]["result"]["account"]["email"],
             "acc-x1@fake.local"
         );
         assert_eq!(seeded_lines[2]["result"]["account"]["userId"], "uid-acc-x1");
-        assert_eq!(seeded_lines[2]["result"]["requiresOpenaiAuth"], false);
+        assert_eq!(seeded_lines[2]["result"]["requiresOpenaiAuth"], true);
 
         let mut canary_out = Vec::new();
         assert_eq!(
@@ -3012,6 +3034,10 @@ mod tests {
         assert_eq!(
             canary_lines[0]["result"]["codexHome"].as_str(),
             canary_home.to_str()
+        );
+        assert_eq!(
+            canary_lines[1]["result"]["config"]["cli_auth_credentials_store"],
+            "keyring"
         );
         assert!(canary_lines[2]["result"]["account"].is_null());
         assert_eq!(canary_lines[2]["result"]["requiresOpenaiAuth"], true);

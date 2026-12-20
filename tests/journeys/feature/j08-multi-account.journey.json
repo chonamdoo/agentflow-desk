@@ -275,7 +275,7 @@
           "provider": "claude",
           "accountEnvKeyPrefix": "data/profiles/acc-c2",
           "resumeTokenPresent": false,
-          "promptContains": ["J8_MANUAL_CONTINUE"]
+          "promptContains": ["J8_HANDOFF_SECRET_42", "J8_MANUAL_CONTINUE"]
         }
       }
     },

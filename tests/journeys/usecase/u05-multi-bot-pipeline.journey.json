@@ -138,6 +138,26 @@
       }
     },
     {
+      "id": "u5-auto-run-false-stays-idle",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "autoRun=false 메시지는 자동 실행 없이 IDLE과 turnSeq=0을 유지한다(#1743/#1796)",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/rooms/u5-pipe-room/messages",
+        "expectStatus": 200,
+        "body": {
+          "content": "U5_AUTORUN_FALSE_NOTE draft note",
+          "autoRun": false
+        },
+        "expectJson": {
+          "/state": "IDLE",
+          "/turnSeq": 0,
+          "/message/turnSeq": null
+        }
+      }
+    },
+    {
       "id": "u5-seed-pipeline-message",
       "tier": "T0",
       "actor": "clientA",

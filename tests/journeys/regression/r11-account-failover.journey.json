@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "R11-account-failover",
-  "title": "백업 계정의 모델 허용 목록을 확인한다.",
+  "title": "자동 전환 차단(#1983)과 수동 계정 전환 시 모델 허용 목록 재검증을 확인한다.",
   "category": "regression",
   "ciBucket": "nightly",
   "tiers": [
@@ -176,6 +176,37 @@
         "expectStatus": 200,
         "expectJson": {
           "/turns/0/error/code": "usage_limit_reached",
+          "/session/accountId": "acc-c1"
+        }
+      }
+    },
+    {
+      "id": "r11-manual-switch-unlisted-denied",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "허용 목록 밖 계정 acc-c2로의 수동 switch-account도 409 model_not_allowed로 거부된다.",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID/switch-account",
+        "expectStatus": 409,
+        "body": {
+          "accountId": "acc-c2"
+        },
+        "expectJson": {
+          "/error/code": "model_not_allowed"
+        }
+      }
+    },
+    {
+      "id": "r11-primary-retained-after-manual-deny",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "수동 전환 거부 뒤에도 세션 계정은 acc-c1을 유지한다.",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID",
+        "expectStatus": 200,
+        "expectJson": {
           "/session/accountId": "acc-c1"
         }
       }
