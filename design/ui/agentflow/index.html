@@ -6120,7 +6120,7 @@ function mountMobileConversation(kind,platform,screenId,navigation,tablet){
   .af-handheld[data-af-depth=root]:not([data-af-covered]) body:not(:has(.mh-box textarea:focus,dialog[open])) .phone footer:has(.bottom.mh-tabs){display:block!important}
   .af-handheld[data-af-depth=root]:not([data-af-covered]) body:not(:has(.mh-box textarea:focus,dialog[open])) :is(.surface>nav.mh-tabs,.workspace>.appTabs.mh-tabs){display:grid!important}
  }
- .af-handheld[data-af-covered] .mh-tabs,.af-handheld .phone:has(.bottom.mh-tabs):has(textarea:focus) footer,.af-handheld:has(textarea:focus) .mh-tabs,.af-handheld[data-af-covered] .phone>footer:has(.mh-tabs){display:none!important}
+ .af-handheld[data-af-covered] .mh-tabs,.af-handheld .phone:has(textarea:focus) footer:has(.bottom.mh-tabs),.af-handheld:has(textarea:focus) .mh-tabs,.af-handheld[data-af-covered] .phone>footer:has(.mh-tabs){display:none!important}
  .af-handheld.mh-tablet:not([data-af-covered]):not(:has(textarea:focus)) .mh-tabs.mh-wide{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr))!important}
  .af-handheld.mh-tablet #wrap,.af-handheld.mh-tablet #grid,.af-handheld.mh-tablet .phone{max-width:none!important;width:100%!important}
  .af-handheld.mh-tablet .phone .af-split{display:grid;grid-template-columns:var(--af-project-column) minmax(0,1fr);min-height:0;flex:1;overflow:hidden}
