@@ -92,6 +92,31 @@ Chat Keep states=602 transitions=3900 violations=1
   retained_reference GrantList -> Choose -> AskList -> Receive(0) -> Show
 Chat Execute states=1226 transitions=8156 violations=1
   external_effect GrantList -> Choose -> AskList -> Receive(0) -> Instruction
+Calendar None states=178 transitions=555 violations=0
+Calendar MailGate states=104 transitions=346 violations=1
+  calendar_blocked LinkCalendar -> AllowCalendar -> Ask
+Calendar MailConsent states=183 transitions=586 violations=1
+  wrong_authority AllowMail -> AllowCalendar -> Ask
+Calendar MailGrant states=178 transitions=558 violations=1
+  wrong_authority LinkCalendar -> AllowMail -> Ask
+Calendar Shared states=178 transitions=561 violations=1
+  wrong_authority LinkCalendar -> AllowCalendar -> Select(Shared) -> Ask
+Calendar Workflow states=178 transitions=561 violations=1
+  wrong_authority LinkCalendar -> AllowCalendar -> Select(Workflow) -> Ask
+Calendar Group states=178 transitions=561 violations=1
+  wrong_authority LinkCalendar -> AllowCalendar -> Select(Group) -> Ask
+Calendar Foreign states=178 transitions=561 violations=1
+  wrong_authority LinkCalendar -> AllowCalendar -> Select(Foreign) -> Ask
+Calendar Dispatch states=178 transitions=561 violations=1
+  stale_dispatch LinkCalendar -> AllowCalendar -> Ask -> Revoke -> Regrant -> DispatchRead
+Calendar Publish states=178 transitions=567 violations=1
+  stale_answer LinkCalendar -> AllowCalendar -> Ask -> DispatchRead -> Revoke -> Regrant -> Reply(0, true) -> Show
+Calendar OldReply states=178 transitions=571 violations=1
+  wrong_request LinkCalendar -> AllowCalendar -> Ask -> DispatchRead -> Replace -> Ask -> DispatchRead -> Reply(0, true)
+Calendar Partial states=172 transitions=555 violations=1
+  false_free LinkCalendar -> AllowCalendar -> Ask -> DispatchRead -> Reply(0, false) -> Show
+Calendar Write states=178 transitions=561 violations=1
+  calendar_write LinkCalendar -> AllowCalendar -> Ask -> DispatchRead -> Reply(0, true) -> Show -> Create
 All states=322 transitions=968 violations=0
 Save states=322 transitions=968 violations=1
   stale_save BeginRead -> Revoke -> Regrant -> Reply
