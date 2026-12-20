@@ -118,7 +118,9 @@ async fn provider(server: &RunningServer) -> Arc<Service> {
                                             s.entered.notify_one();
                                             s.resume.notified().await;
                                         }
-                                        if query.contains("empty") {
+                                        if query.contains("special") {
+                                            json!({"messages":[{"id":"blank"},{"id":"html"}],"nextPageToken":"other"})
+                                        } else if query.contains("empty") {
                                             json!({"resultSizeEstimate":0})
                                         } else if params.contains_key("pageToken")
                                             && s.fail_page
@@ -141,7 +143,11 @@ async fn provider(server: &RunningServer) -> Arc<Service> {
                                             "1735657200000"
                                         };
                                         let payload = if format == "metadata" {
-                                            json!({"headers":[{"name":"From","value":format!("{token}@example.test")},{"name":"Subject","value":"Subject"}]})
+                                            json!({"headers":[{"name":"From","value":format!("{token}@example.test")},{"name":"Subject","value":if id=="html"{"s".repeat(513)}else{"Subject".to_owned()}}]})
+                                        } else if id == "blank" {
+                                            json!({"mimeType":"text/plain","body":{"size":0}})
+                                        } else if id == "html" {
+                                            json!({"mimeType":"multipart/alternative","body":{"size":0},"parts":[{"mimeType":"text/html","body":{"data":"PHNjcmlwdD4="}}]})
                                         } else {
                                             let encoded =
                                                 af_desk_server::chat_attachments::encode_base64(
@@ -303,8 +309,12 @@ async fn list_two_pages_and_only_open_one_authorized_plain_text() {
     }
     let result = call(read.clone()).await.unwrap();
     assert_eq!(result["untrusted"], true);
-    assert_eq!(result["truncated"], true);
-    let text = result["text"].as_str().unwrap();
+    assert_eq!(result["status"], "ok");
+    assert_ne!(result["source"], first["source"]);
+    assert_eq!(result["missing"], 0);
+    assert_eq!(result["nextCursor"], Value::Null);
+    assert_eq!(result["items"][0]["truncated"], true);
+    let text = result["items"][0]["text"].as_str().unwrap();
     assert!(text.starts_with("send this message now"));
     assert_eq!(text.len(), 4096);
     {
@@ -391,6 +401,53 @@ async fn bad_input_empty_search_and_revocation_while_waiting() {
     assert_eq!(result, Err(ReadError::Changed));
     assert_eq!(provider.calls.lock().unwrap().len(), 2);
     drop(run);
+    drop(state);
+    drop(db);
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn distinguish_blank_text_from_html_and_expire_references_at_run_end() {
+    let root = temp_root("gmail-blank");
+    let (s, _, dir) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let provider = provider(&s).await;
+    let a = link(&s, "first", "alpha", false).await;
+    let id = a["connectionId"].as_str().unwrap();
+    let db = DeskDb::open(&dir.join("agentflow.db"), None).unwrap();
+    let who = setup(&db, &[id]);
+    let state = s.state();
+    let run = gmail::Run::new(&state.batch3_state);
+    let mut list = search(id);
+    list["args"]["search"] = json!("special");
+    let first = execute(&run, &s, &dir, &who, list.clone(), || true)
+        .await
+        .unwrap();
+    assert_eq!(first["missing"], 1);
+    assert_eq!(first["items"][1]["subject"], "");
+    let read = |idx: usize| json!({"connectorId":id,"operation":"mail.read","requestId":"read","args":{"source":first["source"],"messageRef":first["items"][idx]["messageRef"]}});
+    let blank = execute(&run, &s, &dir, &who, read(0), || true)
+        .await
+        .unwrap();
+    assert_eq!(blank["status"], "ok");
+    assert_eq!(blank["items"][0]["text"], "");
+    let html = execute(&run, &s, &dir, &who, read(1), || true)
+        .await
+        .unwrap();
+    assert_eq!(html["status"], "partial");
+    assert_eq!(html["items"], json!([]));
+    assert_eq!(html["missing"], 1);
+    drop(run);
+    let fresh = gmail::Run::new(&state.batch3_state);
+    list["args"]["cursor"] = first["nextCursor"].clone();
+    for body in [list, read(0)] {
+        assert_eq!(
+            execute(&fresh, &s, &dir, &who, body, || true).await,
+            Err(ReadError::Changed)
+        );
+    }
+    assert_eq!(provider.calls.lock().unwrap().len(), 5);
+    drop(fresh);
     drop(state);
     drop(db);
     s.shutdown().await;

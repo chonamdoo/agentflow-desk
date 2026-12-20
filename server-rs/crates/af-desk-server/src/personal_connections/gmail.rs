@@ -418,13 +418,38 @@ impl Access<'_> {
             .append_pair("fields", "id,internalDate,labelIds,payload");
         let raw = self.get(url).await?;
         within(&raw, &id, &search).ok_or(ReadError::Changed)?;
-        let text = plain(&raw["payload"], 0).ok_or(ReadError::Unavailable)?;
-        let value = json!({"source":selection.source,"messageRef":selection.message_ref,"observedAt":Utc::now(),"timeZone":search.time_zone,
-            "text":text.chars().take(4096).collect::<String>(),"truncated":text.chars().nth(4096).is_some(),"untrusted":true,"format":"text/plain"});
+        let text = plain(&raw["payload"], 0);
+        let missing = usize::from(text.is_none());
+        let items: Vec<_> = text
+            .into_iter()
+            .map(|text| {
+                json!({
+                    "messageRef":selection.message_ref,
+                    "text":text.chars().take(4096).collect::<String>(),
+                    "truncated":text.chars().nth(4096).is_some(),
+                    "format":"text/plain"
+                })
+            })
+            .collect();
+        let source = Uuid::new_v4().to_string();
+        let value = json!({"items":items,"source":source,"observedAt":Utc::now(),"timeZone":search.time_zone,
+            "untrusted":true,"nextCursor":null,"missing":missing,"status":if missing==0{"ok"}else{"partial"}});
         Ok(Output {
             lease: None,
             value,
-            reference: None,
+            reference: Some((
+                source,
+                Reference {
+                    used: Arc::new(AtomicBool::new(false)),
+                    run: self.run,
+                    who: self.who.clone(),
+                    permit: self.permit.clone(),
+                    created: Instant::now(),
+                    search,
+                    messages: HashMap::new(),
+                    next: None,
+                },
+            )),
         })
     }
 }
