@@ -74,7 +74,7 @@ pub(super) fn install_schema(conn: &Connection) -> Result<(), DbError> {
             service_kind TEXT NOT NULL CHECK(service_kind IN ('gmail','slack')),
             account_id TEXT NOT NULL,
             action_kind TEXT NOT NULL CHECK(action_kind IN ('mail.send','channel.send')),
-            state TEXT NOT NULL CHECK(state IN ('draft','approval_pending','cancelled','revoked')),
+            state TEXT NOT NULL CHECK(state IN ('draft','approval_pending','sent','cancelled','revoked')),
             active_action_id TEXT,
             target_ref TEXT NOT NULL,
             payload_json TEXT,
@@ -325,6 +325,69 @@ fn load_draft_row(tx: &Connection, owner: &str, draft_id: &str) -> Result<Stored
     })
 }
 
+pub(super) fn sync_draft_with_action_on_tx(
+    tx: &Connection,
+    action_id: &str,
+    action_state: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    if !crate::write_sessions::table_exists_on_conn(tx, "personal_connector_reply_drafts")? {
+        return Ok(());
+    }
+    if action_state == "succeeded" {
+        tx.execute(
+            "UPDATE personal_connector_reply_drafts \
+             SET state = 'sent', payload_json = NULL, updated_at = ?2 \
+             WHERE active_action_id = ?1 AND state IN ('draft', 'approval_pending')",
+            params![action_id, now],
+        )?;
+    } else if matches!(
+        action_state,
+        "rejected" | "expired" | "revoked" | "failed_confirmed"
+    ) {
+        tx.execute(
+            "UPDATE personal_connector_reply_drafts \
+             SET state = 'draft', active_action_id = NULL, updated_at = ?2 \
+             WHERE active_action_id = ?1 AND state = 'approval_pending'",
+            params![action_id, now],
+        )?;
+    }
+    Ok(())
+}
+
+fn guard_active_action_before_draft_mutation(
+    tx: &Connection,
+    rec: &StoredDraftRow,
+    now: i64,
+) -> Result<(), DbError> {
+    let Some(ref active_action_id) = rec.active_action_id else {
+        return Ok(());
+    };
+    let action_state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM personal_action_approvals WHERE action_id = ?1",
+            [active_action_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match action_state.as_deref() {
+        Some("succeeded") => {
+            sync_draft_with_action_on_tx(tx, active_action_id, "succeeded", now)?;
+            Err(DbError::Conflict {
+                code: "draft_already_sent",
+                message: "Reply draft has already been sent".into(),
+            })
+        }
+        Some("claimed" | "outcome_uncertain") => Err(DbError::Conflict {
+            code: "draft_send_in_flight_or_uncertain",
+            message:
+                "Cannot modify, cancel, or resend draft while delivery is in flight or outcome is uncertain; reconcile first"
+                    .into(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 impl DeskDb {
     pub fn personal_reply_draft_available(&self, server: &WorkflowServer) -> Result<bool, DbError> {
         Ok(self.personal_connector_available(server)? || self.personal_action_available(server)?)
@@ -420,6 +483,7 @@ impl DeskDb {
                     message: "Only active drafts can be edited".into(),
                 });
             }
+            guard_active_action_before_draft_mutation(tx, &rec, now)?;
             let action_kind = PersonalActionKind::parse(&rec.action_kind).ok_or_else(denied)?;
             let normalized = normalize_action_payload(action_kind, input.raw_payload)?;
             let next_conn_id = input
@@ -490,6 +554,7 @@ impl DeskDb {
                     message: format!("Cannot cancel draft in state '{}'", rec.state),
                 });
             }
+            guard_active_action_before_draft_mutation(tx, &rec, now)?;
             if let Some(ref old_action_id) = rec.active_action_id {
                 void_personal_action_on_tx(
                     tx,
@@ -533,6 +598,7 @@ impl DeskDb {
                     message: format!("Cannot request send for draft in state '{}'", rec.state),
                 });
             }
+            guard_active_action_before_draft_mutation(tx, &rec, now)?;
             let action_kind = PersonalActionKind::parse(&rec.action_kind).ok_or_else(denied)?;
             let raw_payload: Value = rec
                 .payload_json

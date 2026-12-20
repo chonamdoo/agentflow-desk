@@ -1105,6 +1105,27 @@ async fn read_only_local_drafts_cancel_and_prompt_injection_trigger_zero_sends()
         legacy_slack_exec["error"]["code"],
         "personal_action_approval_required"
     );
+
+    let (st, ticket_err) = owner_req(
+        h.port(),
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "provider": "slack",
+            "connectorId": "slack-pa15-1",
+            "botId": env.bot_id,
+            "approvalId": "appr-bypass-1",
+            "action": "approve",
+            "payloadSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "policyEpoch": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{ticket_err}");
+    assert_eq!(
+        ticket_err["error"]["code"],
+        "personal_action_approval_required"
+    );
     assert_eq!(provider.total_writes(), 0);
 
     h.shutdown().await;
@@ -1438,6 +1459,62 @@ async fn strict_provider_targeting_rejects_attachments_reply_all_broadcast_overs
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{susp_err}");
     assert_eq!(susp_err["error"]["code"], "account_suspended");
+
+    let (owner_id, _) = db
+        .personal_install_owner(false)
+        .expect("owner lookup")
+        .expect("owner exists");
+    db.upsert_connector_with_vault_meta(
+        &json!({
+            "id": "slack-pa15-empty-allow",
+            "kind": "slack",
+            "label": "Slack Empty Allowlist",
+            "transportMode": "webhook",
+            "state": "connected",
+            "config": {
+                "apiBaseUrl": "http://slack-pa15.test/api",
+                "slackBotId": "B_BOT2"
+            },
+            "allowlist": {
+                "allowlistedChannels": []
+            }
+        }),
+        Some("vault:connector.slack-pa15-empty-allow"),
+        None,
+        None,
+    )
+    .expect("seed empty allowlist slack");
+    let empty_allow_conn = db
+        .link_verified_personal_account(&owner_id, "slack-pa15-empty-allow", "T_WS2")
+        .expect("link empty allowlist slack");
+    grant_send(
+        h.port(),
+        &empty_allow_conn,
+        &env.bot_id,
+        &env.conversation_id,
+        "channel.send",
+    )
+    .await;
+    let (st, empty_allow_err) = owner_req(
+        h.port(),
+        "POST",
+        "/api/personal-connections/reply-drafts",
+        Some(json!({
+            "connectionId": empty_allow_conn,
+            "botId": env.bot_id,
+            "conversationId": env.conversation_id,
+            "actionKind": "channel.send",
+            "payload": {
+                "workspaceId": "T_WS2",
+                "channelId": "C_ANY",
+                "botId": "B_BOT2",
+                "text": "Must fail closed when allowlistedChannels is empty"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{empty_allow_err}");
+    assert_eq!(empty_allow_err["error"]["code"], "channel_not_allowlisted");
     assert_eq!(provider.total_writes(), 0);
 
     h.shutdown().await;
@@ -1635,6 +1712,33 @@ async fn edit_recipient_change_and_account_switch_invalidate_approval_and_delive
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{replay3}");
+    assert_eq!(provider.gmail_writes(), 1);
+
+    let (st, sent_draft) = owner_req(
+        h.port(),
+        "GET",
+        &format!("/api/personal-connections/reply-drafts/{draft_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent_draft}");
+    assert_eq!(sent_draft["draft"]["state"], "sent");
+    assert!(sent_draft["draft"]["payload"].is_null());
+
+    let (st, edit_after_send) = owner_req(
+        h.port(),
+        "PUT",
+        &format!("/api/personal-connections/reply-drafts/{draft_id}"),
+        Some(json!({
+            "payload": {
+                "to": ["alice@example.com"],
+                "subject": "Re: Project Sync",
+                "body": "Second send attempt via same draft"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{edit_after_send}");
     assert_eq!(provider.gmail_writes(), 1);
 
     {
@@ -1843,6 +1947,25 @@ async fn offline_uncertain_concurrent_double_approve_and_reconnect_reconcile_pre
     assert_eq!(st, StatusCode::CONFLICT, "{retry_err}");
     assert_eq!(provider.gmail_writes(), 1);
 
+    let (st, edit_uncertain_err) = owner_req(
+        port,
+        "PUT",
+        &format!("/api/personal-connections/reply-drafts/{did}"),
+        Some(json!({
+            "payload": {
+                "to": ["alice@example.com"],
+                "subject": "Re: Uncertain Delivery",
+                "body": "Attempt to detach during uncertain state"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{edit_uncertain_err}");
+    assert_eq!(
+        edit_uncertain_err["error"]["code"],
+        "draft_send_in_flight_or_uncertain"
+    );
+
     provider.set_mode(ProviderMode::Normal);
     let lookups_before = provider.lookups();
     let (st, reconciled) = owner_req(
@@ -1858,6 +1981,17 @@ async fn offline_uncertain_concurrent_double_approve_and_reconnect_reconcile_pre
     assert_eq!(reconciled["externalRef"], "gmail_sent_1");
     assert_eq!(provider.gmail_writes(), 1);
     assert!(provider.lookups() > lookups_before);
+
+    let (st, reconciled_draft) = owner_req(
+        port,
+        "GET",
+        &format!("/api/personal-connections/reply-drafts/{did}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reconciled_draft}");
+    assert_eq!(reconciled_draft["draft"]["state"], "sent");
+    assert!(reconciled_draft["draft"]["payload"].is_null());
 
     provider.set_mode(ProviderMode::DropAfterWrite);
     let (st, slack_draft) = owner_req(

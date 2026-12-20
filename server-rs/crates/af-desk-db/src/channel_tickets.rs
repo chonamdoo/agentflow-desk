@@ -192,6 +192,12 @@ fn resolve_ticket_connector_on_tx(
                     message: "Connector is paused and cannot issue delivery tickets".to_string(),
                 });
             }
+            if crate::personal_connections::is_personal_connector_on_conn(tx, cid)? {
+                return Err(DbError::Conflict {
+                    code: "personal_action_approval_required",
+                    message: "Personal connectors must use the unified /api/personal-connections/actions approval path".to_string(),
+                });
+            }
             return Ok(Some(cid.to_string()));
         }
     }
@@ -207,6 +213,12 @@ fn resolve_ticket_connector_on_tx(
         return Ok(None);
     }
     if ids[0].eq_ignore_ascii_case(provider) {
+        if crate::personal_connections::is_personal_connector_on_conn(tx, &ids[0])? {
+            return Err(DbError::Conflict {
+                code: "personal_action_approval_required",
+                message: "Personal connectors must use the unified /api/personal-connections/actions approval path".to_string(),
+            });
+        }
         return Ok(Some(ids[0].clone()));
     }
     if ids.len() == 1 {

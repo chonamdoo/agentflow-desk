@@ -547,23 +547,28 @@ pub(crate) fn read_permit(
     Ok(permit)
 }
 
+pub(crate) fn is_personal_connector_on_conn(
+    tx: &Connection,
+    connector_id: &str,
+) -> Result<bool, DbError> {
+    let has_conn: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM personal_connections WHERE connector = ?1)",
+        [connector_id],
+        |r| r.get(0),
+    )?;
+    if has_conn {
+        return Ok(true);
+    }
+    let oauth_src: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM personal_oauth_sources WHERE connector = ?1)",
+        [connector_id],
+        |r| r.get(0),
+    )?;
+    Ok(oauth_src)
+}
+
 impl DeskDb {
     pub fn is_personal_connector(&self, connector_id: &str) -> Result<bool, DbError> {
-        self.with_conn(|tx| {
-            let active_conn: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM personal_connections WHERE connector = ?1 AND status = 'active')",
-                [connector_id],
-                |r| r.get(0),
-            )?;
-            if active_conn {
-                return Ok(true);
-            }
-            let oauth_src: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM personal_oauth_sources WHERE connector = ?1)",
-                [connector_id],
-                |r| r.get(0),
-            )?;
-            Ok(oauth_src)
-        })
+        self.with_conn(|tx| is_personal_connector_on_conn(tx, connector_id))
     }
 }

@@ -397,6 +397,20 @@ pub(crate) async fn handle_chat_message(
     ctx: &Batch3Context<'_>,
     bot_id: String,
 ) -> Response<Full<Bytes>> {
+    let cap_open = match ctx.state.personal_workflow_server.clone() {
+        Some(server) => run_db(ctx.db, move |db| db.personal_reply_draft_available(&server))
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
+    if !cap_open {
+        return with_no_store(crate::capability::unavailable_response(
+            crate::capability::Capability::PersonalConnectorRead,
+            crate::capability::Reason::Disabled,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
     let actor = match require_host_owner(ctx) {
         Ok(a) => a,
         Err(resp) => return *resp,

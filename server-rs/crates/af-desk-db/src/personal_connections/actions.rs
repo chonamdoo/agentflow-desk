@@ -1102,22 +1102,37 @@ pub(super) fn validate_slack_target_binding(
             "workspaceId is required for Slack reply drafts",
         ));
     }
-    if let Some(raw_allow) = allowlist_json
-        && let Ok(parsed) = serde_json::from_str::<Value>(raw_allow)
-        && let Some(arr) = parsed.get("allowlistedChannels").and_then(Value::as_array)
-    {
-        let allowed: Vec<&str> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !allowed.is_empty() && !allowed.iter().any(|c| *c == payload.channel_id) {
+    let parsed_allowlist = allowlist_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|val| {
+            val.get("allowlistedChannels")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+        });
+    match parsed_allowlist {
+        Some(allowed) if !allowed.is_empty() => {
+            if !allowed.iter().any(|c| c == &payload.channel_id) {
+                return Err(DbError::Forbidden {
+                    code: "channel_not_allowlisted",
+                    message: "channelId is not in the Slack connector allowlist".into(),
+                });
+            }
+        }
+        _ if require_explicit_workspace_and_bot => {
             return Err(DbError::Forbidden {
                 code: "channel_not_allowlisted",
-                message: "channelId is not in the Slack connector allowlist".into(),
+                message: "Slack connector must configure allowlistedChannels for personal replies"
+                    .into(),
             });
         }
+        _ => {}
     }
     let configured_bot_id = config_json_nonsecret
         .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
@@ -1131,13 +1146,21 @@ pub(super) fn validate_slack_target_binding(
                 .map(str::to_owned)
         });
     if let Some(ref bid) = payload.bot_id {
-        if let Some(ref expected) = configured_bot_id
-            && bid != expected
-        {
-            return Err(DbError::Conflict {
-                code: "slack_bot_mismatch",
-                message: "botId does not match the bound Slack bot".into(),
-            });
+        match configured_bot_id {
+            Some(ref expected) if bid != expected => {
+                return Err(DbError::Conflict {
+                    code: "slack_bot_mismatch",
+                    message: "botId does not match the bound Slack bot".into(),
+                });
+            }
+            None if require_explicit_workspace_and_bot => {
+                return Err(DbError::Conflict {
+                    code: "slack_bot_mismatch",
+                    message: "Slack connector must configure slackBotId for personal replies"
+                        .into(),
+                });
+            }
+            _ => {}
         }
     } else if require_explicit_workspace_and_bot {
         return Err(invalid_input(
@@ -1156,12 +1179,13 @@ fn validate_provider_target_binding(
     if action_kind == PersonalActionKind::ChannelSend {
         let parsed: ChannelSendPayload = serde_json::from_value(canonical_payload.clone())
             .map_err(|_| invalid_input("invalid_action_payload", "Invalid channel.send payload"))?;
+        let strict = parsed.workspace_id.is_some() || parsed.bot_id.is_some();
         validate_slack_target_binding(
             &live.account_id,
             live.allowlist_json.as_deref(),
             live.config_json_nonsecret.as_deref(),
             &parsed,
-            false,
+            strict,
         )?;
     }
     Ok(())
@@ -1548,6 +1572,7 @@ pub(crate) fn revoke_pending_personal_actions_on_estop_on_tx(
              WHERE action_id = ?1 AND state IN ('proposed', 'pending_approval')",
             params![row.action_id, now],
         )?;
+        super::reply_drafts::sync_draft_with_action_on_tx(tx, &row.action_id, "revoked", now)?;
         append_audit_on_tx(
             tx,
             &AuditInsert {
@@ -1616,6 +1641,7 @@ pub(crate) fn revoke_pending_personal_actions_for_connection_on_tx(
              WHERE action_id = ?1 AND state IN ('proposed', 'pending_approval')",
             params![row.action_id, now],
         )?;
+        super::reply_drafts::sync_draft_with_action_on_tx(tx, &row.action_id, "revoked", now)?;
         append_audit_on_tx(
             tx,
             &AuditInsert {
@@ -1677,6 +1703,7 @@ pub(crate) fn reject_personal_action_for_approval_on_tx(
          WHERE action_id = ?1 AND state IN ('proposed', 'pending_approval')",
         params![action_id, now],
     )?;
+    super::reply_drafts::sync_draft_with_action_on_tx(tx, &action_id, "rejected", now)?;
     append_audit_on_tx(
         tx,
         &AuditInsert {
@@ -2505,6 +2532,7 @@ impl DeskDb {
                  WHERE action_id = ?1 AND state IN ('proposed', 'pending_approval')",
                 params![rec.action_id, outcome_code, now],
             )?;
+            super::reply_drafts::sync_draft_with_action_on_tx(tx, &rec.action_id, "rejected", now)?;
             append_audit_on_tx(
                 tx,
                 &AuditInsert {
@@ -2976,6 +3004,12 @@ impl DeskDb {
                     message: "Action lease is no longer claimed".into(),
                 });
             }
+            super::reply_drafts::sync_draft_with_action_on_tx(
+                tx,
+                &rec.action_id,
+                next_state,
+                now,
+            )?;
             append_audit_on_tx(
                 tx,
                 &AuditInsert {
@@ -3123,6 +3157,12 @@ impl DeskDb {
                     now,
                 ],
             )?;
+            super::reply_drafts::sync_draft_with_action_on_tx(
+                tx,
+                &rec.action_id,
+                next_state,
+                now,
+            )?;
             append_audit_on_tx(
                 tx,
                 &AuditInsert {
@@ -3237,8 +3277,10 @@ pub(super) fn void_personal_action_on_tx(
     outcome_code: &str,
     now: i64,
 ) -> Result<(), DbError> {
-    let Ok(rec) = load_action_row(tx, owner, action_id) else {
-        return Ok(());
+    let rec = match load_action_row(tx, owner, action_id) {
+        Ok(r) => r,
+        Err(DbError::NotFound { .. }) => return Ok(()),
+        Err(err) => return Err(err),
     };
     if !matches!(rec.state.as_str(), "proposed" | "pending_approval") {
         return Ok(());
@@ -3396,6 +3438,24 @@ pub(super) fn propose_and_request_approval_on_tx(
             normalized.canonical_json,
             now,
         ],
+    )?;
+    append_audit_on_tx(
+        tx,
+        &AuditInsert {
+            action_id: &action_id,
+            effect_id: &effect_id,
+            event_kind: "proposed",
+            actor: &input.actor.actor,
+            device_id: &input.actor.device_id,
+            action_kind: input.action_kind.as_str(),
+            connection_id: &input.connection_id,
+            target_ref: &normalized.target_ref,
+            outcome: "proposed",
+            outcome_code: "ok",
+            external_ref: None,
+            permission_version: live.permission_version,
+            now,
+        },
     )?;
     append_audit_on_tx(
         tx,
