@@ -1,0 +1,296 @@
+import type { ScheduledRun } from "@codeden/contracts";
+import { Link } from "@tanstack/react-router";
+import { ChevronLeft, ChevronRight } from "lucide-react";
+import { type ReactNode, useState } from "react";
+import { InfoHint } from "@/components/common/info-hint";
+import { useNow } from "@/components/factory-view/hooks";
+import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
+
+type Mode = "day" | "week" | "month";
+
+function deviceDay(instant: Date) {
+  return new Date(Date.UTC(instant.getFullYear(), instant.getMonth(), instant.getDate(), 12));
+}
+function day(d: Date, offset = 0) {
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + offset, 12));
+}
+
+export function moveCalendar(date: Date, mode: Mode, direction: number) {
+  if (mode !== "month") return day(date, direction * (mode === "week" ? 7 : 1));
+  const start = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + direction, 1, 12));
+  const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0, 12));
+  return day(start, Math.min(date.getUTCDate(), end.getUTCDate()) - 1);
+}
+
+export function calendarDays(date: Date, mode: Mode) {
+  if (mode === "day") return [day(date)];
+  const first = mode === "week" ? day(date) : day(date, 1 - date.getUTCDate());
+  const pad = (first.getUTCDay() + 6) % 7;
+  const daysInMonth = new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  const length = mode === "week" ? 7 : Math.ceil((daysInMonth + pad) / 7) * 7;
+  return Array.from({ length }, (_, i) => day(first, i - pad));
+}
+
+export function ScheduleCalendar({
+  projects,
+  runs,
+  children,
+}: {
+  runs: readonly ScheduledRun[];
+  projects: ReadonlyMap<string, { id: string; name: string }>;
+  children: ReactNode;
+}) {
+  const { lang } = useI18n();
+  const ko = lang === "ko";
+  const [mode, setMode] = useState<Mode>("week");
+  const [selected, setSelected] = useState<Date | null>(null);
+  const now = useNow();
+  const today = deviceDay(new Date(now));
+  const anchor = selected ?? today;
+  const days = calendarDays(anchor, mode);
+  const dateFormat = new Intl.DateTimeFormat(lang, {
+    timeZone: "UTC",
+    year:
+      mode === "week" && days[0]?.getUTCFullYear() === days[6]?.getUTCFullYear()
+        ? undefined
+        : "numeric",
+    month: "long",
+    day: mode === "month" ? undefined : "numeric",
+    weekday: mode === "day" ? "short" : undefined,
+  });
+  const weekday = new Intl.DateTimeFormat(lang, { timeZone: "UTC", weekday: "short" });
+  const time = new Intl.DateTimeFormat(lang, {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  const current =
+    mode === "week"
+      ? dateFormat.formatRange(days[0] ?? anchor, days[6] ?? anchor)
+      : dateFormat.format(anchor);
+  const modes = {
+    day: ko ? "일간" : "Day",
+    week: ko ? "주간" : "Week",
+    month: ko ? "월간" : "Month",
+  };
+  const grouped = new Map<number, ScheduledRun[]>();
+  for (const run of runs) {
+    const key = deviceDay(new Date(run.at)).getTime();
+    const group = grouped.get(key) ?? [];
+    group.push(run);
+    grouped.set(key, group);
+  }
+
+  const date = new Intl.DateTimeFormat(lang, {
+    timeZone: "UTC",
+    month: "long",
+    day: "numeric",
+    weekday: "short",
+  });
+  const entries = grouped.get(anchor.getTime()) ?? [];
+  const later = runs.filter((run) => deviceDay(new Date(run.at)).getTime() > anchor.getTime());
+  const zone = time.resolvedOptions().timeZone;
+  function list(items: readonly ScheduledRun[], preview: boolean) {
+    if (!items.length)
+      return (
+        <p className="rounded-[var(--r-lg)] border bg-card p-[var(--s4u)] text-sm text-muted-foreground">
+          {preview
+            ? ko
+              ? "이후에 표시할 일정이 없습니다."
+              : "No later runs to display."
+            : ko
+              ? "이 날짜에 표시할 일정이 없습니다."
+              : "No runs to display on this date."}
+        </p>
+      );
+    return (
+      <ul className="divide-y rounded-[var(--r-lg)] border bg-card">
+        {items.map((run) => {
+          const project = run.projectId ? projects.get(run.projectId) : null;
+          const at = new Date(run.at);
+          return (
+            <li
+              key={JSON.stringify([run.automationId, run.projectId, run.at])}
+              className="flex items-center gap-[var(--s3u)] p-[var(--s4u)] text-sm"
+            >
+              {!preview && (
+                <time className="text-xl font-bold tabular-nums text-primary" dateTime={run.at}>
+                  {time.format(at)}
+                </time>
+              )}
+              <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                <p className={`font-semibold ${run.skipped ? "line-through" : ""}`}>{run.name}</p>
+                {run.skipped && <span className="text-xs">{ko ? "건너뜀" : "Skipped"}</span>}
+                <div className="mt-[var(--s1u)] text-xs text-muted-foreground">
+                  {preview && (
+                    <time dateTime={run.at}>
+                      {date.format(deviceDay(at))} · {time.format(at)} ·{" "}
+                    </time>
+                  )}
+                  {project?.name ??
+                    (run.projectId
+                      ? ko
+                        ? "프로젝트 미확인"
+                        : "Unknown project"
+                      : ko
+                        ? "전체 프로젝트"
+                        : "All projects")}
+                </div>
+              </div>
+              {project && (
+                <Link
+                  to="/projects/$projectId/automations"
+                  params={{ projectId: project.id }}
+                  title={ko ? "일정 관리" : "Manage"}
+                  aria-label={ko ? "일정 관리" : "Manage"}
+                  className="grid size-11 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-accent"
+                >
+                  <ChevronRight className="size-4" />
+                </Link>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    );
+  }
+  return (
+    <div className="grid min-w-0 items-start gap-[var(--s5u)] lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+      <section
+        data-testid="schedule-calendar"
+        className="min-w-0 space-y-[var(--s3u)]"
+        aria-label={ko ? "일정 달력" : "Schedule calendar"}
+      >
+        <div className="flex items-center justify-between gap-[var(--s1u)]">
+          <h2 aria-live="polite" className="text-base font-bold tracking-tight sm:text-xl">
+            {current}
+          </h2>
+          <div className="flex shrink-0 items-center">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="size-11"
+              aria-label={ko ? "이전" : "Previous"}
+              onClick={() => setSelected(moveCalendar(anchor, mode, -1))}
+            >
+              <ChevronLeft />
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              className="min-h-11 min-w-11"
+              onClick={() => setSelected(null)}
+            >
+              {ko ? "오늘" : "Today"}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="size-11"
+              aria-label={ko ? "다음" : "Next"}
+              onClick={() => setSelected(moveCalendar(anchor, mode, 1))}
+            >
+              <ChevronRight />
+            </Button>
+          </div>
+        </div>
+        <div className="flex items-center gap-[var(--s1_5u)]">
+          <fieldset
+            aria-label={ko ? "일정 보기" : "View"}
+            className="grid min-w-0 flex-1 grid-cols-3 rounded-[var(--r-lg)] bg-muted p-[var(--s1u)]"
+          >
+            {(["day", "week", "month"] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={mode === value}
+                onClick={() => setMode(value)}
+                className="min-h-11 rounded-[var(--r-md)] text-sm font-semibold text-muted-foreground aria-pressed:bg-card aria-pressed:text-primary"
+              >
+                {modes[value]}
+              </button>
+            ))}
+          </fieldset>
+          <InfoHint
+            label={ko ? "시간 표시 기준" : "Time zone"}
+            side="bottom"
+            className="size-11 after:inset-0 pointer-coarse:after:inset-0 [&_svg]:size-4"
+          >
+            {ko ? "이 기기의 시간으로 표시합니다." : "Times use this device’s time zone."}
+            {zone ? ` (${zone})` : ""}
+          </InfoHint>
+        </div>
+        {mode !== "day" && (
+          <div className="grid grid-cols-7 items-center rounded-[var(--r-lg)] border bg-card py-[var(--s2u)] text-center text-sm">
+            {days.slice(0, 7).map((d) => (
+              <span key={d.getUTCDay()} className="py-[var(--s1u)] text-xs text-muted-foreground">
+                {weekday.format(d)}
+              </span>
+            ))}
+            {days.map((d) => {
+              const key = d.getTime();
+              if (mode === "month" && d.getUTCMonth() !== anchor.getUTCMonth())
+                return <span key={key} />;
+              const busy = grouped.has(key);
+              const full = d.toLocaleDateString(lang, { timeZone: "UTC", dateStyle: "full" });
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className="group relative grid min-h-11 place-items-center rounded-[var(--r-md)] hover:bg-accent"
+                  aria-label={busy ? full + (ko ? " 일정 있음" : " has runs") : full}
+                  aria-current={key === today.getTime() ? "date" : undefined}
+                  aria-pressed={key === anchor.getTime()}
+                  onClick={() => setSelected(d)}
+                >
+                  <span className="grid size-8 place-items-center rounded-full group-aria-pressed:bg-primary group-aria-pressed:font-semibold group-aria-pressed:text-primary-foreground">
+                    {d.getUTCDate()}
+                  </span>
+                  {busy && (
+                    <span
+                      aria-hidden
+                      className="absolute bottom-0 size-1 rounded-full bg-primary"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {runs.length === 0 ? (
+          children
+        ) : (
+          <div className="space-y-[var(--s2u)]">
+            <div className="flex items-center justify-between gap-[var(--s2u)]">
+              <h3 aria-live="polite" className="font-semibold">
+                {mode === "day"
+                  ? ko
+                    ? "선택한 날의 일정"
+                    : "Selected day"
+                  : ko
+                    ? `${date.format(anchor)} 일정`
+                    : date.format(anchor)}
+              </h3>
+              <span className="rounded-full bg-accent px-[var(--s2u)] py-[var(--s1u)] text-xs font-semibold text-primary">
+                {ko ? `${entries.length}건` : entries.length}
+              </span>
+            </div>
+            {list(entries, false)}
+          </div>
+        )}
+      </section>
+      <aside className="min-w-0 space-y-[var(--s3u)]">
+        <h2 className="text-base font-semibold">{ko ? "이후 예정" : "Later runs"}</h2>
+        {list(later, true)}
+        <p className="text-xs text-muted-foreground">
+          {ko
+            ? "서버가 제공한 다음 실행만 최대 20건 표시합니다."
+            : "Only the next runs supplied by the server are shown (up to 20)."}
+        </p>
+      </aside>
+    </div>
+  );
+}
