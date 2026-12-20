@@ -244,16 +244,26 @@ private final class SuspendedStartVoiceAudioPipeline: VoiceAudioPipelineProvidin
 
 final class ComposerVoiceTests: XCTestCase {
     @MainActor
-    func testToolbarWaitsForFinalTextAndOnlySendsOnceOnExplicitSend() async {
+    private func waitForVoice(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(condition(), "Voice state was not reached", file: file, line: line)
+    }
+
+    @MainActor
+    func testToolbarWaitsForFinalTextAndOnlySendsOnceOnExplicitSend() async throws {
         for send in [false, true] {
             let auth = StubVoiceAuthorizationProvider(speech: .granted, microphone: .granted)
             let pipeline = StubVoiceAudioPipeline()
             let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline)
             var draft = "기존 초안"
             controller.toggleListening(currentText: draft, includePartialResults: false) { draft = $0 }
-            for _ in 0..<30 where !controller.state.isListening { await Task.yield() }
+            try await waitForVoice { controller.state.isListening }
+            XCTAssertTrue(controller.state.isListening)
             pipeline.emitTranscript("중간", isFinal: false, sequence: 1)
-            for _ in 0..<20 where controller.state != .listening(partialText: "중간") { await Task.yield() }
+            try await waitForVoice { controller.state == .listening(partialText: "중간") }
             XCTAssertEqual(controller.state, .listening(partialText: "중간"))
             XCTAssertEqual(draft, "기존 초안")
             controller.finishDictation(send: send)
@@ -262,7 +272,7 @@ final class ComposerVoiceTests: XCTestCase {
             XCTAssertTrue(controller.isFinishing)
             XCTAssertNil(controller.pendingSend)
             pipeline.emitTranscript("최종", isFinal: true, sequence: 2)
-            for _ in 0..<30 where controller.isFinishing { await Task.yield() }
+            try await waitForVoice { !controller.isFinishing }
             XCTAssertEqual(draft, "기존 초안 최종")
             XCTAssertFalse(controller.isFinishing)
             XCTAssertFalse(controller.consumeSend(currentText: "기존 초안"))
@@ -272,7 +282,32 @@ final class ComposerVoiceTests: XCTestCase {
     }
 
     @MainActor
-    func testDestinationChangeRejectsActiveRecognitionAndPendingSendEvenWithIdenticalDrafts() async {
+    func testUnchangedDestinationAcceptsMatchingFinalDraftExactlyOnce() async throws {
+        let original = VoiceDestination(hostID: "a", pairedGeneration: 1, roomID: "alpha", reply: .auto)
+        let auth = StubVoiceAuthorizationProvider(speech: .granted, microphone: .granted)
+        let pipeline = StubVoiceAudioPipeline()
+        let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline)
+        var draft = "동일"
+        controller.startDictation(currentText: draft, destination: original) { draft = $0 }
+        try await waitForVoice { controller.state.isListening }
+        XCTAssertTrue(controller.state.isListening)
+        controller.finishDictation(send: true)
+        XCTAssertTrue(controller.isFinishing)
+        XCTAssertEqual(pipeline.finishCount, 1)
+        pipeline.emitTranscript("최종", isFinal: true, sequence: 1)
+        try await waitForVoice { !controller.isFinishing }
+        XCTAssertEqual(draft, "동일 최종")
+        XCTAssertEqual(controller.pendingSend, draft)
+        controller.invalidateIfChanged(original)
+        XCTAssertFalse(controller.consumeSend(currentText: "동일", destination: original))
+        XCTAssertEqual(controller.pendingSend, draft)
+        XCTAssertTrue(controller.consumeSend(currentText: draft, destination: original))
+        XCTAssertNil(controller.pendingSend)
+        XCTAssertFalse(controller.consumeSend(currentText: draft, destination: original))
+    }
+
+    @MainActor
+    func testDestinationChangeRejectsActiveRecognitionAndPendingSendEvenWithIdenticalDrafts() async throws {
         let original = VoiceDestination(hostID: "a", pairedGeneration: 1, roomID: "alpha", reply: .auto)
         for changed in [
             VoiceDestination(hostID: "b", pairedGeneration: 1, roomID: "alpha", reply: .auto),
@@ -286,34 +321,45 @@ final class ComposerVoiceTests: XCTestCase {
             let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline)
             var draft = "동일"
             controller.startDictation(currentText: draft, destination: original) { draft = $0 }
-            for _ in 0..<50 where !controller.state.isListening { await Task.yield() }
+            try await waitForVoice { controller.state.isListening }
+            XCTAssertTrue(controller.state.isListening)
             controller.finishDictation(send: true)
+            XCTAssertTrue(controller.isFinishing)
+            XCTAssertEqual(pipeline.finishCount, 1)
             controller.invalidateIfChanged(changed)
+            XCTAssertFalse(controller.state.isActive)
+            XCTAssertFalse(controller.isFinishing)
             pipeline.emitTranscript("이전 방", isFinal: true, sequence: 1)
             await Task.yield()
             XCTAssertEqual(draft, "동일")
             XCTAssertNil(controller.pendingSend)
             controller.startDictation(currentText: draft, destination: original) { draft = $0 }
-            for _ in 0..<50 where !controller.state.isListening { await Task.yield() }
+            try await waitForVoice { controller.state.isListening }
+            XCTAssertTrue(controller.state.isListening)
             controller.finishDictation(send: true)
+            XCTAssertTrue(controller.isFinishing)
+            XCTAssertEqual(pipeline.finishCount, 2)
             pipeline.emitTranscript("최종", isFinal: true, sequence: 1)
-            for _ in 0..<50 where controller.isFinishing { await Task.yield() }
+            try await waitForVoice { !controller.isFinishing }
             XCTAssertEqual(controller.pendingSend, "동일 최종")
             XCTAssertFalse(controller.consumeSend(currentText: draft, destination: changed))
+            XCTAssertEqual(controller.pendingSend, "동일 최종")
             controller.invalidateIfChanged(changed)
+            XCTAssertNil(controller.pendingSend)
             XCTAssertFalse(controller.consumeSend(currentText: draft, destination: original))
         }
     }
 
     @MainActor
-    func testToolbarCancellationErrorEditAndEmptyResultNeverSubmitDraft() async {
+    func testToolbarCancellationErrorEditAndEmptyResultNeverSubmitDraft() async throws {
         for event in ["cancel", "error", "manual", "empty", "background"] {
             let auth = StubVoiceAuthorizationProvider(speech: .granted, microphone: .granted)
             let pipeline = StubVoiceAudioPipeline()
             let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline)
             var draft = "초안"
             controller.toggleListening(currentText: draft, includePartialResults: false) { draft = $0 }
-            for _ in 0..<30 where !controller.state.isListening { await Task.yield() }
+            try await waitForVoice { controller.state.isListening }
+            XCTAssertTrue(controller.state.isListening)
             controller.finishDictation(send: true)
             XCTAssertTrue(controller.isFinishing)
             switch event {
@@ -325,7 +371,7 @@ final class ComposerVoiceTests: XCTestCase {
             case "background": controller.handleAudioSessionEvent(.didEnterBackground)
             default: controller.stopListening()
             }
-            for _ in 0..<30 where controller.isFinishing { await Task.yield() }
+            try await waitForVoice { !controller.isFinishing }
             XCTAssertFalse(controller.isFinishing)
             pipeline.emitTranscript("늦은 결과", isFinal: true, sequence: 2)
             await Task.yield()
