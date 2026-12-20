@@ -49,6 +49,9 @@ import com.agentflow.mobile.domain.starter.StarterIssuesDraftPolicy
 import com.agentflow.mobile.domain.starter.StarterIssuesRepository
 import com.agentflow.mobile.domain.starter.StarterIssuesRequestGuard
 import com.agentflow.mobile.domain.starter.StarterPreSendOutcome
+import com.agentflow.mobile.domain.subagent.SubagentControlCoordinator
+import com.agentflow.mobile.domain.subagent.SubagentStopBeginResult
+import com.agentflow.mobile.domain.subagent.SubagentUiState
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.ProjectSessionStarterCopy
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -62,6 +65,7 @@ import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -139,6 +143,12 @@ data class ProjectSessionStarterActions(
 )
 
 @Immutable
+data class ProjectSessionSubagentActions(
+    val onStopSubagent: (itemId: String) -> Unit = {},
+    val onDismissNotice: (itemId: String) -> Unit = {},
+)
+
+@Immutable
 data class ProjectSessionUiState(
     val sessionId: String = "",
     val projectName: String = "",
@@ -160,6 +170,7 @@ data class ProjectSessionUiState(
     val workItems: SessionWorkItemsUiState = SessionWorkItemsUiState(),
     val starter: ProjectSessionStarterUiState = ProjectSessionStarterUiState(),
     val recall: ProjectSessionRecallUiState = ProjectSessionRecallUiState(),
+    val subagents: SubagentUiState = SubagentUiState(),
 ) {
     val canSubmitChoice: Boolean
         get() = !isSending &&
@@ -270,6 +281,15 @@ class ProjectSessionViewModel internal constructor(
     private var pendingRecallFingerprint: PendingRecallSendFingerprint? = null
     private var pendingRecallClientMessageId: String? = null
     private var visibleSessionId: String? = null
+    private val subagentCoordinator = SubagentControlCoordinator()
+    private val subagentStopJobs = mutableMapOf<String, Job>()
+    private var subagentStopEpoch: Long = 0L
+    private var hasSeenRealtimeDisconnect: Boolean = false
+
+    val subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(
+        onStopSubagent = ::stopSubagent,
+        onDismissNotice = ::dismissSubagentNotice,
+    )
 
     val workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(
         onRefresh = ::refreshWorkItems,
@@ -402,11 +422,19 @@ class ProjectSessionViewModel internal constructor(
         val wasVisible = visibleSessionId == sessionId
         visibleSessionId = sessionId
         mutableState.value = if (sameSession) {
+            val nextSubagents = if (!wasVisible) {
+                cancelSubagentStopJobs()
+                hasSeenRealtimeDisconnect = false
+                subagentCoordinator.clearAllControlIds()
+            } else {
+                current.subagents
+            }
             current.copy(
                 projectName = projectName.ifBlank { current.projectName },
                 session = current.session ?: cachedSession,
                 errorMessage = null,
                 isConnectionLost = false,
+                subagents = nextSubagents,
             )
         } else {
             saveCurrentSessionDraft()
@@ -433,6 +461,9 @@ class ProjectSessionViewModel internal constructor(
             starterRevalidationJob?.cancel()
             starterRevalidationJob = null
             cancelRecallJobs(resetIdempotency = true)
+            cancelSubagentStopJobs()
+            hasSeenRealtimeDisconnect = false
+            val resetSubagents = subagentCoordinator.reset(sessionId)
             starterRequestGuard.invalidate()
             workItemsGeneration += 1L
             workItemsHistoryGeneration += 1L
@@ -448,6 +479,7 @@ class ProjectSessionViewModel internal constructor(
                 attachments = restoredDraft.attachments,
                 isLoading = true,
                 turnStartedAtEpochMs = cachedSession?.takeIf { it.isActiveTurn }?.let { resolveTurnStartMs(it.updatedAtEpochMs) },
+                subagents = resetSubagents,
             )
         }
         ensureRealtime(sessionId)
@@ -480,13 +512,16 @@ class ProjectSessionViewModel internal constructor(
         starterRevalidationJob?.cancel()
         starterRevalidationJob = null
         cancelRecallJobs(resetIdempotency = false)
+        cancelSubagentStopJobs()
+        val clearedSubagents = subagentCoordinator.clearAllControlIds()
         starterRequestGuard.invalidate()
         workItemsGeneration += 1L
         workItemsHistoryGeneration += 1L
         workItemsSessionEpoch += 1L
         val current = mutableState.value
         if (sessionId == null || current.sessionId == sessionId) {
-            if (current.workItems.isMutating ||
+            if (current.subagents != clearedSubagents ||
+                current.workItems.isMutating ||
                 current.workItems.isLoading ||
                 current.workItems.isLoadingHistory ||
                 current.starter.isLoading ||
@@ -520,6 +555,7 @@ class ProjectSessionViewModel internal constructor(
                         revokingMemoryId = null,
                         pendingRevokeMemory = null,
                     ),
+                    subagents = clearedSubagents,
                 )
             }
         }
@@ -548,13 +584,16 @@ class ProjectSessionViewModel internal constructor(
                 starterRevalidationJob?.cancel()
                 starterRevalidationJob = null
                 cancelRecallJobs(resetIdempotency = false)
+                cancelSubagentStopJobs()
+                val clearedSubagents = subagentCoordinator.clearAllControlIds()
                 starterRequestGuard.invalidate()
                 workItemsGeneration += 1L
                 workItemsHistoryGeneration += 1L
                 workItemsSessionEpoch += 1L
                 val current = mutableState.value
                 if (current.sessionId == sessionId && (
-                        current.workItems.isMutating ||
+                        current.subagents != clearedSubagents ||
+                            current.workItems.isMutating ||
                             current.workItems.isLoading ||
                             current.workItems.isLoadingHistory ||
                             current.starter.isLoading ||
@@ -578,6 +617,7 @@ class ProjectSessionViewModel internal constructor(
                             isLoading = false,
                             isRevalidatingForSend = false,
                         ),
+                        subagents = clearedSubagents,
                         recall = current.recall.copy(
                             isVerifyingForSend = false,
                             isSearching = false,
@@ -614,9 +654,22 @@ class ProjectSessionViewModel internal constructor(
         if (realtimeJob?.isActive == true && visibleSessionId == sessionId) return
         realtimeJob?.cancel()
         realtimeJob = viewModelScope.launch {
-            rt.observeEvents().collect { event ->
+            rt.observeSessionEvents().collect { event ->
                 if (visibleSessionId != sessionId || mutableState.value.sessionId != sessionId) return@collect
                 when (event) {
+                    is DeskRealtimeEvent.SubagentItemUpdated -> {
+                        if (event.sessionId == sessionId) {
+                            subagentCoordinator.applyRealtimeEvent(event)?.let { next ->
+                                mutableState.value = mutableState.value.copy(subagents = next)
+                            }
+                        }
+                    }
+                    is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
+                        hasSeenRealtimeDisconnect = true
+                        cancelSubagentStopJobs()
+                        val cleared = subagentCoordinator.clearAllControlIds()
+                        mutableState.value = mutableState.value.copy(subagents = cleared)
+                    }
                     is DeskRealtimeEvent.AgentTurnProgress -> {
                         if (event.sessionId == sessionId) {
                             val turnId = event.turnId.trim()
@@ -686,19 +739,26 @@ class ProjectSessionViewModel internal constructor(
                         }
                     }
                     is DeskRealtimeEvent.Reconnected -> {
-                        loadInternal(
-                            sessionId = sessionId,
-                            forcePoll = isTurnLikelyActive(mutableState.value),
-                            suppressFailureUi = mutableState.value.messages.isNotEmpty(),
-                        )
-                        loadWorkItemsInternal(sessionId, preserveError = false)
-                        if (mutableState.value.workItems.showHistory) {
-                            loadWorkItemHistoryInternal(sessionId, mutableState.value.workItems.historyFilterItemId)
-                        }
-                        val currentProjectId = mutableState.value.session?.projectId?.trim().orEmpty()
-                        if (mutableState.value.messages.isEmpty() && currentProjectId.isNotEmpty() && mutableState.value.session?.isArchived != true) {
-                            loadStarterIssuesInternal(sessionId, currentProjectId)
-                            loadNextSessionMemoriesInternal(sessionId, currentProjectId)
+                        val isRealReconnect = event.reason != "ws_connected" || hasSeenRealtimeDisconnect
+                        if (isRealReconnect) {
+                            hasSeenRealtimeDisconnect = false
+                            cancelSubagentStopJobs()
+                            val cleared = subagentCoordinator.clearAllControlIds()
+                            mutableState.value = mutableState.value.copy(subagents = cleared)
+                            loadInternal(
+                                sessionId = sessionId,
+                                forcePoll = isTurnLikelyActive(mutableState.value),
+                                suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                            )
+                            loadWorkItemsInternal(sessionId, preserveError = false)
+                            if (mutableState.value.workItems.showHistory) {
+                                loadWorkItemHistoryInternal(sessionId, mutableState.value.workItems.historyFilterItemId)
+                            }
+                            val currentProjectId = mutableState.value.session?.projectId?.trim().orEmpty()
+                            if (mutableState.value.messages.isEmpty() && currentProjectId.isNotEmpty() && mutableState.value.session?.isArchived != true) {
+                                loadStarterIssuesInternal(sessionId, currentProjectId)
+                                loadNextSessionMemoriesInternal(sessionId, currentProjectId)
+                            }
                         }
                     }
                     else -> Unit
@@ -2871,16 +2931,27 @@ class ProjectSessionViewModel internal constructor(
         }.onFailure { error ->
             if (error is CancellationException) throw error
             val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
+            val clearedSubagents = if (offlineError || error is UnauthorizedSessionException) {
+                cancelSubagentStopJobs()
+                subagentCoordinator.clearAllControlIds()
+            } else {
+                mutableState.value.subagents
+            }
+            if (error is UnauthorizedSessionException) {
+                hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
+            }
             if (!suppressFailureUi || mutableState.value.messages.isEmpty()) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
                     errorMessage = error.message ?: "대화를 불러오지 못했습니다",
                     isConnectionLost = offlineError,
+                    subagents = clearedSubagents,
                 )
-            } else if (mutableState.value.isLoading || offlineError) {
+            } else if (mutableState.value.isLoading || offlineError || clearedSubagents != mutableState.value.subagents) {
                 mutableState.value = mutableState.value.copy(
                     isLoading = false,
                     isConnectionLost = offlineError || mutableState.value.isConnectionLost,
+                    subagents = clearedSubagents,
                 )
             }
         }
@@ -2948,6 +3019,8 @@ class ProjectSessionViewModel internal constructor(
         } else {
             current.recall
         }
+        val targetSessionId = current.sessionId.ifBlank { mergedSession.sessionId }
+        val nextSubagents = subagentCoordinator.reconcileSnapshot(targetSessionId, detail.subagents)
         mutableState.value = current.copy(
             session = mergedSession,
             messages = detail.messages,
@@ -2959,6 +3032,7 @@ class ProjectSessionViewModel internal constructor(
             isConnectionLost = false,
             starter = nextStarter,
             recall = nextRecall,
+            subagents = nextSubagents,
         )
         if (!shouldClearStarters) {
             val projectId = mergedSession.projectId.trim()
@@ -3058,8 +3132,87 @@ class ProjectSessionViewModel internal constructor(
         starterIssuesJob?.cancel()
         starterRevalidationJob?.cancel()
         cancelRecallJobs(resetIdempotency = true)
+        cancelSubagentStopJobs()
+        subagentCoordinator.reset("")
         starterRequestGuard.invalidate()
         super.onCleared()
+    }
+
+    fun stopSubagent(itemId: String) {
+        val current = mutableState.value
+        val activeProfile = hostRepository?.activeProfile?.value
+        val authExpired = activeProfile != null && sessionExpiry?.isExpired(activeProfile) == true
+        val canWrite = activeProfile != null && MobileScope.isMobileOwner(activeProfile.scope) && !authExpired
+        val isOffline = current.isConnectionLost ||
+            (!authExpired && HomeBriefingHelpers.isConnectivityError(current.errorMessage))
+        val begin = subagentCoordinator.beginStop(
+            itemId = itemId,
+            canWrite = canWrite,
+            isOffline = isOffline,
+            authExpired = authExpired,
+            isArchived = current.session?.isArchived == true,
+        )
+        if (begin !is SubagentStopBeginResult.Proceed) return
+        mutableState.value = current.copy(subagents = begin.uiState)
+        val capturedEpoch = subagentStopEpoch
+        subagentStopJobs[begin.itemId]?.cancel()
+        lateinit var launchedJob: Job
+        launchedJob = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val result = repository.stopSubagent(
+                    sessionId = begin.sessionId,
+                    itemId = begin.itemId,
+                    controlId = begin.controlId,
+                )
+                if (capturedEpoch != subagentStopEpoch || mutableState.value.sessionId != begin.sessionId) {
+                    return@launch
+                }
+                result.onSuccess { stopResult ->
+                    val next = subagentCoordinator.onStopAccepted(
+                        itemId = begin.itemId,
+                        controlId = begin.controlId,
+                        outcome = stopResult.status,
+                    )
+                    mutableState.value = mutableState.value.copy(subagents = next)
+                    ensurePolling(begin.sessionId, forceActive = true)
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    val effect = subagentCoordinator.onStopFailed(
+                        itemId = begin.itemId,
+                        controlId = begin.controlId,
+                        error = error,
+                    )
+                    mutableState.value = mutableState.value.copy(subagents = effect.uiState)
+                    if (effect.isUnauthorized) {
+                        hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
+                    }
+                    if (effect.shouldRefreshSnapshot) {
+                        loadInternal(
+                            sessionId = begin.sessionId,
+                            forcePoll = isTurnLikelyActive(mutableState.value),
+                            suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                        )
+                    }
+                }
+            } finally {
+                if (subagentStopJobs[begin.itemId] === launchedJob) {
+                    subagentStopJobs.remove(begin.itemId)
+                }
+            }
+        }
+        subagentStopJobs[begin.itemId] = launchedJob
+        launchedJob.start()
+    }
+
+    fun dismissSubagentNotice(itemId: String) {
+        val next = subagentCoordinator.dismissNotice(itemId)
+        mutableState.value = mutableState.value.copy(subagents = next)
+    }
+
+    private fun cancelSubagentStopJobs() {
+        subagentStopEpoch += 1L
+        subagentStopJobs.values.forEach { it.cancel() }
+        subagentStopJobs.clear()
     }
 
     private companion object {
