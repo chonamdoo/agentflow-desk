@@ -376,3 +376,123 @@ async fn closing_the_gate_prevents_dispatch_or_publication() {
         assert_eq!(calls.get(), phase - 2);
     }
 }
+
+#[tokio::test]
+async fn opaque_references_are_scoped_and_the_cursor_is_single_use() {
+    let (db, id, who) = fixture();
+    let service = ReadService::default();
+    let mut req = request(&id);
+    let page=service.execute(&db,&who,||true,&serde_json::to_vec(&req).unwrap(),|_|reply(Ok(Bytes::from_static(br#"{"items":[{"subject":"Untrusted text","sender":"external","receivedAt":"2026-12-01T00:00:00Z"}],"next":"internal-position","missing":0}"#))),|page|page).await.unwrap();
+    assert_eq!(page.items.len(), 1);
+    let source = page.source;
+    req["args"]["cursor"] = json!(page.next_cursor.unwrap());
+    let send = |q: Query| {
+        assert_eq!(q.cursor.as_deref(), Some("internal-position"));
+        assert!(service.source_matches(&source, &who, &q, "mail.list"));
+        assert!(!service.source_matches(&source, &who, &q, "mail.read"));
+        assert!(!service.source_matches(
+            &source,
+            &ReadPrincipal {
+                device: "changed".into(),
+                ..who.clone()
+            },
+            &q,
+            "mail.list"
+        ));
+        reply(Ok(EMPTY))
+    };
+    let body = serde_json::to_vec(&req).unwrap();
+    assert_eq!(
+        service
+            .execute(&db, &who, || true, &body, send, |page| page.status)
+            .await,
+        Ok("ok")
+    );
+    assert_eq!(
+        service
+            .execute(&db, &who, || true, &body, |_| panic!("replay"), |_| ())
+            .await,
+        Err(ReadError::Changed)
+    );
+}
+
+#[test]
+fn no_duplicate_active_binding_but_relink_during_cleanup_is_safe() {
+    let (db, first, who) = fixture();
+    assert!(
+        db.link_verified_personal_account(&who.owner, "gmail-a", "provider-1")
+            .is_err()
+    );
+    assert!(db.revoke_personal_connection(&who.owner, &first).unwrap());
+    let second = db
+        .link_verified_personal_account(&who.owner, "gmail-a", "provider-1")
+        .unwrap();
+    assert_ne!(first, second);
+    db.finish_personal_cleanup(&who.owner, &first).unwrap();
+    db.set_personal_read_permission(&second, &who, "mail.list", true)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn local_revoke_retries_after_vault_recovery_and_preserves_other_credentials() {
+    use af_desk_server::vault::{
+        AFDESK_VAULT_KEY_ENV, MapEnvLookup, PersistenceMode, ServerVault, UnavailableKeyStore,
+    };
+    use std::sync::Arc;
+    let root = unique_temp_dir("local-revoke");
+    let data = root.join("data");
+    let db = DeskDb::open(&data.join("agentflow.db"), Some(&support::migrations_dir())).unwrap();
+    let (id, who) = setup(&db);
+    let path = format!("/api/personal-connections/revoke/{id}");
+    let key = format!("personal.{id}");
+    let master = "17".repeat(32);
+    let open = || {
+        ServerVault::with_backends(
+            Some(data.clone()),
+            Arc::new(UnavailableKeyStore),
+            Arc::new(MapEnvLookup::from_pairs([(
+                AFDESK_VAULT_KEY_ENV,
+                master.as_str(),
+            )])),
+        )
+    };
+    let vault = open();
+    for name in [&key[..], "personal.sibling", "connector.gmail-a"] {
+        vault
+            .set_secret(name, "SYNTHETIC_RAW_MARKER", PersistenceMode::Remember)
+            .unwrap();
+    }
+    drop(vault);
+    for (secret, expected) in [
+        ("invalid", StatusCode::SERVICE_UNAVAILABLE),
+        (master.as_str(), StatusCode::OK),
+    ] {
+        let server = spawn_server_subprocess(
+            &root,
+            None,
+            &[
+                ("AFDESK_TEST", Some("1")),
+                (AFDESK_VAULT_KEY_ENV, Some(secret)),
+            ],
+        )
+        .await;
+        let (status, body) =
+            http_req_with_bearer(server.port, Method::DELETE, &path, TEST_TOKEN, None)
+                .await
+                .unwrap();
+        assert_eq!(status, expected, "{body}");
+        assert!(!body.to_string().contains("SYNTHETIC_RAW_MARKER"));
+        assert!(
+            db.with_personal_read(&id, &who, "mail.list", None, |_| ())
+                .is_err()
+        );
+        drop(server);
+    }
+    let restored = open();
+    restored.load_persisted().unwrap();
+    assert!(restored.get_secret(&key).is_none());
+    assert!(restored.get_secret("personal.sibling").is_some());
+    assert!(restored.get_secret("connector.gmail-a").is_some());
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}

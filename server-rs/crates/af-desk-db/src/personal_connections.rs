@@ -16,6 +16,8 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             status TEXT NOT NULL CHECK (status IN ('active','pending','removed'))
         );
         CREATE INDEX IF NOT EXISTS personal_connection_source ON personal_connections(connector);
+        CREATE UNIQUE INDEX IF NOT EXISTS personal_active_account
+          ON personal_connections(connector, account) WHERE status='active';
         CREATE TABLE IF NOT EXISTS personal_read_permissions (
             connection_id TEXT NOT NULL REFERENCES personal_connections(id) ON DELETE CASCADE,
             device TEXT NOT NULL,
@@ -116,7 +118,10 @@ impl DeskDb {
         connector: &str,
         account: &str,
     ) -> Result<String, DbError> {
-        if account.trim().is_empty() || account.len() > 256 || account.chars().any(char::is_control)
+        if account.trim().is_empty()
+            || account.trim() != account
+            || account.len() > 256
+            || account.chars().any(char::is_control)
         {
             return Err(denied());
         }
@@ -125,7 +130,8 @@ impl DeskDb {
             let id = new_uuid();
             let n = tx.execute(
                 "INSERT INTO personal_connections (id,owner,binding,connector,account,status)
-                SELECT ?1,?2,?3,id,?5,'active' FROM external_connectors WHERE id=?4 AND state='connected'",
+                SELECT ?1,?2,?3,id,?5,'active' FROM external_connectors WHERE id=?4 AND state='connected'
+                ON CONFLICT(connector, account) WHERE status='active' DO NOTHING",
                 params![id,owner,binding,connector,account])?;
             if n != 1 { return Err(missing()); }
             Ok(id)

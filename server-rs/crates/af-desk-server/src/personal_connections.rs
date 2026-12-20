@@ -185,33 +185,51 @@ pub struct Query {
     pub cursor: Option<String>,
 }
 
-struct Continuation {
+struct PageReference {
     who: ReadPrincipal,
     permit: ReadPermit,
     created: Instant,
-    position: String,
+    next: Option<(String, String)>,
     limit: u8,
     operation: &'static str,
 }
 
 #[derive(Default)]
 pub struct ReadService {
-    cursors: Mutex<HashMap<String, Continuation>>,
+    references: Mutex<HashMap<String, PageReference>>,
 }
 
 impl ReadService {
     fn clear_connection(&self, id: &str) {
-        self.cursors
+        self.references
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, entry| entry.permit.connection != id);
     }
 
     pub(crate) fn clear_connector(&self, id: &str) {
-        self.cursors
+        self.references
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, entry| entry.permit.connector != id);
+    }
+
+    pub fn source_matches(
+        &self,
+        source: &str,
+        who: &ReadPrincipal,
+        query: &Query,
+        operation: &str,
+    ) -> bool {
+        self.references.lock().is_ok_and(|references| {
+            references.get(source).is_some_and(|entry| {
+                entry.created.elapsed() < Duration::from_secs(120)
+                    && &entry.who == who
+                    && entry.permit == query.permit
+                    && entry.operation == operation
+                    && entry.limit == query.limit
+            })
+        })
     }
 
     fn start(
@@ -224,8 +242,11 @@ impl ReadService {
             return Err(ReadError::Denied);
         }
         let cursor = if let Some(key) = &request.args.cursor {
-            let mut cursors = self.cursors.lock().map_err(|_| ReadError::Unavailable)?;
-            let item = cursors.get(key).ok_or(ReadError::Changed)?;
+            let mut references = self.references.lock().map_err(|_| ReadError::Unavailable)?;
+            let item = references
+                .values_mut()
+                .find(|item| item.next.as_ref().is_some_and(|(cursor, _)| cursor == key))
+                .ok_or(ReadError::Changed)?;
             if item.created.elapsed() >= Duration::from_secs(120)
                 || item.permit != permit
                 || &item.who != who
@@ -234,7 +255,7 @@ impl ReadService {
             {
                 return Err(ReadError::Changed);
             }
-            cursors.remove(key).map(|item| item.position)
+            item.next.take().map(|(_, position)| position)
         } else {
             None
         };
@@ -275,28 +296,31 @@ impl ReadService {
             return Err(ReadError::Unavailable);
         }
         let source = Uuid::new_v4().to_string();
-        let next_cursor = if let Some(position) = data.next {
-            let mut cursors = self.cursors.lock().map_err(|_| ReadError::Unavailable)?;
-            cursors.retain(|_, c| c.created.elapsed() < Duration::from_secs(120));
-            if cursors.len() >= 256 {
-                return Err(ReadError::Unavailable);
-            }
-            let key = Uuid::new_v4().to_string();
-            cursors.insert(
-                key.clone(),
-                Continuation {
-                    who: who.clone(),
-                    permit,
-                    position,
-                    created: Instant::now(),
-                    limit: request.args.limit,
-                    operation: request.operation.name(),
-                },
-            );
-            Some(key)
-        } else {
-            None
-        };
+        let mut references = self.references.lock().map_err(|_| ReadError::Unavailable)?;
+        references.retain(|_, entry| entry.created.elapsed() < Duration::from_secs(120));
+        if references.len() >= 256
+            && let Some(key) = references
+                .iter()
+                .min_by_key(|(_, item)| item.created)
+                .map(|(key, _)| key.clone())
+        {
+            references.remove(&key);
+        }
+        let next = data
+            .next
+            .map(|position| (Uuid::new_v4().to_string(), position));
+        let next_cursor = next.as_ref().map(|(cursor, _)| cursor.clone());
+        references.insert(
+            source.clone(),
+            PageReference {
+                who: who.clone(),
+                permit,
+                next,
+                created: Instant::now(),
+                limit: request.args.limit,
+                operation: request.operation.name(),
+            },
+        );
         Ok(Page {
             items: data.items,
             source,

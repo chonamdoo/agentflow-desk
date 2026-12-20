@@ -304,7 +304,7 @@ impl SecretVault {
                 Err(err) => Err(VaultError::IoFailure(err.to_string())),
             }
         } else {
-            let (master_key, _) = self.resolver.acquire_or_create()?;
+            let (master_key, _) = self.resolver.load_existing()?;
             write_encrypted_map(path, &master_key, persisted)
         }
     }
