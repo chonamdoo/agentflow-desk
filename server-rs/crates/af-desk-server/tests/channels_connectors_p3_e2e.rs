@@ -207,8 +207,14 @@ async fn spawn_mock_upstream() -> MockUpstream {
                         if auth_header == "Bearer xoxb-valid-slack-token-001" {
                             (
                                 "200 OK",
-                                json!({ "ok": true, "team": "AcmeOps", "user": "opsbot" })
-                                    .to_string(),
+                                json!({
+                                    "ok": true,
+                                    "team": "AcmeOps",
+                                    "team_id": "T_ACME_E2E",
+                                    "user": "opsbot",
+                                    "bot_id": "B_ACME_E2E"
+                                })
+                                .to_string(),
                             )
                         } else {
                             (
@@ -2265,7 +2271,7 @@ async fn pa09_slack_connector_sync_management_and_chat_read_e2e() {
                 "allowlistedChannels": ["C1"]
             },
             "secrets": {
-                "botToken": "mock-slack-token-pa09"
+                "botToken": "xoxb-valid-slack-token-001"
             }
         })),
     )
@@ -2293,7 +2299,6 @@ async fn pa09_slack_connector_sync_management_and_chat_read_e2e() {
     assert_eq!(body_sync["ok"], true);
 
     let db = srv.state().db.clone().expect("db");
-    let owner = db.personal_install_owner(true).unwrap().unwrap().0;
     db.create_bot(&json!({
         "botId": "bot-pa09-e2e",
         "slug": "bot-pa09-e2e",
@@ -2302,9 +2307,17 @@ async fn pa09_slack_connector_sync_management_and_chat_read_e2e() {
         "subagentConfig": {"mode": "off"}
     }))
     .unwrap();
-    let conn_id = db
-        .link_verified_personal_account(&owner, "slack-pa09-e2e", "T_PA09_E2E")
-        .unwrap();
+
+    let (st_link, _, body_link) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/personal-connections/slack-link",
+        Some(json!({ "connectorId": "slack-pa09-e2e" })),
+    )
+    .await;
+    assert_eq!(st_link, StatusCode::OK, "{body_link}");
+    assert_eq!(body_link["authMode"], "bot_token");
+    let conn_id = body_link["connectionId"].as_str().unwrap().to_owned();
 
     let (st_grant, _, body_grant) = http_req(
         srv.port(),

@@ -234,6 +234,40 @@ async fn spawn_slack_mock(s: &RunningServer) -> Arc<SlackFixture> {
                                         _ => json!({"ok": false, "error": "channel_not_found"}),
                                     }
                                 }
+                                ("GET", "/api/conversations.replies", "Bearer xoxb-alpha-full") => {
+                                    fx.history_calls.fetch_add(1, Ordering::SeqCst);
+                                    scopes_header = Some(
+                                        "channels:read,channels:history,groups:read,groups:history",
+                                    );
+                                    let ch =
+                                        params.get("channel").map(String::as_str).unwrap_or("");
+                                    let ts = params.get("ts").map(String::as_str).unwrap_or("");
+                                    match (ch, ts) {
+                                        ("C_SHARED_NAME", "1766150400.000100") => json!({
+                                            "ok": true,
+                                            "has_more": false,
+                                            "messages": [
+                                                {
+                                                    "type": "message",
+                                                    "ts": "1766150400.000100",
+                                                    "thread_ts": "1766150400.000100",
+                                                    "reply_count": 1,
+                                                    "user": "U_ALICE",
+                                                    "text": "ALPHA_ROOT_MSG"
+                                                },
+                                                {
+                                                    "type": "message",
+                                                    "ts": "1766150460.000200",
+                                                    "thread_ts": "1766150400.000100",
+                                                    "user": "U_BOB",
+                                                    "text": "ALPHA_THREAD_REPLY"
+                                                }
+                                            ],
+                                            "response_metadata": {"next_cursor": ""}
+                                        }),
+                                        _ => json!({"ok": false, "error": "thread_not_found"}),
+                                    }
+                                }
                                 ("GET", "/api/conversations.history", "Bearer xoxb-beta-full") => {
                                     fx.history_calls.fetch_add(1, Ordering::SeqCst);
                                     scopes_header = Some("channels:read,channels:history");
@@ -712,6 +746,8 @@ async fn two_page_pagination_deduplicates_preserves_root_vs_reply_and_binds_curs
 
     let (mgmt_st, mgmt) = send(&s, Method::GET, MANAGEMENT, None).await;
     assert_eq!(mgmt_st, StatusCode::OK);
+    assert!(!mgmt.to_string().contains("T_ALPHA"));
+    assert!(!mgmt.to_string().contains("B_ALPHA"));
     let row = mgmt["connections"]
         .as_array()
         .unwrap()
@@ -720,6 +756,37 @@ async fn two_page_pagination_deduplicates_preserves_root_vs_reply_and_binds_curs
         .unwrap();
     assert_eq!(row["status"], "readable");
     assert_eq!(row["providerStatus"], "verified");
+
+    let (rep_st, rep_body) = send(
+        &s,
+        Method::POST,
+        CHAT,
+        Some(json!({
+            "conversationId": "conv-bot-slack",
+            "content": "Read thread replies",
+            "personalRead": {
+                "connectorId": alpha_id,
+                "operation": OP,
+                "requestId": "req-slack-replies",
+                "args": {
+                    "workspaceId": "T_ALPHA",
+                    "channelId": "C_SHARED_NAME",
+                    "start": "2025-12-19T00:00:00Z",
+                    "end": "2025-12-20T00:00:00Z",
+                    "limit": 5,
+                    "cursor": null,
+                    "threadTs": "1766150400.000100"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(rep_st, StatusCode::OK, "{rep_body}");
+    let rep_items = rep_body["result"]["items"].as_array().unwrap();
+    assert_eq!(rep_items.len(), 2);
+    assert_eq!(rep_items[0]["kind"], "root");
+    assert_eq!(rep_items[1]["kind"], "reply");
+    assert_eq!(rep_items[1]["text"], "ALPHA_THREAD_REPLY");
     assert_eq!(fx.send_calls.load(Ordering::SeqCst), 0);
 
     s.shutdown().await;

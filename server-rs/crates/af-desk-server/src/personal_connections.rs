@@ -50,7 +50,7 @@ pub(crate) fn revoke_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
 pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
     (raw.starts_with(ROOT) || path.starts_with(ROOT))
         && (raw != path
-            || !((*method == Method::POST && path == READ)
+            || !((*method == Method::POST && matches!(path, READ | slack::LINK))
                 || (*method == Method::PUT && matches!(path, WORKFLOW_PERMISSION | chat::GRANT))
                 || crate::routes_batch3::personal_management::matches(method, path)
                 || revoke_id(method, path).is_some()))

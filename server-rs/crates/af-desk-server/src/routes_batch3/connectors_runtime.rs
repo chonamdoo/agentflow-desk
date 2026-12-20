@@ -735,12 +735,13 @@ pub(crate) async fn guarded_connector_request(
 fn split_http_response_headers(raw: &[u8]) -> Option<(HashMap<String, String>, Vec<u8>)> {
     let mut slice = raw;
     loop {
-        let (head, rest) = if let Some(pos) = slice.windows(4).position(|w| w == b"\r\n\r\n") {
-            (&slice[..pos], &slice[pos + 4..])
-        } else if let Some(pos) = slice.windows(2).position(|w| w == b"\n\n") {
-            (&slice[..pos], &slice[pos + 2..])
-        } else {
-            return None;
+        let crlf = slice.windows(4).position(|w| w == b"\r\n\r\n");
+        let lf = slice.windows(2).position(|w| w == b"\n\n");
+        let (head, rest) = match (crlf, lf) {
+            (Some(c), Some(l)) if c <= l => (&slice[..c], &slice[c + 4..]),
+            (_, Some(l)) => (&slice[..l], &slice[l + 2..]),
+            (Some(c), None) => (&slice[..c], &slice[c + 4..]),
+            (None, None) => return None,
         };
         let head_str = std::str::from_utf8(head).ok()?;
         let mut lines = head_str.lines();
@@ -755,11 +756,12 @@ fn split_http_response_headers(raw: &[u8]) -> Option<(HashMap<String, String>, V
         }
         let mut headers = HashMap::new();
         for line in lines {
-            if headers.len() >= 64 {
-                break;
-            }
             if let Some((name, val)) = line.split_once(':') {
                 let key = name.trim().to_ascii_lowercase();
+                if headers.len() >= 256 && !matches!(key.as_str(), "x-oauth-scopes" | "retry-after")
+                {
+                    continue;
+                }
                 let value = val.trim().to_string();
                 headers
                     .entry(key)

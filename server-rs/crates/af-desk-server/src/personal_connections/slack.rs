@@ -1,14 +1,21 @@
 use super::identifier;
 use crate::{
+    auth::IngressMode,
+    routes_batch1::{db_error_response, run_db},
     routes_batch3::{Batch3Context, connectors_runtime as rt, personal_oauth},
+    routes_wave0::json_response_opts,
     vault::ServerVault,
 };
 use af_desk_db::{
+    DbError,
     personal_connections::{ReadPermit, ReadPrincipal},
     personal_oauth::Link,
 };
 use af_vault::Zeroize;
+use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, SecondsFormat, Utc};
+use http::{Response, StatusCode};
+use http_body_util::Full;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -22,6 +29,7 @@ use std::{
 use uuid::Uuid;
 
 pub(crate) const OP: &str = "channel.history";
+pub(crate) const LINK: &str = "/api/personal-connections/slack-link";
 const MAX_ITEMS: usize = 20;
 const MAX_TEXT_CHARS: usize = 2000;
 const MAX_LIST_PAGES: usize = 5;
@@ -54,7 +62,6 @@ pub(crate) enum SlackError {
 enum Observation {
     Verified {
         scopes: Vec<String>,
-        bot_id: String,
     },
     InsufficientScope {
         missing: Vec<String>,
@@ -105,6 +112,7 @@ impl Drop for Lease {
 #[derive(Default)]
 pub(crate) struct State {
     cursors: Mutex<HashMap<String, CursorEntry>>,
+    sources: Mutex<HashMap<String, (CursorBinding, Instant)>>,
     observations: Mutex<HashMap<String, (i64, Observation)>>,
 }
 
@@ -114,6 +122,10 @@ impl State {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|_, entry| entry.binding.permit.connection != id);
+        self.sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, (binding, _)| binding.permit.connection != id);
         self.observations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -129,6 +141,16 @@ impl State {
                 let drop_it = entry.binding.permit.connector == id;
                 if drop_it {
                     stale_connections.insert(entry.binding.permit.connection.clone());
+                }
+                !drop_it
+            });
+        self.sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, (binding, _)| {
+                let drop_it = binding.permit.connector == id;
+                if drop_it {
+                    stale_connections.insert(binding.permit.connection.clone());
                 }
                 !drop_it
             });
@@ -149,11 +171,10 @@ impl State {
     }
 
     fn latest(&self, connection_id: &str, version: i64) -> Option<Observation> {
-        self.observations.lock().ok().and_then(|map| {
-            map.get(connection_id)
-                .filter(|(v, _)| *v <= version)
-                .map(|(_, o)| o.clone())
-        })
+        let map = self.observations.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(connection_id)
+            .filter(|(v, _)| *v <= version)
+            .map(|(_, o)| o.clone())
     }
 
     fn reserve(
@@ -189,6 +210,21 @@ impl State {
         seen_ts: HashSet<String>,
         used_cursors: HashSet<String>,
     ) -> Result<(String, Option<String>), SlackError> {
+        let now = Instant::now();
+        let source = Uuid::new_v4().to_string();
+        {
+            let mut sources = self.sources.lock().map_err(|_| SlackError::Unavailable)?;
+            sources.retain(|_, (_, created)| created.elapsed() < TTL);
+            if sources.len() >= 256
+                && let Some(oldest) = sources
+                    .iter()
+                    .min_by_key(|(_, (_, created))| *created)
+                    .map(|(k, _)| k.clone())
+            {
+                sources.remove(&oldest);
+            }
+            sources.insert(source.clone(), (binding.clone(), now));
+        }
         let mut cursors = self.cursors.lock().map_err(|_| SlackError::Unavailable)?;
         cursors.retain(|_, entry| entry.created.elapsed() < TTL);
         if cursors.len() >= 256
@@ -199,7 +235,6 @@ impl State {
         {
             cursors.remove(&oldest);
         }
-        let source = Uuid::new_v4().to_string();
         let next_token = next_slack_cursor
             .as_ref()
             .map(|_| Uuid::new_v4().to_string());
@@ -209,7 +244,7 @@ impl State {
                 CursorEntry {
                     used: Arc::new(AtomicBool::new(false)),
                     binding,
-                    created: Instant::now(),
+                    created: now,
                     next_slack_cursor,
                     seen_ts,
                     used_cursors,
@@ -218,6 +253,171 @@ impl State {
         }
         Ok((source, next_token))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinkRequest {
+    connector_id: String,
+}
+
+pub(crate) async fn link_connector(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    if let Err(response) = rt::require_connector_gate_open(ctx).await {
+        return rt::with_no_store(response);
+    }
+    if !matches!(ctx.ingress_mode, IngressMode::Local)
+        || !crate::personal_access::is_install_owner(&ctx.as_batch2())
+    {
+        return rt::with_no_store(ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Local owner required",
+        ));
+    }
+    if ctx.raw_query.is_some() || ctx.body.len() > 4096 {
+        return rt::with_no_store(ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Check Slack link request",
+        ));
+    }
+    let Ok(req) = serde_json::from_slice::<LinkRequest>(ctx.body) else {
+        return rt::with_no_store(ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Check Slack link request",
+        ));
+    };
+    if !identifier(&req.connector_id) {
+        return rt::with_no_store(ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Check Slack link request",
+        ));
+    }
+    let cid = req.connector_id.clone();
+    let rec = match run_db(ctx.db, move |db| db.get_connector_runtime_record(&cid)).await {
+        Ok(Some(r)) if r.kind == "slack" && r.state == "connected" => r,
+        Ok(_) => {
+            return rt::with_no_store(ctx.err(
+                StatusCode::NOT_FOUND,
+                "personal_connection_not_found",
+                "Connected Slack bot connector not found",
+            ));
+        }
+        Err(e) => return rt::with_no_store(db_error_response(e, &ctx.as_batch1())),
+    };
+    let vault = rt::resolve_vault(ctx);
+    let Some(token) = rt::slack_bot_token(&vault, &rec.id) else {
+        return rt::with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "reauth_required",
+            REMEDIATION_REAUTH,
+        ));
+    };
+    let base = resolve_slack_base(ctx, &rec);
+    let mut headers = vec![(
+        "Authorization".to_owned(),
+        format!("Bearer {}", token.as_str()),
+    )];
+    let resp =
+        rt::safe_connector_http_request("POST", &format!("{base}/auth.test"), &headers, None, ctx)
+            .await;
+    headers[0].1.zeroize();
+    let resp = match resp {
+        Ok(r) => r,
+        Err(_) => {
+            return rt::with_no_store(ctx.err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "source_unavailable",
+                "Could not verify Slack bot token",
+            ));
+        }
+    };
+    if resp.status == 429 {
+        return rt::with_no_store(ctx.err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "source_unavailable",
+            REMEDIATION_RATE_LIMIT,
+        ));
+    }
+    if resp.status == 401 {
+        return rt::with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "reauth_required",
+            REMEDIATION_REAUTH,
+        ));
+    }
+    if !(200..300).contains(&resp.status) {
+        return rt::with_no_store(ctx.err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "source_unavailable",
+            "Could not verify Slack bot token",
+        ));
+    }
+    let body: Value = match serde_json::from_slice(&resp.body) {
+        Ok(v) => v,
+        Err(_) => {
+            return rt::with_no_store(ctx.err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "source_unavailable",
+                "Could not verify Slack bot token",
+            ));
+        }
+    };
+    if body.get("ok") != Some(&Value::Bool(true)) {
+        return rt::with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "reauth_required",
+            REMEDIATION_REAUTH,
+        ));
+    }
+    let Some(team_id) = body
+        .get("team_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| identifier(s))
+        .map(str::to_owned)
+    else {
+        return rt::with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "reauth_required",
+            REMEDIATION_REAUTH,
+        ));
+    };
+    let has_bot_id = body
+        .get("bot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_bot_id {
+        return rt::with_no_store(ctx.err(
+            StatusCode::CONFLICT,
+            "reauth_required",
+            REMEDIATION_REAUTH,
+        ));
+    }
+    let connector_id = rec.id.clone();
+    let linked = run_db(ctx.db, move |db| {
+        let (owner, _) = db.personal_install_owner(true)?.ok_or(DbError::Forbidden {
+            code: "owner_required",
+            message: "Local owner required".into(),
+        })?;
+        db.link_verified_personal_account(&owner, &connector_id, &team_id)
+    })
+    .await;
+    rt::with_no_store(match linked {
+        Ok(connection_id) => json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "connectionId": connection_id,
+                "authMode": "bot_token",
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(e) => db_error_response(e, &ctx.as_batch1()),
+    })
 }
 
 #[derive(Deserialize)]
@@ -333,15 +533,26 @@ fn safe_scope_name(needed: Option<&str>, fallback: &str) -> String {
     }
 }
 
+fn is_unsafe_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
 fn sanitize_text(raw: &str) -> String {
     raw.chars()
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .filter(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !is_unsafe_format_char(*c))
         .take(MAX_TEXT_CHARS)
         .collect()
 }
 
 fn sanitize_sender(raw: &str) -> String {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(128).collect();
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !is_unsafe_format_char(*c))
+        .take(128)
+        .collect();
     if cleaned.trim().is_empty() {
         "unknown".to_owned()
     } else {
@@ -485,6 +696,81 @@ fn classify_slack_api_error(
     }
 }
 
+async fn find_channel_in_list(
+    ctx: &Batch3Context<'_>,
+    id: &str,
+    who: &ReadPrincipal,
+    permit: &ReadPermit,
+    base: &str,
+    token: &str,
+    channel_id: &str,
+    types: &str,
+    header_scopes: &mut Option<BTreeSet<String>>,
+) -> Result<Option<Value>, SlackError> {
+    let mut list_cursor: Option<String> = None;
+    let mut seen_list_cursors: HashSet<String> = HashSet::new();
+    for _ in 0..MAX_LIST_PAGES {
+        let mut list_url =
+            format!("{base}/conversations.list?types={types}&exclude_archived=true&limit=200");
+        if let Some(ref cur) = list_cursor {
+            let enc: String = url::form_urlencoded::byte_serialize(cur.as_bytes()).collect();
+            list_url.push_str("&cursor=");
+            list_url.push_str(&enc);
+        }
+        let (list_body, list_headers) =
+            slack_request(ctx, id, who, permit, "GET", &list_url, token).await?;
+        if let Some(more_scopes) = parse_oauth_scopes(&list_headers) {
+            header_scopes
+                .get_or_insert_with(BTreeSet::new)
+                .extend(more_scopes);
+        }
+        if list_body.get("ok") != Some(&Value::Bool(true)) {
+            if types != "public_channel"
+                && list_body.get("error").and_then(Value::as_str) == Some("missing_scope")
+                && list_body.get("needed").and_then(Value::as_str) == Some("groups:read")
+            {
+                return Box::pin(find_channel_in_list(
+                    ctx,
+                    id,
+                    who,
+                    permit,
+                    base,
+                    token,
+                    channel_id,
+                    "public_channel",
+                    header_scopes,
+                ))
+                .await;
+            }
+            return Err(classify_slack_api_error(
+                ctx,
+                permit,
+                &list_body,
+                "channels:read",
+            ));
+        }
+        if let Some(channels) = list_body.get("channels").and_then(Value::as_array)
+            && let Some(ch) = channels
+                .iter()
+                .find(|c| c.get("id").and_then(Value::as_str) == Some(channel_id))
+        {
+            return Ok(Some(ch.clone()));
+        }
+        let next = list_body
+            .get("response_metadata")
+            .and_then(|m| m.get("next_cursor"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        match next {
+            Some(c) if seen_list_cursors.insert(c.clone()) => list_cursor = Some(c),
+            _ => break,
+        }
+    }
+    Ok(None)
+}
+
 pub(super) async fn execute(
     ctx: &Batch3Context<'_>,
     who: &ReadPrincipal,
@@ -604,56 +890,44 @@ pub(super) async fn execute(
         .map(str::to_owned);
 
     let mut header_scopes = parse_oauth_scopes(&auth_headers);
+    let initial_types = if header_scopes
+        .as_ref()
+        .is_some_and(|s| !s.contains("groups:read"))
+    {
+        "public_channel"
+    } else {
+        "public_channel,private_channel"
+    };
 
-    let mut found_channel: Option<Value> = None;
-    let mut list_cursor: Option<String> = None;
-    let mut seen_list_cursors: HashSet<String> = HashSet::new();
-    for _ in 0..MAX_LIST_PAGES {
-        let mut list_url = format!(
-            "{base}/conversations.list?types=public_channel,private_channel&exclude_archived=true&limit=200"
+    let Some(channel_obj) = find_channel_in_list(
+        ctx,
+        id,
+        who,
+        &permit,
+        &base,
+        token.as_str(),
+        &args.channel_id,
+        initial_types,
+        &mut header_scopes,
+    )
+    .await?
+    else {
+        let missing = vec!["bot_channel_membership".to_owned()];
+        let remediation = REMEDIATION_MEMBER.to_owned();
+        ctx.state.personal_reads.slack.note(
+            &permit.connection,
+            permit.permission_version(),
+            Observation::InsufficientScope {
+                missing: missing.clone(),
+                remediation: remediation.clone(),
+            },
         );
-        if let Some(ref cur) = list_cursor {
-            let enc: String = url::form_urlencoded::byte_serialize(cur.as_bytes()).collect();
-            list_url.push_str("&cursor=");
-            list_url.push_str(&enc);
-        }
-        let (list_body, list_headers) =
-            slack_request(ctx, id, who, &permit, "GET", &list_url, token.as_str()).await?;
-        if let Some(more_scopes) = parse_oauth_scopes(&list_headers) {
-            header_scopes
-                .get_or_insert_with(BTreeSet::new)
-                .extend(more_scopes);
-        }
-        if list_body.get("ok") != Some(&Value::Bool(true)) {
-            return Err(classify_slack_api_error(
-                ctx,
-                &permit,
-                &list_body,
-                "channels:read",
-            ));
-        }
-        if let Some(channels) = list_body.get("channels").and_then(Value::as_array)
-            && let Some(ch) = channels
-                .iter()
-                .find(|c| c.get("id").and_then(Value::as_str) == Some(args.channel_id.as_str()))
-        {
-            found_channel = Some(ch.clone());
-            break;
-        }
-        let next = list_body
-            .get("response_metadata")
-            .and_then(|m| m.get("next_cursor"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        match next {
-            Some(c) if seen_list_cursors.insert(c.clone()) => list_cursor = Some(c),
-            _ => break,
-        }
-    }
+        return Err(SlackError::InsufficientScope {
+            missing,
+            remediation,
+        });
+    };
 
-    let channel_obj = found_channel.ok_or(SlackError::Denied)?;
     if channel_obj.get("is_im").and_then(Value::as_bool) == Some(true)
         || channel_obj.get("is_mpim").and_then(Value::as_bool) == Some(true)
         || channel_obj.get("is_archived").and_then(Value::as_bool) == Some(true)
@@ -777,16 +1051,19 @@ pub(super) async fn execute(
 
     for msg in raw_messages {
         let subtype = msg.get("subtype").and_then(Value::as_str);
-        let hidden = msg.get("hidden").and_then(Value::as_bool).unwrap_or(false);
-        if matches!(subtype, Some("message_deleted" | "tombstone")) || (hidden && subtype.is_some())
-        {
-            deleted_count += 1;
+        let ts_opt = msg.get("ts").and_then(Value::as_str);
+        let ts_epoch_opt = ts_opt.and_then(parse_slack_ts_epoch);
+        if matches!(subtype, Some("message_deleted" | "tombstone")) {
+            let in_window = ts_epoch_opt.is_none_or(|e| e >= start_epoch && e < end_epoch);
+            if in_window {
+                deleted_count += 1;
+            }
             continue;
         }
-        let Some(ts) = msg.get("ts").and_then(Value::as_str) else {
+        let Some(ts) = ts_opt else {
             continue;
         };
-        let Some(ts_epoch) = parse_slack_ts_epoch(ts) else {
+        let Some(ts_epoch) = ts_epoch_opt else {
             continue;
         };
         if ts_epoch < start_epoch || ts_epoch >= end_epoch {
@@ -873,6 +1150,23 @@ pub(super) async fn execute(
         vec![required_scope.to_owned()]
     };
 
+    let latest_rec = ctx
+        .db
+        .get_connector_runtime_record(&permit.connector)
+        .map_err(|_| SlackError::Unavailable)?
+        .filter(|r| r.kind == "slack" && r.state == "connected")
+        .ok_or(SlackError::Changed)?;
+    if !allowlisted_channels(&latest_rec.allowlist)
+        .iter()
+        .any(|c| c == &args.channel_id)
+    {
+        return Err(SlackError::Changed);
+    }
+    let current_token = rt::slack_bot_token(&vault, &latest_rec.id).ok_or(SlackError::Changed)?;
+    if current_token.as_str() != token.as_str() {
+        return Err(SlackError::Changed);
+    }
+
     let (source, next_cursor) = ctx
         .db
         .with_personal_read(id, who, OP, Some(&permit), |_| {
@@ -881,7 +1175,6 @@ pub(super) async fn execute(
                 permit.permission_version(),
                 Observation::Verified {
                     scopes: effective_scopes.clone(),
-                    bot_id: bot_id.clone(),
                 },
             );
             ctx.state
@@ -953,7 +1246,6 @@ pub(crate) fn management_status(
     if !has_bot_token {
         return json!({
             "authMode": "bot_token",
-            "workspaceId": link.subject,
             "status": "reauth_required",
             "providerStatus": "reauth_required",
             "scopes": scopes,
@@ -967,11 +1259,8 @@ pub(crate) fn management_status(
         return match obs {
             Observation::Verified {
                 scopes: verified_scopes,
-                bot_id,
             } => json!({
                 "authMode": "bot_token",
-                "workspaceId": link.subject,
-                "botId": bot_id,
                 "status": "connected",
                 "providerStatus": "verified",
                 "scopes": verified_scopes,
@@ -982,7 +1271,6 @@ pub(crate) fn management_status(
                 remediation,
             } => json!({
                 "authMode": "bot_token",
-                "workspaceId": link.subject,
                 "status": "insufficient_scope",
                 "providerStatus": "insufficient_scope",
                 "scopes": scopes,
@@ -992,7 +1280,6 @@ pub(crate) fn management_status(
             }),
             Observation::ReauthRequired => json!({
                 "authMode": "bot_token",
-                "workspaceId": link.subject,
                 "status": "reauth_required",
                 "providerStatus": "reauth_required",
                 "scopes": scopes,
@@ -1002,7 +1289,6 @@ pub(crate) fn management_status(
             }),
             Observation::RateLimited => json!({
                 "authMode": "bot_token",
-                "workspaceId": link.subject,
                 "status": "source_unavailable",
                 "providerStatus": "source_unavailable",
                 "scopes": scopes,
@@ -1015,7 +1301,6 @@ pub(crate) fn management_status(
     if channels.is_empty() {
         return json!({
             "authMode": "bot_token",
-            "workspaceId": link.subject,
             "status": "insufficient_scope",
             "providerStatus": "unknown",
             "scopes": scopes,
@@ -1031,7 +1316,6 @@ pub(crate) fn management_status(
     if !has_history_scope {
         return json!({
             "authMode": "bot_token",
-            "workspaceId": link.subject,
             "status": "insufficient_scope",
             "providerStatus": "unknown",
             "scopes": scopes,
@@ -1043,7 +1327,6 @@ pub(crate) fn management_status(
 
     json!({
         "authMode": "bot_token",
-        "workspaceId": link.subject,
         "status": "connected",
         "providerStatus": "unknown",
         "scopes": scopes,

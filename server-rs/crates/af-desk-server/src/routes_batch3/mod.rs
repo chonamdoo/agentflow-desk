@@ -1293,6 +1293,9 @@ pub async fn try_handle_batch3_with_headers(
     if personal_management::matches(method, decoded_path) {
         return Some(personal_management::handle(ctx, decoded_path).await);
     }
+    if *method == Method::POST && decoded_path == crate::personal_connections::slack::LINK {
+        return Some(crate::personal_connections::slack::link_connector(ctx).await);
+    }
     if *method == Method::PUT && decoded_path == crate::personal_connections::chat::GRANT {
         return Some(crate::personal_connections::chat::permission(ctx).await);
     }
