@@ -81,9 +81,8 @@ pub fn resolve_bot_capability_readable_project_ids(
     };
 
     let mut readable = BTreeSet::new();
-    let mut stmt = conn.prepare(
-        "SELECT scope_json FROM bot_capabilities WHERE bot_id = ?1 AND capability = ?2",
-    )?;
+    let mut stmt = conn
+        .prepare("SELECT scope_json FROM bot_capabilities WHERE bot_id = ?1 AND capability = ?2")?;
     let rows = stmt.query_map([canonical_bot_id.as_str(), capability], |r| {
         r.get::<_, String>(0)
     })?;
@@ -221,9 +220,7 @@ pub(crate) fn load_qa_attempts_for_request(
             tests: parse_test_results(tests_raw.as_deref()),
             result_sha256,
             has_failed_step: failed_step.as_deref().is_some_and(|s| !s.trim().is_empty()),
-            has_summary_payload: summary_raw
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
+            has_summary_payload: summary_raw.as_deref().is_some_and(|s| !s.trim().is_empty()),
         });
     }
     Ok(attempts)

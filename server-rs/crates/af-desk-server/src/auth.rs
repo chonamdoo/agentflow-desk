@@ -1093,6 +1093,12 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     {
         return true;
     }
+    if !is_read && matches_path_prefix(path, "/api/provider-accounts") {
+        return true;
+    }
+    if is_provider_account_host_only_read_path(path) {
+        return true;
+    }
     if !is_read && matches_path_prefix(path, "/api/qa-evidence") {
         return true;
     }
@@ -1139,6 +1145,17 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
         return !readonly_action;
     }
     scope != "mobile:standard" && scope != "mobile:readonly"
+}
+
+fn is_provider_account_host_only_read_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/provider-accounts/") else {
+        return false;
+    };
+    if rest == "active-env" {
+        return true;
+    }
+    let mut parts = rest.split('/');
+    matches!(parts.next(), Some(id) if !id.is_empty()) && matches!(parts.next(), Some("impact"))
 }
 
 fn is_provider_update_path(path: &str) -> bool {
@@ -1800,6 +1817,44 @@ mod cds_denied_path_tests {
             &Method::GET,
             "/api/providers/claude",
             "mobile:standard"
+        ));
+    }
+
+    #[test]
+    fn provider_accounts_host_ops_denied_and_list_readable_on_mobile() {
+        for scope in ["mobile:standard", "mobile:readonly"] {
+            assert!(!is_cds_denied_path(
+                &Method::GET,
+                "/api/provider-accounts",
+                scope
+            ));
+            for (method, path) in [
+                (Method::POST, "/api/provider-accounts"),
+                (Method::PATCH, "/api/provider-accounts/acc-1"),
+                (Method::DELETE, "/api/provider-accounts/acc-1"),
+                (Method::POST, "/api/provider-accounts/reorder"),
+                (Method::POST, "/api/provider-accounts/probe-all"),
+                (Method::POST, "/api/provider-accounts/acc-1/probe"),
+                (Method::POST, "/api/provider-accounts/acc-1/login-command"),
+                (Method::POST, "/api/provider-accounts/acc-1/logout"),
+                (Method::GET, "/api/provider-accounts/acc-1/impact"),
+                (Method::GET, "/api/provider-accounts/active-env"),
+            ] {
+                assert!(
+                    is_cds_denied_path(&method, path, scope),
+                    "expected {method} {path} denied for {scope}"
+                );
+            }
+        }
+        assert!(!is_cds_denied_path(
+            &Method::POST,
+            "/api/sessions/sess-1/switch-account",
+            "mobile:standard"
+        ));
+        assert!(is_cds_denied_path(
+            &Method::POST,
+            "/api/sessions/sess-1/switch-account",
+            "mobile:readonly"
         ));
     }
 

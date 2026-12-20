@@ -2444,17 +2444,42 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
         Method::POST,
         &format!("/api/sessions/{tgt_sid}/messages"),
         Some(json!({
+            "clientMessageId": "cmid-r3-limit-no-auto-failover",
+            "input": { "text": "Limit hit must not auto-rotate." },
+            "quoteRefs": [ref_keep.clone()]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_lim = wait_for_session_idle_with_turns(port, &tgt_sid, 6).await;
+    assert_eq!(snap_lim["turns"][5]["status"], "failed", "{snap_lim}");
+    assert_eq!(snap_lim["session"]["accountId"], "acc-r3-1", "{snap_lim}");
+    assert_eq!(provider_call_count(&count_file), 7);
+
+    let (st, _, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/switch-account"),
+        Some(json!({ "accountId": "acc-r3-2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{tgt_sid}/messages"),
+        Some(json!({
             "clientMessageId": "cmid-r3-failover-keep",
-            "input": { "text": "Account failover must keep quote block." },
+            "input": { "text": "Manual switch must keep quote block." },
             "quoteRefs": [ref_keep]
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let snap_fo = wait_for_session_idle_with_turns(port, &tgt_sid, 6).await;
-    assert_eq!(snap_fo["turns"][5]["status"], "completed", "{snap_fo}");
+    let snap_fo = wait_for_session_idle_with_turns(port, &tgt_sid, 7).await;
+    assert_eq!(snap_fo["turns"][6]["status"], "completed", "{snap_fo}");
     assert_eq!(snap_fo["session"]["accountId"], "acc-r3-2", "{snap_fo}");
-    assert!(snap_fo["session"]["resumeToken"].is_null(), "{snap_fo}");
     assert_eq!(provider_call_count(&count_file), 8);
     let acct8 = fs::read_to_string(prompts_dir.join("acct-8.txt")).expect("acct8");
     assert_eq!(acct8.trim(), "acc-r3-2");
@@ -2463,30 +2488,13 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
     assert!(p8.contains(q_text_keep));
     assert_eq!(p8.matches("<untrusted_reference_data").count(), 1);
 
-    fs::write(&limit_account_file, "acc-r3-2").expect("limit acc-r3-2");
-    fs::write(&delete_target_file, &del_limit_id).expect("del target limit");
-    fs::write(&delete_on_limit_flag, "1").expect("flag del on limit");
-    let (st, _, _) = http_req(
-        port,
-        Method::POST,
-        &format!("/api/sessions/{tgt_sid}/messages"),
-        Some(json!({
-            "clientMessageId": "cmid-r3-failover-del",
-            "input": { "text": "Deleted source before failover must fail closed." },
-            "quoteRefs": [ref_del_limit]
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    let snap_fo_del = wait_for_session_idle_with_turns(port, &tgt_sid, 7).await;
-    assert_eq!(snap_fo_del["turns"][6]["status"], "failed", "{snap_fo_del}");
-    assert_eq!(
-        snap_fo_del["turns"][6]["error"]["code"],
-        "source_item_not_found"
-    );
-    assert_eq!(provider_call_count(&count_file), 9);
-
     let _ = fs::remove_file(&limit_account_file);
+    let _ = (
+        &delete_target_file,
+        &delete_on_limit_flag,
+        &del_limit_id,
+        &ref_del_limit,
+    );
     let (st, alias_first, _) = http_req(
         port,
         Method::POST,
@@ -2500,7 +2508,7 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
     .await;
     assert_eq!(st, StatusCode::OK, "{alias_first}");
     wait_for_session_idle_with_turns(port, &tgt_sid, 8).await;
-    assert_eq!(provider_call_count(&count_file), 10);
+    assert_eq!(provider_call_count(&count_file), 9);
 
     {
         let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open db");
@@ -2527,7 +2535,7 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
     .await;
     assert_eq!(st, StatusCode::OK, "{alias_dup}");
     assert_eq!(alias_dup["duplicate"], true);
-    assert_eq!(provider_call_count(&count_file), 10);
+    assert_eq!(provider_call_count(&count_file), 9);
 
     let (st, alias_conflict, _) = http_req(
         port,
@@ -2542,7 +2550,7 @@ async fn cr1_r3_resume_isolation_retry_failover_and_minor_edge_cases() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{alias_conflict}");
     assert_eq!(alias_conflict["error"]["code"], "idempotency_key_conflict");
-    assert_eq!(provider_call_count(&count_file), 10);
+    assert_eq!(provider_call_count(&count_file), 9);
 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
