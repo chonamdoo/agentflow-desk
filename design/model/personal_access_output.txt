@@ -10,6 +10,8 @@ Lifecycle ConnectionLocal states=54 transitions=124 violations=1
 OAuth None states=25 transitions=44 violations=0
 OAuth NoReceiver states=2 transitions=3 violations=1
   lost_callback Return
+OAuth WaitToBlock states=25 transitions=44 violations=1
+  access_still_open Return -> Complete -> Refresh -> Preview -> Confirm
 OAuth CloseOnForgery states=25 transitions=45 violations=1
   forged_error FakeError
 OAuth RevokeDuringRotation states=25 transitions=44 violations=1

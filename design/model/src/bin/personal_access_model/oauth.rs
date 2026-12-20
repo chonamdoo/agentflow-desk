@@ -8,6 +8,7 @@ enum Fault {
     WrongState,
     CloseOnForgery,
     RevokeDuringRotation,
+    WaitToBlock,
     Replay,
     WrongSession,
     NoExpiry,
@@ -99,6 +100,9 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
                     || (s.preview.is_some() && f == Fault::StaleImpact)) =>
         {
             s.login = Closed;
+            if s.refresh && f == Fault::WaitToBlock {
+                s.login = Active;
+            }
             if !s.refresh || f == Fault::RevokeDuringRotation {
                 s.calls += 1;
             }
@@ -137,6 +141,7 @@ pub(super) fn verify() -> bool {
     for (fault, expected) in [
         (Fault::None, None),
         (Fault::NoReceiver, Some("lost_callback")),
+        (Fault::WaitToBlock, Some("access_still_open")),
         (Fault::CloseOnForgery, Some("forged_error")),
         (Fault::RevokeDuringRotation, Some("stale_token")),
         (Fault::WrongState, Some("wrong_state")),
@@ -195,6 +200,8 @@ pub(super) fn verify() -> bool {
 #[test]
 fn authorized_login_and_confirmed_cancellation_are_reachable() {
     let mut s = State::default();
+    let cancelled = step(s, Cancel, Fault::None);
+    assert_eq!(step(cancelled, Complete, Fault::None).login, Login::Closed);
     for e in [Return, Complete, Refresh, Preview, AddSibling, Confirm] {
         s = step(s, e, Fault::None);
     }
