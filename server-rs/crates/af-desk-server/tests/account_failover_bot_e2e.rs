@@ -342,11 +342,15 @@ async fn b1_settings_api_validates_per_provider_failover_and_isolates_legacy_glo
         .await;
     assert_eq!(
         patched["providers"]["accountFailover"]["claude"]["backupAccountIds"],
-        json!(["acc-c2", "acc-c1"])
+        json!([])
+    );
+    assert_eq!(
+        patched["providers"]["accountFailover"]["claude"]["autoSwitchOnLimit"],
+        false
     );
     assert_eq!(
         patched["providers"]["accountFailover"]["agy"]["autoSwitchOnLimit"],
-        true
+        false
     );
     let bad_raw = [
         r#"{"providers":{"accountFailover":"bad"}}"#,
@@ -425,21 +429,16 @@ async fn b5_b6_bot_gate_default_off_opt_in_exhaustion_auth_and_zero_config_tampe
             assert_eq!(fx.log_hits(&format!("{prov}-{b}.log")), 0);
         }
         fx.patch_settings(json!({"providers":{"accountFailover":{prov:{"autoSwitchOnLimit":true,"backupAccountIds":[b]}}}})).await;
-        let ok_chat = fx.send_bot(&bot_id, "opt-in enabled run", 6).await;
-        let last = ok_chat["messages"].as_array().unwrap().last().unwrap();
-        assert_eq!(last["content"], format!("{prov}-{b}-ok"), "{ok_chat}");
-        assert_eq!(fx.log_hits(&format!("{prov}-{b}.log")), 1);
-        let expected = format!("{prov}({prov}-1) 한도 도달로 {prov}-2 계정으로 자동 전환");
-        assert!(last["toolEvents"].as_array().unwrap().iter().any(|ev| {
-            ev["kind"] == "failover" && ev["summary"] == expected && ev["accountId"] == b
-        }));
-        assert!(fx.events().iter().any(|ev| {
+        let blocked_chat = fx.send_bot(&bot_id, "opt-in neutralized run", 6).await;
+        assert!(
+            last_content(&blocked_chat).starts_with("실행 실패"),
+            "{prov}: {blocked_chat}"
+        );
+        assert_eq!(fx.log_hits(&format!("{prov}-{b}.log")), 0);
+        assert!(!fx.events().iter().any(|ev| {
             ev.event_type == "provider.failover"
                 && ev.payload["scope"] == "bot"
-                && ev.payload["reason"] == "usage_limit_reached"
-                && ev.payload["from"]["accountId"] == p
                 && ev.payload["to"]["accountId"] == b
-                && ev.payload["title"] == "사용 한도로 백업 계정으로 자동 전환했습니다"
         }));
     }
 
@@ -462,7 +461,7 @@ async fn b5_b6_bot_gate_default_off_opt_in_exhaustion_auth_and_zero_config_tampe
     assert!(last_content(&exh).starts_with("실행 실패"));
     assert_eq!(
         fx.hits(&["claude-acc-c2.log", "claude-acc-c3.log"]),
-        vec![before_exh[0] + 1, before_exh[1] + 1]
+        vec![before_exh[0], before_exh[1]]
     );
     let exhaust_events: Vec<_> = fx
         .events()
@@ -472,17 +471,9 @@ async fn b5_b6_bot_gate_default_off_opt_in_exhaustion_auth_and_zero_config_tampe
         })
         .collect();
     assert!(
-        !exhaust_events
-            .iter()
-            .any(|ev| ev.payload["reason"] == "usage_limit_reached"),
-        "bot-exhaust must emit zero usage_limit_reached events: {exhaust_events:?}"
+        exhaust_events.is_empty(),
+        "bot-exhaust must emit zero provider.failover events: {exhaust_events:?}"
     );
-    assert!(exhaust_events.iter().any(|ev| {
-        ev.payload["reason"] == "all_exhausted"
-            && ev.payload["from"]["accountId"] == "acc-c1"
-            && ev.payload["to"].is_null()
-            && ev.payload["resetsAt"] == "2099-01-01T00:00:00Z"
-    }));
     let exhaust_msg = exh["messages"].as_array().unwrap().last().unwrap();
     assert!(
         !exhaust_msg["toolEvents"]
@@ -546,27 +537,27 @@ async fn allowlist_enforces_backup_account_ids_empty_list_and_explicit_order() {
     fx.patch_settings(json!({"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":true,"backupAccountIds":["acc-c3"]}}}})).await;
     fx.create_bot("bot-only-c3", "claude", "acc-c1").await;
     let c3_res = fx.send_bot("bot-only-c3", "allowlist c3 only", 2).await;
-    assert_eq!(last_content(&c3_res), "claude-acc-c3-ok");
+    assert!(last_content(&c3_res).starts_with("실행 실패"));
     assert_eq!(
         fx.hits(&[
             "claude-acc-c2.log",
             "claude-acc-c3.log",
             "claude-acc-c4.log"
         ]),
-        vec![0, 1, 0]
+        vec![0, 0, 0]
     );
 
     fx.patch_settings(json!({"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":true,"backupAccountIds":["acc-c4","acc-c2"]}}}})).await;
     fx.create_bot("bot-order-c4-c2", "claude", "acc-c1").await;
     let ord_res = fx.send_bot("bot-order-c4-c2", "explicit order", 2).await;
-    assert_eq!(last_content(&ord_res), "claude-acc-c4-ok");
+    assert!(last_content(&ord_res).starts_with("실행 실패"));
     assert_eq!(
         fx.hits(&[
             "claude-acc-c2.log",
             "claude-acc-c3.log",
             "claude-acc-c4.log"
         ]),
-        vec![0, 1, 1]
+        vec![0, 0, 0]
     );
 }
 
@@ -585,24 +576,18 @@ async fn reactive_same_provider_failover_on_fresh_primary_with_opt_in() {
 
     let chat = fx.send_bot("bot-reactive", "fresh reactive hit", 2).await;
     let last = chat["messages"].as_array().unwrap().last().unwrap();
-    assert_eq!(last["content"], "claude-acc-c2-ok", "{chat}");
+    assert!(last_content(&chat).starts_with("실행 실패"), "{chat}");
     assert_eq!(
         fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
-        vec![1, 1]
+        vec![1, 0]
     );
-    assert!(last["toolEvents"].as_array().unwrap().iter().any(|ev| {
-        ev["kind"] == "failover"
-            && ev["fromAccountId"] == "acc-c1"
-            && ev["accountId"] == "acc-c2"
-            && ev["summary"] == "claude(claude-1) 한도 도달로 claude-2 계정으로 자동 전환"
-    }));
-    assert!(fx.events().iter().any(|ev| {
-        ev.event_type == "provider.failover"
-            && ev.payload["targetId"] == "bot-reactive"
-            && ev.payload["reason"] == "usage_limit_reached"
-            && ev.payload["from"]["accountId"] == "acc-c1"
-            && ev.payload["to"]["accountId"] == "acc-c2"
-            && ev.payload["resetsAt"] == "2099-01-01T00:00:00Z"
+    assert!(
+        !last["toolEvents"]
+            .as_array()
+            .is_some_and(|evs| { evs.iter().any(|ev| ev["kind"] == "failover") })
+    );
+    assert!(!fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover" && ev.payload["targetId"] == "bot-reactive"
     }));
 }
 
@@ -812,21 +797,14 @@ async fn subagent_task_respects_same_provider_opt_in_gate() {
             "claude-acc-c2.log",
             "claude-acc-c3.log"
         ]),
-        vec![1, 1, 1]
+        vec![1, 0, 1]
     );
     let on_last = on_chat["messages"].as_array().unwrap().last().unwrap();
     assert!(on_last["toolEvents"].as_array().unwrap().iter().any(|ev| {
-        ev["kind"] == "subagent"
-            && ev["status"] == "done"
-            && ev["accountId"] == "acc-c2"
-            && ev["failover"]["fromAccountId"] == "acc-c3"
+        ev["kind"] == "subagent" && ev["status"] == "error" && ev["accountId"] == "acc-c3"
     }));
-    assert!(fx.events().iter().any(|ev| {
-        ev.event_type == "provider.failover"
-            && ev.payload["targetId"] == "bot-sub-on"
-            && ev.payload["reason"] == "usage_limit_reached"
-            && ev.payload["from"]["accountId"] == "acc-c3"
-            && ev.payload["to"]["accountId"] == "acc-c2"
+    assert!(!fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover" && ev.payload["targetId"] == "bot-sub-on"
     }));
 }
 

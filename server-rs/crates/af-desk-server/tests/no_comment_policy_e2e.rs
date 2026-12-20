@@ -222,6 +222,7 @@ fn sample_project_record(
         default_provider: None,
         default_model: None,
         default_effort: None,
+        default_accounts: Default::default(),
         autonomy: None,
         autonomy_mode: "assisted".to_string(),
         vision_path: ".agent-flow/VISION.md".to_string(),

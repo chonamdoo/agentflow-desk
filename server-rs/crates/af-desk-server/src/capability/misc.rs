@@ -321,10 +321,29 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[route(Verb::Any, "/api/personal-assist/**")],
         state: personal_reply_style_state,
     },
+    Row {
+        capability: Capability::ProvidersMultiAccountLogin,
+        routes: &[],
+        state: providers_multi_account_login_state,
+    },
 ];
 
 fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
     probe.personal_reply_style_state()
+}
+
+pub(crate) fn is_multi_account_login_available() -> bool {
+    std::env::var("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+}
+
+fn providers_multi_account_login_state(_probe: &ProbeCtx<'_>) -> State {
+    if is_multi_account_login_available() {
+        State::Available
+    } else {
+        State::Unavailable(Reason::Disabled)
+    }
 }
 
 fn providers_cli_auto_update_state(probe: &ProbeCtx<'_>) -> State {

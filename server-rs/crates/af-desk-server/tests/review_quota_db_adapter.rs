@@ -565,12 +565,12 @@ mod tests {
             class_b_disabled: false,
         });
         assert!(
-            matches!(desk_backup, BackupSelectionOutcome::Selected(ref c) if c.id == "acc-desk-only"),
-            "Desk turn failover is enabled and selects acc-desk-only: {desk_backup:?}"
+            matches!(desk_backup, BackupSelectionOutcome::OptInDisabled),
+            "Desk turn failover is unconditionally disabled: {desk_backup:?}"
         );
 
         assert!(
-            is_bot_failover_candidate_allowed(&BotFailoverGateQuery {
+            !is_bot_failover_candidate_allowed(&BotFailoverGateQuery {
                 settings: &desk_settings,
                 from_provider: "claude",
                 from_account_id: Some("acc-c1"),
@@ -582,7 +582,7 @@ mod tests {
                 attempted_subscription_providers: &[],
                 class_b_disabled: false,
             }),
-            "Desk turn failover gate allows acc-desk-only"
+            "Desk turn failover gate must unconditionally block auto-rotation"
         );
 
         let policy_without_backups = ReviewPolicy {
