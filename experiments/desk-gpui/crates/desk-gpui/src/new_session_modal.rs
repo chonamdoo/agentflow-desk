@@ -28,7 +28,9 @@ use crate::model_picker::{
     normalize_selection, render_model_picker_anchored_overlay,
     render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
 };
-use crate::provider_accounts_view::{effective_account_display_name, is_provider_in_disabled_list};
+use crate::provider_accounts_view::{
+    effective_account_display_name, is_provider_in_disabled_list,
+};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors,
     primary_action_style, radius, space, status_badge, type_scale,

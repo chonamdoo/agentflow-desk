@@ -8084,40 +8084,35 @@ impl Render for ThreadPane {
                                                 },
                                             ),
                                     )
-                                    .when_some(
-                                        self.active_account_label.clone(),
-                                        |bar, acct_label| {
-                                            let can_switch = self.can_switch_account_new_session;
-                                            let on_new = self.on_open_new_session.clone();
-                                            let badge_text = if can_switch {
-                                                format!("계정: {acct_label} · 전환")
-                                            } else {
-                                                format!("계정: {acct_label}")
-                                            };
-                                            bar.child(
-                                                div()
-                                                    .id("thread-active-account-badge")
-                                                    .flex_shrink_0()
-                                                    .whitespace_nowrap()
-                                                    .px(px(space::S2U))
-                                                    .py(px(space::S0_5U))
-                                                    .rounded(px(radius::SM))
-                                                    .bg(rgb(palette.s2))
-                                                    .border_1()
-                                                    .border_color(rgba(palette.line))
-                                                    .text_size(px(type_scale::XS2))
-                                                    .text_color(rgb(palette.text_secondary))
-                                                    .when(can_switch, |btn| {
-                                                        btn.cursor_pointer().on_click(
-                                                            move |_, _, _| {
-                                                                on_new();
-                                                            },
-                                                        )
+                                    .when_some(self.active_account_label.clone(), |bar, acct_label| {
+                                        let can_switch = self.can_switch_account_new_session;
+                                        let on_new = self.on_open_new_session.clone();
+                                        let badge_text = if can_switch {
+                                            format!("계정: {acct_label} · 전환")
+                                        } else {
+                                            format!("계정: {acct_label}")
+                                        };
+                                        bar.child(
+                                            div()
+                                                .id("thread-active-account-badge")
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .px(px(space::S2U))
+                                                .py(px(space::S0_5U))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.s2))
+                                                .border_1()
+                                                .border_color(rgba(palette.line))
+                                                .text_size(px(type_scale::XS2))
+                                                .text_color(rgb(palette.text_secondary))
+                                                .when(can_switch, |btn| {
+                                                    btn.cursor_pointer().on_click(move |_, _, _| {
+                                                        on_new();
                                                     })
-                                                    .child(badge_text),
-                                            )
-                                        },
-                                    )
+                                                })
+                                                .child(badge_text),
+                                        )
+                                    })
                                 },
                             )
                             .children(usage)

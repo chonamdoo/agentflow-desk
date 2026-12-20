@@ -1387,9 +1387,7 @@ mod tests {
         assert_eq!(empty_req.label, None);
         assert_eq!(empty_req.display_alias, None);
 
-        state
-            .label_composer
-            .replace_text_in_range(None, "123456789012345");
+        state.label_composer.replace_text_in_range(None, "123456789012345");
         assert!(state.build_request().is_err());
 
         state.label_composer.clear();
@@ -1398,12 +1396,7 @@ mod tests {
             .replace_text_in_range(None, "\u{1109}\u{1162}\u{1107}\u{1167}\u{11A8}");
         assert!(state.build_request().is_err());
 
-        state.open_rename_alias(
-            "cx-1".to_string(),
-            "codex".to_string(),
-            Some("새벽"),
-            existing,
-        );
+        state.open_rename_alias("cx-1".to_string(), "codex".to_string(), Some("새벽"), existing);
         state.label_composer.clear();
         state
             .label_composer
