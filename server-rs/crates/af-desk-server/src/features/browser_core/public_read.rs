@@ -534,16 +534,10 @@ pub fn classify_extraction_outcome(
     }
 
     if sanitized_items.is_empty() {
-        if action == PublicReadAction::Detail
-            && schema.empty_state_selector.is_some()
-            && !raw.empty_state_found
-        {
-            return ExtractionOutcome::SchemaDrift {
-                reason: "detail_fields_missing",
-                missing_fields: Vec::new(),
-            };
-        }
-        return ExtractionOutcome::Empty;
+        return ExtractionOutcome::SchemaDrift {
+            reason: "all_fields_missing",
+            missing_fields: Vec::new(),
+        };
     }
     ExtractionOutcome::Ok(sanitized_items)
 }

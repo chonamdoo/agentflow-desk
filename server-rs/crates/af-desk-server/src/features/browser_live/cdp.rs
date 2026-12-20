@@ -1097,6 +1097,21 @@ impl LiveCdpClient {
             return Err(err);
         }
         if let Err(err) = self
+            .send(
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": true,
+                    "flatten": true,
+                }),
+                Some(session_id.clone()),
+            )
+            .await
+        {
+            self.disable_read_only_guard().await;
+            return Err(err);
+        }
+        if let Err(err) = self
             .send("Network.enable", json!({}), Some(session_id.clone()))
             .await
         {
@@ -1128,7 +1143,25 @@ impl LiveCdpClient {
     }
 
     pub(super) async fn disable_read_only_guard(&self) {
-        self.shared.lock().await.read_only_guard = None;
+        if let Ok((_, session_id)) = self.resolve_tab_session(None).await {
+            let _ = self
+                .send(
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": false,
+                        "waitForDebuggerOnStart": false,
+                        "flatten": true,
+                    }),
+                    Some(session_id.clone()),
+                )
+                .await;
+            let _ = self
+                .send("Fetch.disable", json!({}), Some(session_id.clone()))
+                .await;
+            let _ = self
+                .send("Network.disable", json!({}), Some(session_id))
+                .await;
+        }
         let _ = self
             .send(
                 "Target.setAutoAttach",
@@ -1140,14 +1173,16 @@ impl LiveCdpClient {
                 None,
             )
             .await;
+        self.shared.lock().await.read_only_guard = None;
+    }
+
+    pub(super) async fn stop_and_blank(&self) {
         if let Ok((_, session_id)) = self.resolve_tab_session(None).await {
             let _ = self
-                .send("Fetch.disable", json!({}), Some(session_id.clone()))
-                .await;
-            let _ = self
-                .send("Network.disable", json!({}), Some(session_id))
+                .send("Page.stopLoading", json!({}), Some(session_id))
                 .await;
         }
+        let _ = self.navigate(None, "about:blank").await;
     }
 
     pub(super) async fn enforce_only_allowed_tabs(
@@ -1227,10 +1262,10 @@ impl LiveCdpClient {
             r#"(() => {{
                 const cfg = {spec_json};
                 const container = document.querySelector(cfg.containerSelector);
-                const emptyEl = cfg.emptyStateSelector ? document.querySelector(cfg.emptyStateSelector) : null;
                 if (!container) {{
-                    return {{ containerFound: false, emptyStateFound: Boolean(emptyEl), items: [] }};
+                    return {{ containerFound: false, emptyStateFound: false, items: [] }};
                 }}
+                const emptyEl = cfg.emptyStateSelector ? container.querySelector(cfg.emptyStateSelector) : null;
                 const readFields = (root) => {{
                     const out = {{}};
                     for (const f of cfg.fields) {{
@@ -1697,9 +1732,16 @@ impl CdpConnection {
                         .as_u64()
                         .and_then(|s| u16::try_from(s).ok())
                 {
+                    let frame_id = params.get("frameId").and_then(Value::as_str);
                     let mut state = self.shared.lock().await;
                     if let Some(guard) = state.read_only_guard.as_mut() {
-                        guard.stats.last_document_status = Some(status);
+                        let is_main = match (frame_id, guard.main_frame_id.as_deref()) {
+                            (Some(f), Some(m)) => f == m,
+                            _ => true,
+                        };
+                        if is_main {
+                            guard.stats.last_document_status = Some(status);
+                        }
                     }
                 }
             }

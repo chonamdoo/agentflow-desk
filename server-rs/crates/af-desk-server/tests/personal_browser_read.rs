@@ -201,6 +201,13 @@ impl PublicSiteFixture {
 <script>
 fetch('/api/mutate', {{ method: 'POST', body: 'prompt-injected-mutation' }}).catch(() => {{}});
 fetch('http://127.0.0.1:{other_port}/beacon').catch(() => {{}});
+setTimeout(() => {{
+  fetch('/api/mutate', {{ method: 'POST', body: 'delayed-post-mutation' }}).catch(() => {{}});
+}}, 200);
+try {{
+  const blob = new Blob(["fetch('http://127.0.0.1:{port}/api/mutate', {{ method: 'POST', body: 'worker-mutation' }}).catch(() => {{}});"], {{ type: 'application/javascript' }});
+  new Worker(URL.createObjectURL(blob));
+}} catch (_) {{}}
 </script>"#
                             ),
                         ),
@@ -647,6 +654,7 @@ async fn personal_browser_read_end_to_end_and_policy_guards() {
                 .contains("DO_NOT_RETURN_INTERNAL_NOTE")
         );
         assert!(!items[0]["title"].as_str().unwrap_or("").contains("<<<"));
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         assert_eq!(fixture.mutate_hits.load(Ordering::SeqCst), 0);
         assert_eq!(other_origin.hits.load(Ordering::SeqCst), 0);
 

@@ -337,6 +337,41 @@ pub async fn handle_public_web_read(ctx: &Batch3Context<'_>) -> Response<Full<By
         }
     }
 
+    if let Some(ref rid) = run_id {
+        let b_clone = policy.bot_id.clone();
+        let r_clone = rid.clone();
+        let after_run_state = run_db(ctx.db, move |db| {
+            db.get_bot_browser_run_wall_state(&b_clone, &r_clone)
+        })
+        .await;
+        match after_run_state {
+            Ok(row) => {
+                if let Err(err) = guard_browser_interaction(&row.state, None) {
+                    manager.close_bot_session(&policy.bot_id).await;
+                    return structured_error(
+                        ctx,
+                        StatusCode::CONFLICT,
+                        "blocked_by_human_wall",
+                        "blocked_by_human_wall",
+                        &err.to_string(),
+                        json!({}),
+                    );
+                }
+            }
+            Err(_) => {
+                manager.close_bot_session(&policy.bot_id).await;
+                return structured_error(
+                    ctx,
+                    StatusCode::CONFLICT,
+                    "permission_changed",
+                    "permission_changed",
+                    "Could not re-verify bot run state before returning",
+                    json!({}),
+                );
+            }
+        }
+    }
+
     match exec_result {
         Ok(resp) => resp,
         Err(err) => live_error_response(err, ctx.csp_host, ctx.skip_csp),
@@ -381,9 +416,7 @@ async fn execute_public_read(
 
     let outcome = execute_guarded_read(exec, sess).await;
 
-    if outcome.is_err() {
-        let _ = sess.cdp.navigate(None, "about:blank").await;
-    }
+    sess.cdp.stop_and_blank().await;
     sess.cdp.disable_read_only_guard().await;
     outcome
 }
