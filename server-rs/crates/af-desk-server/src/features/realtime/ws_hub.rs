@@ -141,6 +141,7 @@ impl TerminalProgressGate {
 pub struct SocketContext {
     pub data_dir: Option<PathBuf>,
     pub personal: Option<crate::personal_access::PersonalSocket>,
+    pub subagent_control: Option<Arc<crate::subagent_control::WsSubagentControl>>,
 }
 
 pub async fn serve_socket(
@@ -152,10 +153,25 @@ pub async fn serve_socket(
     raw_query: Option<String>,
     socket: SocketContext,
 ) {
-    let SocketContext { data_dir, personal } = socket;
+    let SocketContext {
+        data_dir,
+        personal,
+        subagent_control,
+    } = socket;
     let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
     match path.as_str() {
-        "/ws" => run_main_ws(&mut ws, db, realtime, server_version, personal).await,
+        "/ws" => {
+            run_main_ws(
+                &mut ws,
+                db,
+                realtime,
+                server_version,
+                data_dir,
+                personal,
+                subagent_control,
+            )
+            .await
+        }
         "/ws/pty" => {
             super::pty_session::run_pty_ws(&mut ws, db, realtime, raw_query, data_dir).await
         }
@@ -170,8 +186,11 @@ pub async fn serve_socket(
 async fn drain_ws_events_to_head(
     ws: &mut WebSocketStream<TokioIo<Upgraded>>,
     db: &Arc<DeskDb>,
+    data_dir: Option<&PathBuf>,
     cursor_seq: &mut i64,
     progress_gate: &mut TerminalProgressGate,
+    subagent_control: Option<&Arc<crate::subagent_control::WsSubagentControl>>,
+    is_replay: bool,
 ) -> Result<(), ()> {
     let Ok((target, min_seq)) = run_db(db, |d| Ok((d.head_seq()?, d.min_event_seq()?))).await
     else {
@@ -220,8 +239,19 @@ async fn drain_ws_events_to_head(
 
     while *cursor_seq < target {
         let since = *cursor_seq;
+        let drain_data_dir = data_dir.cloned();
+        let drain_subagent_control = subagent_control.cloned();
         let events = match run_db(db, move |d| {
             let mut events = d.list_events_in_range(since, target, EVENT_DRAIN_PAGE_SIZE)?;
+            let aliases = crate::features::read_api::registry::Registry::aliases(d)?;
+            crate::subagent_control::SubagentControlCoordinator::enrich_ws_events(
+                d,
+                drain_data_dir.as_deref(),
+                &aliases,
+                &mut events,
+                drain_subagent_control.as_deref(),
+                is_replay,
+            );
             crate::features::read_api::registry::Registry::events(d, &mut events)?;
             Ok(events)
         })
@@ -288,7 +318,9 @@ async fn run_main_ws(
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     server_version: String,
+    data_dir: Option<PathBuf>,
     mut personal: Option<crate::personal_access::PersonalSocket>,
+    subagent_control: Option<Arc<crate::subagent_control::WsSubagentControl>>,
 ) {
     let mut db_rx = realtime.db_notify_tx.subscribe();
     let mut ephemeral_rx = realtime.subscribe_ephemeral();
@@ -383,9 +415,17 @@ async fn run_main_ws(
                                 .unwrap_or(head_seq)
                                 .max(0);
                             cursor_seq = from_seq;
-                            if drain_ws_events_to_head(ws, &db, &mut cursor_seq, &mut progress_gate)
-                                .await
-                                .is_err()
+                            if drain_ws_events_to_head(
+                                ws,
+                                &db,
+                                data_dir.as_ref(),
+                                &mut cursor_seq,
+                                &mut progress_gate,
+                                subagent_control.as_ref(),
+                                true,
+                            )
+                            .await
+                            .is_err()
                             {
                                 break;
                             }
@@ -410,9 +450,17 @@ async fn run_main_ws(
             ev = db_rx.recv() => {
                 match ev {
                     Ok(()) | Err(RecvError::Lagged(_)) => {
-                        if drain_ws_events_to_head(ws, &db, &mut cursor_seq, &mut progress_gate)
-                            .await
-                            .is_err()
+                        if drain_ws_events_to_head(
+                            ws,
+                            &db,
+                            data_dir.as_ref(),
+                            &mut cursor_seq,
+                            &mut progress_gate,
+                            subagent_control.as_ref(),
+                            false,
+                        )
+                        .await
+                        .is_err()
                         {
                             break;
                         }
@@ -447,9 +495,17 @@ async fn run_main_ws(
                         }
                     }
                     Err(RecvError::Lagged(_)) => {
-                        if drain_ws_events_to_head(ws, &db, &mut cursor_seq, &mut progress_gate)
-                            .await
-                            .is_err()
+                        if drain_ws_events_to_head(
+                            ws,
+                            &db,
+                            data_dir.as_ref(),
+                            &mut cursor_seq,
+                            &mut progress_gate,
+                            subagent_control.as_ref(),
+                            true,
+                        )
+                        .await
+                        .is_err()
                         {
                             break;
                         }
@@ -478,9 +534,17 @@ async fn run_main_ws(
                 }
             }
             _ = reconcile_ticker.tick() => {
-                if drain_ws_events_to_head(ws, &db, &mut cursor_seq, &mut progress_gate)
-                    .await
-                    .is_err()
+                if drain_ws_events_to_head(
+                    ws,
+                    &db,
+                    data_dir.as_ref(),
+                    &mut cursor_seq,
+                    &mut progress_gate,
+                    subagent_control.as_ref(),
+                    false,
+                )
+                .await
+                .is_err()
                 {
                     break;
                 }

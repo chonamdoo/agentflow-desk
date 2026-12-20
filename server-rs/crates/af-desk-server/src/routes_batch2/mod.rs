@@ -773,6 +773,21 @@ impl Batch2State {
         })
     }
 
+    pub fn verified_mobile_session_by_id(&self, session_id: &str) -> Option<VerifiedMobileSession> {
+        let now = Instant::now();
+        let mut sessions = self.mobile_sessions.lock().ok()?;
+        sessions.retain(|_, s| s.expires_at > now);
+        sessions.get(session_id).map(|record| VerifiedMobileSession {
+            session_id: session_id.to_string(),
+            label: record.label.clone(),
+            scope: record.scope.clone(),
+            bound_host: record.bound_host.clone(),
+            node_id: record.node_id.clone(),
+            allowed_project_ids: record.allowed_project_ids.clone(),
+            allowed_platforms: record.allowed_platforms.clone(),
+        })
+    }
+
     pub fn verify_cds_token_for_host(&self, token: &str, request_host: &str) -> Option<String> {
         let session = self.verify_cds_token(token)?;
         if hosts_match(&session.bound_host, request_host) {
@@ -1222,6 +1237,7 @@ impl<'a> Batch2Context<'a> {
                 self.bearer_token,
                 |token| self.state.verify_cds_token(token),
             ),
+            subagent_control: None,
         }
     }
 }

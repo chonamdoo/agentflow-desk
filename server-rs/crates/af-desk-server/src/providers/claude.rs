@@ -459,26 +459,189 @@ mod auto_mode_fallback {
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
-                format!("{}@{}:{mtime_nanos}", canonical.display(), meta.len())
+                #[cfg(unix)]
+                let inode = {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.ino()
+                };
+                #[cfg(not(unix))]
+                let inode: u64 = 0;
+                format!(
+                    "{}@{inode}:{}:{mtime_nanos}",
+                    canonical.display(),
+                    meta.len()
+                )
             }
             Err(_) => canonical.display().to_string(),
         }
     }
 
-    /// Records a probed Claude CLI version for `bin_path` so auto-mode rejection cache keys invalidate on CLI upgrade.
-    pub fn record_claude_cli_version(bin_path: &Path, version: &str) {
+    pub fn claude_binary_fingerprint(bin_path: &Path) -> String {
+        binary_fingerprint(bin_path)
+    }
+
+    const MIN_CLAUDE_SUBAGENT_STOP_VERSION: (u64, u64, u64) = (2, 1, 353);
+    const CLAUDE_SUBAGENT_STOP_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+    const CLAUDE_SUBAGENT_STOP_VERSION_TIMEOUT: Duration = Duration::from_secs(3);
+
+    static CLAUDE_SUBAGENT_STOP_VERSION_CACHE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> =
+        OnceLock::new();
+
+    pub fn claude_version_supports_subagent_stop(raw: &str) -> bool {
+        let Some((major, minor, patch, is_prerelease)) = parse_claude_semver(raw) else {
+            return false;
+        };
+        let tuple = (major, minor, patch);
+        tuple > MIN_CLAUDE_SUBAGENT_STOP_VERSION
+            || (tuple == MIN_CLAUDE_SUBAGENT_STOP_VERSION && !is_prerelease)
+    }
+
+    fn parse_claude_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
+        for token in raw.split_whitespace() {
+            let trimmed = token
+                .trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';' | '"' | '\''))
+                .trim_start_matches(['v', 'V']);
+            let Some((core, rest)) = split_semver_core(trimmed) else {
+                continue;
+            };
+            let mut parts = core.split('.');
+            let major = parts.next()?.parse::<u64>().ok()?;
+            let minor = parts.next()?.parse::<u64>().ok()?;
+            let patch = parts.next()?.parse::<u64>().ok()?;
+            if parts.next().is_some() {
+                continue;
+            }
+            let is_prerelease = rest.starts_with('-');
+            return Some((major, minor, patch, is_prerelease));
+        }
+        None
+    }
+
+    fn split_semver_core(token: &str) -> Option<(&str, &str)> {
+        let first = token.as_bytes().first().copied()?;
+        if !first.is_ascii_digit() {
+            return None;
+        }
+        let split_at = token.find(['-', '+']).unwrap_or(token.len());
+        let (core, rest) = token.split_at(split_at);
+        if core.bytes().all(|b| b.is_ascii_digit() || b == b'.') && core.matches('.').count() == 2 {
+            Some((core, rest))
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn record_claude_subagent_stop_version_for_fingerprint(
+        fingerprint: &str,
+        raw_output: &str,
+    ) {
+        let supported = claude_version_supports_subagent_stop(raw_output);
+        let cache = CLAUDE_SUBAGENT_STOP_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_CLI_VERSION_ENTRIES && !guard.contains_key(fingerprint) {
+                guard.clear();
+            }
+            guard.insert(fingerprint.to_string(), (supported, Instant::now()));
+        }
+    }
+
+    pub(super) fn record_claude_cli_version_for_fingerprint(fingerprint: &str, version: &str) {
         let trimmed = version.trim();
         if trimmed.is_empty() {
             return;
         }
-        let fingerprint = binary_fingerprint(bin_path);
         let map = CLAUDE_CLI_VERSIONS.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(mut guard) = map.lock() {
-            if guard.len() >= MAX_CLI_VERSION_ENTRIES && !guard.contains_key(&fingerprint) {
+            if guard.len() >= MAX_CLI_VERSION_ENTRIES && !guard.contains_key(fingerprint) {
                 guard.clear();
             }
-            guard.insert(fingerprint, trimmed.to_string());
+            guard.insert(fingerprint.to_string(), trimmed.to_string());
         }
+    }
+
+    pub fn record_claude_subagent_stop_version_output(bin_path: &Path, raw_output: &str) {
+        let fingerprint = binary_fingerprint(bin_path);
+        record_claude_subagent_stop_version_for_fingerprint(&fingerprint, raw_output);
+    }
+
+    fn cached_claude_subagent_stop_support_for_fingerprint(fingerprint: &str) -> Option<bool> {
+        if let Some(cache) = CLAUDE_SUBAGENT_STOP_VERSION_CACHE.get()
+            && let Ok(guard) = cache.lock()
+            && let Some((supported, probed_at)) = guard.get(fingerprint)
+            && (*supported || probed_at.elapsed() < CLAUDE_SUBAGENT_STOP_NEGATIVE_CACHE_TTL)
+        {
+            return Some(*supported);
+        }
+        let probed = CLAUDE_CLI_VERSIONS
+            .get()
+            .and_then(|map| map.lock().ok())
+            .and_then(|guard| guard.get(fingerprint).cloned())?;
+        Some(claude_version_supports_subagent_stop(&probed))
+    }
+
+    pub fn cached_claude_subagent_stop_support(bin_path: &Path) -> Option<bool> {
+        let fingerprint = binary_fingerprint(bin_path);
+        cached_claude_subagent_stop_support_for_fingerprint(&fingerprint)
+    }
+
+    pub async fn probe_claude_subagent_stop_support_for_fingerprint(
+        bin_path: &Path,
+        expected_fingerprint: &str,
+        account_env: &AccountRuntimeEnv,
+    ) -> bool {
+        if binary_fingerprint(bin_path) != expected_fingerprint {
+            return false;
+        }
+        if let Some(cached) =
+            cached_claude_subagent_stop_support_for_fingerprint(expected_fingerprint)
+        {
+            return cached && binary_fingerprint(bin_path) == expected_fingerprint;
+        }
+        let mut cmd = tokio::process::Command::new(bin_path);
+        cmd.arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        for key in &account_env.env_remove {
+            cmd.env_remove(key);
+        }
+        for (key, value) in &account_env.env {
+            cmd.env(key, value);
+        }
+        let output = tokio::time::timeout(CLAUDE_SUBAGENT_STOP_VERSION_TIMEOUT, cmd.output()).await;
+        if binary_fingerprint(bin_path) != expected_fingerprint {
+            return false;
+        }
+        match output {
+            Ok(Ok(out)) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                if let Some(ver) = crate::setup_status::parse_version(&stdout) {
+                    record_claude_cli_version_for_fingerprint(expected_fingerprint, &ver);
+                }
+                record_claude_subagent_stop_version_for_fingerprint(expected_fingerprint, &stdout);
+                claude_version_supports_subagent_stop(&stdout)
+            }
+            _ => {
+                record_claude_subagent_stop_version_for_fingerprint(expected_fingerprint, "");
+                false
+            }
+        }
+    }
+
+    pub async fn probe_claude_subagent_stop_support(
+        bin_path: &Path,
+        account_env: &AccountRuntimeEnv,
+    ) -> bool {
+        let pre_fingerprint = binary_fingerprint(bin_path);
+        probe_claude_subagent_stop_support_for_fingerprint(bin_path, &pre_fingerprint, account_env)
+            .await
+    }
+
+    /// Records a probed Claude CLI version for `bin_path` so auto-mode rejection cache keys invalidate on CLI upgrade.
+    pub fn record_claude_cli_version(bin_path: &Path, version: &str) {
+        let fingerprint = binary_fingerprint(bin_path);
+        record_claude_cli_version_for_fingerprint(&fingerprint, version);
     }
 
     /// Computes a cache-key string combining any probed Claude CLI version with `bin_path`'s canonical path and file metadata.
@@ -886,10 +1049,13 @@ mod auto_mode_fallback {
 pub use auto_mode_fallback::{
     CLAUDE_AUTO_MODE_REJECTION_TTL, ClaudeAutoCompletion, ClaudeAutoFallbackDecision,
     ClaudeAutoFallbackRequest, ClaudeAutoFallbackSession, ClaudeAutoModeRejectionCache,
-    ClaudePermissionObservation, apply_cached_claude_auto_fallback, claude_cli_version_key,
-    claude_rejected_auto_permission_mode, clear_claude_auto_mode_rejection,
-    is_claude_auto_mode_rejected, maybe_fallback_after_claude_auto_rejection,
-    record_claude_auto_mode_rejection, record_claude_cli_version,
+    ClaudePermissionObservation, apply_cached_claude_auto_fallback,
+    cached_claude_subagent_stop_support, claude_binary_fingerprint, claude_cli_version_key,
+    claude_rejected_auto_permission_mode, claude_version_supports_subagent_stop,
+    clear_claude_auto_mode_rejection, is_claude_auto_mode_rejected,
+    maybe_fallback_after_claude_auto_rejection, probe_claude_subagent_stop_support,
+    probe_claude_subagent_stop_support_for_fingerprint, record_claude_auto_mode_rejection,
+    record_claude_cli_version, record_claude_subagent_stop_version_output,
     transport_with_claude_accept_edits_fallback,
 };
 
@@ -1591,14 +1757,24 @@ impl SetupProbe for ClaudeAdapter {
 
         check.installed = true;
         check.executable_path = Some(bin.display().to_string());
+        let pre_probe_fingerprint = claude_binary_fingerprint(&bin);
         let (ver_run, auth_run) = tokio::join!(
             run_cli_command(&bin, &["--version"], env),
             run_cli_command(&bin, &["auth", "status"], env),
         );
         if ver_run.code == Some(0) {
             check.version = parse_version(&ver_run.stdout);
-            if let Some(ref version) = check.version {
-                record_claude_cli_version(&bin, version);
+            if claude_binary_fingerprint(&bin) == pre_probe_fingerprint {
+                auto_mode_fallback::record_claude_subagent_stop_version_for_fingerprint(
+                    &pre_probe_fingerprint,
+                    &ver_run.stdout,
+                );
+                if let Some(ref version) = check.version {
+                    auto_mode_fallback::record_claude_cli_version_for_fingerprint(
+                        &pre_probe_fingerprint,
+                        version,
+                    );
+                }
             }
         }
 
@@ -3991,5 +4167,45 @@ mod tests {
             &mut fallback_saw_result,
         );
         assert_eq!(fallback_snapshot.model.as_deref(), Some("claude-haiku-4-5"));
+    }
+
+    #[tokio::test]
+    async fn mid_probe_binary_swap_fails_closed_without_poisoning_version_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "af-claude-ver-swap-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let bin = dir.join("fake-claude");
+        let replacement = dir.join("fake-claude-old");
+        std::fs::write(&replacement, "#!/bin/sh\necho '2.1.352 (Claude Code)'\n")
+            .expect("write replacement");
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod replacement");
+        std::fs::write(
+            &bin,
+            format!(
+                "#!/bin/sh\nmv '{}' '{}'\necho '2.1.353 (Claude Code)'\n",
+                replacement.display(),
+                bin.display()
+            ),
+        )
+        .expect("write bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).expect("chmod bin");
+
+        let pre_fp = super::claude_binary_fingerprint(&bin);
+        let env = crate::providers::AccountRuntimeEnv::default();
+        let first =
+            super::probe_claude_subagent_stop_support_for_fingerprint(&bin, &pre_fp, &env).await;
+        assert!(!first);
+        assert_eq!(super::cached_claude_subagent_stop_support(&bin), None);
+
+        let second = super::probe_claude_subagent_stop_support(&bin, &env).await;
+        assert!(!second);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

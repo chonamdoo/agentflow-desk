@@ -18,6 +18,9 @@ use tokio::net::TcpStream;
 
 #[path = "support/subagent_stop.rs"]
 mod subagent_stop;
+#[cfg(unix)]
+#[path = "support/subagent_stop_live.rs"]
+mod subagent_stop_live;
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);

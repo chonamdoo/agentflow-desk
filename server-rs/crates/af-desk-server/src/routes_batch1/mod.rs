@@ -47,6 +47,7 @@ pub struct Batch1Context<'a> {
     pub raw_query: Option<&'a str>,
     pub capability_probe: ProbeCtx<'a>,
     pub recall_scope: crate::approved_recall::RecallScope,
+    pub subagent_control: Option<crate::subagent_control::HttpSubagentControl>,
 }
 
 pub async fn try_handle_batch1(

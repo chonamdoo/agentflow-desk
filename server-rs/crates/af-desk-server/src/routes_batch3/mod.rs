@@ -129,6 +129,7 @@ pub struct Batch3State {
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
     pub disk_guard: Arc<crate::disk_guard::DiskGuard>,
     pub tool_approvals: Arc<crate::tool_approvals::ToolApprovalBroker>,
+    pub subagent_control: Arc<crate::subagent_control::SubagentControlCoordinator>,
     pub voice_state: Arc<crate::routes_batch3::voice::VoiceEngineState>,
     pub mobile_parity: Arc<crate::routes_batch3::mobile_parity::MobileParityState>,
     pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
@@ -1136,19 +1137,7 @@ pub async fn try_handle_batch3_with_headers(
     let trimmed = decoded_path.strip_prefix("/api")?;
 
     if let Some(parent) = subagent_stop::parent_id(method, decoded_path) {
-        let writable = crate::oncall_repro::is_owner_approval_actor(ctx.actor)
-            || ctx.actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD;
-        return Some(
-            subagent_stop::reject(
-                ctx.db,
-                parent,
-                crate::approved_recall::recall_scope_for_request(ctx),
-                writable.then_some(ctx.body),
-                ctx.csp_host,
-                ctx.skip_csp,
-            )
-            .await,
-        );
+        return Some(subagent_stop::handle(parent, ctx).await);
     }
 
     if trimmed == "/recall/memories" || trimmed.starts_with("/recall/memories/") {

@@ -256,6 +256,7 @@ fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     crate::self_improvement::ensure_self_improvement_schema(conn)?;
     crate::work_items::ensure_work_items_schema(conn)?;
     crate::factory::ensure_factory_spot_check_schema(conn)?;
+    crate::subagent_stop::ensure_subagent_stop_schema(conn)?;
 
     let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
     let mut fk_rows = fk_stmt.query([])?;
@@ -270,6 +271,7 @@ fn finish_schema(conn: &Connection) -> Result<(), DbError> {
 
 fn finish_connection(conn: &Connection, data_dir: Option<&Path>) -> Result<bool, DbError> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    crate::subagent_stop::reconcile_subagent_stop_requests_on_boot(conn)?;
     crate::write_sessions::repair_empty_waiting_sessions_on_conn(conn)?;
     crate::write_sessions::repair_orphaned_running_turns_on_conn(conn)?;
     crate::write_sessions::repair_duplicate_empty_role_sessions_on_conn(conn)?;

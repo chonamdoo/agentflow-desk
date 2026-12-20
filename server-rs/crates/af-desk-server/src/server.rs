@@ -1355,6 +1355,11 @@ impl RunningServer {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn subagent_control(&self) -> &Arc<crate::subagent_control::SubagentControlCoordinator> {
+        &self.state.batch3_state.subagent_control
+    }
+
     /// Configures an in-process tool approval timeout override for isolated test runs.
     pub fn set_test_tool_approval_ttl(&self, ttl: Option<Duration>) {
         self.state.batch3_state.tool_approvals.set_ttl_override(ttl);
@@ -3582,6 +3587,18 @@ async fn handle_http_request(
                         )
                     })
                     .flatten(),
+                subagent_control: (auth_parts.decoded_path == "/ws")
+                    .then(|| {
+                        build_ws_subagent_control(
+                            &state,
+                            &ingress_mode,
+                            &auth_parts.actor,
+                            bearer_token(&parts),
+                            mobile_ticket.as_deref(),
+                            auth_parts.attach_session.as_ref(),
+                        )
+                    })
+                    .flatten(),
                 owner: crate::oncall_repro::is_owner_approval_actor(&auth_parts.actor),
                 parts: &parts,
                 decoded_path: &auth_parts.decoded_path,
@@ -4028,6 +4045,25 @@ async fn dispatch_authenticated(
                 }
             }
         }
+        let batch1_recall_scope = crate::approved_recall::recall_scope_for_bearer(
+            &actor,
+            bearer_token(&parts),
+            |token| state.batch2_state.verify_cds_token(token),
+        );
+        let batch1_conn_id = parts
+            .extensions
+            .get::<crate::personal_access::PersonalConnection>()
+            .map(|c| c.0)
+            .unwrap_or_else(uuid::Uuid::new_v4);
+        let batch1_subagent_control = build_http_subagent_control(
+            state,
+            &ingress_mode,
+            &actor,
+            bearer_token(&parts),
+            attach_session.as_ref(),
+            &batch1_recall_scope,
+            batch1_conn_id,
+        );
         let batch1_ctx = Batch1Context {
             grant: crate::policy_shadow::elevation_grant_for_actor(&actor),
             actor: &actor,
@@ -4043,11 +4079,8 @@ async fn dispatch_authenticated(
             host_mode: state.host_state.current_mode(),
             raw_query: parts.uri.query(),
             capability_probe: capability_probe(state),
-            recall_scope: crate::approved_recall::recall_scope_for_bearer(
-                &actor,
-                bearer_token(&parts),
-                |token| state.batch2_state.verify_cds_token(token),
-            ),
+            recall_scope: batch1_recall_scope,
+            subagent_control: batch1_subagent_control,
         };
         if let Some(resp) = try_handle_batch1(
             &parts.method,
@@ -4221,6 +4254,150 @@ async fn dispatch_authenticated(
             parts.method == Method::HEAD,
         )),
     }
+}
+
+fn build_http_subagent_control(
+    state: &Arc<ServerState>,
+    ingress_mode: &IngressMode,
+    actor: &str,
+    bearer: Option<&str>,
+    attach_session: Option<&crate::auth::VerifiedAttachSession>,
+    recall_scope: &crate::approved_recall::RecallScope,
+    conn_id: uuid::Uuid,
+) -> Option<crate::subagent_control::HttpSubagentControl> {
+    let Ok(scope) = recall_scope.as_ref() else {
+        return None;
+    };
+    let (principal, writable) = if actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+        let verified = bearer
+            .and_then(|token| state.batch2_state.verify_cds_token(token))
+            .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)?;
+        (
+            Some(crate::subagent_control::PrincipalKey::Mobile(
+                verified.session_id,
+            )),
+            true,
+        )
+    } else if actor == crate::routes_batch2::SCOPE_MOBILE_READONLY {
+        (None, false)
+    } else if let IngressMode::SshAttach { .. } = ingress_mode {
+        let attach_id = attach_session
+            .map(|sess| sess.session_id.as_str())
+            .or_else(|| actor.strip_prefix("ssh_attach:"))?;
+        let active = state
+            .ssh_attach
+            .session_subscription(attach_id)
+            .is_some_and(|sub| sub.is_active());
+        if !active {
+            return None;
+        }
+        (
+            Some(crate::subagent_control::PrincipalKey::Attach(
+                attach_id.to_string(),
+            )),
+            true,
+        )
+    } else if crate::oncall_repro::is_owner_approval_actor(actor) {
+        (Some(crate::subagent_control::PrincipalKey::Local), true)
+    } else {
+        (None, false)
+    };
+    if !writable {
+        return None;
+    }
+    Some(crate::subagent_control::HttpSubagentControl::new(
+        Arc::clone(&state.batch3_state.subagent_control),
+        principal,
+        conn_id,
+        true,
+        scope.clone(),
+    ))
+}
+
+fn build_ws_subagent_control(
+    state: &Arc<ServerState>,
+    ingress_mode: &IngressMode,
+    actor: &str,
+    bearer: Option<&str>,
+    mobile_ticket: Option<&str>,
+    attach_session: Option<&crate::auth::VerifiedAttachSession>,
+) -> Option<Arc<crate::subagent_control::WsSubagentControl>> {
+    let coordinator = Arc::clone(&state.batch3_state.subagent_control);
+    if let Some(session_id) = mobile_ticket {
+        let verified = state
+            .batch2_state
+            .verified_mobile_session_by_id(session_id)
+            .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)?;
+        let sid = verified.session_id.clone();
+        let b2 = Arc::clone(&state.batch2_state);
+        let access_check: crate::subagent_control::WsAccessChecker = Arc::new(move || {
+            b2.verified_mobile_session_by_id(&sid)
+                .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)
+                .map(|sess| {
+                    crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                        sess.allowed_project_ids,
+                    ))
+                })
+        });
+        return Some(Arc::new(crate::subagent_control::WsSubagentControl::new(
+            coordinator,
+            crate::subagent_control::PrincipalKey::Mobile(verified.session_id),
+            access_check,
+        )));
+    }
+    if actor == crate::routes_batch2::SCOPE_MOBILE_STANDARD {
+        let verified = bearer
+            .and_then(|token| state.batch2_state.verify_cds_token(token))
+            .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)?;
+        let sid = verified.session_id.clone();
+        let b2 = Arc::clone(&state.batch2_state);
+        let access_check: crate::subagent_control::WsAccessChecker = Arc::new(move || {
+            b2.verified_mobile_session_by_id(&sid)
+                .filter(|sess| sess.scope == crate::routes_batch2::SCOPE_MOBILE_STANDARD)
+                .map(|sess| {
+                    crate::approved_recall::RecallProjectScope::from_allowed(Some(
+                        sess.allowed_project_ids,
+                    ))
+                })
+        });
+        return Some(Arc::new(crate::subagent_control::WsSubagentControl::new(
+            coordinator,
+            crate::subagent_control::PrincipalKey::Mobile(verified.session_id),
+            access_check,
+        )));
+    }
+    if actor == crate::routes_batch2::SCOPE_MOBILE_READONLY {
+        return None;
+    }
+    if let IngressMode::SshAttach { .. } = ingress_mode {
+        let attach_id = attach_session
+            .map(|sess| sess.session_id.as_str())
+            .or_else(|| actor.strip_prefix("ssh_attach:"))?
+            .to_string();
+        let ssh_attach = Arc::clone(&state.ssh_attach);
+        let aid = attach_id.clone();
+        let access_check: crate::subagent_control::WsAccessChecker = Arc::new(move || {
+            ssh_attach
+                .session_subscription(&aid)
+                .is_some_and(|sub| sub.is_active())
+                .then_some(crate::approved_recall::RecallProjectScope::Unrestricted)
+        });
+        return Some(Arc::new(crate::subagent_control::WsSubagentControl::new(
+            coordinator,
+            crate::subagent_control::PrincipalKey::Attach(attach_id),
+            access_check,
+        )));
+    }
+    if crate::oncall_repro::is_owner_approval_actor(actor) {
+        let access_check: crate::subagent_control::WsAccessChecker =
+            Arc::new(|| Some(crate::approved_recall::RecallProjectScope::Unrestricted));
+        return Some(Arc::new(crate::subagent_control::WsSubagentControl::new(
+            coordinator,
+            crate::subagent_control::PrincipalKey::Local,
+            access_check,
+        )));
+    }
+    None
 }
 
 fn attach_cookie<B>(mut response: Response<B>, set_cookie: Option<String>) -> Response<B> {

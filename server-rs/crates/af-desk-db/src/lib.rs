@@ -57,6 +57,7 @@ pub(crate) mod settings_contract;
 pub mod skill_release;
 pub mod starter_issues;
 pub mod storage_maintenance;
+pub mod subagent_stop;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod tool_schema;
@@ -175,6 +176,7 @@ pub use starter_issues::{
     StarterIssueRevalidationResponse, StarterIssueRevalidationStatus, StarterIssuesListResponse,
     StarterIssuesStatus, sanitize_plain_text_title,
 };
+pub use subagent_stop::{InsertSubagentStopParams, SubagentStopRecord, SubagentStopState};
 pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{
     MAX_CONCURRENT_JOBS_CAP, MAX_PAGE_LIMIT, bound_max_concurrent_jobs, build_utf8_safe_snippet,

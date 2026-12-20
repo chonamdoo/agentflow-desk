@@ -3658,3 +3658,178 @@ async fn state_model_cli_enforces_fail_closed_hmac_signing_and_zero_secret_expos
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subagent_stop_real_server_journey_stops_only_target_claude_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use af_journey_runner::sandbox::{OutOfProcessSandbox, SandboxLaunchConfig};
+
+    let cfg = SandboxLaunchConfig {
+        label: "subagent-stop-1747".to_string(),
+        paths: ensure_paths(),
+        ..SandboxLaunchConfig::default()
+    };
+    let sandbox = OutOfProcessSandbox::start(cfg)
+        .await
+        .expect("launch real af-desk-server");
+    let bin_dir = sandbox.path("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let claude_bin = bin_dir.join("claude");
+    let stop_log = sandbox.path("stop_requests.jsonl");
+    let release_file = sandbox.path("release");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    echo '2.1.353 (Claude Code)'
+    exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+    echo '{{"loggedIn":true,"authMethod":"oauth"}}'
+    exit 0
+fi
+IFS= read -r _init
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"child1","name":"Agent","input":{{"description":"Worker child1"}}}}]}}}}'
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"child2","name":"Agent","input":{{"description":"Worker child2"}}}}]}}}}'
+printf '%s\n' '{{"type":"system","subtype":"task_started","task_id":"task-child1","tool_use_id":"child1","task_type":"local_agent","description":"Worker child1"}}'
+printf '%s\n' '{{"type":"system","subtype":"task_started","task_id":"task-child2","tool_use_id":"child2","task_type":"local_agent","description":"Worker child2"}}'
+if IFS= read -r req_line; then
+    printf '%s\n' "$req_line" >> '{log}'
+    req_id=$(printf '%s\n' "$req_line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+    printf '{{"type":"control_response","response":{{"subtype":"success","request_id":"%s","response":{{}}}}}}\n' "$req_id"
+    printf '%s\n' '{{"type":"system","subtype":"task_notification","task_id":"task-child1","tool_use_id":"child1","status":"stopped","summary":"Stopped"}}'
+fi
+ticks=0
+while [ ! -f '{release}' ] && [ "$ticks" -lt 300 ]; do
+    sleep 0.05
+    ticks=$((ticks + 1))
+done
+printf '%s\n' '{{"type":"system","subtype":"task_notification","task_id":"task-child2","tool_use_id":"child2","status":"completed","summary":"Done"}}'
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"Parent ok"}}]}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"Parent ok","session_id":"claude-j-1"}}'
+"#,
+        release = release_file.display(),
+        log = stop_log.display(),
+    );
+    fs::write(&claude_bin, script).expect("write fake claude");
+    fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o700)).expect("chmod claude");
+
+    let workspace = sandbox.path("workspace");
+    fs::create_dir_all(&workspace).expect("mkdir workspace");
+
+    let (st, created) = sandbox
+        .request(
+            M::POST,
+            "/api/sessions",
+            Some(json!({
+                "cwd": workspace,
+                "provider": "claude",
+                "role": "worker",
+                "autonomy": "supervised",
+                "text": "Run two parallel children"
+            })),
+        )
+        .await
+        .expect("create session");
+    assert_eq!(st, S::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+
+    let find_child = |snap: &Value, id: &str| -> Option<Value> {
+        snap["items"]
+            .as_array()?
+            .iter()
+            .map(|e| &e["item"])
+            .find(|i| i["kind"] == "subagent" && i["childThreadId"] == id)
+            .cloned()
+    };
+
+    let snap_ready = timeout(Duration::from_secs(12), async {
+        loop {
+            let (st, snap) = sandbox
+                .request(M::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+                .await
+                .expect("snapshot");
+            assert_eq!(st, S::OK);
+            let c1 = find_child(&snap, "child1");
+            let c2 = find_child(&snap, "child2");
+            if let (Some(c1), Some(c2)) = (c1, c2)
+                && c1["controllable"] == json!(true)
+                && c1["controlId"].as_str().is_some_and(|s| !s.is_empty())
+                && c2["controllable"] == json!(true)
+                && c2["controlId"].as_str().is_some_and(|s| !s.is_empty())
+            {
+                return snap;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("wait controllable");
+
+    let c1 = find_child(&snap_ready, "child1").expect("c1");
+    let (st, stop_resp) = sandbox
+        .request(
+            M::POST,
+            &format!("/api/sessions/{sid}/subagents/stop"),
+            Some(json!({
+                "itemId": c1["id"],
+                "controlId": c1["controlId"],
+            })),
+        )
+        .await
+        .expect("stop child1");
+    assert_eq!(st, S::ACCEPTED, "{stop_resp}");
+    assert_eq!(stop_resp, json!({"status": "requested"}));
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, snap) = sandbox
+                .request(M::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+                .await
+                .expect("poll cancelled");
+            let s1 = find_child(&snap, "child1").map(|v| v["status"].clone());
+            let s2 = find_child(&snap, "child2").map(|v| v["status"].clone());
+            if s1 == Some(json!("cancelled")) && s2 == Some(json!("in_progress")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("child1 cancelled while child2 still running");
+
+    fs::write(&release_file, "go").expect("release");
+
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, snap) = sandbox
+                .request(M::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+                .await
+                .expect("poll settled");
+            let s1 = find_child(&snap, "child1").map(|v| v["status"].clone());
+            let s2 = find_child(&snap, "child2").map(|v| v["status"].clone());
+            if s1 == Some(json!("cancelled"))
+                && s2 == Some(json!("completed"))
+                && snap["session"]["status"] == "idle"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("settled");
+
+    let log_text = fs::read_to_string(&stop_log).expect("read stop log");
+    let entries: Vec<Value> = log_text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("parse log line"))
+        .collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["type"], "control_request");
+    assert_eq!(entries[0]["request"]["subtype"], "stop_task");
+    assert_eq!(entries[0]["request"]["task_id"], "task-child1");
+
+    sandbox.shutdown().await;
+}

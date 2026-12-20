@@ -142,6 +142,7 @@ pub(crate) enum NormalizedProgressEvent {
         description: Option<String>,
         summary: Option<String>,
         stats: Option<NormalizedSubagentStats>,
+        claude_stop_task_id: Option<String>,
     },
 }
 
@@ -287,6 +288,7 @@ impl LiveProgressParser {
                 description,
                 summary,
                 stats,
+                claude_stop_task_id: None,
             });
             return;
         }
@@ -368,6 +370,7 @@ impl LiveProgressParser {
                     description,
                     summary,
                     stats,
+                    claude_stop_task_id: None,
                 });
             }
             Some(_) | None => {}
@@ -477,6 +480,7 @@ impl LiveProgressParser {
                 description,
                 summary,
                 stats,
+                claude_stop_task_id: None,
             });
         }
     }
@@ -517,6 +521,7 @@ impl LiveProgressParser {
             description: tracked.description.clone(),
             summary: None,
             stats: None,
+            claude_stop_task_id: None,
         });
     }
 
@@ -704,6 +709,7 @@ impl LiveProgressParser {
                             description: tracked.description.clone(),
                             summary: None,
                             stats: None,
+                            claude_stop_task_id: None,
                         });
                     }
                     continue;
@@ -767,6 +773,7 @@ impl LiveProgressParser {
                     description: tracked.description,
                     summary,
                     stats,
+                    claude_stop_task_id: None,
                 });
             }
         }
@@ -897,6 +904,11 @@ impl LiveProgressParser {
 
         match subtype {
             "task_started" => {
+                let claude_stop_task_id = if task_type.map(str::trim) == Some("local_agent") {
+                    task_id.clone().filter(|tid| !tid.trim().is_empty())
+                } else {
+                    None
+                };
                 let description =
                     first_display_text(val, &["description", "title"], MAX_DESCRIPTION_CHARS);
                 let agent_type = first_display_text(
@@ -930,6 +942,7 @@ impl LiveProgressParser {
                         description: tracked.description.clone(),
                         summary: None,
                         stats: None,
+                        claude_stop_task_id,
                     });
                 } else if is_claude_subagent_task_type(task_type)
                     && let Some(child_id) = task_id.clone().or(tool_use_id.clone())
@@ -958,6 +971,7 @@ impl LiveProgressParser {
                         description,
                         summary: None,
                         stats: None,
+                        claude_stop_task_id,
                     });
                 }
             }
@@ -984,6 +998,7 @@ impl LiveProgressParser {
                     description: tracked.description.clone(),
                     summary: None,
                     stats,
+                    claude_stop_task_id: None,
                 });
             }
             "task_notification" => {
@@ -1026,6 +1041,7 @@ impl LiveProgressParser {
                     description: tracked.description,
                     summary,
                     stats,
+                    claude_stop_task_id: None,
                 });
             }
             _ => {}
