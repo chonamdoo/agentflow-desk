@@ -198,6 +198,7 @@ public struct RootView: View {
 
         let visibility = router.shellVisibility(layout: layout, keyboardVisible: keyboardVisible)
         return VStack(spacing: 0) {
+            topShellBanner
             Group {
                 switch router.selectedTab {
                 case .home:
@@ -334,39 +335,6 @@ public struct RootView: View {
         })
         .screenBackground(palette)
         .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                if hasTopShellBanner {
-                    if stores.connection.state.requiresRepair {
-                        HStack(spacing: AgentFlowSpace.u2) {
-                            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                                Text("세션 인증이 만료되었습니다")
-                                    .font(AgentFlowFont.xxs.weight(.semibold))
-                                Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
-                                    .font(AgentFlowFont.xxxs)
-                                    .opacity(0.85)
-                            }
-                            Spacer(minLength: 0)
-                            Button("다시 연결") {
-                                router.isPairingPresented = true
-                            }
-                            .buttonStyle(SurfaceSecondaryButtonStyle())
-                        }
-                        .padding(.horizontal, AgentFlowSpace.u4)
-                        .padding(.vertical, AgentFlowSpace.u2)
-                        .background(.ultraThinMaterial)
-                    }
-                    HostModeBannerView(
-                        state: stores.hostMode.state,
-                        onResume: { stores.hostMode.send(.resume) },
-                        onOpenDetail: { router.push(.hostModeResume) }
-                    )
-                }
-                AccountFailoverToastHost(store: stores.accountFailover) {
-                    router.push(.settings)
-                }
-            }
-        }
         #if canImport(UIKit)
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             withAnimation(reduceMotion ? nil : AgentFlowMotion.quickSpring) {
@@ -478,6 +446,41 @@ public struct RootView: View {
                 return false
             }
             stores.bots.send(.clearDeletedBotNotice)
+        }
+    }
+
+    @ViewBuilder
+    private var topShellBanner: some View {
+        if hasTopShellBanner {
+            VStack(spacing: 0) {
+                if stores.connection.state.requiresRepair {
+                    HStack(spacing: AgentFlowSpace.u2) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                            Text("세션 인증이 만료되었습니다")
+                                .font(AgentFlowFont.xxs.weight(.semibold))
+                            Text("폴링을 중단했습니다. 기기를 다시 연결해 주세요.")
+                                .font(AgentFlowFont.xxxs)
+                                .opacity(0.85)
+                        }
+                        Spacer(minLength: 0)
+                        Button("다시 연결") {
+                            router.isPairingPresented = true
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                    }
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                    .padding(.vertical, AgentFlowSpace.u2)
+                    .background(.ultraThinMaterial, ignoresSafeAreaEdges: .top)
+                }
+                HostModeBannerView(
+                    state: stores.hostMode.state,
+                    onResume: { stores.hostMode.send(.resume) },
+                    onOpenDetail: { router.push(.hostModeResume) }
+                )
+            }
+        }
+        AccountFailoverToastHost(store: stores.accountFailover) {
+            router.push(.settings)
         }
     }
 

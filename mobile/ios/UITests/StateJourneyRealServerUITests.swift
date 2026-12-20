@@ -233,9 +233,19 @@ final class StateJourneyRealServerUITests: XCTestCase {
 
         app.terminate()
         app.launch()
-        app.openBotsFromHomeDrawer()
 
         let expiredBanner = app.staticTexts["세션 인증이 만료되었습니다"].firstMatch
+        let homeDrawer = app.buttons["home-drawer-button"].firstMatch
+        XCTAssertTrue(
+            expiredBanner.waitForExistence(timeout: 12),
+            "C49_REVOKED_CREDENTIAL_ACCEPTED: revoked iOS session must surface expired banner on relaunch (negativeControl=\(negativeControl))"
+        )
+        XCTAssertTrue(homeDrawer.waitForExistence(timeout: 10))
+        XCTAssertTrue(homeDrawer.isHittable)
+        XCTAssertLessThanOrEqual(expiredBanner.frame.maxY, homeDrawer.frame.minY)
+
+        app.openBotsFromHomeDrawer()
+
         let reconnectButton = app.buttons.matching(NSPredicate(format: "label CONTAINS '다시 연결' OR label CONTAINS '연결'")).firstMatch
         let authNotice = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '만료' OR label CONTAINS '인증' OR label CONTAINS '불러오지'")).firstMatch
         let staleBot = app.staticTexts["EI-895-Sim-Bot"].firstMatch
