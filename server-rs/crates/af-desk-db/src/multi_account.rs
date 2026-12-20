@@ -447,52 +447,52 @@ impl DeskDb {
                 let bot_stmt = conn.prepare(
                     "SELECT bot_id, display_name, provider_account_id, routines_json FROM bots WHERE state != 'archived'",
                 );
-                if let Ok(mut stmt) = bot_stmt {
-                    if let Ok(rows) = stmt.query_map([], |r| {
+                if let Ok(mut stmt) = bot_stmt
+                    && let Ok(rows) = stmt.query_map([], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, Option<String>>(2)?,
                             r.get::<_, Option<String>>(3)?,
                         ))
-                    }) {
-                        for row in rows.flatten() {
-                            let (bot_id, bot_name, bot_acc, routines_json) = row;
-                            if bot_acc.as_deref() == Some(aid.as_str()) {
-                                bound_bot_ids.push(bot_id.clone());
-                                if let Some(raw_routines) = routines_json
-                                    && let Ok(Value::Array(arr)) =
-                                        serde_json::from_str::<Value>(&raw_routines)
-                                {
-                                    for routine in arr {
-                                        let r_id = routine
-                                            .get("id")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or(&bot_id)
-                                            .to_string();
-                                        let r_name = routine
-                                            .get("name")
-                                            .or_else(|| routine.get("title"))
-                                            .and_then(Value::as_str)
-                                            .unwrap_or(&bot_name)
-                                            .to_string();
-                                        let schedule = routine
-                                            .get("cron")
-                                            .or_else(|| routine.get("schedule"))
-                                            .and_then(Value::as_str)
-                                            .map(ToString::to_string);
-                                        affected_scheduled_jobs.push(AccountImpactScheduledJob {
-                                            id: r_id.clone(),
-                                            name: r_name.clone(),
-                                            bot_id: Some(bot_id.clone()),
-                                            schedule,
-                                        });
-                                        affected_automations.push(AccountImpactAutomation {
-                                            id: r_id,
-                                            kind: "routine".to_string(),
-                                            name: r_name,
-                                        });
-                                    }
+                    })
+                {
+                    for row in rows.flatten() {
+                        let (bot_id, bot_name, bot_acc, routines_json) = row;
+                        if bot_acc.as_deref() == Some(aid.as_str()) {
+                            bound_bot_ids.push(bot_id.clone());
+                            if let Some(raw_routines) = routines_json
+                                && let Ok(Value::Array(arr)) =
+                                    serde_json::from_str::<Value>(&raw_routines)
+                            {
+                                for routine in arr {
+                                    let r_id = routine
+                                        .get("id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(&bot_id)
+                                        .to_string();
+                                    let r_name = routine
+                                        .get("name")
+                                        .or_else(|| routine.get("title"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(&bot_name)
+                                        .to_string();
+                                    let schedule = routine
+                                        .get("cron")
+                                        .or_else(|| routine.get("schedule"))
+                                        .and_then(Value::as_str)
+                                        .map(ToString::to_string);
+                                    affected_scheduled_jobs.push(AccountImpactScheduledJob {
+                                        id: r_id.clone(),
+                                        name: r_name.clone(),
+                                        bot_id: Some(bot_id.clone()),
+                                        schedule,
+                                    });
+                                    affected_automations.push(AccountImpactAutomation {
+                                        id: r_id,
+                                        kind: "routine".to_string(),
+                                        name: r_name,
+                                    });
                                 }
                             }
                         }

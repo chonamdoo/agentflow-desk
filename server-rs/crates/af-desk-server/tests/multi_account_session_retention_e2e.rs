@@ -248,7 +248,7 @@ impl ServerFx {
                 assert_eq!(st, StatusCode::OK, "{detail}");
                 let status = detail["session"]["status"].as_str().unwrap_or("");
                 let turns = detail["turns"].as_array().map_or(0, Vec::len);
-                if turns >= prev + 1 && status != "running" {
+                if turns > prev && status != "running" {
                     return detail;
                 }
                 tokio::time::sleep(Duration::from_millis(30)).await;

@@ -3990,8 +3990,9 @@ async fn probe_account_quota(
         window_scope: "default".to_string(),
     };
     let floor_secs = provider.min_usage_fetch_interval_secs();
-    let applied_cell: std::sync::Arc<std::sync::Mutex<Option<Result<Option<bool>, DbError>>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
+    type QuotaProbeResultCell =
+        std::sync::Arc<std::sync::Mutex<Option<Result<Option<bool>, DbError>>>>;
+    let applied_cell: QuotaProbeResultCell = std::sync::Arc::new(std::sync::Mutex::new(None));
     let applied_cell_run = std::sync::Arc::clone(&applied_cell);
     let snap = ctx
         .state
