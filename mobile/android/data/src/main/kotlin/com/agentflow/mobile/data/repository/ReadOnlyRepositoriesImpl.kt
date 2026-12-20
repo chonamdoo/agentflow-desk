@@ -23,6 +23,11 @@ import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.RunDiffFile
 import com.agentflow.mobile.core.model.RunDoneFacts
 import com.agentflow.mobile.core.model.StrictDateTimeValidator
+import com.agentflow.mobile.core.model.SubagentStopErrorKind
+import com.agentflow.mobile.core.model.SubagentStopException
+import com.agentflow.mobile.core.model.SubagentStopOutcomeStatus
+import com.agentflow.mobile.core.model.SubagentStopResult
+import com.agentflow.mobile.core.model.formatSubagentStopErrorKo
 import com.agentflow.mobile.core.model.UnifiedPatchParser
 import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
@@ -38,6 +43,7 @@ import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.dto.StopSubagentRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.AfActionRepository
@@ -521,6 +527,75 @@ class ProjectSessionRepositoryImpl @Inject constructor(
             )
         }
         body.status
+    }
+
+    override suspend fun stopSubagent(
+        sessionId: String,
+        itemId: String,
+        controlId: String,
+    ): Result<SubagentStopResult> = runSuspendCatching {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw SubagentStopException(
+                kind = SubagentStopErrorKind.FORBIDDEN,
+                httpCode = 403,
+                errorCode = "forbidden",
+                message = formatSubagentStopErrorKo(SubagentStopErrorKind.FORBIDDEN),
+            )
+        }
+        val trimmedSessionId = sessionId.trim()
+        val trimmedItemId = itemId.trim()
+        if (
+            trimmedSessionId.isEmpty() ||
+            trimmedItemId.isEmpty() ||
+            controlId.isEmpty() ||
+            controlId.trim() != controlId ||
+            controlId == trimmedSessionId
+        ) {
+            throw SubagentStopException(
+                kind = SubagentStopErrorKind.INVALID_REQUEST,
+                httpCode = 400,
+                errorCode = "invalid_request",
+                message = formatSubagentStopErrorKo(SubagentStopErrorKind.INVALID_REQUEST),
+            )
+        }
+        val response = api.stopSubagent(
+            sessionId = trimmedSessionId,
+            request = StopSubagentRequestDto(
+                itemId = trimmedItemId,
+                controlId = controlId,
+            ),
+        )
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 202) {
+            val status = SubagentStopOutcomeStatus.fromWire(response.body()?.status)
+            return@runSuspendCatching SubagentStopResult(status = status)
+        }
+        val err = parseApiError(response.errorBody()?.string())
+        val code = err?.code?.trim()?.lowercase()
+        val kind = when (response.code()) {
+            403 -> SubagentStopErrorKind.FORBIDDEN
+            404 -> SubagentStopErrorKind.NOT_FOUND
+            400 -> SubagentStopErrorKind.INVALID_REQUEST
+            409 -> if (code == "subagent_not_controllable") {
+                SubagentStopErrorKind.NOT_CONTROLLABLE
+            } else {
+                SubagentStopErrorKind.STALE
+            }
+            503 -> SubagentStopErrorKind.RUNNER_UNAVAILABLE
+            500 -> SubagentStopErrorKind.DATABASE_ERROR
+            else -> SubagentStopErrorKind.OTHER
+        }
+        throw SubagentStopException(
+            kind = kind,
+            httpCode = response.code(),
+            errorCode = err?.code,
+            message = formatSubagentStopErrorKo(
+                kind = kind,
+                fallback = err?.message?.takeIf { it.isNotBlank() }
+                    ?: "하위 에이전트를 중지하지 못했습니다 (HTTP ${response.code()})",
+            ),
+        )
     }
 }
 
