@@ -429,8 +429,33 @@ final class SettingsObservationSlicingTests: XCTestCase {
             let renderer = ImageRenderer(content: content)
             for width in [320, 390] {
                 renderer.proposedSize = ProposedViewSize(width: CGFloat(width), height: nil)
-                XCTAssertEqual(try XCTUnwrap(renderer.cgImage).width, width)
+                let image = try XCTUnwrap(renderer.cgImage)
+                XCTAssertEqual(image.width, width)
+                XCTAssertEqual(try botButtonRowsAtTrailingEdge(image), [0, 1, 2], "\(scheme) \(width)pt")
             }
+        }
+    }
+
+    private func botButtonRowsAtTrailingEdge(_ image: CGImage) throws -> [Int] {
+        let rightEdge = image.width - Int(AgentFlowSpace.u4) - 1
+        var pixels = [UInt8](repeating: 0, count: image.height * 4)
+        try pixels.withUnsafeMutableBytes { bytes in
+            let context = try XCTUnwrap(CGContext(
+                data: bytes.baseAddress,
+                width: 1,
+                height: image.height,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(image, in: CGRect(x: -rightEdge, y: 0, width: image.width, height: image.height))
+        }
+        let opaque = stride(from: 3, to: pixels.count, by: 4).map { pixels[$0] > 128 }
+        let buttons = opaque.split(separator: false).filter { $0.count >= Int(AgentFlowSpace.u2) }
+        return buttons.map { span in
+            let center = (span.startIndex + span.endIndex) / 2
+            return center * 3 / image.height
         }
     }
 
