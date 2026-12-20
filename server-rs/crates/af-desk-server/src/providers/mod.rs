@@ -5,6 +5,7 @@ pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
 pub mod agy_usage_probe;
 pub mod claude;
+pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
 pub mod codex_auth;
