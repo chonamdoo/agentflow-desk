@@ -279,11 +279,25 @@ impl DeskDb {
                         [id],
                         |r| r.get::<_, bool>(0),
                     )?
-                } else {
+                } else if operation == "calendar.availability" {
                     tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM personal_connections c JOIN personal_oauth_sources s
-                        ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding WHERE c.id=?1 AND s.kind=?2)",
-                        params![id, if operation == "calendar.availability" { "google_calendar" } else { "gmail" }],
+                         ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding
+                         WHERE c.id=?1 AND s.kind='google_calendar')",
+                        [id],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                } else {
+                    tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM personal_connections c
+                            LEFT JOIN personal_oauth_sources s
+                              ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding
+                            LEFT JOIN external_connectors e
+                              ON e.id=c.connector AND e.state='connected'
+                            WHERE c.id=?1 AND (s.kind='gmail' OR e.kind='imap_smtp')
+                        )",
+                        [id],
                         |r| r.get::<_, bool>(0),
                     )?
                 };
@@ -347,6 +361,70 @@ impl DeskDb {
             tx.query_row("SELECT status='pending' FROM personal_connections
                 WHERE id=?1 AND owner=?2 AND binding=?3",params![id,owner,binding], |r|r.get(0))
                 .optional()?.ok_or_else(missing)
+        })
+    }
+
+    pub fn personal_connection_kind(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_conn(|tx| {
+            let Some(binding) = tx
+                .query_row(
+                    "SELECT binding_id FROM personal_assist_install_owner
+                     WHERE singleton = 1 AND account_id = ?1",
+                    [owner],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            Ok(tx
+                .query_row(
+                    "SELECT COALESCE(e.kind, s.kind)
+                     FROM personal_connections c
+                     LEFT JOIN external_connectors e ON e.id = c.connector AND e.state = 'connected'
+                     LEFT JOIN personal_oauth_sources s
+                       ON s.connector = c.connector AND s.owner = c.owner AND s.binding = c.binding
+                     WHERE c.id = ?1 AND c.owner = ?2 AND c.binding = ?3 AND c.status = 'active'
+                       AND ((e.id IS NOT NULL) <> (s.instance IS NOT NULL))",
+                    params![id, owner, binding],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    pub fn personal_connection_imap_source(
+        &self,
+        owner: &str,
+        id: &str,
+    ) -> Result<Option<(String, String)>, DbError> {
+        self.with_conn(|tx| {
+            let Some(binding) = tx
+                .query_row(
+                    "SELECT binding_id FROM personal_assist_install_owner
+                     WHERE singleton = 1 AND account_id = ?1",
+                    [owner],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            Ok(tx
+                .query_row(
+                    "SELECT e.id, COALESCE(json_extract(e.config_json_nonsecret, '$.imapHost'), '')
+                     FROM personal_connections c
+                     JOIN external_connectors e ON e.id = c.connector
+                     WHERE c.id = ?1 AND c.owner = ?2 AND c.binding = ?3
+                       AND c.status = 'active' AND e.kind = 'imap_smtp'",
+                    params![id, owner, binding],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
         })
     }
 

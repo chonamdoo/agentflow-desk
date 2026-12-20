@@ -130,6 +130,8 @@ pub struct Batch3State {
     pub ticket_hmac_key: std::sync::OnceLock<[u8; 32]>,
     #[cfg(any(test, feature = "test-support"))]
     pub connector_egress_overrides: Mutex<HashMap<String, std::net::SocketAddr>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub imap_test_ca_files: Mutex<HashMap<String, std::path::PathBuf>>,
     pub live_browser: Mutex<Option<Arc<crate::features::browser_live::LiveBrowserManager>>>,
     pub lsp_manager: Mutex<Option<Arc<crate::lsp_manager::LspManager>>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
@@ -706,6 +708,21 @@ impl Batch3State {
             .lock()
             .ok()
             .and_then(|guard| guard.get(host_port).copied())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_imap_test_ca_file(&self, host_port: impl Into<String>, ca_file: std::path::PathBuf) {
+        if let Ok(mut guard) = self.imap_test_ca_files.lock() {
+            guard.insert(host_port.into(), ca_file);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn imap_test_ca_file(&self, host_port: &str) -> Option<std::path::PathBuf> {
+        self.imap_test_ca_files
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(host_port).cloned())
     }
 
     #[cfg(any(test, feature = "test-support"))]

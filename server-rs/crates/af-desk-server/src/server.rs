@@ -1306,6 +1306,13 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_imap_test_ca_file(&self, host_port: impl Into<String>, ca_file: std::path::PathBuf) {
+        self.state
+            .batch3_state
+            .set_imap_test_ca_file(host_port, ca_file);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn replace_test_vault(&self, vault: Arc<crate::vault::ServerVault>) {
         self.state.batch3_state.set_vault(Some(vault));
     }

@@ -19,7 +19,6 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::process::Command;
 use url::Url;
 
@@ -32,7 +31,6 @@ use crate::vault::{
 };
 
 const CONNECTOR_HTTP_TIMEOUT_SECS: u64 = 15;
-const CONNECTOR_TCP_TIMEOUT_SECS: u64 = 5;
 const MAX_CONNECTOR_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const OAUTH_SESSION_TTL_MS: i64 = 10 * 60_000;
 const MAX_PENDING_OAUTH_SESSIONS: usize = 64;
@@ -419,7 +417,7 @@ pub fn check_opt_connector_urls(
     Ok(())
 }
 
-async fn resolve_safe_connect_addr(
+pub(crate) async fn resolve_safe_connect_addr(
     host: &str,
     port: u16,
     ctx: &Batch3Context<'_>,
@@ -1026,7 +1024,7 @@ pub async fn handle_connector_test(
         let username = secret_str(&secrets, "username")
             .or_else(|| rec.config_nonsecret.get("username").and_then(Value::as_str))
             .map(str::to_string);
-        let password = secret_str(&secrets, "password");
+        let password = secret_str(&secrets, "password").map(str::to_string);
         let imap_host = secret_str(&secrets, "imapHost")
             .or_else(|| rec.config_nonsecret.get("imapHost").and_then(Value::as_str))
             .unwrap_or("");
@@ -1036,6 +1034,10 @@ pub async fn handle_connector_test(
             .and_then(Value::as_u64)
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(993);
+        let mailbox = secret_str(&secrets, "mailbox")
+            .or_else(|| rec.config_nonsecret.get("mailbox").and_then(Value::as_str))
+            .unwrap_or("INBOX")
+            .to_string();
         if username.is_none() || password.is_none() || imap_host.is_empty() {
             let err_msg = "Missing IMAP username, password, or imapHost".to_string();
             let cid_err = rec.id.clone();
@@ -1051,15 +1053,64 @@ pub async fn handle_connector_test(
             .await;
             return json_response_opts(
                 StatusCode::OK,
-                &json!({ "ok": false, "accountLabel": existing_account, "error": err_msg }),
+                &json!({
+                    "ok": false,
+                    "accountLabel": existing_account,
+                    "error": err_msg,
+                    "failedStage": "host_validation"
+                }),
                 ctx.csp_host,
                 ctx.skip_csp,
             );
         }
-        let addr = match resolve_safe_connect_addr(imap_host, imap_port, ctx).await {
-            Ok(a) => a,
+        let creds = crate::personal_connections::imap::ImapCredentials {
+            host: imap_host.to_string(),
+            port: imap_port,
+            username: username.clone().unwrap_or_default(),
+            password: af_vault::Zeroizing::new(password.unwrap_or_default()),
+            mailbox,
+        };
+        return match crate::personal_connections::imap::probe_connection(&creds, ctx).await {
+            Ok(probe) => {
+                let acct = username.or(existing_account);
+                let cid_ok = rec.id.clone();
+                let patch = ConnectorRuntimePatch {
+                    state: Some("connected".to_string()),
+                    last_error: Some(None),
+                    account_label: acct.clone(),
+                    cursor_json: Some(json!({
+                        "mailbox": probe.mailbox,
+                        "uidValidity": probe.uid_validity,
+                        "exists": probe.exists,
+                    })),
+                    event_kind: Some("connector.tested"),
+                    ..Default::default()
+                };
+                let _ = run_db(ctx.db, move |db| {
+                    db.update_connector_runtime(&cid_ok, &patch)
+                })
+                .await;
+                json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "accountLabel": acct,
+                        "error": null,
+                        "stages": {
+                            "tcpConnect": true,
+                            "tlsAuth": true,
+                            "mailboxSelect": true
+                        },
+                        "mailbox": probe.mailbox,
+                        "uidValidity": probe.uid_validity,
+                        "exists": probe.exists
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
+            }
             Err(fail) if fail.status == StatusCode::FORBIDDEN => {
-                return ctx.err(fail.status, fail.code, &fail.message);
+                ctx.err(fail.status, fail.code, &fail.message)
             }
             Err(fail) => {
                 let err_msg = af_redact::redact_sensitive_text(&fail.message);
@@ -1074,57 +1125,15 @@ pub async fn handle_connector_test(
                     db.update_connector_runtime(&cid_err, &patch)
                 })
                 .await;
-                return json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": false, "accountLabel": username.or(existing_account), "error": err_msg }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                );
-            }
-        };
-        let connect = tokio::time::timeout(
-            Duration::from_secs(CONNECTOR_TCP_TIMEOUT_SECS),
-            TcpStream::connect(addr),
-        )
-        .await;
-        return match connect {
-            Ok(Ok(_)) => {
-                let acct = username.or(existing_account);
-                let cid_ok = rec.id.clone();
-                let patch = ConnectorRuntimePatch {
-                    state: Some("connected".to_string()),
-                    last_error: Some(None),
-                    account_label: acct.clone(),
-                    event_kind: Some("connector.tested"),
-                    ..Default::default()
-                };
-                let _ = run_db(ctx.db, move |db| {
-                    db.update_connector_runtime(&cid_ok, &patch)
-                })
-                .await;
                 json_response_opts(
                     StatusCode::OK,
-                    &json!({ "ok": true, "accountLabel": acct, "error": null }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )
-            }
-            _ => {
-                let err_msg = format!("Could not connect to IMAP host {imap_host}:{imap_port}");
-                let cid_err = rec.id.clone();
-                let patch = ConnectorRuntimePatch {
-                    state: Some("error".to_string()),
-                    last_error: Some(Some(err_msg.clone())),
-                    event_kind: Some("connector.test_failed"),
-                    ..Default::default()
-                };
-                let _ = run_db(ctx.db, move |db| {
-                    db.update_connector_runtime(&cid_err, &patch)
-                })
-                .await;
-                json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": false, "accountLabel": username.or(existing_account), "error": err_msg }),
+                    &json!({
+                        "ok": false,
+                        "accountLabel": username.or(existing_account),
+                        "error": err_msg,
+                        "errorCode": fail.code,
+                        "failedStage": fail.stage.as_str()
+                    }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 )
@@ -2099,6 +2108,10 @@ pub async fn handle_connector_sync(
     };
 
     if rec.kind == "imap_smtp" {
+        let username = secret_str(&secrets, "username")
+            .or_else(|| rec.config_nonsecret.get("username").and_then(Value::as_str))
+            .unwrap_or("");
+        let password = secret_str(&secrets, "password").unwrap_or("");
         let imap_host = secret_str(&secrets, "imapHost")
             .or_else(|| rec.config_nonsecret.get("imapHost").and_then(Value::as_str))
             .unwrap_or("");
@@ -2108,29 +2121,76 @@ pub async fn handle_connector_sync(
             .and_then(Value::as_u64)
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(993);
-        let addr = match resolve_safe_connect_addr(imap_host, imap_port, ctx).await {
-            Ok(a) => a,
-            Err(fail) => return ctx.err(fail.status, fail.code, &fail.message),
-        };
-        let connected = tokio::time::timeout(
-            Duration::from_secs(CONNECTOR_TCP_TIMEOUT_SECS),
-            TcpStream::connect(addr),
-        )
-        .await;
-        if !matches!(connected, Ok(Ok(_))) {
+        let mailbox = secret_str(&secrets, "mailbox")
+            .or_else(|| rec.config_nonsecret.get("mailbox").and_then(Value::as_str))
+            .unwrap_or("INBOX");
+        if username.is_empty() || password.is_empty() || imap_host.is_empty() {
             return ctx.err(
-                StatusCode::BAD_GATEWAY,
-                "upstream_unreachable",
-                &format!("Could not connect to IMAP host {imap_host}:{imap_port}"),
+                StatusCode::CONFLICT,
+                "connector_credentials_missing",
+                "Missing IMAP username, password, or imapHost",
             );
         }
+        let creds = crate::personal_connections::imap::ImapCredentials {
+            host: imap_host.to_string(),
+            port: imap_port,
+            username: username.to_string(),
+            password: af_vault::Zeroizing::new(password.to_string()),
+            mailbox: mailbox.to_string(),
+        };
+        let prior_uv = rec
+            .cursor
+            .get("uidValidity")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let prior_seen: std::collections::HashSet<u32> = rec
+            .cursor
+            .get("seenUids")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_u64)
+                    .filter_map(|v| u32::try_from(v).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sync = match crate::personal_connections::imap::sync_mailbox(
+            &creds,
+            prior_uv,
+            &prior_seen,
+            ctx,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(fail) => {
+                let redacted = af_redact::redact_sensitive_text(&fail.message);
+                let cid_err = rec.id.clone();
+                let patch = ConnectorRuntimePatch {
+                    state: Some("error".to_string()),
+                    last_error: Some(Some(redacted.clone())),
+                    event_kind: Some("connector.sync_failed"),
+                    ..Default::default()
+                };
+                let _ = run_db(ctx.db, move |db| {
+                    db.update_connector_runtime(&cid_err, &patch)
+                })
+                .await;
+                return ctx.err(fail.status, fail.code, &redacted);
+            }
+        };
         let now_iso = millis_to_iso_utc(now_millis());
         let cid_ok = rec.id.clone();
         let patch = ConnectorRuntimePatch {
             state: Some("connected".to_string()),
             last_error: Some(None),
             last_inbound_at: Some(now_iso.clone()),
-            cursor_json: Some(json!({ "lastSyncedAt": now_iso })),
+            cursor_json: Some(json!({
+                "lastSyncedAt": now_iso,
+                "mailbox": sync.mailbox,
+                "uidValidity": sync.uid_validity,
+                "seenUids": sync.seen_uids,
+            })),
             event_kind: Some("connector.synced"),
             ..Default::default()
         };
@@ -2140,7 +2200,15 @@ pub async fn handle_connector_sync(
         .await;
         return json_response_opts(
             StatusCode::OK,
-            &json!({ "ok": true, "fetchedCount": 0, "rejectedCount": 0 }),
+            &json!({
+                "ok": true,
+                "fetchedCount": sync.fetched_count,
+                "rejectedCount": 0,
+                "mailbox": sync.mailbox,
+                "uidValidity": sync.uid_validity,
+                "exists": sync.exists,
+                "cursorReset": sync.cursor_reset
+            }),
             ctx.csp_host,
             ctx.skip_csp,
         );
