@@ -3398,7 +3398,7 @@ function mountAccountDesk(mobile){
  }
  function refresh(msg='',target=''){
   notice=msg
-  if(!host())return
+  if(!host()||document.getElementById('evaluation'))return
   host().innerHTML=body()
   if(target)host().querySelector('[data-ac="'+target+'"]')?.focus({preventScroll:true})
  }
@@ -3480,8 +3480,136 @@ function mountAccountDesk(mobile){
   const [h,t,c]=states[step]
   show(h,sub('연결 상태 예시')+stack(t),c)
  }
+ const providers=['Claude','Codex','AGY']
+ const triggers=['새 모델','CLI 업데이트','스킬 변경','반복 실패']
+ const records=new Map()
+ let current='',options=[],draft
+ function selectProject(name){
+  current=name
+  if(!records.has(name))records.set(name,{config:{enabled:false,selected:[...providers,...triggers],idle:10,limit:12},used:0,runs:[]})
+  draft=structuredClone(records.get(name).config)
+ }
+ function evaluation(names){
+  options=Array.from(new Set([...names,'동네 산책 에세이','낭독회 자료']))
+  if(!options.includes(current))selectProject(options[0])
+  return '<h4>스킬 자동 평가</h4><div id="acView" class="ac-ui '+(mobile?'ac-phone':'')+'"><section id="evaluation" aria-label="스킬 자동 평가">'+evaluationBody()+'</section></div>'
+ }
+ function validDraft(){
+  return !draft.enabled||[draft.idle,draft.limit].every((n,i)=>Number.isInteger(n)&&n>=1&&n<=[120,100][i])
+ }
+ function evaluationBody(message=''){
+  const record=records.get(current)
+  const dirty=JSON.stringify(record.config)!==JSON.stringify(draft)
+  const control=(id,text,off,kind='')=>button('eval:'+id,text,kind,off?'disabled':'')
+  const choices=(title,keys)=>{
+   const active=keys.filter(key=>draft.selected.includes(key))
+   const items=keys.map(key=>{
+    const selected=active.includes(key)
+    const last=keys===providers&&selected&&active.length===1
+    const name=(keys===providers?mark(key):'')+key
+    return button('eval:'+key,name,'ev-chip','aria-pressed="'+selected+'"'+(last?' disabled':''))
+   })
+   return '<div class="ac-line ev-stack"><b>'+title+'</b><div class="ac-tail">'+items.join('')+'</div></div>'
+  }
+  const field=(id,text,help,value,max,unit)=>'<div class="ac-line">'+stack(text,help)+
+   '<div class="ev-quantity"><input id="'+id+'" type="number" aria-label="'+text+'" min="1" max="'+max+'" value="'+safe(value)+'" required><span>'+unit+'</span></div></div>'
+  const settings=draft.enabled?choices('서비스',providers)+choices('평가 시점',triggers)+
+   field('evIdle','유휴 시간','1~120분 동안 작업이 없을 때 평가합니다.',draft.idle,120,'분')+
+   field('evLimit','월 평가 한도','이번 달 '+record.used+'회 사용 · 1~100회 설정',draft.limit,100,'회'):''
+  const actions=draft.enabled||dirty||record.previous?'<div class="ac-line ac-tail">'+
+   '<span class="ev-error" role="alert" '+(validDraft()?'hidden':'')+'>유휴 시간과 한도를 범위 안의 정수로 입력하세요.</span>'+
+   control('save','설정 저장',!dirty||!validDraft(),'primary')+button('eval:cancel','변경 취소','',dirty?'':'hidden')+
+   control('restore','이전 설정 복원',dirty||!record.previous)+'</div>':''
+  const result=record.config.enabled||record.runs.length?'<div class="ac-line ac-tail">'+
+   stack('최근 결과','가져온 결과는 참고용입니다. 스킬을 자동으로 바꾸지 않습니다.')+
+   sub(record.runs[0]||'미측정 · 비교할 기록이 없습니다.')+
+   (record.config.enabled?control('replay','기록 재평가',dirty||record.used>=record.config.limit)+control('plan','실측 계획 승인',dirty||!!record.plan||record.used>=record.config.limit):'')+'</div>':''
+  const plan=record.plan?'<div class="ac-line ac-tail">'+sub('설정을 저장하거나 복원하면 기존 실측 계획이 취소됩니다.')+
+   control('export','실측 계획 내보내기',dirty)+control('import','결과 가져오기',dirty)+'</div>':''
+  return sub('저장된 기록만 비교합니다. 새 구독 사용은 별도 승인이 필요합니다.')+
+   '<div class="ac-group"><div class="ac-head ev-stack"><b>프로젝트</b><select id="evProject" aria-label="평가 대상 프로젝트">'+options.map(name=>'<option '+(name===current?'selected':'')+'>'+safe(name)+'</option>').join('')+'</select></div>'+
+   '<div class="ac-line">'+stack('자동 평가',draft.enabled?'선택한 조건에서 이전 실행 기록을 평가합니다.':'이 프로젝트의 기록을 자동으로 평가하지 않습니다.')+
+   button('eval:toggle','<span></span>','ac-toggle','role="switch" aria-label="자동 평가" aria-checked="'+draft.enabled+'"')+'</div>'+
+   settings+actions+result+plan+'</div>'+
+   '<div class="ac-tail">'+sub(record.plan?'승인된 계획 · '+record.plan:'설정 시안 · 실제 모델 호출 없음')+control('history','힐클라이밍 기록 보기',false,'ac-more')+'</div>'+
+   '<div class="ac-message" role="status">'+message+'</div>'
+ }
+ function evaluate(key){
+  const panel=document.getElementById('evaluation')
+  if(!panel)return
+  const record=records.get(current)
+  const services=providers.filter(p=>draft.selected.includes(p))
+  const refresh=(text='')=>{
+   panel.innerHTML=evaluationBody(text)
+   const target=key==='project'?'select':'[data-ac="eval:'+key+'"]:enabled'
+   ;(panel.querySelector(target)||panel.querySelector('[role=switch]')).focus({preventScroll:true})
+  }
+  if(key==='project')return refresh()
+  if(key==='toggle')draft=draft.enabled?{...record.config,enabled:false}:{...draft,enabled:true}
+  if(key==='cancel')draft=structuredClone(record.config)
+  if([...providers,...triggers].includes(key)){
+   draft.selected=draft.selected.includes(key)?draft.selected.filter(t=>t!==key):[...draft.selected,key]
+  }
+  if(key==='save'){
+   if(draft.enabled){
+    for(const field of panel.querySelectorAll('input'))if(!field.reportValidity())return
+   }else draft={...record.config,enabled:false}
+   record.previous=record.config
+   record.config=structuredClone(draft)
+   record.plan=''
+   return refresh('설정을 저장했습니다.')
+  }
+  if(key==='restore'){
+   const previous=record.previous
+   record.previous=record.config
+   record.config=previous
+   record.plan=''
+   selectProject(current)
+   return refresh('이전 설정을 복원했습니다.')
+  }
+  if(key==='export')return show('실측 계획 내보내기',stack(safe(current),'시안에서는 파일을 저장하지 않습니다.'),button('close','확인'))
+  if(key==='import'){
+   record.plan=''
+   record.used++
+   record.runs.unshift(services[0]+' 단순 과제 예시 · 통과 0→1건 · 토큰 820→960개 · 시간 10→12초 · 표본 부족으로 보류')
+   return refresh('예시 결과를 불러왔습니다. 실제 파일은 읽지 않았습니다.')
+  }
+  if(key==='replay'){
+   record.used++
+   record.runs.unshift(record.runs[0]||'미측정 · 비교할 기록이 없습니다.')
+   return refresh('저장된 기록을 다시 평가했습니다. 기존 지침을 유지합니다.')
+  }
+  if(key==='history')return show('힐클라이밍 기록',stack(safe(current),'최대 3라운드 · 기록 예시')+
+   (record.runs.map(r=>sub(r)).join('')||sub('평가 기록이 없습니다.')),button('close','닫기'))
+  if(key==='plan')return show('실측 계획 승인',stack(safe(current),services.join(' · '))+
+   sub('단순·복합 과제를 스킬 적용 전후로 비교합니다. 서비스당 4회, 최대 '+services.length*4+'회입니다.')+
+   sub('계획만 승인합니다. 이 시안에서는 구독을 사용하지 않습니다.'),cancel()+primary('eval:confirm','계획 승인'))
+  if(key==='confirm'){
+   close()
+   record.plan='예시 '+(options.indexOf(current)+1)
+   return refresh('실측 계획을 승인했습니다.')
+  }
+  refresh()
+ }
+ document.addEventListener('input',e=>{
+  if(!['evIdle','evLimit'].includes(e.target.id))return
+  draft[e.target.id==='evIdle'?'idle':'limit']=e.target.value===''?'':Number(e.target.value)
+  const dirty=JSON.stringify(records.get(current).config)!==JSON.stringify(draft)
+  host().querySelector('.ev-error').hidden=validDraft()
+  host().querySelector('[data-ac="eval:save"]').disabled=!dirty||!validDraft()
+  host().querySelector('[data-ac="eval:cancel"]').hidden=!dirty
+  const record=records.get(current)
+  host().querySelector('[data-ac="eval:restore"]').disabled=dirty||!record.previous
+  for(const button of host().querySelectorAll('[data-ac]')){
+   const key=button.dataset.ac
+   if(key==='eval:replay')button.disabled=dirty||record.used>=draft.limit
+   if(key==='eval:plan')button.disabled=dirty||!!record.plan||record.used>=draft.limit
+   if(key==='eval:export'||key==='eval:import')button.disabled=dirty
+  }
+ },true)
  function action(k){
   const [op,id,ref]=k.split(':')
+  if(op==='eval')return evaluate(id)
   if(op==='close')return close()
   if(op==='tab'){mode=id;return refresh('',k)}
   if(op==='usage'){close();return q.open(null)}
@@ -3569,10 +3697,11 @@ function mountAccountDesk(mobile){
   action(b.dataset.ac)
  },true)
  document.addEventListener('change',e=>{
+  if(e.target.id==='evProject'){selectProject(e.target.value);evaluate('project')}
   if(!mobile&&e.target.id==='acProject'){project=Number(e.target.value);refresh();host().querySelector('select').focus()}
  },true)
  window.addEventListener('af-accounts',()=>refresh(notice))
- window.afAccountDesk={panel,add:()=>show(mobile?'연결 안내':'계정 추가',sub('서비스를 선택하세요.')+list.map(p=>button('add:'+p,mark(p)+p,'ac-help')).join(''),button('close','닫기')),updates:()=>{mode='updates';refresh()}}
+ window.afAccountDesk={panel,evaluation,add:()=>show(mobile?'연결 안내':'계정 추가',sub('서비스를 선택하세요.')+list.map(p=>button('add:'+p,mark(p)+p,'ac-help')).join(''),button('close','닫기')),updates:()=>{mode='updates';refresh()}}
 }
 
 const accountStyles=`#acView,#acDialog{--ac-hit:var(--af-control_md);--ac-border:var(--af-border_hairline) solid var(--af-line);font:inherit;font-size:var(--af-type_body);line-height:var(--af-line_body);color:var(--af-fg);text-align:left;letter-spacing:normal;word-break:keep-all;overflow-wrap:anywhere}
@@ -3631,6 +3760,23 @@ const accountStyles=`#acView,#acDialog{--ac-hit:var(--af-control_md);--ac-border
 #acDialog .aq-track i{display:block;height:100%;background:var(--af-brand)}
 @container(max-width:460px){#acView .ac-context>div:first-child{flex-basis:100%}#acView .ac-context{gap:var(--af-s1u)}#acView :is(.ac-row,.ac-head,.ac-line){padding-inline:var(--af-s3u)}#acView .ac-tail small{flex-basis:100%}}
 
+#evaluation{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--af-s2u)}
+#evaluation :is(.ac-head,.ac-line){padding-block:var(--af-s3u);flex-wrap:wrap;justify-content:space-between}
+#evaluation .ev-stack{flex-direction:column;align-items:stretch}
+#evaluation .ev-stack>.ac-tail{align-self:flex-start}
+#evaluation #evProject{width:100%;text-overflow:ellipsis}
+#evaluation .ev-chip{border-radius:var(--af-r_pill)}
+#evaluation .ev-chip svg{width:var(--af-s4u);height:var(--af-s4u)}
+#evaluation .ev-quantity{display:flex;align-items:center;gap:var(--af-s2u)}
+#evaluation .ev-error{color:var(--af-danger)}
+#evaluation input[type=number]{width:calc(var(--af-s7u) + var(--af-s5u));padding-inline:var(--af-s2u);cursor:text}
+#evaluation button[aria-pressed=true]{background:var(--af-selected);color:var(--af-selectedInk);border-color:var(--af-ring)}
+#evaluation button.primary:enabled{color:var(--af-action_ink);background:var(--af-action);border-color:var(--af-action)}
+#evaluation [hidden]{display:none}
+#evaluation button:disabled{opacity:.55;cursor:default}
+#evaluation .ac-line>.ac-copy{min-width:min(100%,calc(var(--af-s9u)*2))}
+#evaluation .ac-line.ac-tail:has(.primary){justify-content:flex-start}
+@container(max-width:460px){#evaluation .ac-line.ac-tail>.ac-copy{flex-basis:100%}}
 #acView .ac-statusbar{display:flex;align-items:center;justify-content:space-between;gap:var(--af-s2u);flex-wrap:wrap;color:var(--af-fg3);font-size:var(--af-type_ui)}
 #acView .ac-statusbar>span{display:flex;align-items:center;gap:var(--af-s1_5u)}
 #acView .ac-dot{display:inline-block;width:var(--af-s2u);height:var(--af-s2u);background:var(--af-mint);border-radius:var(--af-r_pill)}
@@ -4217,7 +4363,8 @@ function make(kind,param,d,settingsTarget=null){const style='new'
   if(d==='Web')s=s.replace('mobile&&editable?nav()', 'editable?nav()')
  }
  if(kind==='final'){
-  s=s.replace("const hue=['파랑','하늘'","const hue=['파랑','민트'")
+  s=s.replace("+h('프로젝트 환경')","+window.afAccountDesk.evaluation(projectList())+h('프로젝트 환경')")
+     .replace("const hue=['파랑','하늘'","const hue=['파랑','민트'")
      .replace("line(logo(40),heading('AgentFlow')),note(", "line(logo(52),heading('AgentFlow')),note('"+afIdentity.message+"'),note(")
      .replace('<h1>무엇을 맡길까요?</h1>${alert}',match=>match.replace('</h1>','</h1><p class="af-signature">'+afIdentity.message+'</p>'))
  }
