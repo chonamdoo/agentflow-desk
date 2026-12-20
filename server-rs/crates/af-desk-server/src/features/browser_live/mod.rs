@@ -2,6 +2,7 @@ pub mod bots_routes;
 mod cdp;
 mod egress;
 pub mod handoff;
+pub(crate) mod handoff_state;
 pub mod public_read;
 pub(crate) mod session_store;
 pub mod workbench_routes;
@@ -370,11 +371,11 @@ pub struct LiveBrowserManager {
     web_session_keystore: StdMutex<Option<Arc<dyn MasterKeyStore>>>,
     workbench_sessions: Mutex<BTreeMap<String, Arc<WorkbenchSessionSlot>>>,
     bot_sessions: Mutex<BTreeMap<String, Arc<Mutex<Option<BotBrowserSession>>>>>,
-    active_handoffs: Mutex<BTreeMap<String, Arc<Mutex<handoff::ActiveHandoff>>>>,
+    active_handoffs: Mutex<BTreeMap<String, Arc<Mutex<handoff_state::ActiveHandoff>>>>,
     handoff_bot_locks: StdMutex<BTreeMap<String, (String, Arc<AtomicU64>)>>,
     handoff_account_locks: StdMutex<BTreeMap<String, String>>,
     personal_web_sessions:
-        Mutex<BTreeMap<String, Arc<Mutex<Option<handoff::IsolatedChromeSession>>>>>,
+        Mutex<BTreeMap<String, Arc<Mutex<Option<handoff_state::IsolatedChromeSession>>>>>,
     personal_session_deadlines: StdMutex<BTreeMap<String, Instant>>,
     public_read_calls: StdMutex<BTreeMap<(String, String), Vec<Instant>>>,
     lifecycle: RwLock<()>,
@@ -492,7 +493,7 @@ impl LiveBrowserManager {
         handoff_id: &str,
         blocked_counter: Arc<AtomicU64>,
     ) -> bool {
-        let account_key = handoff::handoff_lock_account_key(owner, origin, account_id);
+        let account_key = handoff_state::handoff_lock_account_key(owner, origin, account_id);
         let mut bots = self
             .handoff_bot_locks
             .lock()
@@ -520,7 +521,7 @@ impl LiveBrowserManager {
         account_id: &str,
         handoff_id: &str,
     ) {
-        let account_key = handoff::handoff_lock_account_key(owner, origin, account_id);
+        let account_key = handoff_state::handoff_lock_account_key(owner, origin, account_id);
         let mut bots = self
             .handoff_bot_locks
             .lock()
@@ -545,7 +546,7 @@ impl LiveBrowserManager {
 
     pub(crate) async fn insert_active_handoff(
         self: &Arc<Self>,
-        mut active: handoff::ActiveHandoff,
+        mut active: handoff_state::ActiveHandoff,
     ) {
         let id = active.handoff_id.clone();
         let deadline = active.deadline;
@@ -595,7 +596,7 @@ impl LiveBrowserManager {
     pub(crate) async fn get_active_handoff(
         &self,
         handoff_id: &str,
-    ) -> Option<Arc<Mutex<handoff::ActiveHandoff>>> {
+    ) -> Option<Arc<Mutex<handoff_state::ActiveHandoff>>> {
         self.active_handoffs.lock().await.get(handoff_id).cloned()
     }
 
@@ -605,7 +606,7 @@ impl LiveBrowserManager {
         origin: &str,
         account_id: &str,
     ) {
-        let account_key = handoff::handoff_lock_account_key(owner, origin, account_id);
+        let account_key = handoff_state::handoff_lock_account_key(owner, origin, account_id);
         let target_ids: Vec<String> = {
             let accounts = self
                 .handoff_account_locks
@@ -678,7 +679,7 @@ impl LiveBrowserManager {
     async fn web_session_slot(
         &self,
         session_id: &str,
-    ) -> Arc<Mutex<Option<handoff::IsolatedChromeSession>>> {
+    ) -> Arc<Mutex<Option<handoff_state::IsolatedChromeSession>>> {
         let mut map = self.personal_web_sessions.lock().await;
         Arc::clone(
             map.entry(session_id.to_string())
@@ -689,7 +690,7 @@ impl LiveBrowserManager {
     async fn store_ephemeral_web_session(
         &self,
         session_id: &str,
-        browser: handoff::IsolatedChromeSession,
+        browser: handoff_state::IsolatedChromeSession,
     ) {
         let slot = self.web_session_slot(session_id).await;
         let prev = slot.lock().await.replace(browser);
@@ -1324,7 +1325,7 @@ impl LiveBrowserManager {
             }
             h.control_lease_token = None;
             h.close_browser().await;
-            let keys = handoff::collect_handoff_map_ids(
+            let keys = handoff_state::collect_handoff_map_ids(
                 &self
                     .handoff_account_locks
                     .lock()
