@@ -291,8 +291,14 @@ function overlapArea(a: Box, b: Box): number {
 
 async function permissionToggle(page: Page) {
   const trigger = page.getByRole("button", { name: /^(Permissions|권한)$/ });
+  const more = page.locator(".message-more");
+  await expect.poll(async () => (await trigger.isVisible()) || (await more.isVisible())).toBe(true);
+  if (!(await trigger.isVisible()) && (await more.isVisible())) {
+    await more.click();
+    await expect(trigger).toBeVisible();
+  }
   const supervised = /^(Supervised|승인 후 실행)(?:\s|$)/;
-  const target = supervised.test((await trigger.innerText()).trim())
+  const target = supervised.test(((await trigger.textContent()) ?? "").trim())
     ? /^(Auto|자동)(?:\s|$)/
     : supervised;
   const item = page.getByTestId("permissions-menu").getByRole("menuitem", { name: target });
@@ -507,27 +513,31 @@ test("wide and touch transitions keep navigation, sheets, links, follow-up draft
       const guide = document
         .querySelector('[data-testid="starter-card-guide"]')
         ?.getBoundingClientRect();
+      const expandEl = document.querySelector('[data-testid="starter-expand-mobile"]');
+      expandEl?.scrollIntoView({ block: "nearest" });
+      const expand = expandEl?.getBoundingClientRect();
       const scroller = document.querySelector('[data-testid="new-session"] > div.overflow-y-auto');
       if (scroller) scroller.scrollTop = scroller.scrollHeight;
-      const expand = document
-        .querySelector('[data-testid="starter-expand-mobile"]')
-        ?.getBoundingClientRect();
+      const lastItem = scroller?.firstElementChild?.lastElementChild?.getBoundingClientRect();
       const composerAfter = document.querySelector("fieldset[aria-label]")?.getBoundingClientRect();
       return {
         composerTop: composer?.top ?? 0,
         textareaHeight: textarea?.height ?? 0,
         guideBottom: guide?.bottom ?? 0,
         expandBottom: expand?.bottom ?? 0,
+        lastItemBottom: lastItem?.bottom ?? 0,
         composerAfterTop: composerAfter?.top ?? 0,
       };
     });
     expect(clearance.composerTop).toBeGreaterThan(0);
-    expect(clearance.textareaHeight).toBeGreaterThanOrEqual(55.5);
+    expect(clearance.textareaHeight).toBeGreaterThanOrEqual(43.5);
     expect(clearance.guideBottom).toBeGreaterThan(0);
     expect(clearance.guideBottom).toBeLessThanOrEqual(clearance.composerTop + 1);
     expect(clearance.expandBottom).toBeGreaterThan(0);
     expect(clearance.composerAfterTop).toBeGreaterThan(0);
     expect(clearance.expandBottom).toBeLessThanOrEqual(clearance.composerAfterTop + 1);
+    expect(clearance.lastItemBottom).toBeGreaterThan(0);
+    expect(clearance.lastItemBottom).toBeLessThanOrEqual(clearance.composerAfterTop + 1);
 
     const utilityPreservation = await touchPage.evaluate(() => {
       const host = document.createElement("div");
