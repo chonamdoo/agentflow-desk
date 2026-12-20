@@ -5,7 +5,7 @@ pub mod safety;
 pub mod takeover;
 pub mod tree_diff;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -126,6 +126,20 @@ impl BotHelperSlot {
     }
 }
 
+struct BackgroundPress<'a> {
+    pending: &'a StdMutex<HashSet<String>>,
+    payload: &'a str,
+}
+
+impl Drop for BackgroundPress<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.payload);
+    }
+}
+
 struct BotActionArbiterGuard<'a> {
     manager: &'a ComputerUseManager,
     bot_id: String,
@@ -195,6 +209,7 @@ pub struct ComputerUseManager {
     dry_run_os_commands: AtomicBool,
     estop_epoch: AtomicU64,
     sessions: AsyncMutex<HashMap<String, Arc<BotHelperSlot>>>,
+    pending_background_presses: StdMutex<HashSet<String>>,
     bot_exec_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     bot_cancels: StdMutex<HashMap<String, watch::Sender<Option<String>>>>,
     circuit_breaker: StdMutex<HelperCircuitBreaker>,
@@ -224,6 +239,7 @@ impl ComputerUseManager {
             dry_run_os_commands: AtomicBool::new(false),
             estop_epoch: AtomicU64::new(0),
             sessions: AsyncMutex::new(HashMap::new()),
+            pending_background_presses: StdMutex::new(HashSet::new()),
             bot_exec_locks: StdMutex::new(HashMap::new()),
             bot_cancels: StdMutex::new(HashMap::new()),
             circuit_breaker: StdMutex::new(HelperCircuitBreaker::default()),
@@ -655,6 +671,15 @@ impl ComputerUseManager {
         self.sessions.lock().await.len()
     }
 
+    fn reserve_background_press<'a>(&'a self, payload: &'a str) -> Option<BackgroundPress<'a>> {
+        let pending = &self.pending_background_presses;
+        let mut presses = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if !presses.insert(payload.to_owned()) {
+            return None;
+        }
+        Some(BackgroundPress { pending, payload })
+    }
+
     pub async fn execute_action(
         &self,
         db: &Arc<DeskDb>,
@@ -764,17 +789,31 @@ impl ComputerUseManager {
         );
 
         let bundle_opt = extract_bundle_id(&req.params).map(ToString::to_string);
+        let approval_id = req
+            .approval_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let _background_press = if background_click
+            && match decision.effect {
+                DecisionEffect::Allow => true,
+                DecisionEffect::Ask => approval_id.is_some(),
+                DecisionEffect::Deny => false,
+            } {
+            let Some(press) = self.reserve_background_press(&payload_sha256) else {
+                return Ok(denied_response("background_click_in_progress"));
+            };
+            Some(press)
+        } else {
+            None
+        };
+
         let consumed_approval_id = match decision.effect {
             DecisionEffect::Deny => {
                 return Ok(denied_response(&decision.reason_code));
             }
             DecisionEffect::Ask => {
-                if let Some(raw_aid) = req
-                    .approval_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                if let Some(raw_aid) = approval_id {
                     let aid = raw_aid.to_string();
                     let bid_for_cas = canonical_bot_id.clone();
                     let sha_for_cas = payload_sha256.clone();
@@ -1498,6 +1537,26 @@ mod tests {
     use crate::config::{Config, HostMode};
     use crate::event_hub::Batch4State;
     use crate::server::spawn_server;
+
+    #[tokio::test]
+    async fn background_reservation_is_scoped_and_released_on_cancellation() {
+        let manager = ComputerUseManager::new();
+        let pending = async {
+            let _press = manager.reserve_background_press("first").unwrap();
+            std::future::pending::<()>().await;
+        };
+        let mut task = Box::pin(pending);
+        tokio::select! {
+            biased;
+            _ = &mut task => panic!("expected pending press"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(manager.reserve_background_press("first").is_none());
+        let _other = manager.reserve_background_press("other").unwrap();
+        drop(task);
+        assert!(manager.reserve_background_press("first").is_some());
+        assert!(manager.reserve_background_press("other").is_none());
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
