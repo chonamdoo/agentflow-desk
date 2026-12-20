@@ -5346,7 +5346,28 @@ pub(crate) async fn parse_and_ground_room_response(
     (parsed, insert)
 }
 
+pub(crate) fn action_proposal_a2ui_surface(
+    spec: &ActionProposalSpec,
+) -> Result<Option<Value>, af_protocol::a2ui_express::A2UiExpressError> {
+    let option_values = serde_json::to_value(&spec.options)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let evidence_value = spec
+        .evidence
+        .as_deref()
+        .and_then(|ev| serde_json::to_value(ev).ok());
+    af_protocol::a2ui_templates::compile_room_action_proposal_a2ui_express(
+        "room-action-proposal",
+        &spec.reason,
+        spec.prompt.as_deref(),
+        &option_values,
+        evidence_value.as_ref(),
+    )
+}
+
 fn proposal_spec_to_db_insert(spec: &ActionProposalSpec) -> Option<RoomActionProposalInsert> {
+    action_proposal_a2ui_surface(spec).ok()?;
     let options_json = serde_json::to_string(&spec.options).ok()?;
     let evidence_json = match &spec.evidence {
         Some(ev) => Some(serde_json::to_string(ev).ok()?),
@@ -7031,6 +7052,44 @@ mod tests {
             r#"[{"optionId":"opt-1","actionKind":"save_research_artifact","label":"Save"}]"#
         );
         assert_eq!(insert.evidence_json.as_deref(), Some("{}"));
+        let surface = action_proposal_a2ui_surface(&bare)
+            .expect("express validation")
+            .expect("express surface");
+        assert_eq!(
+            surface["catalogId"],
+            af_protocol::a2ui_express::A2UI_CATALOG_ID
+        );
+        assert_eq!(surface["root"], "root");
+
+        let long_claim = "가".repeat(180);
+        let heavy_spec = crate::agy_routing::validate_action_proposal(&json!({
+            "reason": "근거가 많은 제안",
+            "options": (0..3).map(|i| json!({
+                "optionId": format!("opt-{i}"),
+                "actionKind": "save_research_artifact",
+                "label": format!("선택안 {i}"),
+                "impact": [{ "text": long_claim, "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }] }],
+                "pros": [{ "text": long_claim, "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }] }],
+                "cons": [{ "text": long_claim, "evidence": [{ "kind": "measured_value", "metric": "m", "value": "1" }] }]
+            })).collect::<Vec<_>>()
+        }))
+        .expect("heavy evidence room proposal must pass validation");
+        assert!(proposal_spec_to_db_insert(&heavy_spec).is_some());
+
+        for hostile_reason in ["<script>alert(1)</script>", "AgentFlow 검증 요약"] {
+            assert!(
+                crate::agy_routing::validate_action_proposal(&json!({
+                    "reason": hostile_reason,
+                    "options": [{
+                        "optionId": "opt-1",
+                        "actionKind": "dismiss",
+                        "label": "닫기"
+                    }]
+                }))
+                .is_err(),
+                "hostile room proposal must fail closed: {hostile_reason}"
+            );
+        }
 
         let with_option_claim_only = crate::agy_routing::validate_action_proposal(&json!({
             "reason": "Option claim without card-level evidence",
