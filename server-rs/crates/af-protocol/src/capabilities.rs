@@ -84,6 +84,7 @@ define_capability_ids!(
     ChannelsWebhookBotWake => "channels.webhook_bot_wake",
     AfUnverifiedStartModels => "af.unverified_start_models",
     ProvidersCliUpdate => "providers.cli_update",
+    ProvidersCliAutoUpdate => "providers.cli_auto_update",
     SessionsConversationQuote => "sessions.conversation_quote",
     SessionsApprovedRecall => "sessions.approved_recall",
     SessionsStarterIssues => "sessions.starter_issues",
@@ -97,6 +98,7 @@ define_capability_ids!(
     ProvidersGoogleGenerateContent => "providers.google_generate_content",
     BotsMemoryRestoreReview => "bots.memory_restore_review",
     PersonalAssistReplyStyle => "personal_assist.reply_style",
+    ProvidersMultiAccountLogin => "providers.multi_account_login",
 );
 
 impl CapabilityId {

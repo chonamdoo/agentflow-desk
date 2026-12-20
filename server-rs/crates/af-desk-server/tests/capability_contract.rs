@@ -79,6 +79,7 @@ const EXPECTED_IDS: &[&str] = &[
     "channels.webhook_bot_wake",
     "af.unverified_start_models",
     "providers.cli_update",
+    "providers.cli_auto_update",
     "sessions.conversation_quote",
     "sessions.approved_recall",
     "sessions.starter_issues",
@@ -92,6 +93,7 @@ const EXPECTED_IDS: &[&str] = &[
     "providers.google_generate_content",
     "bots.memory_restore_review",
     "personal_assist.reply_style",
+    "providers.multi_account_login",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[

@@ -5,8 +5,10 @@ pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
 pub mod agy_usage_probe;
 pub mod claude;
+pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
+pub mod codex_auth;
 pub mod contract;
 pub mod drivers;
 pub mod live_progress;
@@ -61,6 +63,41 @@ macro_rules! supported_providers {
             pub fn skill_transport(self) -> SkillTransport {
                 match self {
                     $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
+                }
+            }
+
+            pub const fn multi_account_capabilities(self) -> MultiAccountCapabilities {
+                match self {
+                    $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::MULTI_ACCOUNT_CAPABILITIES),+
+                }
+            }
+
+            pub const fn supports_individual_logout(self) -> bool {
+                matches!(self, SupportedProvider::Claude | SupportedProvider::Codex)
+                    || self.multi_account_capabilities().individual_logout
+            }
+
+            pub fn min_usage_fetch_interval_secs(self) -> u64 {
+                match self {
+                    $(SupportedProvider::$variant => $adapter.min_usage_fetch_interval_secs()),+
+                }
+            }
+
+            pub async fn probe_account_identity(
+                self,
+                ctx: &AccountIdentityProbeContext<'_>,
+            ) -> AccountIdentityProbeOutcome {
+                match self {
+                    $(SupportedProvider::$variant => $adapter.probe_account_identity(ctx).await),+
+                }
+            }
+
+            pub async fn logout_isolated_account(
+                self,
+                ctx: &AccountLogoutContext<'_>,
+            ) -> Result<AccountLogoutResult, AccountLogoutError> {
+                match self {
+                    $(SupportedProvider::$variant => $adapter.logout_isolated_account(ctx).await),+
                 }
             }
 
@@ -726,6 +763,9 @@ impl ProviderDescriptor {
         enabled: bool,
         lock: Option<ReadOnlyLockState>,
     ) -> ProviderDescriptorDto {
+        let multi = SupportedProvider::from_id(self.id)
+            .map(SupportedProvider::multi_account_capabilities)
+            .unwrap_or(MultiAccountCapabilities::DEFAULT_DISABLED);
         ProviderDescriptorDto {
             id: self.id.to_string(),
             display_name: self.display_name.to_string(),
@@ -757,6 +797,14 @@ impl ProviderDescriptor {
                 read_only: read_only_supported_for_lock(lock),
                 live_todo_stream: self.capabilities.live_todo_stream.is_supported(),
                 live_subagent_stream: self.capabilities.live_subagent_stream.is_supported(),
+                official_login: multi.official_login,
+                identity_verification: multi.identity_verification,
+                isolated_multi_profile: multi.isolated_multi_profile,
+                individual_logout: multi.individual_logout,
+                concurrent_multi_account: multi.concurrent_multi_account,
+                per_account_usage_source: multi.per_account_usage_source,
+                latest_version_check: multi.latest_version_check,
+                opt_in_auto_update: multi.opt_in_auto_update,
             },
             cli_sync_supported: self.cli_sync.is_some(),
             cli_sync_path: self
@@ -1109,6 +1157,70 @@ pub enum ModelRefreshDto {
 }
 
 /// Wire capabilities object inside `ProviderDescriptorDto`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MultiAccountCapabilities {
+    pub official_login: bool,
+    pub identity_verification: bool,
+    pub isolated_multi_profile: bool,
+    pub individual_logout: bool,
+    pub concurrent_multi_account: bool,
+    pub per_account_usage_source: bool,
+    pub latest_version_check: bool,
+    pub opt_in_auto_update: bool,
+}
+
+impl MultiAccountCapabilities {
+    pub const DEFAULT_DISABLED: Self = Self {
+        official_login: false,
+        identity_verification: false,
+        isolated_multi_profile: false,
+        individual_logout: false,
+        concurrent_multi_account: false,
+        per_account_usage_source: false,
+        latest_version_check: false,
+        opt_in_auto_update: false,
+    };
+}
+
+pub struct AccountIdentityProbeContext<'a> {
+    pub data_dir: &'a Path,
+    pub account_id: &'a str,
+    pub account: &'a Value,
+    pub profile_dir: Option<&'a Path>,
+    pub auth_generation: i64,
+    pub probe_env: &'a SetupProbeEnv,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountIdentityProbeOutcome {
+    pub verification_state: crate::account_auth_runtime::AccountVerificationState,
+    pub isolation_status: crate::account_auth_runtime::AccountIsolationStatus,
+    pub identity_source: crate::account_auth_runtime::AccountIdentitySource,
+    pub identity_subject: Option<String>,
+    pub identity_org: Option<String>,
+    pub failure_class: Option<crate::account_auth_runtime::AccountFailureClass>,
+    pub error_message: Option<String>,
+}
+
+pub struct AccountLogoutContext<'a> {
+    pub data_dir: &'a Path,
+    pub account_id: &'a str,
+    pub account: &'a Value,
+    pub profile_dir: Option<&'a Path>,
+    pub probe_env: &'a SetupProbeEnv,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountLogoutResult {
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountLogoutError {
+    Unsupported,
+    Failed(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderCapabilitiesDto {
@@ -1119,6 +1231,22 @@ pub struct ProviderCapabilitiesDto {
     pub read_only: bool,
     pub live_todo_stream: bool,
     pub live_subagent_stream: bool,
+    #[serde(default)]
+    pub official_login: bool,
+    #[serde(default)]
+    pub identity_verification: bool,
+    #[serde(default)]
+    pub isolated_multi_profile: bool,
+    #[serde(default)]
+    pub individual_logout: bool,
+    #[serde(default)]
+    pub concurrent_multi_account: bool,
+    #[serde(default)]
+    pub per_account_usage_source: bool,
+    #[serde(default)]
+    pub latest_version_check: bool,
+    #[serde(default)]
+    pub opt_in_auto_update: bool,
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
@@ -1183,7 +1311,45 @@ pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
     const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
+    const MULTI_ACCOUNT_CAPABILITIES: MultiAccountCapabilities =
+        MultiAccountCapabilities::DEFAULT_DISABLED;
     const DESCRIPTOR: ProviderDescriptor;
+
+    fn min_usage_fetch_interval_secs(&self) -> u64 {
+        if matches!(
+            SupportedProvider::from_id(Self::DESCRIPTOR.id),
+            Ok(SupportedProvider::Agy)
+        ) {
+            crate::account_auth_runtime::AGY_USAGE_MIN_INTERVAL_SECS
+        } else {
+            crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS
+        }
+    }
+
+    fn probe_account_identity(
+        &self,
+        _ctx: &AccountIdentityProbeContext<'_>,
+    ) -> impl Future<Output = AccountIdentityProbeOutcome> + Send {
+        async {
+            AccountIdentityProbeOutcome {
+                verification_state:
+                    crate::account_auth_runtime::AccountVerificationState::Unverified,
+                isolation_status: crate::account_auth_runtime::AccountIsolationStatus::Unverified,
+                identity_source: crate::account_auth_runtime::AccountIdentitySource::None,
+                identity_subject: None,
+                identity_org: None,
+                failure_class: None,
+                error_message: None,
+            }
+        }
+    }
+
+    fn logout_isolated_account(
+        &self,
+        _ctx: &AccountLogoutContext<'_>,
+    ) -> impl Future<Output = Result<AccountLogoutResult, AccountLogoutError>> + Send {
+        async { Err(AccountLogoutError::Unsupported) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

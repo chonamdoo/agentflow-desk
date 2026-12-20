@@ -56,6 +56,7 @@
 | Web (모바일 하단 탭) | `testid:mobile-tab-home`, `testid:mobile-tab-inbox`, `testid:mobile-tab-projects`, `testid:mobile-tab-bots` | 휴대폰과 터치 태블릿(`useViewport`, `mobile-nav.tsx`) | 휴대폰에는 홈(`/`), 확인(`/inbox`), 프로젝트(`/projects/$projectId`, 활성 프로젝트가 없으면 서랍 열기) 3개를 표시한다. 태블릿에는 봇(`/bots`)을 추가한다. 휴대폰은 서랍의 내 봇과 그룹에서 봇을 연다. 현재 탭에는 `data-active="true"`와 `aria-current="page"`를 반영한다. |
 | Web (세션 작업 기록) | `testid:work-items-tab-list`, `testid:work-items-tab-history`, `testid:work-items-refresh-btn`, `testid:work-item-title-input`, `testid:work-item-constraint-input`, `testid:work-item-create-btn` | 세션 상세 작업 기록 패널(`work-items-panel.tsx`, `run.done`과 분리된 복구 보조 원장) | `testid:work-items-tab-list`와 `testid:work-items-tab-history`로 열린 항목과 종결·변경 이력을 전환하고 `testid:work-items-refresh-btn`으로 목록·이력 쿼리를 새로고침한다. 쓰기 가능 세션에서 `testid:work-item-title-input`과 선택적 `testid:work-item-constraint-input`을 입력해 `testid:work-item-create-btn`으로 항목을 저장한다(읽기 전용 세션에서는 입력과 저장이 비활성화된다). |
 | Web (세션 자동 압축) | `testid:compaction-threshold-input`, `testid:compaction-apply-custom`, `testid:compaction-delegate-provider`, `testid:compaction-release-override` | 열린 세션의 상세 패널(`details-panel.tsx`, `PATCH /api/sessions/{id}`) | `testid:compaction-threshold-input`에 1–100% 임계값을 입력하고 `testid:compaction-apply-custom`으로 세션별 임계값(`autoCompactMode: "custom"`)을 저장한다. `testid:compaction-delegate-provider`로 프로바이더 기본 압축에 위임하거나 `testid:compaction-release-override`로 세션 덮어쓰기를 해제(`inherit`)하고 세션 사용량·스냅샷 상태를 갱신한다. |
+| Web (하위 작업 중지) | `testid:subagent-stop-button`, `testid:child-thread-stop-button` | 제어 가능한 하위 작업을 두 개 실행한다. | 작업 카드와 하위 대화 패널에서 각각 한 작업만 멈춘다. 선택한 작업에만 중지 요청을 보내고 다른 작업은 유지한다. 관찰 전용이면 버튼을 숨긴다. |
 | Web (대화 최신 이동) | `testid:transcript-latest-btn` | 대화 타임라인을 위로 스크롤해 최하단이 아닌 상태(`transcript.tsx`) | 하단 고정 바(`transcript-latest-bar`)에 노출된 `testid:transcript-latest-btn`을 클릭하면 자동 스크롤 추적을 복원하고 최신 메시지로 이동한다. |
 | Web (단축키 모달 닫기) | `testid:shortcuts-dialog-close-btn` | 키보드 단축키 모달(`ShortcutsDialog`, `shortcuts.tsx`)이 열린 상태 | 우측 상단 `testid:shortcuts-dialog-close-btn`(`size-11 min-h-11 min-w-11`, `16px`·`20px` 큰 글자 양쪽 `>= 44×44px` 터치 타깃)을 클릭·터치해 단축키 모달을 닫는다. |
 
@@ -182,6 +183,14 @@
 | Web (설정 탐색·복귀) | `testid:settings-search-input`, `testid:settings-exit-btn`, `testid:settings-close-btn`, `testid:settings-mobile-back-btn` | `/settings` 또는 `/settings/$section` 진입 (`settings.tsx`) | 데스크톱 레일 `testid:settings-search-input`에 검색어를 입력해 섹션 제목·설명·키워드 기준으로 실시간 필터링한다. 좁거나 낮은 창에서는 `testid:settings-mobile-back-btn`으로 같은 설정 목록을 열고 다시 항목을 선택한다. `testid:settings-exit-btn`·`testid:settings-close-btn`은 직전 이력(이력이 없으면 `/` 홈)으로 돌아간다. |
 | Web (전역 자동 압축) | `testid:global-compaction-input`, `testid:global-compaction-apply`, `testid:global-compaction-clear` | 설정 일반 섹션(`sections-core.tsx`) | `testid:global-compaction-input`에 1–100% 정수를 입력하고 `testid:global-compaction-apply`로 전역 자동 압축 임계값을 저장한다(유효 범위 밖 입력 시 비활성). `testid:global-compaction-clear`를 클릭하면 전역 임계값을 `null`로 비워 프로바이더 기본 압축 정책에 위임한다(이미 미설정 상태에서는 비활성). |
 | Web (예약 일정 재시도) | `testid:schedules-retry` | `/schedules` 다가오는 예약 실행 조회 실패 상태 (`schedules.tsx`) | 오류 배너(`schedules-error`)의 `testid:schedules-retry`를 클릭해 예약 실행 목록을 읽기 전용으로 다시 조회한다(조회 진행 중 버튼 비활성). |
+
+### 6.1.1 초기 설정 저장과 채널 연결 관리
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web (초기 설정 저장) | `testid:setup-save-retry` | 프로젝트를 만든 뒤 설정 저장이 실패한다. | 다시 저장하면 기존 프로젝트를 연다. 저장 중에는 중복 요청을 막는다. |
+| Web (연결 해제) | `testid:connector-disconnect-manage`, `testid:connector-disconnect-cancel`, `testid:connector-disconnect-confirm` | 연결된 채널의 해제 확인창을 연다. | 관리로 이동하거나 취소하면 해제 요청을 보내지 않는다. 확인하면 표시한 연결만 해제한다. 계정이 바뀌면 이전 확인창을 닫는다. |
+| Web (수신 미리보기) | `testid:inbound-open-email`, `testid:inbound-preview` | 채널의 수신 검사 화면을 연다. | 이메일은 카탈로그에서 미리 본다. 다른 채널은 입력한 본문을 미리 본다. 빈 본문에서는 미리보기 버튼이 비활성화된다. |
 
 ### 6.2 웹 업데이트 안내 (Web Updates)
 

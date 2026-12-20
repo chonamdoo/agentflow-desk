@@ -3908,3 +3908,138 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
 
     sandbox.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cli_auto_update_real_server_journey_enforces_opt_in_owner_gate_and_manual_upgrade() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use af_journey_runner::sandbox::{OutOfProcessSandbox, SandboxLaunchConfig};
+
+    let cfg = SandboxLaunchConfig {
+        label: "cli-auto-update-1988".to_string(),
+        paths: ensure_paths(),
+        ..SandboxLaunchConfig::default()
+    };
+    let sandbox = OutOfProcessSandbox::start(cfg)
+        .await
+        .expect("launch real af-desk-server");
+    let bin_dir = sandbox.path("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let ver_file = sandbox.path("claude.version");
+    let update_log = sandbox.path("claude.updates.log");
+    let turn_log = sandbox.path("claude.turns.log");
+    fs::write(&ver_file, "1.9.0\n").expect("write version");
+
+    let claude_bin = bin_dir.join("claude");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+    /bin/cat '{ver}'
+    exit 0
+fi
+if [ "$1" = "update" ]; then
+    printf '%s\n' "$*" >> '{ulog}'
+    printf '1.10.0\n' > '{ver}'
+    printf 'updated ok\n'
+    exit 0
+fi
+printf '%s\n' "$*" >> '{tlog}'
+exit 0
+"#,
+        ver = ver_file.display(),
+        ulog = update_log.display(),
+        tlog = turn_log.display(),
+    );
+    fs::write(&claude_bin, script).expect("write fake claude");
+    fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o700)).expect("chmod claude");
+
+    let (snap_st, snap) = sandbox
+        .request(M::GET, "/api/snapshot", None)
+        .await
+        .expect("snapshot");
+    assert_eq!(snap_st, S::OK);
+    assert_eq!(
+        snap["capabilities"]["items"]["providers.cli_auto_update"]["state"],
+        "unavailable"
+    );
+    assert_eq!(
+        snap["capabilities"]["items"]["providers.cli_auto_update"]["reason"],
+        "disabled"
+    );
+
+    let (st_init, init_status) = sandbox
+        .request(M::GET, "/api/providers/claude/update", None)
+        .await
+        .expect("initial status");
+    assert_eq!(st_init, S::OK, "{init_status}");
+    assert_eq!(init_status["installed"], true);
+    assert_eq!(init_status["currentVersion"], "1.9.0");
+    assert_eq!(init_status["autoUpdate"]["enabled"], false);
+    assert_eq!(init_status["autoUpdate"]["effectiveEnabled"], false);
+    assert_eq!(init_status["autoUpdate"]["eligible"], false);
+
+    let (st_bad, bad_body) = sandbox
+        .request(
+            M::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": { "cliAutoUpdate": { "claude": { "enabled": "yes" } } }
+            })),
+        )
+        .await
+        .expect("invalid patch");
+    assert_eq!(st_bad, S::BAD_REQUEST, "{bad_body}");
+    assert_eq!(bad_body["error"]["code"], "invalid_settings_patch");
+
+    let (st_on, on_body) = sandbox
+        .request(
+            M::PATCH,
+            "/api/settings",
+            Some(json!({
+                "providers": { "cliAutoUpdate": { "claude": { "enabled": true } } }
+            })),
+        )
+        .await
+        .expect("enable auto update");
+    assert_eq!(st_on, S::OK, "{on_body}");
+
+    let (st_after_on, after_on) = sandbox
+        .request(M::GET, "/api/providers/claude/update", None)
+        .await
+        .expect("status after opt-in");
+    assert_eq!(st_after_on, S::OK, "{after_on}");
+    assert_eq!(after_on["autoUpdate"]["enabled"], true);
+    assert_eq!(after_on["autoUpdate"]["effectiveEnabled"], false);
+    assert!(!update_log.exists());
+
+    let (st_upd, upd_body) = sandbox
+        .request(M::POST, "/api/providers/claude/update", None)
+        .await
+        .expect("manual update");
+    assert_eq!(st_upd, S::ACCEPTED, "{upd_body}");
+
+    let settled = timeout(Duration::from_secs(12), async {
+        loop {
+            let (st, body) = sandbox
+                .request(M::GET, "/api/providers/claude/update", None)
+                .await
+                .expect("poll update");
+            assert_eq!(st, S::OK);
+            if body["state"] == "idle" {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("settled");
+
+    assert_eq!(settled["currentVersion"], "1.10.0");
+    assert_eq!(settled["lastUpdate"]["outcome"], "updated");
+    assert_eq!(settled["lastUpdate"]["outcomeDetail"], "upgraded");
+    assert_eq!(settled["postUpdateCheck"]["status"], "passed");
+    assert!(!turn_log.exists());
+
+    sandbox.shutdown().await;
+}

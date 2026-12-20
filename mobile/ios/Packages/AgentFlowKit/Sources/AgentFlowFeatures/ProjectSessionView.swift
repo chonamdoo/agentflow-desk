@@ -124,9 +124,33 @@ public struct ProjectSessionView: View {
                 }
 
                 if !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
+                    let connectionAllowsControl = connectionStore.map {
+                        $0.state.activeProfile != nil && !$0.state.requiresRepair
+                    } ?? true
                     SessionProgressObservationCard(
                         reportedTodoLists: state.reportedTodoLists,
-                        observedSubagents: state.observedSubagents
+                        observedSubagents: state.observedSubagents,
+                        subagentStopPhases: state.subagentStopPhases,
+                        canStopSubagent: { child in
+                            state.canStopSubagent(
+                                child,
+                                sessionScope: sessionScope,
+                                estopActive: estopActive,
+                                hostMode: hostMode,
+                                connectionAllowsControl: connectionAllowsControl
+                            )
+                        },
+                        onStopSubagent: { child in
+                            store.send(
+                                .stopSubagent(
+                                    itemId: child.id,
+                                    sessionScope: sessionScope,
+                                    estopActive: estopActive,
+                                    hostMode: hostMode,
+                                    connectionAllowsControl: connectionAllowsControl
+                                )
+                            )
+                        }
                     )
                 }
 
@@ -154,7 +178,8 @@ public struct ProjectSessionView: View {
 
                 let choiceSession = state.session ?? cachedSession
                 let choiceTurnInFlight = state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true)
-                let choiceBlocked = choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
+                let disconnected = connectionStore.map { $0.state.activeProfile == nil || $0.state.requiresRepair } ?? false
+                let choiceBlocked = disconnected || sessionScope == nil || choiceSession?.isArchived == true || choiceTurnInFlight || state.isSending || state.isAwaitingReply
                 let lastAssistantOffset = state.messages.lastIndex { $0.role == .assistant }
                 ForEach(Array(state.messages.enumerated()), id: \.element.id) { offset, message in
                     let isLatest = offset == lastAssistantOffset && !state.messages[(offset + 1)...].contains { $0.role == .user }
@@ -238,6 +263,7 @@ public struct ProjectSessionView: View {
         .onChange(of: hostId) { _, _ in
             showRecallSearch = false
             isVerifyingQuotes = false
+            store.send(.clearSubagentControls)
         }
         .sheet(isPresented: $showRecallSearch) {
             if let projectsStore, let connectionStore {
@@ -287,7 +313,11 @@ public struct ProjectSessionView: View {
         store: ProjectSessionStore,
         onRefresh: (@MainActor () -> Void)? = nil
     ) {
-        guard newPhase == .active, oldPhase != .active else { return }
+        if newPhase != .active {
+            store.send(.clearSubagentControls)
+            return
+        }
+        guard oldPhase != .active else { return }
         store.send(.forceRefresh)
         onRefresh?()
     }
@@ -307,6 +337,10 @@ public struct ProjectSessionView: View {
         case .resync:
             store.send(.realtimeResync)
             onRefresh?()
+        case .subagentUpdated(let eventSessionId, let subagent):
+            store.send(.realtimeSubagentUpdated(sessionId: eventSessionId, subagent: subagent))
+        case .disconnected(let eventSessionId):
+            store.send(.realtimeDisconnected(sessionId: eventSessionId))
         }
     }
 
@@ -391,7 +425,7 @@ public struct ProjectSessionView: View {
                         .textSelection(.enabled)
                     case .fence(let fenceIndex):
                         if let core = coreBlocks.first(where: { $0.fenceIndex == fenceIndex }) {
-                            coreBlockView(core, canChoose: canChoose)
+                            coreBlockView(core, messageId: message.id, canChoose: canChoose)
                         }
                     }
                 }
@@ -403,17 +437,27 @@ public struct ProjectSessionView: View {
     }
 
     @ViewBuilder
-    private func coreBlockView(_ core: CoreGenUiBlock, canChoose: Bool) -> some View {
-        let isSubmitted = submittedChoiceBlockIds.contains(core.block.id) || !core.isSelectable
-        GenUiFrameView(
-            block: core.block,
-            isSubmitted: isSubmitted,
-            onSelectChoice: core.isSelectable && canChoose ? { optionId in
-                guard let option = core.selectableOption(id: optionId) else { return }
-                pendingChoiceBlockId = core.block.id
-                store.send(.submitChoice(option.title))
-            } : nil
-        )
+    private func coreBlockView(_ core: CoreGenUiBlock, messageId: String, canChoose: Bool) -> some View {
+        let active = canChoose && !submittedChoiceBlockIds.contains(messageId)
+        let enabled = active && (core.isSelectable || core.canSubmitForm)
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+            GenUiFrameView(
+                block: core.block,
+                isSubmitted: !enabled,
+                onSubmitForReview: { values in
+                    guard active, let text = core.formMessage(values: values) else { return }
+                    pendingChoiceBlockId = messageId
+                    store.send(.submitChoice(text))
+                },
+                onSelectChoice: core.isSelectable && active ? { optionId in
+                    guard let option = core.selectableOption(id: optionId) else { return }
+                    pendingChoiceBlockId = messageId
+                    store.send(.submitChoice(option.title))
+                } : nil,
+                sessionInput: !core.block.isSubmitted
+            )
+            .id(messageId + ":" + core.block.id)
+        }
     }
 
     @ViewBuilder
@@ -557,13 +601,22 @@ public struct SessionProgressObservationCard: View {
     @Environment(\.colorScheme) private var colorScheme
     private let reportedTodoLists: [SessionReportedTodoList]
     private let observedSubagents: [SessionObservedSubagent]
+    private let subagentStopPhases: [String: SubagentStopPhase]
+    private let canStopSubagent: (SessionObservedSubagent) -> Bool
+    private let onStopSubagent: ((SessionObservedSubagent) -> Void)?
 
     public init(
         reportedTodoLists: [SessionReportedTodoList],
-        observedSubagents: [SessionObservedSubagent]
+        observedSubagents: [SessionObservedSubagent],
+        subagentStopPhases: [String: SubagentStopPhase] = [:],
+        canStopSubagent: @escaping (SessionObservedSubagent) -> Bool = { _ in false },
+        onStopSubagent: ((SessionObservedSubagent) -> Void)? = nil
     ) {
         self.reportedTodoLists = reportedTodoLists
         self.observedSubagents = observedSubagents
+        self.subagentStopPhases = subagentStopPhases
+        self.canStopSubagent = canStopSubagent
+        self.onStopSubagent = onStopSubagent
     }
 
     public var body: some View {
@@ -652,6 +705,42 @@ public struct SessionProgressObservationCard: View {
                                         .font(AgentFlowFont.monoXxs)
                                         .foregroundStyle(palette.fg3)
                                 }
+                            }
+                            let stopPhase = subagentStopPhases[child.id]
+                            if let onStopSubagent, canStopSubagent(child) {
+                                Button("이 작업 멈추기") {
+                                    onStopSubagent(child)
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .accessibilityIdentifier("session-subagent-stop-\(child.childThreadId)")
+                            } else if case .stopping = stopPhase {
+                                HStack(spacing: AgentFlowSpace.u1_5) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("멈춤 요청 중…")
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg2)
+                                }
+                                .accessibilityIdentifier("session-subagent-stopping-\(child.childThreadId)")
+                            } else if case .requested = stopPhase {
+                                StatusPill(text: "멈춤 요청됨", tone: .needs)
+                                    .accessibilityIdentifier("session-subagent-stop-requested-\(child.childThreadId)")
+                            } else if case .unknown = stopPhase {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                    StatusPill(text: "전달 결과 불명", tone: .needs)
+                                    Text("자동 재시도하지 않습니다. 최신 상태를 확인해 주세요.")
+                                        .font(AgentFlowFont.xxxs)
+                                        .foregroundStyle(palette.fg3)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .accessibilityIdentifier("session-subagent-stop-unknown-\(child.childThreadId)")
+                            }
+                            if case .notice(let noticeText) = stopPhase {
+                                Text(noticeText)
+                                    .font(AgentFlowFont.xxxs)
+                                    .foregroundStyle(palette.fg2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("session-subagent-stop-notice-\(child.childThreadId)")
                             }
                         }
                         .padding(AgentFlowSpace.u2_5)

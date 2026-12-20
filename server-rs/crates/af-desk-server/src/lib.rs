@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod account_auth_runtime;
 pub mod account_failover;
 pub mod agent_instructions;
 pub mod agy_account;
@@ -54,6 +55,7 @@ pub mod project_materials;
 pub mod prompt_compaction;
 pub mod provider_secrets_store;
 pub mod provider_update;
+pub mod provider_update_auto;
 pub mod providers;
 pub mod proxy;
 pub mod pty_registry;

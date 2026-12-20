@@ -267,14 +267,18 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
     });
     await page.getByTestId("home-project-evidence-link").click();
     await page.waitForURL(new RegExp(`/sessions/${receiptB.sessionId}`));
-    await expect(page.getByText(sameQuestion)).toBeVisible();
+    await expect(
+      page.getByTestId("transcript-scroll").getByText(sameQuestion, { exact: true }),
+    ).toBeVisible();
     const spaMarkerAfterClick = await page.evaluate(
       () => (window as unknown as { __afSpaNavMarker?: string }).__afSpaNavMarker,
     );
     expect(spaMarkerAfterClick).toBe("spa-preserved");
 
     await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(page.getByText(sameQuestion)).toBeVisible();
+    await expect(
+      page.getByTestId("transcript-scroll").getByText(sameQuestion, { exact: true }),
+    ).toBeVisible();
 
     const device2Context = await browser.newContext();
     try {
@@ -284,7 +288,9 @@ test.describe("C20 Home PM direct request provenance, isolation, sync, and guard
         `${new URL(server.launchUrl).origin}/sessions/${encodeURIComponent(receiptA.sessionId)}`,
         { waitUntil: "domcontentloaded" },
       );
-      await expect(device2Page.getByText(sameQuestion)).toBeVisible();
+      await expect(
+        device2Page.getByTestId("transcript-scroll").getByText(sameQuestion, { exact: true }),
+      ).toBeVisible();
     } finally {
       await device2Context.close();
     }

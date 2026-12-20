@@ -20,6 +20,18 @@ public struct CoreGenUiBlock: Identifiable, Sendable, Equatable {
         self.isReplayed = isReplayed
     }
 
+    public var canSubmitForm: Bool {
+        !isReplayed && !block.isSubmitted && block.rawKind == GenUiAllowedKind.form.rawValue && block.submitLabel != nil
+    }
+
+    public func formMessage(values: [String: String]) -> String? {
+        guard canSubmitForm else { return nil }
+        let entries = block.fields.map { (values[$0.id] ?? $0.value).trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard entries.contains(where: { !$0.isEmpty }),
+              !zip(block.fields, entries).contains(where: { $0.isRequired && $1.isEmpty }) else { return nil }
+        return ([block.title] + zip(block.fields, entries).map { "\($0.label): \($1)" }).joined(separator: "\n")
+    }
+
     public func selectableOption(id optionId: String) -> GenUiOption? {
         isSelectable ? block.options.first { $0.id == optionId } : nil
     }
@@ -66,12 +78,12 @@ public enum GenUiActivityMapper {
     }
 
     private static func surfaceResult(
-        of content: [String: JsonValue], blockId: String, submissionId: String?, agentName: String, isSubmitted: Bool
+        of content: [String: JsonValue], blockId: String, submissionId: String?, agentName: String, isSubmitted: Bool, session: Bool = false
     ) -> (outcome: A2UiValidationResult, isReplayed: Bool)? {
         let read = A2UiSurfaceReader.read(content, blockId: blockId)
         if case .absent = read { return nil }
         guard case .ready(let surface, let replayed) = read, let submissionId,
-              let result = validate(surface, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted)
+              let result = validate(surface, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted, session: session && !replayed)
         else {
             let unreadable = A2UiValidationResult.rejected(
                 code: "invalid_surface", message: "Unreadable A2UI surface", fallbackText: "유효하지 않은 A2UI 블록입니다."
@@ -79,6 +91,7 @@ public enum GenUiActivityMapper {
             return (unreadable, false)
         }
         guard !replayed, case .valid(let flat) = result else { return (result, replayed) }
+        if session && !flat.isSubmitted { return (result, false) }
         let labeled = A2UiSurfaceValidator.relabel(
             flat, title: string(content["title"]), submitLabel: string(content["submitLabel"])
         )
@@ -140,10 +153,11 @@ public enum GenUiActivityMapper {
                 content = withFields(fields, in: content)
             }
             content["blockId"] = .string(blockId)
+            let closed = content["status"] != nil && string(content["status"])?.lowercased() != "open"
             content["status"] = .string("submitted")
             let item = AgUiActivityItem(id: "\(activityType):\(blockId)", activityType: activityType, content: content, timestamp: 0)
             return mapped(item, agentName: agentName, isVerified: true)
-                .map { CoreGenUiBlock(fenceIndex: fenceIndex, block: $0.block, isReplayed: $0.isReplayed) }
+                .map { CoreGenUiBlock(fenceIndex: fenceIndex, block: $0.block, isReplayed: $0.isReplayed || closed) }
         }
         func isRejected(_ core: CoreGenUiBlock) -> Bool { core.block.rawKind.hasPrefix(rejectedKindPrefix) }
         let usedFences = Set(cores.filter { !isRejected($0) }.map(\.fenceIndex))
@@ -261,7 +275,7 @@ public enum GenUiActivityMapper {
             return (rejected, false)
         }
         if let result = surfaceResult(
-            of: c, blockId: safeId, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted
+            of: c, blockId: safeId, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted, session: isVerified
         ) {
             switch result.outcome {
             case .rejected(let code, _, let fallbackText):
@@ -436,7 +450,7 @@ public enum GenUiActivityMapper {
     }
 
     private static func validate(
-        _ surface: A2UiSurface, submissionId: String, agentName: String, isSubmitted: Bool
+        _ surface: A2UiSurface, submissionId: String, agentName: String, isSubmitted: Bool, session: Bool
     ) -> A2UiValidationResult? {
         let submittable = A2UiSurface(
             surfaceId: submissionId,
@@ -445,7 +459,7 @@ public enum GenUiActivityMapper {
             components: surface.components,
             dataModel: surface.dataModel
         )
-        let result = A2UiSurfaceValidator.validate(submittable, agentName: agentName, isSubmitted: isSubmitted)
+        let result = A2UiSurfaceValidator.validate(submittable, agentName: agentName, isSubmitted: isSubmitted, session: session)
         if case .valid(let block) = result, let declared = surface.kindHint, declared != block.rawKind { return nil }
         return result
     }

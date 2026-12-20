@@ -135,8 +135,26 @@ pub struct Batch3State {
     pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
     pub estop_sweep: EstopSweepSignal,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
+    pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
+    pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
+    pub logging_out_accounts: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub session_switch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
     pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAccountTurnReservation {
+    pub provider: String,
+    pub session_id: String,
+    pub prev_account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountTurnReserveError {
+    ConcurrentUnsupported,
+    LogoutInProgress,
 }
 
 impl Batch3State {
@@ -156,6 +174,135 @@ impl Batch3State {
                 .entry(session_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    pub fn session_switch_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .session_switch_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            guard
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    pub fn active_turn_count_for_account(&self, account_id: &str) -> u64 {
+        self.active_account_turns
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard
+                    .values()
+                    .flat_map(|sessions| sessions.values())
+                    .filter(|aid| aid.as_str() == account_id)
+                    .count() as u64
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn has_conflicting_provider_account_turn(
+        &self,
+        provider: &str,
+        session_id: &str,
+        account_id: &str,
+    ) -> bool {
+        let lower = provider.trim().to_ascii_lowercase();
+        let norm = af_desk_db::normalize_provider_id(&lower);
+        self.active_account_turns
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.get(norm).map(|sessions| {
+                    sessions
+                        .iter()
+                        .any(|(sid, aid)| sid != session_id && aid != account_id)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn try_reserve_active_account_turn(
+        &self,
+        provider: &str,
+        session_id: &str,
+        account_id: &str,
+        allow_concurrent_different_accounts: bool,
+    ) -> Result<ActiveAccountTurnReservation, AccountTurnReserveError> {
+        let lower = provider.trim().to_ascii_lowercase();
+        let norm = af_desk_db::normalize_provider_id(&lower);
+        let logout_guard = self
+            .logging_out_accounts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if logout_guard.contains(account_id) {
+            return Err(AccountTurnReserveError::LogoutInProgress);
+        }
+        let mut guard = self
+            .active_account_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sessions = guard.entry(norm.to_string()).or_default();
+        if !allow_concurrent_different_accounts
+            && sessions
+                .iter()
+                .any(|(sid, aid)| sid != session_id && aid != account_id)
+        {
+            return Err(AccountTurnReserveError::ConcurrentUnsupported);
+        }
+        let prev_account_id = sessions.insert(session_id.to_string(), account_id.to_string());
+        Ok(ActiveAccountTurnReservation {
+            provider: norm.to_string(),
+            session_id: session_id.to_string(),
+            prev_account_id,
+        })
+    }
+
+    pub fn rollback_active_account_turn_reservation(
+        &self,
+        reservation: ActiveAccountTurnReservation,
+    ) {
+        if let Ok(mut guard) = self.active_account_turns.lock() {
+            if let Some(prev) = reservation.prev_account_id {
+                guard
+                    .entry(reservation.provider)
+                    .or_default()
+                    .insert(reservation.session_id, prev);
+            } else if let Some(sessions) = guard.get_mut(&reservation.provider) {
+                sessions.remove(&reservation.session_id);
+            }
+        }
+    }
+
+    pub fn register_active_account_turn(&self, provider: &str, session_id: &str, account_id: &str) {
+        let lower = provider.trim().to_ascii_lowercase();
+        let norm = af_desk_db::normalize_provider_id(&lower);
+        if let Ok(mut guard) = self.active_account_turns.lock() {
+            guard
+                .entry(norm.to_string())
+                .or_default()
+                .insert(session_id.to_string(), account_id.to_string());
+        }
+    }
+
+    pub fn unregister_active_account_turn(&self, session_id: &str) {
+        if let Ok(mut guard) = self.active_account_turns.lock() {
+            for sessions in guard.values_mut() {
+                sessions.remove(session_id);
+            }
+        }
+    }
+
+    pub fn unregister_active_account_turn_if_idle(&self, session_id: &str) {
+        let has_active = self
+            .active_turns
+            .lock()
+            .map(|guard| guard.contains_key(session_id))
+            .unwrap_or(true);
+        if !has_active {
+            self.unregister_active_account_turn(session_id);
+        }
     }
 
     /// Increments and returns the auto-retry generation for `session_id`, cancelling pending scheduled limit retries.
@@ -1481,5 +1628,47 @@ mod tests {
         assert_eq!(state.parked_turn_wake_count("s2"), 1);
         assert!(state.take_queued_turn_wake("s1", "a").is_none());
         assert!(state.take_queued_turn_wake("s2", "c").is_some());
+    }
+
+    #[test]
+    fn account_turn_reservation_rollback_preserves_running_turn_and_blocks_during_logout() {
+        let state = super::Batch3State::default();
+        let first = state
+            .try_reserve_active_account_turn("claude", "s1", "acc-a", false)
+            .expect("first turn reserves acc-a");
+        assert!(first.prev_account_id.is_none());
+
+        let dup = state
+            .try_reserve_active_account_turn("claude", "s1", "acc-a", false)
+            .expect("duplicate dispatch on same session re-reserves acc-a");
+        assert_eq!(dup.prev_account_id.as_deref(), Some("acc-a"));
+
+        state.rollback_active_account_turn_reservation(dup);
+        assert_eq!(
+            state.try_reserve_active_account_turn("claude", "s2", "acc-b", false),
+            Err(super::AccountTurnReserveError::ConcurrentUnsupported)
+        );
+
+        state.rollback_active_account_turn_reservation(first);
+        let second = state
+            .try_reserve_active_account_turn("claude", "s2", "acc-b", false)
+            .expect("s2 succeeds after s1 released");
+        state.rollback_active_account_turn_reservation(second);
+
+        state
+            .logging_out_accounts
+            .lock()
+            .unwrap()
+            .insert("acc-a".to_string());
+        assert_eq!(
+            state.try_reserve_active_account_turn("claude", "s1", "acc-a", false),
+            Err(super::AccountTurnReserveError::LogoutInProgress)
+        );
+        state.logging_out_accounts.lock().unwrap().remove("acc-a");
+        assert!(
+            state
+                .try_reserve_active_account_turn("claude", "s1", "acc-a", false)
+                .is_ok()
+        );
     }
 }

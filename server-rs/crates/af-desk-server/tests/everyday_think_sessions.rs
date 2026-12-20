@@ -664,26 +664,49 @@ async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_wh
         token,
         Method::POST,
         &format!("/api/sessions/{think_sid}/messages"),
-        Some(json!({ "text": "Failover think turn must also have zero MCP." })),
+        Some(json!({ "text": "Limit think turn must not auto-rotate and must have zero MCP." })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     let snap_t2 = wait_session_idle_with_turns(port, token, &think_sid, 2).await;
-    assert_eq!(snap_t2["turns"][1]["status"], "completed", "{snap_t2}");
-    assert_eq!(snap_t2["session"]["accountId"], "acc-t2", "{snap_t2}");
+    assert_eq!(snap_t2["turns"][1]["status"], "failed", "{snap_t2}");
+    assert_eq!(snap_t2["session"]["accountId"], "acc-t1", "{snap_t2}");
+    let call2 = read_call_log(&logs_dir, &stderr_path, 2, &snap_t2);
+    assert!(call2.contains("ACCT=acc-t1"), "{call2}");
+    assert!(call2.contains("MCP_SEEN=0"), "{call2}");
+    assert!(call2.contains("STRICT_MCP=1"), "{call2}");
+
+    let (st, sw_out) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{think_sid}/switch-account"),
+        Some(json!({ "accountId": "acc-t2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "switch={sw_out}");
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{think_sid}/messages"),
+        Some(json!({ "text": "Manual switched think turn must also have zero MCP." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_t3 = wait_session_idle_with_turns(port, token, &think_sid, 3).await;
+    assert_eq!(snap_t3["turns"][2]["status"], "completed", "{snap_t3}");
+    assert_eq!(snap_t3["session"]["accountId"], "acc-t2", "{snap_t3}");
     assert!(
-        snap_t2["items"]
+        snap_t3["items"]
             .as_array()
             .into_iter()
             .flatten()
             .any(|r| r["item"]["text"] == "ok-acc-t2-3"),
-        "{snap_t2}"
+        "{snap_t3}"
     );
-    let call2 = read_call_log(&logs_dir, &stderr_path, 2, &snap_t2);
-    let call3 = read_call_log(&logs_dir, &stderr_path, 3, &snap_t2);
-    assert!(call2.contains("ACCT=acc-t1"), "{call2}");
-    assert!(call2.contains("MCP_SEEN=0"), "{call2}");
-    assert!(call2.contains("STRICT_MCP=1"), "{call2}");
+    let call3 = read_call_log(&logs_dir, &stderr_path, 3, &snap_t3);
     assert!(call3.contains("ACCT=acc-t2"), "{call3}");
     assert!(call3.contains("MCP_SEEN=0"), "{call3}");
     assert!(call3.contains("STRICT_MCP=1"), "{call3}");

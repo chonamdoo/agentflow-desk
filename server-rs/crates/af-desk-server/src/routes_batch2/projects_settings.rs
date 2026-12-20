@@ -323,10 +323,47 @@ pub async fn handle(
                             ));
                         }
                     }
+                    if body.get("defaultAccounts").is_some()
+                        && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
+                    {
+                        return Some(json_error_opts(
+                            StatusCode::FORBIDDEN,
+                            "owner_required",
+                            "Only the Desk owner can modify project default accounts.",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
                     if let Some(resp) = validate_project_bool_fields(&body, ctx) {
                         return Some(resp);
                     }
-                    let res = run_db(ctx.db, move |db| db.update_project(&id, &body)).await;
+                    let audit_default_accounts = body.get("defaultAccounts").cloned();
+                    let audit_actor = if crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                        "owner"
+                    } else {
+                        "non_owner"
+                    };
+                    let res = run_db(ctx.db, move |db| {
+                        let proj = db.update_project(&id, &body)?;
+                        if let Some(Value::Object(ref map)) = audit_default_accounts {
+                            for (provider, acc) in map {
+                                let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                                    actor_kind: audit_actor,
+                                    device_id: None,
+                                    provider,
+                                    account_id: acc.as_str(),
+                                    project_id: Some(&proj.id),
+                                    session_id: None,
+                                    action: "project_default_account_update",
+                                    outcome: "allowed",
+                                    reason_code: None,
+                                    auth_generation: None,
+                                });
+                            }
+                        }
+                        Ok(proj)
+                    })
+                    .await;
                     return Some(match res {
                         Ok(mut proj) => {
                             registry.public_id(&mut proj.id);
@@ -431,9 +468,11 @@ pub async fn handle(
                     || p.contains_key("defaultModels")
                     || p.contains_key("blackboxModels")
                     || p.contains_key("httpEndpointHosts")
+                    || p.contains_key("cliAutoUpdate")
             }
             Some(_) => true,
         };
+        let modifies_owner_mobile_policy = body.get("mobile").is_some();
         let modifies_owner_autonomy_policy = body.get("autonomy").is_some()
             || match body.get("projects") {
                 None => false,
@@ -442,7 +481,9 @@ pub async fn handle(
                 }),
                 Some(_) => true,
             };
-        if (modifies_owner_provider_policy || modifies_owner_autonomy_policy)
+        if (modifies_owner_provider_policy
+            || modifies_owner_mobile_policy
+            || modifies_owner_autonomy_policy)
             && !crate::oncall_repro::is_owner_approval_actor(ctx.actor)
         {
             return Some(json_error_opts(
@@ -462,11 +503,12 @@ pub async fn handle(
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let personal_state = std::sync::Arc::clone(ctx.state);
+        let data_dir_for_write = data_dir.clone();
         let res = run_db(ctx.db, move |db| {
             crate::personal_access::change_owner_settings(
                 db,
                 &personal_state,
-                &data_dir,
+                &data_dir_for_write,
                 &body,
                 is_owner,
             )
@@ -474,6 +516,9 @@ pub async fn handle(
         .await;
         return Some(match res {
             Ok(settings) => {
+                ctx.state
+                    .provider_update
+                    .sync_auto_update_consent_from_settings(&data_dir, &settings, "owner");
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),
