@@ -601,6 +601,33 @@ final class BotParityTests: XCTestCase {
         XCTAssertEqual(onAutomation.stateTone, .done)
     }
 
+    func testReadOnlyBotProfilePresetsSurviveReloadWithoutAvatarWrites() async throws {
+        XCTAssertEqual(Set(BotProfilePreset.allCases.map(\.localizedLabelKo)).count, 16)
+        let seeds = (0..<16).map { "preset:\($0)" } + [
+            "preset:16", "preset:-1", "preset:01", "preset:+2", "preset: 1", "preset:7 ", "legacy", "img:custom.png"
+        ]
+        let rows = seeds.enumerated().map { index, seed in
+            ["botId": "id-\(index)", "slug": "worker-\(index)", "displayName": "봇 \(index)", "avatarSeed": seed]
+        }
+        let payload = try JSONSerialization.data(withJSONObject: ["bots": rows])
+        ParityMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            XCTAssertEqual(url.path, "/api/bots")
+            XCTAssertEqual(request.httpMethod, "GET")
+            return (try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)), payload)
+        }
+        for _ in 0..<2 {
+            let repo = try await makeRepo()
+            let bots = try await repo.fetchBots()
+            XCTAssertEqual(bots.count, seeds.count)
+            XCTAssertEqual(bots.compactMap(\.avatarPreset), BotProfilePreset.allCases)
+            XCTAssertEqual(bots.compactMap { $0.avatarPreset?.rawValue }, Array(0..<16))
+            XCTAssertTrue(bots.dropFirst(16).allSatisfy { $0.avatarPreset == nil && $0.avatarURL == nil })
+            XCTAssertEqual(try JSONDecoder().decode([BotSummary].self, from: JSONEncoder().encode(bots)), bots)
+        }
+        XCTAssertEqual(ParityMockURLProtocol.requests().count, 2)
+    }
+
     func testFetchBotsFiltersArchivedAndRoutineMetaAndNestedPatchDecode() async throws {
         let repo = try await makeRepo()
 
@@ -640,6 +667,7 @@ final class BotParityTests: XCTestCase {
 
         let bots = try await repo.fetchBots()
         XCTAssertEqual(bots.map(\.id), ["bot-active"])
+        XCTAssertNil(bots.first?.avatarPreset)
 
         let routine = try await repo.toggleBotRoutine(botId: "bot-active", routineId: "rt-meta", paused: true)
         XCTAssertEqual(routine.title, "매일 QA 점검")

@@ -86,10 +86,10 @@ public struct BotCharactersReferenceView: View {
                     BotCharacterView(seed: "reference-\(state.rawValue)", state: state, size: 16, groundColor: palette.bg)
                 }
             }
-            SectionHeading(text: "실루엣 \(BotSilhouette.allCases.count)")
-            HStack(spacing: AgentFlowSpace.u2) {
-                ForEach(Array(BotSilhouette.allCases.enumerated()), id: \.offset) { index, shape in
-                    BotCharacterView(identity: BotVisualIdentity(silhouette: shape, hueIndex: index + 1), state: .idle, size: 34, groundColor: palette.bg)
+            SectionHeading(text: "기본 아바타 \(BotProfilePreset.allCases.count)종")
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: AgentFlowComponentSize.controlLg))], spacing: AgentFlowSpace.u2) {
+                ForEach(BotProfilePreset.allCases, id: \.self) { preset in
+                    BotCharacterView(seed: "preset:\(preset.rawValue)", preset: preset, state: .idle, size: AgentFlowComponentSize.avatarMd, groundColor: palette.bg)
                 }
             }
         }

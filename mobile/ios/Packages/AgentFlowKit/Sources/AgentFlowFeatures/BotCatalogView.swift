@@ -73,6 +73,7 @@ public struct BotCatalogView: View {
                                 RemoteAvatarView(
                                     url: bot.avatarURL,
                                     seed: bot.slug,
+                                    preset: bot.avatarPreset,
                                     state: bot.state,
                                     size: 32,
                                     groundColor: palette.s1

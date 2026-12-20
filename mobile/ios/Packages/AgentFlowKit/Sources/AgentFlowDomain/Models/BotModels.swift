@@ -307,6 +307,37 @@ public struct BotChatPollPolicy: Sendable, Equatable {
     }
 }
 
+public enum BotProfilePreset: Int, CaseIterable, Codable, Sendable {
+    case circle, hexagon, drop, triangle, cloud, shield, egg, star
+    case cat, flower, heart, gem, rabbit, ghost, leaf, bear
+
+    public init?(seed: String?) {
+        guard let seed, seed.hasPrefix("preset:"), let index = Int(seed.dropFirst(7)), seed == "preset:\(index)" else { return nil }
+        self.init(rawValue: index)
+    }
+
+    public var localizedLabelKo: String {
+        switch self {
+        case .circle: "원"
+        case .hexagon: "육각형"
+        case .drop: "물방울"
+        case .triangle: "삼각형"
+        case .cloud: "구름"
+        case .shield: "방패"
+        case .egg: "달걀"
+        case .star: "별"
+        case .cat: "고양이"
+        case .flower: "꽃"
+        case .heart: "하트"
+        case .gem: "보석"
+        case .rabbit: "토끼"
+        case .ghost: "유령"
+        case .leaf: "잎사귀"
+        case .bear: "곰"
+        }
+    }
+}
+
 public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let slug: String
@@ -320,6 +351,7 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let pendingApprovals: Int
     public let activeRunId: String?
     public let avatarURL: URL?
+    public let avatarPreset: BotProfilePreset?
     public let executionMode: BotExecutionMode
     public let writeMode: String?
 
@@ -336,6 +368,7 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
         pendingApprovals: Int,
         activeRunId: String? = nil,
         avatarURL: URL? = nil,
+        avatarPreset: BotProfilePreset? = nil,
         executionMode: BotExecutionMode = .singlePass,
         writeMode: String? = nil
     ) {
@@ -351,6 +384,7 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.pendingApprovals = pendingApprovals
         self.activeRunId = activeRunId
         self.avatarURL = avatarURL
+        self.avatarPreset = avatarPreset
         self.executionMode = executionMode
         self.writeMode = writeMode
     }

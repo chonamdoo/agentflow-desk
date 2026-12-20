@@ -46,6 +46,7 @@ public struct PairExchangeResponseDTO: Decodable, Sendable {
 
 public struct BotsListResponseDTO: Decodable, Sendable {
     public struct BotItemDTO: Decodable, Sendable {
+        public let avatarSeed: String?
         public let botId: String
         public let slug: String
         public let displayName: String
@@ -707,6 +708,7 @@ enum DtoMapper {
             policyEpoch: dto.policyEpoch ?? 1,
             pendingApprovals: dto.pendingApprovals ?? 0,
             activeRunId: dto.activeRunId,
+            avatarPreset: BotProfilePreset(seed: dto.avatarSeed),
             executionMode: BotExecutionMode(rawOptional: dto.executionMode ?? fallbackExecutionMode),
             writeMode: resolvedWriteMode
         )
