@@ -399,7 +399,7 @@ struct RuntimeState {
     active_executables: HashSet<PathBuf>,
     running_turns: [usize; SupportedProvider::ALL.len()],
     in_progress_auth_flows: [usize; SupportedProvider::ALL.len()],
-    auth_flow_leases: [Option<u64>; SupportedProvider::ALL.len()],
+    auth_flow_leases: [BTreeMap<String, u64>; SupportedProvider::ALL.len()],
 }
 
 pub struct ProviderAuthFlowGuard {
@@ -493,6 +493,7 @@ pub struct AutoUpdateTickRequest<'a> {
     pub db: &'a Arc<DeskDb>,
     pub data_dir: &'a Path,
     pub host_mode: HostMode,
+    pub host_mode_handle: Option<crate::routes_wave0::HostModeHandle>,
     pub setup_cache: &'a Arc<SetupStatusCache>,
     pub publish_credential: Option<Arc<PublishCredentialHandle>>,
 }
@@ -654,10 +655,12 @@ impl ProviderUpdateManager {
         self.auto_ctx.capability_state() == crate::capability::State::Available
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_auto_update_clock(&self, clock: Arc<dyn AutoUpdateClock>) {
         self.auto_ctx.set_clock(clock);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_auto_update_candidate_source(&self, source: Arc<dyn AutoUpdateCandidateSource>) {
         self.auto_ctx.set_candidate_source(source);
     }
@@ -672,6 +675,7 @@ impl ProviderUpdateManager {
             .set_opt_in_auto_update_override(provider, supported);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn set_post_update_probe_hook(&self, hook: Arc<dyn PostUpdateProbeHook>) {
         self.auto_ctx.set_probe_hook(hook);
     }
@@ -697,24 +701,32 @@ impl ProviderUpdateManager {
         }
     }
 
-    pub fn mark_auth_flow_window(&self, provider: SupportedProvider, ttl_secs: u64) {
+    pub fn mark_auth_flow_window(
+        &self,
+        provider: SupportedProvider,
+        scope_key: &str,
+        ttl_secs: u64,
+    ) {
         let now_mono = self.auto_ctx.clock().now_monotonic_secs();
         let deadline = now_mono.saturating_add(ttl_secs);
         let mut guard = self
             .runtime
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let idx = provider.ordinal();
-        guard.auth_flow_leases[idx] =
-            Some(guard.auth_flow_leases[idx].map_or(deadline, |existing| existing.max(deadline)));
+        let leases = &mut guard.auth_flow_leases[provider.ordinal()];
+        leases.retain(|_, exp| *exp > now_mono);
+        leases
+            .entry(scope_key.to_string())
+            .and_modify(|existing| *existing = (*existing).max(deadline))
+            .or_insert(deadline);
     }
 
-    pub fn clear_auth_flow_window(&self, provider: SupportedProvider) {
+    pub fn clear_auth_flow_window(&self, provider: SupportedProvider, scope_key: &str) {
         let mut guard = self
             .runtime
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.auth_flow_leases[provider.ordinal()] = None;
+        guard.auth_flow_leases[provider.ordinal()].remove(scope_key);
     }
 
     pub fn active_auth_flow_count(&self, provider: SupportedProvider) -> usize {
@@ -724,15 +736,8 @@ impl ProviderUpdateManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let idx = provider.ordinal();
-        let mut count = guard.in_progress_auth_flows[idx];
-        if let Some(deadline) = guard.auth_flow_leases[idx] {
-            if deadline > now_mono {
-                count = count.saturating_add(1);
-            } else {
-                guard.auth_flow_leases[idx] = None;
-            }
-        }
-        count
+        guard.auth_flow_leases[idx].retain(|_, exp| *exp > now_mono);
+        guard.in_progress_auth_flows[idx].saturating_add(guard.auth_flow_leases[idx].len())
     }
 
     fn ensure_epoch_seeded(&self, data_dir: &Path, provider: SupportedProvider) -> u64 {
@@ -871,6 +876,7 @@ impl ProviderUpdateManager {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn read_persisted_entry_for_test(
         &self,
         data_dir: &Path,
@@ -1630,6 +1636,29 @@ impl ProviderUpdateManager {
             };
         };
 
+        let (current_version, candidate) =
+            if let Some(custom) = self.auto_ctx.candidate_source_override() {
+                let ver = probe_update_version(&initial_target.raw_path, &probe_env).await;
+                let mut cand = custom.fetch_candidate(req.provider, req.data_dir, ver.as_deref());
+                cand.install_method_supported =
+                    cand.install_method_supported && initial_target.install_method_supported;
+                (ver, cand)
+            } else {
+                let descriptor = CliUpdateDescriptor {
+                    id: desc.id.to_string(),
+                    binary_name: desc.binary_name.to_string(),
+                    spec: desc.cli_update,
+                };
+                let snap = self
+                    .lookup_latest_version_for_descriptor(&descriptor, &probe_env, false)
+                    .await;
+                let cand = candidate_from_lookup_snapshot(
+                    self.auto_ctx.opt_in_auto_update_supported(req.provider),
+                    &snap,
+                );
+                (snap.current_version, cand)
+            };
+
         let canonical_initial = initial_target.resolved_path.clone();
         let _exec_lock = self
             .auto_ctx
@@ -1654,29 +1683,6 @@ impl ProviderUpdateManager {
                 reason: "binary_path_changed".to_string(),
             };
         }
-
-        let (current_version, candidate) =
-            if let Some(custom) = self.auto_ctx.candidate_source_override() {
-                let ver = probe_update_version(&target.raw_path, &probe_env).await;
-                let mut cand = custom.fetch_candidate(req.provider, req.data_dir, ver.as_deref());
-                cand.install_method_supported =
-                    cand.install_method_supported && target.install_method_supported;
-                (ver, cand)
-            } else {
-                let descriptor = CliUpdateDescriptor {
-                    id: desc.id.to_string(),
-                    binary_name: desc.binary_name.to_string(),
-                    spec: desc.cli_update,
-                };
-                let snap = self
-                    .lookup_latest_version_for_descriptor(&descriptor, &probe_env, false)
-                    .await;
-                let cand = candidate_from_lookup_snapshot(
-                    self.auto_ctx.opt_in_auto_update_supported(req.provider),
-                    &snap,
-                );
-                (snap.current_version, cand)
-            };
         let estop_active = run_db(req.db, |db| {
             Ok(crate::policy_shadow::read_estop_fail_closed(db))
         })
@@ -1958,6 +1964,7 @@ impl ProviderUpdateManager {
         let timeout = self.effective_timeout();
         let tv_for_task = target_version.clone();
 
+        let host_mode_handle = req.host_mode_handle.clone();
         tokio::spawn(async move {
             manager
                 .execute_update_task(UpdateTaskParams {
@@ -1969,6 +1976,7 @@ impl ProviderUpdateManager {
                     data_dir,
                     setup_cache,
                     publish_credential,
+                    host_mode_handle,
                     started_at,
                     trigger: ProviderCliUpdateTrigger::Auto,
                     target_version: Some(tv_for_task),
@@ -2023,6 +2031,7 @@ impl ProviderUpdateManager {
                                     db: &db,
                                     data_dir: &data_dir,
                                     host_mode: mode,
+                                    host_mode_handle: Some(host_mode.clone()),
                                     setup_cache: &setup_cache,
                                     publish_credential: publish_credential.clone(),
                                 })
@@ -2140,6 +2149,7 @@ impl ProviderUpdateManager {
                     data_dir,
                     setup_cache,
                     publish_credential,
+                    host_mode_handle: None,
                     started_at,
                     trigger: ProviderCliUpdateTrigger::Manual,
                     target_version,
@@ -2197,7 +2207,32 @@ impl ProviderUpdateManager {
                     &read_settings_json(&params.data_dir),
                     params.provider.id(),
                 );
-            if pre_spawn_stop.is_some() || !still_consented {
+            let host_mode_ok = params
+                .host_mode_handle
+                .as_ref()
+                .is_none_or(|h| h.current_mode() == HostMode::Normal);
+            let af_idle = !query_af_active_runs(&params.data_dir, &params.probe_env).is_blocking();
+            let auth_flows = self.active_auth_flow_count(params.provider);
+            let now_for_busy = self
+                .auto_ctx
+                .clock()
+                .now_wall_secs()
+                .unwrap_or_else(|| chrono::Utc::now().timestamp());
+            let provider_for_busy = params.provider;
+            let busy_now = if auth_flows > 0 {
+                true
+            } else {
+                run_db(&params.db, move |db_conn| {
+                    Ok(
+                        inspect_provider_busy_state(db_conn, provider_for_busy, 0, now_for_busy)
+                            .is_some(),
+                    )
+                })
+                .await
+                .unwrap_or(true)
+            };
+            if pre_spawn_stop.is_some() || !still_consented || !host_mode_ok || !af_idle || busy_now
+            {
                 params.slot_guard.release();
                 return;
             }
@@ -2836,6 +2871,7 @@ struct UpdateTaskParams {
     data_dir: PathBuf,
     setup_cache: Arc<SetupStatusCache>,
     publish_credential: Option<Arc<PublishCredentialHandle>>,
+    host_mode_handle: Option<crate::routes_wave0::HostModeHandle>,
     started_at: String,
     trigger: ProviderCliUpdateTrigger,
     target_version: Option<String>,
@@ -3808,6 +3844,7 @@ mod tests {
                 data_dir: root.clone(),
                 setup_cache,
                 publish_credential: None,
+                host_mode_handle: None,
                 started_at: "2026-12-12T00:00:00Z".to_string(),
                 trigger: ProviderCliUpdateTrigger::Manual,
                 target_version: None,

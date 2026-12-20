@@ -1555,6 +1555,7 @@ impl RunningServer {
                 db,
                 data_dir,
                 host_mode: self.state.host_state.current_mode(),
+                host_mode_handle: Some(self.state.host_state.mode_handle()),
                 setup_cache: &self.state.batch2_state.setup_status_cache,
                 publish_credential: self.state.publish_credential.clone(),
             })

@@ -111,6 +111,7 @@ impl PostUpdateProbeHook for ControlledProbeHook {
         _provider: SupportedProvider,
         account_id: &str,
         _account_row: &Value,
+        _data_dir: &Path,
         _bin: &Path,
         _probe_env: &SetupProbeEnv,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + '_>>
@@ -139,6 +140,7 @@ impl PostUpdateProbeHook for ControlledProbeHook {
         phase: VerificationPhase,
         _provider: SupportedProvider,
         _data_dir: &Path,
+        _bin: &Path,
         _probe_env: &SetupProbeEnv,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<BTreeSet<String>>> + Send + '_>>
     {
@@ -1631,8 +1633,7 @@ async fn forward_clock_jump_restart_epoch_seeding_and_live_mcp_executable_check(
     );
     assert_eq!(claude.update_count(), 0);
 
-    fx.clock.set_wall_secs(Some(pub_secs + 120));
-    fx.clock.advance_secs(AUTO_UPDATE_SOAK_WINDOW_SECS);
+    fx.clock.advance_secs(60);
     let ok_tick = fx
         .server()
         .trigger_provider_auto_update_tick(SupportedProvider::Claude)
@@ -1699,6 +1700,7 @@ impl PostUpdateProbeHook for RevokeDuringPreUpdateHook {
         _provider: SupportedProvider,
         _account_id: &str,
         _account_row: &Value,
+        _data_dir: &Path,
         _bin: &Path,
         _probe_env: &SetupProbeEnv,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + '_>>
@@ -1711,6 +1713,7 @@ impl PostUpdateProbeHook for RevokeDuringPreUpdateHook {
         phase: VerificationPhase,
         _provider: SupportedProvider,
         _data_dir: &Path,
+        _bin: &Path,
         _probe_env: &SetupProbeEnv,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<BTreeSet<String>>> + Send + '_>>
     {
@@ -1910,4 +1913,185 @@ async fn real_official_lookup_pipeline_drives_24h_soak_auto_update_and_mobile_su
     );
 
     mock_task.abort();
+}
+
+#[tokio::test]
+async fn auto_unchanged_pauses_without_loop_isolated_claude_dir_verified_and_per_account_auth_leases()
+ {
+    let fx = AutoUpdateFx::start(true).await;
+    let claude = fx.install_fake_cli("claude", "1.9.0", "1.9.0");
+    let pub_secs = BASE_EPOCH - AUTO_UPDATE_SOAK_WINDOW_SECS - 60;
+    fx.candidates.set(
+        SupportedProvider::Claude,
+        stable_candidate("1.10.0", pub_secs),
+    );
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "cliAutoUpdate": { "claude": { "enabled": true } } } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let first_tick = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(matches!(first_tick, AutoUpdateTickOutcome::Started { .. }));
+    let after_unchanged = fx.wait_idle("claude").await;
+    assert_eq!(after_unchanged["lastUpdate"]["outcome"], "unchanged");
+    assert_eq!(
+        after_unchanged["autoUpdate"]["autoPausedReason"],
+        "update_unchanged"
+    );
+    assert_eq!(claude.update_count(), 1);
+
+    let second_tick = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(
+            second_tick,
+            AutoUpdateTickOutcome::Skipped { ref reason }
+                if reason == "skip_auto_paused_or_retry_exhausted"
+        ),
+        "{second_tick:?}"
+    );
+    assert_eq!(claude.update_count(), 1);
+
+    let db = DeskDb::open(&fx.data_dir.join("agentflow.db"), None).expect("open db");
+    let acc_a = db
+        .create_provider_account(&json!({
+            "providerKind": "claude",
+            "label": "Iso A",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/iso-a"
+        }))
+        .expect("create iso a");
+    let acc_b = db
+        .create_provider_account(&json!({
+            "providerKind": "claude",
+            "label": "Iso B",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/iso-b"
+        }))
+        .expect("create iso b");
+    let acc_a_id = acc_a["id"].as_str().expect("id a").to_string();
+    let acc_b_id = acc_b["id"].as_str().expect("id b").to_string();
+    let dir_a = fx.data_dir.join("profiles").join("iso-a");
+    let dir_b = fx.data_dir.join("profiles").join("iso-b");
+    fs::create_dir_all(&dir_a).expect("mkdir a");
+    fs::create_dir_all(&dir_b).expect("mkdir b");
+    let marker_a = dir_a.join("authed.flag");
+    let marker_b = dir_b.join("authed.flag");
+    fs::write(&marker_a, "acct-a").expect("flag a");
+    fs::write(&marker_b, "acct-b").expect("flag b");
+
+    let claude_bin = fx.bin_dir.join("claude");
+    let iso_script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "${{1:-}}" = "--version" ]; then
+  /bin/cat "{ver}"
+  exit 0
+fi
+if [ "${{1:-}}" = "auth" ] && [ "${{2:-}}" = "status" ]; then
+  if [ -n "${{CLAUDE_CONFIG_DIR:-}}" ] && [ -f "${{CLAUDE_CONFIG_DIR}}/authed.flag" ]; then
+    id="$(/bin/cat "${{CLAUDE_CONFIG_DIR}}/authed.flag")"
+    printf '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","configDirectory":"%s","accountUuid":"%s","email":"%s@example.com"}}\n' "$CLAUDE_CONFIG_DIR" "$id" "$id"
+  else
+    printf '{{"loggedIn":false,"authMethod":"none","configDirectory":"%s"}}\n' "${{CLAUDE_CONFIG_DIR:-}}"
+  fi
+  exit 0
+fi
+if [ "${{1:-}}" = "update" ]; then
+  /bin/cp "{next}" "{ver}"
+  /bin/rm -f "{marker_b}"
+  exit 0
+fi
+exit 0
+"#,
+        ver = claude.ver_file.display(),
+        next = claude.next_ver_file.display(),
+        marker_b = marker_b.display(),
+    );
+    fs::write(&claude_bin, iso_script).expect("write iso claude");
+    fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o755)).expect("chmod iso");
+    fs::write(&claude.next_ver_file, "1.10.0\n").expect("next 1.10");
+
+    let (la_st, _) = fx
+        .req(
+            Method::POST,
+            &format!("/api/provider-accounts/{acc_a_id}/login-command"),
+            None,
+        )
+        .await;
+    assert_eq!(la_st, StatusCode::OK);
+    let (lb_st, _) = fx
+        .req(
+            Method::POST,
+            &format!("/api/provider-accounts/{acc_b_id}/login-command"),
+            None,
+        )
+        .await;
+    assert_eq!(lb_st, StatusCode::OK);
+
+    let (pa_st, _) = fx
+        .req(
+            Method::POST,
+            &format!("/api/provider-accounts/{acc_a_id}/probe?refresh=1"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(pa_st, StatusCode::OK);
+
+    let (still_blocked_st, still_blocked_body) = fx
+        .req(Method::POST, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(
+        still_blocked_st,
+        StatusCode::CONFLICT,
+        "{still_blocked_body}"
+    );
+    assert_eq!(
+        still_blocked_body["error"]["deferReason"],
+        "auth_in_progress"
+    );
+
+    let (pb_st, _) = fx
+        .req(
+            Method::POST,
+            &format!("/api/provider-accounts/{acc_b_id}/probe?refresh=1"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(pb_st, StatusCode::OK);
+
+    let (man_st, _) = fx
+        .req(Method::POST, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(man_st, StatusCode::ACCEPTED);
+    let after_iso = fx.wait_idle("claude").await;
+    assert_eq!(after_iso["currentVersion"], "1.10.0");
+    assert_eq!(after_iso["postUpdateCheck"]["status"], "degraded");
+    let issues = after_iso["postUpdateCheck"]["issues"]
+        .as_array()
+        .expect("issues");
+    assert!(
+        issues
+            .iter()
+            .any(|v| v == &format!("account_unauthenticated:{acc_b_id}")),
+        "{issues:?}"
+    );
+    assert!(
+        !issues
+            .iter()
+            .any(|v| v == &format!("account_unauthenticated:{acc_a_id}")),
+        "{issues:?}"
+    );
 }

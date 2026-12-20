@@ -28,9 +28,12 @@ use crate::agent_instructions::discover_agent_skills_with_overrides;
 use crate::model_discovery::ChildDiscoveryEnv;
 use crate::provider_update::{AfActiveRunsState, provider_update_in_progress_response};
 use crate::providers::claude_auth::parse_claude_auth_status;
+use crate::providers::drivers::resolve_account_env_for_spec;
 use crate::providers::{DiscoveryContext, SupportedProvider};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::setup_status::{SetupProbeEnv, find_executable, parse_codex_login, run_cli_command};
+use crate::setup_status::{
+    SetupProbeEnv, find_executable, parse_codex_login, run_account_cli_command, run_cli_command,
+};
 
 pub const AUTO_UPDATE_SOAK_WINDOW_SECS: i64 = 86_400;
 pub const AUTO_UPDATE_RETRY_BACKOFF_SECS: i64 = 86_400;
@@ -676,7 +679,9 @@ pub fn apply_consent_revoked(state: &mut AutoUpdatePersistedState) {
 pub fn apply_consent_re_enabled(state: &mut AutoUpdatePersistedState) {
     state.auto_paused_reason = None;
     state.retry_count = 0;
-    state.last_failure_class = None;
+    if state.last_failure_class == Some(ProviderCliUpdateFailureClass::Transient) {
+        state.last_failure_class = None;
+    }
     state.last_transient_failure_at = None;
     state.next_retry_at = None;
 }
@@ -714,35 +719,46 @@ pub fn apply_update_finished(
     state: &mut AutoUpdatePersistedState,
     input: &FinishAutoUpdateTransition<'_>,
 ) {
-    if let Some(target) = input.target_version {
-        state.target_version = Some(target.to_string());
-    }
-    state.last_failure_class = input.failure_class;
-    match input.failure_class {
-        Some(ProviderCliUpdateFailureClass::Transient) => {
-            if state.retry_count < AUTO_UPDATE_MAX_RETRIES {
-                state.last_transient_failure_at = format_epoch_rfc3339(input.now_secs);
-                state.next_retry_at = format_epoch_rfc3339(
-                    input
-                        .now_secs
-                        .saturating_add(AUTO_UPDATE_RETRY_BACKOFF_SECS),
-                );
-            } else {
+    if input.trigger == ProviderCliUpdateTrigger::Auto {
+        if let Some(target) = input.target_version {
+            state.target_version = Some(target.to_string());
+        }
+        state.last_failure_class = input.failure_class;
+        match input.failure_class {
+            Some(ProviderCliUpdateFailureClass::Transient) => {
+                if state.retry_count < AUTO_UPDATE_MAX_RETRIES {
+                    state.last_transient_failure_at = format_epoch_rfc3339(input.now_secs);
+                    state.next_retry_at = format_epoch_rfc3339(
+                        input
+                            .now_secs
+                            .saturating_add(AUTO_UPDATE_RETRY_BACKOFF_SECS),
+                    );
+                } else {
+                    state.next_retry_at = None;
+                }
+            }
+            Some(ProviderCliUpdateFailureClass::Permanent) => {
+                state.next_retry_at = None;
+                state.auto_paused_reason =
+                    Some(outcome_detail_pause_code(input.outcome_detail).to_string());
+            }
+            Some(
+                ProviderCliUpdateFailureClass::Uncertain | ProviderCliUpdateFailureClass::Unknown,
+            ) => {
                 state.next_retry_at = None;
             }
+            None => {
+                state.next_retry_at = None;
+                state.last_transient_failure_at = None;
+                if input.outcome == ProviderCliUpdateOutcome::Unchanged {
+                    state.auto_paused_reason = Some("update_unchanged".to_string());
+                }
+            }
         }
-        Some(ProviderCliUpdateFailureClass::Permanent) => {
-            state.next_retry_at = None;
-            state.auto_paused_reason =
-                Some(outcome_detail_pause_code(input.outcome_detail).to_string());
-        }
-        Some(ProviderCliUpdateFailureClass::Uncertain | ProviderCliUpdateFailureClass::Unknown) => {
-            state.next_retry_at = None;
-        }
-        None => {
-            state.next_retry_at = None;
-            state.last_transient_failure_at = None;
-        }
+    } else if input.failure_class == Some(ProviderCliUpdateFailureClass::Permanent) {
+        state.next_retry_at = None;
+        state.auto_paused_reason =
+            Some(outcome_detail_pause_code(input.outcome_detail).to_string());
     }
 
     if let Some(check) = input.post_check {
@@ -1007,6 +1023,7 @@ pub trait PostUpdateProbeHook: Send + Sync {
         provider: SupportedProvider,
         account_id: &str,
         account_row: &Value,
+        data_dir: &Path,
         bin: &Path,
         probe_env: &SetupProbeEnv,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + '_>>;
@@ -1016,6 +1033,7 @@ pub trait PostUpdateProbeHook: Send + Sync {
         phase: VerificationPhase,
         provider: SupportedProvider,
         data_dir: &Path,
+        bin: &Path,
         probe_env: &SetupProbeEnv,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<BTreeSet<String>>> + Send + '_>>;
 
@@ -1046,33 +1064,57 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
         &self,
         _phase: VerificationPhase,
         provider: SupportedProvider,
-        _account_id: &str,
+        account_id: &str,
         account_row: &Value,
+        data_dir: &Path,
         bin: &Path,
         probe_env: &SetupProbeEnv,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + '_>>
     {
         let bin = bin.to_path_buf();
-        let mut effective_env = probe_env.clone();
+        let probe_env_owned = probe_env.clone();
         let profile_isolation = account_row
             .get("profileIsolation")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let profile_dir_opt = account_row
+        let isolated = profile_isolation == "isolated_dir";
+        let raw_profile_dir = account_row
             .get("profileDir")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        if let Some(ref profile_dir) = profile_dir_opt {
-            effective_env.home = profile_dir.clone();
-        }
+            .map(str::to_string);
+        let resolved_profile_dir = if isolated {
+            Some(match raw_profile_dir.as_deref() {
+                Some(raw) => {
+                    let p = PathBuf::from(raw);
+                    if p.is_absolute() { p } else { data_dir.join(p) }
+                }
+                None => data_dir.join("profiles").join(account_id),
+            })
+        } else {
+            None
+        };
+        let spec = provider.descriptor().account_env;
+        let profile_dir_str = resolved_profile_dir
+            .as_ref()
+            .map(|p| p.display().to_string());
+        let extra_env = resolve_account_env_for_spec(spec, data_dir, profile_dir_str.as_deref());
+        let env_remove = spec.subscription_removals(isolated);
+        let profile_env_key = spec.profile_dir.env_var_name();
         Box::pin(async move {
             match provider {
                 SupportedProvider::Claude => {
-                    let run =
-                        run_cli_command(&bin, &["auth", "status", "--json"], &effective_env).await;
+                    let run = run_account_cli_command(
+                        &bin,
+                        &["auth", "status", "--json"],
+                        &probe_env_owned,
+                        &extra_env,
+                        &env_remove,
+                        profile_env_key,
+                    )
+                    .await;
                     if run.timed_out {
                         return AccountAuthCheckState::CheckFailed {
                             reason_code: "claude_auth_status_timeout".to_string(),
@@ -1083,8 +1125,18 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                         .or_else(|| parse_claude_auth_status(&combined))
                     {
                         if parsed.logged_in {
-                            AccountAuthCheckState::Authenticated {
-                                identity: parsed.account_id.or(parsed.email),
+                            let non_sub = parsed.auth_method.as_deref().is_some_and(|m| {
+                                matches!(
+                                    m.to_ascii_lowercase().as_str(),
+                                    "api_key" | "console" | "bedrock" | "vertex" | "foundry"
+                                )
+                            });
+                            if non_sub {
+                                AccountAuthCheckState::Unauthenticated
+                            } else {
+                                AccountAuthCheckState::Authenticated {
+                                    identity: parsed.account_id.or(parsed.email),
+                                }
                             }
                         } else {
                             AccountAuthCheckState::Unauthenticated
@@ -1100,7 +1152,15 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                     }
                 }
                 SupportedProvider::Codex => {
-                    let run = run_cli_command(&bin, &["login", "status"], &effective_env).await;
+                    let run = run_account_cli_command(
+                        &bin,
+                        &["login", "status"],
+                        &probe_env_owned,
+                        &extra_env,
+                        &env_remove,
+                        profile_env_key,
+                    )
+                    .await;
                     if run.timed_out {
                         return AccountAuthCheckState::CheckFailed {
                             reason_code: "codex_login_status_timeout".to_string(),
@@ -1123,25 +1183,22 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                     }
                 }
                 SupportedProvider::Agy => {
-                    let run = run_cli_command(&bin, &["--version"], &effective_env).await;
+                    let run = run_cli_command(&bin, &["--version"], &probe_env_owned).await;
                     if run.timed_out || run.code != Some(0) {
                         AccountAuthCheckState::CheckFailed {
                             reason_code: "agy_version_probe_failed".to_string(),
                         }
                     } else {
-                        let initialized = if profile_isolation == "isolated_dir" {
-                            profile_dir_opt.as_deref().is_some_and(|p| {
+                        let initialized = if isolated {
+                            resolved_profile_dir.as_deref().is_some_and(|p| {
                                 crate::agy_account::is_agy_dir_initialized(
                                     p,
                                     crate::agy_account::AgyDir::IsolatedCli,
                                 )
-                            }) || crate::agy_account::is_agy_dir_initialized(
-                                &effective_env.home,
-                                crate::agy_account::AgyDir::Host,
-                            )
+                            })
                         } else {
                             crate::agy_account::is_agy_dir_initialized(
-                                &effective_env.home,
+                                &probe_env_owned.home,
                                 crate::agy_account::AgyDir::Host,
                             )
                         };
@@ -1161,17 +1218,16 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
         _phase: VerificationPhase,
         provider: SupportedProvider,
         data_dir: &Path,
+        bin: &Path,
         probe_env: &SetupProbeEnv,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<BTreeSet<String>>> + Send + '_>>
     {
         let cache_path = data_dir.join("provider-models-cache.json");
         let provider_id = provider.id().to_string();
+        let bin_path = bin.to_path_buf();
         let live_env = probe_env.clone();
         Box::pin(async move {
-            if live_env.use_enriched_home_dirs
-                && let Some(bin_path) =
-                    find_executable(provider.descriptor().binary_name, &live_env)
-            {
+            if live_env.use_enriched_home_dirs {
                 let child_env = ChildDiscoveryEnv {
                     path: live_env.effective_search_path(),
                     home: live_env.home.clone(),
@@ -1185,20 +1241,21 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                     child_env: &child_env,
                     extra_env: None,
                 };
-                if let Ok(models) = provider.discover_models(&ctx).await {
-                    let mut ids = BTreeSet::new();
-                    for item in models {
-                        if let Some(id) = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            ids.insert(id.to_string());
-                        }
+                let Ok(models) = provider.discover_models(&ctx).await else {
+                    return None;
+                };
+                let mut ids = BTreeSet::new();
+                for item in models {
+                    if let Some(id) = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        ids.insert(id.to_string());
                     }
-                    return Some(ids);
                 }
+                return Some(ids);
             }
             let raw = std::fs::read_to_string(&cache_path).ok()?;
             let parsed: Value = serde_json::from_str(&raw).ok()?;
@@ -1290,7 +1347,7 @@ pub async fn capture_verification_snapshot(
         provider_account_ids.insert(account_id.to_string());
         let enabled = row.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         let auth_state = hook
-            .probe_account_auth(phase, provider, account_id, row, bin, probe_env)
+            .probe_account_auth(phase, provider, account_id, row, data_dir, bin, probe_env)
             .await;
         accounts.insert(
             account_id.to_string(),
@@ -1347,7 +1404,7 @@ pub async fn capture_verification_snapshot(
     let resumable_sessions = collect_provider_sessions_readonly(db, provider);
     let draft_ids = collect_draft_ids_readonly(db);
     let models = hook
-        .probe_models(phase, provider, data_dir, probe_env)
+        .probe_models(phase, provider, data_dir, bin, probe_env)
         .await
         .unwrap_or_default();
     let mcp_servers = collect_mcp_servers_readonly(db, provider, phase, probe_env, hook);
@@ -1850,6 +1907,7 @@ impl ProviderAutoUpdateContext {
                         > MAX_UNEXPLAINED_FORWARD_WALL_JUMP_SECS
                     {
                         healthy = false;
+                        *anchor_guard = Some((secs, now_mono));
                     } else {
                         *anchor_guard = Some((secs, now_mono));
                     }
@@ -2328,5 +2386,97 @@ mod tests {
             st.auto_paused_reason.as_deref(),
             Some("mcp_missing_or_disconnected:mcp-1")
         );
+    }
+
+    #[test]
+    fn manual_failure_does_not_poison_auto_state_and_consent_preserves_permanent_class() {
+        let mut st = AutoUpdatePersistedState {
+            target_version: Some("1.10.0".to_string()),
+            retry_count: 0,
+            last_failure_class: None,
+            ..Default::default()
+        };
+        apply_update_finished(
+            &mut st,
+            &FinishAutoUpdateTransition {
+                trigger: ProviderCliUpdateTrigger::Manual,
+                target_version: None,
+                outcome: ProviderCliUpdateOutcome::Failed,
+                outcome_detail: ProviderCliUpdateOutcomeDetail::EstopActive,
+                failure_class: Some(ProviderCliUpdateFailureClass::Uncertain),
+                post_check: None,
+                now_secs: 1_766_200_000,
+            },
+        );
+        assert_eq!(st.target_version.as_deref(), Some("1.10.0"));
+        assert_eq!(st.last_failure_class, None);
+
+        apply_update_finished(
+            &mut st,
+            &FinishAutoUpdateTransition {
+                trigger: ProviderCliUpdateTrigger::Auto,
+                target_version: Some("1.10.0"),
+                outcome: ProviderCliUpdateOutcome::Unchanged,
+                outcome_detail: ProviderCliUpdateOutcomeDetail::Unchanged,
+                failure_class: None,
+                post_check: None,
+                now_secs: 1_766_200_100,
+            },
+        );
+        assert_eq!(st.auto_paused_reason.as_deref(), Some("update_unchanged"));
+
+        st.last_failure_class = Some(ProviderCliUpdateFailureClass::Permanent);
+        st.retry_count = 1;
+        st.next_retry_at = Some("2026-12-21T00:00:00Z".to_string());
+        apply_consent_re_enabled(&mut st);
+        assert_eq!(st.auto_paused_reason, None);
+        assert_eq!(st.retry_count, 0);
+        assert_eq!(st.next_retry_at, None);
+        assert_eq!(
+            st.last_failure_class,
+            Some(ProviderCliUpdateFailureClass::Permanent)
+        );
+    }
+
+    #[tokio::test]
+    async fn enriched_live_model_probe_fails_closed_without_stale_cache_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "af-live-model-probe-failclosed-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let bin_dir = root.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("mkdir");
+        let broken_bin = bin_dir.join("agy");
+        std::fs::write(&broken_bin, "#!/bin/sh\nexit 1\n").expect("write broken bin");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&broken_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        std::fs::write(
+            root.join("provider-models-cache.json"),
+            r#"{"providers":{"agy":{"models":[{"id":"stale-cached-model"}]}}}"#,
+        )
+        .expect("write stale cache");
+
+        let mut env = SetupProbeEnv::for_isolated_path(
+            bin_dir,
+            root.clone(),
+            std::time::Duration::from_secs(5),
+        );
+        env.use_enriched_home_dirs = true;
+        let hook = DefaultPostUpdateProbeHook;
+        let res = hook
+            .probe_models(
+                VerificationPhase::PostUpdate,
+                SupportedProvider::Agy,
+                &root,
+                &broken_bin,
+                &env,
+            )
+            .await;
+        assert_eq!(res, None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
