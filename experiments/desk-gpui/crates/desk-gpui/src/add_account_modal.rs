@@ -4,7 +4,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use desk_protocol::{
-    CreateProviderAccountRequest, HostDeploymentKind, ProviderAccountAuthMode, ProviderRegistry,
+    CreateProviderAccountRequest, HostDeploymentKind, ProviderAccountAuthMode,
+    ProviderAccountWithStatus, ProviderRegistry,
 };
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
@@ -14,7 +15,9 @@ use gpui::{
 };
 
 use crate::composer::{ComposerBuffer, CursorBlink};
-use crate::provider_accounts_view::{ACCOUNT_ENDPOINT_PROVIDER_KINDS, display_provider_name};
+use crate::provider_accounts_view::{
+    ACCOUNT_ENDPOINT_PROVIDER_KINDS, display_provider_name, validate_account_alias,
+};
 use crate::theme::{
     ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
     type_scale,
@@ -31,6 +34,12 @@ pub enum AddAccountField {
 }
 
 #[derive(Debug, Clone)]
+pub struct RenameAliasTarget {
+    pub account_id: String,
+    pub provider_kind: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct AddAccountModalState {
     pub registry: ProviderRegistry,
     pub provider_idx: usize,
@@ -42,6 +51,8 @@ pub struct AddAccountModalState {
     pub active_field: AddAccountField,
     pub submitting: bool,
     pub error_message: Option<String>,
+    pub existing_accounts: Vec<ProviderAccountWithStatus>,
+    pub rename_target: Option<RenameAliasTarget>,
 }
 
 impl Default for AddAccountModalState {
@@ -57,6 +68,8 @@ impl Default for AddAccountModalState {
             active_field: AddAccountField::Label,
             submitting: false,
             error_message: None,
+            existing_accounts: Vec::new(),
+            rename_target: None,
         }
     }
 }
@@ -91,8 +104,18 @@ impl AddAccountModalState {
     }
 
     pub fn reset(&mut self, host_kind: HostDeploymentKind) {
+        self.reset_with_accounts(host_kind, Vec::new());
+    }
+
+    pub fn reset_with_accounts(
+        &mut self,
+        host_kind: HostDeploymentKind,
+        existing_accounts: Vec<ProviderAccountWithStatus>,
+    ) {
         self.provider_idx = 0;
         self.host_kind = host_kind;
+        self.existing_accounts = existing_accounts;
+        self.rename_target = None;
         self.sync_auth_mode_for_selected_provider();
         self.label_composer.clear();
         self.api_key_composer.clear();
@@ -100,6 +123,46 @@ impl AddAccountModalState {
         self.active_field = AddAccountField::Label;
         self.submitting = false;
         self.error_message = None;
+    }
+
+    pub fn open_rename_alias(
+        &mut self,
+        account_id: String,
+        provider_kind: String,
+        current_alias: Option<&str>,
+        existing_accounts: Vec<ProviderAccountWithStatus>,
+    ) {
+        self.existing_accounts = existing_accounts;
+        self.rename_target = Some(RenameAliasTarget {
+            account_id,
+            provider_kind,
+        });
+        self.label_composer.clear();
+        if let Some(alias) = current_alias.map(str::trim).filter(|s| !s.is_empty()) {
+            self.label_composer.replace_text_in_range(None, alias);
+        }
+        self.api_key_composer.clear();
+        self.endpoint_composer.clear();
+        self.active_field = AddAccountField::Label;
+        self.submitting = false;
+        self.error_message = None;
+    }
+
+    pub fn is_rename_mode(&self) -> bool {
+        self.rename_target.is_some()
+    }
+
+    fn same_provider_accounts(&self, provider_kind: &str) -> Vec<&ProviderAccountWithStatus> {
+        self.existing_accounts
+            .iter()
+            .filter(|item| {
+                item.account.archived_at.is_none()
+                    && item
+                        .account
+                        .provider_kind
+                        .eq_ignore_ascii_case(provider_kind)
+            })
+            .collect()
     }
 
     fn sync_auth_mode_for_selected_provider(&mut self) {
@@ -179,15 +242,30 @@ impl AddAccountModalState {
         }
     }
 
+    pub fn build_rename_request(&mut self) -> Result<(String, Option<String>), String> {
+        self.label_composer.unmark_text();
+        let target = self
+            .rename_target
+            .as_ref()
+            .ok_or_else(|| "별칭을 바꿀 계정을 찾지 못했습니다.".to_string())?;
+        let same_provider = self.same_provider_accounts(&target.provider_kind);
+        let target_item = same_provider
+            .iter()
+            .copied()
+            .find(|item| item.account.id == target.account_id);
+        let (validated_alias, _) =
+            validate_account_alias(self.label_composer.text(), target_item, &same_provider)?;
+        Ok((target.account_id.clone(), validated_alias))
+    }
+
     pub fn build_request(&mut self) -> Result<CreateProviderAccountRequest, String> {
         self.label_composer.unmark_text();
         self.api_key_composer.unmark_text();
         self.endpoint_composer.unmark_text();
-        let label = self.label_composer.text().trim().to_string();
-        if label.is_empty() {
-            return Err("계정 이름을 입력해 주세요.".to_string());
-        }
-        let kind = self.provider_kind().to_string();
+        let kind = self.provider_kind();
+        let same_provider = self.same_provider_accounts(&kind);
+        let (validated_alias, _) =
+            validate_account_alias(self.label_composer.text(), None, &same_provider)?;
         let auth_mode = if self.is_local_http() {
             ProviderAccountAuthMode::LocalNone
         } else {
@@ -216,7 +294,8 @@ impl AddAccountModalState {
             .then(|| "isolated_dir".to_string());
         Ok(CreateProviderAccountRequest {
             provider_kind: kind,
-            label,
+            label: validated_alias.clone(),
+            display_alias: validated_alias,
             auth_mode,
             profile_isolation,
             api_key,
@@ -232,6 +311,7 @@ impl AddAccountModalState {
 }
 
 pub type SubmitAccountHandler = Arc<dyn Fn(CreateProviderAccountRequest) + Send + Sync>;
+pub type RenameAccountHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 pub type CloseAddAccountHandler = Arc<dyn Fn() + Send + Sync>;
 
 pub struct AddAccountModal {
@@ -247,6 +327,7 @@ pub struct AddAccountModal {
     endpoint_bounds: Option<Bounds<Pixels>>,
     endpoint_caret_x: Option<Pixels>,
     on_submit: SubmitAccountHandler,
+    on_rename: Option<RenameAccountHandler>,
     on_close: CloseAddAccountHandler,
 }
 
@@ -269,12 +350,35 @@ impl AddAccountModal {
             endpoint_bounds: None,
             endpoint_caret_x: None,
             on_submit,
+            on_rename: None,
             on_close,
         }
     }
 
+    pub fn with_rename_handler(mut self, on_rename: RenameAccountHandler) -> Self {
+        self.on_rename = Some(on_rename);
+        self
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) {
         if self.state.submitting {
+            return;
+        }
+        if self.state.is_rename_mode() {
+            match self.state.build_rename_request() {
+                Ok((account_id, alias)) => {
+                    self.state.submitting = true;
+                    self.state.error_message = None;
+                    if let Some(cb) = &self.on_rename {
+                        cb(account_id, alias);
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.state.error_message = Some(err);
+                    cx.notify();
+                }
+            }
             return;
         }
         match self.state.build_request() {
@@ -781,6 +885,7 @@ impl Render for AddAccountModal {
             display_provider_name(&self.state.registry, &self.state.provider_kind());
         let is_cloud = self.state.host_kind == HostDeploymentKind::CloudVm;
 
+        let is_rename = self.state.is_rename_mode();
         let card = div()
             .id("add-account-modal")
             .relative()
@@ -814,7 +919,11 @@ impl Render for AddAccountModal {
                             .text_size(px(type_scale::BODY))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.fg))
-                            .child("프로바이더 계정 추가"),
+                            .child(if is_rename {
+                                "계정 별칭 바꾸기"
+                            } else {
+                                "프로바이더 계정 추가"
+                            }),
                     )
                     .child(
                         div()
@@ -841,8 +950,18 @@ impl Render for AddAccountModal {
             .py(px(space::S1U))
             .flex()
             .flex_col()
-            .gap(px(space::S3_5U))
-            .child(
+            .gap(px(space::S3_5U));
+
+        if is_rename {
+            body = body.child(
+                div()
+                    .w_full()
+                    .text_size(px(type_scale::legacy::T12))
+                    .text_color(rgb(palette.fg2))
+                    .child("표시 이름만 바뀌며 로그인·계정 ID·초안에는 영향을 주지 않습니다. 비워 두고 저장하면 기본 이름으로 돌아갑니다."),
+            );
+        } else {
+            body = body.child(
                 div()
                     .w_full()
                     .flex_shrink_0()
@@ -932,8 +1051,9 @@ impl Render for AddAccountModal {
                         )
                     }),
             );
+        }
 
-        if is_cloud {
+        if !is_rename && is_cloud {
             body = body.child(
                 div()
                     .w_full()
@@ -985,7 +1105,7 @@ impl Render for AddAccountModal {
                             modal: cx.entity().clone(),
                             field: AddAccountField::Label,
                             palette,
-                            placeholder: "예: Claude 회사, Codex #1",
+                            placeholder: "예: 계정 2 (비워 두면 기본 번호 사용)",
                             text: self.state.label_composer.text().to_string(),
                             masked: false,
                             selected: self.state.label_composer.selected_range(),
@@ -996,7 +1116,10 @@ impl Render for AddAccountModal {
                 ),
         );
 
-        if self.state.auth_mode == ProviderAccountAuthMode::ApiKey && !self.state.is_local_http() {
+        if !is_rename
+            && self.state.auth_mode == ProviderAccountAuthMode::ApiKey
+            && !self.state.is_local_http()
+        {
             let key_active = self.state.active_field == AddAccountField::ApiKey;
             body = body.child(
                 render_fixed_column_sm()
@@ -1044,7 +1167,7 @@ impl Render for AddAccountModal {
             );
         }
 
-        if self.state.needs_endpoint() {
+        if !is_rename && self.state.needs_endpoint() {
             let ep_active = self.state.active_field == AddAccountField::Endpoint;
             body = body.child(
                 render_fixed_column_sm()
@@ -1156,7 +1279,13 @@ impl Render for AddAccountModal {
                             this.submit(cx);
                         }))
                         .child(if submitting {
-                            "추가 중…"
+                            if is_rename {
+                                "저장 중…"
+                            } else {
+                                "추가 중…"
+                            }
+                        } else if is_rename {
+                            "저장"
                         } else {
                             "추가"
                         }),
@@ -1194,10 +1323,87 @@ mod tests {
             .api_key_composer
             .replace_text_in_range(None, "sk-ant-synthetic-999");
         let req = state.build_request().unwrap();
-        assert_eq!(req.label, "Cloud Claude");
+        assert_eq!(req.label.as_deref(), Some("Cloud Claude"));
+        assert_eq!(req.display_alias.as_deref(), Some("Cloud Claude"));
         assert_eq!(req.api_key.as_deref(), Some("sk-ant-synthetic-999"));
         state.clear_secrets();
         assert_eq!(state.api_key_composer.text(), "");
+    }
+
+    #[test]
+    fn empty_alias_omits_label_and_rename_validates_nfc_length_and_duplicates() {
+        let mut state = AddAccountModalState::default();
+        state.set_registry(ProviderRegistry::new(vec![
+            desk_protocol::ProviderDescriptorDto {
+                id: "codex".to_string(),
+                display_name: "Codex".to_string(),
+                ..Default::default()
+            },
+        ]));
+        let existing = vec![ProviderAccountWithStatus {
+            account: desk_protocol::ProviderAccount {
+                id: "cx-1".to_string(),
+                provider_kind: "codex".to_string(),
+                label: "계정 1".to_string(),
+                default_display_number: Some(1),
+                display_alias: Some("새벽".to_string()),
+                auth_generation: Some(1),
+                auth_mode: ProviderAccountAuthMode::SubscriptionCli,
+                profile_isolation: desk_protocol::ProfileIsolation::IsolatedDir,
+                profile_dir: None,
+                vault_secret_ref: None,
+                endpoint_url: None,
+                enabled: true,
+                priority: 0,
+                default_model: None,
+                default_effort: None,
+                created_at: String::new(),
+                updated_at: String::new(),
+                archived_at: None,
+            },
+            status: desk_protocol::ProviderAccountStatus {
+                account_id: "cx-1".to_string(),
+                auth_state: desk_protocol::AccountAuthState::Ready,
+                verification_state: Some(desk_protocol::AccountVerificationState::Verified),
+                isolation_status: None,
+                identity_source: None,
+                identity_subject: None,
+                identity_org: None,
+                auth_generation: Some(1),
+                failure_class: None,
+                usage: None,
+                account_email: None,
+                login_expires_at: None,
+                quota_snapshot: Default::default(),
+                cooldown_until: None,
+                last_checked_at: None,
+                host_compatibility: desk_protocol::HostCompatibility::LocalOnly,
+                error_message: None,
+            },
+        }];
+
+        state.reset_with_accounts(HostDeploymentKind::LocalMac, existing.clone());
+        let empty_req = state.build_request().unwrap();
+        assert_eq!(empty_req.label, None);
+        assert_eq!(empty_req.display_alias, None);
+
+        state.label_composer.replace_text_in_range(None, "123456789012345");
+        assert!(state.build_request().is_err());
+
+        state.label_composer.clear();
+        state
+            .label_composer
+            .replace_text_in_range(None, "\u{1109}\u{1162}\u{1107}\u{1167}\u{11A8}");
+        assert!(state.build_request().is_err());
+
+        state.open_rename_alias("cx-1".to_string(), "codex".to_string(), Some("새벽"), existing);
+        state.label_composer.clear();
+        state
+            .label_composer
+            .replace_text_in_range(None, "  \u{1102}\u{1169}\u{110B}\u{1173}\u{11AF}   1  ");
+        let (id, alias) = state.build_rename_request().unwrap();
+        assert_eq!(id, "cx-1");
+        assert_eq!(alias.as_deref(), Some("노을 1"));
     }
 
     #[test]
@@ -1387,7 +1593,7 @@ mod tests {
             state.label_composer.clear();
             state
                 .label_composer
-                .replace_text_in_range(None, &format!("Isolated {kind}"));
+                .replace_text_in_range(None, &format!("Iso {kind}"));
             let req = state.build_request().unwrap();
             assert_eq!(req.provider_kind, kind);
             assert_eq!(req.auth_mode, ProviderAccountAuthMode::SubscriptionCli);

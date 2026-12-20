@@ -323,8 +323,9 @@ function TailscaleMobileSection({
 
   const pairedDevicesList = (
     <div className="border-t border-border" data-testid="tailscale-devices">
-      <div className="flex items-center justify-between px-4 py-2.5 text-2xs font-medium text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s4u)] py-[var(--s2_5u)] text-2xs font-medium text-muted-foreground">
         <span>{t("settings.network.tsPairedDevices", { count: devices.length })}</span>
+        <span>기기 연결 해제는 모바일 기기 세션만 끊으며 호스트 CLI 로그인은 유지됩니다.</span>
       </div>
       {devices.length === 0 ? (
         <p className="px-4 pb-3.5 text-[13px] text-muted-foreground">

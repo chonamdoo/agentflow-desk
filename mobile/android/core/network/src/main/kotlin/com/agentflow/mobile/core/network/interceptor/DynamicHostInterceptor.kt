@@ -102,9 +102,95 @@ class ActiveHostRegistry @Inject constructor() {
 }
 
 @Singleton
+class RealtimeConnectionIdStore @Inject constructor() {
+    private data class Entry(
+        val owner: Any,
+        val binding: HostBinding,
+        val connectionId: String,
+    )
+
+    private val lock = Any()
+    private val entries = mutableListOf<Entry>()
+
+    fun update(
+        owner: Any,
+        binding: HostBinding?,
+        rawConnectionId: String?,
+    ): Boolean {
+        val sanitized = if (binding != null) sanitizeConnectionId(rawConnectionId) else null
+        synchronized(lock) {
+            entries.removeAll { it.owner === owner }
+            if (binding != null && sanitized != null) {
+                entries.add(
+                    Entry(
+                        owner = owner,
+                        binding = binding,
+                        connectionId = sanitized,
+                    ),
+                )
+            }
+        }
+        return sanitized != null
+    }
+
+    fun clearForOwner(owner: Any) {
+        synchronized(lock) {
+            entries.removeAll { it.owner === owner }
+        }
+    }
+
+    fun clearForBinding(binding: HostBinding?) {
+        synchronized(lock) {
+            if (binding == null) {
+                entries.clear()
+            } else {
+                entries.removeAll { it.binding === binding }
+            }
+        }
+    }
+
+    fun clearAll() {
+        synchronized(lock) {
+            entries.clear()
+        }
+    }
+
+    fun current(binding: HostBinding?): String? {
+        if (binding == null) return null
+        return synchronized(lock) {
+            entries.lastOrNull { it.binding === binding }?.connectionId
+        }
+    }
+
+    override fun toString(): String =
+        "RealtimeConnectionIdStore(activeCount=${synchronized(lock) { entries.size }})"
+
+    companion object {
+        const val HEADER_NAME = "X-AF-Connection-Id"
+
+        fun sanitizeConnectionId(raw: String?): String? {
+            if (raw == null) return null
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            if (!trimmed.all { ch -> ch.code in 0x21..0x7E }) return null
+            return trimmed
+        }
+    }
+}
+
+@Singleton
 class DynamicHostInterceptor @Inject constructor(
     private val registry: ActiveHostRegistry,
+    private val connectionIdStore: RealtimeConnectionIdStore,
 ) : Interceptor {
+
+    constructor(registry: ActiveHostRegistry) : this(registry, RealtimeConnectionIdStore())
+
+    init {
+        registry.addInvalidationListener {
+            connectionIdStore.clearAll()
+        }
+    }
 
     fun bindConnectionEviction(onInvalidated: () -> Unit): () -> Unit =
         registry.addInvalidationListener(onInvalidated)
@@ -141,6 +227,7 @@ class DynamicHostInterceptor @Inject constructor(
         }
 
         if (isTargetOrigin && endpoint != null && endpoint.isRevoked && !endpoint.bearerToken.isNullOrBlank()) {
+            connectionIdStore.clearForBinding(endpoint.binding)
             return Response.Builder()
                 .request(requestBuilder.build())
                 .protocol(Protocol.HTTP_1_1)
@@ -161,12 +248,34 @@ class DynamicHostInterceptor @Inject constructor(
             requestBuilder.header("Authorization", "Bearer ${endpoint?.bearerToken}")
         }
 
+        val isApiPath = effectiveUrl.encodedPath.startsWith("/api/")
+        val activeConnectionId = if (isTargetOrigin && secureTransport && endpoint != null && !endpoint.isRevoked && isApiPath) {
+            connectionIdStore.current(endpoint.binding)
+        } else {
+            null
+        }
+        if (activeConnectionId != null) {
+            requestBuilder.header(RealtimeConnectionIdStore.HEADER_NAME, activeConnectionId)
+        } else {
+            requestBuilder.removeHeader(RealtimeConnectionIdStore.HEADER_NAME)
+        }
+
         val response = chain.proceed(requestBuilder.build())
-        if (isTargetOrigin && endpoint != null && !endpoint.bearerToken.isNullOrBlank() && response.code == 401) {
-            registry.notifyUnauthorized(endpoint)
+        if (isTargetOrigin && endpoint != null) {
+            if (response.code == 401) {
+                connectionIdStore.clearForBinding(endpoint.binding)
+                if (!endpoint.bearerToken.isNullOrBlank()) {
+                    registry.notifyUnauthorized(endpoint)
+                }
+            } else if (response.code == 403 && isAuthOrSessionPath(effectiveUrl.encodedPath)) {
+                connectionIdStore.clearForBinding(endpoint.binding)
+            }
         }
         return response
     }
+
+    private fun isAuthOrSessionPath(encodedPath: String): Boolean =
+        encodedPath.startsWith("/api/auth/") || encodedPath.endsWith("/subagents/stop")
 
     companion object {
         const val PLACEHOLDER_HOST = "agentflow.local"

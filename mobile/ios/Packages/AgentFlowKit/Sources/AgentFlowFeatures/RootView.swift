@@ -561,6 +561,9 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode,
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
+                selectedNewChatAccounts: stores.connection.state.canEditWorkspace && stores.accountFailover.state.settingsSlice.allowConversationAccountSwitch
+                    ? stores.accountFailover.state.settingsSlice.selectedNewChatAccounts
+                    : [:],
                 onManageMemories: { router.push(.settings) },
                 onCreatedSession: { created in
                     stores.projects.send(.load)

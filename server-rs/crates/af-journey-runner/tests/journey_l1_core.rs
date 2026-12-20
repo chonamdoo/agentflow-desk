@@ -3744,12 +3744,118 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             .cloned()
     };
 
+    let base = url::Url::parse(&sandbox.base_url).expect("parse sandbox base_url");
+    let host = base.host_str().unwrap_or("127.0.0.1").to_string();
+    let port = base.port_or_known_default().unwrap_or(80);
+    let auth_header = format!("Bearer {}", af_journey_runner::sandbox::SANDBOX_TOKEN);
+
+    async fn connect_ws_hello(
+        host: &str,
+        port: u16,
+        auth_header: &str,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        String,
+    ) {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let url = format!("ws://{host}:{port}/ws");
+        let mut req = url.into_client_request().expect("ws req");
+        req.headers_mut().insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(auth_header).expect("ws auth"),
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(req)
+            .await
+            .expect("connect ws");
+        let hello = timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("hello timeout")
+            .expect("hello frame")
+            .expect("hello ok");
+        let hello_json: Value =
+            serde_json::from_str(hello.to_text().expect("hello text")).expect("hello json");
+        assert_eq!(hello_json["type"], "hello");
+        let conn_id = hello_json["connectionId"]
+            .as_str()
+            .expect("hello.connectionId")
+            .to_string();
+        assert!(conn_id.starts_with("wsc_"));
+        (ws, conn_id)
+    }
+
+    async fn send_fresh_http_with_conn(
+        host: &str,
+        port: u16,
+        auth_header: &str,
+        connection_id: Option<&str>,
+        method: M,
+        path: String,
+        body: Option<Value>,
+    ) -> (S, Value) {
+        use http_body_util::BodyExt;
+
+        let host_header = format!("{host}:{port}");
+
+        let stream = tokio::net::TcpStream::connect((host, port))
+            .await
+            .expect("connect http");
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .expect("http handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = match body {
+            Some(v) => bytes::Bytes::from(serde_json::to_vec(&v).expect("encode json")),
+            None => bytes::Bytes::new(),
+        };
+        let mut req = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(http::header::HOST, host_header)
+            .header(http::header::AUTHORIZATION, auth_header);
+        if let Some(cid) = connection_id {
+            req = req.header("x-af-connection-id", cid);
+        }
+        if !payload.is_empty() {
+            req = req.header(http::header::CONTENT_TYPE, "application/json");
+        }
+        let resp = sender
+            .send_request(req.body(http_body_util::Full::new(payload)).expect("req"))
+            .await
+            .expect("send http");
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    let (ws_a, conn_a) = connect_ws_hello(&host, port, &auth_header).await;
+    let (ws_b, conn_b) = connect_ws_hello(&host, port, &auth_header).await;
+    assert_ne!(conn_a, conn_b);
+
     let snap_ready = timeout(Duration::from_secs(12), async {
         loop {
-            let (st, snap) = sandbox
-                .request(M::GET, &format!("/api/sessions/{sid}/snapshot"), None)
-                .await
-                .expect("snapshot");
+            let (st, snap) = send_fresh_http_with_conn(
+                &host,
+                port,
+                &auth_header,
+                Some(&conn_a),
+                M::GET,
+                format!("/api/sessions/{sid}/snapshot"),
+                None,
+            )
+            .await;
             assert_eq!(st, S::OK);
             let c1 = find_child(&snap, "child1");
             let c2 = find_child(&snap, "child2");
@@ -3767,8 +3873,16 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     .await
     .expect("wait controllable");
 
+    let (st_no_hdr, snap_no_hdr) = sandbox
+        .request(M::GET, &format!("/api/sessions/{sid}/snapshot"), None)
+        .await
+        .expect("snapshot without header");
+    assert_eq!(st_no_hdr, S::OK);
+    let no_hdr_c1 = find_child(&snap_no_hdr, "child1").expect("no hdr c1");
+    assert!(no_hdr_c1.get("controllable").is_none() && no_hdr_c1.get("controlId").is_none());
+
     let c1 = find_child(&snap_ready, "child1").expect("c1");
-    let (st, stop_resp) = sandbox
+    let (st_missing_hdr, missing_hdr_resp) = sandbox
         .request(
             M::POST,
             &format!("/api/sessions/{sid}/subagents/stop"),
@@ -3778,9 +3892,43 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             })),
         )
         .await
-        .expect("stop child1");
+        .expect("missing header stop rejected");
+    assert_eq!(st_missing_hdr, S::CONFLICT, "{missing_hdr_resp}");
+    assert_eq!(missing_hdr_resp["error"]["code"], "subagent_stale");
+
+    let (st_other_ws, other_ws_resp) = send_fresh_http_with_conn(
+        &host,
+        port,
+        &auth_header,
+        Some(&conn_b),
+        M::POST,
+        format!("/api/sessions/{sid}/subagents/stop"),
+        Some(json!({
+            "itemId": c1["id"],
+            "controlId": c1["controlId"],
+        })),
+    )
+    .await;
+    assert_eq!(st_other_ws, S::CONFLICT, "{other_ws_resp}");
+    assert_eq!(other_ws_resp["error"]["code"], "subagent_stale");
+
+    let (st, stop_resp) = send_fresh_http_with_conn(
+        &host,
+        port,
+        &auth_header,
+        Some(&conn_a),
+        M::POST,
+        format!("/api/sessions/{sid}/subagents/stop"),
+        Some(json!({
+            "itemId": c1["id"],
+            "controlId": c1["controlId"],
+        })),
+    )
+    .await;
     assert_eq!(st, S::ACCEPTED, "{stop_resp}");
     assert_eq!(stop_resp, json!({"status": "requested"}));
+    drop(ws_a);
+    drop(ws_b);
 
     timeout(Duration::from_secs(10), async {
         loop {

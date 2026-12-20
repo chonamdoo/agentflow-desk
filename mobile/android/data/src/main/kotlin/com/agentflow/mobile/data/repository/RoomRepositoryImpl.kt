@@ -63,24 +63,30 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
         val hostId: String,
         val baseUrl: String,
         val pairedAtEpochMs: Long,
+        val scope: String,
         val expired: Boolean,
     )
 
-    override fun observeEvents(): Flow<DeskRealtimeEvent> = observeStream(includeDisconnects = false)
+    override fun observeEvents(): Flow<DeskRealtimeEvent> =
+        observeStream(includeDisconnects = false, publishConnectionId = false)
 
     override fun observePersonalEvents(): Flow<DeskRealtimeEvent> =
-        observeStream(includeDisconnects = true).buffer(Channel.UNLIMITED)
+        observeStream(includeDisconnects = true, publishConnectionId = false).buffer(Channel.UNLIMITED)
 
     override fun observeSessionEvents(): Flow<DeskRealtimeEvent> =
-        observeStream(includeDisconnects = true).buffer(Channel.UNLIMITED)
+        observeStream(includeDisconnects = true, publishConnectionId = true).buffer(Channel.UNLIMITED)
 
-    private fun observeStream(includeDisconnects: Boolean): Flow<DeskRealtimeEvent> =
+    private fun observeStream(
+        includeDisconnects: Boolean,
+        publishConnectionId: Boolean,
+    ): Flow<DeskRealtimeEvent> =
         combine(hostRepository.activeProfile, sessionExpiry.epochs) { profile, _ ->
             profile?.let {
                 RealtimeSessionKey(
                     hostId = it.id,
                     baseUrl = it.baseUrl,
                     pairedAtEpochMs = it.pairedAtEpochMs,
+                    scope = it.scope,
                     expired = sessionExpiry.isExpired(it),
                 ) to it
             }
@@ -88,20 +94,34 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
             .distinctUntilChangedBy { it?.first }
             .flatMapLatest { pair ->
                 val (key, profile) = pair ?: return@flatMapLatest if (includeDisconnects) {
-                    flow { emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis())) }
+                    flow {
+                        realtimeClient.clearConnectionId()
+                        emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis()))
+                    }
                 } else {
-                    emptyFlow()
+                    flow {
+                        realtimeClient.clearConnectionId()
+                    }
                 }
                 if (key.expired) {
                     return@flatMapLatest if (includeDisconnects) {
-                        flow { emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis())) }
+                        flow {
+                            realtimeClient.clearConnectionId()
+                            emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis()))
+                        }
                     } else {
-                        emptyFlow()
+                        flow {
+                            realtimeClient.clearConnectionId()
+                        }
                     }
                 }
                 flow {
                     val token = hostRepository.activeBearerToken()
                     val endpoint = registry.snapshot()?.takeIf { it.baseUrl == profile.baseUrl }
+                    val allowConnectionId = MobileScope.isMobileOwner(profile.scope)
+                    if (!allowConnectionId) {
+                        realtimeClient.clearConnectionId()
+                    }
                     val onUnauthorized = {
                         val current = hostRepository.activeProfile.value
                         val matchesActive = current != null &&
@@ -115,12 +135,21 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
                         }
                     }
                     emitAll(
-                        if (includeDisconnects) {
+                        if (publishConnectionId) {
+                            realtimeClient.observeSessionEvents(
+                                baseUrl = profile.baseUrl,
+                                bearerToken = token,
+                                binding = endpoint?.binding,
+                                onUnauthorized = onUnauthorized,
+                                allowConnectionId = allowConnectionId,
+                            )
+                        } else if (includeDisconnects) {
                             realtimeClient.observePersonalEvents(
                                 baseUrl = profile.baseUrl,
                                 bearerToken = token,
                                 binding = endpoint?.binding,
                                 onUnauthorized = onUnauthorized,
+                                allowConnectionId = allowConnectionId,
                             )
                         } else {
                             realtimeClient.observeEvents(
@@ -128,6 +157,7 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
                                 bearerToken = token,
                                 binding = endpoint?.binding,
                                 onUnauthorized = onUnauthorized,
+                                allowConnectionId = allowConnectionId,
                             )
                         },
                     )

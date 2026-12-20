@@ -30,8 +30,12 @@ import com.agentflow.mobile.core.model.BrokenCliExecutable
 import com.agentflow.mobile.core.model.CapabilityAvailability
 import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
+import com.agentflow.mobile.core.model.CliPostUpdateCheckStatus
 import com.agentflow.mobile.core.model.CliProviderId
+import com.agentflow.mobile.core.model.CliUpdateCheckStatus
 import com.agentflow.mobile.core.model.CliUpdateOutcome
+import com.agentflow.mobile.core.model.ProviderCliAutoUpdateReadOnly
+import com.agentflow.mobile.core.model.ProviderCliPostUpdateCheckSummary
 import com.agentflow.mobile.core.model.HostPreview
 import com.agentflow.mobile.core.model.HostProbeResult
 import com.agentflow.mobile.core.model.DeskSnapshot
@@ -1504,5 +1508,104 @@ class UpdatesSettingsViewModelAndUiTest {
         composeRule.onNode(
             hasText("2.67.0 · GitHub CLI 로그인이 필요합니다") and hasAnyAncestor(hasTestTag("update-system-cli-card")),
         ).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun devicesLinkRoutesToModelsCliUpdatesTabAndDisplaysReadOnlyStatusWithoutMutations() {
+        val updatesState = UpdatesUiState(
+            activeScope = "mobile:standard",
+            overview = HostUpdatesOverview(
+                providersCliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+                providerCliTools = persistentListOf(
+                    ProviderCliToolStatus(
+                        provider = CliProviderId.CODEX,
+                        label = "Codex CLI",
+                        installState = CliInstallState.READY,
+                        installed = true,
+                        currentVersion = "0.179.0",
+                        latestVersion = "0.180.0",
+                        newVersionAvailable = true,
+                        checkStatus = CliUpdateCheckStatus.UPDATE_AVAILABLE,
+                        checkedAt = "2026-12-20T01:00:00Z",
+                        installMethod = "native",
+                        autoUpdate = ProviderCliAutoUpdateReadOnly(
+                            enabled = true,
+                            effectiveEnabled = true,
+                            deferReason = "release_soak_pending",
+                            nextEligibleAt = "2026-12-20T00:00:00Z",
+                        ),
+                        postUpdateCheck = ProviderCliPostUpdateCheckSummary(
+                            status = CliPostUpdateCheckStatus.DEGRADED,
+                            issues = persistentListOf("mcp: reconnect required"),
+                        ),
+                        remoteUpdateAccess = RemoteUpdateAccess.MOBILE_POLICY_BLOCKED,
+                    ),
+                ),
+            ),
+        )
+
+        val host = hostProfile("mobile:standard")
+        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+
+        composeRule.setContent {
+            AgentFlowTheme {
+                SettingsScreen(
+                    host = host,
+                    serverVersion = "0.7.15",
+                    reachable = true,
+                    prefs = DevicePrefsState(),
+                    onNotifications = {},
+                    onReadAloud = {},
+                    onQuietHours = {},
+                    onQuietRange = { _, _ -> },
+                    onDisplayMode = {},
+                    onFollowUps = {},
+                    onProjects = {},
+                    onSchedules = {},
+                    onBots = {},
+                    writable = true,
+                    workspace = workspaceVm,
+                    onOpenScope = {},
+                    onOpenUsage = {},
+                    onOpenIncidents = {},
+                    onOpenReference = {},
+                    onOpenPairing = {},
+                    onSignOut = {},
+                    devices = Loadable.Idle,
+                    nowMs = 1_700_000_000_000L,
+                    onLoadDevices = {},
+                    onRevokeCurrentDevice = {},
+                    onRegisterBiometric = {},
+                    onBack = {},
+                    updatesState = updatesState,
+                    onRefreshUpdates = {},
+                    onRequestProviderCliUpdate = {},
+                )
+            }
+        }
+
+        val list = composeRule.onNode(hasScrollToNodeAction())
+        list.performScrollToNode(hasText("기기 · 업데이트"))
+        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+
+        list.performScrollToNode(hasTestTag("settings-devices-open-cli-updates"))
+        composeRule.onNodeWithTag("settings-devices-open-cli-updates").performClick()
+
+        list.performScrollToNode(hasTestTag("settings-models-tab-cli-updates"))
+        composeRule.onNodeWithTag("settings-models-tab-cli-updates").assertIsDisplayed()
+        list.performScrollToNode(hasTestTag("provider-cli-readonly-banner"))
+        composeRule.onNodeWithTag("provider-cli-readonly-banner").assertIsDisplayed()
+        list.performScrollToNode(hasTestTag("update-cli-card-codex"))
+        composeRule.onNode(
+            hasText("새 버전 있음 (0.180.0)") and hasAnyAncestor(hasTestTag("update-cli-card-codex")),
+        ).performScrollTo().assertIsDisplayed()
+        composeRule.onNode(
+            hasText("자동 업데이트 (읽기 전용)") and hasAnyAncestor(hasTestTag("update-cli-card-codex")),
+        ).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("update-cli-post-check-codex").performScrollTo().assertIsDisplayed()
+        assertEquals(
+            0,
+            composeRule.onAllNodes(hasTestTag("update-cli-trigger-codex")).fetchSemanticsNodes().size,
+        )
     }
 }

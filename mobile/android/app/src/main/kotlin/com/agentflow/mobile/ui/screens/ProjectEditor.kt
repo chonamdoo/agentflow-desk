@@ -18,6 +18,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
@@ -37,6 +38,7 @@ internal fun ProjectEditor(
     loadVision: suspend (String) -> Result<String>,
     onClose: () -> Unit,
     submit: (WorkspaceEdit) -> Unit,
+    selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
 ) {
     val id = project?.projectId.orEmpty()
     var input by remember {
@@ -122,7 +124,25 @@ internal fun ProjectEditor(
                     submit(when (form) {
                         ProjectForm.ADD -> WorkspaceEdit.Add(input, path)
                         ProjectForm.NAME -> WorkspaceEdit.Name(id, input)
-                        ProjectForm.START -> WorkspaceEdit.Start(requireNotNull(project), input)
+                        ProjectForm.START -> {
+                            val targetProject = requireNotNull(project)
+                            val matchedProvider = AccountFailoverProvider.fromWire(targetProject.defaultProvider)
+                            val (overrideProvider, overrideAccountId) = when {
+                                matchedProvider != null && selectedNewChatAccounts.containsKey(matchedProvider) ->
+                                    targetProject.defaultProvider to selectedNewChatAccounts[matchedProvider]
+                                targetProject.defaultProvider == null && selectedNewChatAccounts.size == 1 -> {
+                                    val entry = selectedNewChatAccounts.entries.first()
+                                    entry.key.wire to entry.value
+                                }
+                                else -> null to null
+                            }
+                            WorkspaceEdit.Start(
+                                project = targetProject,
+                                title = input,
+                                provider = overrideProvider,
+                                accountId = overrideAccountId,
+                            )
+                        }
                         ProjectForm.RENAME -> WorkspaceEdit.Rename(requireNotNull(session).sessionId, input)
                         ProjectForm.ARCHIVE, ProjectForm.RESTORE -> WorkspaceEdit.Archive(requireNotNull(session).sessionId, form == ProjectForm.RESTORE)
                         ProjectForm.DISCONNECT -> WorkspaceEdit.Git(id, true)

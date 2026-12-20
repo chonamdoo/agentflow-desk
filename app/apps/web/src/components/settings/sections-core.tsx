@@ -7,6 +7,7 @@ import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
 import { providerAvailability } from "@/components/composer/model-picker/logic";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
+import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-panel";
 import { AUTONOMY } from "@/components/thread/autonomy";
 import { Button, Input } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
@@ -23,10 +24,9 @@ import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { AgentEnvironmentSettings } from "./agent-environment";
 import { CustomModelSettings } from "./custom-models";
-import { FailoverChainEditor } from "./failover-chain-editor";
 import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-endpoint-settings";
 import { ModelVisibilitySettings } from "./model-visibility";
-import { ProviderAccountsSettings } from "./provider-accounts";
+import { ProviderAccountsSettings, type ProviderSettingsTab } from "./provider-accounts";
 import { ProviderHistorySettings } from "./provider-history";
 import { ResponseStyleSettingsSection } from "./response-style";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
@@ -315,7 +315,11 @@ const roleCopy = {
   agent: ["에이전트", "새 코딩 대화에서 사용할 모델입니다."],
 } as const;
 
-export function ProviderSettings() {
+export function ProviderSettings({
+  initialTab = "accounts",
+}: {
+  initialTab?: ProviderSettingsTab;
+} = {}) {
   const ko = useI18n().lang === "ko";
   const { settings, update } = useSettings();
   const providers = useSnapshotData((s) => s.runner.providers, []);
@@ -391,7 +395,11 @@ export function ProviderSettings() {
       >
         {roles.filter((item) => item.role !== "agent").map(roleRow)}
       </SettingsSection>
-      <ProviderAccountsSettings disabledProviders={disabledSet}>
+      <ProviderAccountsSettings
+        disabledProviders={disabledSet}
+        initialTab={initialTab}
+        cliUpdatesSlot={<ProviderCliUpdatePanel />}
+      >
         <SettingsSection rows title={ko ? "설치된 프로바이더" : "Installed providers"}>
           {providers.map((p) => {
             const availability = providerAvailability(p.id, checks);
@@ -403,8 +411,8 @@ export function ProviderSettings() {
                 help={
                   disabled
                     ? ko
-                      ? "새 대화와 자동 전환에서 제외됩니다."
-                      : "Disabled for new sessions, auto-selection and fallbacks."
+                      ? "새 대화에서 제외됩니다."
+                      : "Disabled for new sessions."
                     : availability.ready
                       ? ko
                         ? `모델 ${p.models.length}개 · 사용 가능`
@@ -463,26 +471,6 @@ export function ProviderSettings() {
       >
         {roles.filter((item) => item.role === "agent").map(roleRow)}
       </SettingsSection>
-      <SettingsSection title={ko ? "자동 전환" : "Automatic switching"}>
-        <SettingRow
-          label={
-            ko
-              ? "한도 도달 시 프로바이더 자동 전환"
-              : "Switch provider automatically when a limit is hit"
-          }
-          help={
-            ko
-              ? "한도에 도달하면 사용 가능한 프로바이더로 메시지를 다시 보냅니다. 한도가 초기화되면 원래 프로바이더로 돌아갑니다. 끄면 요청이 실패하고 재시도를 기다립니다."
-              : "When the orchestrator's or a project manager's provider reaches its usage limit, AgentFlow moves them to another ready provider, sends your message again and says so in their chat and the inbox. They move back once the limit has reset. Off: the turn fails and waits for you."
-          }
-        >
-          <Switch
-            checked={settings.providers.autoSwitchOnLimit}
-            onCheckedChange={(v) => update({ providers: { autoSwitchOnLimit: v } })}
-          />
-        </SettingRow>
-      </SettingsSection>
-      <FailoverChainEditor />
       <ModelVisibilitySettings />
       <CustomModelSettings />
       <HttpEndpointHostsSettings />

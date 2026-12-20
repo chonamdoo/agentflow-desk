@@ -2256,8 +2256,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    | `agy` | 관찰 전용(`liveSubagentStream: false`) | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | §33 관찰 전용 유지 |
    | 그 외·미확인 제공자 | 전체 | 없음 | 생략(`false` 동등, 관찰 전용 fail-closed) | 어댑터별 실측 입증 전 개방 금지 |
 
-2. **표시 조건과 대상 고정.** 서버는 현재 로그인에 쓰기 권한이 있고, 위 표의 지원 경로(`claude >= 2.1.353` 활성 `local_agent` `task_id`·제어 채널)를 확인했으며, 아직 멈춤 요청 기록이 없는 실행 중(`in_progress`) 자식에만 `subagent` 항목의 `controllable: true`와 `controlId: string`을 함께 보낸다. 지원 대상이 아니거나 조건이 하나라도 빠지면 두 필드를 생략한다(`controllable: false`와 부재 모두 클라이언트에서 관찰 전용으로 다룬다). `controlId`는 서버가 현재 인증 연결·프로젝트·부모 세션·부모 스레드·턴·항목·제공자·실제 자식 실행 세대에 연결해 발급한 불투명 식별자다. 식별자 자체는 권한을 주지 않는다. 서버는 인증한 연결에 보낼 때만 이 값을 붙이며, 이력·전체 방송·재생 데이터에는 남기지 않는다. 재연결·재시작·부모 교체·자식 ID 재사용 시 이전 식별자를 폐기한다. 전달 중이거나 요청을 접수했거나 전달 결과가 불명인 실행에는 새 권리를 발급하지 않는다. `controlSessionId`는 사용하지 않는다.
-3. **전용 동사 요청과 직렬화.** `POST /api/sessions/:sessionId/subagents/stop`은 부모 세션 아래에서 `{"itemId":string,"controlId":string}`만 받는다(알 수 없는 필드 금지). 서버는 대상과 현재 쓰기 권한을 접수 시점과 실행 직전에 대조한다. 철회·완료·재연결·실행기 단절 판정과 실행 확정을 자식 실행 세대 단위로 직렬화한다. 같은 자식 실행의 첫 요청만 어댑터의 `control_request(subtype: "stop_task", task_id)`로 한 번 전달한다. 부모나 형제에 대한 `interrupt`·`stop`, `af abort`, OS 프로세스 신호로 대체하지 않는다.
+2. **표시 조건과 대상 고정.** 서버는 현재 로그인에 쓰기 권한이 있고, 위 표의 지원 경로(`claude >= 2.1.353` 활성 `local_agent` `task_id`·제어 채널)를 확인했으며, 아직 멈춤 요청 기록이 없는 실행 중(`in_progress`) 자식에만 `subagent` 항목의 `controllable: true`와 `controlId: string`을 함께 보낸다. 지원 대상이 아니거나 조건이 하나라도 빠지면 두 필드를 생략한다(`controllable: false`와 부재 모두 클라이언트에서 관찰 전용으로 다룬다). 2026-12-20 소유자 `§8` 설계 승인(옵션 B)에 따라, 서버는 쓰기 가능한 인증 `/ws` 연결이 열릴 때 `hello` JSON 프레임에 메모리 전용 불투명 연결 식별자 `"connectionId": string`(`wsc_` 접두사, 읽기 전용·미인증 연결에서는 생략)을 함께 내려준다. HTTP 읽기 경로(`GET /api/sessions/:id`·`GET /api/sessions/:id/snapshot`·`GET /api/sessions/:id/threads/:threadId/items`)는 요청 헤더 `X-AF-Connection-Id`가 같은 인증 주체(`Local`·`Attach`·동일 `Mobile` 세션)의 살아 있는 `/ws` `connectionId`와 일치할 때만 해당 실시간 연결에 묶인 `controllable: true`와 `controlId`를 붙이며(`Cache-Control: no-store`), 헤더가 없거나 불일치·종료된 연결이면 두 필드를 생략한다(관찰 전용 fail-closed). `controlId`는 서버가 현재 인증 실시간 연결(`connectionId`)·프로젝트·부모 세션·부모 스레드·턴·항목·제공자·실제 자식 실행 세대에 연결해 발급한 불투명 식별자다. 식별자 자체는 권한을 주지 않는다. 서버는 인증한 실시간 연결에 보낼 때만 이 값을 붙이며, 이력·전체 방송·재생 데이터에는 남기지 않는다. 해당 `/ws` 연결 단절·재연결·인증 철회·서버 재시작·부모 교체·자식 ID 재사용 시 이전 `connectionId`와 그에 묶인 `controlId`를 즉시 폐기한다(같은 계정의 다른 살아 있는 `/ws` 연결 권한은 유지하며 HTTP/1.1 연결 풀링·유휴 TCP 종료에 영향받지 않는다). 전달 중이거나 요청을 접수했거나 전달 결과가 불명인 실행에는 새 권리를 발급하지 않는다. `controlSessionId`는 사용하지 않는다.
+3. **전용 동사 요청과 직렬화.** `POST /api/sessions/:sessionId/subagents/stop`은 부모 세션 아래에서 본문 `{"itemId":string,"controlId":string}`만 받으며(알 수 없는 필드 금지), 요청 헤더 `X-AF-Connection-Id`로 `controlId`를 발급받은 살아 있는 `/ws` 연결의 `connectionId`를 함께 보낸다. 서버는 대상·현재 쓰기 권한·`X-AF-Connection-Id`의 실시간 연결 일치를 접수 시점과 실행 직전에 대조한다. 철회·완료·재연결·실행기 단절 판정과 실행 확정을 자식 실행 세대 단위로 직렬화한다. 같은 자식 실행의 첫 요청만 어댑터의 `control_request(subtype: "stop_task", task_id)`로 한 번 전달한다. 부모나 형제에 대한 `interrupt`·`stop`, `af abort`, OS 프로세스 신호로 대체하지 않는다.
 4. **영속 상태·결과·멱등 중복 처리.**
    - 중복 요청도 5항의 판정 순서를 따른다. 인증·부모·쓰기 권한·본문·자식 존재·실행 중(`in_progress`) 여부·제공자 지원 여부를 먼저 확인한 뒤, 해당 실행 세대에 이미 영속 요청 기록이 있고 같은 인증 연결에서 접수 당시 `controlId`로 요청한 경우 첫 전달 완료를 기다린 뒤 기존 접수 판정(`202 {"status":"requested"}` 또는 `202 {"status":"unknown"}`)을 추가 어댑터 호출 없이 반환한다. 이 기존 접수 반환은 전송 뒤 발생한 제어 핸들 소실(`409`)과 실행기 단절(`503`) 검사보다 우선한다.
    - 기존 접수 기록이 없는 첫 요청은 전송 전 제어 핸들과 실행기·제어 채널 연결을 먼저 확인한다. 전송 전에 단절을 확인하면 어댑터 호출 0건, 영속 요청 기록 0건으로 `503 runner_unavailable`을 반환한다.
@@ -2277,14 +2277,14 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    | 5 | 다른 부모의 자식·존재하지 않는 자식 | `404 subagent_not_found` |
    | 6 | 자식 종료(`status != 'in_progress'`)·실행 세대 교체 | `409 subagent_stale` |
    | 7 | 개별 제어 미지원 제공자(`codex`·`agy`·미확인 제공자·버전 미확인 또는 `2.1.353` 미만 `claude`) | `409 subagent_not_controllable` |
-   | 8 | 지원 제공자에서 같은 인증 연결·접수 당시 `controlId`로 이미 진행 중·접수된 실행에 중복 요청 | 기존 판정 `202 {"status":"requested" \| "unknown"}` (추가 호출 0건) |
-   | 9 | 지원 제공자에서 `controlId` 불일치·만료·다른 연결 사용·이전 실시간 연결 단절·재시작/재연결 후 이전 식별자 재사용 | `409 subagent_stale` |
+   | 8 | 지원 제공자에서 같은 살아 있는 인증 연결(`X-AF-Connection-Id`)·접수 당시 `controlId`로 이미 진행 중·접수된 실행에 중복 요청 | 기존 판정 `202 {"status":"requested" \| "unknown"}` (추가 호출 0건) |
+   | 9 | 지원 제공자에서 `X-AF-Connection-Id` 누락·불일치·종료 또는 `controlId` 불일치·만료·다른 연결 사용·이전 실시간 연결 단절·재시작/재연결 후 이전 식별자 재사용 | `409 subagent_stale` |
    | 10 | 지원 제공자에서 활성 `local_agent` `task_id`·제어 핸들 미보유 또는 소실 | `409 subagent_not_controllable` |
    | 11 | 실행기·제어 채널 연결 끊김을 전송 전에 확인 | `503 runner_unavailable` |
    | 12 | 전송 전 SQLite 영속 기록 실패 | `500 database_error` |
 
 6. **화면과 실서버 수락 기준.**
-   - 앱(Mac GPUI·웹·Android·iOS)은 `controllable == true`와 비어 있지 않은 `controlId`가 모두 유효하고 자식이 `in_progress`일 때만 개별 멈춤을 표시한다. 오프라인·요청 중·접수 불명일 때는 보내지 않으며, 복귀하면 원래 부모의 최신 스냅샷부터 조회한다. `controlSessionId`를 통한 일반 세션 제어로 우회하지 않는다.
+   - 앱(Mac GPUI·웹·Android·iOS)은 `/ws` `hello.connectionId`를 메모리에만 보관하고(저장소·내보내기·로그 금지, 단절·재연결·호스트 전환·재시작 시 즉시 폐기), 세션 조회와 멈춤 요청에 `X-AF-Connection-Id` 헤더를 붙여 보내며, `controllable == true`와 비어 있지 않은 `controlId`가 모두 유효하고 자식이 `in_progress`일 때만 개별 멈춤을 표시한다. 오프라인·요청 중·접수 불명일 때는 보내지 않으며, 복귀해 새 `hello.connectionId`를 받으면 원래 부모의 최신 스냅샷부터 다시 조회한다. `controlSessionId`를 통한 일반 세션 제어로 우회하지 않는다.
    - 격리 실서버(`af-desk-server`)와 실제 클라이언트(자동 시험·CI에서는 유료 호출 없이 대역 `claude` 스트림 바이너리 사용)에서 같은 부모 아래 병렬 자식 2개(`child1`, `child2`) 중 `child1`만 멈춘 뒤 창·화면을 다시 연다: `child1` 단독 `stop_task` 호출 1건 및 최종 `cancelled`, `child2` 최종 `completed`(형제 취소 0건), 부모 정상 종료(부모 취소 0건), 중복 전달 0건을 확인한다.
    - 다른 부모 세션 ID 요청 `404 subagent_not_found`(부작용 0건), 읽기 전용·권한 철회 `403 forbidden` / `401 unauthorized`(부작용 0건), `codex`·`agy` `controllable`/`controlId` 미노출 및 직접 호출 `409 subagent_not_controllable`(호출 0건), 전송 전 실행기 단절 `503 runner_unavailable`(호출·영속 기록 0건)을 확인한다.
    - 실행 중 동일 연결 중복 요청의 동일 `202` 반환(추가 호출 0건), 동시 두 연결 경합의 1건 접수 + 나머지 `409 subagent_stale`, 취소·자연 종료·실패 뒤 재요청의 `409 subagent_stale` 및 종료 결과 보존, `unknown` 뒤 재시작·재연결의 `409 subagent_stale` 및 새 `controlId` 미발급을 확인한다. 이 증거가 없는 제공자는 관찰 전용이다.
@@ -3088,6 +3088,10 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 ### 2026-12-20 · #1999 개인 계정 조회·철회와 직접 인증 인계
 
 §7.6·§11·§26.5·§26.10·§28에 PA02~PA20이 지켜야 할 계정 분리와 변경 승인 조건을 추가했다. 철회 후 재허용해도 과거 결과를 사용할 수 없다. PA01은 실행 권한을 열지 않는다. 소유자 결정으로 철회가 권한 변경에 우선한다. 연결이 달라져도 결과 미확인 작업에 새 승인을 발급하지 않는다.
+
+### 2026-12-20 · #1747 개별 자식 멈춤 실시간 연결 고정(`/ws` `hello.connectionId` + `X-AF-Connection-Id`)
+
+`#881` P1(`PR #1992 discussion_r4991103880`)과 1차 독립 리뷰에서 확인된 두 가지 구조적 결함 — (1) 원시 TCP 소켓 기반 바인딩이 `af-desk-server`의 5초 `HEADER_READ_TIMEOUT` 유휴 종료(`hyper 1.13`) 및 클라이언트 HTTP/1.1 연결 풀링과 충돌하는 문제, (2) `/ws`로 발급한 `controlId`가 같은 인증 주체(`Local`·동일 `Mobile` 세션)의 다른 HTTP 연결에서 탈취될 수 있던 문제 — 을 근본 해결하기 위해 2026-12-20 소유자 `§8` 승인(옵션 B)에 따라 `§33.1`을 개정했다. 쓰기 가능한 인증 `/ws` 연결의 `hello` JSON 프레임에 서버 발급 메모리 전용 불투명 `"connectionId"`(`wsc_` 접두사, `mobile:readonly` 생략)를 추가하고, HTTP 세션 항목 조회(`GET /api/sessions/:id`·`/snapshot`·`/threads/:threadId/items`)와 `POST /api/sessions/:sessionId/subagents/stop`(본문 `{"itemId","controlId"}` 유지) 모두 요청 헤더 `X-AF-Connection-Id`가 같은 인증 주체의 살아 있는 `/ws` 연결과 일치할 때만 허용한다(헤더 누락·불일치·종료 시 조회는 `controlId` 생략, 멈춤은 `§33.1.5` 9행 `409 subagent_stale`·부작용 0건). `/ws` 종료·인증 철회 시 해당 `connectionId`에 묶인 모든 `controlId`만 연결별 색인으로 조회해 즉시 폐기하며, `§0` 중단·고장 모델 및 `design/model/src/bin/abort_model` 불변식은 무변경이다. 영향 범위는 `af-desk-server`, `af-journey-runner`, `desk-protocol`, `desk-gpui`, 웹·Android·iOS다.
 
 ### 2026-12-20 · #1984 공식 CLI 최신 버전 조회 출처 표 편입(`§32.4`)
 

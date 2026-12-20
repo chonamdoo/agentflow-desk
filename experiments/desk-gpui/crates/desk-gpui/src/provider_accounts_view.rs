@@ -9,22 +9,22 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use desk_protocol::{
-    AccountAuthState, AccountLoginCommandResponse, CapabilityId, HostDeploymentKind,
-    ProviderAccountAuthMode, ProviderAccountWithStatus, ProviderCliUpdateOutcome,
-    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderInfo, ProviderRegistry,
-    RateLimitWindow, Snapshot, is_capability_available,
+    AccountAuthState, AccountLoginCommandResponse, AccountVerificationState, CapabilityId,
+    HostDeploymentKind, ProviderAccountAuthMode, ProviderAccountImpactResponse,
+    ProviderAccountWithStatus, ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderInfo,
+    ProviderRegistry, RateLimitWindow, Snapshot, is_capability_available,
 };
 use gpui::{
-    Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div,
-    prelude::*, px, rgb, rgba,
+    Div, FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*,
+    px, rgb, rgba,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusTone, ThemePalette, danger_pill_colors, genui, primary_action_style, radius, space,
-    status_pill, type_scale,
+    StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, space, status_pill,
+    type_scale,
 };
 use crate::ui_components::{
     quota_period_name, quota_reading, quota_reset_label, quota_reset_passed,
@@ -131,23 +131,419 @@ pub fn extract_disabled_providers_from_settings(settings: &Value) -> Vec<String>
         .unwrap_or_default()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProviderSettingsTab {
+    #[default]
+    Accounts,
+    CliUpdates,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountImpactActionMode {
+    Logout,
+    Disconnect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountImpactDialogState {
+    pub account_id: String,
+    pub mode: AccountImpactActionMode,
+    pub loading: bool,
+    pub submitting: bool,
+    pub impact: Option<ProviderAccountImpactResponse>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderAccountRecoveryKind {
+    Transient,
+    PermissionDenied,
+    LoginExpired,
+    AccountMismatch,
+    DeviceRevoked,
+    UsageFailed,
+    LimitExhausted,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderAccountRecoveryGuide {
+    pub kind: ProviderAccountRecoveryKind,
+    pub dedupe_key: String,
+    pub title: String,
+    pub detail: String,
+    pub allow_cli_relogin: bool,
+}
+
+pub const ACCOUNT_ALIAS_MAX_CHARS: usize = 14;
+
+pub fn default_account_number(
+    item: &ProviderAccountWithStatus,
+    same_provider_items: &[&ProviderAccountWithStatus],
+) -> i64 {
+    if let Some(n) = item.account.default_display_number
+        && n > 0
+    {
+        return n;
+    }
+    let mut ordered: Vec<&ProviderAccountWithStatus> = same_provider_items.to_vec();
+    ordered.sort_by(|a, b| {
+        a.account
+            .priority
+            .cmp(&b.account.priority)
+            .then_with(|| a.account.id.cmp(&b.account.id))
+    });
+    ordered
+        .iter()
+        .position(|entry| entry.account.id == item.account.id)
+        .map(|idx| (idx + 1) as i64)
+        .unwrap_or(1)
+}
+
+pub fn default_account_number_label(
+    item: &ProviderAccountWithStatus,
+    same_provider_items: &[&ProviderAccountWithStatus],
+) -> String {
+    format!("계정 {}", default_account_number(item, same_provider_items))
+}
+
+pub fn effective_account_display_name(
+    item: &ProviderAccountWithStatus,
+    same_provider_items: &[&ProviderAccountWithStatus],
+) -> String {
+    if let Some(alias) = item
+        .account
+        .display_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return alias.to_string();
+    }
+    let trimmed = item.account.label.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    default_account_number_label(item, same_provider_items)
+}
+
+fn is_valid_alias_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, ' ' | '_' | '.' | '-')
+}
+
+fn is_reserved_account_number(value: &str) -> bool {
+    value
+        .strip_prefix("계정 ")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+pub fn normalize_alias_nfc(input: &str) -> String {
+    const S_BASE: u32 = 0xAC00;
+    const L_BASE: u32 = 0x1100;
+    const V_BASE: u32 = 0x1161;
+    const T_BASE: u32 = 0x11A7;
+    const L_COUNT: u32 = 19;
+    const V_COUNT: u32 = 21;
+    const T_COUNT: u32 = 28;
+    const N_COUNT: u32 = V_COUNT * T_COUNT;
+    const S_COUNT: u32 = L_COUNT * N_COUNT;
+
+    let mut out: Vec<char> = Vec::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        if let Some(&prev) = out.last() {
+            let prev_code = prev as u32;
+            if (L_BASE..L_BASE + L_COUNT).contains(&prev_code)
+                && (V_BASE..V_BASE + V_COUNT).contains(&code)
+            {
+                let l_idx = prev_code - L_BASE;
+                let v_idx = code - V_BASE;
+                if let Some(composed) = char::from_u32(S_BASE + (l_idx * V_COUNT + v_idx) * T_COUNT)
+                {
+                    *out.last_mut().expect("non-empty") = composed;
+                    continue;
+                }
+            } else if (S_BASE..S_BASE + S_COUNT).contains(&prev_code)
+                && (prev_code - S_BASE) % T_COUNT == 0
+                && (T_BASE + 1..T_BASE + T_COUNT).contains(&code)
+            {
+                let t_idx = code - T_BASE;
+                if let Some(composed) = char::from_u32(prev_code + t_idx) {
+                    *out.last_mut().expect("non-empty") = composed;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out.into_iter().collect()
+}
+
+pub fn validate_account_alias(
+    raw_input: &str,
+    target: Option<&ProviderAccountWithStatus>,
+    same_provider_items: &[&ProviderAccountWithStatus],
+) -> Result<(Option<String>, String), String> {
+    let base_num = match target {
+        Some(item) => default_account_number(item, same_provider_items),
+        None => (same_provider_items.len() + 1) as i64,
+    };
+    let base_label = format!("계정 {base_num}");
+    let nfc_input = normalize_alias_nfc(raw_input);
+    let collapsed = nfc_input
+        .trim()
+        .split(' ')
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() || collapsed == base_label {
+        return Ok((None, base_label));
+    }
+    if collapsed.chars().count() > ACCOUNT_ALIAS_MAX_CHARS
+        || !collapsed.chars().all(is_valid_alias_char)
+    {
+        return Err("글자, 숫자, 공백, 점, 밑줄, 붙임표로 14자까지 입력하세요.".to_string());
+    }
+    if is_reserved_account_number(&collapsed) && collapsed != base_label {
+        return Err("이 서비스에서 다른 계정과 겹치지 않는 별칭을 입력하세요.".to_string());
+    }
+    let has_conflict = same_provider_items.iter().any(|other| {
+        if let Some(t) = target
+            && other.account.id == t.account.id
+        {
+            return false;
+        }
+        let other_display =
+            normalize_alias_nfc(&effective_account_display_name(other, same_provider_items));
+        let other_base =
+            normalize_alias_nfc(&default_account_number_label(other, same_provider_items));
+        other_display == collapsed || other_base == collapsed
+    });
+    if has_conflict {
+        return Err("이 서비스에서 다른 계정과 겹치지 않는 별칭을 입력하세요.".to_string());
+    }
+    Ok((Some(collapsed.clone()), collapsed))
+}
+
+pub fn classify_account_recovery(
+    item: &ProviderAccountWithStatus,
+    provider_display_name: &str,
+    same_provider_items: &[&ProviderAccountWithStatus],
+    account_marked_expired: bool,
+) -> Option<ProviderAccountRecoveryGuide> {
+    let display = effective_account_display_name(item, same_provider_items);
+    let full_label = format!("{provider_display_name} · {display}");
+    let auth_gen = item
+        .status
+        .auth_generation
+        .or(item.account.auth_generation)
+        .unwrap_or(0);
+    let dedupe_key = format!("{}:{auth_gen}", item.account.id);
+    match item.status.failure_class.as_deref() {
+        Some("mobile_unpaired") => {
+            return Some(ProviderAccountRecoveryGuide {
+                kind: ProviderAccountRecoveryKind::DeviceRevoked,
+                dedupe_key,
+                title: "이 기기의 연결이 해제됐어요".to_string(),
+                detail: "기기 연결 설정에서 다시 페어링하세요.".to_string(),
+                allow_cli_relogin: false,
+            });
+        }
+        Some("account_org_mismatch") => {
+            return Some(ProviderAccountRecoveryGuide {
+                kind: ProviderAccountRecoveryKind::AccountMismatch,
+                dedupe_key,
+                title: "이 대화와 연결된 계정이 달라요".to_string(),
+                detail: format!("{full_label} 계정을 확인할 때까지 전송을 멈춥니다."),
+                allow_cli_relogin: false,
+            });
+        }
+        Some("workspace_permission_denied" | "model_restricted") => {
+            return Some(ProviderAccountRecoveryGuide {
+                kind: ProviderAccountRecoveryKind::PermissionDenied,
+                dedupe_key,
+                title: "이 계정에는 요청한 작업 권한이 없어요".to_string(),
+                detail: format!("{full_label}의 권한을 확인하세요."),
+                allow_cli_relogin: false,
+            });
+        }
+        Some("cli_auth_expired") => {
+            return Some(ProviderAccountRecoveryGuide {
+                kind: ProviderAccountRecoveryKind::LoginExpired,
+                dedupe_key,
+                title: format!("{full_label}에 다시 로그인하세요"),
+                detail: "다른 계정과 작성 중인 초안은 유지됩니다.".to_string(),
+                allow_cli_relogin: true,
+            });
+        }
+        Some("host_disconnect" | "auth_check_delayed" | "network_error" | "os_keychain_locked") => {
+            return Some(ProviderAccountRecoveryGuide {
+                kind: ProviderAccountRecoveryKind::Transient,
+                dedupe_key,
+                title: "연결을 다시 확인하고 있어요".to_string(),
+                detail: "화면을 유지합니다. 확인이 끝날 때까지 전송하지 않습니다.".to_string(),
+                allow_cli_relogin: false,
+            });
+        }
+        Some("subscription_limit_exhausted") => {
+            return Some(ProviderAccountRecoveryGuide {
+                kind: ProviderAccountRecoveryKind::LimitExhausted,
+                dedupe_key,
+                title: format!("{full_label} 구독 한도에 도달했어요"),
+                detail:
+                    "다른 계정으로 자동 전환하지 않습니다. 초기화 뒤 같은 계정으로 다시 시도하세요."
+                        .to_string(),
+                allow_cli_relogin: false,
+            });
+        }
+        Some("usage_api_failed") => {
+            return Some(ProviderAccountRecoveryGuide {
+                kind: ProviderAccountRecoveryKind::UsageFailed,
+                dedupe_key,
+                title: "지금은 사용량을 확인할 수 없어요".to_string(),
+                detail: item
+                    .status
+                    .usage
+                    .as_ref()
+                    .and_then(|u| u.fetched_at.as_deref())
+                    .or(item.status.last_checked_at.as_deref())
+                    .map(|ts| format!("마지막 확인 시각: {ts}"))
+                    .unwrap_or_else(|| "마지막 확인 시각 미제공".to_string()),
+                allow_cli_relogin: false,
+            });
+        }
+        _ => {}
+    }
+    if account_marked_expired
+        || item.status.verification_state == Some(AccountVerificationState::NeedsLogin)
+        || item.status.auth_state == AccountAuthState::NeedsLogin
+    {
+        return Some(ProviderAccountRecoveryGuide {
+            kind: ProviderAccountRecoveryKind::LoginExpired,
+            dedupe_key,
+            title: format!("{full_label}에 다시 로그인하세요"),
+            detail: "다른 계정과 작성 중인 초안은 유지됩니다.".to_string(),
+            allow_cli_relogin: true,
+        });
+    }
+    if item.status.verification_state == Some(AccountVerificationState::Unsupported) {
+        return Some(ProviderAccountRecoveryGuide {
+            kind: ProviderAccountRecoveryKind::Unsupported,
+            dedupe_key,
+            title: "다중 프로필 격리를 확인할 수 없어요".to_string(),
+            detail: "이 환경에서는 공식 단일 호스트 로그인만 지원합니다.".to_string(),
+            allow_cli_relogin: false,
+        });
+    }
+    None
+}
+
+pub fn impact_snapshot_changed(
+    before: &ProviderAccountImpactResponse,
+    after: &ProviderAccountImpactResponse,
+) -> bool {
+    let proj_a: Vec<&str> = before
+        .affected_projects
+        .iter()
+        .map(|p| p.project_id.as_str())
+        .collect();
+    let proj_b: Vec<&str> = after
+        .affected_projects
+        .iter()
+        .map(|p| p.project_id.as_str())
+        .collect();
+    let jobs_a: Vec<&str> = before
+        .affected_scheduled_jobs
+        .iter()
+        .map(|j| j.id.as_str())
+        .collect();
+    let jobs_b: Vec<&str> = after
+        .affected_scheduled_jobs
+        .iter()
+        .map(|j| j.id.as_str())
+        .collect();
+    let auto_a: Vec<&str> = before
+        .affected_automations
+        .iter()
+        .map(|a| a.id.as_str())
+        .collect();
+    let auto_b: Vec<&str> = after
+        .affected_automations
+        .iter()
+        .map(|a| a.id.as_str())
+        .collect();
+    proj_a != proj_b
+        || jobs_a != jobs_b
+        || auto_a != auto_b
+        || before.blocking_work.running_turns != after.blocking_work.running_turns
+        || before.blocking_work.pending_approvals != after.blocking_work.pending_approvals
+        || before.preserved_records.session_count != after.preserved_records.session_count
+        || before.preserved_records.usage_record_count != after.preserved_records.usage_record_count
+        || before.preserved_records.usage_records_preserved
+            != after.preserved_records.usage_records_preserved
+        || before.capabilities.individual_logout_supported
+            != after.capabilities.individual_logout_supported
+        || before.capabilities.disconnect_supported != after.capabilities.disconnect_supported
+}
+
 #[derive(Debug, Clone)]
 pub enum ProviderSettingsAction {
     OpenSetup,
     OpenAddAccount,
-    ToggleProviderEnabled { id: String, enabled: bool },
-    ToggleAccountEnabled { id: String, enabled: bool },
+    OpenRenameAlias {
+        account_id: String,
+    },
+    SelectTab(ProviderSettingsTab),
+    ToggleProviderEnabled {
+        id: String,
+        enabled: bool,
+    },
+    ToggleAccountEnabled {
+        id: String,
+        enabled: bool,
+    },
     ReorderAccounts(Vec<String>),
     ProbeAccount(String),
     ShowLoginCommand(String),
     CopyLoginCommand(String),
     OpenLoginCommandInTerminal(AccountLoginCommandResponse),
     DeleteAccount(String),
+    RequestAccountImpact {
+        account_id: String,
+        mode: AccountImpactActionMode,
+    },
+    ConfirmLogoutAccount {
+        account_id: String,
+        expected_impact: ProviderAccountImpactResponse,
+    },
+    ConfirmDisconnectAccount {
+        account_id: String,
+        expected_impact: ProviderAccountImpactResponse,
+    },
+    DismissImpactDialog,
+    RenameAccountAlias {
+        account_id: String,
+        alias: Option<String>,
+    },
+    SetProjectDefaultAccount {
+        project_id: String,
+        provider_kind: String,
+        account_id: Option<String>,
+    },
     DismissLoginCommand,
     PatchFailoverSettings(Value),
     TriggerProviderCliUpdate(String),
-    ReinstallAfRoot { provider_id: String, root: String },
+    ReinstallAfRoot {
+        provider_id: String,
+        root: String,
+    },
     ReloadProviderCliUpdate(String),
+    RequestProviderCliAutoUpdateConsent(String),
+    CancelProviderCliAutoUpdateConsent,
+    SetProviderCliAutoUpdate {
+        provider_id: String,
+        enabled: bool,
+    },
 }
 
 pub const ACCOUNT_FAILOVER_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
@@ -294,7 +690,19 @@ pub struct ProviderAccountsViewState {
     pub login_command: Option<AccountLoginCommandResponse>,
     pub login_command_notice: Option<String>,
     pub auth_expired_providers: std::collections::HashSet<String>,
+    pub auth_expired_accounts: std::collections::HashSet<String>,
+    pub active_tab: ProviderSettingsTab,
+    pub pending_impact: Option<AccountImpactDialogState>,
+    pub active_project_id: Option<String>,
+    pub active_project_name: Option<String>,
+    pub active_project_default_accounts: BTreeMap<String, String>,
+    pub multi_account_login_available: bool,
     pub cli_update_available: bool,
+    pub cli_auto_update_available: bool,
+    pub cli_auto_update_settings: BTreeMap<String, bool>,
+    pub cli_auto_update_pending_consent: Option<String>,
+    pub cli_auto_update_saving: HashSet<String>,
+    pub cli_update_triggering: HashSet<String>,
     pub cli_updates: BTreeMap<String, ProviderCliUpdateStatus>,
     pub cli_update_fetched_generation: Option<u64>,
     pub cli_update_fetched_providers: HashSet<String>,
@@ -324,7 +732,19 @@ impl Default for ProviderAccountsViewState {
             login_command: None,
             login_command_notice: None,
             auth_expired_providers: std::collections::HashSet::new(),
+            auth_expired_accounts: std::collections::HashSet::new(),
+            active_tab: ProviderSettingsTab::Accounts,
+            pending_impact: None,
+            active_project_id: None,
+            active_project_name: None,
+            active_project_default_accounts: BTreeMap::new(),
+            multi_account_login_available: false,
             cli_update_available: false,
+            cli_auto_update_available: false,
+            cli_auto_update_settings: BTreeMap::new(),
+            cli_auto_update_pending_consent: None,
+            cli_auto_update_saving: HashSet::new(),
+            cli_update_triggering: HashSet::new(),
             cli_updates: BTreeMap::new(),
             cli_update_errors: BTreeMap::new(),
             cli_reinstalling_root: None,
@@ -396,11 +816,44 @@ impl ProviderAccountsViewState {
         self.registry = snap.provider_registry();
         self.installed_providers = snap.runner.providers.clone();
         self.sync_from_settings(&snap.settings);
+        let preferred_project_id = self.active_project_id.clone();
+        self.sync_active_project(preferred_project_id.as_deref(), &snap.projects);
+        self.multi_account_login_available = is_capability_available(
+            snap.capabilities.as_ref(),
+            CapabilityId::ProvidersMultiAccountLogin,
+        );
         self.cli_update_available =
             is_capability_available(snap.capabilities.as_ref(), CapabilityId::ProvidersCliUpdate);
+        self.cli_auto_update_available = is_capability_available(
+            snap.capabilities.as_ref(),
+            CapabilityId::ProvidersCliAutoUpdate,
+        );
         if !self.cli_update_available {
             self.cli_update_fetched_generation = None;
             self.cli_update_fetched_providers.clear();
+        }
+    }
+
+    pub fn sync_active_project(
+        &mut self,
+        preferred_project_id: Option<&str>,
+        projects: &[desk_protocol::Project],
+    ) {
+        let selected = preferred_project_id
+            .and_then(|pid| {
+                projects
+                    .iter()
+                    .find(|p| p.id == pid && p.archived_at.is_none())
+            })
+            .or_else(|| projects.iter().find(|p| p.archived_at.is_none()));
+        if let Some(proj) = selected {
+            self.active_project_id = Some(proj.id.clone());
+            self.active_project_name = Some(proj.name.clone());
+            self.active_project_default_accounts = proj.default_accounts.clone();
+        } else {
+            self.active_project_id = None;
+            self.active_project_name = None;
+            self.active_project_default_accounts.clear();
         }
     }
 
@@ -413,6 +866,9 @@ impl ProviderAccountsViewState {
         if self.cli_update_fetched_generation != Some(generation) {
             self.cli_update_fetched_generation = Some(generation);
             self.cli_update_fetched_providers.clear();
+            self.cli_auto_update_saving.clear();
+            self.cli_auto_update_pending_consent = None;
+            self.cli_update_triggering.clear();
         }
         let mut pending = Vec::new();
         for provider in &self.installed_providers {
@@ -432,6 +888,7 @@ impl ProviderAccountsViewState {
         result: Result<ProviderCliUpdateStatus, String>,
         clear_error: bool,
     ) {
+        self.cli_update_triggering.remove(&provider_id);
         match result {
             Ok(status) => {
                 if clear_error {
@@ -448,6 +905,19 @@ impl ProviderAccountsViewState {
     pub fn sync_from_settings(&mut self, settings: &Value) {
         self.disabled_providers = extract_disabled_providers_from_settings(settings);
         self.account_failover = AccountFailoverSettings::from_settings_value(settings);
+        self.cli_auto_update_settings = settings
+            .get("providers")
+            .and_then(|p| p.get("cliAutoUpdate"))
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, val)| {
+                        let enabled = val.get("enabled").and_then(Value::as_bool)?;
+                        Some((key.trim().to_ascii_lowercase(), enabled))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     }
 
     pub fn is_provider_disabled(&self, provider_id: &str) -> bool {
@@ -468,6 +938,24 @@ impl ProviderAccountsViewState {
         }
     }
 
+    pub fn mark_account_auth_expired(&mut self, account_id: &str) {
+        let trimmed = account_id.trim();
+        if !trimmed.is_empty() {
+            self.auth_expired_accounts.insert(trimmed.to_string());
+        }
+    }
+
+    pub fn clear_account_auth_expired(&mut self, account_id: &str) {
+        let trimmed = account_id.trim();
+        if !trimmed.is_empty() {
+            self.auth_expired_accounts.remove(trimmed);
+        }
+    }
+
+    pub fn is_account_auth_expired(&self, account_id: &str) -> bool {
+        self.auth_expired_accounts.contains(account_id.trim())
+    }
+
     fn provider_reauth_state(&self, provider_id: &str) -> (bool, Option<String>) {
         let norm = self.registry.normalize_or_raw(provider_id);
         let matching: Vec<&ProviderAccountWithStatus> = self
@@ -484,21 +972,30 @@ impl ProviderAccountsViewState {
             return (runtime_expired, None);
         }
         let has_ready = !runtime_expired
-            && matching
-                .iter()
-                .any(|a| a.status.auth_state == AccountAuthState::Ready);
+            && matching.iter().any(|a| {
+                let is_ready = a.status.verification_state
+                    == Some(AccountVerificationState::Verified)
+                    || a.status.auth_state == AccountAuthState::Ready;
+                is_ready && !self.auth_expired_accounts.contains(&a.account.id)
+            });
         if has_ready {
             return (false, None);
         }
         let reauth_target = matching
             .iter()
-            .find(|a| a.status.auth_state == AccountAuthState::NeedsLogin)
+            .find(|a| {
+                self.auth_expired_accounts.contains(&a.account.id)
+                    || a.status.verification_state == Some(AccountVerificationState::NeedsLogin)
+                    || a.status.auth_state == AccountAuthState::NeedsLogin
+            })
             .or_else(|| matching.first())
             .map(|a| a.account.id.clone());
         let needs = runtime_expired
-            || matching
-                .iter()
-                .any(|a| a.status.auth_state == AccountAuthState::NeedsLogin);
+            || matching.iter().any(|a| {
+                self.auth_expired_accounts.contains(&a.account.id)
+                    || a.status.verification_state == Some(AccountVerificationState::NeedsLogin)
+                    || a.status.auth_state == AccountAuthState::NeedsLogin
+            });
         (needs, reauth_target)
     }
 
@@ -1866,7 +2363,17 @@ fn render_provider_accounts_settings_observed_internal(
                                         .line_height(px(type_scale::legacy::LH_17_5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(palette.text_primary))
-                                        .child(acct.label.clone()),
+                                        .child(effective_account_display_name(
+                                            item,
+                                            &state
+                                                .accounts
+                                                .iter()
+                                                .filter(|entry| {
+                                                    entry.account.provider_kind
+                                                        == acct.provider_kind
+                                                })
+                                                .collect::<Vec<_>>(),
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -1928,6 +2435,44 @@ fn render_provider_accounts_settings_observed_internal(
                                 ),
                         )
                         .when_some(
+                            classify_account_recovery(
+                                item,
+                                &display_provider_name(&state.registry, &acct.provider_kind),
+                                &state
+                                    .accounts
+                                    .iter()
+                                    .filter(|entry| {
+                                        entry.account.provider_kind == acct.provider_kind
+                                    })
+                                    .collect::<Vec<_>>(),
+                                state.is_account_auth_expired(&acct.id),
+                            ),
+                            |col, guide| {
+                                let tone_color = match guide.kind {
+                                    ProviderAccountRecoveryKind::LoginExpired
+                                    | ProviderAccountRecoveryKind::AccountMismatch
+                                    | ProviderAccountRecoveryKind::DeviceRevoked
+                                    | ProviderAccountRecoveryKind::PermissionDenied => {
+                                        palette.failed
+                                    }
+                                    ProviderAccountRecoveryKind::LimitExhausted
+                                    | ProviderAccountRecoveryKind::Transient
+                                    | ProviderAccountRecoveryKind::UsageFailed => palette.needs,
+                                    ProviderAccountRecoveryKind::Unsupported => {
+                                        palette.text_tertiary
+                                    }
+                                };
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(space::S9U))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(tone_color))
+                                        .child(format!("{} · {}", guide.title, guide.detail)),
+                                )
+                            },
+                        )
+                        .when_some(
                             status
                                 .error_message
                                 .as_deref()
@@ -1982,7 +2527,10 @@ fn render_provider_accounts_settings_observed_internal(
             if acct.auth_mode == ProviderAccountAuthMode::SubscriptionCli {
                 let cb = on_action.clone();
                 let id = acct.id.clone();
-                let login_txt = if status.auth_state == AccountAuthState::NeedsLogin {
+                let expired = state.is_account_auth_expired(&acct.id)
+                    || status.verification_state == Some(AccountVerificationState::NeedsLogin)
+                    || status.auth_state == AccountAuthState::NeedsLogin;
+                let login_txt = if expired {
                     "다시 로그인"
                 } else {
                     "로그인"
@@ -1992,6 +2540,19 @@ fn render_provider_accounts_settings_observed_internal(
                     ("acct-login", idx),
                     login_txt,
                     move || cb(ProviderSettingsAction::ShowLoginCommand(id.clone())),
+                ));
+                let logout_cb = on_action.clone();
+                let logout_id = acct.id.clone();
+                actions_row = actions_row.child(small_btn(
+                    palette,
+                    ("acct-logout", idx),
+                    "로그아웃",
+                    move || {
+                        logout_cb(ProviderSettingsAction::RequestAccountImpact {
+                            account_id: logout_id.clone(),
+                            mode: AccountImpactActionMode::Logout,
+                        })
+                    },
                 ));
             }
             {
@@ -2032,18 +2593,300 @@ fn render_provider_accounts_settings_observed_internal(
                     },
                 ));
             }
+            {
+                let rename_cb = on_action.clone();
+                let rename_id = acct.id.clone();
+                actions_row = actions_row.child(small_btn(
+                    palette,
+                    ("acct-alias-rename", idx),
+                    "별칭 바꾸기",
+                    move || {
+                        rename_cb(ProviderSettingsAction::OpenRenameAlias {
+                            account_id: rename_id.clone(),
+                        })
+                    },
+                ));
+            }
+            if acct
+                .display_alias
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|alias| !alias.is_empty())
+            {
+                let reset_cb = on_action.clone();
+                let reset_id = acct.id.clone();
+                actions_row = actions_row.child(small_btn(
+                    palette,
+                    ("acct-alias-reset", idx),
+                    "기본 이름으로",
+                    move || {
+                        reset_cb(ProviderSettingsAction::RenameAccountAlias {
+                            account_id: reset_id.clone(),
+                            alias: None,
+                        })
+                    },
+                ));
+            }
+            if state.multi_account_login_available
+                && let Some(project_id) = state.active_project_id.clone()
+                && acct.enabled
+            {
+                let is_proj_default = state
+                    .active_project_default_accounts
+                    .get(&acct.provider_kind)
+                    .map(String::as_str)
+                    == Some(acct.id.as_str());
+                let def_cb = on_action.clone();
+                let def_provider = acct.provider_kind.clone();
+                let def_account = (!is_proj_default).then(|| acct.id.clone());
+                let def_label = if is_proj_default {
+                    "프로젝트 기본값 해제"
+                } else {
+                    "프로젝트 기본값"
+                };
+                actions_row = actions_row.child(small_btn(
+                    palette,
+                    ("acct-proj-default", idx),
+                    def_label,
+                    move || {
+                        def_cb(ProviderSettingsAction::SetProjectDefaultAccount {
+                            project_id: project_id.clone(),
+                            provider_kind: def_provider.clone(),
+                            account_id: def_account.clone(),
+                        })
+                    },
+                ));
+            }
             if !acct.id.starts_with("default:") {
                 let cb = on_action.clone();
                 let id = acct.id.clone();
-                actions_row =
-                    actions_row.child(small_btn(palette, ("acct-del", idx), "삭제", move || {
-                        cb(ProviderSettingsAction::DeleteAccount(id.clone()))
-                    }));
+                actions_row = actions_row.child(small_btn(
+                    palette,
+                    ("acct-del", idx),
+                    "연결 해제",
+                    move || {
+                        cb(ProviderSettingsAction::RequestAccountImpact {
+                            account_id: id.clone(),
+                            mode: AccountImpactActionMode::Disconnect,
+                        })
+                    },
+                ));
             }
 
             row = row.child(actions_row);
             accounts_card = accounts_card.child(row);
         }
+    }
+
+    if let Some(impact_state) = &state.pending_impact {
+        let cancel_cb = on_action.clone();
+        let confirm_cb = on_action.clone();
+        let mode = impact_state.mode;
+        let target_id = impact_state.account_id.clone();
+        let heading = match mode {
+            AccountImpactActionMode::Logout => "이 계정만 공식 로그아웃할까요?",
+            AccountImpactActionMode::Disconnect => "이 앱에서 계정 연결을 해제할까요?",
+        };
+        let mut impact_box = div()
+            .id("account-impact-preview-box")
+            .w_full()
+            .p(px(space::S3U))
+            .rounded(px(radius::LG))
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .flex_col()
+            .gap(px(space::S2U))
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.text_primary))
+                    .child(heading),
+            );
+        if impact_state.loading {
+            impact_box = impact_box
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child("영향 범위를 확인하는 중입니다…"),
+                )
+                .child(render_wrap_row_tight().child(small_btn(
+                    palette,
+                    "account-impact-cancel-loading",
+                    "취소",
+                    move || cancel_cb(ProviderSettingsAction::DismissImpactDialog),
+                )));
+        } else if let Some(err) = &impact_state.error {
+            impact_box = impact_box
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.failed))
+                        .child(err.clone()),
+                )
+                .child(render_wrap_row_tight().child(small_btn(
+                    palette,
+                    "account-impact-cancel-error",
+                    "취소",
+                    move || cancel_cb(ProviderSettingsAction::DismissImpactDialog),
+                )));
+        } else if let Some(impact) = &impact_state.impact {
+            let projects_text = if impact.affected_projects.is_empty() {
+                "없음 (0개)".to_string()
+            } else {
+                impact
+                    .affected_projects
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let jobs_text = if impact.affected_scheduled_jobs.is_empty() {
+                "없음 (0개)".to_string()
+            } else {
+                impact
+                    .affected_scheduled_jobs
+                    .iter()
+                    .map(|j| j.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let automations_text = if impact.affected_automations.is_empty() {
+                "없음 (0개)".to_string()
+            } else {
+                impact
+                    .affected_automations
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let usage_text = match impact.preserved_records.usage_record_count {
+                Some(count) => format!("{count}건 보존"),
+                None if impact.preserved_records.usage_records_preserved => "보존됨".to_string(),
+                None => "기록 없음".to_string(),
+            };
+            let rows = [
+                ("영향받는 프로젝트", projects_text),
+                ("예약 작업", jobs_text),
+                ("자동화 · 워크플로", automations_text),
+                (
+                    "실행 중인 작업",
+                    format!("{}건", impact.blocking_work.running_turns),
+                ),
+                (
+                    "승인 대기",
+                    format!("{}건", impact.blocking_work.pending_approvals),
+                ),
+                (
+                    "보존되는 대화",
+                    format!("{}건 유지", impact.preserved_records.session_count),
+                ),
+                ("보존되는 사용량 기록", usage_text),
+            ];
+            for (label, value) in rows {
+                impact_box = impact_box.child(
+                    render_wrap_row_between()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .text_color(rgb(palette.text_tertiary))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(palette.text_primary))
+                                .child(value),
+                        ),
+                );
+            }
+            let busy = impact.blocking_work.running_turns > 0
+                || impact.blocking_work.pending_approvals > 0;
+            let unsupported = (mode == AccountImpactActionMode::Logout
+                && !impact.capabilities.individual_logout_supported)
+                || (mode == AccountImpactActionMode::Disconnect
+                    && !impact.capabilities.disconnect_supported);
+            if unsupported {
+                let unsupported_msg = match mode {
+                    AccountImpactActionMode::Logout => {
+                        "이 서비스는 공식 개별 로그아웃을 지원하지 않습니다. 전체 로그아웃을 대신 실행하지 않습니다."
+                    }
+                    AccountImpactActionMode::Disconnect => {
+                        "이 계정은 앱 연결 해제를 지원하지 않습니다."
+                    }
+                };
+                impact_box = impact_box.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.failed))
+                        .child(unsupported_msg),
+                );
+            } else if busy {
+                impact_box = impact_box.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.needs))
+                        .child("실행 중인 작업이나 승인 대기가 끝난 뒤 다시 시도하세요."),
+                );
+            }
+            let submitting = impact_state.submitting;
+            let mut btn_row = render_wrap_row_tight().child(small_btn(
+                palette,
+                "account-impact-cancel",
+                "취소",
+                move || {
+                    if !submitting {
+                        cancel_cb(ProviderSettingsAction::DismissImpactDialog);
+                    }
+                },
+            ));
+            if !busy && !unsupported {
+                let confirm_label = match (mode, submitting) {
+                    (_, true) => "처리 중…",
+                    (AccountImpactActionMode::Logout, false) => "이 계정 로그아웃",
+                    (AccountImpactActionMode::Disconnect, false) => "앱 연결 해제",
+                };
+                let expected_impact = impact.clone();
+                btn_row = btn_row.child(small_btn(
+                    palette,
+                    "account-impact-confirm",
+                    confirm_label,
+                    move || {
+                        if submitting {
+                            return;
+                        }
+                        match mode {
+                            AccountImpactActionMode::Logout => {
+                                confirm_cb(ProviderSettingsAction::ConfirmLogoutAccount {
+                                    account_id: target_id.clone(),
+                                    expected_impact: expected_impact.clone(),
+                                })
+                            }
+                            AccountImpactActionMode::Disconnect => {
+                                confirm_cb(ProviderSettingsAction::ConfirmDisconnectAccount {
+                                    account_id: target_id.clone(),
+                                    expected_impact: expected_impact.clone(),
+                                })
+                            }
+                        }
+                    },
+                ));
+            }
+            impact_box = impact_box.child(btn_row);
+        } else {
+            impact_box = impact_box.child(small_btn(
+                palette,
+                "account-impact-close",
+                "닫기",
+                move || cancel_cb(ProviderSettingsAction::DismissImpactDialog),
+            ));
+        }
+        accounts_card = accounts_card.child(impact_box);
     }
 
     if let Some(cmd) = &state.login_command {
@@ -2288,292 +3131,6 @@ fn render_provider_accounts_settings_observed_internal(
         })
     });
 
-    let now_ts = chrono::Utc::now().timestamp();
-    let failover_windows = state.account_windows(now_ts);
-    let mut failover_card = render_raised_settings_card(palette)
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(space::S1U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::legacy::T13_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.text_primary))
-                        .child("한도 소진 시 계정 자동 전환"),
-                )
-                .child(
-                    div()
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child(if state.is_b_off {
-                            "안전 차단 모드에서 자동 백업 전환과 잔여량 정렬·배지가 비활성화되었습니다. 한도 도달 시 수동으로 전환해 주세요."
-                        } else {
-                            "기본값 꺼짐 · 한도 오류 시에만 등록된 백업 계정 순서로 전환합니다. 자동 전환은 각 프로바이더의 이용 정책과 충돌할 수 있으며, 계정 제한 위험은 사용자 본인 계정에 귀속됩니다."
-                        }),
-                ),
-        );
-
-    for (p_idx, provider_id) in ACCOUNT_FAILOVER_PROVIDERS.iter().enumerate() {
-        let policy = state
-            .account_failover
-            .policy_for(provider_id)
-            .cloned()
-            .unwrap_or_default();
-        let provider_name = if state.registry.resolve(provider_id).is_some() {
-            display_provider_name(&state.registry, provider_id)
-        } else {
-            match *provider_id {
-                "claude" => "Claude".to_string(),
-                "codex" => "Codex".to_string(),
-                "agy" => "Antigravity".to_string(),
-                other => other.to_string(),
-            }
-        };
-        let provider_disabled = state.is_provider_disabled(provider_id);
-        let summary = if provider_disabled {
-            "비활성화된 프로바이더".to_string()
-        } else if state.is_b_off {
-            format!("백업 {}개", policy.backup_account_ids.len())
-        } else if policy.auto_switch_on_limit {
-            format!(
-                "자동 전환 켜짐 · 백업 {}개",
-                policy.backup_account_ids.len()
-            )
-        } else {
-            "자동 전환 꺼짐 (기본값) · 한도 도달 시 확인".to_string()
-        };
-
-        let mut provider_box = div()
-            .id(("failover-provider-card", p_idx))
-            .w_full()
-            .max_w_full()
-            .p(px(space::S3U))
-            .rounded(px(radius::LG))
-            .bg(rgb(palette.s2))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .flex()
-            .flex_col()
-            .gap(px(space::S2U))
-            .child(
-                div()
-                    .w_full()
-                    .max_w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
-                            .max_w_full()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S0_5U))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::UI))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.text_primary))
-                                    .child(provider_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::XS2))
-                                    .text_color(rgb(palette.text_tertiary))
-                                    .child(summary),
-                            ),
-                    )
-                    .when(!state.is_b_off, |hdr| {
-                        let cb = on_action.clone();
-                        let next = !policy.auto_switch_on_limit;
-                        let toggle_id: SharedString =
-                            format!("failover-toggle-{provider_id}").into();
-                        hdr.child(
-                            crate::ui_components::render_settings_switch(
-                                toggle_id,
-                                &format!("{provider_name} 자동 전환"),
-                                policy.auto_switch_on_limit,
-                                palette,
-                            )
-                            .on_click(move |_, _, _| {
-                                cb(ProviderSettingsAction::PatchFailoverSettings(
-                                    AccountFailoverSettings::patch_for_provider(
-                                        provider_id,
-                                        Some(next),
-                                        None,
-                                    ),
-                                ))
-                            }),
-                        )
-                    }),
-            );
-
-        let backups = state.backup_accounts_for_provider(provider_id);
-        if backups.is_empty() {
-            provider_box = provider_box.child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child("설정된 백업 계정이 없습니다."),
-            );
-        } else {
-            for (idx, (acct_id, maybe_acct)) in backups.into_iter().enumerate() {
-                let label = maybe_acct
-                    .map(|a| a.account.label.clone())
-                    .unwrap_or(acct_id);
-                let quota_badge = state.account_quota_badge(maybe_acct, &failover_windows, now_ts);
-                let mut left = div()
-                    .flex_1()
-                    .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
-                    .max_w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(space::S9U))
-                            .max_w_full()
-                            .truncate()
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .text_color(rgb(palette.text_primary))
-                            .child(format!("#{}  {}", idx + 1, label)),
-                    );
-                if let Some((badge_text, badge_tone)) = quota_badge {
-                    left = left.child(status_pill(palette, "●", badge_text, badge_tone));
-                }
-
-                let mut row = div()
-                    .id(("failover-backup-row", p_idx * 32 + idx))
-                    .w_full()
-                    .max_w_full()
-                    .px(px(space::S2_5U))
-                    .py(px(space::S1_5U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.s1))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
-                    .child(left);
-
-                let mut btns = div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1U));
-                if let Some(next_ids) = state.move_backup_account(provider_id, idx, -1) {
-                    let cb = on_action.clone();
-                    btns = btns.child(small_btn(
-                        palette,
-                        ("failover-up", p_idx * 32 + idx),
-                        "↑",
-                        move || {
-                            cb(ProviderSettingsAction::PatchFailoverSettings(
-                                AccountFailoverSettings::patch_for_provider(
-                                    provider_id,
-                                    None,
-                                    Some(&next_ids),
-                                ),
-                            ))
-                        },
-                    ));
-                }
-                if let Some(next_ids) = state.move_backup_account(provider_id, idx, 1) {
-                    let cb = on_action.clone();
-                    btns = btns.child(small_btn(
-                        palette,
-                        ("failover-down", p_idx * 32 + idx),
-                        "↓",
-                        move || {
-                            cb(ProviderSettingsAction::PatchFailoverSettings(
-                                AccountFailoverSettings::patch_for_provider(
-                                    provider_id,
-                                    None,
-                                    Some(&next_ids),
-                                ),
-                            ))
-                        },
-                    ));
-                }
-                if let Some(next_ids) = state.remove_backup_account(provider_id, idx) {
-                    let cb = on_action.clone();
-                    btns = btns.child(small_btn(
-                        palette,
-                        ("failover-del", p_idx * 32 + idx),
-                        "제거",
-                        move || {
-                            cb(ProviderSettingsAction::PatchFailoverSettings(
-                                AccountFailoverSettings::patch_for_provider(
-                                    provider_id,
-                                    None,
-                                    Some(&next_ids),
-                                ),
-                            ))
-                        },
-                    ));
-                }
-                row = row.child(btns);
-                provider_box = provider_box.child(row);
-            }
-        }
-
-        let available = state.available_backup_candidates_at(provider_id, now_ts);
-        if !provider_disabled
-            && !available.is_empty()
-            && policy.backup_account_ids.len() < ACCOUNT_FAILOVER_MAX_BACKUPS
-        {
-            let mut add_row = div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(space::S1_5U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.text_tertiary))
-                        .child("백업 추가:"),
-                );
-            for cand in available {
-                if let Some(next_ids) = state.append_backup_account(provider_id, &cand.account.id) {
-                    let cb = on_action.clone();
-                    let add_id: SharedString =
-                        format!("failover-add-{provider_id}-{}", cand.account.id).into();
-                    let btn_label =
-                        match state.account_quota_badge(Some(cand), &failover_windows, now_ts) {
-                            Some((badge, _)) => format!("+ {} ({badge})", cand.account.label),
-                            None => format!("+ {}", cand.account.label),
-                        };
-                    add_row = add_row.child(small_btn(palette, add_id, &btn_label, move || {
-                        cb(ProviderSettingsAction::PatchFailoverSettings(
-                            AccountFailoverSettings::patch_for_provider(
-                                provider_id,
-                                None,
-                                Some(&next_ids),
-                            ),
-                        ))
-                    }));
-                }
-            }
-            provider_box = provider_box.child(add_row);
-        }
-
-        failover_card = failover_card.child(provider_box);
-    }
-
     let mut providers_card = div()
         .w_full()
         .flex()
@@ -2685,17 +3242,54 @@ fn render_provider_accounts_settings_observed_internal(
         }
         providers_card = providers_card.child(row);
         if let Some(cli_status) = cli_status.filter(|_| inline_update.is_none()) {
-            providers_card = providers_card.child(render_provider_cli_update_row(
-                idx,
-                &item.id,
-                cli_status,
-                state.cli_update_errors.get(&item.id).map(String::as_str),
-                state.cli_reinstalling_root.as_deref(),
-                palette,
-                on_action.clone(),
-            ));
+            providers_card = providers_card.child(
+                crate::provider_cli_update_view::render_provider_cli_update_row(
+                    idx,
+                    &item.id,
+                    None,
+                    cli_status,
+                    state,
+                    palette,
+                    on_action.clone(),
+                ),
+            );
         }
     }
+
+    let tab_accounts_cb = on_action.clone();
+    let tab_updates_cb = on_action.clone();
+    let tab_bar = render_wrap_row_tight()
+        .child(small_btn(
+            palette,
+            "provider-tab-accounts",
+            if state.active_tab == ProviderSettingsTab::Accounts {
+                "✓ 연결 계정"
+            } else {
+                "연결 계정"
+            },
+            move || {
+                tab_accounts_cb(ProviderSettingsAction::SelectTab(
+                    ProviderSettingsTab::Accounts,
+                ))
+            },
+        ))
+        .child(small_btn(
+            palette,
+            "provider-tab-cli-updates",
+            if state.active_tab == ProviderSettingsTab::CliUpdates {
+                "✓ CLI 업데이트"
+            } else {
+                "CLI 업데이트"
+            },
+            move || {
+                tab_updates_cb(ProviderSettingsAction::SelectTab(
+                    ProviderSettingsTab::CliUpdates,
+                ))
+            },
+        ));
+
+    let cli_updates_tab =
+        crate::provider_cli_update_view::render_cli_updates_panel(state, palette, on_action);
 
     div()
         .w_full()
@@ -2703,10 +3297,14 @@ fn render_provider_accounts_settings_observed_internal(
         .flex()
         .flex_col()
         .gap(px(space::S3_5U))
-        .when(state.show_accounts(), |d| {
-            d.child(accounts_card).child(failover_card)
+        .child(tab_bar)
+        .when(state.active_tab == ProviderSettingsTab::CliUpdates, |d| {
+            d.child(cli_updates_tab)
         })
-        .child(providers_card)
+        .when(state.active_tab == ProviderSettingsTab::Accounts, |d| {
+            d.when(state.show_accounts(), |d| d.child(accounts_card))
+                .child(providers_card)
+        })
 }
 
 pub fn visible_provider_cli_update<'a>(
@@ -2721,207 +3319,6 @@ pub fn visible_provider_cli_update<'a>(
         return None;
     }
     Some(status)
-}
-
-fn cli_update_outcome_label(outcome: ProviderCliUpdateOutcome) -> (&'static str, StatusTone) {
-    match outcome {
-        ProviderCliUpdateOutcome::Updated => ("업데이트됨", StatusTone::Done),
-        ProviderCliUpdateOutcome::Unchanged => ("최신 상태", StatusTone::Idle),
-        ProviderCliUpdateOutcome::Failed => ("업데이트 실패", StatusTone::Failed),
-        ProviderCliUpdateOutcome::Unknown => ("결과 확인 불가", StatusTone::Needs),
-    }
-}
-
-fn render_provider_cli_update_row(
-    idx: usize,
-    provider_id: &str,
-    status: &ProviderCliUpdateStatus,
-    error_text: Option<&str>,
-    reinstalling_root: Option<&str>,
-    palette: &'static ThemePalette,
-    on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
-) -> Div {
-    let is_updating = status.state == ProviderCliUpdateState::Updating;
-    let mut header = render_wrap_row_between_clamped().child({
-        let mut info = div()
-            .min_w_0()
-            .flex_1()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_secondary))
-                    .child("CLI 업데이트"),
-            );
-        if let Some(ref ver) = status.current_version {
-            info = info.child(
-                div()
-                    .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child(ver.clone()),
-            );
-        }
-        if status.latest_version.is_none() {
-            info = info.child(
-                div()
-                    .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child("새 판 확인 불가"),
-            );
-        } else if let Some(ref latest) = status.latest_version {
-            info = info.child(
-                div()
-                    .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child(format!("최신: {latest}")),
-            );
-        }
-        if is_updating {
-            info = info.child(status_pill(palette, "●", "업데이트 중…", StatusTone::Idle));
-        } else if let Some(ref last) = status.last_update {
-            let (label, tone) = cli_update_outcome_label(last.outcome);
-            info = info.child(status_pill(palette, "●", label, tone));
-        }
-        info
-    });
-
-    if !is_updating {
-        let cb = on_action.clone();
-        let pid = provider_id.to_string();
-        header = header.child(small_btn(
-            palette,
-            ("provider-cli-update-btn", idx),
-            "CLI 업데이트",
-            move || {
-                cb(ProviderSettingsAction::TriggerProviderCliUpdate(
-                    pid.clone(),
-                ))
-            },
-        ));
-    }
-
-    let mut container = div()
-        .w_full()
-        .min_w_0()
-        .px(px(space::S3U))
-        .py(px(space::S2U))
-        .rounded(px(radius::MD))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .flex()
-        .flex_col()
-        .gap(px(space::S1_5U))
-        .child(header);
-
-    if let Some(last) = &status.last_update {
-        if last.before_version.is_some() || last.after_version.is_some() {
-            let before = last.before_version.as_deref().unwrap_or("?");
-            let after = last.after_version.as_deref().unwrap_or("?");
-            container = container.child(
-                div()
-                    .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child(format!("{before} → {after}")),
-            );
-        }
-        if last.outcome == ProviderCliUpdateOutcome::Failed && !last.detail.trim().is_empty() {
-            let (danger_fg, _, _) = danger_pill_colors(palette);
-            container = container.child(
-                div()
-                    .text_size(px(type_scale::XS3))
-                    .text_color(danger_fg)
-                    .child(last.detail.trim().to_string()),
-            );
-        }
-    }
-
-    if let Some(err) = error_text {
-        let (danger_fg, _, _) = danger_pill_colors(palette);
-        container = container.child(
-            div()
-                .text_size(px(type_scale::XS2))
-                .text_color(danger_fg)
-                .child(err.to_string()),
-        );
-    }
-
-    if status.af_reinstall_needed {
-        let mut banner = div()
-            .w_full()
-            .min_w_0()
-            .p(px(space::S2U))
-            .rounded(px(radius::SM))
-            .bg(rgb(palette.s2))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .flex()
-            .flex_col()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_primary))
-                    .child("이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다"),
-            );
-        match &status.af_reinstall_roots {
-            None => {
-                let cb = on_action.clone();
-                let pid = provider_id.to_string();
-                banner = banner.child(small_btn(
-                    palette,
-                    ("provider-cli-reinstall-reload-btn", idx),
-                    "목록 다시 불러오기",
-                    move || cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone())),
-                ));
-            }
-            Some(roots) => {
-                for (root_idx, root) in roots.iter().enumerate() {
-                    let cb = on_action.clone();
-                    let pid = provider_id.to_string();
-                    let root_path = root.clone();
-                    let busy = reinstalling_root == Some(root.as_str());
-                    let btn_label = if busy {
-                        "재설치 중…"
-                    } else {
-                        "재설치"
-                    };
-                    banner = banner.child(
-                        render_wrap_row_between_clamped()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .text_size(px(type_scale::XS3))
-                                    .text_color(rgb(palette.text_secondary))
-                                    .child(root.clone()),
-                            )
-                            .child(small_btn(
-                                palette,
-                                ("provider-cli-reinstall-btn", idx * 64 + root_idx),
-                                btn_label,
-                                move || {
-                                    if !busy {
-                                        cb(ProviderSettingsAction::ReinstallAfRoot {
-                                            provider_id: pid.clone(),
-                                            root: root_path.clone(),
-                                        });
-                                    }
-                                },
-                            )),
-                    );
-                }
-            }
-        }
-        container = container.child(banner);
-    }
-
-    container
 }
 
 fn small_btn(
@@ -2970,6 +3367,9 @@ mod tests {
                 id: id.to_string(),
                 provider_kind: kind.to_string(),
                 label: label.to_string(),
+                default_display_number: None,
+                display_alias: None,
+                auth_generation: None,
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: ProfileIsolation::IsolatedDir,
                 profile_dir: Some(format!("/tmp/synthetic/{id}")),
@@ -2998,6 +3398,14 @@ mod tests {
                 last_checked_at: None,
                 host_compatibility: HostCompatibility::LocalOnly,
                 error_message: None,
+                verification_state: None,
+                isolation_status: None,
+                identity_source: None,
+                identity_subject: None,
+                identity_org: None,
+                auth_generation: None,
+                failure_class: None,
+                usage: None,
             },
         }
     }
@@ -4651,7 +5059,8 @@ mod tests {
             let claude = client
                 .create_provider_account(&CreateProviderAccountRequest {
                     provider_kind: "claude".to_string(),
-                    label: "Claude View E2E".to_string(),
+                    label: Some("Claude View E2E".to_string()),
+                    display_alias: None,
                     auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                     profile_isolation: Some("isolated_dir".to_string()),
                     api_key: None,
@@ -4664,7 +5073,8 @@ mod tests {
             let ollama = client
                 .create_provider_account(&CreateProviderAccountRequest {
                     provider_kind: "ollama".to_string(),
-                    label: "Ollama Closed".to_string(),
+                    label: Some("Ollama Closed".to_string()),
+                    display_alias: None,
                     auth_mode: ProviderAccountAuthMode::LocalNone,
                     profile_isolation: None,
                     api_key: None,
@@ -4769,10 +5179,10 @@ mod tests {
 set -eu
 [ "$1" = "auth" ] && [ "$2" = "status" ]
 if [ -f "$CLAUDE_CONFIG_DIR/authenticated" ]; then
-  echo '{"loggedIn":true,"email":"gpui@example.com"}'
+  printf '{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","apiProvider":"firstParty","accountUuid":"acct-gpui-1","email":"gpui@example.com","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR"
   exit 0
 fi
-echo '{"loggedIn":false}'
+printf '{"loggedIn":false,"authMethod":"none","apiKeySource":"none","apiProvider":"firstParty","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR"
 exit 1
 "#,
         )
@@ -4933,5 +5343,131 @@ exit 1
 
         state.apply_cli_update_loaded("claude".to_string(), Ok(status), true);
         assert!(!state.cli_update_errors.contains_key("claude"));
+    }
+
+    #[test]
+    fn account_scoped_auth_expiry_does_not_taint_other_accounts_or_provider() {
+        let mut state = ProviderAccountsViewState::default();
+        state.accounts = vec![
+            mk_acct("cx-1", "codex", "계정 1", AccountAuthState::Ready, true),
+            mk_acct("cx-2", "codex", "계정 2", AccountAuthState::Ready, true),
+        ];
+        state.mark_account_auth_expired("cx-2");
+        assert!(state.is_account_auth_expired("cx-2"));
+        assert!(!state.is_account_auth_expired("cx-1"));
+        assert!(!state.provider_reauth_state("codex").0);
+
+        state.clear_account_auth_expired("cx-2");
+        assert!(!state.is_account_auth_expired("cx-2"));
+    }
+
+    #[test]
+    fn validate_account_alias_enforces_length_uniqueness_and_cross_service_allowance() {
+        let mut cx1 = mk_acct("cx-1", "codex", "계정 1", AccountAuthState::Ready, true);
+        cx1.account.default_display_number = Some(1);
+        cx1.account.display_alias = Some("노을".to_string());
+        let mut cx2 = mk_acct("cx-2", "codex", "", AccountAuthState::Ready, true);
+        cx2.account.default_display_number = Some(2);
+        let mut cl1 = mk_acct("cl-1", "claude", "계정 1", AccountAuthState::Ready, true);
+        cl1.account.default_display_number = Some(1);
+        let codex_items = vec![&cx1, &cx2];
+        let claude_items = vec![&cl1];
+
+        assert_eq!(
+            validate_account_alias("   ", Some(&cx2), &codex_items),
+            Ok((None, "계정 2".to_string()))
+        );
+        assert_eq!(
+            validate_account_alias("  아침   작업  ", Some(&cx2), &codex_items),
+            Ok((Some("아침 작업".to_string()), "아침 작업".to_string()))
+        );
+        assert!(validate_account_alias("노을", Some(&cx2), &codex_items).is_err());
+        assert!(validate_account_alias("계정 1", Some(&cx2), &codex_items).is_err());
+        assert!(
+            validate_account_alias("가나다라마바사아자차카타파하호", Some(&cx2), &codex_items)
+                .is_err()
+        );
+        assert_eq!(
+            validate_account_alias("노을", Some(&cl1), &claude_items),
+            Ok((Some("노을".to_string()), "노을".to_string()))
+        );
+        assert_eq!(effective_account_display_name(&cx1, &codex_items), "노을");
+        assert_eq!(effective_account_display_name(&cx2, &codex_items), "계정 2");
+    }
+
+    #[test]
+    fn classify_account_recovery_distinguishes_expired_transient_mismatch_and_unsupported() {
+        let mut expired = mk_acct(
+            "cl-2",
+            "claude",
+            "계정 2",
+            AccountAuthState::NeedsLogin,
+            true,
+        );
+        expired.account.display_alias = Some("노을".to_string());
+        expired.status.failure_class = Some("cli_auth_expired".to_string());
+        let g1 = classify_account_recovery(&expired, "Claude", &[&expired], false).unwrap();
+        assert_eq!(g1.kind, ProviderAccountRecoveryKind::LoginExpired);
+        assert!(g1.allow_cli_relogin);
+        assert!(g1.title.contains("노을"));
+
+        let mut transient = mk_acct("cl-1", "claude", "계정 1", AccountAuthState::Ready, true);
+        transient.status.failure_class = Some("auth_check_delayed".to_string());
+        let g2 = classify_account_recovery(&transient, "Claude", &[&transient], false).unwrap();
+        assert_eq!(g2.kind, ProviderAccountRecoveryKind::Transient);
+        assert!(!g2.allow_cli_relogin);
+
+        let mut mismatch = mk_acct("cx-1", "codex", "계정 1", AccountAuthState::Ready, true);
+        mismatch.status.failure_class = Some("account_org_mismatch".to_string());
+        let g3 = classify_account_recovery(&mismatch, "Codex", &[&mismatch], false).unwrap();
+        assert_eq!(g3.kind, ProviderAccountRecoveryKind::AccountMismatch);
+        assert!(!g3.allow_cli_relogin);
+
+        let mut unsupported = mk_acct("ag-2", "agy", "계정 2", AccountAuthState::Ready, true);
+        unsupported.status.verification_state = Some(AccountVerificationState::Unsupported);
+        let g4 = classify_account_recovery(&unsupported, "AGY", &[&unsupported], false).unwrap();
+        assert_eq!(g4.kind, ProviderAccountRecoveryKind::Unsupported);
+        assert!(!g4.allow_cli_relogin);
+    }
+
+    #[test]
+    fn impact_snapshot_changed_detects_blocking_work_and_affected_project_deltas() {
+        let base = ProviderAccountImpactResponse {
+            account_id: "cx-1".to_string(),
+            provider: "codex".to_string(),
+            affected_projects: vec![desk_protocol::ProviderAccountImpactProject {
+                project_id: "p1".to_string(),
+                name: "Demo".to_string(),
+            }],
+            affected_scheduled_jobs: Vec::new(),
+            affected_automations: Vec::new(),
+            blocking_work: desk_protocol::ProviderAccountImpactBlockingWork {
+                running_turns: 0,
+                pending_approvals: 0,
+            },
+            preserved_records: desk_protocol::ProviderAccountImpactPreservedRecords {
+                session_count: 2,
+                usage_record_count: Some(5),
+                usage_records_preserved: true,
+            },
+            capabilities: desk_protocol::ProviderAccountImpactCapabilities {
+                individual_logout_supported: true,
+                disconnect_supported: true,
+            },
+        };
+        assert!(!impact_snapshot_changed(&base, &base));
+
+        let mut with_running = base.clone();
+        with_running.blocking_work.running_turns = 1;
+        assert!(impact_snapshot_changed(&base, &with_running));
+
+        let mut with_extra_project = base.clone();
+        with_extra_project
+            .affected_projects
+            .push(desk_protocol::ProviderAccountImpactProject {
+                project_id: "p2".to_string(),
+                name: "Next".to_string(),
+            });
+        assert!(impact_snapshot_changed(&base, &with_extra_project));
     }
 }

@@ -54,6 +54,27 @@ public struct GenUiCardList: Sendable, Equatable {
         return card
     }
 
+    public func activities(for botId: String, conversationId: String?) -> [AgUiActivityItem] {
+        guard self.botId.utf8.elementsEqual(botId.utf8) else { return [] }
+        return cards.compactMap { card in
+            let messageId = GenUiActivityMapper.messageIdPrefix + card.blockId
+            guard card.isOpen || card.content["status"] == .string("submitted") else { return nil }
+            if let conversationId {
+                guard !conversationId.isEmpty, let owner = card.content["conversationId"]?.stringValue,
+                      owner.utf8.elementsEqual(conversationId.utf8) else { return nil }
+            } else if (card.content["conversationId"] ?? .null) != .null {
+                return nil
+            }
+            let event = GenUiActivityEvent(
+                messageId: messageId, activityType: GenUiActivityMapper.activityType, owner: .valid(botId),
+                change: .snapshot(content: card.content, replace: true), timestamp: 0
+            )
+            var item = AgUiActivityItem(opening: event)
+            guard item.applyGenUi(event) else { return nil }
+            return item
+        }
+    }
+
     func filter(_ isIncluded: (Card) -> Bool) -> GenUiCardList {
         var list = self
         list.cards = cards.filter(isIncluded)

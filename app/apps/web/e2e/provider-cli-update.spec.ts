@@ -100,4 +100,56 @@ test.describe("provider CLI manual update (§32)", () => {
     const callsAfter = readFileSync(callLogFile, "utf8");
     expect(callsAfter.split("\n").filter((l) => l.trim() === "update")).toHaveLength(1);
   });
+
+  test("routes from updates settings to unified model-account CLI updates tab with zero unsolicited installs", async ({
+    page,
+  }) => {
+    const callsBefore = readFileSync(callLogFile, "utf8")
+      .split("\n")
+      .filter((l) => l.trim() === "update").length;
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/updates`);
+    await expect(page.getByTestId("updates-to-cli-updates-link")).toBeVisible({ timeout: 30_000 });
+    await page.getByTestId("updates-to-cli-updates-link").click();
+
+    await expect(page).toHaveURL(/\/settings\/providers\?tab=cli-updates$/);
+    await expect(page.getByTestId("provider-tab-cli-updates")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByTestId("provider-cli-updates-panel")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("provider-cli-update-row-claude")).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(page.getByTestId("provider-cli-current-version-claude")).toContainText("2.0.0");
+    await expect(page.getByTestId("provider-cli-post-check-claude")).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(page.getByTestId("provider-cli-auto-toggle-claude")).toHaveCount(0);
+
+    const updatesPayload = await page.evaluate(async () => {
+      const res = await fetch("/api/updates");
+      return res.json();
+    });
+    const claudeSummary = Array.isArray(updatesPayload?.cliUpdateSummary)
+      ? updatesPayload.cliUpdateSummary.find(
+          (item: { provider?: string }) => item.provider === "claude",
+        )
+      : null;
+    expect(claudeSummary).toBeTruthy();
+    expect(claudeSummary.currentVersion).toBe("2.0.0");
+    expect(Object.keys(claudeSummary).sort()).toEqual([
+      "checkedAt",
+      "currentVersion",
+      "displayState",
+      "latestVersion",
+      "provider",
+    ]);
+
+    const callsAfter = readFileSync(callLogFile, "utf8")
+      .split("\n")
+      .filter((l) => l.trim() === "update").length;
+    expect(callsAfter).toBe(callsBefore);
+  });
 });

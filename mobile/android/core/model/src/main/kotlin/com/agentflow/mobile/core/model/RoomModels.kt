@@ -485,6 +485,7 @@ sealed interface DeskRealtimeEvent {
     data class Reconnected(
         val reason: String,
         override val timestampEpochMs: Long,
+        val hasConnectionId: Boolean = false,
     ) : DeskRealtimeEvent
 
     @Immutable

@@ -15,11 +15,22 @@ struct HostRequestContext: Sendable, Equatable {
 }
 
 extension RemoteProfileStore {
+    private func resolveToken(for profileId: String) throws -> String? {
+        switch bearerTokenResult(for: profileId) {
+        case .found(let token):
+            return token
+        case .notFound:
+            return nil
+        case .lockedOrUnavailable(let status):
+            throw DomainError.keychainLocked(status)
+        }
+    }
+
     func activeRequestContext() async throws -> HostRequestContext {
         guard let profile = await activeProfile() else {
             throw DomainError.noActiveProfile
         }
-        let token = bearerToken(for: profile.id)
+        let token = try resolveToken(for: profile.id)
         return HostRequestContext(profile: profile, token: token)
     }
 
@@ -32,7 +43,7 @@ extension RemoteProfileStore {
               current.environmentId == host.environmentId else {
             throw DomainError.noActiveProfile
         }
-        let token = bearerToken(for: host.id)
+        let token = try resolveToken(for: host.id)
         guard !requireToken || token?.isEmpty == false else {
             throw DomainError.noActiveProfile
         }
@@ -47,12 +58,25 @@ extension RemoteProfileStore {
         guard let current = await activeProfile() else {
             return false
         }
-        let currentToken = bearerToken(for: current.id)
-        return context.matches(current, token: currentToken)
+        switch bearerTokenResult(for: current.id) {
+        case .found(let currentToken):
+            return context.matches(current, token: currentToken)
+        case .notFound:
+            return context.matches(current, token: nil)
+        case .lockedOrUnavailable:
+            return current.id == context.profile.id
+                && current.baseURL == context.profile.baseURL
+                && current.environmentId == context.profile.environmentId
+                && current.scope == context.profile.scope
+        }
     }
 
     func verifyContextActive(_ context: HostRequestContext) async throws {
-        guard await isContextActive(context) else {
+        guard let current = await activeProfile() else {
+            throw DomainError.noActiveProfile
+        }
+        let currentToken = try resolveToken(for: current.id)
+        guard context.matches(current, token: currentToken) else {
             throw DomainError.noActiveProfile
         }
     }
@@ -65,6 +89,14 @@ extension RemoteProfileStore {
             let result = try await operation(context)
             try await verifyContextActive(context)
             return result
+        } catch let domainError as DomainError {
+            if case .keychainLocked = domainError {
+                throw domainError
+            }
+            guard await isContextActive(context) else {
+                throw DomainError.noActiveProfile
+            }
+            throw domainError
         } catch {
             guard await isContextActive(context) else {
                 throw DomainError.noActiveProfile
