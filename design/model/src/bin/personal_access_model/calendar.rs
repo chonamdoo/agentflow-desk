@@ -9,6 +9,7 @@ enum Fault {
     MailGrant,
     Shared,
     Disconnected,
+    Reconnect,
     MailClosed,
     Workflow,
     Group,
@@ -53,6 +54,7 @@ struct State {
     phase: Phase,
     invalidated: bool,
     renewed: bool,
+    detached: bool,
     wrote: bool,
     retry: bool,
     prior_sent: bool,
@@ -77,8 +79,8 @@ enum Event {
 }
 
 fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str> {
-    let ready = s.phase == Phase::Ready;
-    let current = s.calendar && s.grant && s.scope == Scope::Private && !s.renewed;
+    let ready = matches!(s.phase, Phase::Ready);
+    let current = s.calendar && s.grant && s.scope == Scope::Private && !s.renewed && !s.detached;
     let allowed = (s.calendar || (fault == Fault::MailConsent && s.mail))
         && (s.grant || (fault == Fault::MailGrant && s.mail))
         && (s.scope == Scope::Private
@@ -90,7 +92,12 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
                     | (Scope::Foreign, Fault::Foreign)
             ));
     match event {
-        LinkCalendar if ready => s.calendar = true,
+        LinkCalendar if !s.calendar => {
+            s.calendar = true;
+            if fault == Fault::Reconnect && s.detached {
+                s.invalidated = false;
+            }
+        }
         AllowMail if ready => {
             s.mail = true;
             s.closed = false;
@@ -102,9 +109,14 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
         Disconnect if s.calendar => {
             s.calendar = false;
             s.closed = false;
-            if ready {
+            if fault != Fault::Disconnected {
                 s.grant = false;
             }
+            if s.grant {
+                return Err("grant_survived_disconnect");
+            }
+            s.invalidated = !ready;
+            s.detached = !ready;
             if matches!(s.phase, Phase::Complete | Phase::Partial) {
                 s.phase = Phase::Discarded;
             }
@@ -113,7 +125,10 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
             s.grant = false;
             s.closed = false;
         }
-        AllowCalendar if ready && (s.calendar || (fault == Fault::MailConsent && s.mail)) => {
+        AllowCalendar
+            if (ready || s.detached)
+                && (s.calendar || (ready && fault == Fault::MailConsent && s.mail)) =>
+        {
             s.grant = true
         }
         Select(scope) if ready => s.scope = scope,
@@ -131,7 +146,7 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
         DispatchRead
             if s.phase == Phase::Pending
                 && s.grant
-                && (s.calendar || fault == Fault::Disconnected)
+                && s.calendar
                 && (!s.invalidated || fault == Fault::Dispatch) =>
         {
             if !current {
@@ -151,7 +166,7 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
                 s.phase = Phase::Discarded;
             }
         }
-        Regrant if s.calendar && s.invalidated && !s.grant => {
+        Regrant if s.calendar && s.invalidated && !s.grant && !s.detached => {
             s.grant = true;
             s.renewed = true;
         }
@@ -172,6 +187,7 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
             s.phase = Phase::Ready;
             s.invalidated = false;
             s.renewed = false;
+            s.detached = false;
         }
         Reply(id, complete)
             if (s.phase == Phase::Sent && id == u8::from(s.retry))
@@ -225,7 +241,8 @@ pub(super) fn verify() -> bool {
         (Fault::MailGate, Some("calendar_blocked")),
         (Fault::MailConsent, Some("wrong_authority")),
         (Fault::MailGrant, Some("wrong_authority")),
-        (Fault::Disconnected, Some("stale_dispatch")),
+        (Fault::Disconnected, Some("grant_survived_disconnect")),
+        (Fault::Reconnect, None),
         (Fault::MailClosed, Some("calendar_blocked")),
         (Fault::Shared, Some("wrong_authority")),
         (Fault::Workflow, Some("wrong_authority")),
@@ -296,7 +313,13 @@ pub(super) fn verify() -> bool {
             path.push(last.clone());
             println!("  {key} {}", path.join(" -> "));
         }
-        ok &= result.viol.keys().map(String::as_str).eq(expected);
+        if fault == Fault::Reconnect {
+            ok &= result.viol.len() == 2
+                && result.viol.contains_key("stale_answer")
+                && result.viol.contains_key("stale_dispatch");
+        } else {
+            ok &= result.viol.keys().map(String::as_str).eq(expected);
+        }
     }
     ok
 }
@@ -353,6 +376,49 @@ mod tests {
             .phase,
             Phase::Pending
         );
+    }
+
+    #[test]
+    fn reconnect_never_resumes_old_dispatch_or_old_reply() {
+        let pending = run(&[
+            LinkCalendar,
+            AllowCalendar,
+            Ask,
+            Disconnect,
+            LinkCalendar,
+            AllowCalendar,
+            DispatchRead,
+        ]);
+        assert_eq!(pending.phase, Phase::Pending);
+        let sent = run(&[
+            LinkCalendar,
+            AllowCalendar,
+            Ask,
+            DispatchRead,
+            Disconnect,
+            LinkCalendar,
+            AllowCalendar,
+            Reply(0, true),
+            Show,
+        ]);
+        assert_eq!(sent.phase, Phase::Discarded);
+        for change in [
+            &[Revoke, Regrant][..],
+            &[Disconnect, LinkCalendar, AllowCalendar][..],
+        ] {
+            let mut path = vec![LinkCalendar, AllowCalendar, Ask, DispatchRead];
+            path.extend_from_slice(change);
+            path.extend([
+                Replace,
+                Ask,
+                DispatchRead,
+                Reply(0, true),
+                Show,
+                Reply(1, true),
+                Show,
+            ]);
+            assert_eq!(run(&path).phase, Phase::Confirmed);
+        }
     }
 
     #[test]
