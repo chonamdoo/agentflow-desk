@@ -412,7 +412,6 @@ fun SettingsScreen(
                     )
                 }
             }
-            }
         }
         if (current == SettingsPage.FLOW) {
         item {

@@ -29,6 +29,7 @@ function makeSnapshot(
   settings.providers.cliAutoUpdate = opts.cliAutoUpdateSettings ?? {};
   return {
     settings,
+    projects: [],
     runner: {
       connected: true,
       providers: opts.providers ?? [
@@ -567,9 +568,24 @@ describe("ProviderCliUpdatePanel and unified settings tabs", () => {
       }),
     );
 
+    const listProviderAccounts = vi.fn().mockResolvedValue({
+      accounts: [],
+      hostKind: "local_other",
+      isBOff: false,
+    });
+    const getProviderUsageLimits = vi.fn().mockResolvedValue({ windows: [] });
+
     render(
       <QueryClientProvider client={queryClient}>
-        <ClientProvider client={{ getProviderCliUpdate } as unknown as CodeDenClient}>
+        <ClientProvider
+          client={
+            {
+              getProviderCliUpdate,
+              listProviderAccounts,
+              getProviderUsageLimits,
+            } as unknown as CodeDenClient
+          }
+        >
           <ProviderSettings initialTab="cli-updates" />
         </ClientProvider>
       </QueryClientProvider>,

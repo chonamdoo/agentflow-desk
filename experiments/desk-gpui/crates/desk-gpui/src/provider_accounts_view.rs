@@ -11,9 +11,8 @@ use std::time::{Duration, Instant};
 use desk_protocol::{
     AccountAuthState, AccountLoginCommandResponse, AccountVerificationState, CapabilityId,
     HostDeploymentKind, ProviderAccountAuthMode, ProviderAccountImpactResponse,
-    ProviderAccountWithStatus, ProviderCliUpdateOutcome, ProviderCliUpdateState,
-    ProviderCliUpdateStatus, ProviderInfo, ProviderRegistry, RateLimitWindow, Snapshot,
-    is_capability_available,
+    ProviderAccountWithStatus, ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderInfo,
+    ProviderRegistry, RateLimitWindow, Snapshot, is_capability_available,
 };
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*,
@@ -541,7 +540,10 @@ pub enum ProviderSettingsAction {
     ReloadProviderCliUpdate(String),
     RequestProviderCliAutoUpdateConsent(String),
     CancelProviderCliAutoUpdateConsent,
-    SetProviderCliAutoUpdate { provider_id: String, enabled: bool },
+    SetProviderCliAutoUpdate {
+        provider_id: String,
+        enabled: bool,
+    },
 }
 
 pub const ACCOUNT_FAILOVER_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
@@ -836,7 +838,11 @@ impl ProviderAccountsViewState {
         projects: &[desk_protocol::Project],
     ) {
         let selected = preferred_project_id
-            .and_then(|pid| projects.iter().find(|p| p.id == pid && p.archived_at.is_none()))
+            .and_then(|pid| {
+                projects
+                    .iter()
+                    .find(|p| p.id == pid && p.archived_at.is_none())
+            })
             .or_else(|| projects.iter().find(|p| p.archived_at.is_none()));
         if let Some(proj) = selected {
             self.active_project_id = Some(proj.id.clone());
@@ -2440,11 +2446,15 @@ fn render_provider_accounts_settings_observed_internal(
                                     ProviderAccountRecoveryKind::LoginExpired
                                     | ProviderAccountRecoveryKind::AccountMismatch
                                     | ProviderAccountRecoveryKind::DeviceRevoked
-                                    | ProviderAccountRecoveryKind::PermissionDenied => palette.failed,
+                                    | ProviderAccountRecoveryKind::PermissionDenied => {
+                                        palette.failed
+                                    }
                                     ProviderAccountRecoveryKind::LimitExhausted
                                     | ProviderAccountRecoveryKind::Transient
                                     | ProviderAccountRecoveryKind::UsageFailed => palette.needs,
-                                    ProviderAccountRecoveryKind::Unsupported => palette.text_tertiary,
+                                    ProviderAccountRecoveryKind::Unsupported => {
+                                        palette.text_tertiary
+                                    }
                                 };
                                 col.child(
                                     div()
