@@ -17,11 +17,16 @@ import {
 } from "@/lib/api/personal-reply-style";
 import { useI18n } from "@/lib/i18n";
 import { onPersonalAssistAccessLost } from "@/lib/personal-assist-authority";
-import { usePersonalAssistScope, usePersonalView } from "./personal-assist-scope";
+import {
+  usePersonalAssistAccessRecheck,
+  usePersonalAssistScope,
+  usePersonalView,
+} from "./personal-assist-scope";
 import { PersonalDraftEntry } from "./personal-draft-entry";
 import { SettingRow } from "./settings-ui";
 
 export function PersonalReplyStyleSettings() {
+  usePersonalAssistAccessRecheck();
   const scope = usePersonalAssistScope();
   return scope ? <PersonalReplySettings key={scope} /> : null;
 }

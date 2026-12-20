@@ -120,7 +120,7 @@ export async function openPersonalContext(signal: AbortSignal) {
     checkSession();
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) {
-        reportPersonalAssistAccessLost();
+        reportPersonalAssistAccessLost(res.status === 403);
         throw new StyleSessionEnded();
       }
       if (res.status === 404 && path.startsWith("devices/")) throw new DeviceMissing();

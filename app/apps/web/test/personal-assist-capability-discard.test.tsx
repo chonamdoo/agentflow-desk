@@ -718,3 +718,165 @@ it("triggers a final revalidation when personal_assist.capability_changed overla
     name: "Write a sample reply without private information",
   });
 });
+
+it("recovers after context 403 on Settings re-entry without WS notice or reconnect, while staying loop-free on screen", async () => {
+  const ctx = await setupRealtimeUi({ initialAvailable: true });
+  ctx.handlers.context = () => Response.json({}, { status: 403 });
+
+  await waitFor(() =>
+    expect(
+      ctx.fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/personal-assist/context"))
+        .length,
+    ).toBe(1),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+  expectNoPersonalUi();
+  expect(
+    ctx.fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/personal-assist/context"))
+      .length,
+  ).toBe(1);
+
+  ctx.handlers.context = () => Response.json(owner);
+  ctx.rerender(
+    <QueryClientProvider client={ctx.queryClient}>
+      <ClientProvider client={ctx.client}>
+        <div />
+      </ClientProvider>
+    </QueryClientProvider>,
+  );
+  ctx.rerender(
+    <QueryClientProvider client={ctx.queryClient}>
+      <ClientProvider client={ctx.client}>
+        <ResponseStyleSettingsSection />
+      </ClientProvider>
+    </QueryClientProvider>,
+  );
+
+  await screen.findByRole("textbox", {
+    name: "Write a sample reply without private information",
+  });
+});
+
+it("recovers after context 403 on tab visibility return without WS notice or reconnect, but stays blocked while disconnected or after 503", async () => {
+  const ctx = await setupRealtimeUi({ initialAvailable: true });
+  ctx.handlers.context = () => Response.json({}, { status: 403 });
+
+  await waitFor(() =>
+    expect(
+      ctx.fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/personal-assist/context"))
+        .length,
+    ).toBe(1),
+  );
+  expectNoPersonalUi();
+
+  ctx.handlers.context = () => Response.json(owner);
+  const hiddenSpy = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  hiddenSpy.mockReturnValue(false);
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+
+  await screen.findByRole("textbox", {
+    name: "Write a sample reply without private information",
+  });
+
+  act(() => {
+    ctx.emitConnection("closed");
+  });
+  expectNoPersonalUi();
+  const contextCountWhileDisconnected = ctx.fetchSpy.mock.calls.filter(([url]) =>
+    String(url).endsWith("/personal-assist/context"),
+  ).length;
+  hiddenSpy.mockReturnValue(true);
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  hiddenSpy.mockReturnValue(false);
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  });
+  expectNoPersonalUi();
+  expect(
+    ctx.fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/personal-assist/context"))
+      .length,
+  ).toBe(contextCountWhileDisconnected);
+
+  ctx.handlers.context = () => Response.json({}, { status: 503 });
+  act(() => {
+    ctx.emitConnection("open");
+  });
+  await waitFor(() =>
+    expect(
+      ctx.fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/personal-assist/context"))
+        .length,
+    ).toBe(contextCountWhileDisconnected + 1),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  });
+  expectNoPersonalUi();
+  const contextCountAfter503 = ctx.fetchSpy.mock.calls.filter(([url]) =>
+    String(url).endsWith("/personal-assist/context"),
+  ).length;
+
+  ctx.handlers.context = () => Response.json(owner);
+  hiddenSpy.mockReturnValue(true);
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  hiddenSpy.mockReturnValue(false);
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  });
+  expectNoPersonalUi();
+  expect(
+    ctx.fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/personal-assist/context"))
+      .length,
+  ).toBe(contextCountAfter503);
+});
+
+it("triggers a final revalidation when a duplicate server_restarted overlaps recoverRestart", async () => {
+  const ctx = await openActiveDraftWithPendingApply();
+  const restartSnapshot = Promise.withResolvers<Snapshot>();
+  const postRestartSnapshot = Promise.withResolvers<Snapshot>();
+  let snapshotCalls = 0;
+  ctx.setSnapshotImpl(() => {
+    snapshotCalls += 1;
+    return snapshotCalls === 1 ? restartSnapshot.promise : postRestartSnapshot.promise;
+  });
+
+  act(() => {
+    ctx.push({ type: "resync", reason: "server_restarted", seq: 1 });
+  });
+  await waitFor(() => expect(snapshotCalls).toBe(1));
+  expectNoPersonalUi();
+
+  act(() => {
+    ctx.push({ type: "resync", reason: "server_restarted", seq: 1 });
+  });
+  expect(snapshotCalls).toBe(1);
+
+  await act(async () => {
+    restartSnapshot.resolve(withReplyStyleCapability(ctx.baseSnapshot, true));
+  });
+  await waitFor(() => expect(snapshotCalls).toBe(2));
+  expectNoPersonalUi();
+
+  await act(async () => {
+    postRestartSnapshot.resolve(withReplyStyleCapability(ctx.baseSnapshot, true));
+  });
+  await screen.findByRole("textbox", {
+    name: "Write a sample reply without private information",
+  });
+});

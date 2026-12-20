@@ -546,7 +546,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         );
       }
       restartInProgress = false;
-      if (getPersonalAssistAuthorityState().gate === "revalidating") {
+      if (
+        !isPersonalAssistEpochCurrent(refetchEpoch) &&
+        !conn().disconnected &&
+        conn().socket !== "closed"
+      ) {
         const latestEpoch = beginPersonalAssistCapabilityRevalidation();
         refreshPersonalAssistCapability(latestEpoch);
       }

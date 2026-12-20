@@ -1,8 +1,9 @@
-import { useState, useSyncExternalStore } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { useClientDisconnected } from "@/lib/offline-guard";
+import { isClientDisconnected, useClientDisconnected } from "@/lib/offline-guard";
 import {
   getPersonalAssistAuthorityState,
+  requestPersonalAssistAccessRecheck,
   subscribePersonalAssistAuthority,
 } from "@/lib/personal-assist-authority";
 import { useOptionalSnapshotData } from "@/lib/queries";
@@ -60,4 +61,40 @@ export function usePersonalAssistScope() {
   )
     return null;
   return JSON.stringify([instance, scope, account, authority.epoch]);
+}
+
+export function usePersonalAssistAccessRecheck() {
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const capabilitiesRef = useRef(capabilities);
+  capabilitiesRef.current = capabilities;
+  const [store] = useState(() => ({
+    read: () => null,
+    subscribe: () => {
+      let active = true;
+      const tryRecheck = () => {
+        if (!active || document.hidden) return;
+        const current = useConnectionStore.getState();
+        if (
+          current.auth !== "ok" ||
+          current.checkingDrafts ||
+          current.socket === "closed" ||
+          isClientDisconnected() ||
+          !isCapabilityAvailable(capabilitiesRef.current, "personal_assist.reply_style")
+        ) {
+          return;
+        }
+        requestPersonalAssistAccessRecheck();
+      };
+      queueMicrotask(tryRecheck);
+      const onVisibility = () => {
+        if (!document.hidden) tryRecheck();
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      return () => {
+        active = false;
+        document.removeEventListener("visibilitychange", onVisibility);
+      };
+    },
+  }));
+  useSyncExternalStore(store.subscribe, store.read, store.read);
 }

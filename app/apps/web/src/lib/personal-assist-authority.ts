@@ -1,6 +1,7 @@
 import type { Snapshot } from "@codeden/contracts";
 
 export type PersonalAssistCapabilityGate = "open" | "revalidating" | "blocked";
+type PersonalAssistBlockReason = "none" | "access_denied" | "capability";
 
 export interface PersonalAssistAuthorityState {
   readonly epoch: number;
@@ -19,6 +20,7 @@ const INITIAL_STATE: PersonalAssistAuthorityState = {
 };
 
 let state: PersonalAssistAuthorityState = INITIAL_STATE;
+let blockReason: PersonalAssistBlockReason = "none";
 let awaitingContextVerification = false;
 const listeners = new Set<AuthorityListener>();
 const discardListeners = new Set<DiscardListener>();
@@ -64,12 +66,14 @@ export function registerPersonalAssistCapabilityRefetcher(
   refetcher: CapabilityRefetcher,
 ): () => void {
   activeRefetcher = refetcher;
+  blockReason = "none";
   awaitingContextVerification = false;
   state = { epoch: state.epoch + 1, gate: "open", pendingRefetchEpoch: null };
   notifySet(listeners);
   return () => {
     if (activeRefetcher !== refetcher) return;
     activeRefetcher = null;
+    blockReason = "none";
     awaitingContextVerification = false;
     state = { epoch: state.epoch + 1, gate: "open", pendingRefetchEpoch: null };
     notifySet(listeners);
@@ -78,6 +82,7 @@ export function registerPersonalAssistCapabilityRefetcher(
 
 export function beginPersonalAssistCapabilityRevalidation(): number {
   const epoch = state.epoch + 1;
+  blockReason = "none";
   awaitingContextVerification = false;
   state = { epoch, gate: "revalidating", pendingRefetchEpoch: epoch };
   notifySet(discardListeners);
@@ -87,6 +92,7 @@ export function beginPersonalAssistCapabilityRevalidation(): number {
 
 export function blockPersonalAssistCapability(): number {
   const epoch = state.epoch + 1;
+  blockReason = "capability";
   awaitingContextVerification = false;
   state = { epoch, gate: "blocked", pendingRefetchEpoch: null };
   notifySet(discardListeners);
@@ -99,6 +105,7 @@ export function settlePersonalAssistCapabilityRefetch(
   available: boolean,
 ): void {
   if (state.epoch !== refetchEpoch) return;
+  blockReason = available ? "none" : "capability";
   awaitingContextVerification = available;
   state = {
     epoch: state.epoch,
@@ -110,6 +117,7 @@ export function settlePersonalAssistCapabilityRefetch(
 
 export function failPersonalAssistCapabilityRefetch(refetchEpoch: number): void {
   if (state.epoch !== refetchEpoch) return;
+  blockReason = "capability";
   awaitingContextVerification = false;
   state = {
     epoch: state.epoch,
@@ -140,14 +148,25 @@ export function reportPersonalAssistUnavailable(): void {
   notifySet(discardListeners);
 }
 
-export function reportPersonalAssistAccessLost(): void {
+export function reportPersonalAssistAccessLost(recoverable = false): void {
   if (activeRefetcher) {
-    blockPersonalAssistCapability();
+    const epoch = state.epoch + 1;
+    blockReason = recoverable ? "access_denied" : "capability";
+    awaitingContextVerification = false;
+    state = { epoch, gate: "blocked", pendingRefetchEpoch: null };
+    notifySet(discardListeners);
     notifySet(accessLostListeners);
+    notifySet(listeners);
     return;
   }
   notifySet(discardListeners);
   notifySet(accessLostListeners);
+}
+
+export function requestPersonalAssistAccessRecheck(): void {
+  if (!activeRefetcher || state.gate !== "blocked" || blockReason !== "access_denied") return;
+  const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
+  activeRefetcher(refetchEpoch);
 }
 
 export function withoutPersonalReplyStyleCapability(snap: Snapshot): Snapshot {
@@ -166,6 +185,7 @@ export function withoutPersonalReplyStyleCapability(snap: Snapshot): Snapshot {
 
 export function resetPersonalAssistAuthority(): void {
   activeRefetcher = null;
+  blockReason = "none";
   awaitingContextVerification = false;
   state = INITIAL_STATE;
   notifySet(listeners);
