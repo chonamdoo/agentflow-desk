@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Mutex, OnceLock};
@@ -13,8 +13,8 @@ use crate::model_discovery::{
     read_json_line_matching, read_stderr_string, terminate_child,
 };
 use crate::providers::drivers::{
-    apply_isolated_env_clear, frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env,
-    json_f64, json_i64, json_object_has_error_signal, non_empty_trimmed, parse_json_values_fwd,
+    frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env, json_f64, json_i64,
+    json_object_has_error_signal, non_empty_trimmed, parse_json_values_fwd,
 };
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
@@ -30,8 +30,8 @@ use crate::session_runner::{
     extract_claude_or_agy_tool_events,
 };
 use crate::setup_status::{
-    CommandRun, LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check,
-    elapsed_ms, expires_within, fix_cmd, locate_provider_binary, parse_version, run_cli_command,
+    LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
+    expires_within, fix_cmd, locate_provider_binary, parse_version, run_cli_command,
 };
 
 pub const CLAUDE_SESSION_ISOLATION_ARGS: &[&str] = &[
@@ -1726,6 +1726,7 @@ impl ClaudeAdapter {
             &mut env,
             &mut env_remove,
             effective_config_dir.as_deref(),
+            effective_cwd,
         )
         .map_err(|message| ProviderError::IsolationRejected {
             code: "account_identity_unverified",
@@ -1744,73 +1745,6 @@ impl ClaudeAdapter {
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
             interactive_control,
         })
-    }
-}
-
-pub(crate) async fn run_claude_cli_auth_command(
-    program: &Path,
-    args: &[&str],
-    env: &SetupProbeEnv,
-    extra_env: &BTreeMap<String, String>,
-    env_remove: &[String],
-    profile_env_key: &str,
-) -> CommandRun {
-    let mut cmd = Command::new(program);
-    if isolated_bin_dir_from_env().is_some() || !env.use_enriched_home_dirs {
-        apply_isolated_env_clear(&mut cmd);
-    }
-    crate::publish_credential::strip_publish_credential_env(&mut cmd);
-    cmd.env_remove(crate::config::TOKEN_ENV_VAR);
-    if !env.use_enriched_home_dirs && !extra_env.contains_key(profile_env_key) {
-        cmd.env_remove(profile_env_key);
-    }
-    for key in env_remove {
-        cmd.env_remove(key);
-    }
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .env("PATH", env.effective_search_path())
-        .env("HOME", &env.home)
-        .envs(extra_env);
-
-    let child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            return CommandRun {
-                code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: false,
-                spawn_error: Some(err.to_string()),
-            };
-        }
-    };
-
-    match tokio::time::timeout(env.command_timeout, child.wait_with_output()).await {
-        Ok(Ok(output)) => CommandRun {
-            code: output.status.code(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            timed_out: false,
-            spawn_error: None,
-        },
-        Ok(Err(err)) => CommandRun {
-            code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            timed_out: false,
-            spawn_error: Some(err.to_string()),
-        },
-        Err(_) => CommandRun {
-            code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            timed_out: true,
-            spawn_error: None,
-        },
     }
 }
 

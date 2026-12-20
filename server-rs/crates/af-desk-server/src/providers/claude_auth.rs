@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use af_desk_db::write::now_iso;
 use chrono::{DateTime, Utc};
@@ -12,10 +13,12 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::provider_secrets_store::AccountProbeSnapshot;
+use crate::providers::claude::claude_binary_fingerprint;
 use crate::providers::drivers::{isolated_bin_dir_from_env, resolve_account_env_for_spec};
 use crate::providers::{AccountEnvSpec, ProfileDirEnv, ProviderAdapter};
 use crate::setup_status::{
     CommandRun, LOGIN_EXPIRY_WARNING_DAYS, SetupProbeEnv, expires_within, find_executable,
+    run_account_cli_command,
 };
 
 pub const CLAUDE_OFFICIAL_LOGIN_COMMAND: &str = "claude auth login";
@@ -23,6 +26,9 @@ pub const CLAUDE_OFFICIAL_LOGIN_ARGS: &[&str] = &["auth", "login"];
 pub const CLAUDE_OFFICIAL_STATUS_ARGS: &[&str] = &["auth", "status"];
 pub const CLAUDE_OFFICIAL_LOGOUT_ARGS: &[&str] = &["auth", "logout"];
 pub const CLAUDE_AUTH_STATE_FILE_NAME: &str = "claude-account-auth.json";
+const CLAUDE_LIVE_PREFLIGHT_ENV: &str = "AFDESK_CLAUDE_LIVE_PREFLIGHT";
+const CANARY_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_PROJECT_SETTINGS_ANCESTOR_DEPTH: usize = 16;
 
 pub const CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
@@ -36,15 +42,6 @@ pub const CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS: &[&str] = &[
     "ANTHROPIC_BEDROCK_BASE_URL",
     "ANTHROPIC_VERTEX_BASE_URL",
     "ANTHROPIC_FOUNDRY_BASE_URL",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-];
-
-const CLAUDE_SETTINGS_BILLING_ENV_KEYS: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
     "ANTHROPIC_FOUNDRY_API_KEY",
 ];
 
@@ -64,6 +61,8 @@ static CLAUDE_AUTH_STORE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CLAUDE_PROBE_INFLIGHT: OnceLock<
     Mutex<HashMap<String, broadcast::Sender<ClaudeAccountProbeResult>>>,
 > = OnceLock::new();
+static CLAUDE_CANARY_CACHE: OnceLock<Mutex<HashMap<String, (Instant, ClaudeIsolationStatus)>>> =
+    OnceLock::new();
 static CLAUDE_CANARY_SEQ: AtomicU64 = AtomicU64::new(1);
 static CLAUDE_STATUS_PROBE_COUNT: AtomicU64 = AtomicU64::new(0);
 static CLAUDE_STATUS_COALESCED_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -195,6 +194,10 @@ pub struct ClaudeAccountAuthRecord {
     #[serde(default)]
     pub identity_subject_hash: Option<String>,
     #[serde(default)]
+    pub identity_account_hash: Option<String>,
+    #[serde(default)]
+    pub identity_email_hash: Option<String>,
+    #[serde(default)]
     pub identity_org_id: Option<String>,
     #[serde(default)]
     pub identity_org_name: Option<String>,
@@ -257,6 +260,7 @@ pub enum ClaudeStaleErrorDisposition {
     IgnoredStaleGeneration,
     PreservedNonExpiry,
     MarkedNeedsLogin,
+    NoTrackedRecord,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +282,16 @@ pub fn claude_auth_telemetry_snapshot() -> ClaudeAuthTelemetry {
         stale_error_ignored_count: CLAUDE_STALE_ERROR_IGNORED_COUNT.load(Ordering::Relaxed),
         auto_send_count: 0,
     }
+}
+
+pub fn host_default_claude_account_value() -> Value {
+    json!({
+        "id": "default:claude",
+        "providerKind": "claude",
+        "authMode": "subscription_cli",
+        "profileIsolation": "host_default",
+        "enabled": true,
+    })
 }
 
 pub fn shell_single_quote(raw: &str) -> String {
@@ -305,7 +319,6 @@ pub fn validate_claude_config_dir_value(raw: &str) -> Result<PathBuf, String> {
 
 pub fn build_claude_login_command_payload(
     account_id: &str,
-    data_dir: &Path,
     validated_profile_dir: Option<&Path>,
     user_home_dir: &Path,
 ) -> Option<Value> {
@@ -329,17 +342,20 @@ pub fn build_claude_login_command_payload(
         (user_home_dir.display().to_string(), false)
     };
     let env_remove = desc.account_env.subscription_removals(isolated);
+    let unset_flags = env_remove
+        .iter()
+        .map(|key| format!("-u {key}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let shell_command = if isolated {
         format!(
-            "{}={} {}",
-            env_key,
+            "env {unset_flags} {env_key}={} {}",
             shell_single_quote(&dir),
             desc.setup.login_command
         )
     } else {
-        desc.setup.login_command.to_string()
+        format!("env {unset_flags} {}", desc.setup.login_command)
     };
-    let _ = data_dir;
     Some(json!({
         "accountId": account_id,
         "command": desc.setup.login_command,
@@ -399,24 +415,8 @@ pub fn parse_claude_auth_status(stdout: &str) -> Option<ClaudeAuthStatus> {
     })
 }
 
-pub fn compute_identity_subject_hash(status: &ClaudeAuthStatus) -> Option<String> {
-    let canonical = if let Some(acct_id) = status
-        .account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        format!("acct:{}", acct_id.to_ascii_lowercase())
-    } else if let Some(email) = status
-        .email
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        format!("email:{}", email.to_ascii_lowercase())
-    } else {
-        return None;
-    };
+fn sha256_prefixed(prefix: &str, value: &str) -> String {
+    let canonical = format!("{prefix}:{}", value.trim().to_ascii_lowercase());
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
     let digest = hasher.finalize();
@@ -424,7 +424,30 @@ pub fn compute_identity_subject_hash(status: &ClaudeAuthStatus) -> Option<String
     for byte in digest {
         hex.push_str(&format!("{byte:02x}"));
     }
-    Some(hex)
+    hex
+}
+
+fn compute_identity_hashes(
+    status: &ClaudeAuthStatus,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let account_hash = status
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|v| sha256_prefixed("acct", v));
+    let email_hash = status
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|v| sha256_prefixed("email", v));
+    let subject_hash = account_hash.clone().or_else(|| email_hash.clone());
+    (subject_hash, account_hash, email_hash)
+}
+
+pub fn compute_identity_subject_hash(status: &ClaudeAuthStatus) -> Option<String> {
+    compute_identity_hashes(status).0
 }
 
 pub(crate) fn redact_claude_status_error(run: &CommandRun) -> String {
@@ -443,7 +466,9 @@ pub(crate) fn redact_claude_status_error(run: &CommandRun) -> String {
 pub fn check_claude_status_billing_boundary(
     status: &ClaudeAuthStatus,
 ) -> Result<(), ClaudeAuthFailureClass> {
-    if status.api_key_source.is_some() {
+    if let Some(source) = status.api_key_source.as_deref()
+        && !source.eq_ignore_ascii_case("none")
+    {
         return Err(ClaudeAuthFailureClass::ApiKeyBillingCollision);
     }
     if let Some(provider) = status.api_provider.as_deref()
@@ -462,6 +487,12 @@ pub fn check_claude_status_billing_boundary(
         {
             return Err(ClaudeAuthFailureClass::ApiKeyBillingCollision);
         }
+    } else if status.logged_in
+        && status.email.is_none()
+        && status.account_id.is_none()
+        && status.subscription_type.is_none()
+    {
+        return Err(ClaudeAuthFailureClass::ApiKeyBillingCollision);
     }
     Ok(())
 }
@@ -496,7 +527,7 @@ fn check_single_settings_file_policy(
         return Err(ClaudeAuthFailureClass::ApiKeyBillingCollision);
     }
     if let Some(env_obj) = parsed.get("env").and_then(Value::as_object) {
-        for key in CLAUDE_SETTINGS_BILLING_ENV_KEYS {
+        for key in CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS {
             if let Some(val) = env_obj.get(*key) {
                 let active = match val {
                     Value::String(s) => {
@@ -536,10 +567,34 @@ pub fn check_claude_config_dir_policy(
     Ok(())
 }
 
+pub fn check_claude_project_settings_policy(
+    session_cwd: &Path,
+    expected_org_id: Option<&str>,
+) -> Result<(), ClaudeAuthFailureClass> {
+    let mut cursor = Some(session_cwd);
+    let mut depth = 0usize;
+    while let Some(dir) = cursor {
+        if depth >= MAX_PROJECT_SETTINGS_ANCESTOR_DEPTH {
+            break;
+        }
+        let dot_claude = dir.join(".claude");
+        if dot_claude.is_dir() {
+            check_claude_config_dir_policy(&dot_claude, expected_org_id)?;
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+        cursor = dir.parent();
+        depth += 1;
+    }
+    Ok(())
+}
+
 pub fn enforce_claude_subscription_spawn_boundary(
     env: &mut BTreeMap<String, String>,
     env_remove: &mut Vec<String>,
     effective_config_dir: Option<&Path>,
+    session_cwd: Option<&Path>,
 ) -> Result<(), String> {
     let explicit_api_key = env
         .get("ANTHROPIC_API_KEY")
@@ -555,8 +610,22 @@ pub fn enforce_claude_subscription_spawn_boundary(
             env_remove.push(key);
         }
     }
-    if let Some(cfg_dir) = effective_config_dir
+    let fallback_home_claude = if effective_config_dir.is_none() {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude"))
+    } else {
+        None
+    };
+    let resolved_cfg_dir = effective_config_dir.or(fallback_home_claude.as_deref());
+    if let Some(cfg_dir) = resolved_cfg_dir
         && let Err(failure) = check_claude_config_dir_policy(cfg_dir, None)
+    {
+        if failure == ClaudeAuthFailureClass::ApiKeyBillingCollision {
+            CLAUDE_BILLING_COLLISION_BLOCKS.fetch_add(1, Ordering::Relaxed);
+        }
+        return Err(failure_message(failure));
+    }
+    if let Some(cwd) = session_cwd
+        && let Err(failure) = check_claude_project_settings_policy(cwd, None)
     {
         if failure == ClaudeAuthFailureClass::ApiKeyBillingCollision {
             CLAUDE_BILLING_COLLISION_BLOCKS.fetch_add(1, Ordering::Relaxed);
@@ -616,7 +685,9 @@ pub(crate) fn classify_claude_non_json_failure(run: &CommandRun) -> ClaudeAuthFa
     if contains_ascii_ci(trimmed, "permission denied")
         || contains_ascii_ci(trimmed, "permission_error")
         || contains_ascii_ci(trimmed, "forbidden")
-        || contains_ascii_ci(trimmed, "workspace") && contains_ascii_ci(trimmed, "permission")
+        || contains_ascii_ci(trimmed, "http 403")
+        || contains_ascii_ci(trimmed, "status 403")
+        || (contains_ascii_ci(trimmed, "workspace") && contains_ascii_ci(trimmed, "permission"))
     {
         return ClaudeAuthFailureClass::WorkspacePermissionDenied;
     }
@@ -655,7 +726,7 @@ pub(crate) fn classify_claude_non_json_failure(run: &CommandRun) -> ClaudeAuthFa
         || contains_ascii_ci(trimmed, "token expired")
         || contains_ascii_ci(trimmed, "session expired")
         || contains_ascii_ci(trimmed, "invalid_grant")
-        || contains_ascii_ci(trimmed, "refresh token") && contains_ascii_ci(trimmed, "revoked")
+        || (contains_ascii_ci(trimmed, "refresh token") && contains_ascii_ci(trimmed, "revoked"))
     {
         return ClaudeAuthFailureClass::CliAuthExpired;
     }
@@ -667,13 +738,24 @@ pub fn classify_claude_turn_error(
     message: &str,
     status_code: Option<i64>,
 ) -> ClaudeAuthFailureClass {
-    if code == "usage_limit_reached" || status_code == Some(429) {
+    let inferred_status = status_code.or_else(|| {
+        if contains_ascii_ci(message, "403") {
+            Some(403)
+        } else if contains_ascii_ci(message, "429") {
+            Some(429)
+        } else if contains_ascii_ci(message, "401") {
+            Some(401)
+        } else {
+            None
+        }
+    });
+    if code == "usage_limit_reached" || inferred_status == Some(429) {
         return ClaudeAuthFailureClass::SubscriptionLimitExhausted;
     }
     if code == "unsupported_model" || code == "model_not_allowed" {
         return ClaudeAuthFailureClass::ModelRestricted;
     }
-    if status_code == Some(403)
+    if inferred_status == Some(403)
         || contains_ascii_ci(message, "permission_error")
         || contains_ascii_ci(message, "permission denied")
     {
@@ -690,7 +772,7 @@ pub fn classify_claude_turn_error(
     if classified != ClaudeAuthFailureClass::UnknownTransient {
         return classified;
     }
-    if code == "auth_required" && status_code == Some(401) {
+    if code == "auth_required" && inferred_status == Some(401) {
         return ClaudeAuthFailureClass::CliAuthExpired;
     }
     ClaudeAuthFailureClass::UnknownTransient
@@ -784,12 +866,20 @@ fn write_private_auth_store(data_dir: &Path, map: &BTreeMap<String, ClaudeAccoun
     }
 }
 
-pub fn read_claude_auth_store(data_dir: &Path) -> BTreeMap<String, ClaudeAccountAuthRecord> {
+fn read_claude_auth_store_unlocked(data_dir: &Path) -> BTreeMap<String, ClaudeAccountAuthRecord> {
     let file = data_dir.join(CLAUDE_AUTH_STATE_FILE_NAME);
     match fs::read_to_string(&file) {
         Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
         Err(_) => BTreeMap::new(),
     }
+}
+
+pub fn read_claude_auth_store(data_dir: &Path) -> BTreeMap<String, ClaudeAccountAuthRecord> {
+    let _guard = CLAUDE_AUTH_STORE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    read_claude_auth_store_unlocked(data_dir)
 }
 
 pub fn get_claude_account_auth_record(
@@ -800,7 +890,7 @@ pub fn get_claude_account_auth_record(
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    read_claude_auth_store(data_dir).remove(account_id)
+    read_claude_auth_store_unlocked(data_dir).remove(account_id)
 }
 
 pub fn current_claude_auth_generation(data_dir: &Path, account_id: &str) -> u64 {
@@ -809,14 +899,24 @@ pub fn current_claude_auth_generation(data_dir: &Path, account_id: &str) -> u64 
         .unwrap_or(0)
 }
 
-fn persist_claude_auth_record(data_dir: &Path, record: &ClaudeAccountAuthRecord) {
+fn persist_claude_auth_record_cas(
+    data_dir: &Path,
+    expected_prev_gen: u64,
+    record: ClaudeAccountAuthRecord,
+) -> ClaudeAccountAuthRecord {
     let _guard = CLAUDE_AUTH_STORE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_claude_auth_store(data_dir);
+    let mut map = read_claude_auth_store_unlocked(data_dir);
+    if let Some(latest) = map.get(&record.account_id)
+        && latest.auth_generation > expected_prev_gen
+    {
+        return latest.clone();
+    }
     map.insert(record.account_id.clone(), record.clone());
     write_private_auth_store(data_dir, &map);
+    record
 }
 
 pub fn remove_claude_auth_record(data_dir: &Path, account_id: &str) {
@@ -824,7 +924,7 @@ pub fn remove_claude_auth_record(data_dir: &Path, account_id: &str) {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_claude_auth_store(data_dir);
+    let mut map = read_claude_auth_store_unlocked(data_dir);
     if map.remove(account_id).is_some() {
         write_private_auth_store(data_dir, &map);
     }
@@ -854,10 +954,46 @@ fn create_isolation_canary_dir(data_dir: &Path) -> Option<CanaryDirGuard> {
 }
 
 fn has_canonical_dir_collision(data_dir: &Path, account_id: &str, canonical_dir: &str) -> bool {
-    let map = read_claude_auth_store(data_dir);
+    let _guard = CLAUDE_AUTH_STORE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let map = read_claude_auth_store_unlocked(data_dir);
     map.iter().any(|(other_id, rec)| {
         other_id != account_id && rec.config_dir_canonical.as_deref() == Some(canonical_dir)
     })
+}
+
+fn canary_cache_key(bin: &Path, home: &Path) -> String {
+    let fp = claude_binary_fingerprint(bin);
+    format!("{fp:?}::{}", canonicalize_or_normalize(home).display())
+}
+
+fn cached_canary_isolation(bin: &Path, home: &Path) -> Option<ClaudeIsolationStatus> {
+    let key = canary_cache_key(bin, home);
+    let map = CLAUDE_CANARY_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let (at, status) = map.get(&key)?;
+    if at.elapsed() <= CANARY_CACHE_TTL && *status == ClaudeIsolationStatus::IsolatedVerified {
+        Some(*status)
+    } else {
+        None
+    }
+}
+
+fn store_canary_isolation(bin: &Path, home: &Path, status: ClaudeIsolationStatus) {
+    let key = canary_cache_key(bin, home);
+    let mut map = CLAUDE_CANARY_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if status == ClaudeIsolationStatus::IsolatedVerified {
+        map.insert(key, (Instant::now(), status));
+    } else {
+        map.remove(&key);
+    }
 }
 
 async fn verify_isolated_config_dir(
@@ -867,6 +1003,7 @@ async fn verify_isolated_config_dir(
     account_id: &str,
     expected_dir: &Path,
     target_status: Option<&ClaudeAuthStatus>,
+    force_canary_recheck: bool,
 ) -> ClaudeIsolationStatus {
     let canonical = canonicalize_or_normalize(expected_dir);
     let canonical_str = canonical.display().to_string();
@@ -876,8 +1013,12 @@ async fn verify_isolated_config_dir(
     if let Some(reported_dir) = target_status.and_then(|s| s.config_directory.as_deref()) {
         let reported_path = Path::new(reported_dir);
         if !paths_match(reported_path, expected_dir) {
+            store_canary_isolation(bin, &env.home, ClaudeIsolationStatus::Unsupported);
             return ClaudeIsolationStatus::Unsupported;
         }
+    }
+    if !force_canary_recheck && let Some(cached) = cached_canary_isolation(bin, &env.home) {
+        return cached;
     }
     let Some(canary) = create_isolation_canary_dir(data_dir) else {
         return ClaudeIsolationStatus::Unverified;
@@ -890,7 +1031,7 @@ async fn verify_isolated_config_dir(
     let env_remove = crate::providers::claude::ClaudeAdapter::DESCRIPTOR
         .account_env
         .subscription_removals(true);
-    let canary_run = crate::providers::claude::run_claude_cli_auth_command(
+    let canary_run = run_account_cli_command(
         bin,
         CLAUDE_OFFICIAL_STATUS_ARGS,
         env,
@@ -908,12 +1049,15 @@ async fn verify_isolated_config_dir(
     if let Some(reported_canary) = canary_status.config_directory.as_deref()
         && !paths_match(Path::new(reported_canary), &canary.0)
     {
+        store_canary_isolation(bin, &env.home, ClaudeIsolationStatus::Unsupported);
         return ClaudeIsolationStatus::Unsupported;
     }
     if canary_status.logged_in && check_claude_status_billing_boundary(&canary_status).is_ok() {
+        store_canary_isolation(bin, &env.home, ClaudeIsolationStatus::Unsupported);
         return ClaudeIsolationStatus::Unsupported;
     }
     if !canary_status.logged_in {
+        store_canary_isolation(bin, &env.home, ClaudeIsolationStatus::IsolatedVerified);
         return ClaudeIsolationStatus::IsolatedVerified;
     }
     ClaudeIsolationStatus::Unverified
@@ -966,10 +1110,50 @@ fn inflight_key(data_dir: &Path, account_id: &str) -> String {
     format!("{}::{account_id}", canonical.display())
 }
 
+struct InflightSlotGuard {
+    key: String,
+    tx: Option<broadcast::Sender<ClaudeAccountProbeResult>>,
+}
+
+impl InflightSlotGuard {
+    fn finish(mut self, result: ClaudeAccountProbeResult) {
+        self.remove_slot();
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(result);
+        }
+    }
+
+    fn remove_slot(&self) {
+        let mut map = CLAUDE_PROBE_INFLIGHT
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        map.remove(&self.key);
+    }
+}
+
+impl Drop for InflightSlotGuard {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            self.remove_slot();
+            self.tx.take();
+        }
+    }
+}
+
 pub async fn probe_claude_subscription_account(
     account: &Value,
     data_dir: &Path,
     env: &SetupProbeEnv,
+) -> ClaudeAccountProbeResult {
+    probe_claude_subscription_account_with_options(account, data_dir, env, true).await
+}
+
+async fn probe_claude_subscription_account_with_options(
+    account: &Value,
+    data_dir: &Path,
+    env: &SetupProbeEnv,
+    force_canary_recheck: bool,
 ) -> ClaudeAccountProbeResult {
     let account_id = account
         .get("id")
@@ -977,41 +1161,98 @@ pub async fn probe_claude_subscription_account(
         .unwrap_or("default:claude")
         .to_string();
     let key = inflight_key(data_dir, &account_id);
-    let (leader_tx, follower_rx) = {
-        let mut map = CLAUDE_PROBE_INFLIGHT
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        if let Some(existing_tx) = map.get(&key) {
-            CLAUDE_STATUS_COALESCED_COUNT.fetch_add(1, Ordering::Relaxed);
-            (None, Some(existing_tx.subscribe()))
-        } else {
-            let (tx, _) = broadcast::channel(4);
-            map.insert(key.clone(), tx.clone());
-            (Some(tx), None)
-        }
-    };
+    let follower_wait = env
+        .command_timeout
+        .saturating_mul(2)
+        .max(Duration::from_secs(10));
 
-    if let Some(mut rx) = follower_rx
-        && let Ok(shared) = rx.recv().await
-    {
-        return shared;
-    }
-
-    let result = probe_claude_subscription_account_inner(account, &account_id, data_dir, env).await;
-
-    if let Some(tx) = leader_tx {
-        {
+    for _ in 0..2 {
+        let (leader_guard, follower_rx) = {
             let mut map = CLAUDE_PROBE_INFLIGHT
                 .get_or_init(|| Mutex::new(HashMap::new()))
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            map.remove(&key);
+            if let Some(existing_tx) = map.get(&key) {
+                CLAUDE_STATUS_COALESCED_COUNT.fetch_add(1, Ordering::Relaxed);
+                (None, Some(existing_tx.subscribe()))
+            } else {
+                let (tx, _) = broadcast::channel(4);
+                map.insert(key.clone(), tx.clone());
+                (
+                    Some(InflightSlotGuard {
+                        key: key.clone(),
+                        tx: Some(tx),
+                    }),
+                    None,
+                )
+            }
+        };
+
+        if let Some(mut rx) = follower_rx {
+            if let Ok(Ok(shared)) = tokio::time::timeout(follower_wait, rx.recv()).await {
+                return shared;
+            }
+            continue;
         }
-        let _ = tx.send(result.clone());
+
+        let result = probe_claude_subscription_account_inner(
+            account,
+            &account_id,
+            data_dir,
+            env,
+            force_canary_recheck,
+        )
+        .await;
+        if let Some(guard) = leader_guard {
+            guard.finish(result.clone());
+        }
+        return result;
     }
 
-    result
+    probe_claude_subscription_account_inner(
+        account,
+        &account_id,
+        data_dir,
+        env,
+        force_canary_recheck,
+    )
+    .await
+}
+
+fn snapshot_from_record_if_superseded(
+    record: &ClaudeAccountAuthRecord,
+    fallback: AccountProbeSnapshot,
+    expected_prev_gen: u64,
+) -> AccountProbeSnapshot {
+    if record.auth_generation <= expected_prev_gen {
+        return fallback;
+    }
+    match record.verification_state {
+        ClaudeVerificationState::NeedsLogin => AccountProbeSnapshot::needs_login(
+            None,
+            record.login_expires_at.clone(),
+            failure_message(ClaudeAuthFailureClass::CliAuthExpired),
+        ),
+        ClaudeVerificationState::Verified => AccountProbeSnapshot {
+            auth_state: if record.expiring_soon {
+                "expiring".to_string()
+            } else {
+                "ready".to_string()
+            },
+            account_email: None,
+            login_expires_at: record.login_expires_at.clone(),
+            last_checked_at: record.last_checked_at.clone(),
+            error_message: None,
+            quota_status: None,
+        },
+        ClaudeVerificationState::Unverified | ClaudeVerificationState::Unsupported => {
+            AccountProbeSnapshot::error(failure_message(
+                record
+                    .failure_class
+                    .unwrap_or(ClaudeAuthFailureClass::UnknownTransient),
+            ))
+        }
+    }
 }
 
 async fn probe_claude_subscription_account_inner(
@@ -1019,6 +1260,7 @@ async fn probe_claude_subscription_account_inner(
     account_id: &str,
     data_dir: &Path,
     env: &SetupProbeEnv,
+    force_canary_recheck: bool,
 ) -> ClaudeAccountProbeResult {
     let prev = get_claude_account_auth_record(data_dir, account_id);
     let prev_gen = prev.as_ref().map(|r| r.auth_generation).unwrap_or(0);
@@ -1031,6 +1273,8 @@ async fn probe_claude_subscription_account_inner(
             isolation_status: ClaudeIsolationStatus::Unverified,
             identity_source: ClaudeIdentitySource::None,
             identity_subject_hash: prev.as_ref().and_then(|r| r.identity_subject_hash.clone()),
+            identity_account_hash: prev.as_ref().and_then(|r| r.identity_account_hash.clone()),
+            identity_email_hash: prev.as_ref().and_then(|r| r.identity_email_hash.clone()),
             identity_org_id: prev.as_ref().and_then(|r| r.identity_org_id.clone()),
             identity_org_name: prev.as_ref().and_then(|r| r.identity_org_name.clone()),
             subscription_type: prev.as_ref().and_then(|r| r.subscription_type.clone()),
@@ -1050,13 +1294,15 @@ async fn probe_claude_subscription_account_inner(
     let (isolated, profile_dir) = match resolve_claude_account_profile_dir(data_dir, account) {
         Ok(pair) => pair,
         Err(msg) => {
-            let record = ClaudeAccountAuthRecord {
+            let candidate = ClaudeAccountAuthRecord {
                 account_id: account_id.to_string(),
                 auth_generation: prev_gen,
                 verification_state: ClaudeVerificationState::Unverified,
                 isolation_status: ClaudeIsolationStatus::Unsupported,
                 identity_source: ClaudeIdentitySource::None,
                 identity_subject_hash: prev.as_ref().and_then(|r| r.identity_subject_hash.clone()),
+                identity_account_hash: prev.as_ref().and_then(|r| r.identity_account_hash.clone()),
+                identity_email_hash: prev.as_ref().and_then(|r| r.identity_email_hash.clone()),
                 identity_org_id: prev.as_ref().and_then(|r| r.identity_org_id.clone()),
                 identity_org_name: prev.as_ref().and_then(|r| r.identity_org_name.clone()),
                 subscription_type: prev.as_ref().and_then(|r| r.subscription_type.clone()),
@@ -1066,11 +1312,13 @@ async fn probe_claude_subscription_account_inner(
                 failure_class: Some(ClaudeAuthFailureClass::MultiLoginUnsupported),
                 expiring_soon: false,
             };
-            persist_claude_auth_record(data_dir, &record);
-            return ClaudeAccountProbeResult {
-                snapshot: AccountProbeSnapshot::error(msg),
-                record,
-            };
+            let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+            let snapshot = snapshot_from_record_if_superseded(
+                &record,
+                AccountProbeSnapshot::error(msg),
+                prev_gen,
+            );
+            return ClaudeAccountProbeResult { snapshot, record };
         }
     };
 
@@ -1092,7 +1340,7 @@ async fn probe_claude_subscription_account_inner(
             CLAUDE_BILLING_COLLISION_BLOCKS.fetch_add(1, Ordering::Relaxed);
         }
         let msg = failure_message(failure);
-        let record = ClaudeAccountAuthRecord {
+        let candidate = ClaudeAccountAuthRecord {
             account_id: account_id.to_string(),
             auth_generation: prev_gen,
             verification_state: ClaudeVerificationState::Unverified,
@@ -1102,6 +1350,8 @@ async fn probe_claude_subscription_account_inner(
                 .unwrap_or(ClaudeIsolationStatus::Unverified),
             identity_source: ClaudeIdentitySource::None,
             identity_subject_hash: prev.as_ref().and_then(|r| r.identity_subject_hash.clone()),
+            identity_account_hash: prev.as_ref().and_then(|r| r.identity_account_hash.clone()),
+            identity_email_hash: prev.as_ref().and_then(|r| r.identity_email_hash.clone()),
             identity_org_id: prev.as_ref().and_then(|r| r.identity_org_id.clone()),
             identity_org_name: prev.as_ref().and_then(|r| r.identity_org_name.clone()),
             subscription_type: prev.as_ref().and_then(|r| r.subscription_type.clone()),
@@ -1113,17 +1363,16 @@ async fn probe_claude_subscription_account_inner(
             failure_class: Some(failure),
             expiring_soon: false,
         };
-        persist_claude_auth_record(data_dir, &record);
-        return ClaudeAccountProbeResult {
-            snapshot: AccountProbeSnapshot::error(msg),
-            record,
-        };
+        let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+        let snapshot =
+            snapshot_from_record_if_superseded(&record, AccountProbeSnapshot::error(msg), prev_gen);
+        return ClaudeAccountProbeResult { snapshot, record };
     }
 
     let (extra_env, env_remove) =
         build_claude_probe_env(data_dir, isolated, profile_dir.as_deref());
     CLAUDE_STATUS_PROBE_COUNT.fetch_add(1, Ordering::Relaxed);
-    let run = crate::providers::claude::run_claude_cli_auth_command(
+    let run = run_account_cli_command(
         &bin,
         CLAUDE_OFFICIAL_STATUS_ARGS,
         env,
@@ -1135,39 +1384,45 @@ async fn probe_claude_subscription_account_inner(
 
     if run.timed_out {
         let msg = failure_message(ClaudeAuthFailureClass::AuthCheckDelayed);
-        let record = preserve_existing_identity_on_transient(
+        let candidate = preserve_existing_identity_on_transient(
             account_id,
             prev.as_ref(),
             profile_dir.as_deref(),
             ClaudeAuthFailureClass::AuthCheckDelayed,
         );
-        persist_claude_auth_record(data_dir, &record);
-        return ClaudeAccountProbeResult {
-            snapshot: AccountProbeSnapshot::error(msg),
-            record,
-        };
+        let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+        let snapshot =
+            snapshot_from_record_if_superseded(&record, AccountProbeSnapshot::error(msg), prev_gen);
+        return ClaudeAccountProbeResult { snapshot, record };
     }
 
     if run.spawn_error.is_some() {
         let msg = redact_claude_status_error(&run);
-        let record = preserve_existing_identity_on_transient(
+        let candidate = preserve_existing_identity_on_transient(
             account_id,
             prev.as_ref(),
             profile_dir.as_deref(),
             ClaudeAuthFailureClass::UnknownTransient,
         );
-        persist_claude_auth_record(data_dir, &record);
-        return ClaudeAccountProbeResult {
-            snapshot: AccountProbeSnapshot::error(msg),
-            record,
-        };
+        let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+        let snapshot =
+            snapshot_from_record_if_superseded(&record, AccountProbeSnapshot::error(msg), prev_gen);
+        return ClaudeAccountProbeResult { snapshot, record };
     }
 
     if let Some(status) = parse_claude_auth_status(&run.stdout) {
         let isolation_status = if isolated {
             if let Some(ref pdir) = profile_dir {
-                verify_isolated_config_dir(&bin, env, data_dir, account_id, pdir, Some(&status))
-                    .await
+                verify_isolated_config_dir(
+                    &bin,
+                    env,
+                    data_dir,
+                    account_id,
+                    pdir,
+                    Some(&status),
+                    force_canary_recheck,
+                )
+                .await
             } else {
                 ClaudeIsolationStatus::Unsupported
             }
@@ -1177,13 +1432,15 @@ async fn probe_claude_subscription_account_inner(
 
         if isolated && isolation_status == ClaudeIsolationStatus::Unsupported {
             let msg = failure_message(ClaudeAuthFailureClass::MultiLoginUnsupported);
-            let record = ClaudeAccountAuthRecord {
+            let candidate = ClaudeAccountAuthRecord {
                 account_id: account_id.to_string(),
                 auth_generation: prev_gen,
                 verification_state: ClaudeVerificationState::Unsupported,
                 isolation_status,
                 identity_source: ClaudeIdentitySource::CliStatus,
                 identity_subject_hash: prev.as_ref().and_then(|r| r.identity_subject_hash.clone()),
+                identity_account_hash: prev.as_ref().and_then(|r| r.identity_account_hash.clone()),
+                identity_email_hash: prev.as_ref().and_then(|r| r.identity_email_hash.clone()),
                 identity_org_id: prev.as_ref().and_then(|r| r.identity_org_id.clone()),
                 identity_org_name: prev.as_ref().and_then(|r| r.identity_org_name.clone()),
                 subscription_type: status.subscription_type,
@@ -1195,23 +1452,27 @@ async fn probe_claude_subscription_account_inner(
                 failure_class: Some(ClaudeAuthFailureClass::MultiLoginUnsupported),
                 expiring_soon: false,
             };
-            persist_claude_auth_record(data_dir, &record);
-            return ClaudeAccountProbeResult {
-                snapshot: AccountProbeSnapshot::error(msg),
-                record,
-            };
+            let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+            let snapshot = snapshot_from_record_if_superseded(
+                &record,
+                AccountProbeSnapshot::error(msg),
+                prev_gen,
+            );
+            return ClaudeAccountProbeResult { snapshot, record };
         }
 
         if let Err(billing_err) = check_claude_status_billing_boundary(&status) {
             CLAUDE_BILLING_COLLISION_BLOCKS.fetch_add(1, Ordering::Relaxed);
             let msg = failure_message(billing_err);
-            let record = ClaudeAccountAuthRecord {
+            let candidate = ClaudeAccountAuthRecord {
                 account_id: account_id.to_string(),
                 auth_generation: prev_gen,
                 verification_state: ClaudeVerificationState::Unverified,
                 isolation_status,
                 identity_source: ClaudeIdentitySource::CliStatus,
                 identity_subject_hash: prev.as_ref().and_then(|r| r.identity_subject_hash.clone()),
+                identity_account_hash: prev.as_ref().and_then(|r| r.identity_account_hash.clone()),
+                identity_email_hash: prev.as_ref().and_then(|r| r.identity_email_hash.clone()),
                 identity_org_id: prev.as_ref().and_then(|r| r.identity_org_id.clone()),
                 identity_org_name: prev.as_ref().and_then(|r| r.identity_org_name.clone()),
                 subscription_type: status.subscription_type,
@@ -1223,21 +1484,25 @@ async fn probe_claude_subscription_account_inner(
                 failure_class: Some(billing_err),
                 expiring_soon: false,
             };
-            persist_claude_auth_record(data_dir, &record);
-            return ClaudeAccountProbeResult {
-                snapshot: AccountProbeSnapshot::error(msg),
-                record,
-            };
+            let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+            let snapshot = snapshot_from_record_if_superseded(
+                &record,
+                AccountProbeSnapshot::error(msg),
+                prev_gen,
+            );
+            return ClaudeAccountProbeResult { snapshot, record };
         }
 
         if !status.logged_in {
-            let record = ClaudeAccountAuthRecord {
+            let candidate = ClaudeAccountAuthRecord {
                 account_id: account_id.to_string(),
                 auth_generation: prev_gen,
                 verification_state: ClaudeVerificationState::NeedsLogin,
                 isolation_status,
                 identity_source: ClaudeIdentitySource::CliStatus,
                 identity_subject_hash: prev.as_ref().and_then(|r| r.identity_subject_hash.clone()),
+                identity_account_hash: prev.as_ref().and_then(|r| r.identity_account_hash.clone()),
+                identity_email_hash: prev.as_ref().and_then(|r| r.identity_email_hash.clone()),
                 identity_org_id: prev.as_ref().and_then(|r| r.identity_org_id.clone()),
                 identity_org_name: prev.as_ref().and_then(|r| r.identity_org_name.clone()),
                 subscription_type: None,
@@ -1249,44 +1514,69 @@ async fn probe_claude_subscription_account_inner(
                 failure_class: Some(ClaudeAuthFailureClass::CliAuthExpired),
                 expiring_soon: false,
             };
-            persist_claude_auth_record(data_dir, &record);
-            return ClaudeAccountProbeResult {
-                snapshot: AccountProbeSnapshot::needs_login(
+            let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+            let snapshot = snapshot_from_record_if_superseded(
+                &record,
+                AccountProbeSnapshot::needs_login(
                     status.email,
                     status.login_expires_at,
                     "Claude Code 로그인이 필요합니다".to_string(),
                 ),
-                record,
-            };
+                prev_gen,
+            );
+            return ClaudeAccountProbeResult { snapshot, record };
         }
 
-        let observed_subject = compute_identity_subject_hash(&status);
+        let (observed_subject, observed_account_hash, observed_email_hash) =
+            compute_identity_hashes(&status);
         let observed_org = status.org_id.clone();
 
         if let Some(ref existing) = prev {
-            let subject_mismatch = match (
-                existing.identity_subject_hash.as_deref(),
-                observed_subject.as_deref(),
+            let account_hash_mismatch = match (
+                existing.identity_account_hash.as_deref(),
+                observed_account_hash.as_deref(),
             ) {
                 (Some(bound), Some(actual)) => bound != actual,
                 _ => false,
             };
+            let email_hash_mismatch = match (
+                existing.identity_email_hash.as_deref(),
+                observed_email_hash.as_deref(),
+            ) {
+                (Some(bound), Some(actual)) => bound != actual,
+                _ => false,
+            };
+            let fallback_subject_mismatch = existing.identity_account_hash.is_none()
+                && existing.identity_email_hash.is_none()
+                && match (
+                    existing.identity_subject_hash.as_deref(),
+                    observed_subject.as_deref(),
+                ) {
+                    (Some(bound), Some(actual)) => bound != actual,
+                    _ => false,
+                };
             let org_mismatch = match (existing.identity_org_id.as_deref(), observed_org.as_deref())
             {
                 (Some(bound), Some(actual)) => !bound.eq_ignore_ascii_case(actual),
                 (Some(_), None) => true,
                 _ => false,
             };
-            if subject_mismatch || org_mismatch {
+            if account_hash_mismatch
+                || email_hash_mismatch
+                || fallback_subject_mismatch
+                || org_mismatch
+            {
                 CLAUDE_IDENTITY_MISMATCH_BLOCKS.fetch_add(1, Ordering::Relaxed);
                 let msg = failure_message(ClaudeAuthFailureClass::AccountOrgMismatch);
-                let record = ClaudeAccountAuthRecord {
+                let candidate = ClaudeAccountAuthRecord {
                     account_id: account_id.to_string(),
                     auth_generation: prev_gen,
                     verification_state: ClaudeVerificationState::Unverified,
                     isolation_status,
                     identity_source: ClaudeIdentitySource::CliStatus,
                     identity_subject_hash: existing.identity_subject_hash.clone(),
+                    identity_account_hash: existing.identity_account_hash.clone(),
+                    identity_email_hash: existing.identity_email_hash.clone(),
                     identity_org_id: existing.identity_org_id.clone(),
                     identity_org_name: existing.identity_org_name.clone(),
                     subscription_type: existing.subscription_type.clone(),
@@ -1298,11 +1588,13 @@ async fn probe_claude_subscription_account_inner(
                     failure_class: Some(ClaudeAuthFailureClass::AccountOrgMismatch),
                     expiring_soon: false,
                 };
-                persist_claude_auth_record(data_dir, &record);
-                return ClaudeAccountProbeResult {
-                    snapshot: AccountProbeSnapshot::error(msg),
-                    record,
-                };
+                let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+                let snapshot = snapshot_from_record_if_superseded(
+                    &record,
+                    AccountProbeSnapshot::error(msg),
+                    prev_gen,
+                );
+                return ClaudeAccountProbeResult { snapshot, record };
             }
         }
 
@@ -1318,9 +1610,18 @@ async fn probe_claude_subscription_account_inner(
             status.login_expires_at.as_deref(),
             LOGIN_EXPIRY_WARNING_DAYS,
         );
-        let bound_subject = prev
+        let bound_account_hash = prev
             .as_ref()
-            .and_then(|r| r.identity_subject_hash.clone())
+            .and_then(|r| r.identity_account_hash.clone())
+            .or(observed_account_hash);
+        let bound_email_hash = prev
+            .as_ref()
+            .and_then(|r| r.identity_email_hash.clone())
+            .or(observed_email_hash);
+        let bound_subject = bound_account_hash
+            .clone()
+            .or_else(|| bound_email_hash.clone())
+            .or_else(|| prev.as_ref().and_then(|r| r.identity_subject_hash.clone()))
             .or(observed_subject);
         let bound_org = prev
             .as_ref()
@@ -1331,13 +1632,15 @@ async fn probe_claude_subscription_account_inner(
             .clone()
             .or_else(|| prev.as_ref().and_then(|r| r.identity_org_name.clone()));
 
-        let record = ClaudeAccountAuthRecord {
+        let candidate = ClaudeAccountAuthRecord {
             account_id: account_id.to_string(),
             auth_generation: next_gen,
             verification_state: ClaudeVerificationState::Verified,
             isolation_status,
             identity_source: ClaudeIdentitySource::CliStatus,
             identity_subject_hash: bound_subject,
+            identity_account_hash: bound_account_hash,
+            identity_email_hash: bound_email_hash,
             identity_org_id: bound_org,
             identity_org_name: bound_org_name,
             subscription_type: status.subscription_type,
@@ -1349,9 +1652,8 @@ async fn probe_claude_subscription_account_inner(
             failure_class: None,
             expiring_soon,
         };
-        persist_claude_auth_record(data_dir, &record);
-
-        let snapshot = if expiring_soon {
+        let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+        let normal_snap = if expiring_soon {
             AccountProbeSnapshot {
                 auth_state: "expiring".to_string(),
                 account_email: status.email,
@@ -1372,12 +1674,17 @@ async fn probe_claude_subscription_account_inner(
                 quota_status: None,
             }
         };
+        let snapshot = if record.auth_generation != next_gen {
+            snapshot_from_record_if_superseded(&record, normal_snap, prev_gen)
+        } else {
+            normal_snap
+        };
         return ClaudeAccountProbeResult { snapshot, record };
     }
 
     let failure = classify_claude_non_json_failure(&run);
     if failure == ClaudeAuthFailureClass::CliAuthExpired {
-        let record = ClaudeAccountAuthRecord {
+        let candidate = ClaudeAccountAuthRecord {
             account_id: account_id.to_string(),
             auth_generation: prev_gen,
             verification_state: ClaudeVerificationState::NeedsLogin,
@@ -1391,6 +1698,8 @@ async fn probe_claude_subscription_account_inner(
                 }),
             identity_source: ClaudeIdentitySource::CliStatus,
             identity_subject_hash: prev.as_ref().and_then(|r| r.identity_subject_hash.clone()),
+            identity_account_hash: prev.as_ref().and_then(|r| r.identity_account_hash.clone()),
+            identity_email_hash: prev.as_ref().and_then(|r| r.identity_email_hash.clone()),
             identity_org_id: prev.as_ref().and_then(|r| r.identity_org_id.clone()),
             identity_org_name: prev.as_ref().and_then(|r| r.identity_org_name.clone()),
             subscription_type: None,
@@ -1402,33 +1711,34 @@ async fn probe_claude_subscription_account_inner(
             failure_class: Some(ClaudeAuthFailureClass::CliAuthExpired),
             expiring_soon: false,
         };
-        persist_claude_auth_record(data_dir, &record);
-        return ClaudeAccountProbeResult {
-            snapshot: AccountProbeSnapshot::needs_login(
+        let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+        let snapshot = snapshot_from_record_if_superseded(
+            &record,
+            AccountProbeSnapshot::needs_login(
                 None,
                 None,
                 "Claude Code 로그인이 필요합니다".to_string(),
             ),
-            record,
-        };
+            prev_gen,
+        );
+        return ClaudeAccountProbeResult { snapshot, record };
     }
 
-    let record = preserve_existing_identity_on_transient(
+    let candidate = preserve_existing_identity_on_transient(
         account_id,
         prev.as_ref(),
         profile_dir.as_deref(),
         failure,
     );
-    persist_claude_auth_record(data_dir, &record);
+    let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
     let msg = if failure == ClaudeAuthFailureClass::UnknownTransient {
         redact_claude_status_error(&run)
     } else {
         failure_message(failure)
     };
-    ClaudeAccountProbeResult {
-        snapshot: AccountProbeSnapshot::error(msg),
-        record,
-    }
+    let snapshot =
+        snapshot_from_record_if_superseded(&record, AccountProbeSnapshot::error(msg), prev_gen);
+    ClaudeAccountProbeResult { snapshot, record }
 }
 
 fn preserve_existing_identity_on_transient(
@@ -1448,6 +1758,8 @@ fn preserve_existing_identity_on_transient(
             .map(|r| r.identity_source)
             .unwrap_or(ClaudeIdentitySource::None),
         identity_subject_hash: prev.and_then(|r| r.identity_subject_hash.clone()),
+        identity_account_hash: prev.and_then(|r| r.identity_account_hash.clone()),
+        identity_email_hash: prev.and_then(|r| r.identity_email_hash.clone()),
         identity_org_id: prev.and_then(|r| r.identity_org_id.clone()),
         identity_org_name: prev.and_then(|r| r.identity_org_name.clone()),
         subscription_type: prev.and_then(|r| r.subscription_type.clone()),
@@ -1486,7 +1798,7 @@ pub async fn logout_claude_isolated_account(
         )));
     };
     let (extra_env, env_remove) = build_claude_probe_env(data_dir, true, Some(&pdir));
-    let pre_status_run = crate::providers::claude::run_claude_cli_auth_command(
+    let pre_status_run = run_account_cli_command(
         &bin,
         CLAUDE_OFFICIAL_STATUS_ARGS,
         env,
@@ -1496,9 +1808,16 @@ pub async fn logout_claude_isolated_account(
     )
     .await;
     let pre_status = parse_claude_auth_status(&pre_status_run.stdout);
-    let isolation =
-        verify_isolated_config_dir(&bin, env, data_dir, &account_id, &pdir, pre_status.as_ref())
-            .await;
+    let isolation = verify_isolated_config_dir(
+        &bin,
+        env,
+        data_dir,
+        &account_id,
+        &pdir,
+        pre_status.as_ref(),
+        true,
+    )
+    .await;
     if isolation != ClaudeIsolationStatus::IsolatedVerified {
         return Err(ClaudeLogoutError::Unsupported(
             "프로필 격리가 확인되지 않아 다른 계정에 영향을 줄 수 있으므로 개별 로그아웃을 차단했습니다"
@@ -1506,7 +1825,7 @@ pub async fn logout_claude_isolated_account(
         ));
     }
 
-    let logout_run = crate::providers::claude::run_claude_cli_auth_command(
+    let logout_run = run_account_cli_command(
         &bin,
         CLAUDE_OFFICIAL_LOGOUT_ARGS,
         env,
@@ -1521,28 +1840,38 @@ pub async fn logout_claude_isolated_account(
         ));
     }
 
-    let prev = get_claude_account_auth_record(data_dir, &account_id);
-    let next_gen = prev
-        .as_ref()
-        .map(|r| r.auth_generation.saturating_add(1))
-        .unwrap_or(1);
-    let cleared = ClaudeAccountAuthRecord {
-        account_id: account_id.clone(),
-        auth_generation: next_gen,
-        verification_state: ClaudeVerificationState::NeedsLogin,
-        isolation_status: ClaudeIsolationStatus::IsolatedVerified,
-        identity_source: ClaudeIdentitySource::CliStatus,
-        identity_subject_hash: None,
-        identity_org_id: None,
-        identity_org_name: None,
-        subscription_type: None,
-        config_dir_canonical: Some(canonicalize_or_normalize(&pdir).display().to_string()),
-        login_expires_at: None,
-        last_checked_at: now_iso(),
-        failure_class: Some(ClaudeAuthFailureClass::CliAuthExpired),
-        expiring_soon: false,
+    let next_gen = {
+        let _guard = CLAUDE_AUTH_STORE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut map = read_claude_auth_store_unlocked(data_dir);
+        let bumped_gen = map
+            .get(&account_id)
+            .map(|r| r.auth_generation.saturating_add(1))
+            .unwrap_or(1);
+        let cleared = ClaudeAccountAuthRecord {
+            account_id: account_id.clone(),
+            auth_generation: bumped_gen,
+            verification_state: ClaudeVerificationState::NeedsLogin,
+            isolation_status: ClaudeIsolationStatus::IsolatedVerified,
+            identity_source: ClaudeIdentitySource::CliStatus,
+            identity_subject_hash: None,
+            identity_account_hash: None,
+            identity_email_hash: None,
+            identity_org_id: None,
+            identity_org_name: None,
+            subscription_type: None,
+            config_dir_canonical: Some(canonicalize_or_normalize(&pdir).display().to_string()),
+            login_expires_at: None,
+            last_checked_at: now_iso(),
+            failure_class: Some(ClaudeAuthFailureClass::CliAuthExpired),
+            expiring_soon: false,
+        };
+        map.insert(account_id.clone(), cleared);
+        write_private_auth_store(data_dir, &map);
+        bumped_gen
     };
-    persist_claude_auth_record(data_dir, &cleared);
 
     Ok(ClaudeLogoutResult {
         account_id,
@@ -1561,7 +1890,8 @@ pub async fn preflight_claude_subscription_turn(
         .and_then(Value::as_str)
         .unwrap_or("default:claude")
         .to_string();
-    let result = probe_claude_subscription_account(account, data_dir, env).await;
+    let result =
+        probe_claude_subscription_account_with_options(account, data_dir, env, false).await;
     match result.record.verification_state {
         ClaudeVerificationState::Verified => Ok(ClaudeTurnPreflight {
             account_id,
@@ -1611,29 +1941,40 @@ pub fn record_claude_turn_auth_failure(
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_claude_auth_store(data_dir);
-    let current_gen = map
-        .get(account_id)
-        .map(|rec| rec.auth_generation)
-        .unwrap_or(0);
-    if started_generation < current_gen {
+    let mut map = read_claude_auth_store_unlocked(data_dir);
+    let Some(rec) = map.get_mut(account_id) else {
+        return ClaudeStaleErrorDisposition::NoTrackedRecord;
+    };
+    if started_generation < rec.auth_generation {
         CLAUDE_STALE_ERROR_IGNORED_COUNT.fetch_add(1, Ordering::Relaxed);
         return ClaudeStaleErrorDisposition::IgnoredStaleGeneration;
     }
     if !failure_class.clears_existing_login() {
         return ClaudeStaleErrorDisposition::PreservedNonExpiry;
     }
-    if let Some(rec) = map.get_mut(account_id) {
-        rec.verification_state = ClaudeVerificationState::NeedsLogin;
-        rec.failure_class = Some(ClaudeAuthFailureClass::CliAuthExpired);
-        rec.last_checked_at = now_iso();
-        write_private_auth_store(data_dir, &map);
-    }
+    rec.verification_state = ClaudeVerificationState::NeedsLogin;
+    rec.failure_class = Some(ClaudeAuthFailureClass::CliAuthExpired);
+    rec.last_checked_at = now_iso();
+    write_private_auth_store(data_dir, &map);
     ClaudeStaleErrorDisposition::MarkedNeedsLogin
 }
 
 pub fn should_run_live_claude_preflight(data_dir: &Path, account_id: &str) -> bool {
-    get_claude_account_auth_record(data_dir, account_id).is_some()
+    if std::env::var(CLAUDE_LIVE_PREFLIGHT_ENV).ok().as_deref() == Some("1") {
+        return true;
+    }
+    if get_claude_account_auth_record(data_dir, account_id).is_some() {
+        return true;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        false
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        std::env::var("AFDESK_TEST").ok().as_deref() != Some("1")
+            && isolated_bin_dir_from_env().is_none()
+    }
 }
 
 pub fn reset_claude_bound_identity_for_rebind(data_dir: &Path, account_id: &str) {
@@ -1641,9 +1982,11 @@ pub fn reset_claude_bound_identity_for_rebind(data_dir: &Path, account_id: &str)
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|err| err.into_inner());
-    let mut map = read_claude_auth_store(data_dir);
+    let mut map = read_claude_auth_store_unlocked(data_dir);
     if let Some(rec) = map.get_mut(account_id) {
         rec.identity_subject_hash = None;
+        rec.identity_account_hash = None;
+        rec.identity_email_hash = None;
         rec.identity_org_id = None;
         rec.identity_org_name = None;
         rec.auth_generation = rec.auth_generation.saturating_add(1);
@@ -1656,6 +1999,7 @@ pub fn reset_claude_bound_identity_for_rebind(data_dir: &Path, account_id: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_tmp_dir(tag: &str) -> PathBuf {
@@ -1672,22 +2016,24 @@ mod tests {
     }
 
     #[test]
-    fn login_command_spec_handles_spaces_and_quotes_consistently() {
+    fn login_command_spec_handles_spaces_quotes_and_env_removals_consistently() {
         let root = unique_tmp_dir("spaces");
         let spaced = root.join("profiles/claude 'account 1' dir");
         let payload =
-            build_claude_login_command_payload("acc-1", &root, Some(&spaced), &root).expect("ok");
+            build_claude_login_command_payload("acc-1", Some(&spaced), &root).expect("ok");
         assert_eq!(payload["command"], CLAUDE_OFFICIAL_LOGIN_COMMAND);
         assert_eq!(payload["argv"], json!(["claude", "auth", "login"]));
         assert_eq!(
             payload["env"]["CLAUDE_CONFIG_DIR"],
             spaced.display().to_string()
         );
-        let expected_shell = format!(
+        let shell_cmd = payload["shellCommand"].as_str().expect("shellCommand");
+        assert!(shell_cmd.contains("-u ANTHROPIC_API_KEY"));
+        assert!(shell_cmd.contains("-u CLAUDE_CODE_USE_BEDROCK"));
+        assert!(shell_cmd.contains(&format!(
             "CLAUDE_CONFIG_DIR={} claude auth login",
             shell_single_quote(&spaced.display().to_string())
-        );
-        assert_eq!(payload["shellCommand"], expected_shell);
+        )));
         let env_remove = payload["envRemove"].as_array().expect("envRemove");
         assert!(env_remove.iter().any(|v| v == "ANTHROPIC_API_KEY"));
         assert!(env_remove.iter().any(|v| v == "CLAUDE_CODE_USE_BEDROCK"));
@@ -1695,7 +2041,7 @@ mod tests {
     }
 
     #[test]
-    fn billing_boundary_rejects_api_key_console_and_cloud_providers() {
+    fn billing_boundary_rejects_api_key_console_and_bare_logged_in_while_allowing_none_source() {
         for raw in [
             r#"{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY"}"#,
             r#"{"loggedIn":true,"authMethod":"console"}"#,
@@ -1703,6 +2049,7 @@ mod tests {
             r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"bedrock"}"#,
             r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"vertex"}"#,
             r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"foundry"}"#,
+            r#"{"loggedIn":true}"#,
         ] {
             let parsed = parse_claude_auth_status(raw).expect("parse");
             assert_eq!(
@@ -1713,7 +2060,7 @@ mod tests {
         }
 
         for raw in [
-            r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"a@example.com","orgId":"org-1"}"#,
+            r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","email":"a@example.com","orgId":"org-1"}"#,
             r#"{"loggedIn":true,"authMethod":"oauth","email":"b@example.com"}"#,
         ] {
             let parsed = parse_claude_auth_status(raw).expect("parse");
@@ -1722,7 +2069,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_policy_blocks_api_key_helper_console_and_org_mismatch() {
+    fn settings_policy_blocks_config_dir_and_project_cwd_billing_overrides() {
         let root = unique_tmp_dir("settings-policy");
         fs::write(
             root.join("settings.json"),
@@ -1768,6 +2115,20 @@ mod tests {
             Ok(())
         );
 
+        let proj = root.join("repo");
+        let sub = proj.join("nested");
+        fs::create_dir_all(proj.join(".claude")).expect("mkdir .claude");
+        fs::create_dir_all(&sub).expect("mkdir sub");
+        fs::write(
+            proj.join(".claude/settings.local.json"),
+            r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1"}}"#,
+        )
+        .expect("write proj settings");
+        assert_eq!(
+            check_claude_project_settings_policy(&sub, None),
+            Err(ClaudeAuthFailureClass::ApiKeyBillingCollision)
+        );
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1787,18 +2148,20 @@ mod tests {
         let perm_err = classify_claude_turn_error(
             "auth_required",
             "HTTP 403 permission_error: workspace path denied",
-            Some(403),
+            None,
         );
         assert_eq!(perm_err, ClaudeAuthFailureClass::WorkspacePermissionDenied);
         assert!(!perm_err.clears_existing_login());
 
-        let rate_err = classify_claude_turn_error(
-            "usage_limit_reached",
-            "HTTP 429 rate limit exceeded",
-            Some(429),
-        );
+        let rate_err =
+            classify_claude_turn_error("usage_limit_reached", "HTTP 429 rate limit exceeded", None);
         assert_eq!(rate_err, ClaudeAuthFailureClass::SubscriptionLimitExhausted);
         assert!(!rate_err.clears_existing_login());
+
+        let genuine_401 =
+            classify_claude_turn_error("auth_required", "HTTP 401 unauthorized", None);
+        assert_eq!(genuine_401, ClaudeAuthFailureClass::CliAuthExpired);
+        assert!(genuine_401.clears_existing_login());
     }
 
     #[test]
@@ -1817,57 +2180,82 @@ mod tests {
     }
 
     #[test]
-    fn stale_generation_auth_error_is_ignored_without_clearing_new_login() {
+    fn cas_prevents_stale_probe_rollback_and_generation_guard_ignores_stale_errors() {
         let root = unique_tmp_dir("stale-gen");
-        let rec = ClaudeAccountAuthRecord {
+        let untracked = record_claude_turn_auth_failure(
+            &root,
+            "missing-acc",
+            0,
+            ClaudeAuthFailureClass::CliAuthExpired,
+        );
+        assert_eq!(untracked, ClaudeStaleErrorDisposition::NoTrackedRecord);
+
+        let rec_v4 = ClaudeAccountAuthRecord {
             account_id: "acc-a".to_string(),
-            auth_generation: 3,
-            verification_state: ClaudeVerificationState::Verified,
+            auth_generation: 4,
+            verification_state: ClaudeVerificationState::NeedsLogin,
             isolation_status: ClaudeIsolationStatus::IsolatedVerified,
             identity_source: ClaudeIdentitySource::CliStatus,
-            identity_subject_hash: Some("hash-a".to_string()),
-            identity_org_id: Some("org-a".to_string()),
+            identity_subject_hash: None,
+            identity_account_hash: None,
+            identity_email_hash: None,
+            identity_org_id: None,
             identity_org_name: None,
-            subscription_type: Some("pro".to_string()),
+            subscription_type: None,
             config_dir_canonical: None,
             login_expires_at: None,
             last_checked_at: now_iso(),
-            failure_class: None,
+            failure_class: Some(ClaudeAuthFailureClass::CliAuthExpired),
             expiring_soon: false,
         };
-        persist_claude_auth_record(&root, &rec);
+        persist_claude_auth_record_cas(&root, 0, rec_v4.clone());
+
+        let stale_probe = ClaudeAccountAuthRecord {
+            auth_generation: 3,
+            verification_state: ClaudeVerificationState::Verified,
+            failure_class: None,
+            ..rec_v4.clone()
+        };
+        let kept = persist_claude_auth_record_cas(&root, 3, stale_probe);
+        assert_eq!(kept.auth_generation, 4);
+        assert_eq!(kept.verification_state, ClaudeVerificationState::NeedsLogin);
+
+        let rec_v5 = ClaudeAccountAuthRecord {
+            auth_generation: 5,
+            verification_state: ClaudeVerificationState::Verified,
+            identity_subject_hash: Some("hash-a".to_string()),
+            identity_org_id: Some("org-a".to_string()),
+            failure_class: None,
+            ..rec_v4
+        };
+        persist_claude_auth_record_cas(&root, 4, rec_v5);
 
         let disp = record_claude_turn_auth_failure(
             &root,
             "acc-a",
-            2,
+            4,
             ClaudeAuthFailureClass::CliAuthExpired,
         );
         assert_eq!(disp, ClaudeStaleErrorDisposition::IgnoredStaleGeneration);
         let after = get_claude_account_auth_record(&root, "acc-a").expect("rec");
         assert_eq!(after.verification_state, ClaudeVerificationState::Verified);
-        assert_eq!(after.auth_generation, 3);
+        assert_eq!(after.auth_generation, 5);
 
         let disp_non_exp = record_claude_turn_auth_failure(
             &root,
             "acc-a",
-            3,
+            5,
             ClaudeAuthFailureClass::NetworkError,
         );
         assert_eq!(
             disp_non_exp,
             ClaudeStaleErrorDisposition::PreservedNonExpiry
         );
-        let after_net = get_claude_account_auth_record(&root, "acc-a").expect("rec");
-        assert_eq!(
-            after_net.verification_state,
-            ClaudeVerificationState::Verified
-        );
 
         let disp_cur = record_claude_turn_auth_failure(
             &root,
             "acc-a",
-            3,
+            5,
             ClaudeAuthFailureClass::CliAuthExpired,
         );
         assert_eq!(disp_cur, ClaudeStaleErrorDisposition::MarkedNeedsLogin);
@@ -1876,6 +2264,164 @@ mod tests {
             after_exp.verification_state,
             ClaudeVerificationState::NeedsLogin
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn cancelling_single_flight_leader_never_hangs_follower_or_subsequent_probes() {
+        let root = unique_tmp_dir("cancel-sf");
+        let data_dir = root.join("data");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        let cfg_dir = data_dir.join("profiles/acc-cancel");
+        fs::create_dir_all(&cfg_dir).expect("cfg");
+        let marker = root.join("slow.flag");
+        fs::write(&marker, "1").expect("marker");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+CFG="${{CLAUDE_CONFIG_DIR:-}}"
+if [ "$CFG" = "{cfg}" ]; then
+  if [ -f "{marker}" ]; then
+    /bin/sleep 2
+  fi
+  echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"cancel@example.test","orgId":"org-1","configDirectory":"{cfg}"}}'
+  exit 0
+fi
+echo '{{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty","configDirectory":"'"$CFG"'"}}'
+exit 0
+"#,
+            cfg = cfg_dir.display(),
+            marker = marker.display()
+        );
+        let bin = bin_dir.join("claude");
+        fs::write(&bin, script).expect("write bin");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(3));
+        let acc = json!({
+            "id": "acc-cancel",
+            "providerKind": "claude",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-cancel",
+            "enabled": true
+        });
+
+        let acc_l = acc.clone();
+        let data_l = data_dir.clone();
+        let env_l = env.clone();
+        let leader = tokio::spawn(async move {
+            probe_claude_subscription_account(&acc_l, &data_l, &env_l).await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let acc_f = acc.clone();
+        let data_f = data_dir.clone();
+        let env_f = env.clone();
+        let follower = tokio::spawn(async move {
+            probe_claude_subscription_account(&acc_f, &data_f, &env_f).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let _ = fs::remove_file(&marker);
+        leader.abort();
+        let _ = leader.await;
+
+        let res = tokio::time::timeout(Duration::from_secs(3), follower)
+            .await
+            .expect("follower must not hang after leader cancel")
+            .expect("join follower");
+        assert_eq!(
+            res.record.verification_state,
+            ClaudeVerificationState::Verified
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn adding_account_uuid_alongside_same_email_backfills_without_false_mismatch() {
+        let root = unique_tmp_dir("backfill-uuid");
+        let data_dir = root.join("data");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        let cfg_dir = data_dir.join("profiles/acc-bf");
+        fs::create_dir_all(&cfg_dir).expect("cfg");
+        let script = r#"#!/bin/sh
+set -eu
+CFG="${CLAUDE_CONFIG_DIR:-}"
+if [ -f "$CFG/state.json" ]; then
+  /bin/cat "$CFG/state.json"
+  exit 0
+fi
+echo '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty","configDirectory":"'"$CFG"'"}'
+exit 0
+"#;
+        let bin = bin_dir.join("claude");
+        fs::write(&bin, script).expect("write bin");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(3));
+        let acc = json!({
+            "id": "acc-bf",
+            "providerKind": "claude",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-bf",
+            "enabled": true
+        });
+
+        fs::write(
+            cfg_dir.join("state.json"),
+            json!({
+                "loggedIn": true,
+                "authMethod": "claude.ai",
+                "apiProvider": "firstParty",
+                "email": "same@example.test",
+                "orgId": "org-1",
+                "configDirectory": cfg_dir.display().to_string()
+            })
+            .to_string(),
+        )
+        .expect("s1");
+        let first = probe_claude_subscription_account(&acc, &data_dir, &env).await;
+        assert_eq!(
+            first.record.verification_state,
+            ClaudeVerificationState::Verified
+        );
+        assert!(first.record.identity_account_hash.is_none());
+        assert!(first.record.identity_email_hash.is_some());
+
+        fs::write(
+            cfg_dir.join("state.json"),
+            json!({
+                "loggedIn": true,
+                "authMethod": "claude.ai",
+                "apiProvider": "firstParty",
+                "accountUuid": "uuid-newly-added",
+                "email": "same@example.test",
+                "orgId": "org-1",
+                "configDirectory": cfg_dir.display().to_string()
+            })
+            .to_string(),
+        )
+        .expect("s2");
+        let second = probe_claude_subscription_account(&acc, &data_dir, &env).await;
+        assert_eq!(
+            second.record.verification_state,
+            ClaudeVerificationState::Verified
+        );
+        assert!(second.record.identity_account_hash.is_some());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -390,13 +390,12 @@ async fn claude_unified_official_login_command_and_spaced_paths() {
     let expected_dir = data_dir.join("profiles/claude spaced dir");
     let expected_dir_str = expected_dir.display().to_string();
     assert_eq!(login_cmd["env"]["CLAUDE_CONFIG_DIR"], expected_dir_str);
-    assert_eq!(
-        login_cmd["shellCommand"],
-        format!(
-            "CLAUDE_CONFIG_DIR={} claude auth login",
-            shell_single_quote(&expected_dir_str)
-        )
-    );
+    let shell_cmd = login_cmd["shellCommand"].as_str().expect("shellCommand");
+    assert!(shell_cmd.contains("-u ANTHROPIC_API_KEY"));
+    assert!(shell_cmd.contains(&format!(
+        "CLAUDE_CONFIG_DIR={} claude auth login",
+        shell_single_quote(&expected_dir_str)
+    )));
     assert!(
         login_cmd["envRemove"]
             .as_array()
@@ -407,7 +406,6 @@ async fn claude_unified_official_login_command_and_spaced_paths() {
 
     let quoted_payload = build_claude_login_command_payload(
         "quote-check",
-        &data_dir,
         Some(&data_dir.join("profiles/owner's claude dir")),
         &fake_home,
     )
@@ -648,27 +646,17 @@ async fn claude_multi_account_a_b_restart_concurrent_and_individual_logout() {
         "completed"
     );
 
-    let probe_env = SetupProbeEnv::for_isolated_path(
-        bin_dir.clone(),
-        fake_home.clone(),
-        Duration::from_secs(5),
-    );
-    let acc_a_val = json!({
-        "id": "acc-a",
-        "providerKind": "claude",
-        "authMode": "subscription_cli",
-        "profileIsolation": "isolated_dir",
-        "profileDir": "profiles/acc-a",
-        "enabled": true
-    });
-    let logout_res = logout_claude_isolated_account(&acc_a_val, &data_dir, &probe_env)
-        .await
-        .expect("isolated logout acc-a");
-    assert_eq!(
-        logout_res.verification_state,
-        ClaudeVerificationState::NeedsLogin
-    );
-    assert!(logout_res.auth_generation > rec_a.auth_generation);
+    let (st_logout, logout_body) = http_req(
+        port2,
+        Method::POST,
+        "/api/provider-accounts/acc-a/logout",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_logout, StatusCode::OK, "logout failed: {logout_body}");
+    assert_eq!(logout_body["ok"], true);
+    assert_eq!(logout_body["verificationState"], "needs_login");
+    assert!(logout_body["authGeneration"].as_u64().unwrap_or(0) > rec_a.auth_generation);
 
     let rec_b_after = get_claude_account_auth_record(&data_dir, "acc-b").expect("rec b intact");
     assert_eq!(
@@ -785,6 +773,18 @@ async fn claude_blocks_shared_os_store_billing_collision_and_identity_org_mismat
         ClaudeVerificationState::Unsupported
     );
 
+    let (st_logout_blocked, logout_blocked_body) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/acc-guarded/logout",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_logout_blocked, StatusCode::CONFLICT);
+    assert_eq!(
+        logout_blocked_body["error"]["code"],
+        "account_logout_unsupported"
+    );
     let acc_val = json!({
         "id": "acc-guarded",
         "providerKind": "claude",
@@ -910,6 +910,75 @@ async fn claude_blocks_shared_os_store_billing_collision_and_identity_org_mismat
         !turn_counter.exists(),
         "0 model turns must run on org mismatch"
     );
+
+    let (st_rebind, _) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/acc-guarded/login-command",
+        Some(json!({ "rebind": true })),
+    )
+    .await;
+    assert_eq!(st_rebind, StatusCode::OK);
+    let (st_p_rebound, body_rebound) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/acc-guarded/probe?refresh=manual",
+        Some(json!({ "refresh": "manual" })),
+    )
+    .await;
+    assert_eq!(st_p_rebound, StatusCode::OK);
+    assert_eq!(body_rebound["ok"], true);
+    let rec_rebound = get_claude_account_auth_record(&data_dir, "acc-guarded").expect("rebound");
+    assert_eq!(
+        rec_rebound.identity_org_id.as_deref(),
+        Some("org-different")
+    );
+
+    fs::create_dir_all(proj.join(".claude")).expect("mkdir proj .claude");
+    fs::write(
+        proj.join(".claude/settings.json"),
+        r#"{"env":{"ANTHROPIC_API_KEY":"project-injected-key"}}"#,
+    )
+    .expect("proj settings");
+    let mut env_proj_map = BTreeMap::new();
+    env_proj_map.insert(
+        "CLAUDE_CONFIG_DIR".to_string(),
+        cfg_dir.display().to_string(),
+    );
+    let rt_proj_env = AccountRuntimeEnv {
+        env: env_proj_map,
+        env_remove: Vec::new(),
+    };
+    let perm_proj = ResolvedPermission::from_parts(
+        ToolProfile::ReadOnlyExplorer,
+        TurnPermissionPolicy::ReadOnly,
+        false,
+    );
+    let instructions_proj = TurnInstructions::empty();
+    let proj_launch_err = ClaudeAdapter
+        .try_launch(&TurnRequest {
+            prompt: "test project settings billing guard",
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions_proj,
+            handoff_context: None,
+            permission: perm_proj,
+            isolation: IsolationScope::Session,
+            account_env: &rt_proj_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: Some(&proj),
+        })
+        .expect_err("project .claude/settings.json ANTHROPIC_API_KEY must fail closed");
+    assert_eq!(proj_launch_err.code(), "account_identity_unverified");
+    fs::remove_file(proj.join(".claude/settings.json")).expect("rm proj settings");
 
     fs::write(
         cfg_dir.join("settings.json"),
@@ -1111,4 +1180,117 @@ async fn claude_coalesces_concurrent_probes_preserves_auto_refresh_and_ignores_s
         ClaudeVerificationState::Verified
     );
     assert_eq!(still_verified.auth_generation, current_gen);
+}
+
+#[tokio::test]
+async fn claude_live_preflight_blocks_never_probed_and_host_default_on_billing_collision() {
+    let root = unique_root("live-preflight");
+    let data_dir = root.0.join("data");
+    let bin_dir = root.0.join("bin");
+    let fake_home = root.0.join("home");
+    let proj = root.0.join("proj");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&fake_home).expect("mkdir home");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+
+    let status_counter = root.0.join("status.log");
+    let turn_counter = root.0.join("turns.log");
+    write_executable(
+        &bin_dir.join("claude"),
+        &synthetic_claude_multi_login_script(&status_counter, &turn_counter),
+    );
+
+    let (port, mut server) = spawn_isolated_server(
+        &root.0,
+        &data_dir,
+        &bin_dir,
+        &fake_home,
+        &[("AFDESK_CLAUDE_LIVE_PREFLIGHT", "1")],
+    );
+
+    let (st_c, _) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-unprobed",
+            "providerKind": "claude",
+            "label": "Never Probed",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-unprobed",
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::CREATED);
+    let cfg_dir = data_dir.join("profiles/acc-unprobed");
+    fs::write(cfg_dir.join("status_mode"), "api_key_fallback").expect("api_key fallback");
+
+    let (st_s1, sess1) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "accountId": "acc-unprobed",
+            "cwd": proj.display().to_string(),
+            "title": "Unprobed Account Session"
+        })),
+    )
+    .await;
+    assert_eq!(st_s1, StatusCode::CREATED);
+    let sid1 = sess1["session"]["id"].as_str().expect("sid1").to_string();
+    let (st_m1, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid1}/messages"),
+        Some(json!({ "text": "must fail preflight even without prior probe" })),
+    )
+    .await;
+    assert_eq!(st_m1, StatusCode::OK);
+    let done1 = wait_for_session_turn_done(port, &sid1, 1).await;
+    assert_eq!(done1["turns"][0]["status"], "failed");
+    assert_eq!(
+        done1["turns"][0]["error"]["code"],
+        "account_identity_unverified"
+    );
+
+    let host_claude_dir = fake_home.join(".claude");
+    fs::create_dir_all(&host_claude_dir).expect("mkdir host .claude");
+    fs::write(host_claude_dir.join("status_mode"), "console_fallback").expect("console fallback");
+    let (st_s2, sess2) = http_req(
+        port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "cwd": proj.display().to_string(),
+            "title": "Host Default Session"
+        })),
+    )
+    .await;
+    assert_eq!(st_s2, StatusCode::CREATED);
+    let sid2 = sess2["session"]["id"].as_str().expect("sid2").to_string();
+    let (st_m2, _) = http_req(
+        port,
+        Method::POST,
+        &format!("/api/sessions/{sid2}/messages"),
+        Some(json!({ "text": "must fail host default on console billing fallback" })),
+    )
+    .await;
+    assert_eq!(st_m2, StatusCode::OK);
+    let done2 = wait_for_session_turn_done(port, &sid2, 1).await;
+    assert_eq!(done2["turns"][0]["status"], "failed");
+    assert_eq!(
+        done2["turns"][0]["error"]["code"],
+        "account_identity_unverified"
+    );
+    assert!(
+        !turn_counter.exists(),
+        "0 model turns must run for never-probed or host-default billing collisions"
+    );
+
+    server.shutdown();
 }

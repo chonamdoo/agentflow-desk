@@ -9019,23 +9019,37 @@ pub fn spawn_session_turn_with_provenance(
         let claude_turn_auth_generation = if provider == SupportedProvider::Claude
             && !runtime_account_env.env.contains_key("ANTHROPIC_API_KEY")
         {
-            if let Some(ref aid) = resolved_account_id
-                && crate::providers::claude_auth::should_run_live_claude_preflight(&data_dir, aid)
-            {
-                let aid_lookup = aid.clone();
-                let maybe_acc = run_db(&db, move |d| d.get_provider_account(&aid_lookup))
-                    .await
-                    .ok();
+            let target_aid = resolved_account_id
+                .as_deref()
+                .unwrap_or("default:claude")
+                .to_string();
+            if crate::providers::claude_auth::should_run_live_claude_preflight(
+                &data_dir,
+                &target_aid,
+            ) {
+                let maybe_acc = if let Some(ref aid) = resolved_account_id {
+                    let aid_lookup = aid.clone();
+                    run_db(&db, move |d| d.get_provider_account(&aid_lookup))
+                        .await
+                        .ok()
+                } else {
+                    Some(crate::providers::claude_auth::host_default_claude_account_value())
+                };
                 if let Some(acc) = maybe_acc
                     && acc.get("authMode").and_then(Value::as_str) != Some("api_key")
                 {
                     let probe_env = claude_preflight_probe_env(&state, &data_dir);
-                    match crate::providers::claude_auth::preflight_claude_subscription_turn(
-                        &acc, &data_dir, &probe_env,
-                    )
-                    .await
-                    {
-                        Ok(preflight) => Some((aid.clone(), preflight.auth_generation)),
+                    let preflight_res = tokio::select! {
+                        _ = &mut cancel_rx => {
+                            release_active_turn_slot(&state, &session.id, &turn_id);
+                            return;
+                        }
+                        res = crate::providers::claude_auth::preflight_claude_subscription_turn(
+                            &acc, &data_dir, &probe_env,
+                        ) => res,
+                    };
+                    match preflight_res {
+                        Ok(preflight) => Some((target_aid, preflight.auth_generation)),
                         Err(pre_err) => {
                             let session_lock = state.session_lock(&session.id);
                             let _session_guard = session_lock.lock().await;

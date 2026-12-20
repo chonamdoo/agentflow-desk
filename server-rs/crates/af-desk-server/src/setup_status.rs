@@ -1050,6 +1050,75 @@ pub(crate) async fn run_cli_command(
     }
 }
 
+pub(crate) async fn run_account_cli_command(
+    program: &Path,
+    args: &[&str],
+    env: &SetupProbeEnv,
+    extra_env: &std::collections::BTreeMap<String, String>,
+    env_remove: &[String],
+    profile_env_key: &str,
+) -> CommandRun {
+    let mut cmd = Command::new(program);
+    if crate::providers::drivers::isolated_bin_dir_from_env().is_some()
+        || !env.use_enriched_home_dirs
+    {
+        crate::providers::drivers::apply_isolated_env_clear(&mut cmd);
+    }
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.env_remove(crate::config::TOKEN_ENV_VAR);
+    if !env.use_enriched_home_dirs && !extra_env.contains_key(profile_env_key) {
+        cmd.env_remove(profile_env_key);
+    }
+    for key in env_remove {
+        cmd.env_remove(key);
+    }
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .env("PATH", env.effective_search_path())
+        .env("HOME", &env.home)
+        .envs(extra_env);
+
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return CommandRun {
+                code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                timed_out: false,
+                spawn_error: Some(err.to_string()),
+            };
+        }
+    };
+
+    match tokio::time::timeout(env.command_timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => CommandRun {
+            code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            timed_out: false,
+            spawn_error: None,
+        },
+        Ok(Err(err)) => CommandRun {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+            spawn_error: Some(err.to_string()),
+        },
+        Err(_) => CommandRun {
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            spawn_error: None,
+        },
+    }
+}
+
 pub(crate) fn format_run_detail(label: &str, run: &CommandRun) -> String {
     if run.timed_out {
         return format!("`{label}` 실행 시간이 초과되었습니다.");
