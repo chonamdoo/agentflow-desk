@@ -295,7 +295,15 @@ impl ReleaseGate {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn check(&self, db: &DeskDb) -> Result<(), DbError> {
+        match self.check_live(db)? {
+            SafetyAccessVerdict::Allowed => Ok(()),
+            SafetyAccessVerdict::Blocked(_) => Err(unavailable()),
+        }
+    }
+
+    pub(crate) fn check_live(&self, db: &DeskDb) -> Result<SafetyAccessVerdict, DbError> {
         let Some(evidence) = self.evidence.as_ref() else {
             self.trip(None);
             return Err(unavailable());
@@ -319,7 +327,7 @@ impl ReleaseGate {
                 self.trip(None);
                 return Err(unavailable());
             }
-            return Ok(());
+            return Ok(SafetyAccessVerdict::Allowed);
         }
         match db.arm_personal_safety_with_revision(
             &evidence.deployment_id,
@@ -329,14 +337,14 @@ impl ReleaseGate {
             Ok(SafetyAccessVerdict::Allowed) => match self.open_latch() {
                 Ok(mut latch) => {
                     latch.armed = true;
-                    Ok(())
+                    Ok(SafetyAccessVerdict::Allowed)
                 }
                 Err(err) => {
                     self.trip(None);
                     Err(err)
                 }
             },
-            Ok(SafetyAccessVerdict::Blocked(_)) => Err(unavailable()),
+            Ok(verdict @ SafetyAccessVerdict::Blocked(_)) => Ok(verdict),
             Err(_) => {
                 self.trip(None);
                 Err(unavailable())

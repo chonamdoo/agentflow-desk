@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use af_desk_db::personal_assist::validate_opaque_id;
 use af_desk_db::personal_drafts::DraftScope;
 use af_desk_db::personal_safety::{
-    BootFeatureVerdict, PersonalViolation, SafetyAccessVerdict, is_safety_error,
+    BootFeatureVerdict, PersonalViolation, SafetyAccessVerdict, SafetyPolicyBlock, is_safety_error,
     observed_violation, reply_style_unavailable,
 };
 use af_desk_db::{DbError, DeskDb};
@@ -314,13 +314,9 @@ pub(crate) fn change_owner_settings(
                         b2.personal.stop(db, None);
                     });
                 }
-                Ok(SafetyAccessVerdict::Blocked(_)) => {
-                    let was_enabled = b2.personal.enabled.swap(false, Ordering::AcqRel);
-                    b2.personal.retire_feature_generation();
-                    let _ = db.set_personal_feature_disabled(Some(data_dir));
-                    if was_enabled {
-                        b2.personal.notify_capability_changed();
-                    }
+                Ok(SafetyAccessVerdict::Blocked(block)) => {
+                    b2.personal
+                        .deactivate_on_policy_block(db, Some(data_dir), block);
                     return Err(reply_style_unavailable());
                 }
                 Err(_) => {
@@ -577,13 +573,8 @@ impl PersonalAccess {
         }
         match self.release.verify_live(db) {
             Ok(SafetyAccessVerdict::Allowed) => State::Available,
-            Ok(SafetyAccessVerdict::Blocked(_)) => {
-                let was_enabled = self.enabled.swap(false, Ordering::AcqRel);
-                self.retire_feature_generation();
-                let _ = db.set_personal_feature_disabled(None);
-                if was_enabled {
-                    self.notify_capability_changed();
-                }
+            Ok(SafetyAccessVerdict::Blocked(block)) => {
+                self.deactivate_on_policy_block(db, None, block);
                 State::Unavailable(Reason::Disabled)
             }
             Err(_) => {
@@ -615,21 +606,43 @@ impl PersonalAccess {
         if !db.personal_assist_ready() {
             return Err(self.stop(db, None));
         }
-        match self.release.check(db) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                if !self.release.is_open() {
-                    Err(self.stop(db, None))
-                } else {
-                    let was_enabled = self.enabled.swap(false, Ordering::AcqRel);
-                    self.retire_feature_generation();
-                    let _ = db.set_personal_feature_disabled(None);
-                    if was_enabled {
-                        self.notify_capability_changed();
-                    }
-                    Err(unavailable())
+        match self.release.check_live(db) {
+            Ok(SafetyAccessVerdict::Allowed) => Ok(()),
+            Ok(SafetyAccessVerdict::Blocked(block)) => {
+                self.deactivate_on_policy_block(db, None, block);
+                Err(unavailable())
+            }
+            Err(_) => Err(self.stop(db, None)),
+        }
+    }
+
+    fn deactivate_on_policy_block(
+        &self,
+        db: &DeskDb,
+        data_dir: Option<&Path>,
+        block: SafetyPolicyBlock,
+    ) {
+        let was_enabled = self.enabled.swap(false, Ordering::AcqRel);
+        self.retire_feature_generation();
+        if db.set_personal_feature_disabled(data_dir).is_err() {
+            self.release.mark_unsaved_disable();
+        }
+        if block != SafetyPolicyBlock::ResidualRecovery
+            && let Some(evidence) = self.release.evidence()
+        {
+            match db.cleanup_personal_safety_work(&evidence.deployment_id, self.release.session()) {
+                Ok(()) => {}
+                Err(error) if is_safety_error(&error) => {
+                    self.release.trip(observed_violation(&error));
+                    self.release.settle(db);
+                }
+                Err(_) => {
+                    self.release.mark_cleanup_due();
                 }
             }
+        }
+        if was_enabled {
+            self.notify_capability_changed();
         }
     }
 
