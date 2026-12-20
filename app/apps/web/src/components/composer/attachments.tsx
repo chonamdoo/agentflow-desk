@@ -6,6 +6,7 @@ import {
   MAX_TOTAL_ATTACHMENT_BYTES,
 } from "@codeden/contracts";
 import { FileArchive, FileText, Film, Music, X } from "lucide-react";
+import { useId } from "react";
 import type { ComposerAttachment } from "@/stores/composer";
 
 let n = 0;
@@ -268,15 +269,51 @@ export async function filesToAttachments(
 
 /** Thumbnails and file chips above the composer text. */
 export function AttachmentStrip({
+  namedChips = false,
   compact = false,
   items,
   onRemove,
 }: {
+  namedChips?: boolean;
   compact?: boolean;
   items: ComposerAttachment[];
   onRemove: (id: string) => void;
 }) {
+  const previewGroup = useId();
   if (items.length === 0) return null;
+  if (namedChips) {
+    return (
+      <div className="composer-files">
+        {items.map((a) => {
+          const file = (
+            <>
+              <svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M6 3h8l5 5v13H6zM14 3v6h5" />
+              </svg>
+              <span title={a.name}>{a.name}</span>
+            </>
+          );
+          return (
+            <div key={a.id} className="composer-file">
+              {a.type === "image" ? (
+                <details name={previewGroup}>
+                  <summary>{file}</summary>
+                  <img src={a.previewUrl} alt={a.name} />
+                </details>
+              ) : (
+                file
+              )}
+              <button type="button" aria-label={`Remove ${a.name}`} onClick={() => onRemove(a.id)}>
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="M6 6l12 12M6 18 18 6" />
+                </svg>
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
   return (
     <div className={compact ? "flex min-w-0 flex-wrap gap-2" : "flex flex-wrap gap-2 px-3 pt-3"}>
       {items.map((a) => (

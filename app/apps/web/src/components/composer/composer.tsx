@@ -158,6 +158,10 @@ export function Composer({
 
   return (
     <ComposerBox
+      voiceSend={sending ? undefined : () => submit()}
+      voiceBusy={running || stoppable}
+      voiceStop={onStop}
+      voiceStopping={stopping}
       draftKey={draftKey}
       placeholder={placeholder}
       onKeyDown={onKeyDown}
