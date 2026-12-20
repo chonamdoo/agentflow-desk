@@ -368,6 +368,9 @@ class ProjectSessionViewModel internal constructor(
         starterRevalidationJob?.cancel()
         starterRevalidationJob = null
         cancelRecallJobs(resetIdempotency = true)
+        cancelSubagentStopJobs()
+        hasSeenRealtimeDisconnect = false
+        subagentCoordinator.reset("")
         starterRequestGuard.invalidate()
         workItemsGeneration += 1L
         workItemsHistoryGeneration += 1L
@@ -759,6 +762,15 @@ class ProjectSessionViewModel internal constructor(
                                 loadStarterIssuesInternal(sessionId, currentProjectId)
                                 loadNextSessionMemoriesInternal(sessionId, currentProjectId)
                             }
+                        } else if (event.hasConnectionId) {
+                            cancelSubagentStopJobs()
+                            val cleared = subagentCoordinator.clearAllControlIds()
+                            mutableState.value = mutableState.value.copy(subagents = cleared)
+                            loadInternal(
+                                sessionId = sessionId,
+                                forcePoll = isTurnLikelyActive(mutableState.value),
+                                suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                            )
                         }
                     }
                     else -> Unit
@@ -2917,6 +2929,7 @@ class ProjectSessionViewModel internal constructor(
         suppressFailureUi: Boolean,
     ): LoadOutcome {
         val requestGeneration = ++loadGeneration
+        val capturedSubagentEpoch = subagentStopEpoch
         val result = repository.loadSession(sessionId)
         if (requestGeneration != loadGeneration ||
             mutableState.value.sessionId != sessionId ||
@@ -2926,7 +2939,10 @@ class ProjectSessionViewModel internal constructor(
         }
         var outcome = LoadOutcome.FAILED
         result.onSuccess { detail ->
-            applyLoadedDetail(detail)
+            applyLoadedDetail(
+                detail = detail,
+                stripSubagentControls = capturedSubagentEpoch != subagentStopEpoch,
+            )
             outcome = LoadOutcome.APPLIED
         }.onFailure { error ->
             if (error is CancellationException) throw error
@@ -2963,7 +2979,10 @@ class ProjectSessionViewModel internal constructor(
         return if (serverUpdatedAtEpochMs in 1L..now) serverUpdatedAtEpochMs else now
     }
 
-    private fun applyLoadedDetail(detail: ProjectSessionDetail) {
+    private fun applyLoadedDetail(
+        detail: ProjectSessionDetail,
+        stripSubagentControls: Boolean = false,
+    ) {
         val current = mutableState.value
         val resolvedTitle = detail.session.title.ifBlank {
             current.session?.title ?: "프로젝트 대화"
@@ -3020,7 +3039,12 @@ class ProjectSessionViewModel internal constructor(
             current.recall
         }
         val targetSessionId = current.sessionId.ifBlank { mergedSession.sessionId }
-        val nextSubagents = subagentCoordinator.reconcileSnapshot(targetSessionId, detail.subagents)
+        val detailSubagents = if (stripSubagentControls) {
+            detail.subagents.map { it.withoutControl() }
+        } else {
+            detail.subagents
+        }
+        val nextSubagents = subagentCoordinator.reconcileSnapshot(targetSessionId, detailSubagents)
         mutableState.value = current.copy(
             session = mergedSession,
             messages = detail.messages,
