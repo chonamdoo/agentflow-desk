@@ -8,6 +8,8 @@ enum Fault {
     MailConsent,
     MailGrant,
     Shared,
+    Disconnected,
+    MailClosed,
     Workflow,
     Group,
     Foreign,
@@ -38,12 +40,14 @@ enum Phase {
     Partial,
     Confirmed,
     Unknown,
+    Discarded,
 }
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 struct State {
     calendar: bool,
     mail: bool,
+    closed: bool,
     grant: bool,
     scope: Scope,
     phase: Phase,
@@ -58,6 +62,8 @@ struct State {
 enum Event {
     LinkCalendar,
     AllowMail,
+    Disconnect,
+    RevokeMail,
     AllowCalendar,
     Select(Scope),
     Ask,
@@ -85,13 +91,34 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
             ));
     match event {
         LinkCalendar if ready => s.calendar = true,
-        AllowMail if ready => s.mail = true,
+        AllowMail if ready => {
+            s.mail = true;
+            s.closed = false;
+        }
+        RevokeMail if s.mail => {
+            s.mail = false;
+            s.closed = fault == Fault::MailClosed && s.calendar && s.grant;
+        }
+        Disconnect if s.calendar => {
+            s.calendar = false;
+            s.closed = false;
+            if ready {
+                s.grant = false;
+            }
+            if matches!(s.phase, Phase::Complete | Phase::Partial) {
+                s.phase = Phase::Discarded;
+            }
+        }
+        Revoke if ready => {
+            s.grant = false;
+            s.closed = false;
+        }
         AllowCalendar if ready && (s.calendar || (fault == Fault::MailConsent && s.mail)) => {
             s.grant = true
         }
         Select(scope) if ready => s.scope = scope,
         Ask if ready => {
-            if allowed && (fault != Fault::MailGate || s.mail) {
+            if allowed && !s.closed && (fault != Fault::MailGate || s.mail) {
                 s.phase = Phase::Pending;
             }
             if current && s.phase != Phase::Pending {
@@ -104,6 +131,7 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
         DispatchRead
             if s.phase == Phase::Pending
                 && s.grant
+                && (s.calendar || fault == Fault::Disconnected)
                 && (!s.invalidated || fault == Fault::Dispatch) =>
         {
             if !current {
@@ -119,8 +147,11 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
         {
             s.grant = false;
             s.invalidated = true;
+            if matches!(s.phase, Phase::Complete | Phase::Partial) {
+                s.phase = Phase::Discarded;
+            }
         }
-        Regrant if s.invalidated && !s.grant => {
+        Regrant if s.calendar && s.invalidated && !s.grant => {
             s.grant = true;
             s.renewed = true;
         }
@@ -128,24 +159,34 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
             if !s.retry
                 && matches!(
                     s.phase,
-                    Phase::Pending | Phase::Sent | Phase::Complete | Phase::Partial
+                    Phase::Pending
+                        | Phase::Sent
+                        | Phase::Complete
+                        | Phase::Partial
+                        | Phase::Discarded
                 ) =>
         {
             s.retry = true;
+            s.grant &= s.calendar;
             s.prior_sent = s.phase == Phase::Sent;
             s.phase = Phase::Ready;
             s.invalidated = false;
             s.renewed = false;
         }
         Reply(id, complete)
-            if s.phase == Phase::Sent
-                && (id == u8::from(s.retry)
-                    || (fault == Fault::OldReply && s.prior_sent && id == 0)) =>
+            if (s.phase == Phase::Sent && id == u8::from(s.retry))
+                || (matches!(s.phase, Phase::Sent | Phase::Pending) && s.prior_sent && id == 0) =>
         {
+            if id != u8::from(s.retry) && fault != Fault::OldReply {
+                s.prior_sent = false;
+                return Ok(s);
+            }
             if id != u8::from(s.retry) {
                 return Err("wrong_request");
             }
-            s.phase = if complete {
+            s.phase = if !s.calendar || (s.invalidated && fault != Fault::Publish) {
+                Phase::Discarded
+            } else if complete {
                 Phase::Complete
             } else {
                 Phase::Partial
@@ -168,7 +209,10 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
                 return Err("false_free");
             }
         }
-        Create if fault == Fault::Write && s.phase == Phase::Confirmed => s.wrote = true,
+        Create if s.phase == Phase::Confirmed && current => {
+            let writes_allowed = fault == Fault::Write && allowed;
+            s.wrote = writes_allowed;
+        }
         _ => {}
     }
     Ok(s)
@@ -181,6 +225,8 @@ pub(super) fn verify() -> bool {
         (Fault::MailGate, Some("calendar_blocked")),
         (Fault::MailConsent, Some("wrong_authority")),
         (Fault::MailGrant, Some("wrong_authority")),
+        (Fault::Disconnected, Some("stale_dispatch")),
+        (Fault::MailClosed, Some("calendar_blocked")),
         (Fault::Shared, Some("wrong_authority")),
         (Fault::Workflow, Some("wrong_authority")),
         (Fault::Group, Some("wrong_authority")),
@@ -199,6 +245,8 @@ pub(super) fn verify() -> bool {
                 [
                     LinkCalendar,
                     AllowMail,
+                    RevokeMail,
+                    Disconnect,
                     AllowCalendar,
                     Select(Scope::Private),
                     Select(Scope::Workflow),
@@ -280,6 +328,34 @@ mod tests {
     }
 
     #[test]
+    fn withdrawing_mail_keeps_calendar_but_disconnect_discards_replies() {
+        let mut path = vec![
+            LinkCalendar,
+            AllowCalendar,
+            AllowMail,
+            RevokeMail,
+            Ask,
+            DispatchRead,
+        ];
+        assert_eq!(run(&path).phase, Phase::Sent);
+        path.extend([Disconnect, Reply(0, true), Show]);
+        assert_eq!(run(&path).phase, Phase::Discarded);
+        assert_eq!(
+            run(&[
+                LinkCalendar,
+                AllowCalendar,
+                Ask,
+                DispatchRead,
+                Replace,
+                Ask,
+                Reply(0, true)
+            ])
+            .phase,
+            Phase::Pending
+        );
+    }
+
+    #[test]
     fn partial_result_or_old_response_never_confirms_a_slot() {
         let mut path = vec![
             LinkCalendar,
@@ -307,7 +383,7 @@ mod tests {
                 Show
             ])
             .phase,
-            Phase::Complete
+            Phase::Discarded
         );
     }
 }
