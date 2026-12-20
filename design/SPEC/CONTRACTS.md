@@ -182,7 +182,12 @@ af start … [--request-id <uuid>] [--origin <origin>] [--title <글>] [--provid
            [--host <id>] [--exec-arg <인자>]…            # (M1, M2) §15.2
 ```
 
-- `--provider`는 `claude | codex` 2종으로 고정한다(`docs/adr/0002-deletable-harness-working-bots-and-rust-core.md` C-2).
+- 현재 `af start --provider`와 `af run-tasks --provider`의 코딩 워커는 `claude | codex` 2종이다([ADR-0002 C-2](../../docs/adr/0002-deletable-harness-working-bots-and-rust-core.md)). `agy`는 비활성이다. 지원하지 않는 공급자, 모델과 공급자의 불일치 또는 실행 환경 미지원은 작업을 배정하기 전에 거절한다. 다른 공급자·모델이나 `unscoped` 세션으로 대체하지 않는다.
+- **AGY 관리 워커의 승인 조건.** [코어 설계 §8.1과 §33.15](https://github.com/chonamdoo/agentflow-core/blob/5942482d6ecbad63907cdbc19093a92dd6633ab0/docs/design/agent-flow-v2-design.md)를 따른다. 다음 세 항목을 소유자가 승인한 실제 구독 환경에서 **항목별 최소 3회 모두 통과**해야 한다. 이번 [#2070 승인](https://github.com/chonamdoo/agentflow-desk/issues/2070#issuecomment-7882855824)은 항목별 최대 3회다. 버전·실행 파일 경로와 SHA-256·환경·실행별 판정·비용을 남긴다. 실패와 미실행을 숨기지 않는다. 자동 재시도와 CI 호출은 금지한다.
+  - **M-11 통신**. `af`가 고정한 `agy acp`(ACP v1, 표준 입출력)에서 시도마다 프로세스와 세션을 하나씩 쓴다. 공식 초기화, 첫 `session/prompt`, 모델 지정·관측, 권한, 인증 오류, 도구 결과와 사용량을 확인한다. 파일 읽기·쓰기와 터미널의 클라이언트 기능은 끈다. `mcpServers: []`를 유지한다. 추가 루트와 미문서 설정에 의존하지 않는다. 보호 경로와 파괴 명령을 검사하고 `allow_once`가 없거나 허용할 수 없으면 `reject_once`로 거절한다. 샌드박스 우회, 예약, 별도 작업 공간을 지정한 하위 에이전트, `manage_task`는 거절한다. 로그인·신뢰 승인·영구 승인을 대신하지 않는다.
+  - **M-12 취소**. 긴 명령과 배경 작업에서 `session/cancel` 요청 후 전용 프로세스 그룹을 감독한다. 직접 자식을 회수하고 생존하거나 확인하지 못한 하위 프로세스가 0개일 때만 정지를 인정한다. 신호 전송 성공만으로 정지를 인정하지 않는다.
+  - **M-13 격리**. 대상 플랫폼의 격리 경계(macOS Seatbelt 또는 Linux Landlock ABI 6 이상)에서 실행 상태 폴더와 `.git`에 대한 쓰기 차단을 확인한다. 인증 정보를 복사하지 않는다. 설정은 읽기 전용이며 홈 폴더의 쓰기는 실측으로 확정한 경로만 허용한다. 인증 유지와 갱신도 확인한다.
+- **활성화 경계.** 실측 근거를 반영한 코어 설계 개정이 병합되고, 설치한 `af`와 저장소 kit가 해당 플랫폼에서 실제 워커 배정·격리·실행·취소·수집을 지원해야 한다. 조건을 하나라도 확인하지 못하면 `AGY_SPAWN_ENABLED = false`와 현행 공급자 제한을 유지한다. 이 문서 변경만으로 실행을 허용하지 않는다. `tools.lock.json` 고정, 호스트 등록, `unscoped` 대화, `agy -p` 진단과 ACP 연결 성공은 각각 관리 워커의 실행 증거가 될 수 없다. 완료는 해당 실행의 `run.done`으로만 판정한다.
 - `--composition`, `--model`, `--effort`, `--managed`는 `af:af-cli/src/start.rs`의 검증 규칙을 따른다: `--effort worker=<level>`는 대응 `--model worker=<model>`이 함께 주어질 때만 허용되며, `orchestrate@1` 조합 또는 `--model worker=...`에는 `--managed`(Linux Landlock ABI >= 6 호스트)가 필요하다.
 - **커스텀 v2 YAML 조합 (`afdesk/5`, ADR-0007, #166):** 내장 7종 그래프 밖의 커스텀 v2 YAML 1.2 조합(`.agent-flow/compositions/<id>.yaml` 등)을 시작할 때는 0단계에서 제어·run 원장에 아무것도 적기 전에 (a) 선택자 문법(`-` 선행·경로 탈출·내장 ID 충돌·`secret_shaped` 등), 엄격 v2 YAML 1.2 파싱 및 `V01`–`V18`·`V20`–`V21`(`V07`, Stage-1 `V12`의 `stage > 1` 및 커스텀 `Kind::Approval` 금지, 정책 해석값 포함 `V14` `rounds_max <= 10`, `verify.error -> @blocked`, `V21`, 미지원 필드 거절) 정적 검증을 통과(실패 시 종료 코드 `2` `composition_invalid`, 무기록)하고, (b) 대상 저장소 kit의 `afdesk/5` 능력 표지를 확인한다(§14·§25.4: kit가 `afdesk/5` 미만이고 끝나지 않은 run이 없으며 기계 층 `af`가 `afdesk/5`를 지원하면 §25.4에 따라 자동 갱신 후 진행하고, 끝나지 않은 run이 있으면 `78` `kit_upgrade_blocked`, 기계 층/relay 대상이 `afdesk/5`를 만족할 수 없으면 `78` `kit_too_old`로 무기록 fail-closed). 통과한 0단계 검증 스냅샷(YAML 바이트·프롬프트·확장 그래프)은 `start.requested` 이후 디스크를 다시 읽지 않고 genesis의 `bundle.pinned.graph.definition`으로 직접 고정한다(Step 0→genesis TOCTOU 차단, 모델 14 `I4`). 내장 7종 그래프는 `afdesk/1..4`에서 `definition` 없이 그대로 시작한다.
 
@@ -2969,6 +2974,10 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-20 · #2070 AGY 관리 워커 승인 조건(§3.4, ADR-0002 C-2)
+
+Desk의 일반 세션과 코어 관리 워커의 지원 범위를 구분했다. 세 공급자 CLI의 파일 수정만으로 워커 실행을 증명할 수 없어 실측과 설계 개정, 설치한 코어의 실제 실행 지원을 승인 조건으로 명시했다. 이번 변경은 `afScope` 허용 목록이나 §14의 실행 파일 고정 계약을 넓히지 않는다.
 
 ### 2026-12-20 · #1984 공식 CLI 최신 버전 조회 출처 표 편입(`§32.4`)
 
