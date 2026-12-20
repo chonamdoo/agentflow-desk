@@ -686,21 +686,13 @@ async fn handle_run_schedule(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
                 message: "Local install owner required".into(),
             });
         };
-        if let Some(existing_job) = db.get_personal_scheduled_read(&owner, &job_id)?
-            && existing_job.operation == "web.read"
-            && !chrome_available
-        {
-            return Err(DbError::Conflict {
-                code: "chrome_missing",
-                message: "Headless Chrome is unavailable for web.read schedule".into(),
-            });
-        }
         let (job, mut run) = db.begin_personal_scheduled_read_run(BeginScheduledReadRunInput {
             owner,
             job_id: job_id.clone(),
             slot_key: slot_key.clone(),
             host_id: host_id.clone(),
             host_epoch,
+            chrome_available,
         })?;
         if !hold_in_flight {
             db.finish_personal_scheduled_read_run(

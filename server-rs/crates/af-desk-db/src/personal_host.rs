@@ -132,6 +132,7 @@ pub struct BeginScheduledReadRunInput {
     pub slot_key: String,
     pub host_id: String,
     pub host_epoch: i64,
+    pub chrome_available: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +284,21 @@ fn list_jobs(
         out.push(row?);
     }
     Ok(out)
+}
+
+fn parse_utc_slot_key_ms(slot_key: &str) -> Result<i64, DbError> {
+    if !slot_key.ends_with('Z') {
+        return Err(DbError::InvalidInput {
+            code: "invalid_slot_key",
+            message: "Slot key must be an RFC3339 UTC timestamp ending in 'Z'".into(),
+        });
+    }
+    chrono::DateTime::parse_from_rfc3339(slot_key)
+        .map(|dt| dt.timestamp_millis())
+        .map_err(|_| DbError::InvalidInput {
+            code: "invalid_slot_key",
+            message: "Slot key must be a valid RFC3339 UTC timestamp".into(),
+        })
 }
 
 impl DeskDb {
@@ -572,6 +588,7 @@ impl DeskDb {
                 message: "Invalid scheduled read run parameters".into(),
             });
         }
+        let slot_ms = parse_utc_slot_key_ms(&input.slot_key)?;
         let now = now_millis();
         self.with_write_tx(|tx| {
             let binding = owner_binding(tx, &input.owner)?;
@@ -666,6 +683,12 @@ impl DeskDb {
                     });
                 }
             }
+            if job.operation == "web.read" && !input.chrome_available {
+                return Err(DbError::Conflict {
+                    code: "chrome_missing",
+                    message: "Headless Chrome is unavailable for web.read schedule".into(),
+                });
+            }
             let already_exists: i64 = tx.query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM personal_scheduled_read_runs
@@ -680,14 +703,19 @@ impl DeskDb {
                     message: "Scheduled read slot already executed or running".into(),
                 });
             }
-            if job.missed_run_policy == "skip"
-                && let Some(ref last_slot) = job.last_slot_key
-                && input.slot_key.as_str() < last_slot.as_str()
-            {
-                return Err(DbError::Conflict {
-                    code: "missed_slot_skipped",
-                    message: "Backlogged slot skipped under 'skip' missed-run policy".into(),
-                });
+            if job.missed_run_policy == "skip" {
+                let stale = now.saturating_sub(slot_ms) > job.interval_secs.saturating_mul(1000);
+                let older_than_last = job
+                    .last_slot_key
+                    .as_deref()
+                    .and_then(|s| parse_utc_slot_key_ms(s).ok())
+                    .is_some_and(|last_ms| slot_ms < last_ms);
+                if stale || older_than_last {
+                    return Err(DbError::Conflict {
+                        code: "missed_slot_skipped",
+                        message: "Backlogged slot skipped under 'skip' missed-run policy".into(),
+                    });
+                }
             }
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO personal_scheduled_read_runs(

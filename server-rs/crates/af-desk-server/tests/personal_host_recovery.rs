@@ -10,7 +10,10 @@ use std::sync::Arc;
 use af_desk_db::DeskDb;
 use af_desk_db::personal_web_sessions::NewPersonalWebSession;
 use af_desk_db::rusqlite::{Connection, params};
-use af_desk_server::host_adopt::{OfflineBackupRestoreOptions, restore_backup_offline};
+use af_desk_server::host_adopt::{
+    AdoptGlobalHold, AdoptRestoredHostOptions, OfflineBackupRestoreOptions, adopt_restored_host,
+    restore_backup_offline,
+};
 use af_desk_server::personal_host::HostBoundaryOverrides;
 use af_desk_server::server::RunningServer;
 use af_desk_server::vault::{
@@ -19,6 +22,7 @@ use af_desk_server::vault::{
 };
 use af_vault::VaultMasterKey;
 use bytes::Bytes;
+use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -26,6 +30,10 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 use personal_host_helper::{TOKEN, spawn_test_server, temp_root};
+
+fn utc_slot(offset_secs: i64) -> String {
+    (Utc::now() + ChronoDuration::seconds(offset_secs)).to_rfc3339_opts(SecondsFormat::Secs, true)
+}
 
 struct LockedKeyStore;
 
@@ -268,13 +276,14 @@ async fn startup_boundaries_fail_closed_only_affected_features() {
     );
     assert_eq!(status_json["features"]["connectorRead"]["available"], true);
 
+    let slot_now = utc_slot(-30);
     let (st, err) = send_json(
         &server,
         Method::POST,
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-b1",
-            "slotKey": "2026-12-20T10:00Z",
+            "slotKey": slot_now,
             "hostId": "vm-boundary-1",
             "hostEpoch": epoch
         })),
@@ -298,7 +307,7 @@ async fn startup_boundaries_fail_closed_only_affected_features() {
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-b1",
-            "slotKey": "2026-12-20T10:00Z",
+            "slotKey": slot_now,
             "hostId": "vm-boundary-1",
             "hostEpoch": epoch
         })),
@@ -325,7 +334,7 @@ async fn startup_boundaries_fail_closed_only_affected_features() {
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-b1",
-            "slotKey": "2026-12-20T10:00Z",
+            "slotKey": slot_now,
             "hostId": "vm-boundary-1",
             "hostEpoch": epoch
         })),
@@ -345,7 +354,7 @@ async fn startup_boundaries_fail_closed_only_affected_features() {
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-b1",
-            "slotKey": "2026-12-20T10:00Z",
+            "slotKey": slot_now,
             "hostId": "vm-boundary-1",
             "hostEpoch": epoch
         })),
@@ -365,7 +374,7 @@ async fn startup_boundaries_fail_closed_only_affected_features() {
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-b1",
-            "slotKey": "2026-12-20T10:00Z",
+            "slotKey": slot_now,
             "hostId": "vm-boundary-1",
             "hostEpoch": epoch
         })),
@@ -385,7 +394,7 @@ async fn startup_boundaries_fail_closed_only_affected_features() {
             "/api/personal-connections/host/schedules/run",
             Some(json!({
                 "jobId": "job-b1",
-                "slotKey": "2026-12-20T10:00Z",
+                "slotKey": slot_now,
                 "hostId": "vm-boundary-1",
                 "hostEpoch": epoch
             })),
@@ -478,13 +487,48 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(not_paused["error"]["code"], "not_restore_paused");
 
+    let slot_stale = utc_slot(-900);
+    let slot_1 = utc_slot(-60);
+    let slot_2 = utc_slot(-30);
+    let slot_3 = utc_slot(-10);
+
+    let (st, bad_slot) = send_json(
+        &server,
+        Method::POST,
+        "/api/personal-connections/host/schedules/run",
+        Some(json!({
+            "jobId": "job-inbox-poll",
+            "slotKey": "not-a-timestamp",
+            "hostId": "mac-primary",
+            "hostEpoch": mac_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(bad_slot["error"]["code"], "invalid_slot_key");
+
+    let (st, stale_skipped) = send_json(
+        &server,
+        Method::POST,
+        "/api/personal-connections/host/schedules/run",
+        Some(json!({
+            "jobId": "job-inbox-poll",
+            "slotKey": slot_stale,
+            "hostId": "mac-primary",
+            "hostEpoch": mac_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(stale_skipped["error"]["code"], "missed_slot_skipped");
+
     let (st, run1) = send_json(
         &server,
         Method::POST,
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-inbox-poll",
-            "slotKey": "2026-12-20T10:00Z",
+            "slotKey": slot_1,
             "hostId": "mac-primary",
             "hostEpoch": mac_epoch
         })),
@@ -493,28 +537,13 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(run1["status"], "completed");
 
-    let (st, skipped) = send_json(
-        &server,
-        Method::POST,
-        "/api/personal-connections/host/schedules/run",
-        Some(json!({
-            "jobId": "job-inbox-poll",
-            "slotKey": "2026-12-20T09:00Z",
-            "hostId": "mac-primary",
-            "hostEpoch": mac_epoch
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(skipped["error"]["code"], "missed_slot_skipped");
-
     let (st, dup) = send_json(
         &server,
         Method::POST,
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-inbox-poll",
-            "slotKey": "2026-12-20T10:00Z",
+            "slotKey": slot_1,
             "hostId": "mac-primary",
             "hostEpoch": mac_epoch
         })),
@@ -529,7 +558,7 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-inbox-poll",
-            "slotKey": "2026-12-20T10:15Z",
+            "slotKey": slot_2,
             "hostId": "mac-primary",
             "hostEpoch": mac_epoch,
             "holdInFlight": true
@@ -614,7 +643,7 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-inbox-poll",
-            "slotKey": "2026-12-20T10:30Z",
+            "slotKey": slot_3,
             "hostId": "mac-primary",
             "hostEpoch": mac_epoch
         })),
@@ -629,7 +658,7 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-inbox-poll",
-            "slotKey": "2026-12-20T10:00Z",
+            "slotKey": slot_1,
             "hostId": "vm-seoul-1",
             "hostEpoch": vm_epoch
         })),
@@ -644,7 +673,7 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-inbox-poll",
-            "slotKey": "2026-12-20T10:30Z",
+            "slotKey": slot_3,
             "hostId": "vm-seoul-1",
             "hostEpoch": vm_epoch
         })),
@@ -806,13 +835,14 @@ async fn backup_restore_pauses_automation_and_blocks_revoked_reuse() {
     assert!(status_json["lease"]["activeHostId"].is_null());
     assert_eq!(status_json["reconcile"]["uncertainEffects"], 1);
 
+    let post_restore_slot = utc_slot(-15);
     let (st, err) = send_json(
         &server2,
         Method::POST,
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-keep",
-            "slotKey": "2026-12-20T12:00Z",
+            "slotKey": post_restore_slot,
             "hostId": "mac-orig",
             "hostEpoch": 1
         })),
@@ -941,7 +971,7 @@ async fn backup_restore_pauses_automation_and_blocks_revoked_reuse() {
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-keep",
-            "slotKey": "2026-12-20T12:00Z",
+            "slotKey": post_restore_slot,
             "hostId": "vm-seoul-restored",
             "hostEpoch": new_epoch
         })),
@@ -956,7 +986,7 @@ async fn backup_restore_pauses_automation_and_blocks_revoked_reuse() {
         "/api/personal-connections/host/schedules/run",
         Some(json!({
             "jobId": "job-unselected",
-            "slotKey": "2026-12-20T12:00Z",
+            "slotKey": post_restore_slot,
             "hostId": "vm-seoul-restored",
             "hostEpoch": new_epoch
         })),
@@ -966,5 +996,28 @@ async fn backup_restore_pauses_automation_and_blocks_revoked_reuse() {
     assert_eq!(unselected_paused["error"]["code"], "job_restore_paused");
 
     server2.shutdown().await;
+
+    let adopt_web_dir = data_dir2.join("personal-web-sessions");
+    fs::create_dir_all(&adopt_web_dir).expect("mkdir adopt web dir");
+    fs::write(adopt_web_dir.join("stale.vault"), b"stale").expect("write stale blob");
+    let mut adopt_opts = AdoptRestoredHostOptions::new(
+        data_dir2.clone(),
+        Some(AdoptGlobalHold {
+            mode: Some("pause".to_string()),
+            drained: Some(true),
+        }),
+    );
+    adopt_opts.lock_home = Some(root.join("home"));
+    adopt_opts.migrations_dir = Some(af_desk_db::test_support::migrations_dir());
+    let adopt_res = adopt_restored_host(adopt_opts).expect("adopt restored host");
+    assert!(adopt_res.ok);
+    assert!(
+        adopt_res
+            .sqlite_sanitization
+            .as_ref()
+            .is_some_and(|s| s.personal_restore_paused)
+    );
+    assert!(!adopt_web_dir.exists());
+
     let _ = fs::remove_dir_all(&root);
 }

@@ -639,6 +639,8 @@ pub fn adopt_restored_host(
         fsync_directory(&abs_home)?;
     }
 
+    purge_personal_web_sessions_dir(&abs_home)?;
+
     let fresh_install_token = generate_secure_token()?;
     atomic_write_file_durable(
         &token_path,
@@ -669,6 +671,23 @@ pub fn adopt_restored_host(
         sessions_wiped,
         remote_access_reset_backup,
     })
+}
+
+fn purge_personal_web_sessions_dir(abs_home: &Path) -> Result<(), HostAdoptError> {
+    let personal_web_sessions_dir = abs_home.join("personal-web-sessions");
+    if !personal_web_sessions_dir.exists() {
+        return Ok(());
+    }
+    fs::remove_dir_all(&personal_web_sessions_dir).map_err(|err| {
+        HostAdoptError::new(
+            HostAdoptErrorCode::AdoptStagingFailed,
+            format!(
+                "Failed to remove personal-web-sessions directory '{}': {err}",
+                personal_web_sessions_dir.display()
+            ),
+        )
+    })?;
+    fsync_directory(abs_home)
 }
 
 pub fn restore_backup_offline(
@@ -787,10 +806,7 @@ pub fn restore_backup_offline(
         })?;
     }
 
-    let personal_web_sessions_dir = abs_home.join("personal-web-sessions");
-    if personal_web_sessions_dir.exists() {
-        let _ = fs::remove_dir_all(&personal_web_sessions_dir);
-    }
+    purge_personal_web_sessions_dir(&abs_home)?;
 
     let post_state = read_db_safety_snapshot(&db_path)?;
     Ok(OfflineBackupRestoreResult {
