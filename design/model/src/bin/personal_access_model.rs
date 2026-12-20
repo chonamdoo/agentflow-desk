@@ -1,3 +1,5 @@
+#[path = "personal_access_model/chat.rs"]
+mod chat;
 #[path = "personal_access_model/lifecycle.rs"]
 mod lifecycle;
 #[path = "personal_access_model/oauth.rs"]
@@ -214,6 +216,7 @@ fn verify() -> bool {
     let mut ok = lifecycle::verify();
     ok &= oauth::verify();
     ok &= workflow::verify();
+    ok &= chat::verify();
     ok &= check(Guard::All, None);
     for (guard, expected) in [
         (Guard::Save, "stale_save"),

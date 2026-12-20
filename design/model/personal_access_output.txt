@@ -61,6 +61,33 @@ Workflow KeepRows states=89 transitions=142 violations=1
   durable_mail Allow -> Begin -> ReceiveA -> Filter
 Workflow IgnoreDefinition states=131 transitions=214 violations=1
   definition_replaced Allow -> Begin -> Restart -> Edit -> Recover
+Chat None states=87 transitions=201 violations=0
+Chat OldReply states=87 transitions=203 violations=1
+  prior_reply GrantList -> Choose -> AskList -> Receive -> Show -> Choose -> AskFollowUp -> Receive
+Chat RetryGrant states=86 transitions=200 violations=1
+  replacement_grant GrantList -> GrantDetail -> Choose -> AskList -> Receive -> Show -> Choose -> AskFollowUp -> ReceiveFollowUp -> Confirm -> Revoke -> Regrant
+Chat StaleOpen states=87 transitions=203 violations=1
+  stale_dispatch GrantList -> GrantDetail -> Choose -> AskList -> Receive -> Show -> Choose -> AskFollowUp -> ReceiveFollowUp -> Confirm -> Revoke -> Open
+Chat Reuse states=87 transitions=203 violations=1
+  previous_request GrantList -> GrantDetail -> Choose -> AskList -> Receive -> Show -> Reuse
+Chat Foreign states=87 transitions=213 violations=1
+  wrong_scope GrantList -> Foreign
+Chat Workflow states=87 transitions=213 violations=1
+  wrong_scope Workflow
+Chat Group states=87 transitions=213 violations=1
+  wrong_scope GrantList -> Group
+Chat Implicit states=87 transitions=205 violations=1
+  account_not_selected GrantList -> AskList
+Chat NoDetail states=87 transitions=202 violations=1
+  unapproved_detail GrantList -> Choose -> AskList -> Receive -> Show -> Choose -> AskFollowUp -> ReceiveFollowUp -> Confirm -> Open
+Chat Ambiguous states=87 transitions=203 violations=1
+  ambiguous_target GrantList -> Choose -> AskList -> Receive -> Show -> Choose -> AskFollowUp -> ReceiveFollowUp -> Ambiguous
+Chat Stale states=87 transitions=207 violations=1
+  stale_answer GrantList -> Choose -> AskList -> Receive -> Revoke -> Show
+Chat Keep states=42 transitions=96 violations=1
+  retained_reference GrantList -> Choose -> AskList -> Receive -> Show
+Chat Execute states=87 transitions=210 violations=1
+  external_effect GrantList -> Choose -> AskList -> Receive -> Execute
 All states=322 transitions=968 violations=0
 Save states=322 transitions=968 violations=1
   stale_save BeginRead -> Revoke -> Regrant -> Reply
