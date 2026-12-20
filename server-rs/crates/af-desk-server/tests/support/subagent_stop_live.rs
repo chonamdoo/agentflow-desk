@@ -316,20 +316,22 @@ fn find_child<'a>(snap: &'a Value, child_thread_id: &str) -> Option<&'a Value> {
         .find(|item| item["kind"] == "subagent" && item["childThreadId"] == child_thread_id)
 }
 
-async fn wait_for_children(
+async fn wait_for_children_with_conn(
     port: u16,
     session_id: &str,
     bearer: &str,
+    connection_id: Option<&str>,
     expected: &[(&str, &str)],
     require_idle: bool,
 ) -> (HeaderMap, Value) {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let (st, headers, snap) = send_http_full(
+            let (st, headers, snap) = send_http_with_conn_full(
                 port,
                 "GET",
                 &format!("/api/sessions/{session_id}/snapshot"),
                 Some(bearer),
+                connection_id,
                 None,
             )
             .await;
@@ -346,6 +348,16 @@ async fn wait_for_children(
     })
     .await
     .expect("wait_for_children timed out")
+}
+
+async fn wait_for_children(
+    port: u16,
+    session_id: &str,
+    bearer: &str,
+    expected: &[(&str, &str)],
+    require_idle: bool,
+) -> (HeaderMap, Value) {
+    wait_for_children_with_conn(port, session_id, bearer, None, expected, require_idle).await
 }
 
 async fn wait_for_controllable(
@@ -1142,6 +1154,7 @@ async fn claude_pre_send_handle_lost_409_runner_unavailable_503_persist_fail_500
 async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_only() {
     let server = IsolatedServer::start("observe-only-gates").await;
     let port = server.port();
+    let (obs_ws, obs_conn) = connect_ws(port, TEST_TOKEN).await;
 
     let old_cli = server.root.join("fake-claude-old");
     write_executable(
@@ -1150,21 +1163,23 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
     );
     server.srv.set_test_provider_bin(Some(old_cli));
     let sid_old = create_claude_session(&server, "supervised", "Old version").await;
-    let (_, snap_old) = wait_for_children(
+    let (_, snap_old) = wait_for_children_with_conn(
         port,
         &sid_old,
         TEST_TOKEN,
+        Some(&obs_conn),
         &[("child1", "in_progress")],
         false,
     )
     .await;
     let c1_old = find_child(&snap_old, "child1").expect("old child1");
     assert!(c1_old.get("controllable").is_none() && c1_old.get("controlId").is_none());
-    let (st, old_reply) = send_http(
+    let (st, old_reply) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid_old}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&obs_conn),
         Some(&json!({"itemId": c1_old["id"], "controlId": "unissued"})),
     )
     .await;
@@ -1181,21 +1196,23 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
     );
     server.srv.set_test_provider_bin(Some(remote_cli));
     let sid_remote = create_claude_session(&server, "supervised", "Remote agent task").await;
-    let (_, snap_remote) = wait_for_children(
+    let (_, snap_remote) = wait_for_children_with_conn(
         port,
         &sid_remote,
         TEST_TOKEN,
+        Some(&obs_conn),
         &[("child1", "in_progress")],
         false,
     )
     .await;
     let c1_remote = find_child(&snap_remote, "child1").expect("remote child1");
     assert!(c1_remote.get("controllable").is_none() && c1_remote.get("controlId").is_none());
-    let (st, remote_reply) = send_http(
+    let (st, remote_reply) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid_remote}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&obs_conn),
         Some(&json!({"itemId": c1_remote["id"], "controlId": "unissued"})),
     )
     .await;
@@ -1219,21 +1236,23 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
     );
     server.srv.set_test_provider_bin(Some(auto_cli));
     let sid_auto = create_claude_session(&server, "auto", "Auto mode no stdin").await;
-    let (_, snap_auto) = wait_for_children(
+    let (_, snap_auto) = wait_for_children_with_conn(
         port,
         &sid_auto,
         TEST_TOKEN,
+        Some(&obs_conn),
         &[("child1", "in_progress")],
         false,
     )
     .await;
     let c1_auto = find_child(&snap_auto, "child1").expect("auto child1");
     assert!(c1_auto.get("controllable").is_none() && c1_auto.get("controlId").is_none());
-    let (st, auto_reply) = send_http(
+    let (st, auto_reply) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid_auto}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&obs_conn),
         Some(&json!({"itemId": c1_auto["id"], "controlId": "unissued"})),
     )
     .await;
@@ -1251,6 +1270,7 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
     )
     .await;
 
+    drop(obs_ws);
     server.stop().await;
 }
 
@@ -1711,6 +1731,7 @@ async fn mobile_device_revocation_between_admission_and_execution_returns_401_wi
 async fn post_spawn_binary_swap_keeps_turn_observe_only_without_control_ids() {
     let server = IsolatedServer::start("binary-swap-m4").await;
     let port = server.port();
+    let (swap_ws, swap_conn) = connect_ws(port, TEST_TOKEN).await;
     let cli = server.root.join("fake-claude-swap");
     write_executable(
         &cli,
@@ -1723,10 +1744,11 @@ async fn post_spawn_binary_swap_keeps_turn_observe_only_without_control_ids() {
     server.srv.set_test_provider_bin(Some(cli));
 
     let sid = create_claude_session(&server, "supervised", "Binary swap m4").await;
-    let (_, snap) = wait_for_children(
+    let (_, snap) = wait_for_children_with_conn(
         port,
         &sid,
         TEST_TOKEN,
+        Some(&swap_conn),
         &[("child1", "in_progress"), ("child2", "in_progress")],
         false,
     )
@@ -1735,11 +1757,12 @@ async fn post_spawn_binary_swap_keeps_turn_observe_only_without_control_ids() {
     assert!(c1.get("controllable").is_none());
     assert!(c1.get("controlId").is_none());
 
-    let (st, err) = send_http(
+    let (st, err) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&swap_conn),
         Some(&json!({"itemId": c1["id"], "controlId": "forged-swap"})),
     )
     .await;
@@ -1756,6 +1779,7 @@ async fn post_spawn_binary_swap_keeps_turn_observe_only_without_control_ids() {
         true,
     )
     .await;
+    drop(swap_ws);
     server.stop().await;
 }
 
