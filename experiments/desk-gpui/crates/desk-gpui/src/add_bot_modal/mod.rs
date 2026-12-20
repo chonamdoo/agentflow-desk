@@ -1,4 +1,4 @@
-use crate::theme::{component_size, dim};
+use crate::theme::{component_size, dim, modal_layout};
 use crate::ui_components::{
     render_body_title_bold, render_danger_notice, render_fill_column_compact,
     render_fill_column_sm, render_fill_row, render_fixed_row_between, render_fixed_wrap_row_tight,
@@ -5831,7 +5831,7 @@ impl AddBotModal {
                     .id(("add-bot-avatar-preset", idx))
                     .tab_index(0)
                     .focusable()
-                    .focus(|style| style.border_color(palette.active_border()))
+                    .focus(|style| style.shadow(palette.settings_outline(rgb(palette.ring).into())))
                     .tooltip(crate::ui_components::build_room_hint_tooltip(
                         name.as_str(),
                         palette,
@@ -5843,22 +5843,23 @@ impl AddBotModal {
                             cx.notify();
                         }
                     }))
-                    .h(px(space::legacy::PX64 + space::S3U))
+                    .py(px(space::S2U))
+                    .px(px(space::S0_5U))
                     .min_w_0()
                     .rounded(px(radius::MD))
                     .flex_col()
-                    .gap(px(space::S1U))
+                    .gap(px(space::legacy::PX5))
                     .bg(if active {
-                        rgb(palette.s2)
+                        rgb(palette.brand_tile_bg)
                     } else {
-                        rgb(palette.sunk)
+                        rgb(palette.bg)
                     })
-                    .hover(|s| s.bg(rgb(palette.s2)))
+                    .when(!active, |tile| tile.hover(|s| s.bg(rgb(palette.s2))))
                     .border_1()
                     .border_color(if active {
-                        palette.active_border()
+                        rgb(palette.brand_amber)
                     } else {
-                        rgba(palette.line)
+                        gpui::transparent_black().into()
                     })
                     .flex()
                     .items_center()
@@ -5872,14 +5873,23 @@ impl AddBotModal {
                         &ResolvedBotAvatar::Preset(idx),
                         palette,
                         None,
-                        space::S8U,
+                        space::legacy::PX36,
                         palette.s1,
                     ))
                     .child(
                         div()
-                            .text_size(px(type_scale::legacy::T10_5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(if active { palette.fg } else { palette.fg2 }))
+                            .text_size(px(type_scale::XS2))
+                            .line_height(px(modal_layout::AVATAR_CAPTION_LINE_PX))
+                            .font_weight(if active {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(rgb(if active {
+                                palette.brand_amber
+                            } else {
+                                palette.fg2
+                            }))
                             .child(name.as_str()),
                     ),
             );
@@ -5942,8 +5952,12 @@ impl AddBotModal {
             quick_presets = quick_presets.child(self.render_quick_preset(idx, preset, palette, cx));
         }
 
-        let mut form_body = render_padded_section_column()
-            .child(quick_presets)
+        let identity = div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::legacy::PX5))
             .child(
                 div()
                     .flex_shrink_0()
@@ -6026,20 +6040,27 @@ impl AddBotModal {
             .child(
                 div()
                     .w_full()
+                    .max_w(px(modal_layout::AVATAR_GRID_WIDTH_PX))
+                    .mx_auto()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(space::S1_5U))
+                    .gap(px(space::legacy::PX3_5))
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T12))
+                            .line_height(px(space::S3_5U))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
                             .child("기본 아바타"),
                     )
                     .child(avatar_selector_row)
-                    .child(div().flex().child(upload_avatar)),
-            )
+                    .child(div().mt(px(space::S2_5U)).flex().child(upload_avatar)),
+            );
+
+        let mut form_body = render_padded_section_column()
+            .child(quick_presets)
+            .child(identity)
             .child(
                 div()
                     .flex_shrink_0()

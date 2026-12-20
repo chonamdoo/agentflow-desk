@@ -636,6 +636,8 @@ pub mod thread_layout {
 }
 
 pub mod modal_layout {
+    pub const AVATAR_GRID_WIDTH_PX: f32 = 544.0;
+    pub const AVATAR_CAPTION_LINE_PX: f32 = super::type_scale::XS2 * 1.6;
     pub const LIMIT_SWITCH_MAX_WIDTH_PX: f32 = 480.0;
 }
 
