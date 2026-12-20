@@ -34,6 +34,15 @@
     "outline": "line2"
   },
   "dark": {
+    "agent_8": "#ffb869",
+    "agent_9": "#96a5ff",
+    "agent_10": "#ff8ec0",
+    "agent_11": "#ff888e",
+    "agent_12": "#78d9ff",
+    "agent_13": "#d5b7ff",
+    "agent_14": "#63d4de",
+    "agent_15": "#afe77a",
+    "agent_16": "#eeb589",
     "brandHover": "#a9c7ff",
     "brandPressed": "#77a6ff",
     "mint": "#36d7b9",
@@ -67,6 +76,15 @@
     "shadow": "#0002"
   },
   "light": {
+    "agent_8": "#ff993d",
+    "agent_9": "#626fcb",
+    "agent_10": "#db5894",
+    "agent_11": "#ed5a60",
+    "agent_12": "#30abd9",
+    "agent_13": "#b08adc",
+    "agent_14": "#20989f",
+    "agent_15": "#88bd43",
+    "agent_16": "#bf8157",
     "brandHover": "#1e49be",
     "brandPressed": "#193c9e",
     "mint": "#36d7b9",
