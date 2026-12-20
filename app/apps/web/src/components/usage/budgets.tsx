@@ -79,6 +79,11 @@ function BudgetRow({
   );
 }
 
+function scrollToBudgets(panel: HTMLDivElement | null) {
+  if (panel?.ownerDocument.location.hash === "#usage-budgets")
+    panel.scrollIntoView({ block: "center" });
+}
+
 /** Daily and monthly spend alerts, globally or per project, raised as inbox items. */
 export function BudgetsPanel() {
   const budgets = useBudgets();
@@ -126,7 +131,7 @@ export function BudgetsPanel() {
 
   const list = budgets.data?.budgets ?? [];
   return (
-    <div className="card p-5" data-testid="budgets-panel">
+    <div className="card p-5" id="usage-budgets" ref={scrollToBudgets} data-testid="budgets-panel">
       <div className="flex items-center gap-2">
         <BellRing className="size-4 text-fg4" />
         <h3 className="text-2xs font-semibold text-fg">Budgets and alerts</h3>

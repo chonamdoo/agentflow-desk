@@ -587,7 +587,11 @@ export function Sidebar({
           href="/settings"
           className="flex-1 gap-[calc(var(--s3u)-var(--shell-stroke))] text-fg2"
           exact={false}
-          link={{ to: "/settings/$section", params: { section: "general" } }}
+          link={{
+            to: "/settings/$section",
+            params: { section: "general" },
+            state: { settingsSessionId: selectedSession?.id },
+          }}
         >
           <Settings
             className="size-[calc(var(--sz-icon-lg)-var(--shell-stroke))] shrink-0"
