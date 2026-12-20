@@ -183,6 +183,7 @@ pub async fn try_handle_batch4_http(
 
 pub struct Batch4WsParams<'a> {
     pub personal: Option<crate::personal_access::PersonalSocket>,
+    pub subagent_control: Option<Arc<crate::subagent_control::WsSubagentControl>>,
     pub owner: bool,
     pub parts: &'a http::request::Parts,
     pub decoded_path: &'a str,
@@ -295,6 +296,7 @@ pub fn try_handle_batch4_ws(
                 ws_hub::SocketContext {
                     data_dir,
                     personal: params.personal,
+                    subagent_control: params.subagent_control,
                 },
             )
             .await;

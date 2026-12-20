@@ -1407,6 +1407,7 @@ mod tests {
             recall_scope: Ok(crate::approved_recall::RecallProjectScope::Projects(vec![
                 proj_a.id.clone(),
             ])),
+            subagent_control: None,
         };
         let scoped_search = handle_owner_transcript_search(
             &scoped_ctx,
@@ -1754,6 +1755,7 @@ mod tests {
             raw_query: None,
             capability_probe: crate::capability::ProbeCtx::default().with_settings(&settings),
             recall_scope: Ok(RecallProjectScope::Projects(vec![proj_a.id.clone()])),
+            subagent_control: None,
         };
 
         let missing_src = handle_get_item_source(&sess_b.id, "nonexistent-item", &scoped_ctx).await;
@@ -2016,6 +2018,7 @@ mod tests {
             raw_query: None,
             capability_probe: crate::capability::ProbeCtx::default().with_settings(&settings),
             recall_scope: Ok(RecallProjectScope::Unrestricted),
+            subagent_control: None,
         };
 
         for query_project_id in [af_public_id, proj.id.as_str()] {

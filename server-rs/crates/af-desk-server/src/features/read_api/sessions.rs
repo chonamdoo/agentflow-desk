@@ -5,6 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use af_desk_db::DbError;
 use bytes::Bytes;
 use http::StatusCode;
+use http::header::{CACHE_CONTROL, HeaderValue};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
@@ -83,32 +84,61 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
 
     match sub {
         None => {
+            let data_dir = ctx.data_dir.to_path_buf();
+            let subagent_control = ctx.subagent_control.clone();
             let res = run_db(ctx.db, move |db| {
                 let mut session = db.get_session(&id)?;
                 session.validate_wire_role()?;
-                Registry::aliases(db)?.session(&mut session);
+                let raw_project_id = session.project_id.clone();
+                let aliases = Registry::aliases(db)?;
                 let threads = db.list_threads(&id)?;
                 let turns = db.list_turns(&id)?;
-                let items = db.list_items(&id)?;
+                let mut items = db.list_items(&id)?;
                 let queued = db.list_queued_messages(&id)?;
-                Ok(json!({
-                    "session": session,
-                    "threads": threads,
-                    "turns": turns,
-                    "items": items,
-                    "queuedMessages": queued,
-                }))
+                let attached_control = subagent_control.as_ref().is_some_and(|ctrl| {
+                    ctrl.coordinator.enrich_items_for_http(
+                        &crate::subagent_control::HttpEnrichContext {
+                            db,
+                            data_dir: &data_dir,
+                            session: &session,
+                            raw_project_id: raw_project_id.as_deref(),
+                            aliases: &aliases,
+                            threads: &threads,
+                        },
+                        &mut items,
+                        ctrl,
+                    )
+                });
+                aliases.session(&mut session);
+                Ok((
+                    json!({
+                        "session": session,
+                        "threads": threads,
+                        "turns": turns,
+                        "items": items,
+                        "queuedMessages": queued,
+                    }),
+                    attached_control,
+                ))
             })
             .await;
             Some(match res {
-                Ok(detail) => {
-                    json_response_opts(StatusCode::OK, &detail, ctx.csp_host, ctx.skip_csp)
+                Ok((detail, attached_control)) => {
+                    let mut resp =
+                        json_response_opts(StatusCode::OK, &detail, ctx.csp_host, ctx.skip_csp);
+                    if attached_control {
+                        resp.headers_mut()
+                            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    }
+                    resp
                 }
                 Err(err) => db_error_response(err, ctx),
             })
         }
         Some("snapshot") => {
             let q = parse_query_map(ctx.raw_query);
+            let data_dir = ctx.data_dir.to_path_buf();
+            let subagent_control = ctx.subagent_control.clone();
             let res = run_db(ctx.db, move |db| {
                 let invalid = || DbError::InvalidInput {
                     code: "invalid_query",
@@ -140,12 +170,55 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         count_earlier: count,
                     }),
                 )?;
-                Registry::aliases(db)?.session(&mut snapshot.session);
-                Ok(snapshot)
+                let raw_project_id = snapshot.session.project_id.clone();
+                let aliases = Registry::aliases(db)?;
+                let mut attached_control = false;
+                if let Some(ctrl) = subagent_control.as_ref() {
+                    if ctrl.coordinator.enrich_items_for_http(
+                        &crate::subagent_control::HttpEnrichContext {
+                            db,
+                            data_dir: &data_dir,
+                            session: &snapshot.session,
+                            raw_project_id: raw_project_id.as_deref(),
+                            aliases: &aliases,
+                            threads: &snapshot.threads,
+                        },
+                        &mut snapshot.items,
+                        ctrl,
+                    ) {
+                        attached_control = true;
+                    }
+                    if let Some(focused) = snapshot.focused.as_mut()
+                        && ctrl.coordinator.enrich_items_for_http(
+                            &crate::subagent_control::HttpEnrichContext {
+                                db,
+                                data_dir: &data_dir,
+                                session: &snapshot.session,
+                                raw_project_id: raw_project_id.as_deref(),
+                                aliases: &aliases,
+                                threads: &focused.threads,
+                            },
+                            &mut focused.items,
+                            ctrl,
+                        )
+                    {
+                        attached_control = true;
+                    }
+                }
+                aliases.session(&mut snapshot.session);
+                Ok((snapshot, attached_control))
             })
             .await;
             Some(match res {
-                Ok(snap) => json_response_opts(StatusCode::OK, &snap, ctx.csp_host, ctx.skip_csp),
+                Ok((snap, attached_control)) => {
+                    let mut resp =
+                        json_response_opts(StatusCode::OK, &snap, ctx.csp_host, ctx.skip_csp);
+                    if attached_control {
+                        resp.headers_mut()
+                            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    }
+                    resp
+                }
                 Err(err) => db_error_response(err, ctx),
             })
         }
@@ -351,13 +424,43 @@ async fn handle_nested_thread_or_item(
             .unwrap_or(0);
         let sid = session_id.to_string();
         let tid = thread_id.to_string();
+        let data_dir = ctx.data_dir.to_path_buf();
+        let subagent_control = ctx.subagent_control.clone();
         let res = run_db(ctx.db, move |db| {
-            db.get_session(&sid)?.validate_wire_role()?;
-            db.list_thread_items(&sid, &tid, limit, offset)
+            let session = db.get_session(&sid)?;
+            session.validate_wire_role()?;
+            let mut page = db.list_thread_items(&sid, &tid, limit, offset)?;
+            let attached_control = if let Some(ctrl) = subagent_control.as_ref() {
+                let aliases = Registry::aliases(db)?;
+                let threads = db.list_threads(&sid)?;
+                ctrl.coordinator.enrich_items_for_http(
+                    &crate::subagent_control::HttpEnrichContext {
+                        db,
+                        data_dir: &data_dir,
+                        session: &session,
+                        raw_project_id: session.project_id.as_deref(),
+                        aliases: &aliases,
+                        threads: &threads,
+                    },
+                    &mut page.items,
+                    ctrl,
+                )
+            } else {
+                false
+            };
+            Ok((page, attached_control))
         })
         .await;
         return Some(match res {
-            Ok(page) => json_response_opts(StatusCode::OK, &page, ctx.csp_host, ctx.skip_csp),
+            Ok((page, attached_control)) => {
+                let mut resp =
+                    json_response_opts(StatusCode::OK, &page, ctx.csp_host, ctx.skip_csp);
+                if attached_control {
+                    resp.headers_mut()
+                        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                }
+                resp
+            }
             Err(err) => db_error_response(err, ctx),
         });
     }

@@ -456,6 +456,7 @@ pub(crate) struct OneShotControlOptions<'a> {
     pub(crate) interactive_control: Option<&'a ClaudeControlStdioSpec>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) live_progress: Option<LiveProgressStreamConfig>,
+    pub(crate) subagent_control: Option<crate::subagent_control::ClaudeControlChannelReceiver>,
 }
 
 fn extract_codex_resume_token(args: &[String]) -> Option<&str> {
@@ -492,6 +493,13 @@ where
     .await
 }
 
+pub(crate) struct TurnExecutionControl {
+    pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
+    pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
+    pub(crate) live_progress: Option<LiveProgressStreamConfig>,
+    pub(crate) subagent_control: Option<crate::subagent_control::ClaudeControlChannelReceiver>,
+}
+
 pub(crate) async fn run_turn_with_live_progress<F>(
     cli: &ProviderCli,
     transport: &TurnTransport,
@@ -499,11 +507,42 @@ pub(crate) async fn run_turn_with_live_progress<F>(
     evidence_sink: Option<TurnExecutionEvidenceSink>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     live_progress: Option<LiveProgressStreamConfig>,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    run_turn_with_live_progress_and_control(
+        cli,
+        transport,
+        handles,
+        TurnExecutionControl {
+            evidence_sink,
+            tool_approval,
+            live_progress,
+            subagent_control: None,
+        },
+        on_progress,
+    )
+    .await
+}
+
+pub(crate) async fn run_turn_with_live_progress_and_control<F>(
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    handles: TurnHandles<'_>,
+    exec_control: TurnExecutionControl,
     mut on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
     F: FnMut(CliProgressSignal),
 {
+    let TurnExecutionControl {
+        evidence_sink,
+        tool_approval,
+        live_progress,
+        subagent_control,
+    } = exec_control;
     match transport {
         TurnTransport::OneShotCli {
             spawn,
@@ -531,6 +570,7 @@ where
                     interactive_control: interactive_control.as_ref(),
                     tool_approval,
                     live_progress,
+                    subagent_control,
                 },
                 &mut on_progress,
             )
@@ -574,6 +614,7 @@ where
                             interactive_control: interactive_control.as_ref(),
                             tool_approval: retry_approval,
                             live_progress: retry_live_progress,
+                            subagent_control: None,
                         },
                         &mut on_progress,
                     )
@@ -664,6 +705,7 @@ where
             interactive_control: None,
             tool_approval: None,
             live_progress: None,
+            subagent_control: None,
         },
         on_progress,
     )
@@ -881,6 +923,7 @@ where
             interactive_control: None,
             tool_approval: None,
             live_progress: None,
+            subagent_control: None,
         },
         on_progress,
     )
@@ -2792,9 +2835,12 @@ fn signal_child_cancel(child_pid: Option<u32>, child_pgid: Option<u32>, signal: 
     }
 }
 
-async fn write_stdin_line_best_effort(stdin: &mut Option<tokio::process::ChildStdin>, line: &str) {
+async fn write_stdin_line_checked(
+    stdin: &mut Option<tokio::process::ChildStdin>,
+    line: &str,
+) -> bool {
     let Some(writer) = stdin.as_mut() else {
-        return;
+        return false;
     };
     let mut payload = Vec::with_capacity(line.len() + 1);
     payload.extend_from_slice(line.as_bytes());
@@ -2803,12 +2849,52 @@ async fn write_stdin_line_best_effort(stdin: &mut Option<tokio::process::ChildSt
         if err.kind() == ErrorKind::BrokenPipe {
             *stdin = None;
         }
-        return;
+        return false;
     }
-    if let Err(err) = writer.flush().await
-        && err.kind() == ErrorKind::BrokenPipe
-    {
-        *stdin = None;
+    if let Err(err) = writer.flush().await {
+        if err.kind() == ErrorKind::BrokenPipe {
+            *stdin = None;
+        }
+        return false;
+    }
+    true
+}
+
+async fn write_stdin_line_best_effort(stdin: &mut Option<tokio::process::ChildStdin>, line: &str) {
+    let _ = write_stdin_line_checked(stdin, line).await;
+}
+
+struct StdinAliveGuard {
+    flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl StdinAliveGuard {
+    fn new(flag: Option<Arc<std::sync::atomic::AtomicBool>>, alive: bool) -> Self {
+        if let Some(f) = &flag {
+            f.store(alive, std::sync::atomic::Ordering::Release);
+        }
+        Self { flag }
+    }
+
+    fn mark_dead(&self) {
+        if let Some(f) = &self.flag {
+            f.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl Drop for StdinAliveGuard {
+    fn drop(&mut self) {
+        self.mark_dead();
+    }
+}
+
+async fn recv_stop_cmd_opt(
+    rx: &mut Option<tokio::sync::mpsc::Receiver<crate::subagent_control::ClaudeStopTaskCommand>>,
+) -> Option<crate::subagent_control::ClaudeStopTaskCommand> {
+    match rx.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2835,6 +2921,7 @@ where
             interactive_control: None,
             tool_approval: None,
             live_progress: None,
+            subagent_control: None,
         },
         None,
         on_progress,
@@ -2877,9 +2964,21 @@ where
     } else {
         None
     };
+    let (mut stop_cmd_rx, stop_stdin_alive) = match control.subagent_control {
+        Some(ctrl) => (Some(ctrl.cmd_rx), Some(ctrl.stdin_alive)),
+        None => (None, None),
+    };
     if let Some(spec) = control.interactive_control {
         write_stdin_line_best_effort(&mut child_stdin, &spec.initial_user_message).await;
     }
+    let stdin_alive_guard = StdinAliveGuard::new(stop_stdin_alive, child_stdin.is_some());
+    let mut pending_stop_requests: std::collections::HashMap<
+        String,
+        (
+            oneshot::Sender<crate::subagent_control::StopTaskWireOutcome>,
+            tokio::time::Instant,
+        ),
+    > = std::collections::HashMap::new();
     let tool_approval = control.tool_approval;
     let mut control_line_buf: Vec<u8> = Vec::new();
     let mut pending_approvals: FuturesUnordered<PendingControlApprovalFut> =
@@ -2918,12 +3017,18 @@ where
         || stdout_reader.is_some()
         || (!cancelled && stderr_reader.is_some())
     {
+        let next_stop_deadline = pending_stop_requests.values().map(|(_, d)| *d).min();
         tokio::select! {
             biased;
             _ = wait_cancel_opt_mut(&mut cancel_rx), if !cancelled && cancel_rx.is_some() => {
                 cancelled = true;
                 cancel_rx = None;
                 child_stdin = None;
+                stdin_alive_guard.mark_dead();
+                if let Some(rx) = stop_cmd_rx.as_mut() {
+                    rx.close();
+                }
+                pending_stop_requests.clear();
                 startup_deadline = None;
                 inactivity_deadline = None;
                 if !pending_approvals.is_empty() {
@@ -2951,6 +3056,10 @@ where
                     Ok(status) => {
                         exit_status = Some(status);
                         child_stdin = None;
+                        stdin_alive_guard.mark_dead();
+                        if let Some(rx) = stop_cmd_rx.as_mut() {
+                            rx.close();
+                        }
                         startup_deadline = None;
                         inactivity_deadline = None;
                         cancel_kill_deadline = None;
@@ -2963,71 +3072,133 @@ where
                     Err(err) => return Err(err),
                 }
             }
+            Some(cmd) = recv_stop_cmd_opt(&mut stop_cmd_rx), if stop_cmd_rx.is_some() && !cancelled => {
+                let now = tokio::time::Instant::now();
+                pending_stop_requests.retain(|_, (tx, deadline)| !tx.is_closed() && *deadline > now);
+                if child_stdin.is_none() || exit_status.is_some() {
+                    stdin_alive_guard.mark_dead();
+                    let _ = cmd.reply_tx.send(crate::subagent_control::StopTaskWireOutcome::Disconnected);
+                } else {
+                    let request_line = crate::subagent_control::build_claude_stop_task_request(
+                        &cmd.request_id,
+                        &cmd.task_id,
+                    );
+                    if write_stdin_line_checked(&mut child_stdin, &request_line).await {
+                        pending_stop_requests.insert(
+                            cmd.request_id,
+                            (cmd.reply_tx, now + cmd.response_timeout),
+                        );
+                        if exit_status.is_none() {
+                            inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
+                        }
+                    } else {
+                        child_stdin = None;
+                        stdin_alive_guard.mark_dead();
+                        let _ = cmd.reply_tx.send(crate::subagent_control::StopTaskWireOutcome::Disconnected);
+                    }
+                }
+            }
+            _ = sleep_until_opt(next_stop_deadline), if next_stop_deadline.is_some() && !cancelled => {
+                let now = tokio::time::Instant::now();
+                pending_stop_requests.retain(|_, (tx, deadline)| !tx.is_closed() && *deadline > now);
+                if tracker.claude_terminal.is_some()
+                    && pending_approvals.is_empty()
+                    && pending_stop_requests.is_empty()
+                {
+                    child_stdin = None;
+                    stdin_alive_guard.mark_dead();
+                }
+            }
             Some((req_id, tool_input, verdict)) = pending_approvals.next(), if !pending_approvals.is_empty() && !cancelled => {
                 let response_line = crate::tool_approvals::build_claude_control_response(
                     &req_id,
                     &tool_input,
                     &verdict,
                 );
-                write_stdin_line_best_effort(&mut child_stdin, &response_line).await;
+                if !write_stdin_line_checked(&mut child_stdin, &response_line).await && child_stdin.is_none() {
+                    stdin_alive_guard.mark_dead();
+                }
                 if exit_status.is_none() {
                     inactivity_deadline = inactivity_timeout.map(|d| tokio::time::Instant::now() + d);
                 }
-                if tracker.claude_terminal.is_some() && pending_approvals.is_empty() {
+                let now = tokio::time::Instant::now();
+                pending_stop_requests.retain(|_, (tx, deadline)| !tx.is_closed() && *deadline > now);
+                if tracker.claude_terminal.is_some() && pending_approvals.is_empty() && pending_stop_requests.is_empty() {
                     child_stdin = None;
+                    stdin_alive_guard.mark_dead();
                 }
             }
             res = read_opt_pipe(&mut stdout_reader, &mut stdout_chunk), if stdout_reader.is_some() => {
                 match res {
-                    Ok(0) => stdout_reader = None,
+                    Ok(0) => {
+                        stdout_reader = None;
+                        pending_stop_requests.clear();
+                    }
                     Ok(n) => {
                         let bytes = &stdout_chunk[..n];
                         tracker.feed_bytes(bytes);
                         stdout_retainer.push(bytes);
-                        if child_stdin.is_some() {
+                        if child_stdin.is_some() || !pending_stop_requests.is_empty() {
                             control_line_buf.extend_from_slice(bytes);
                             if control_line_buf.len() > MAX_USAGE_LINE_BYTES {
                                 control_line_buf.clear();
                             }
                             while let Some(nl_pos) = control_line_buf.iter().position(|&b| b == b'\n') {
                                 let line_bytes: Vec<u8> = control_line_buf.drain(..=nl_pos).collect();
-                                if let Ok(val) = serde_json::from_slice::<Value>(&line_bytes)
-                                    && let Some(req) =
-                                        crate::tool_approvals::parse_claude_can_use_tool_request(&val)
-                                {
-                                    if let Some(ctx) = tool_approval.clone() {
-                                        let req_id = req.request_id;
-                                        let tool_name = req.tool_name;
-                                        let tool_input = req.tool_input;
-                                        pending_approvals.push(Box::pin(async move {
-                                            let verdict = ctx
-                                                .request_approval(
-                                                    crate::tool_approvals::LiveToolApprovalInput {
-                                                        request_id: &req_id,
-                                                        tool_name: &tool_name,
-                                                        acp_kind: None,
-                                                        tool_input: &tool_input,
-                                                    },
-                                                    None,
-                                                )
-                                                .await;
-                                            (req_id, tool_input, verdict)
-                                        }));
-                                    } else {
-                                        let deny = crate::tool_approvals::build_claude_control_response(
-                                            &req.request_id,
-                                            &req.tool_input,
-                                            &crate::tool_approvals::ToolApprovalVerdict::Deny {
-                                                message: "No tool approval broker configured"
-                                                    .to_string(),
-                                            },
-                                        );
-                                        write_stdin_line_best_effort(&mut child_stdin, &deny).await;
+                                if let Ok(val) = serde_json::from_slice::<Value>(&line_bytes) {
+                                    if let Some((resp_req_id, outcome)) =
+                                        crate::subagent_control::parse_claude_control_response(&val)
+                                        && let Some((reply_tx, _)) = pending_stop_requests.remove(resp_req_id)
+                                    {
+                                        let _ = reply_tx.send(outcome);
+                                    } else if child_stdin.is_some()
+                                        && let Some(req) =
+                                            crate::tool_approvals::parse_claude_can_use_tool_request(&val)
+                                    {
+                                        if let Some(ctx) = tool_approval.clone() {
+                                            let req_id = req.request_id;
+                                            let tool_name = req.tool_name;
+                                            let tool_input = req.tool_input;
+                                            pending_approvals.push(Box::pin(async move {
+                                                let verdict = ctx
+                                                    .request_approval(
+                                                        crate::tool_approvals::LiveToolApprovalInput {
+                                                            request_id: &req_id,
+                                                            tool_name: &tool_name,
+                                                            acp_kind: None,
+                                                            tool_input: &tool_input,
+                                                        },
+                                                        None,
+                                                    )
+                                                    .await;
+                                                (req_id, tool_input, verdict)
+                                            }));
+                                        } else {
+                                            let deny = crate::tool_approvals::build_claude_control_response(
+                                                &req.request_id,
+                                                &req.tool_input,
+                                                &crate::tool_approvals::ToolApprovalVerdict::Deny {
+                                                    message: "No tool approval broker configured"
+                                                        .to_string(),
+                                                },
+                                            );
+                                            if !write_stdin_line_checked(&mut child_stdin, &deny).await
+                                                && child_stdin.is_none()
+                                            {
+                                                stdin_alive_guard.mark_dead();
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            if tracker.claude_terminal.is_some() && pending_approvals.is_empty() {
+                            let now = tokio::time::Instant::now();
+                            pending_stop_requests.retain(|_, (tx, deadline)| !tx.is_closed() && *deadline > now);
+                            if tracker.claude_terminal.is_some()
+                                && pending_approvals.is_empty()
+                                && pending_stop_requests.is_empty()
+                            {
                                 child_stdin = None;
+                                stdin_alive_guard.mark_dead();
                             }
                         }
                         saw_output = true;
@@ -4215,6 +4386,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 interactive_control: None,
                 tool_approval: None,
                 live_progress: None,
+                subagent_control: None,
             },
             |_| {},
         )
@@ -4294,6 +4466,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 interactive_control: None,
                 tool_approval: None,
                 live_progress: None,
+                subagent_control: None,
             },
             |_| {},
         )
@@ -4351,6 +4524,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
                 interactive_control: None,
                 tool_approval: None,
                 live_progress: None,
+                subagent_control: None,
             },
             |_| {},
         )

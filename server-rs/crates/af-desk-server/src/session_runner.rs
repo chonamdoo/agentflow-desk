@@ -43,9 +43,9 @@ use crate::prompt_compaction::{
 };
 use crate::providers::agy::{extract_agy_usage_snapshot, parse_agy_captured_output};
 use crate::providers::drivers::{
-    self, LiveProgressStreamConfig, ProviderCli, TurnHandles, json_f64, json_i64,
-    json_object_has_error_signal, non_empty_trimmed, parse_json_objects_rev,
-    run_turn_with_live_progress,
+    self, LiveProgressStreamConfig, ProviderCli, TurnExecutionControl, TurnHandles, json_f64,
+    json_i64, json_object_has_error_signal, non_empty_trimmed, parse_json_objects_rev,
+    run_turn_with_live_progress_and_control,
 };
 use crate::providers::live_progress::{
     NormalizedProgressEvent, NormalizedSubagentStats, NormalizedTodoEntry,
@@ -7027,24 +7027,44 @@ async fn run_gated_session_turn_attempt(
     };
     let activity_for_progress = Arc::clone(ctx.activity_sink);
     let initial_todos = load_latest_session_todos(ctx.db, ctx.session_id).await;
+    let session_project_id = {
+        let sid = ctx.session_id.to_string();
+        run_db(ctx.db, move |d| Ok(d.get_session(&sid)?.project_id))
+            .await
+            .ok()
+            .flatten()
+    };
+    let (live_subagent_control, subagent_control_rx, _turn_control_cleanup) =
+        build_live_subagent_control(
+            &ctx.state.subagent_control,
+            cli,
+            transport,
+            ctx.session_id,
+            ctx.turn_id,
+            session_project_id,
+        );
     let (live_progress_tx, live_progress_handle) = spawn_live_progress_consumer(
         Arc::clone(ctx.db),
         Arc::clone(ctx.realtime),
         ctx.session_id.to_string(),
         ctx.thread_id.to_string(),
         ctx.turn_id.to_string(),
+        live_subagent_control,
     );
     let outcome = {
-        let mut cli_fut = std::pin::pin!(run_turn_with_live_progress(
+        let mut cli_fut = std::pin::pin!(run_turn_with_live_progress_and_control(
             cli,
             transport,
             handles,
-            Some(Arc::clone(evidence_sink)),
-            ctx.tool_approval_ctx.clone(),
-            Some(LiveProgressStreamConfig {
-                tx: live_progress_tx,
-                initial_todos,
-            }),
+            TurnExecutionControl {
+                evidence_sink: Some(Arc::clone(evidence_sink)),
+                tool_approval: ctx.tool_approval_ctx.clone(),
+                live_progress: Some(LiveProgressStreamConfig {
+                    tx: live_progress_tx,
+                    initial_todos,
+                }),
+                subagent_control: subagent_control_rx,
+            },
             |signal| {
                 let active_label = activity_for_progress.lock().ok().and_then(|g| g.clone());
                 emit_turn_progress(
@@ -7375,11 +7395,79 @@ async fn load_existing_live_subagent_state(
                 stats,
                 terminal: is_terminal_item_status_str(&existing_status),
                 thread_started: true,
+                control_handle_registered: false,
                 last_item_json: parsed_item,
             }))
         })
     })
     .await
+}
+
+struct LiveSubagentControlConfig {
+    coordinator: Arc<crate::subagent_control::SubagentControlCoordinator>,
+    channel: crate::subagent_control::ClaudeControlChannelSender,
+    cli_binary: PathBuf,
+    spawn_binary_fingerprint: String,
+    account_env: AccountRuntimeEnv,
+    project_id: Option<String>,
+}
+
+struct TurnSubagentCleanupGuard {
+    coordinator: Arc<crate::subagent_control::SubagentControlCoordinator>,
+    channel: crate::subagent_control::ClaudeControlChannelSender,
+    session_id: String,
+    turn_id: String,
+}
+
+impl Drop for TurnSubagentCleanupGuard {
+    fn drop(&mut self) {
+        self.channel.mark_disconnected();
+        self.coordinator
+            .finish_turn(&self.session_id, &self.turn_id);
+    }
+}
+
+fn build_live_subagent_control(
+    coordinator: &Arc<crate::subagent_control::SubagentControlCoordinator>,
+    cli: &ProviderCli,
+    transport: &TurnTransport,
+    session_id: &str,
+    turn_id: &str,
+    project_id: Option<String>,
+) -> (
+    Option<LiveSubagentControlConfig>,
+    Option<crate::subagent_control::ClaudeControlChannelReceiver>,
+    Option<TurnSubagentCleanupGuard>,
+) {
+    let TurnTransport::OneShotCli {
+        spawn,
+        dialect: StreamDialect::ClaudeStreamJson,
+        interactive_control: Some(_),
+        ..
+    } = transport
+    else {
+        return (None, None, None);
+    };
+    let (channel_tx, channel_rx) = crate::subagent_control::claude_control_channel();
+    let spawn_binary_fingerprint = crate::providers::claude::claude_binary_fingerprint(&cli.binary);
+    let cfg = LiveSubagentControlConfig {
+        coordinator: Arc::clone(coordinator),
+        channel: channel_tx.clone(),
+        cli_binary: cli.binary.clone(),
+        spawn_binary_fingerprint,
+        account_env: AccountRuntimeEnv {
+            env: spawn.env.clone(),
+            env_remove: spawn.env_remove.clone(),
+        },
+        project_id,
+    };
+    let cleanup = TurnSubagentCleanupGuard {
+        coordinator: Arc::clone(coordinator),
+        channel: channel_tx,
+        session_id: session_id.to_string(),
+        turn_id: turn_id.to_string(),
+    };
+    (Some(cfg), Some(channel_rx), Some(cleanup))
 }
 
 struct LiveTodoState {
@@ -7398,6 +7486,7 @@ struct LiveSubagentState {
     stats: Option<NormalizedSubagentStats>,
     terminal: bool,
     thread_started: bool,
+    control_handle_registered: bool,
     last_item_json: Option<Value>,
 }
 
@@ -7407,16 +7496,30 @@ struct LiveTurnProgressProjector {
     turn_id: String,
     todo_items: HashMap<String, LiveTodoState>,
     subagents: HashMap<String, LiveSubagentState>,
+    live_control: Option<LiveSubagentControlConfig>,
+    claude_version_supported: Option<bool>,
 }
 
 impl LiveTurnProgressProjector {
+    #[cfg(test)]
     fn new(session_id: String, root_thread_id: String, turn_id: String) -> Self {
+        Self::with_control(session_id, root_thread_id, turn_id, None)
+    }
+
+    fn with_control(
+        session_id: String,
+        root_thread_id: String,
+        turn_id: String,
+        live_control: Option<LiveSubagentControlConfig>,
+    ) -> Self {
         Self {
             session_id,
             root_thread_id,
             turn_id,
             todo_items: HashMap::new(),
             subagents: HashMap::new(),
+            live_control,
+            claude_version_supported: None,
         }
     }
 
@@ -7512,6 +7615,7 @@ impl LiveTurnProgressProjector {
                 description,
                 summary,
                 stats,
+                claude_stop_task_id,
             } => {
                 let child_thread_id =
                     live_subagent_child_thread_id(&self.root_thread_id, &self.turn_id, &child_id);
@@ -7552,16 +7656,70 @@ impl LiveTurnProgressProjector {
                         stats: None,
                         terminal: false,
                         thread_started: false,
+                        control_handle_registered: false,
                         last_item_json: None,
                     });
                     self.subagents
                         .insert(child_thread_id.clone(), initial_state);
+                }
+                let mut newly_registered_control = false;
+                if let Some(stop_task_id) = claude_stop_task_id
+                    && !status.is_terminal()
+                    && let Some(ctrl) = self.live_control.as_ref()
+                {
+                    let supported = match self.claude_version_supported {
+                        Some(v) => v,
+                        None => {
+                            let probed = crate::providers::claude::probe_claude_subagent_stop_support_for_fingerprint(
+                                &ctrl.cli_binary,
+                                &ctrl.spawn_binary_fingerprint,
+                                &ctrl.account_env,
+                            )
+                            .await;
+                            ctrl.coordinator.record_turn_version_support(
+                                &self.session_id,
+                                &self.turn_id,
+                                probed,
+                            );
+                            self.claude_version_supported = Some(probed);
+                            probed
+                        }
+                    };
+                    if supported
+                        && let Some(entry_ref) = self.subagents.get_mut(&child_thread_id)
+                        && !entry_ref.terminal
+                    {
+                        let registered = ctrl.coordinator.register_local_agent_handle(
+                            crate::subagent_control::SubagentTargetBinding {
+                                project_id: ctrl.project_id.clone(),
+                                session_id: self.session_id.clone(),
+                                parent_thread_id: entry_ref.parent_thread_id.clone(),
+                                turn_id: self.turn_id.clone(),
+                                item_id: entry_ref.item_id.clone(),
+                                child_thread_id: entry_ref.child_thread_id.clone(),
+                                provider: SupportedProvider::Claude.id().to_string(),
+                                task_id: stop_task_id,
+                                execution_gen: 0,
+                            },
+                            ctrl.channel.clone(),
+                        );
+                        if registered {
+                            entry_ref.control_handle_registered = true;
+                            newly_registered_control = true;
+                        }
+                    }
                 }
                 let Some(entry) = self.subagents.get_mut(&child_thread_id) else {
                     return;
                 };
                 if entry.terminal {
                     return;
+                }
+                if status.is_terminal()
+                    && let Some(ctrl) = self.live_control.as_ref()
+                {
+                    ctrl.coordinator
+                        .mark_child_terminal(&self.session_id, &entry.item_id);
                 }
                 if let Some(at) = agent_type {
                     entry.agent_type = Some(at);
@@ -7607,7 +7765,10 @@ impl LiveTurnProgressProjector {
                 let item_json = Value::Object(item_obj);
                 let effective_started = child_started || entry.thread_started;
                 let emit_thread_started = child_started && !entry.thread_started;
-                if entry.last_item_json.as_ref() == Some(&item_json) && !emit_thread_started {
+                if entry.last_item_json.as_ref() == Some(&item_json)
+                    && !emit_thread_started
+                    && !newly_registered_control
+                {
                     return;
                 }
 
@@ -7636,6 +7797,7 @@ impl LiveTurnProgressProjector {
                             status: &item_status,
                             is_terminal,
                             emit_thread_started,
+                            force_emit_update: newly_registered_control,
                             update_existing_thread,
                             thread_title: thread_title.as_deref(),
                             thread_agent_type: thread_agent_type.as_deref(),
@@ -7779,6 +7941,7 @@ struct PersistLiveSubagentParams<'a> {
     status: &'a str,
     is_terminal: bool,
     emit_thread_started: bool,
+    force_emit_update: bool,
     update_existing_thread: bool,
     thread_title: Option<&'a str>,
     thread_agent_type: Option<&'a str>,
@@ -7820,7 +7983,7 @@ fn persist_live_subagent_on_db(
             if is_terminal_item_status_str(&existing_status) {
                 return Ok(LivePersistOutcome::SkippedImmutable);
             }
-            if existing_data == data_json && !p.emit_thread_started {
+            if existing_data == data_json && !p.emit_thread_started && !p.force_emit_update {
                 return Ok(LivePersistOutcome::SkippedDuplicate);
             }
             tx.execute(
@@ -8013,13 +8176,19 @@ fn spawn_live_progress_consumer(
     session_id: String,
     root_thread_id: String,
     turn_id: String,
+    live_control: Option<LiveSubagentControlConfig>,
 ) -> (
     tokio::sync::mpsc::UnboundedSender<NormalizedProgressEvent>,
     tokio::task::JoinHandle<LiveProgressDrainReport>,
 ) {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = tokio::spawn(async move {
-        let mut projector = LiveTurnProgressProjector::new(session_id, root_thread_id, turn_id);
+        let mut projector = LiveTurnProgressProjector::with_control(
+            session_id,
+            root_thread_id,
+            turn_id,
+            live_control,
+        );
         let mut report = LiveProgressDrainReport::default();
         while let Some(event) = rx.recv().await {
             projector.apply(&db, &realtime, event, &mut report).await;
@@ -11388,24 +11557,37 @@ async fn execute_session_failover_attempt(
             });
         let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
         let initial_todos = load_latest_session_todos(ctx.db, &attempt_session.id).await;
+        let (fo_subagent_control, fo_subagent_control_rx, _fo_turn_control_cleanup) =
+            build_live_subagent_control(
+                &ctx.state.subagent_control,
+                &fut_cli,
+                &fut_transport,
+                &attempt_session.id,
+                ctx.turn_id,
+                attempt_session.project_id.clone(),
+            );
         let (live_progress_tx, live_progress_handle) = spawn_live_progress_consumer(
             Arc::clone(ctx.db),
             Arc::clone(ctx.realtime),
             attempt_session.id.clone(),
             ctx.thread_id.to_string(),
             ctx.turn_id.to_string(),
+            fo_subagent_control,
         );
         let outcome = {
-            let mut fut = std::pin::pin!(run_turn_with_live_progress(
+            let mut fut = std::pin::pin!(run_turn_with_live_progress_and_control(
                 &fut_cli,
                 &fut_transport,
                 handles,
-                Some(Arc::clone(&backup_evidence_sink)),
-                fo_tool_approval,
-                Some(LiveProgressStreamConfig {
-                    tx: live_progress_tx,
-                    initial_todos,
-                }),
+                TurnExecutionControl {
+                    evidence_sink: Some(Arc::clone(&backup_evidence_sink)),
+                    tool_approval: fo_tool_approval,
+                    live_progress: Some(LiveProgressStreamConfig {
+                        tx: live_progress_tx,
+                        initial_todos,
+                    }),
+                    subagent_control: fo_subagent_control_rx,
+                },
                 |_| {}
             ));
             tokio::select! {
@@ -18986,6 +19168,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     description: Some("Worker".to_string()),
                     summary: None,
                     stats: None,
+                    claude_stop_task_id: None,
                 },
                 &mut report,
             )
@@ -19003,6 +19186,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     description: Some("Worker".to_string()),
                     summary: Some("First terminal summary".to_string()),
                     stats: None,
+                    claude_stop_task_id: None,
                 },
                 &mut report,
             )
@@ -19020,6 +19204,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     description: Some("Worker".to_string()),
                     summary: Some("Different reworded terminal summary".to_string()),
                     stats: None,
+                    claude_stop_task_id: None,
                 },
                 &mut report,
             )
@@ -19037,6 +19222,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                     description: Some("Worker".to_string()),
                     summary: Some("Conflicting second terminal".to_string()),
                     stats: None,
+                    claude_stop_task_id: None,
                 },
                 &mut report,
             )
