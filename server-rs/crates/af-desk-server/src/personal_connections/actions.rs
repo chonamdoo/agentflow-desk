@@ -813,13 +813,18 @@ async fn resolve_provider_auth(
                 )
             })?
             .to_string();
-        let base_url = if ctx
+        #[cfg(any(test, feature = "test-support"))]
+        if ctx
             .state
             .connector_egress_override("connector.test.example:80")
             .is_some()
         {
-            "http://connector.test.example".to_string()
-        } else if service_kind == "gmail" {
+            return Ok(ProviderAuth {
+                base_url: "http://connector.test.example".to_string(),
+                bearer,
+            });
+        }
+        let base_url = if service_kind == "gmail" {
             rt::default_api_base("gmail").to_string()
         } else {
             return Err((
