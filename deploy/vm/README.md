@@ -103,7 +103,7 @@ Single-owner dedicated Linux VM deployment for always-on personal assistant sche
 ### Deployment Prerequisites
 
 - **Single active automation host**: Only one host (either the owner's Mac OR this dedicated Linux VM) may hold the active personal automation lease at a time. Never run the same scheduled read concurrently on both hosts.
-- **OS keystore & zero plaintext fallback**: Provision an OS-protected keystore (Linux Secret Service / systemd-creds). Never copy Mac Keychain items or Mac credential files onto the VM, and never set `AFDESK_VAULT_KEY` as a plaintext environment fallback (`plaintext_env_fallback_forbidden`).
+- **OS keystore & zero plaintext fallback**: Provision an unlocked OS-protected keystore (Linux Secret Service over D-Bus). Never copy Mac Keychain items or Mac credential files onto the VM, and never set `AFDESK_VAULT_KEY` as a plaintext environment fallback (`plaintext_env_fallback_forbidden`). On headless Linux hosts without an unlocked Secret Service keyring, persisted credentials and scheduled reads fail closed (`keystore_unavailable` / `keystore_locked`) while status inspection and local revocation remain available.
 - **Headless Chrome (optional, feature-scoped)**: Required only if `web.read` or `web.handoff` is enabled. When Chrome is missing (`chrome_missing`), only `personal_assist.web_read` and `personal_assist.web_handoff` fail closed while connector reads remain available.
 - **Bind scope & storage permissions**: Server binds strictly to loopback (`127.0.0.1` / `::1`, reachable only via `tailscale0` TCP 443/22). `/data` must be non-world-writable (`0700`/`0750`) with at least 256 MiB free for scheduled reads (and >= 2 GiB free for QA artifact uploads).
 
@@ -137,7 +137,7 @@ Single-owner dedicated Linux VM deployment for always-on personal assistant sche
 
 ### Emergency Stop (`estop`), Rollback & Data Deletion
 
-- **Emergency stop**: Trigger Desk `estop` (`POST /api/bots/estop`) or `af hold --global --pause` to halt all scheduled reads immediately (`409 estop_active`) without aborting in-flight coding `af` runs.
+- **Emergency stop**: Trigger Desk `estop` (`POST /api/bots/estop`) to halt all personal scheduled reads immediately (`409 estop_active`) without aborting in-flight coding `af` runs; use `af hold --global --pause` separately to pause coding `af` runs.
 - **Rollback**: Use `deploy/vm/restore-volume.sh --mode same-instance-rollback` (boots into `quarantine` -> `adopting` -> `boot-hold` with `restore_paused = true`). Follow `RESTORE-DRILL.md` to reconcile uncertain effects and explicitly confirm selected jobs via `POST /api/personal-connections/host/resume-after-restore`.
 - **Data deletion**:
   - Per-connection local revocation: `DELETE /api/personal-connections/revoke/{connectionId}` immediately clears permissions, active web sessions, caches, and connection-scoped vault secrets while preserving action dedup audit records.

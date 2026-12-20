@@ -202,11 +202,31 @@ fn count_uncertain_effects(conn: &Connection, owner: &str, binding: &str) -> Res
     Ok(count.max(0) as u64)
 }
 
+fn is_post_restore_personal_paused(conn: &Connection) -> Result<bool, DbError> {
+    let has_table: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'desk_flags')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_table == 0 {
+        return Ok(false);
+    }
+    let val: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = 'post_restore_personal_paused'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(val.as_deref() == Some("1"))
+}
+
 fn read_lease(
     conn: &Connection,
     owner: &str,
     binding: &str,
 ) -> Result<Option<PersonalHostLeaseRow>, DbError> {
+    let flag_paused = is_post_restore_personal_paused(conn)?;
     conn.query_row(
         "SELECT active_host_id, host_kind, host_epoch, restore_paused, updated_at_ms
          FROM personal_host_lease
@@ -217,7 +237,7 @@ fn read_lease(
                 active_host_id: r.get(0)?,
                 host_kind: r.get(1)?,
                 host_epoch: r.get(2)?,
-                restore_paused: r.get::<_, i64>(3)? != 0,
+                restore_paused: r.get::<_, i64>(3)? != 0 || flag_paused,
                 updated_at_ms: r.get(4)?,
             })
         },
@@ -272,11 +292,12 @@ impl DeskDb {
     ) -> Result<PersonalHostStateSnapshot, DbError> {
         self.with_conn(|conn| {
             let binding = owner_binding(conn, owner)?;
+            let flag_paused = is_post_restore_personal_paused(conn)?;
             let lease = read_lease(conn, owner, &binding)?.unwrap_or(PersonalHostLeaseRow {
                 active_host_id: None,
                 host_kind: None,
                 host_epoch: 0,
-                restore_paused: false,
+                restore_paused: flag_paused,
                 updated_at_ms: 0,
             });
             let in_flight_runs = count_in_flight_runs(conn, owner, &binding)?;
@@ -288,6 +309,27 @@ impl DeskDb {
                 uncertain_effects,
                 jobs,
             })
+        })
+    }
+
+    pub fn get_personal_scheduled_read(
+        &self,
+        owner: &str,
+        job_id: &str,
+    ) -> Result<Option<PersonalScheduledReadRow>, DbError> {
+        self.with_conn(|conn| {
+            let binding = owner_binding(conn, owner)?;
+            conn.query_row(
+                "SELECT job_id, bot_id, workflow_id, connection_id, operation, interval_secs,
+                        missed_run_policy, enabled, paused_reason, last_slot_key, last_host_id,
+                        last_host_epoch, last_run_at_ms
+                 FROM personal_scheduled_reads
+                 WHERE job_id = ?1 AND owner = ?2 AND owner_binding = ?3",
+                params![job_id, owner, binding],
+                map_job,
+            )
+            .optional()
+            .map_err(DbError::from)
         })
     }
 
@@ -312,28 +354,29 @@ impl DeskDb {
         let now = now_millis();
         self.with_write_tx(|tx| {
             let binding = owner_binding(tx, owner)?;
+            let flag_paused = is_post_restore_personal_paused(tx)?;
             let existing = read_lease(tx, owner, &binding)?;
-            if let Some(ref cur) = existing {
-                if cur.restore_paused {
-                    return Err(DbError::Conflict {
-                        code: "restore_paused",
-                        message: "Automation is paused after backup restore; reconcile and confirm resume first".into(),
-                    });
-                }
-                let switching = cur.active_host_id.as_deref().is_some()
-                    && cur.active_host_id.as_deref() != Some(host_id);
-                if switching {
-                    let in_flight = count_in_flight_runs(tx, owner, &binding)?;
-                    let uncertain = count_uncertain_effects(tx, owner, &binding)?;
-                    if in_flight > 0 || uncertain > 0 {
-                        return Err(DbError::Conflict {
-                            code: "host_handoff_reconcile_required",
-                            message: format!(
-                                "Reconcile {in_flight} in-flight runs and {uncertain} uncertain effects before switching host"
-                            ),
-                        });
-                    }
-                }
+            if flag_paused || existing.as_ref().is_some_and(|cur| cur.restore_paused) {
+                return Err(DbError::Conflict {
+                    code: "restore_paused",
+                    message: "Automation is paused after backup restore; reconcile and confirm resume first".into(),
+                });
+            }
+            if let Some(ref cur) = existing
+                && cur.active_host_id.as_deref() == Some(host_id)
+                && cur.host_kind.as_deref() == Some(host_kind)
+            {
+                return Ok(cur.clone());
+            }
+            let in_flight = count_in_flight_runs(tx, owner, &binding)?;
+            let uncertain = count_uncertain_effects(tx, owner, &binding)?;
+            if in_flight > 0 || uncertain > 0 {
+                return Err(DbError::Conflict {
+                    code: "host_handoff_reconcile_required",
+                    message: format!(
+                        "Reconcile {in_flight} in-flight runs and {uncertain} uncertain effects before switching host"
+                    ),
+                });
             }
             let next_epoch = existing.as_ref().map_or(1, |cur| cur.host_epoch + 1);
             tx.execute(
@@ -623,6 +666,29 @@ impl DeskDb {
                     });
                 }
             }
+            let already_exists: i64 = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM personal_scheduled_read_runs
+                    WHERE job_id = ?1 AND slot_key = ?2
+                )",
+                params![job.job_id, input.slot_key],
+                |r| r.get(0),
+            )?;
+            if already_exists != 0 {
+                return Err(DbError::Conflict {
+                    code: "duplicate_scheduled_read",
+                    message: "Scheduled read slot already executed or running".into(),
+                });
+            }
+            if job.missed_run_policy == "skip"
+                && let Some(ref last_slot) = job.last_slot_key
+                && input.slot_key.as_str() < last_slot.as_str()
+            {
+                return Err(DbError::Conflict {
+                    code: "missed_slot_skipped",
+                    message: "Backlogged slot skipped under 'skip' missed-run policy".into(),
+                });
+            }
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO personal_scheduled_read_runs(
                     job_id, slot_key, host_id, host_epoch, status, started_at_ms
@@ -739,11 +805,22 @@ impl DeskDb {
                     ),
                 });
             }
+            let flag_paused = is_post_restore_personal_paused(tx)?;
             let existing = read_lease(tx, &input.owner, &binding)?;
+            if !flag_paused && !existing.as_ref().is_some_and(|cur| cur.restore_paused) {
+                return Err(DbError::Conflict {
+                    code: "not_restore_paused",
+                    message: "Host is not in restore_paused state".into(),
+                });
+            }
             let next_epoch = existing.as_ref().map_or(1, |cur| cur.host_epoch + 1);
 
+            let mut seen = std::collections::BTreeSet::new();
             let mut resumed_job_ids = Vec::new();
             for job_id in &input.resume_job_ids {
+                if !seen.insert(job_id.clone()) {
+                    continue;
+                }
                 let conn_status: Option<String> = tx
                     .query_row(
                         "SELECT c.status
@@ -802,6 +879,18 @@ impl DeskDb {
                     now
                 ],
             )?;
+
+            let has_desk_flags: i64 = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'desk_flags')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_desk_flags != 0 {
+                tx.execute(
+                    "UPDATE desk_flags SET value = '0' WHERE key = 'post_restore_personal_paused'",
+                    [],
+                )?;
+            }
 
             let mut still_stmt = tx.prepare(
                 "SELECT job_id FROM personal_scheduled_reads

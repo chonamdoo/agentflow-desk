@@ -232,6 +232,7 @@ async fn startup_boundaries_fail_closed_only_affected_features() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert!(status_json["startupBoundaries"]["network"]["available"].is_boolean());
     assert_eq!(status_json["boundaries"]["chrome"]["available"], false);
     assert_eq!(
         status_json["boundaries"]["chrome"]["reasonCode"],
@@ -452,6 +453,31 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
     let mac_epoch = mac_claim["lease"]["hostEpoch"].as_i64().expect("mac epoch");
     assert_eq!(mac_epoch, 1);
 
+    let (st, mac_reclaim) = send_json(
+        &server,
+        Method::POST,
+        "/api/personal-connections/host/claim",
+        Some(json!({ "hostId": "mac-primary", "hostKind": "mac" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mac_reclaim["lease"]["hostEpoch"], mac_epoch);
+
+    let (st, not_paused) = send_json(
+        &server,
+        Method::POST,
+        "/api/personal-connections/host/resume-after-restore",
+        Some(json!({
+            "hostId": "mac-primary",
+            "hostKind": "mac",
+            "confirmOwner": true,
+            "resumeJobIds": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(not_paused["error"]["code"], "not_restore_paused");
+
     let (st, run1) = send_json(
         &server,
         Method::POST,
@@ -466,6 +492,21 @@ async fn host_switch_mac_to_vm_at_most_once_and_reconcile_gate() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(run1["status"], "completed");
+
+    let (st, skipped) = send_json(
+        &server,
+        Method::POST,
+        "/api/personal-connections/host/schedules/run",
+        Some(json!({
+            "jobId": "job-inbox-poll",
+            "slotKey": "2026-12-20T09:00Z",
+            "hostId": "mac-primary",
+            "hostEpoch": mac_epoch
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(skipped["error"]["code"], "missed_slot_skipped");
 
     let (st, dup) = send_json(
         &server,
@@ -711,6 +752,10 @@ async fn backup_restore_pauses_automation_and_blocks_revoked_reuse() {
         'c',
     );
 
+    let web_blob_dir = data_dir.join("personal-web-sessions");
+    fs::create_dir_all(&web_blob_dir).expect("mkdir web blob dir");
+    fs::write(web_blob_dir.join("ws-before-backup.blob"), b"prior-session").expect("write blob");
+
     let backup_path = root.join("pre-revoke-backup.sqlite");
     {
         let conn = Connection::open(data_dir.join("agentflow.db")).expect("open sqlite for backup");
@@ -744,6 +789,7 @@ async fn backup_restore_pauses_automation_and_blocks_revoked_reuse() {
     );
     assert!(restored.sqlite_sanitization.uncertain_personal_actions >= 1);
     assert!(restored.sqlite_sanitization.revoked_personal_connections >= 1);
+    assert!(!data_dir.join("personal-web-sessions").exists());
 
     let (server2, _v2, data_dir2) =
         spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;

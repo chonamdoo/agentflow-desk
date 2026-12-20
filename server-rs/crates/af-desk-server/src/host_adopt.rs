@@ -787,6 +787,11 @@ pub fn restore_backup_offline(
         })?;
     }
 
+    let personal_web_sessions_dir = abs_home.join("personal-web-sessions");
+    if personal_web_sessions_dir.exists() {
+        let _ = fs::remove_dir_all(&personal_web_sessions_dir);
+    }
+
     let post_state = read_db_safety_snapshot(&db_path)?;
     Ok(OfflineBackupRestoreResult {
         ok: true,
@@ -2454,6 +2459,10 @@ fn sanitize_p45_tables(
                 .execute(params!["post_restore_sanitized", "1", ctx.now_ms])
                 .map_err(sqlite_stage_err)?;
             upsert
+                .execute(params!["post_restore_personal_paused", "1", ctx.now_ms])
+                .map_err(sqlite_stage_err)?;
+            ctx.report.personal_restore_paused = true;
+            upsert
                 .execute(params![
                     "post_restore_generation",
                     generation_id,
@@ -2479,6 +2488,10 @@ fn sanitize_p45_tables(
             upsert
                 .execute(params!["post_restore_sanitized", "1"])
                 .map_err(sqlite_stage_err)?;
+            upsert
+                .execute(params!["post_restore_personal_paused", "1"])
+                .map_err(sqlite_stage_err)?;
+            ctx.report.personal_restore_paused = true;
             upsert
                 .execute(params!["post_restore_generation", generation_id])
                 .map_err(sqlite_stage_err)?;
@@ -2592,9 +2605,11 @@ fn sanitize_p45_tables(
                     params![owner, binding, ctx.now_ms],
                 )
                 .map_err(sqlite_stage_err)?;
+                ctx.report.personal_restore_paused = true;
             }
+        } else {
+            ctx.report.personal_restore_paused = true;
         }
-        ctx.report.personal_restore_paused = true;
     }
 
     Ok(())
@@ -3017,6 +3032,20 @@ fn verify_p45_tables_read_only(
             return Err(HostAdoptError::new(
                 HostAdoptErrorCode::AdoptVerificationFailed,
                 "Post-restore verification failed: post_restore_sanitized flag not set",
+            ));
+        }
+        let personal_paused: Option<String> = conn
+            .query_row(
+                "SELECT value FROM desk_flags WHERE key = 'post_restore_personal_paused'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_verify_err)?;
+        if personal_paused.as_deref() != Some("1") {
+            return Err(HostAdoptError::new(
+                HostAdoptErrorCode::AdoptVerificationFailed,
+                "Post-restore verification failed: post_restore_personal_paused flag not set",
             ));
         }
         let epoch: Option<String> = conn

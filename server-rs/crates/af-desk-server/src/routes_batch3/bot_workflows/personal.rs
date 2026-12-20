@@ -178,6 +178,20 @@ pub(super) async fn execute(ctx: &Batch3Context<'_>, def: Value, body: Value) ->
     if !owner(ctx) {
         return failure(ctx, ReadError::Denied);
     }
+    let boundaries = crate::personal_host::compute_boundaries(ctx);
+    if !boundaries.features.connector_read.available {
+        let code = boundaries
+            .features
+            .connector_read
+            .reason_code
+            .as_deref()
+            .unwrap_or("source_unavailable");
+        return ctx.err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            "Personal connector read blocked by host network boundary",
+        );
+    }
     let Some(plan) = Plan::parse(&def) else {
         return unsupported(ctx);
     };

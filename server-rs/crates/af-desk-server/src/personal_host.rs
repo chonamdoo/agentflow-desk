@@ -14,6 +14,7 @@ use serde_json::json;
 
 use crate::auth::IngressMode;
 use crate::config::HostMode;
+use crate::disk_guard::DiskGuard;
 use crate::features::browser_live::LiveBrowserManager;
 use crate::routes_batch1::run_db;
 use crate::routes_batch3::Batch3Context;
@@ -49,6 +50,7 @@ pub struct HostBoundaryOverrides {
 #[derive(Default)]
 pub struct PersonalHostRuntime {
     overrides: Mutex<HostBoundaryOverrides>,
+    startup_report: Mutex<Option<HostBoundaryReport>>,
 }
 
 impl PersonalHostRuntime {
@@ -63,6 +65,21 @@ impl PersonalHostRuntime {
 
     pub fn overrides(&self) -> HostBoundaryOverrides {
         self.overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn record_startup_report(&self, report: HostBoundaryReport) {
+        let mut guard = self
+            .startup_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(report);
+    }
+
+    pub fn startup_report(&self) -> Option<HostBoundaryReport> {
+        self.startup_report
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -117,6 +134,7 @@ fn is_loopback_bind_host(host: &str) -> bool {
 
 fn check_storage_boundary(
     data_dir: Option<&Path>,
+    disk_guard: Option<&DiskGuard>,
     free_space_override: Option<u64>,
 ) -> BoundaryCheck {
     let affected = vec!["personal_assist.scheduled_reads".to_string()];
@@ -152,8 +170,12 @@ fn check_storage_boundary(
             };
         }
     }
-    if let Some(free_bytes) = free_space_override
-        && free_bytes < MIN_STORAGE_FREE_BYTES
+    let free_bytes = match free_space_override {
+        Some(bytes) => Some(bytes),
+        None => disk_guard.and_then(|g| g.available_bytes(dir).ok()),
+    };
+    if let Some(bytes) = free_bytes
+        && bytes < MIN_STORAGE_FREE_BYTES
     {
         return BoundaryCheck {
             available: false,
@@ -171,6 +193,7 @@ fn check_storage_boundary(
 pub fn inspect_host_boundaries(
     configured_host: &str,
     data_dir: Option<&Path>,
+    disk_guard: Option<&DiskGuard>,
     live_browser: Option<&Arc<LiveBrowserManager>>,
     vault: Option<&Arc<ServerVault>>,
     overrides: &HostBoundaryOverrides,
@@ -254,7 +277,7 @@ pub fn inspect_host_boundaries(
         }
     };
 
-    let storage = check_storage_boundary(data_dir, overrides.free_space_bytes_override);
+    let storage = check_storage_boundary(data_dir, disk_guard, overrides.free_space_bytes_override);
 
     let scheduled_reason = if !network.available {
         network.reason_code.clone()
@@ -368,11 +391,12 @@ struct RunScheduleBody {
     slot_key: String,
     host_id: String,
     host_epoch: i64,
+    #[cfg(any(test, feature = "test-support"))]
     #[serde(default)]
     hold_in_flight: bool,
 }
 
-fn compute_boundaries(ctx: &Batch3Context<'_>) -> HostBoundaryReport {
+pub(crate) fn compute_boundaries(ctx: &Batch3Context<'_>) -> HostBoundaryReport {
     let overrides = ctx.state.personal_host.overrides();
     let live_browser = ctx.state.live_browser();
     let vault = ctx.state.vault();
@@ -380,6 +404,7 @@ fn compute_boundaries(ctx: &Batch3Context<'_>) -> HostBoundaryReport {
     inspect_host_boundaries(
         &configured_host,
         Some(ctx.data_dir),
+        Some(ctx.state.disk_guard.as_ref()),
         live_browser.as_ref(),
         vault.as_ref(),
         &overrides,
@@ -428,6 +453,7 @@ async fn handle_status(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         );
     }
     let report = compute_boundaries(ctx);
+    let startup_report = ctx.state.personal_host.startup_report();
     let host_mode = ctx.state.host_mode();
     let res = run_db(ctx.db, |db| {
         let Some((owner, _)) = db.personal_install_owner(true)? else {
@@ -451,6 +477,7 @@ async fn handle_status(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
                     "requiresReconcile": snapshot.in_flight_runs > 0 || snapshot.uncertain_effects > 0,
                 },
                 "boundaries": report.boundaries,
+                "startupBoundaries": startup_report.map(|r| r.boundaries),
                 "features": report.features,
                 "scheduledJobs": snapshot.jobs,
             }),
@@ -646,7 +673,10 @@ async fn handle_run_schedule(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     let slot_key = body.slot_key.clone();
     let host_id = body.host_id.clone();
     let host_epoch = body.host_epoch;
+    #[cfg(any(test, feature = "test-support"))]
     let hold_in_flight = body.hold_in_flight;
+    #[cfg(not(any(test, feature = "test-support")))]
+    let hold_in_flight = false;
     let chrome_available = report.boundaries.chrome.available;
 
     let res = run_db(ctx.db, move |db| {
@@ -656,6 +686,15 @@ async fn handle_run_schedule(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
                 message: "Local install owner required".into(),
             });
         };
+        if let Some(existing_job) = db.get_personal_scheduled_read(&owner, &job_id)?
+            && existing_job.operation == "web.read"
+            && !chrome_available
+        {
+            return Err(DbError::Conflict {
+                code: "chrome_missing",
+                message: "Headless Chrome is unavailable for web.read schedule".into(),
+            });
+        }
         let (job, mut run) = db.begin_personal_scheduled_read_run(BeginScheduledReadRunInput {
             owner,
             job_id: job_id.clone(),
@@ -663,22 +702,8 @@ async fn handle_run_schedule(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
             host_id: host_id.clone(),
             host_epoch,
         })?;
-        if job.operation == "web.read" && !chrome_available {
-            let _ = db.finish_personal_scheduled_read_run(
-                &job_id,
-                &slot_key,
-                &host_id,
-                host_epoch,
-                "failed",
-                Some("chrome_missing"),
-            );
-            return Err(DbError::Conflict {
-                code: "chrome_missing",
-                message: "Headless Chrome is unavailable for web.read schedule".into(),
-            });
-        }
         if !hold_in_flight {
-            let _ = db.finish_personal_scheduled_read_run(
+            db.finish_personal_scheduled_read_run(
                 &job_id,
                 &slot_key,
                 &host_id,

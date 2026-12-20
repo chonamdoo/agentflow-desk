@@ -98,8 +98,8 @@ Take a point-in-time encrypted snapshot of the `/data` volume, record the snapsh
    - Confirm old `install-token`, old phone bearer session, and old GitHub token are all rejected.
    - Confirm personal assistant post-restore safety (`PA19`, `#2017`):
      - `GET /api/personal-connections/host/status` reports `lease.restorePaused == true` and `lease.activeHostId == null`.
-     - **0 active `personal_web_sessions`** (`PA12`) restored (all prior web sessions transitioned to `revoked`).
-     - **0 resurrected revoked connections/tokens** (`PA03`/`PA08`; live revocations carried forward as `removed` with permissions deleted).
+     - **0 active `personal_web_sessions`** (`PA12`) restored (all prior web sessions transitioned to `revoked` and `<home>/personal-web-sessions/` removed).
+     - **0 resurrected revoked connections/tokens** (`PA03`/`PA08`; live revocations carried forward as `removed` with permissions deleted; on a fresh instance with no prior live DB, operator must explicitly re-verify revoked connections and tokens before calling `resume-after-restore`).
      - **0 unused `personal_action_approvals`** (`PA13`; `proposed`/`pending_approval` voided as `restore_voided`, `claimed` marked `outcome_uncertain`).
      - **0 unapproved external mutations** and **0 scheduled read dispatches** while `restore_paused` is active.
    - Record how the post-snapshot PR (present on GitHub, absent in the restored ledger) appears in `af status --all --board`.

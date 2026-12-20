@@ -979,6 +979,19 @@ impl ServerState {
         let vault = Arc::new(crate::vault::ServerVault::new_for_runtime(data_dir.clone()));
         let _ = vault.load_persisted();
         batch3_state.set_vault(Some(Arc::clone(&vault)));
+        if config.legacy_upstream.is_none() {
+            let startup_boundaries = crate::personal_host::inspect_host_boundaries(
+                &config.host,
+                data_dir.as_deref(),
+                Some(batch3_state.disk_guard.as_ref()),
+                live_browser.as_ref(),
+                Some(&vault),
+                &crate::personal_host::HostBoundaryOverrides::default(),
+            );
+            batch3_state
+                .personal_host
+                .record_startup_report(startup_boundaries);
+        }
         let af_projector = if config.legacy_upstream.is_none()
             && config.host_mode == HostMode::Normal
             && let (Some(dir), Some(db)) = (&data_dir, &db)
