@@ -116,8 +116,9 @@ function completionProbes({root,scratch,changes}) {
       check(stdout.includes('g7-hook-smoke PASS'),'hook_not_executed')
       result.checks.smoke = 1
       if (screen) {
-        const web = await run('node_modules/.bin/vitest',['run',sidebarTest.slice(4),'--reporter=json'],{...options,cwd:join(root,'app')})
-        const counts = JSON.parse(web.stdout)
+        const report = join(scratch,'vitest.json')
+        await run('node_modules/.bin/vitest',['run',sidebarTest.slice(4),'--reporter=json','--outputFile',report],{...options,cwd:join(root,'app')})
+        const counts = JSON.parse(readFileSync(report,'utf8'))
         check(counts.numTotalTests>0 && counts.numPassedTests===counts.numTotalTests && counts.success===true,'sidebar_not_verified')
         result.checks.sidebar = counts.numPassedTests
       }
