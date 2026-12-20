@@ -109,7 +109,7 @@ function Results({ run }: { run: Run }) {
             </div>
             {mcp && (
               <p className="ink3">
-                MCP · {mcp.skillId} · {mcp.skillHash.slice(0, 12)} · {mcpStatus[mcp.status]}
+                MCP · {mcp.skillId} · {mcp.skillHash} · {mcpStatus[mcp.status]}
                 <br />
                 선택 스킬을 함께 제공해 코딩 원칙의 축소 판단에서 제외했습니다.
               </p>

@@ -280,10 +280,18 @@ it("distinguishes successful reads from catalog exposure and failed reads", asyn
     after: { passed: 1, tokens: 80, elapsedMs: 800 },
     mcp: { skillId: "diagnosing-bugs", skillHash: "a".repeat(64), status },
   }));
+  const read = results.find((result) => result.mcp.status === "read");
+  if (!read) throw new Error("missing read fixture");
+  const otherHash = `${"a".repeat(63)}b`;
+  results.push({ ...read, mcp: { ...read.mcp, skillHash: otherHash } });
   await setup({ ...live, history: [{ at: "2026-12-17T08:00:00Z", reason: "records", results }] });
   await screen.findByText(/목차만 제공/);
-  expect(screen.getByText(/본문 조회 성공/).textContent).toContain("diagnosing-bugs");
+  const reads = screen.getAllByText(/본문 조회 성공/).map((node) => node.textContent);
+  expect(reads).toHaveLength(2);
+  expect(reads[0]).toContain("diagnosing-bugs");
+  expect(reads[0]).toContain(read.mcp.skillHash);
+  expect(reads[1]).toContain(otherHash);
   expect(screen.getByText(/본문 조회 실패/).textContent).toContain("aaaaaaaaaaaa");
-  expect(screen.getAllByText("근거 부족")).toHaveLength(3);
+  expect(screen.getAllByText("근거 부족")).toHaveLength(4);
   expect(screen.queryByText("스킬 축소 검토")).toBeNull();
 });
