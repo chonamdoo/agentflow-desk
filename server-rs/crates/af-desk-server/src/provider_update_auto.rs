@@ -27,11 +27,10 @@ use sha2::{Digest, Sha256};
 use crate::agent_instructions::discover_agent_skills_with_overrides;
 use crate::model_discovery::ChildDiscoveryEnv;
 use crate::provider_update::{AfActiveRunsState, provider_update_in_progress_response};
+use crate::providers::claude_auth::parse_claude_auth_status;
 use crate::providers::{DiscoveryContext, SupportedProvider};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::setup_status::{
-    SetupProbeEnv, find_executable, parse_claude_auth, parse_codex_login, run_cli_command,
-};
+use crate::setup_status::{SetupProbeEnv, find_executable, parse_codex_login, run_cli_command};
 
 pub const AUTO_UPDATE_SOAK_WINDOW_SECS: i64 = 86_400;
 pub const AUTO_UPDATE_RETRY_BACKOFF_SECS: i64 = 86_400;
@@ -1080,10 +1079,12 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                         };
                     }
                     let combined = format!("{}\n{}", run.stdout, run.stderr);
-                    if let Some(parsed) = parse_claude_auth(&combined) {
+                    if let Some(parsed) = parse_claude_auth_status(&run.stdout)
+                        .or_else(|| parse_claude_auth_status(&combined))
+                    {
                         if parsed.logged_in {
                             AccountAuthCheckState::Authenticated {
-                                identity: parsed.account,
+                                identity: parsed.account_id.or(parsed.email),
                             }
                         } else {
                             AccountAuthCheckState::Unauthenticated

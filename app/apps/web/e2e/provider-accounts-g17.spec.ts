@@ -71,7 +71,7 @@ test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, pr
     const cmdText = await page.getByTestId("login-command-text").textContent();
     expect(cmdText).toContain("CLAUDE_CONFIG_DIR=");
     expect(cmdText).toContain(`profiles/${primaryId}`);
-    expect(cmdText).toContain("claude login");
+    expect(cmdText).toContain("claude auth login");
     await loginDialog.getByRole("button", { name: "닫기" }).click();
     await expect(loginDialog).toBeHidden();
 

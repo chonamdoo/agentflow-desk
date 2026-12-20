@@ -383,7 +383,7 @@ if [ "${{1:-}}" = "--version" ]; then
 fi
 
 if [ "${{1:-}}" = "auth" ] && [ "${{2:-}}" = "status" ]; then
-  printf '{{"loggedIn":true,"email":"owner@example.com"}}\n'
+  printf '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","apiKeySource":"none","email":"owner@example.com","accountUuid":"acct-e2e-1","orgId":"org-e2e-1"}}\n'
   exit 0
 fi
 
