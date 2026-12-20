@@ -197,6 +197,9 @@ pub fn detect_install_method(raw_path: &Path, resolved_path: &Path) -> CliInstal
     if resolved_low.contains("/snap/") || raw_low.contains("/snap/") {
         return CliInstallMethod::Snap;
     }
+    if resolved_low.contains("/cellar/") || resolved_low.contains("/caskroom/") {
+        return CliInstallMethod::Homebrew;
+    }
     if resolved_low.contains("/node_modules/")
         || resolved_low.contains("/.pnpm/")
         || resolved_low.contains("/.yarn/")
@@ -204,13 +207,6 @@ pub fn detect_install_method(raw_path: &Path, resolved_path: &Path) -> CliInstal
         || resolved_low.contains("/.volta/tools/image/packages/")
     {
         return CliInstallMethod::Npm;
-    }
-    if resolved_low.contains("/cellar/")
-        || resolved_low.contains("/caskroom/")
-        || resolved_low.contains("/.linuxbrew/cellar/")
-        || resolved_low.contains("/.linuxbrew/caskroom/")
-    {
-        return CliInstallMethod::Homebrew;
     }
     if resolved_low.starts_with("/usr/bin/")
         || resolved_low.starts_with("/bin/")
@@ -353,6 +349,15 @@ mod tests {
             detect_install_method(
                 Path::new("/opt/homebrew/bin/codex"),
                 Path::new("/opt/homebrew/Cellar/codex/0.179.0/bin/codex")
+            ),
+            CliInstallMethod::Homebrew
+        );
+        assert_eq!(
+            detect_install_method(
+                Path::new("/opt/homebrew/bin/codex"),
+                Path::new(
+                    "/opt/homebrew/Cellar/codex/0.179.0/libexec/lib/node_modules/@openai/codex/bin/codex.js"
+                )
             ),
             CliInstallMethod::Homebrew
         );
