@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
@@ -121,12 +120,11 @@ internal fun ScheduleCalendar(nowMs: Long, queryZone: String, upcoming: Immutabl
                 val compact = maxWidth < minimum * 7
                 val columns = if (compact) 4 else 7
                 val start = if (compact) 0 else offset
-                val cell = maxWidth / columns
                 Column(Modifier.fillMaxWidth()) {
                     if (!compact) {
                         Row {
                             "월화수목금토일".forEach {
-                                Box(Modifier.width(cell), contentAlignment = Alignment.Center) {
+                                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
                                     Text(it.toString(), color = colors.fg2, style = MaterialTheme.typography.labelMedium)
                                 }
                             }
@@ -137,12 +135,12 @@ internal fun ScheduleCalendar(nowMs: Long, queryZone: String, upcoming: Immutabl
                             repeat(columns) { col ->
                                 val date = dates.getOrNull(week * columns + col - start)
                                 if (date == null) {
-                                    Box(Modifier.width(cell))
+                                    Box(Modifier.weight(1f))
                                 } else {
                                     val active = date == day
                                     val count = scheduled[date]?.size ?: 0
                                     Column(
-                                        Modifier.width(cell).heightIn(min = AgentFlowComponentSize.controlLg)
+                                        Modifier.weight(1f).heightIn(min = AgentFlowComponentSize.controlLg)
                                             .semantics { contentDescription = "${date.format(dateLabel)} 예정 ${count}건" }
                                             .selectable(active, role = Role.Button) { savedDay = date.toEpochDay() }
                                             .padding(AgentFlowSpacing.s0_5u)

@@ -4,7 +4,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -63,7 +67,7 @@ class ScheduleCalendarTest {
         val width = mutableStateOf(360)
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
-                Box(Modifier.width(width.value.dp)) {
+                Box(Modifier.width(width.value.dp).testTag("calendar-host")) {
                     ScheduleCalendar(epoch, "UTC+09:00", persistentListOf(entry))
                 }
             }
@@ -87,16 +91,22 @@ class ScheduleCalendarTest {
         tap("2026년 12월 12일 (토) 예정 1건")
         compose.onNodeWithText("주간 요약").assertIsDisplayed()
         view("월간")
-        for (size in listOf(304, 320, 328, 335, 336, 344, 360)) {
+        val monday = compose.onNodeWithContentDescription("2026년 12월 7일 (월) 예정 0건")
+        val sunday = compose.onNodeWithContentDescription("2026년 12월 13일 (일) 예정 0건")
+        for (size in listOf(304, 320, 328, 335, 336, 338, 340, 344, 347, 360)) {
             compose.runOnIdle { width.value = size }
-            for (label in listOf("7일 (월)", "13일 (일)")) {
-                val cell = compose.onNodeWithContentDescription("2026년 12월 $label 예정 0건")
-                    .assertIsDisplayed().getUnclippedBoundsInRoot()
-                assertTrue(cell.left >= 0.dp && cell.right <= size.dp)
+            val host = compose.onNodeWithTag("calendar-host").getUnclippedBoundsInRoot()
+            assertEquals(size.dp, host.right - host.left)
+            val cells = listOf(monday, sunday).map { it.assertIsDisplayed().getUnclippedBoundsInRoot() }
+            for (cell in cells) {
+                assertTrue(cell.left >= host.left && cell.right <= host.right)
                 assertTrue(cell.right - cell.left >= 48.dp && cell.bottom - cell.top >= 48.dp)
             }
+            assertEquals(size >= 336, cells.first().top == cells.last().top)
+            monday.performClick().assertIsSelected()
+            sunday.assertIsNotSelected().performClick().assertIsSelected()
+            monday.assertIsNotSelected()
         }
-        tap("2026년 12월 13일 (일) 예정 0건")
         tap("2026년 12월 12일 (토) 예정 1건")
         tap("다음 기간")
         compose.onNodeWithText("2027년 1월 12일 (화)").assertIsDisplayed()
