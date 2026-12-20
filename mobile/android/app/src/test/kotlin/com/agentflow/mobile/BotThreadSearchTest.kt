@@ -1,5 +1,7 @@
 package com.agentflow.mobile
 
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -46,7 +48,9 @@ class BotThreadSearchTest {
         )
         var conversation by mutableStateOf("one")
         val draft = MutableStateFlow(BotChatComposerState(input = "작성 중"))
+        lateinit var back: OnBackPressedDispatcher
         compose.setContent {
+            back = checkNotNull(LocalOnBackPressedDispatcherOwner.current).onBackPressedDispatcher
             AgentFlowTheme(darkTheme = false) {
                 BotThreadScreen(
                     bot = bot,
@@ -79,6 +83,10 @@ class BotThreadSearchTest {
             compose.onNodeWithContentDescription("대화 검색").performClick()
             compose.onNodeWithText("2건").assertIsDisplayed()
         }
+        open()
+        find("점검")
+        compose.runOnIdle { back.onBackPressed() }
+        compose.onNodeWithContentDescription("대화에서 찾기").assertDoesNotExist()
         open()
         find(" 점검 ")
         compose.onNodeWithText("1건").assertIsDisplayed()

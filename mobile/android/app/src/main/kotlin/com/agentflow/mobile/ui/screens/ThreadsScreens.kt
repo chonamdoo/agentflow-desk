@@ -1,5 +1,6 @@
 package com.agentflow.mobile.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -621,6 +622,7 @@ fun BotThreadScreen(
 
     val searchReady = bot != null && bot.botId == live.bot?.botId
     var search by remember(bot?.botId, live.conversationId, searchReady) { mutableStateOf<String?>(null) }
+    BackHandler(enabled = search != null) { search = null }
     val query = search?.trim()
     val shown = remember(timelineRows, query) {
         if (query.isNullOrEmpty()) timelineRows else timelineRows.filter { row ->
