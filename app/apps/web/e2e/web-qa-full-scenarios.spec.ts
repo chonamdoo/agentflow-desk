@@ -641,6 +641,56 @@ koQA("S-07: incident contract and deterministic codex session", async ({ page })
   });
 });
 
+async function paletteModifier(page: Page) {
+  return (await page.evaluate(() => {
+    const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+    const candidate = nav.userAgentData?.platform || nav.platform || nav.userAgent || "";
+    return /Mac|iPhone|iPad|iPod/i.test(candidate);
+  }))
+    ? "Meta"
+    : "Control";
+}
+
+async function expectPaletteReady(page: Page) {
+  const search = page.getByTestId("app-sidebar").getByRole("button", { name: "검색", exact: true });
+  await expect(search).toBeVisible();
+  await expect(search).toBeEnabled();
+}
+
+koQA(
+  "S-08: home keyboard search becomes available after a delayed first snapshot",
+  async ({ page }) => {
+    await authenticateAndCompleteSetup(page);
+    const hold = Promise.withResolvers<void>();
+    const palette = page.getByRole("dialog", { name: "명령 팔레트" });
+    const waiting = page.getByTestId("initial-connection");
+    await page.route(
+      "**/api/snapshot*",
+      async (route) => {
+        await hold.promise;
+        await route.continue();
+      },
+      { times: 1 },
+    );
+    try {
+      await page.goto(`${env("CODEDEN_E2E_URL")}/`);
+      await expect(waiting).toBeVisible();
+      await expect(page.getByTestId("app-sidebar")).toHaveCount(0);
+      await page.keyboard.press(`${await paletteModifier(page)}+k`);
+      await expect(palette).toHaveCount(0);
+    } finally {
+      hold.resolve();
+    }
+    await expectPaletteReady(page);
+    await expect(waiting).toHaveCount(0);
+    await expect(palette).toHaveCount(0);
+    await page.keyboard.press(`${await paletteModifier(page)}+k`);
+    await expect(palette).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(palette).toBeHidden();
+  },
+);
+
 test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K palette, and dark/light theme toggle", async ({
   browser,
 }) => {
@@ -656,19 +706,13 @@ test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K pale
       await authenticateAndCompleteSetup(page);
       await page.goto(`${env("CODEDEN_E2E_URL")}/`);
 
+      await expectPaletteReady(page);
       const initialDark = await page.evaluate(() =>
         document.documentElement.classList.contains("dark"),
       );
       expect(initialDark).toBe(true);
 
-      const modKey = (await page.evaluate(() => {
-        const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
-        const candidate = nav.userAgentData?.platform || nav.platform || nav.userAgent || "";
-        return /Mac|iPhone|iPad|iPod/i.test(candidate);
-      }))
-        ? "Meta"
-        : "Control";
-
+      const modKey = await paletteModifier(page);
       await page.keyboard.press(`${modKey}+k`);
       const palette = page.getByRole("dialog", { name: "명령 팔레트" });
       await expect(palette).toBeVisible();
