@@ -65,7 +65,7 @@ for (const [width, height] of [
             await page.getByRole("button", { name: "계정 추가", exact: true }).tap();
             const native = page
               .getByTestId("add-account-dialog")
-              .getByRole("combobox", { name: "프로바이더", exact: true });
+              .getByRole("combobox", { name: "서비스", exact: true });
             await expect(native).toBeVisible();
             await expect(page.locator("html")).toHaveCSS("color-scheme", theme);
             await expect(native).toHaveCSS("background-image", /svg/);
@@ -82,8 +82,8 @@ for (const [width, height] of [
             await page.emulateMedia({ forcedColors: "none" });
             await native.focus();
             await expect(native).toBeFocused();
-            await native.press("g");
-            await expect(native).toHaveValue("gemini");
+            await native.press("a");
+            await expect(native).toHaveValue("agy");
             await native.selectOption("codex");
             await expect(native).toHaveValue("codex");
             await page.keyboard.press("Escape");

@@ -3,6 +3,24 @@ import type { enShell } from "./en-shell";
 export const koShell: Record<keyof typeof enShell, string> = {
   "initialConnection.title": "서버에 연결하고 있습니다",
   "initialConnection.elapsed": "{seconds}초 경과 · 대기 중",
+  "hostReconnect.title": "호스트 접속 링크로 다시 연결하세요",
+  "hostReconnect.description":
+    "브라우저 종료 또는 서버 재시작으로 이 브라우저의 호스트 세션 인증이 끊겼습니다. 작성한 초안은 자동으로 재전송되지 않으며, 호스트 접속 링크로만 안전하게 다시 연결됩니다.",
+  "hostReconnect.recheck": "호스트 연결 다시 확인",
+  "hostReconnect.checking": "호스트 연결 확인 중…",
+  "hostReconnect.connected":
+    "호스트 연결을 다시 확인했습니다. 작성 중인 글은 자동 전송되지 않습니다.",
+  "hostReconnect.expired":
+    "호스트 브라우저 인증 쿠키가 만료되었거나 유효하지 않습니다. 터미널의 공식 접속 링크로 다시 열어 주세요.",
+  "hostReconnect.unresponsive":
+    "호스트 서버가 응답하지 않습니다. 서버 상태를 확인한 뒤 다시 시도하세요.",
+  "hostReconnect.unreachable":
+    "호스트 서버에 연결할 수 없습니다. 서버가 다시 시작된 뒤 다시 확인하세요.",
+  "hostReconnect.commandStart": "터미널에서",
+  "hostReconnect.commandEnd": "를 실행하면 실행 중인 호스트를 찾아 인증된 탭을 엽니다.",
+  "hostReconnect.linkStart": "또는 서버 시작 시 출력된 전용 접속 링크(",
+  "hostReconnect.linkEnd":
+    ")를 여세요. 이 화면은 호스트 인증 복구 전용이며 CLI 로그인 화면이 아닙니다.",
   "nav.home": "홈",
   "nav.orchestrator": "홈",
   "nav.think": "생각 / 아이디어",
