@@ -3,8 +3,12 @@ import { expect, test } from "@playwright/test";
 import { providerBin } from "./support/account-probe";
 import { startE2eServer } from "./support/server";
 
-for (const provider of ["claude", "codex", "agy"]) {
-  test(`${provider} explicit profile change is persisted before sending, automatic failover stays off`, async ({
+const policies = ["claude", "codex", "agy"].flatMap((provider) =>
+  [false, true].map((autoSwitchOnLimit) => ({ provider, autoSwitchOnLimit })),
+);
+
+for (const { provider, autoSwitchOnLimit } of policies) {
+  test(`${provider} explicit profile change is persisted before sending, automatic failover stays off despite legacy autoSwitchOnLimit=${autoSwitchOnLimit}`, async ({
     page,
   }, testInfo) => {
     const log = testInfo.outputPath("profiles.txt");
@@ -42,10 +46,10 @@ for (const provider of ["claude", "codex", "agy"]) {
           enabled: true,
         });
       }
-      const policy = { autoSwitchOnLimit: false, backupAccountIds: [second, third] };
+      const policy = { autoSwitchOnLimit, backupAccountIds: [second, third] };
       await api("PATCH", "/settings", { providers: { accountFailover: { [provider]: policy } } });
       const before = (await api("GET", "/settings")).providers.accountFailover;
-      expect(before[provider]).toMatchObject(policy);
+      expect(before[provider]).toMatchObject({ autoSwitchOnLimit: false, backupAccountIds: [] });
       const other = await api("POST", "/sessions", {
         projectId: project.id,
         provider,
@@ -66,7 +70,22 @@ for (const provider of ["claude", "codex", "agy"]) {
       await expect.poll(async () => (await detail()).turns.at(-1)?.status).toBe("failed");
       expect((await detail()).session.accountId).toBe(first);
       expect(calls()).toEqual([first]);
-      await api("POST", `${path}/switch-account`, { accountId: second });
+      for (const legacy of [{ autoSwitchOnLimit: true }, { backupAccountIds: [third] }]) {
+        const response = await page.request.post(`${server.url}/api${path}/switch-account`, {
+          headers: { authorization: `Bearer ${server.token}` },
+          data: { accountId: second, ...legacy },
+        });
+        expect(response.status()).toBe(409);
+        expect((await response.json()).error.code).toBe("account_auto_switch_forbidden");
+        expect((await detail()).session.accountId).toBe(first);
+        expect(calls()).toEqual([first]);
+      }
+      const manual = await api("POST", `${path}/switch-account`, {
+        accountId: second,
+        autoSwitchOnLimit: false,
+      });
+      expect(manual).toMatchObject({ accountId: second, autoSwitchOnLimit: false, turn: null });
+      expect(calls()).toEqual([first]);
       const { code } = await api("POST", "/network/mobile-pair", {
         scope: "mobile:readonly",
         allowLoopback: true,
@@ -96,9 +115,20 @@ for (const provider of ["claude", "codex", "agy"]) {
       await trigger.click();
       await expect(select).toHaveValue(second);
       const url = `${server.url}/api${path}/switch-account`;
+      await page.route(
+        url,
+        async (route) => {
+          await api("PATCH", `/provider-accounts/${first}`, { enabled: false });
+          await route.continue();
+        },
+        { times: 1 },
+      );
       const denied = page.waitForResponse(url);
       await select.selectOption(first);
-      expect((await denied).status()).toBe(400);
+      const rejection = await denied;
+      expect(rejection.request().postDataJSON()).toEqual({ accountId: first });
+      expect(rejection.status()).toBe(400);
+      expect((await rejection.json()).error.code).toBe("invalid_account_id");
       await expect(select).toBeEnabled();
       await expect(select).toHaveValue(second);
       expect((await detail()).session.accountId).toBe(second);
@@ -126,13 +156,6 @@ for (const provider of ["claude", "codex", "agy"]) {
         if (req.method() === "POST" && req.url() === `${server.url}/api${path}/messages`) sent++;
       });
       const cdp = await page.context().newCDPSession(page);
-      const throttle = (latency: number) =>
-        cdp.send("Network.emulateNetworkConditions", {
-          offline: false,
-          latency,
-          downloadThroughput: -1,
-          uploadThroughput: -1,
-        });
       await cdp.send("Network.enable");
       await cdp.send("Network.setBlockedURLs", { urls: [`${server.url}/api/sessions?ids=*`] });
       try {
@@ -157,10 +180,23 @@ for (const provider of ["claude", "codex", "agy"]) {
       await expect(confirm).toHaveCount(0);
       await trigger.click();
       await expect(select).toHaveValue(second);
-      await throttle(2200);
-      await select.selectOption(third);
+      const switchApplied = Promise.withResolvers<number>();
+      const releaseSwitch = Promise.withResolvers<void>();
+      await page.route(
+        url,
+        async (route) => {
+          const response = await route.fetch();
+          switchApplied.resolve(response.status());
+          await releaseSwitch.promise;
+          await route.fulfill({ response });
+        },
+        { times: 1 },
+      );
       try {
+        await select.selectOption(third);
+        expect(await switchApplied.promise).toBe(200);
         await expect.poll(async () => (await detail()).session.accountId).toBe(third);
+        await expect(select).toBeDisabled();
         await page.keyboard.press("Escape");
         await input.fill("keep draft");
         await input.press("Enter");
@@ -168,7 +204,7 @@ for (const provider of ["claude", "codex", "agy"]) {
         await expect(send).toBeDisabled();
         await api("POST", `${path}/switch-account`, { accountId: second });
       } finally {
-        await throttle(0);
+        releaseSwitch.resolve();
       }
       await expect(send).toBeEnabled();
       expect(sent).toBe(0);
@@ -185,16 +221,24 @@ for (const provider of ["claude", "codex", "agy"]) {
       await page.screenshot({ path: testInfo.outputPath("confirmed.png"), animations: "disabled" });
       await page.keyboard.press("Escape");
       expect(calls()).toEqual([first]);
-      await throttle(2200);
-      await input.fill("follow up");
-      await input.press("Enter");
+      const releaseSend = Promise.withResolvers<void>();
+      await page.route(
+        `${server.url}/api${path}/messages`,
+        async (route) => {
+          await releaseSend.promise;
+          await route.continue();
+        },
+        { times: 1 },
+      );
       try {
+        await input.fill("follow up");
+        await input.press("Enter");
         await expect.poll(() => sent).toBe(1);
         await trigger.click();
         await expect(select).toBeDisabled();
         await page.keyboard.press("Escape");
       } finally {
-        await throttle(0);
+        releaseSend.resolve();
         await cdp.detach();
       }
       await expect(page.getByText(`confirmed-${third}`, { exact: true }).first()).toBeVisible();
