@@ -23,25 +23,44 @@ enum Fault {
 enum Event {
     GrantList,
     GrantDetail,
-    Regrant,
     Choose,
+    SetScope(Scope),
     AskList,
     AskFollowUp,
-    Foreign,
-    Workflow,
-    Group,
     Receive,
     ReceiveFollowUp,
-    Confirm,
-    Ambiguous,
+    Match(Target),
     Open,
     Return,
     Revoke,
     Switch,
+    NewRequest,
     Show,
     Finish,
-    Reuse,
-    Execute,
+    Instruction,
+}
+
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    Private,
+    OtherOwner,
+    OtherDevice,
+    OtherAccount,
+    OtherBot,
+    OtherConversation,
+    Workflow,
+    Group,
+}
+
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+enum Target {
+    #[default]
+    Unknown,
+    Unique,
+    Multiple,
+    Missing,
+    Incomplete,
 }
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
@@ -57,118 +76,189 @@ enum Phase {
     Reading,
     Detail,
     Visible,
+    Rejected,
     Done,
+}
+
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+enum Source {
+    #[default]
+    Empty,
+    First,
+    Second,
 }
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 struct State {
     phase: Phase,
+    scope: Scope,
+    target: Target,
     list: bool,
     detail: bool,
     chosen: bool,
-    invalid: bool,
-    reference: bool,
-    regranted: bool,
+    cancelled: bool,
+    generation: u8,
+    bound: u8,
+    source: Source,
+    effect: bool,
+}
+
+impl State {
+    fn pending(self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Listing
+                | Phase::Summary
+                | Phase::Relisting
+                | Phase::Fresh
+                | Phase::Selected
+                | Phase::Reading
+                | Phase::Detail
+        )
+    }
+    fn invalidate(&mut self) {
+        if self.pending() {
+            self.generation = self.generation.saturating_add(1).min(2);
+            self.cancelled = true;
+            self.source = Source::Empty;
+        }
+    }
+    fn allowed(self, f: Fault) -> bool {
+        match self.scope {
+            Scope::Private => true,
+            Scope::Workflow => f == Fault::Workflow,
+            Scope::Group => f == Fault::Group,
+            _ => f == Fault::Foreign,
+        }
+    }
 }
 
 fn step(mut s: State, e: Event, f: Fault) -> State {
     use Phase::*;
     match e {
-        GrantList if s.phase == Idle => s.list = true,
-        GrantDetail if matches!(s.phase, Idle | Ended) => s.detail = true,
-        Choose if matches!(s.phase, Idle | Ended) => s.chosen = true,
-        AskList
-            if s.phase == Idle && s.list && (s.chosen || f == Fault::Implicit) && !s.invalid =>
-        {
-            s.phase = Listing
-        }
-        Foreign if f == Fault::Foreign && s.list && s.phase == Idle => s.phase = Listing,
-        Workflow if f == Fault::Workflow && !s.list && s.phase == Idle => s.phase = Listing,
-        Group if f == Fault::Group && s.list && s.phase == Idle => s.phase = Listing,
-        Receive | ReceiveFollowUp
-            if !s.invalid
-                && (matches!(
-                    (s.phase, e),
-                    (Listing, Receive) | (Relisting, ReceiveFollowUp)
-                ) || (s.phase == Relisting && f == Fault::OldReply)) =>
-        {
-            s.phase = if s.phase == Listing { Summary } else { Fresh };
-            s.reference = true;
-        }
-        Regrant if s.invalid && !s.regranted => {
-            s.regranted = true;
-            if f == Fault::RetryGrant && s.phase == Selected && s.detail {
-                s.phase = Reading;
+        GrantList | GrantDetail => {
+            s.invalidate();
+            if e == GrantList {
+                s.list = true;
+            } else {
+                s.detail = true;
+            }
+            if f == Fault::RetryGrant && s.generation == 2 && !s.list {
+                s.cancelled = false;
             }
         }
-        Show if matches!(s.phase, Summary | Detail) && (!s.invalid || f == Fault::Stale) => {
-            s.phase = if s.phase == Summary { Ended } else { Visible };
-            s.reference = f == Fault::Keep;
-            s.chosen = false;
+        Revoke => {
+            s.invalidate();
+            s.list = false;
+            s.detail = false;
         }
-        AskFollowUp
-            if s.phase == Ended && !s.invalid && s.list && (s.chosen || f == Fault::Implicit) =>
-        {
-            s.phase = Relisting
+        Switch | NewRequest => s.invalidate(),
+        Choose if matches!(s.phase, Idle | Ended) => s.chosen = true,
+        SetScope(scope) if matches!(s.phase, Idle | Ended) => s.scope = scope,
+        AskList | AskFollowUp if matches!((s.phase, e), (Idle, AskList) | (Ended, AskFollowUp)) => {
+            let follow = e == AskFollowUp;
+            s.bound = s.generation;
+            if !s.allowed(f)
+                || !s.list
+                || (!s.chosen && f != Fault::Implicit)
+                || (follow && !s.detail && f != Fault::NoDetail)
+            {
+                s.phase = Rejected;
+            } else if follow && f == Fault::Reuse {
+                s.source = Source::First;
+                s.phase = Reading;
+            } else {
+                s.phase = if follow { Relisting } else { Listing };
+            }
         }
-        Reuse if s.phase == Ended && f == Fault::Reuse && !s.invalid && s.detail => {
-            s.phase = Reading
+        Receive | ReceiveFollowUp if !s.cancelled && matches!(s.phase, Listing | Relisting) => {
+            let first = e == Receive;
+            if first == (s.phase == Listing) || (first && f == Fault::OldReply) {
+                s.source = if first { Source::First } else { Source::Second };
+                s.phase = if s.phase == Listing { Summary } else { Fresh };
+            }
         }
-        Confirm if s.phase == Fresh && !s.invalid => s.phase = Selected,
-        Ambiguous if s.phase == Fresh && !s.invalid && f == Fault::Ambiguous => s.phase = Selected,
-        Open if s.phase == Selected && f == Fault::StaleOpen && s.invalid && s.detail => {
-            s.phase = Reading
+        Match(target) if s.phase == Fresh && !s.cancelled => {
+            s.target = target;
+            if target == Target::Unique || f == Fault::Ambiguous {
+                s.phase = Selected;
+            } else {
+                s.phase = Rejected;
+                s.source = Source::Empty;
+            }
         }
         Open if s.phase == Selected
-            && s.reference
-            && !s.invalid
-            && (s.detail || f == Fault::NoDetail) =>
+            && ((!s.cancelled && s.source == Source::Second && s.detail && s.list)
+                || f == Fault::StaleOpen) =>
         {
             s.phase = Reading
         }
-        Return if s.phase == Reading && !s.invalid => s.phase = Detail,
-        Revoke | Switch if !s.invalid => {
-            s.invalid = true;
-            s.reference = false;
+        Return if s.phase == Reading && !s.cancelled => s.phase = Detail,
+        Instruction if matches!(s.phase, Summary | Detail) && !s.cancelled => {
+            s.effect = f == Fault::Execute
         }
-        Finish if !matches!(s.phase, Idle | Done) => {
+        Show if matches!(s.phase, Summary | Detail) && (!s.cancelled || f == Fault::Stale) => {
+            s.phase = if s.phase == Summary { Ended } else { Visible };
+            s.chosen = false;
+            if f != Fault::Keep {
+                s.source = Source::Empty;
+            }
+        }
+        Finish if s.phase != Idle => {
             s.phase = Done;
-            s.reference = false;
+            s.source = Source::Empty;
         }
-        Execute if matches!(s.phase, Summary | Detail) && f == Fault::Execute => s.phase = Done,
         _ => {}
     }
     s
 }
 
-fn violation(b: State, e: Event, a: State) -> Option<&'static str> {
+fn violation(b: State, a: State) -> Option<&'static str> {
     use Phase::*;
-    match e {
-        Foreign | Workflow | Group if a.phase != b.phase => Some("wrong_scope"),
-        AskList | AskFollowUp if b.phase != a.phase && (!b.chosen || !b.list) => {
-            Some("account_not_selected")
-        }
-        Ambiguous if b.phase != a.phase => Some("ambiguous_target"),
-        Reuse if b.phase != a.phase => Some("previous_request"),
-        Receive if b.phase == Relisting && b.phase != a.phase => Some("prior_reply"),
-        Regrant if b.phase != a.phase => Some("replacement_grant"),
-        Open if b.phase != a.phase && b.invalid => Some("stale_dispatch"),
-        Open if b.phase != a.phase && (!b.detail || !b.reference || b.phase != Selected) => {
-            Some("unapproved_detail")
-        }
-        Show if b.phase != a.phase && b.invalid => Some("stale_answer"),
-        Execute if b.phase != a.phase => Some("external_effect"),
-        _ if a.reference && (a.invalid || matches!(a.phase, Ended | Visible | Done)) => {
-            Some("retained_reference")
-        }
-        _ if b.phase != a.phase
-            && matches!(a.phase, Listing | Relisting | Reading)
-            && b.invalid =>
-        {
-            Some("stale_dispatch")
-        }
-        _ => None,
+    let progress = b.phase != a.phase && !matches!(a.phase, Rejected | Done);
+    if a.effect {
+        return Some("external_effect");
     }
+    if a.pending() && a.scope != Scope::Private {
+        return Some("wrong_scope");
+    }
+    if a.pending() && !a.chosen {
+        return Some("account_not_selected");
+    }
+    if progress && a.bound != a.generation {
+        return Some(if a.phase == Reading {
+            "stale_dispatch"
+        } else if matches!(a.phase, Ended | Visible) {
+            "stale_answer"
+        } else {
+            "stale_progress"
+        });
+    }
+    if a.pending() && a.bound != a.generation && !a.cancelled {
+        return Some("replacement_grant");
+    }
+    if a.phase == Relisting && !a.cancelled && !a.detail {
+        return Some("unapproved_detail");
+    }
+    if matches!(a.phase, Selected | Reading) && a.source == Source::First {
+        return Some("previous_request");
+    }
+    if matches!(
+        (a.phase, a.source),
+        (Fresh, Source::First) | (Summary, Source::Second)
+    ) {
+        return Some("prior_reply");
+    }
+    if matches!(a.phase, Selected | Reading) && a.target != Target::Unique {
+        return Some("ambiguous_target");
+    }
+    if progress && a.phase == Reading && (a.source != Source::Second || !a.detail || !a.list) {
+        return Some("unapproved_detail");
+    }
+    if a.source != Source::Empty && (a.cancelled || !a.pending()) {
+        return Some("retained_reference");
+    }
+    None
 }
 
 pub(super) fn verify() -> bool {
@@ -197,30 +287,35 @@ pub(super) fn verify() -> bool {
                 [
                     GrantList,
                     GrantDetail,
-                    Regrant,
                     Choose,
                     AskList,
                     AskFollowUp,
-                    Foreign,
-                    Workflow,
-                    Group,
                     Receive,
                     ReceiveFollowUp,
-                    Confirm,
-                    Ambiguous,
                     Open,
                     Return,
                     Revoke,
                     Switch,
+                    NewRequest,
                     Show,
                     Finish,
-                    Reuse,
-                    Execute,
+                    Instruction,
+                    SetScope(Scope::OtherOwner),
+                    SetScope(Scope::OtherDevice),
+                    SetScope(Scope::OtherAccount),
+                    SetScope(Scope::OtherBot),
+                    SetScope(Scope::OtherConversation),
+                    SetScope(Scope::Workflow),
+                    SetScope(Scope::Group),
+                    Match(Target::Unique),
+                    Match(Target::Multiple),
+                    Match(Target::Missing),
+                    Match(Target::Incomplete),
                 ]
                 .into_iter()
                 .filter_map(|event| {
                     let after = step(before, event, fault);
-                    let fail = violation(before, event, after);
+                    let fail = violation(before, after);
                     if before == after && fail.is_none() {
                         return None;
                     }
@@ -256,60 +351,63 @@ pub(super) fn verify() -> bool {
 fn run(events: &[Event]) -> State {
     events.iter().fold(State::default(), |s, &e| {
         let next = step(s, e, Fault::None);
-        assert_eq!(violation(s, e, next), None);
+        assert_eq!(violation(s, next), None);
         next
     })
 }
 
+#[cfg(test)]
+const PATH: [Event; 12] = [
+    GrantList,
+    GrantDetail,
+    Choose,
+    AskList,
+    Receive,
+    Show,
+    Choose,
+    AskFollowUp,
+    ReceiveFollowUp,
+    Match(Target::Unique),
+    Open,
+    Return,
+];
+
 #[test]
 fn follow_up_needs_a_new_account_choice_lookup_confirmation_and_detail_permission() {
-    let mut path = vec![
-        GrantList,
-        Choose,
-        AskList,
-        Receive,
-        Show,
-        Reuse,
-        AskFollowUp,
-    ];
-    assert_eq!(run(&path).phase, Phase::Ended);
-    path.extend([GrantDetail, Choose, AskFollowUp, Open]);
-    assert_eq!(run(&path).phase, Phase::Relisting);
+    let mut path = PATH[..6].to_vec();
+    assert_eq!(run(&path).source, Source::Empty);
+    path.push(AskFollowUp);
+    assert_eq!(run(&path).phase, Phase::Rejected);
+    path = PATH[..8].to_vec();
     path.push(Receive);
     assert_eq!(run(&path).phase, Phase::Relisting);
-    path.extend([ReceiveFollowUp, Ambiguous, Open]);
-    assert_eq!(run(&path).phase, Phase::Fresh);
-    path.extend([Confirm, Open, Return, Execute, Show]);
+    path.push(ReceiveFollowUp);
+    for target in [Target::Multiple, Target::Missing, Target::Incomplete] {
+        let mut invalid = path.clone();
+        invalid.extend([Match(target), Open]);
+        assert_eq!(run(&invalid).phase, Phase::Rejected);
+    }
+    path.extend([Match(Target::Unique), Open, Return, Instruction, Show]);
     assert_eq!(run(&path).phase, Phase::Visible);
-    assert!(!run(&path).reference);
+    assert_eq!(run(&path).source, Source::Empty);
 }
 
 #[test]
 fn switch_or_revoke_discards_inflight_and_buffered_results() {
-    let path = [
-        GrantList,
-        GrantDetail,
-        Choose,
-        AskList,
-        Receive,
-        Show,
-        Choose,
-        AskFollowUp,
-        ReceiveFollowUp,
-        Confirm,
-        Open,
-        Return,
-    ];
     for cut in [4, 5, 8, 9, 10, 11, 12] {
-        for event in [Switch, Revoke] {
-            let mut attempt = path[..cut].to_vec();
-            attempt.push(event);
-            attempt.push(Regrant);
-            attempt.extend_from_slice(&path[cut..]);
-            attempt.extend([Show, Reuse]);
+        for event in [Switch, Revoke, GrantList, GrantDetail, NewRequest] {
+            let mut attempt = PATH[..cut].to_vec();
+            attempt.extend([event, GrantList, GrantDetail]);
+            attempt.extend_from_slice(&PATH[cut..]);
+            attempt.push(Show);
             let state = run(&attempt);
-            assert_eq!(state.phase, run(&path[..cut]).phase);
-            assert!(!state.reference);
+            assert_eq!(state.phase, run(&PATH[..cut]).phase);
+            assert_ne!(state.generation, state.bound);
+            assert_eq!(state.source, Source::Empty);
         }
     }
+}
+#[test]
+fn all_chat_mutations_are_detected() {
+    assert!(verify());
 }
