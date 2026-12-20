@@ -1944,7 +1944,8 @@ async fn regression_4_pm_and_orchestrator_inject_role_prompts_without_polluting_
             "projectId": alpha_id,
             "role": "agent",
             "provider": "claude",
-            "purpose": "worker-no-role-prompt"
+            "purpose": "worker-no-role-prompt",
+            "startMeta": {"pinnedSkills": ["coding-and-review-principles"]}
         })),
     )
     .await;
