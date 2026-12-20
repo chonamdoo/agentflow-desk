@@ -321,10 +321,16 @@ confirm = Button("선택", enabled=?required($/selectedChoice), action=Event("ch
     Some(legacy)
 }
 
-pub fn form_a2ui_surface(block: &Value) -> Option<Value> {
-    let mut surface = compile_form_a2ui_express("session-form", block).ok()??;
-    surface.as_object_mut()?.remove("surfaceId");
-    Some(surface)
+pub fn form_a2ui_surface(
+    block: &Value,
+) -> Result<Option<Value>, af_protocol::a2ui_express::A2UiExpressError> {
+    let Some(mut surface) = compile_form_a2ui_express("session-form", block)? else {
+        return Ok(None);
+    };
+    if let Some(obj) = surface.as_object_mut() {
+        obj.remove("surfaceId");
+    }
+    Ok(Some(surface))
 }
 
 fn non_decision_a2ui_surface(
@@ -501,13 +507,15 @@ fn visit_form_containers(value: &mut Value, visit: &mut dyn FnMut(&mut Map<Strin
     visit(container);
 }
 
-fn strip_invalid_form_surfaces(block: &mut Value) -> usize {
+fn strip_invalid_form_surfaces(block: &mut Value) -> (usize, usize) {
     let mut surviving = 0usize;
+    let mut total_seen = 0usize;
     visit_form_containers(block, &mut |container| {
         let (valid, rejected): (Vec<&str>, Vec<&str>) = MODEL_SUPPLIED_SURFACE_KEYS
             .into_iter()
             .filter(|key| container.contains_key(*key))
             .partition(|key| is_valid_form_surface_key(container, key));
+        total_seen += valid.len() + rejected.len();
         surviving += valid.len();
         for key in rejected {
             container.remove(key);
@@ -515,9 +523,9 @@ fn strip_invalid_form_surfaces(block: &mut Value) -> usize {
     });
     if surviving > 1 {
         strip_all_form_surfaces(block);
-        return 0;
+        return (0, total_seen);
     }
-    surviving
+    (surviving, total_seen)
 }
 
 pub(crate) enum BotModelSurfaceCheck {
@@ -832,10 +840,10 @@ pub fn build_session_genui_blocks(
         let normalization = normalize_genui_block_agent_input(&mut block, &redact_clean_text);
         let grounding = grounder.ground_genui_block(&mut block);
         redact_block_strings(&mut block);
-        let surviving_form_surfaces = if kind == DecisionKind::Form {
+        let (surviving_form_surfaces, seen_form_surfaces) = if kind == DecisionKind::Form {
             strip_invalid_form_surfaces(&mut block)
         } else {
-            0
+            (0, 0)
         };
         let mut entry = Map::new();
         entry.insert("fenceIndex".to_string(), json!(fence.index));
@@ -846,13 +854,19 @@ pub fn build_session_genui_blocks(
                 }
             }
             DecisionKind::Form => {
-                if surviving_form_surfaces == 0
-                    && !has_conflicting_non_empty_body_containers(&block)
-                    && !has_forbidden_trust_field_key_in_value(&block)
-                    && !has_unredacted_secret_object_key(&block)
-                    && let Some(surface) = form_a2ui_surface(&block)
-                {
-                    entry.insert("a2ui".to_string(), surface);
+                if seen_form_surfaces == 0 && surviving_form_surfaces == 0 {
+                    if has_conflicting_non_empty_body_containers(&block)
+                        || has_forbidden_trust_field_key_in_value(&block)
+                        || has_unredacted_secret_object_key(&block)
+                    {
+                        continue;
+                    }
+                    let Ok(maybe_surface) = form_a2ui_surface(&block) else {
+                        continue;
+                    };
+                    if let Some(surface) = maybe_surface {
+                        entry.insert("a2ui".to_string(), surface);
+                    }
                 }
             }
             DecisionKind::ToggleGroup
@@ -2439,9 +2453,24 @@ root = Card(Column([
             "{\"kind\":\"form\",\"title\":\"비밀 입력\",\"fields\":[{\"id\":\"pw\",\"label\":\"비밀번호\"}]}\n",
             "```"
         );
-        let secret_blocks = build(secret_form);
-        assert_eq!(secret_blocks.len(), 1);
-        assert!(secret_blocks[0].get("a2ui").is_none());
+        assert!(build(secret_form).is_empty());
+
+        let conflicting_form = concat!(
+            "```a2ui\n",
+            "{\"kind\":\"form\",\"title\":\"충돌 폼\",\"fields\":[{\"id\":\"a\",\"label\":\"정상\"}],\"content\":{\"fields\":[{\"id\":\"b\",\"label\":\"다름\"}]}}\n",
+            "```"
+        );
+        assert!(build(conflicting_form).is_empty());
+
+        let checkbox_only_form = concat!(
+            "```a2ui\n",
+            "{\"kind\":\"form\",\"title\":\"동의\",\"fields\":[{\"id\":\"ok\",\"label\":\"확인 항목\",\"type\":\"checkbox\"}]}\n",
+            "```"
+        );
+        let cb_blocks = build(checkbox_only_form);
+        assert_eq!(cb_blocks.len(), 1);
+        assert_eq!(cb_blocks[0]["block"]["kind"], "form");
+        assert!(cb_blocks[0].get("a2ui").is_none());
 
         let non_decision_doc = concat!(
             "```a2ui\n",

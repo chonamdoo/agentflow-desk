@@ -89,6 +89,22 @@ fn is_unsafe_object_key(key: &str) -> bool {
     matches!(key, "__proto__" | "constructor" | "prototype")
 }
 
+fn allocate_fallback_id(
+    prefix: &str,
+    start: usize,
+    explicit_ids: &HashSet<String>,
+    seen_ids: &HashSet<String>,
+) -> String {
+    let mut seq = start;
+    loop {
+        let candidate = format!("{prefix}{seq}");
+        if !explicit_ids.contains(&candidate) && !seen_ids.contains(&candidate) {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
+    }
+}
+
 fn is_safe_wire_component_id(id: &str) -> bool {
     if id.is_empty() || id.len() > A2UI_MAX_IDENTIFIER_LEN {
         return false;
@@ -536,6 +552,12 @@ pub fn compile_toggle_group_a2ui_express(
         declarations.push("af_toggle_subtitle = Text($/subtitle)".to_string());
     }
 
+    let explicit_ids: HashSet<String> = toggles
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|toggle| non_empty_str(toggle, "id").or_else(|| non_empty_str(toggle, "name")))
+        .map(ToString::to_string)
+        .collect();
     let mut seen_ids = HashSet::new();
     for (index, raw_toggle) in toggles.iter().enumerate() {
         let Some(toggle) = raw_toggle.as_object() else {
@@ -544,10 +566,15 @@ pub fn compile_toggle_group_a2ui_express(
                 format!("toggle_group items[{index}] must be an object"),
             ));
         };
-        let fallback_id = format!("toggle_{index}");
-        let toggle_id = non_empty_str(toggle, "id")
-            .or_else(|| non_empty_str(toggle, "name"))
-            .unwrap_or(&fallback_id);
+        let fallback_id;
+        let toggle_id = match non_empty_str(toggle, "id").or_else(|| non_empty_str(toggle, "name"))
+        {
+            Some(explicit) => explicit,
+            None => {
+                fallback_id = allocate_fallback_id("toggle_", index, &explicit_ids, &seen_ids);
+                &fallback_id
+            }
+        };
         if !seen_ids.insert(toggle_id.to_string()) {
             return Err(A2UiExpressError::new(
                 A2UiRejectionCode::DuplicateComponentId,
@@ -967,7 +994,7 @@ fn compile_choice_list_surface(
     title: &str,
     entries: &[ChoiceRowEntry],
     extras: &ChoiceSurfaceExtras<'_>,
-    use_host_template: bool,
+    emit_full_with_extras: bool,
 ) -> Result<Option<Value>, A2UiExpressError> {
     let mut aliases = HashMap::new();
     let mut rows = Vec::with_capacity(entries.len());
@@ -1023,31 +1050,23 @@ fn compile_choice_list_surface(
         rows.push(row_var);
     }
 
-    let has_id_collision = entries.iter().any(|e| internal_ids.contains(&e.id));
-    let emit_allowed = !has_id_collision && all_wire_safe_ids;
+    let options = A2UiCompileOptions::for_untrusted_model(surface_id);
     let row_list_str = rows.join(", ");
-    let row_decls_str = row_declarations.join("\n");
-
-    let emit_source = format!(
-        "<a2ui>\n$/title = {}\n$/selectedChoice = \"\"\nroot = Card(af_choice_col)\naf_choice_col = Column([af_choice_title, af_choice_list])\naf_choice_title = Text($/title)\naf_choice_list = List([{}])\n{}\n</a2ui>",
-        express_string(title),
-        row_list_str,
-        row_decls_str
-    );
-    let emit_generated = GeneratedSurfaceSource {
-        source: emit_source,
-        component_count: 4usize.saturating_add(row_declarations.len()),
-        data_entry_count: rows.len().max(2),
-        max_literal_bytes,
-    };
-
-    let options = if use_host_template {
-        A2UiCompileOptions::for_host_template(surface_id, "room_action_proposal")?
-    } else {
-        A2UiCompileOptions::for_untrusted_model(surface_id)
-    };
 
     if extras.is_empty() {
+        let has_id_collision = entries.iter().any(|e| internal_ids.contains(&e.id));
+        let emit_allowed = !has_id_collision && all_wire_safe_ids;
+        let emit_generated = GeneratedSurfaceSource {
+            source: format!(
+                "<a2ui>\n$/title = {}\n$/selectedChoice = \"\"\nroot = Card(af_choice_col)\naf_choice_col = Column([af_choice_title, af_choice_list])\naf_choice_title = Text($/title)\naf_choice_list = List([{}])\n{}\n</a2ui>",
+                express_string(title),
+                row_list_str,
+                row_declarations.join("\n")
+            ),
+            component_count: 4usize.saturating_add(row_declarations.len()),
+            data_entry_count: rows.len().max(2),
+            max_literal_bytes,
+        };
         return compile_or_validate_full_surface(&emit_generated, &options, &aliases, emit_allowed);
     }
 
@@ -1060,6 +1079,7 @@ fn compile_choice_list_surface(
     let mut full_max_literal_bytes = max_literal_bytes;
 
     if let Some(sub) = extras.subtitle {
+        internal_ids.insert("af_choice_subtitle".to_string());
         full_max_literal_bytes = full_max_literal_bytes.max(sub.len());
         full_data_lines.push(format!("$/subtitle = {}", express_string(sub)));
         full_col_children.push("af_choice_subtitle".to_string());
@@ -1071,6 +1091,7 @@ fn compile_choice_list_surface(
     full_declarations.extend(row_declarations);
 
     if let Some(unverified) = extras.unverified_text.as_deref() {
+        internal_ids.insert("af_choice_unverified".to_string());
         full_max_literal_bytes = full_max_literal_bytes.max(unverified.len());
         full_data_lines.push(format!("$/unverifiedText = {}", express_string(unverified)));
         full_col_children.push("af_choice_unverified".to_string());
@@ -1078,6 +1099,7 @@ fn compile_choice_list_surface(
     }
 
     if let Some(rec_reason) = extras.recommendation_reason {
+        internal_ids.insert("af_choice_rec".to_string());
         full_max_literal_bytes = full_max_literal_bytes.max(rec_reason.len());
         full_data_lines.push(format!(
             "$/recommendationReason = {}",
@@ -1088,6 +1110,7 @@ fn compile_choice_list_surface(
     }
 
     if let Some(submit_label) = extras.submit_label {
+        internal_ids.insert("af_choice_submit".to_string());
         full_max_literal_bytes = full_max_literal_bytes.max(submit_label.len());
         full_col_children.push("af_choice_submit".to_string());
         full_declarations.push(format!(
@@ -1096,6 +1119,7 @@ fn compile_choice_list_surface(
         ));
     }
 
+    let has_id_collision = entries.iter().any(|e| internal_ids.contains(&e.id));
     let full_generated = GeneratedSurfaceSource {
         source: format!(
             "<a2ui>\n{}\nroot = Card(af_choice_col)\naf_choice_col = Column([{}])\n{}\n</a2ui>",
@@ -1111,17 +1135,8 @@ fn compile_choice_list_surface(
         max_literal_bytes: full_max_literal_bytes,
     };
 
-    validate_full_surface_only(&full_generated, &options)?;
-
-    if !emit_allowed {
-        return Ok(None);
-    }
-
-    match finalize_compiled_surface(&emit_generated.source, &options, &aliases) {
-        Ok(surface) => Ok(Some(surface)),
-        Err(err) if is_budget_or_size_limit(err.code) => Ok(None),
-        Err(err) => Err(err),
-    }
+    let emit_allowed = emit_full_with_extras && !has_id_collision && all_wire_safe_ids;
+    compile_or_validate_full_surface(&full_generated, &options, &aliases, emit_allowed)
 }
 
 pub fn compile_choice_picker_a2ui_express(
@@ -1158,6 +1173,12 @@ pub fn compile_choice_picker_a2ui_express(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let explicit_ids: HashSet<String> = options
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|obj| non_empty_str(obj, "id").or_else(|| non_empty_str(obj, "optionId")))
+        .map(ToString::to_string)
+        .collect();
     let mut seen_ids = HashSet::new();
     let mut entries = Vec::with_capacity(options.len());
 
@@ -1168,10 +1189,14 @@ pub fn compile_choice_picker_a2ui_express(
                 format!("choice_list options[{index}] must be an object"),
             ));
         };
-        let fallback_id = format!("opt-{}", index + 1);
-        let option_id = non_empty_str(obj, "id")
-            .or_else(|| non_empty_str(obj, "optionId"))
-            .unwrap_or(&fallback_id);
+        let fallback_id;
+        let option_id = match non_empty_str(obj, "id").or_else(|| non_empty_str(obj, "optionId")) {
+            Some(explicit) => explicit,
+            None => {
+                fallback_id = allocate_fallback_id("opt-", index + 1, &explicit_ids, &seen_ids);
+                &fallback_id
+            }
+        };
         if !seen_ids.insert(option_id.to_string()) {
             return Err(A2UiExpressError::new(
                 A2UiRejectionCode::DuplicateComponentId,
@@ -1240,6 +1265,12 @@ pub fn compile_room_action_proposal_a2ui_express(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let explicit_ids: HashSet<String> = options
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|obj| non_empty_str(obj, "optionId").or_else(|| non_empty_str(obj, "id")))
+        .map(ToString::to_string)
+        .collect();
     let mut seen_ids = HashSet::new();
     let mut entries = Vec::with_capacity(options.len());
 
@@ -1250,10 +1281,14 @@ pub fn compile_room_action_proposal_a2ui_express(
                 format!("action_proposal options[{index}] must be an object"),
             ));
         };
-        let fallback_id = format!("opt-{}", index + 1);
-        let option_id = non_empty_str(obj, "optionId")
-            .or_else(|| non_empty_str(obj, "id"))
-            .unwrap_or(&fallback_id);
+        let fallback_id;
+        let option_id = match non_empty_str(obj, "optionId").or_else(|| non_empty_str(obj, "id")) {
+            Some(explicit) => explicit,
+            None => {
+                fallback_id = allocate_fallback_id("opt-", index + 1, &explicit_ids, &seen_ids);
+                &fallback_id
+            }
+        };
         if !seen_ids.insert(option_id.to_string()) {
             return Err(A2UiExpressError::new(
                 A2UiRejectionCode::DuplicateComponentId,
@@ -1545,6 +1580,38 @@ mod tests {
         .expect("heavy evidence choice card must validate cleanly without budget 400");
         assert!(heavy_choice.is_none());
 
+        let toggles_fallback_collision = compile_toggle_group_a2ui_express(
+            "tog-fallback",
+            &json!({
+                "kind": "toggle_group",
+                "title": "알림 설정",
+                "toggles": [
+                    { "id": "toggle_1", "label": "첫 항목" },
+                    { "label": "둘째 항목" }
+                ]
+            }),
+        )
+        .expect("omitted toggle id must not collide with explicit toggle_1");
+        assert!(toggles_fallback_collision.is_none());
+
+        let choice_with_extras = compile_choice_picker_a2ui_express(
+            "ch-extras",
+            &json!({
+                "kind": "choice_list",
+                "title": "다음 작업",
+                "subtitle": "상세 안내",
+                "submitLabel": "진행",
+                "options": [
+                    { "id": "opt-2", "title": "안 A" },
+                    { "title": "안 B" }
+                ]
+            }),
+        )
+        .expect(
+            "choice_list with extras validates via Express and preserves full legacy rendering",
+        );
+        assert!(choice_with_extras.is_none());
+
         let room_card = compile_room_action_proposal_a2ui_express(
             "card_1",
             "리서치 완료",
@@ -1571,6 +1638,22 @@ mod tests {
         .expect("room proposal surface");
         assert_eq!(room_card["surfaceId"], "card_1");
         assert_eq!(room_card["catalogId"], A2UI_CATALOG_ID);
+        let room_col = room_card["components"]
+            .as_array()
+            .expect("room components")
+            .iter()
+            .find(|c| c["id"] == "af_choice_col")
+            .expect("af_choice_col");
+        assert_eq!(
+            room_col["children"],
+            json!([
+                "af_choice_title",
+                "af_choice_subtitle",
+                "af_choice_list",
+                "af_choice_unverified",
+                "af_choice_rec"
+            ])
+        );
         validate_stored_record(
             &room_card,
             &A2UiCompileOptions::for_untrusted_model("card_1"),

@@ -5343,6 +5343,9 @@ pub(crate) async fn parse_and_ground_room_response(
         .action_proposal
         .as_ref()
         .and_then(proposal_spec_to_db_insert);
+    if insert.is_none() {
+        parsed.action_proposal = None;
+    }
     (parsed, insert)
 }
 
@@ -5367,7 +5370,10 @@ pub(crate) fn action_proposal_a2ui_surface(
 }
 
 fn proposal_spec_to_db_insert(spec: &ActionProposalSpec) -> Option<RoomActionProposalInsert> {
-    action_proposal_a2ui_surface(spec).ok()?;
+    if let Err(err) = action_proposal_a2ui_surface(spec) {
+        eprintln!("room_runner rejected action_proposal after A2UI Express validation: {err}");
+        return None;
+    }
     let options_json = serde_json::to_string(&spec.options).ok()?;
     let evidence_json = match &spec.evidence {
         Some(ev) => Some(serde_json::to_string(ev).ok()?),
