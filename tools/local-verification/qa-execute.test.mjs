@@ -50,6 +50,24 @@ function setup(t) {
 }
 const probeFolders=evidence=>readdirSync(evidence).filter(name=>/^qa-(?:focused|pair|property|mutation|model)-/.test(name))
 
+test('a receipt change requires the documented check command and all five local probes',t=>{
+  const {cwd,commit,run}=setup(t)
+  const guide='docs/qa/factory-readiness.md'
+  const text=readFileSync(join(source,guide),'utf8')
+  const broken=commit(guide,text.replace('git af-verify check "$PR_NUMBER" "$RUN_ID"','git af-verify check "$PR_NUMBER"'))
+  const invalid=run(broken)
+  assert.deepEqual([invalid.status,invalid.error],[2,'missing_receipt_example'])
+  for (const file of ['verify.mjs','integrity.test.mjs']) {
+    const path='tools/local-verification/'+file
+    appendFileSync(join(cwd,path),'\n')
+  }
+  const {status,result}=run(commit(guide,text))
+  assert.equal(status,0,JSON.stringify(result?.reasons))
+  assert.deepEqual(result.coverage,[{target:'receipts',checks:all}])
+  assert.deepEqual([result.metrics.started,result.metrics.passed,result.metrics.modelCalls],[5,5,0])
+  assert.equal(result.authoritative,false)
+})
+
 test('a small document change starts no probe and still binds the checkout',t=>{
   const {evidence,commit,run}=setup(t)
   const {status,result}=run(commit('README.md','second\n'))

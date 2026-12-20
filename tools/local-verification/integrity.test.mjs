@@ -157,7 +157,7 @@ test('shadow QA starts only for AF_QA_SHADOW=1 and leaves every required step un
     const {attempts}=JSON.parse(JSON.parse(readFileSync(history)).payload.replace(/"session":"[0-9a-f-]{36}"/g,'"session":"new"'))
     return {shadow:[existsSync(ran),existsSync(folder),line(result)],required:{status:result.status,stdout:result.stdout,
       stderr:result.stderr.split('\n').filter(text=>!text.startsWith('Shadow QA')),calls:readFileSync(calls,'utf8').split('\n').sort(),
-      attempts:attempts.map(({started,finished,receiptDigest,...rest})=>rest)}}
+      attempts:attempts.map(({started,finished,receipts,...rest})=>({...rest,runs:Object.keys(receipts??{})}))}}
   }
   const shown=[true,true,['Shadow QA, not a required check: {}']]
   const enabled=observe(), failed=observe({FAIL:'1'})
@@ -412,4 +412,144 @@ test('plain documents and copy are recorded in-process while code and policy cha
     const result=verify(range)
     assert.deepEqual(shown(result),{worker:true,parent:result.pid},file)
   }
+})
+
+function runReceipts(t) {
+  const {home,store,trust,base,head,run}=fixture(t)
+  const history=join(store,'pr-7.json')
+  const calls=join(home,'calls')
+  appendFileSync(join(home,'stand-in.cjs'),'\nrequire("node:fs").appendFileSync('+JSON.stringify(calls)
+    +',(role==="tools"?args.includes("--plan")?"plan":args[5]:role)+"\\n")\n')
+  const exec=(args,extra={})=>run(join(store,'verify.mjs'),args,{BASE:base,HEAD:head,...extra})
+  const proof=task=>join(trust,digest(['fixture',task,head].join('\0'))+'.json')
+  const verify=task=>{
+    const result=exec(['7',task])
+    assert.equal(result.status,0,result.stderr)
+  }
+  const check=(task,expected)=>{
+    const result=exec(['complete','codex','7',task])
+    if (expected) {
+      assert.equal(result.status,1,result.stdout)
+      assert.equal(result.stderr,expected+'\n')
+    } else {
+      assert.equal(result.status,0,result.stderr)
+      const bound=JSON.parse(result.stdout)
+      assert.deepEqual([bound.task,bound.head,bound.regressions],[task,head,2])
+    }
+  }
+  const record=()=>JSON.parse(JSON.parse(readFileSync(history)).payload)
+  const sign=value=>seal(value,readFileSync(join(store,'signing.pem')))
+  return {exec,verify,check,proof,record,sign,history,calls,home}
+}
+
+test('one approved change retains separate signed results for every verified run',t=>{
+  const {verify,check,proof,record,calls}=runReceipts(t)
+  const tasks=['a','b','__proto__']
+  const original=[]
+  for (const task of tasks) {
+    verify(task)
+    original.push(readFileSync(proof(task)))
+    for (const [i,file] of original.entries()) {
+      check(tasks[i])
+      assert.deepEqual(readFileSync(proof(tasks[i])),file)
+    }
+  }
+  assert.deepEqual(readFileSync(calls,'utf8').trim().split('\n').sort(),['claude','agy','plan','plan','plan',...tasks].sort())
+  assert.equal(record().attempts.length,1)
+  copyFileSync(proof('a'),proof('b'))
+  check('b','not_current')
+  rmSync(proof('a'))
+  check('a','not_current')
+  check('__proto__')
+})
+
+test('preflight failures keep the previous signed results until the status is pending',t=>{
+  const {exec,verify,check,proof,history,home}=runReceipts(t)
+  verify('a')
+  const before=[history,proof('a')].map(file=>readFileSync(file))
+  const gh=join(home,'gh')
+  const script=readFileSync(gh,'utf8')
+  for (const pattern of ['*/branches/main','*/statuses/*']) {
+    writeFileSync(gh,script.replace('case "$*" in','case "$*" in\n'+pattern+') exit 1 ;;'))
+    const result=exec(['7','a'])
+    writeFileSync(gh,script)
+    assert.equal(result.status,1)
+    assert.deepEqual([history,proof('a')].map(file=>readFileSync(file)),before)
+    check('a')
+  }
+})
+
+test('a failed regression blocks earlier results and a later pass does not revive them',t=>{
+  const {exec,verify,check,proof}=runReceipts(t)
+  verify('a')
+  verify('b')
+  const old=readFileSync(proof('b'))
+  assert.equal(exec(['7','b'],{FAIL:'1'}).status,1)
+  check('a','not_current')
+  writeFileSync(proof('b'),old)
+  check('b','not_current')
+  verify('c')
+  check('a','not_current')
+  check('b','not_current')
+  check('c')
+})
+
+test('a signed single-run history survives a new run but cannot override a reissue',t=>{
+  const {verify,check,proof,record,sign,history}=runReceipts(t)
+  verify('legacy')
+  const prior=record()
+  const old=prior.attempts[0]
+  const payload=JSON.parse(JSON.parse(readFileSync(proof('legacy'))).payload)
+  const legacy=sign({...payload,issued:payload.issued-10})
+  save(proof('legacy'),legacy)
+  delete old.receipts
+  delete old.receiptBase
+  old.receiptDigest=digest(legacy.payload)
+  save(history,sign(prior))
+  check('legacy')
+  verify('later')
+  check('legacy')
+  verify('legacy')
+  check('later')
+  check('legacy')
+  save(proof('legacy'),legacy)
+  check('legacy','not_current')
+  check('later')
+})
+
+test('signed receipt indexes reject revoked, replaced and untrusted entries',t=>{
+  const {verify,check,proof,record,sign,history}=runReceipts(t)
+  verify('a')
+  verify('b')
+  const pristine=readFileSync(history)
+  const prior=record()
+  const last=prior.attempts[0]
+  delete last.receipts[digest('a')]
+  save(history,sign(prior))
+  check('a','not_current')
+  check('b')
+  last.receiptBase='a'.repeat(40)
+  save(history,sign(prior))
+  check('b','not_current')
+  const tampered=JSON.parse(pristine)
+  save(history,{...tampered,payload:tampered.payload+' '})
+  check('b','invalid_history_signature')
+  writeFileSync(history,pristine)
+  const envelope=JSON.parse(readFileSync(proof('b')))
+  save(proof('b'),{...envelope,payload:envelope.payload+' '})
+  check('b','invalid_signature')
+  save(proof('b'),sign({...JSON.parse(envelope.payload),issued:Math.floor(Date.now()/1000)-60}))
+  check('b','not_current')
+  check('a')
+})
+
+test('a mismatched regression result is never signed or published',t=>{
+  const {exec,verify,check,proof,home}=runReceipts(t)
+  verify('a')
+  writeFileSync(join(home,'stand-in.cjs'),standIn.replace('project,run,head:head_sha','project,run:"other",head:head_sha'))
+  const result=exec(['7','b'])
+  assert.equal(result.status,1)
+  assert.match(result.stderr,/wrong_execution/)
+  assert.equal(existsSync(proof('b')),false)
+  check('a','not_current')
 })
