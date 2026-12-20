@@ -124,9 +124,32 @@ public struct ProjectSessionView: View {
                 }
 
                 if !state.reportedTodoLists.isEmpty || !state.observedSubagents.isEmpty {
+                    let connectionAllowsControl = connectionStore.map {
+                        $0.state.activeProfile != nil && !$0.state.requiresRepair
+                    } ?? true
                     SessionProgressObservationCard(
                         reportedTodoLists: state.reportedTodoLists,
-                        observedSubagents: state.observedSubagents
+                        observedSubagents: state.observedSubagents,
+                        subagentStopPhases: state.subagentStopPhases,
+                        canStopSubagent: { child in
+                            connectionAllowsControl
+                                && state.canStopSubagent(
+                                    child,
+                                    sessionScope: sessionScope,
+                                    estopActive: estopActive,
+                                    hostMode: hostMode
+                                )
+                        },
+                        onStopSubagent: { child in
+                            store.send(
+                                .stopSubagent(
+                                    itemId: child.id,
+                                    sessionScope: sessionScope,
+                                    estopActive: estopActive,
+                                    hostMode: hostMode
+                                )
+                            )
+                        }
                     )
                 }
 
@@ -238,6 +261,7 @@ public struct ProjectSessionView: View {
         .onChange(of: hostId) { _, _ in
             showRecallSearch = false
             isVerifyingQuotes = false
+            store.send(.clearSubagentControls)
         }
         .sheet(isPresented: $showRecallSearch) {
             if let projectsStore, let connectionStore {
@@ -287,7 +311,11 @@ public struct ProjectSessionView: View {
         store: ProjectSessionStore,
         onRefresh: (@MainActor () -> Void)? = nil
     ) {
-        guard newPhase == .active, oldPhase != .active else { return }
+        if newPhase != .active {
+            store.send(.clearSubagentControls)
+            return
+        }
+        guard oldPhase != .active else { return }
         store.send(.forceRefresh)
         onRefresh?()
     }
@@ -307,6 +335,10 @@ public struct ProjectSessionView: View {
         case .resync:
             store.send(.realtimeResync)
             onRefresh?()
+        case .subagentUpdated(_, let subagent):
+            store.send(.realtimeSubagentUpdated(subagent))
+        case .disconnected:
+            store.send(.realtimeDisconnected)
         }
     }
 
@@ -557,13 +589,22 @@ public struct SessionProgressObservationCard: View {
     @Environment(\.colorScheme) private var colorScheme
     private let reportedTodoLists: [SessionReportedTodoList]
     private let observedSubagents: [SessionObservedSubagent]
+    private let subagentStopPhases: [String: SubagentStopPhase]
+    private let canStopSubagent: (SessionObservedSubagent) -> Bool
+    private let onStopSubagent: ((SessionObservedSubagent) -> Void)?
 
     public init(
         reportedTodoLists: [SessionReportedTodoList],
-        observedSubagents: [SessionObservedSubagent]
+        observedSubagents: [SessionObservedSubagent],
+        subagentStopPhases: [String: SubagentStopPhase] = [:],
+        canStopSubagent: @escaping (SessionObservedSubagent) -> Bool = { _ in false },
+        onStopSubagent: ((SessionObservedSubagent) -> Void)? = nil
     ) {
         self.reportedTodoLists = reportedTodoLists
         self.observedSubagents = observedSubagents
+        self.subagentStopPhases = subagentStopPhases
+        self.canStopSubagent = canStopSubagent
+        self.onStopSubagent = onStopSubagent
     }
 
     public var body: some View {
@@ -652,6 +693,42 @@ public struct SessionProgressObservationCard: View {
                                         .font(AgentFlowFont.monoXxs)
                                         .foregroundStyle(palette.fg3)
                                 }
+                            }
+                            let stopPhase = subagentStopPhases[child.id]
+                            if let onStopSubagent, canStopSubagent(child) {
+                                Button("이 작업 멈추기") {
+                                    onStopSubagent(child)
+                                }
+                                .buttonStyle(SurfaceSecondaryButtonStyle())
+                                .accessibilityIdentifier("session-subagent-stop-\(child.childThreadId)")
+                            } else if case .stopping = stopPhase {
+                                HStack(spacing: AgentFlowSpace.u1_5) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("멈춤 요청 중…")
+                                        .font(AgentFlowFont.xxs)
+                                        .foregroundStyle(palette.fg2)
+                                }
+                                .accessibilityIdentifier("session-subagent-stopping-\(child.childThreadId)")
+                            } else if case .requested = stopPhase {
+                                StatusPill(text: "멈춤 요청됨", tone: .needs)
+                                    .accessibilityIdentifier("session-subagent-stop-requested-\(child.childThreadId)")
+                            } else if case .unknown = stopPhase {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                    StatusPill(text: "전달 결과 불명", tone: .needs)
+                                    Text("자동 재시도하지 않습니다. 최신 상태를 확인해 주세요.")
+                                        .font(AgentFlowFont.xxxs)
+                                        .foregroundStyle(palette.fg3)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .accessibilityIdentifier("session-subagent-stop-unknown-\(child.childThreadId)")
+                            }
+                            if case .notice(let noticeText) = stopPhase {
+                                Text(noticeText)
+                                    .font(AgentFlowFont.xxxs)
+                                    .foregroundStyle(palette.fg2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("session-subagent-stop-notice-\(child.childThreadId)")
                             }
                         }
                         .padding(AgentFlowSpace.u2_5)

@@ -1790,6 +1790,39 @@ public final class AppStores {
                         dispatch(.interruptFailed(sessionId: sessionId, message: Self.errorMessage(error)))
                     }
                 }
+            case .postStopSubagent(let sessionId, let itemId, let controlId):
+                Task {
+                    do {
+                        let status = try await projectRepo.stopSubagent(
+                            sessionId: sessionId,
+                            itemId: itemId,
+                            controlId: controlId
+                        )
+                        dispatch(.subagentStopAccepted(
+                            sessionId: sessionId,
+                            itemId: itemId,
+                            controlId: controlId,
+                            status: status
+                        ))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        let code: String?
+                        if case DomainError.serverRefused(let refusedCode, _) = error {
+                            code = refusedCode
+                        } else if case DomainError.unauthorized = error {
+                            code = "unauthorized"
+                        } else {
+                            code = nil
+                        }
+                        dispatch(.subagentStopFailed(
+                            sessionId: sessionId,
+                            itemId: itemId,
+                            controlId: controlId,
+                            code: code,
+                            message: Self.errorMessage(error)
+                        ))
+                    }
+                }
             }
         }
     }

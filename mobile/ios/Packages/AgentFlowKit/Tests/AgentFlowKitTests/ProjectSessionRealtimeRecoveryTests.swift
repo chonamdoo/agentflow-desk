@@ -440,6 +440,10 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 state = reducer.reduce(state: state, intent: .realtimeProgress(turnId: tid, label: label)).state
             case .resync:
                 state = reducer.reduce(state: state, intent: .realtimeResync).state
+            case .subagentUpdated(_, let subagent):
+                state = reducer.reduce(state: state, intent: .realtimeSubagentUpdated(subagent)).state
+            case .disconnected:
+                state = reducer.reduce(state: state, intent: .realtimeDisconnected).state
             }
         }
         XCTAssertTrue(state.livenessGuard.isTurnTerminal("turn-A"))
@@ -525,7 +529,7 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         var received: [DeskSessionEvent] = []
         for await event in client.streamSessionEvents(sessionId: sessionId) {
             received.append(event)
-            if received.count == 6 {
+            if received.count == 7 {
                 break
             }
         }
@@ -534,6 +538,7 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         XCTAssertEqual(socket2.recordedSentTexts(), [#"{"type":"subscribe","fromSeq":921}"#])
         XCTAssertEqual(received, [
             .progress(sessionId: sessionId, turnId: turnId, label: "명령 실행 중..."),
+            .disconnected(sessionId: sessionId),
             .resync(sessionId: sessionId),
             .resync(sessionId: sessionId),
             .terminal(sessionId: sessionId, turnId: turnId),
@@ -975,6 +980,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 dispatch(.messageSent(sessionId: sid, sentText: text, sendToken: token))
             case .postInterruptSession(let sid):
                 dispatch(.sessionInterrupted(sessionId: sid))
+            case .postStopSubagent(let sid, let itemId, let controlId):
+                dispatch(.subagentStopAccepted(sessionId: sid, itemId: itemId, controlId: controlId, status: .requested))
             }
         }
 
