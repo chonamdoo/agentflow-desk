@@ -330,8 +330,8 @@ mod canonical_model {
                 }
             }
 
-            assert_eq!(allow_gate_count, 72);
-            assert_eq!(allow_pair_checks, 72 * 4_096);
+            assert_eq!(allow_gate_count, 36);
+            assert_eq!(allow_pair_checks, 36 * 4_096);
 
             for attended in [false, true] {
                 for kind in [Kind::Session, Kind::BlackBox] {

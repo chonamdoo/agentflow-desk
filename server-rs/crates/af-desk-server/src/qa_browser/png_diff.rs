@@ -780,8 +780,12 @@ mod tests {
         assert_eq!(diff.total_pixels, 2);
 
         let fixed_huffman_1x1 = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x04\x00\x00\x00\xb5\x1c\x0c\x02\x00\x00\x00\x0bIDATx\xda\x63\xfc\xff\x1f\x00\x03\x03\x02\x00\xef\x97\xdd\x97\x00\x00\x00\x00IEND\xaeB\x60\x82";
-        let self_diff =
-            compare_pngs(fixed_huffman_1x1, fixed_huffman_1x1, DEFAULT_PIXEL_THRESHOLD).unwrap();
+        let self_diff = compare_pngs(
+            fixed_huffman_1x1,
+            fixed_huffman_1x1,
+            DEFAULT_PIXEL_THRESHOLD,
+        )
+        .unwrap();
         assert_eq!(self_diff.changed_pixels, 0);
         assert_eq!(self_diff.total_pixels, 1);
     }
