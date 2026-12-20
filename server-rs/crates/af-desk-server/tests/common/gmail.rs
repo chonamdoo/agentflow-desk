@@ -78,6 +78,8 @@ pub async fn provider(server: &RunningServer) -> Arc<Service> {
                                         } else if query.contains("offline") {
                                             status = 503;
                                             json!({"error":"PRIVATE_ERROR"})
+                                        } else if query.contains("paged") {
+                                            json!({"messages":[{"id":"chosen"}],"nextPageToken":"more"})
                                         } else if query.contains("ambiguous") {
                                             json!({"messages":[{"id":"chosen"},{"id":"twin"}]})
                                         } else if query.contains("workflow") {

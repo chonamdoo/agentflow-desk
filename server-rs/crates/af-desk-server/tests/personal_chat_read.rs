@@ -97,6 +97,8 @@ async fn private_list_and_confirmed_follow_up_never_reuse_rows_or_launch_tools()
     assert_eq!(status, StatusCode::OK, "{}", opened["error"]);
     assert_ne!(opened["result"]["source"], result["source"]);
     assert_eq!(opened["result"]["untrusted"], true);
+    assert!(opened["result"]["nextCursor"].is_null());
+    assert_eq!(opened["summary"], "다시 확인한 메일 한 건을 열었습니다.");
     assert!(
         opened["result"]["items"][0]["text"]
             .as_str()
@@ -237,7 +239,17 @@ async fn incomplete_ambiguous_and_failed_searches_cannot_open_mail_or_masquerade
     let (_, again) = send(&s, Method::POST, CHAT, query(&id, "first", "workflow")).await;
     assert_eq!(provider.calls.lock().unwrap().len(), 6);
     assert_ne!(again["result"]["source"], page["result"]["source"]);
-    for term in ["today", "workflow", "empty", "ambiguous"] {
+    let (status, paged) = send(&s, Method::POST, CHAT, query(&id, "page", "paged")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(paged["result"]["status"], "ok");
+    assert_eq!(paged["result"]["missing"], 0);
+    assert!(paged["result"]["nextCursor"].is_string());
+    assert_eq!(paged["result"]["items"][0]["subject"], "Selected");
+    assert_eq!(
+        paged["summary"],
+        "메일 1건을 확인했습니다. 다음 페이지가 있습니다."
+    );
+    for term in ["today", "workflow", "empty", "ambiguous", "paged"] {
         let mut detail = query(&id, "read", term);
         detail["personalRead"]["operation"] = json!("mail.read");
         detail["personalRead"]["args"] = json!({"search":detail["personalRead"]["args"],"target":{"subject":if term=="workflow"{"Not the same"}else if term=="today"{"Subject"}else{"Selected"},"sender":item["sender"],"receivedAt":item["receivedAt"]}});
