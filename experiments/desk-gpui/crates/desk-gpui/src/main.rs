@@ -3213,6 +3213,8 @@ impl DeskApp {
                                 .on_transport_closed(failure.reason.clone());
                             app.factory_stop
                                 .update(cx, |control, cx| control.bind(None, cx));
+                            app.settings_pane
+                                .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                             app.remote_attach_progress = Some(failure.to_progress());
                             app.qa_pane.update(cx, |pane, cx| {
                                 pane.connected = false;
@@ -7165,6 +7167,7 @@ impl DeskApp {
                 b_updates_seq.refresh_updates_with_seq(refresh, seq);
             }));
             pane.set_backend_context(settings_client_slot, settings_runtime);
+            pane.set_realtime_slot(backend.shared_realtime_slot());
             pane
         });
         cx.observe(&pane, |this, _, cx| {
@@ -7641,6 +7644,7 @@ impl DeskApp {
                         .update(cx, |control, cx| control.refresh(cx));
                     self.settings_pane
                         .update(cx, |pane, cx| pane.personal_capability_changed(cx));
+                    self.backend.refresh_snapshot();
                 }
                 self.surface_state.on_heartbeat_ok(current_hms());
                 self.qa_pane.update(cx, |pane, cx| {
@@ -7691,6 +7695,7 @@ impl DeskApp {
                         if was_disconnected {
                             self.settings_pane
                                 .update(cx, |pane, cx| pane.personal_capability_changed(cx));
+                            self.backend.refresh_snapshot();
                             if let Some(active_sid) = self.active_session_id.clone() {
                                 let pane_active = {
                                     let pane = self.thread_pane.read(cx);

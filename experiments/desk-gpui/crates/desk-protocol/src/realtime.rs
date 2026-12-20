@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
@@ -11,6 +13,7 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::client::DeskClient;
+use crate::config::SessionGate;
 use crate::digest::sha256_u64;
 use crate::error::DeskError;
 use crate::provider_accounts::{ProviderFailoverEvent, parse_provider_failover_event};
@@ -307,6 +310,9 @@ pub struct RealtimeHandle {
     notice_tx: broadcast::Sender<RealtimeNotice>,
     shutdown_tx: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
+    gate: SessionGate,
+    snapshot_epoch: Arc<AtomicU64>,
+    applied_capabilities_epoch: Arc<AtomicU64>,
 }
 
 impl RealtimeHandle {
@@ -315,16 +321,50 @@ impl RealtimeHandle {
         self.state_rx.clone()
     }
 
+    pub fn same_connection(&self, gate: &SessionGate) -> bool {
+        self.gate.same_connection(gate)
+    }
+
+    pub fn begin_snapshot_fetch(&self) -> u64 {
+        self.snapshot_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Merges a freshly fetched HTTP snapshot into the live state channel without regressing newer WS sequence numbers.
     pub fn replace_snapshot(&self, snapshot: Snapshot) -> DeskState {
+        let epoch = self.begin_snapshot_fetch();
+        self.replace_snapshot_for_epoch(epoch, snapshot)
+    }
+
+    pub fn replace_snapshot_for_epoch(&self, epoch: u64, snapshot: Snapshot) -> DeskState {
         self.state_tx.send_modify(|state| {
+            let prev = self.applied_capabilities_epoch.load(Ordering::Acquire);
+            let apply_caps = epoch >= prev;
+            if apply_caps {
+                self.applied_capabilities_epoch
+                    .store(epoch, Ordering::Release);
+            }
             if snapshot.seq >= state.last_seq {
-                state.last_seq = snapshot.seq;
-                state.inbox = snapshot.inbox.clone();
-                state.snapshot = Some(snapshot);
+                let preserved_caps = (!apply_caps)
+                    .then(|| {
+                        state
+                            .snapshot
+                            .as_ref()
+                            .and_then(|cur| cur.capabilities.clone())
+                    })
+                    .flatten();
+                let mut next = snapshot;
+                if !apply_caps {
+                    next.capabilities = preserved_caps;
+                }
+                state.last_seq = next.seq;
+                state.inbox = next.inbox.clone();
+                state.snapshot = Some(next);
             } else if let Some(current) = state.snapshot.as_mut() {
                 current.runner = snapshot.runner;
                 current.runners = snapshot.runners;
+                if apply_caps {
+                    current.capabilities = snapshot.capabilities;
+                }
             }
         });
         self.state_rx.borrow().clone()
@@ -392,6 +432,8 @@ impl RealtimeClient {
         let _ = notice_tx.send(RealtimeNotice::SnapshotLoaded { seq: initial_seq });
 
         let jitter_seed = initial_jitter_seed(self.client.config().base_url().as_str());
+        let snapshot_epoch = Arc::new(AtomicU64::new(0));
+        let applied_capabilities_epoch = Arc::new(AtomicU64::new(0));
         let runner = RealtimeLoop {
             client: self.client.clone(),
             options: self.options,
@@ -399,6 +441,8 @@ impl RealtimeClient {
             state_tx: state_tx.clone(),
             notice_tx: notice_tx.clone(),
             shutdown_rx,
+            snapshot_epoch: Arc::clone(&snapshot_epoch),
+            applied_capabilities_epoch: Arc::clone(&applied_capabilities_epoch),
         };
         let task = tokio::spawn(runner.run());
 
@@ -408,6 +452,9 @@ impl RealtimeClient {
             notice_tx,
             shutdown_tx,
             task: Some(task),
+            gate: self.client.gate().clone(),
+            snapshot_epoch,
+            applied_capabilities_epoch,
         })
     }
 }
@@ -419,6 +466,8 @@ struct RealtimeLoop {
     state_tx: watch::Sender<DeskState>,
     notice_tx: broadcast::Sender<RealtimeNotice>,
     shutdown_rx: watch::Receiver<bool>,
+    snapshot_epoch: Arc<AtomicU64>,
+    applied_capabilities_epoch: Arc<AtomicU64>,
 }
 
 impl RealtimeLoop {
@@ -640,7 +689,8 @@ impl RealtimeLoop {
                 }
             }
             WsServerMessage::Resync { reason, .. } => {
-                let snap = self.client.get_snapshot().await?;
+                let epoch = self.snapshot_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                let mut snap = self.client.get_snapshot().await?;
                 let next_seq = snap.seq;
                 let next_inbox = snap.inbox.clone();
                 let open_inbox_count = next_inbox
@@ -649,6 +699,16 @@ impl RealtimeLoop {
                     .count();
                 let mut effective_seq = next_seq;
                 self.state_tx.send_modify(|state| {
+                    let prev = self.applied_capabilities_epoch.load(Ordering::Acquire);
+                    if epoch >= prev {
+                        self.applied_capabilities_epoch
+                            .store(epoch, Ordering::Release);
+                    } else {
+                        snap.capabilities = state
+                            .snapshot
+                            .as_ref()
+                            .and_then(|cur| cur.capabilities.clone());
+                    }
                     state.resync_count += 1;
                     effective_seq = if reason == ResyncReason::ServerRestarted {
                         next_seq

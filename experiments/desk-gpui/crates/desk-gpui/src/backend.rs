@@ -2249,6 +2249,10 @@ impl BackendController {
         self.client_slot.clone()
     }
 
+    pub(crate) fn shared_realtime_slot(&self) -> Arc<Mutex<Option<RealtimeHandle>>> {
+        self.realtime_slot.clone()
+    }
+
     pub(crate) fn connection_generation(&self) -> u64 {
         self.realtime_gen.load(Ordering::Acquire)
     }
@@ -10511,6 +10515,13 @@ async fn refresh_connection_snapshot(
     tx: &async_channel::Sender<BackendMsg>,
     scope: Option<(&AtomicU64, u64)>,
 ) {
+    let fetch_epoch = {
+        let guard = rt_slot.lock().expect("realtime slot");
+        guard
+            .as_ref()
+            .filter(|handle| handle.same_connection(client.gate()))
+            .map(RealtimeHandle::begin_snapshot_fetch)
+    };
     let Ok(snap) = client.get_snapshot().await else {
         return;
     };
@@ -10520,7 +10531,14 @@ async fn refresh_connection_snapshot(
             return;
         }
         if let Some(handle) = guard.as_ref() {
-            handle.replace_snapshot(snap)
+            if handle.same_connection(client.gate()) {
+                match fetch_epoch {
+                    Some(epoch) => handle.replace_snapshot_for_epoch(epoch, snap),
+                    None => handle.replace_snapshot(snap),
+                }
+            } else {
+                return;
+            }
         } else {
             let inbox = snap.inbox.clone();
             let seq = snap.seq;

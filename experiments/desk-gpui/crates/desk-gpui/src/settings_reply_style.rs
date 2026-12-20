@@ -349,6 +349,16 @@ impl SettingsPane {
         };
         let gate = client.gate().clone();
         let cycle = gate.connection_cycle();
+        let realtime_slot = self.realtime_slot.clone();
+        let fetch_epoch = realtime_slot
+            .as_ref()
+            .and_then(|slot| slot.lock().ok())
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|handle| handle.same_connection(&gate))
+                    .map(desk_protocol::RealtimeHandle::begin_snapshot_fetch)
+            });
         let probe = self.personal.begin_capability_refetch();
         let (tx, rx) = async_channel::bounded(1);
         let worker = client;
@@ -362,7 +372,27 @@ impl SettingsPane {
                 let _ = tx.send(None).await;
                 return;
             }
-            let _ = tx.send(result.and_then(|snap| snap.capabilities)).await;
+            let capabilities = if let Some(snap) = result {
+                let caps = snap.capabilities.clone();
+                if let Some(slot) = realtime_slot.as_ref()
+                    && let Ok(guard) = slot.lock()
+                    && let Some(handle) = guard.as_ref()
+                    && handle.same_connection(worker.gate())
+                {
+                    match fetch_epoch {
+                        Some(epoch) => {
+                            let _ = handle.replace_snapshot_for_epoch(epoch, snap);
+                        }
+                        None => {
+                            let _ = handle.replace_snapshot(snap);
+                        }
+                    }
+                }
+                caps
+            } else {
+                None
+            };
+            let _ = tx.send(capabilities).await;
         });
         self.personal.capability_task = Some(task.abort_handle());
         cx.spawn(async move |this, cx| {
@@ -1302,5 +1332,42 @@ mod tests {
             Some(&unmasked),
             CapabilityId::PersonalAssistReplyStyle
         ));
+    }
+
+    #[test]
+    fn confirmed_available_refetch_keeps_open_input_when_subsequent_available_snapshot_arrives() {
+        let gate = desk_protocol::SessionGate::open();
+        let avail = available_caps();
+        let mut editor = Editor {
+            entered: true,
+            ..Default::default()
+        };
+        let probe = editor.begin_capability_refetch();
+        assert!(editor.finish_capability_refetch(&probe, true, Some(&avail)));
+        assert!(editor.available(SettingsTab::General, Some(&avail)));
+
+        editor.connected = Some((gate.clone(), gate.connection_cycle()));
+        let load = editor.begin();
+        editor.complete(&load, Some(style_for("a")), false);
+        editor.input.replace_text_in_range(None, "작성 중 예문");
+        editor.draft.reopen(true);
+        editor
+            .draft_buffer_mut(SettingsTextField::PersonalDraftRequest)
+            .unwrap()
+            .replace_text_in_range(None, "작성 중 요청");
+
+        let subsequent = editor.mask_blocked_capability(avail.clone());
+        assert!(desk_protocol::is_capability_available(
+            Some(&subsequent),
+            CapabilityId::PersonalAssistReplyStyle
+        ));
+        assert!(editor.available(SettingsTab::General, Some(&subsequent)));
+        assert_eq!(editor.input.text(), "작성 중 예문");
+        assert_eq!(
+            editor
+                .draft_buffer(SettingsTextField::PersonalDraftRequest)
+                .text(),
+            "작성 중 요청"
+        );
     }
 }

@@ -1,13 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use desk_protocol::{
-    AfState, AppliedEvent, DeskClient, DeskConfig, HostDeploymentKind,
+    AfState, AppliedEvent, CAPABILITIES_SCHEMA, Capabilities, CapabilityId, CapabilityState,
+    CapabilityUnavailableReason, DeskClient, DeskConfig, HostDeploymentKind,
     McpMarketplaceCatalogResponse, McpMarketplaceHostKind, McpMarketplaceInstallsResponse, Project,
     ProviderAccountsListResponse, ProviderInfo, RawEventEnvelope, RealtimeClient, RealtimeNotice,
     RealtimeOptions, RunnerConnectionStatus, RunnerState, Session, SessionStatus, Snapshot,
-    apply_domain_event, classify_realtime_event_notices,
+    apply_domain_event, classify_realtime_event_notices, is_capability_available,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -526,6 +527,198 @@ async fn realtime_handle_replace_snapshot_prevents_stale_resurrection_after_ws_e
         after_ws.snapshot.as_ref().unwrap().runner.providers[0].capabilities["models"][0]["id"],
         "gpt-6.0-live",
         "subsequent WS event must never resurrect stale pre-refresh models"
+    );
+
+    handle.shutdown().await;
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn replace_snapshot_for_epoch_updates_capabilities_below_last_seq_and_blocks_older_stale_snapshot()
+ {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let send_first_event = Arc::new(Notify::new());
+    let send_first_event_srv = send_first_event.clone();
+    let send_second_event = Arc::new(Notify::new());
+    let send_second_event_srv = send_second_event.clone();
+
+    let unavailable_caps = Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items: BTreeMap::from([(
+            CapabilityId::PersonalAssistReplyStyle.id().to_string(),
+            CapabilityState::Unavailable {
+                reason: CapabilityUnavailableReason::Disabled,
+            },
+        )]),
+    };
+    let available_caps = Capabilities {
+        schema: CAPABILITIES_SCHEMA,
+        items: BTreeMap::from([(
+            CapabilityId::PersonalAssistReplyStyle.id().to_string(),
+            CapabilityState::Available,
+        )]),
+    };
+
+    let mut initial = sample_snapshot(10, "gpt-5.0-old", false);
+    initial.capabilities = Some(unavailable_caps.clone());
+    let initial_body = serde_json::to_string(&initial).unwrap();
+
+    let server = tokio::spawn(async move {
+        {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut req = String::new();
+            reader.read_line(&mut req).await.unwrap();
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).await.unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                initial_body.len(),
+                initial_body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        }
+
+        let (ws_tcp, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(ws_tcp).await.unwrap();
+        let hello = json!({
+            "type": "hello",
+            "protocolVersion": 1,
+            "serverVersion": "1.0.0",
+            "seq": 10
+        });
+        ws.send(Message::Text(hello.to_string().into()))
+            .await
+            .unwrap();
+        let _sub = ws.next().await;
+
+        send_first_event_srv.notified().await;
+        let first_event = json!({
+            "type": "events",
+            "events": [{
+                "seq": 11,
+                "sessionId": null,
+                "type": "providers.updated",
+                "payload": { "provider": "codex", "reason": "first" },
+                "ts": "2026-11-29T01:05:00.000Z"
+            }]
+        });
+        ws.send(Message::Text(first_event.to_string().into()))
+            .await
+            .unwrap();
+
+        send_second_event_srv.notified().await;
+        let second_event = json!({
+            "type": "events",
+            "events": [{
+                "seq": 12,
+                "sessionId": null,
+                "type": "providers.updated",
+                "payload": { "provider": "codex", "reason": "second" },
+                "ts": "2026-11-29T01:06:00.000Z"
+            }]
+        });
+        ws.send(Message::Text(second_event.to_string().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = ws.close(None).await;
+    });
+
+    let cfg = DeskConfig::new(format!("http://{addr}"), TEST_TOKEN).unwrap();
+    let client = DeskClient::new(cfg).unwrap();
+    let handle = RealtimeClient::with_options(
+        client,
+        RealtimeOptions {
+            heartbeat_interval: Duration::from_secs(30),
+            ..RealtimeOptions::default()
+        },
+    )
+    .start()
+    .await
+    .unwrap();
+
+    let mut state_rx = handle.state();
+    let mut notices = handle.subscribe_notices();
+
+    send_first_event.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(
+                notices.recv().await,
+                Ok(RealtimeNotice::ProvidersUpdated { reason: Some(r), .. }) if r == "first"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(state_rx.borrow_and_update().last_seq, 11);
+
+    let older_epoch = handle.begin_snapshot_fetch();
+    let newer_epoch = handle.begin_snapshot_fetch();
+
+    let mut available_snap = sample_snapshot(10, "gpt-6.0-live", false);
+    available_snap.capabilities = Some(available_caps);
+    let after_newer = handle.replace_snapshot_for_epoch(newer_epoch, available_snap);
+    assert_eq!(after_newer.last_seq, 11);
+    assert!(
+        is_capability_available(
+            after_newer
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.capabilities.as_ref()),
+            CapabilityId::PersonalAssistReplyStyle,
+        ),
+        "fresh capabilities must apply even when snapshot.seq < state.last_seq"
+    );
+
+    let mut stale_unavailable_snap = sample_snapshot(11, "gpt-5.0-stale", false);
+    stale_unavailable_snap.capabilities = Some(unavailable_caps);
+    let after_older = handle.replace_snapshot_for_epoch(older_epoch, stale_unavailable_snap);
+    assert!(
+        is_capability_available(
+            after_older
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.capabilities.as_ref()),
+            CapabilityId::PersonalAssistReplyStyle,
+        ),
+        "older in-flight snapshot must not overwrite newer available capability with stale unavailable"
+    );
+
+    send_second_event.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(
+                notices.recv().await,
+                Ok(RealtimeNotice::ProvidersUpdated { reason: Some(r), .. }) if r == "second"
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let after_ws = state_rx.borrow_and_update().clone();
+    assert_eq!(after_ws.last_seq, 12);
+    assert!(
+        is_capability_available(
+            after_ws
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.capabilities.as_ref()),
+            CapabilityId::PersonalAssistReplyStyle,
+        ),
+        "subsequent WS event must keep fresh available capability instead of stale unavailable"
     );
 
     handle.shutdown().await;

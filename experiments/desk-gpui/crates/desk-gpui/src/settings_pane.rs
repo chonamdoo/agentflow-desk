@@ -956,6 +956,7 @@ pub struct SettingsPane {
     cursor_blink: CursorBlink,
     pub(crate) layout_probe: Option<SettingsLayoutProbe>,
     client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
+    realtime_slot: Option<Arc<Mutex<Option<desk_protocol::RealtimeHandle>>>>,
     runtime: Option<Arc<Runtime>>,
     callbacks: SettingsPaneCallbacks,
 }
@@ -1033,6 +1034,7 @@ impl SettingsPane {
             cursor_blink: CursorBlink::default(),
             layout_probe: None,
             client_slot: None,
+            realtime_slot: None,
             runtime: None,
             callbacks,
         }
@@ -1045,6 +1047,13 @@ impl SettingsPane {
     ) {
         self.client_slot = Some(client_slot);
         self.runtime = Some(runtime);
+    }
+
+    pub fn set_realtime_slot(
+        &mut self,
+        realtime_slot: Arc<Mutex<Option<desk_protocol::RealtimeHandle>>>,
+    ) {
+        self.realtime_slot = Some(realtime_slot);
     }
 
     fn backend_client_and_runtime(&self) -> Option<(DeskClient, Arc<Runtime>)> {
