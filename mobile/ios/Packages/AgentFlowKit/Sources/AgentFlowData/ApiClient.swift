@@ -23,12 +23,107 @@ public struct ApiErrorEnvelope: Codable, Sendable {
     public let error: Detail?
 }
 
+public final class RealtimeConnectionIdStore: @unchecked Sendable {
+    private struct Entry {
+        let owner: UUID
+        let origin: String
+        let connectionId: String
+    }
+
+    private let lock = NSLock()
+    private var entry: Entry?
+
+    public init() {}
+
+    public static func sanitize(_ raw: String?) -> String? {
+        guard let raw,
+              !raw.isEmpty,
+              raw.trimmingCharacters(in: .whitespacesAndNewlines) == raw,
+              raw.utf8.allSatisfy({ (0x21...0x7E).contains($0) }) else {
+            return nil
+        }
+        return raw
+    }
+
+    private static func normalizedOrigin(for url: URL) -> String? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let rawScheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !rawScheme.isEmpty,
+              !host.isEmpty else {
+            return nil
+        }
+        let scheme: String
+        switch rawScheme {
+        case "ws":
+            scheme = "http"
+        case "wss":
+            scheme = "https"
+        default:
+            scheme = rawScheme
+        }
+        let port = components.port ?? (scheme == "https" ? 443 : (scheme == "http" ? 80 : nil))
+        return "\(scheme)://\(host):\(port ?? 0)"
+    }
+
+    @discardableResult
+    public func set(_ rawConnectionId: String?, baseURL: URL, owner: UUID) -> String? {
+        let clean = Self.sanitize(rawConnectionId)
+        let origin = Self.normalizedOrigin(for: baseURL)
+        return lock.withLock {
+            guard let clean, let origin else {
+                if entry?.owner == owner {
+                    entry = nil
+                }
+                return nil
+            }
+            entry = Entry(owner: owner, origin: origin, connectionId: clean)
+            return clean
+        }
+    }
+
+    public func connectionId(for baseURL: URL) -> String? {
+        guard let origin = Self.normalizedOrigin(for: baseURL) else {
+            return nil
+        }
+        return lock.withLock {
+            guard let entry, entry.origin == origin else {
+                return nil
+            }
+            return entry.connectionId
+        }
+    }
+
+    public var currentConnectionId: String? {
+        lock.withLock { entry?.connectionId }
+    }
+
+    public func clear(owner: UUID) {
+        lock.withLock {
+            if entry?.owner == owner {
+                entry = nil
+            }
+        }
+    }
+
+    public func clearAll() {
+        lock.withLock {
+            entry = nil
+        }
+    }
+}
+
 public final class AgentFlowAPIClient: Sendable {
+    public let connectionIdStore: RealtimeConnectionIdStore
     private let session: URLSession
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
 
-    public init(session: URLSession = .shared) {
+    public init(
+        session: URLSession = .shared,
+        connectionIdStore: RealtimeConnectionIdStore = RealtimeConnectionIdStore()
+    ) {
+        self.connectionIdStore = connectionIdStore
         self.session = session
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -245,6 +340,10 @@ public final class AgentFlowAPIClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let bearerToken, !bearerToken.isEmpty {
             request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+            if components.percentEncodedPath.hasPrefix("/api/"),
+               let connectionId = connectionIdStore.connectionId(for: baseURL) {
+                request.setValue(connectionId, forHTTPHeaderField: "X-AF-Connection-Id")
+            }
         }
         if let bodyData {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -297,6 +396,10 @@ public final class AgentFlowAPIClient: Sendable {
 
         guard let http = response as? HTTPURLResponse else {
             throw DomainError.networkFailure("Invalid HTTP response")
+        }
+
+        if http.statusCode == 401 || http.statusCode == 403 {
+            connectionIdStore.clearAll()
         }
 
         if classifyReplyStyle, !(200..<300).contains(http.statusCode) {

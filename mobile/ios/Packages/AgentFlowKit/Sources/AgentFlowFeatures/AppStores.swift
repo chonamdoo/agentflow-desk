@@ -171,6 +171,7 @@ public final class AppStores {
     private let evidenceRepo: any EvidenceRepository
     private let pushRepo: any PushRegistrationRepository
     private let qaRepo: any QaRepository
+    private let clearRealtimeConnectionId: @Sendable () -> Void
     private var connectionBoundary = ConnectionBoundaryTracker()
     private var inboxBoundary: InboxBoundaryTracker
     #if canImport(UserNotifications)
@@ -271,7 +272,12 @@ public final class AppStores {
         let accountFailoverRepo = container.accountFailoverRepository()
         let signer = container.biometricSigner()
         let roomRealtimeClient = container.roomRealtimeClient()
+        let apiClient = container.apiClient()
+        let clearRealtimeConnectionId: @Sendable () -> Void = {
+            apiClient.connectionIdStore.clearAll()
+        }
         self.roomRealtimeClient = roomRealtimeClient
+        self.clearRealtimeConnectionId = clearRealtimeConnectionId
         self.biometrics = biometrics
         self.signer = signer
         self.composerModelRepository = container.liveRepository()
@@ -304,7 +310,11 @@ public final class AppStores {
 
         let notifyIfUnauthorized: @MainActor (Error) -> Void = { error in
             if case DomainError.unauthorized = error {
+                clearRealtimeConnectionId()
                 connection.send(.sessionUnauthorized)
+            } else if case DomainError.serverRefused(let code, _) = error,
+                      code == "forbidden" || code == "mobile_readonly" || code == "http_403" {
+                clearRealtimeConnectionId()
             }
         }
 
@@ -1026,7 +1036,8 @@ public final class AppStores {
 
         self.projectSession = Self.makeProjectSessionStore(
             projectRepo: projectRepo,
-            notifyIfUnauthorized: notifyIfUnauthorized
+            notifyIfUnauthorized: notifyIfUnauthorized,
+            onClearRealtimeConnectionId: clearRealtimeConnectionId
         )
 
         let haltStore = HaltStore(initialState: GlobalHaltState(), reducer: GlobalHaltReducer()) { effect, dispatch in
@@ -1462,6 +1473,7 @@ public final class AppStores {
             requiresRepair: connection.state.requiresRepair
         )
         if shouldReset {
+            clearRealtimeConnectionId()
             checklistConnection.current += 1
             Self.resetStoresForConnectionBoundary(
                 bots: bots,
@@ -1516,6 +1528,10 @@ public final class AppStores {
     public func syncSessionScope() {
         syncInboxBoundary()
         let scope = connection.state.activeProfile?.scope
+        if scope != .standard {
+            clearRealtimeConnectionId()
+            projectSession.send(.clearSubagentControls)
+        }
         hostMode.send(.updateScope(scope))
         qa.send(.updateScope(scope))
         healthStudio.send(.updateScope(scope))
@@ -1665,7 +1681,8 @@ public final class AppStores {
 
     public static func makeProjectSessionStore(
         projectRepo: any ProjectRepository,
-        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in }
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void = { _ in },
+        onClearRealtimeConnectionId: @escaping @Sendable () -> Void = {}
     ) -> ProjectSessionStore {
         @MainActor final class FetchTaskBox {
             var activeFetch: Task<Void, Never>?
@@ -1685,6 +1702,14 @@ public final class AppStores {
                         return
                     } catch {
                         guard !Task.isCancelled else { return }
+                        if case DomainError.unauthorized = error {
+                            onClearRealtimeConnectionId()
+                            dispatch(.clearSubagentControls)
+                        } else if case DomainError.serverRefused(let code, _) = error,
+                                  code == "forbidden" || code == "mobile_readonly" || code == "http_403" {
+                            onClearRealtimeConnectionId()
+                            dispatch(.clearSubagentControls)
+                        }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
@@ -1823,6 +1848,8 @@ public final class AppStores {
                         ))
                     }
                 }
+            case .clearRealtimeConnectionId:
+                onClearRealtimeConnectionId()
             }
         }
     }

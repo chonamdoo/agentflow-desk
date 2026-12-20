@@ -634,4 +634,496 @@ final class SubagentStopControlTests: XCTestCase {
         XCTAssertFalse(store.state.isRealtimeConnected)
         XCTAssertNil(store.state.observedSubagents.first?.effectiveControlId)
     }
+
+    private actor TestGate {
+        private var open = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func release() {
+            open = true
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending {
+                waiter.resume()
+            }
+        }
+
+        func wait() async {
+            if open { return }
+            await withCheckedContinuation { continuation in
+                if open {
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+        }
+    }
+
+    private final class ConnectionIdTestSocket: DeskWebSocketConnection, @unchecked Sendable {
+        enum Step: Sendable {
+            case receive(String)
+            case wait(TestGate)
+            case fail(URLError.Code)
+            case suspendUntilCancelled
+        }
+
+        private let lock = NSLock()
+        private var steps: [Step]
+
+        init(steps: [Step]) {
+            self.steps = steps
+        }
+
+        func resume() {}
+
+        func receive() async throws -> URLSessionWebSocketTask.Message {
+            while true {
+                let next = lock.withLock { steps.isEmpty ? nil : steps.removeFirst() }
+                switch next {
+                case .receive(let text):
+                    return .string(text)
+                case .wait(let gate):
+                    await gate.wait()
+                    continue
+                case .fail(let code):
+                    throw URLError(code)
+                case .suspendUntilCancelled, nil:
+                    try await Task.sleep(for: .seconds(3600))
+                    throw CancellationError()
+                }
+            }
+        }
+
+        func send(_ message: URLSessionWebSocketTask.Message) async throws {}
+        func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+    }
+
+    private final class ConnectionIdTestTokenStore: SecureTokenStore, @unchecked Sendable {
+        private let lock = NSLock()
+        private var tokens: [String: String] = [:]
+
+        func saveToken(_ token: String, forKey key: String) throws {
+            lock.withLock { tokens[key] = token }
+        }
+
+        func loadToken(forKey key: String) -> String? {
+            lock.withLock { tokens[key] }
+        }
+
+        func deleteToken(forKey key: String) {
+            lock.withLock { _ = tokens.removeValue(forKey: key) }
+        }
+    }
+
+    private struct ConnectionIdStubSigner: BiometricSigner {
+        func createKeyIfNeeded() throws -> String { "stub-key" }
+        func existingPublicKey() -> String? { "stub-key" }
+        func sign(payload: String, reason: String) async -> Result<String, DomainError> { .success("stub-sig") }
+    }
+
+    private struct EmptyJsonResponse: Decodable, Sendable {}
+
+    private final class ConnectionIdCaptureURLProtocol: URLProtocol {
+        private static let lock = NSLock()
+        nonisolated(unsafe) private static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?
+        nonisolated(unsafe) private static var capturedRequests: [URLRequest] = []
+        nonisolated(unsafe) private static var capturedBodies: [Data?] = []
+
+        static func reset(handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)) {
+            lock.withLock {
+                self.handler = handler
+                self.capturedRequests = []
+                self.capturedBodies = []
+            }
+        }
+
+        static func snapshot() -> [(request: URLRequest, body: Data?)] {
+            lock.withLock {
+                zip(capturedRequests, capturedBodies).map { ($0, $1) }
+            }
+        }
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            let bodyData: Data?
+            if let direct = request.httpBody {
+                bodyData = direct
+            } else if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let read = stream.read(&buffer, maxLength: buffer.count)
+                    if read > 0 {
+                        data.append(buffer, count: read)
+                    } else {
+                        break
+                    }
+                }
+                bodyData = data.isEmpty ? nil : data
+            } else {
+                bodyData = nil
+            }
+
+            let activeHandler = Self.lock.withLock { () -> (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))? in
+                Self.capturedRequests.append(request)
+                Self.capturedBodies.append(bodyData)
+                return Self.handler
+            }
+
+            do {
+                guard let activeHandler else {
+                    throw URLError(.badServerResponse)
+                }
+                let (response, data) = try activeHandler(request)
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+
+        override func stopLoading() {}
+    }
+
+    private func makeCapturedURLSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ConnectionIdCaptureURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    func testHelloFrameParsingExtractsValidConnectionIdAndFailsClosedOnMissingOrInvalid() {
+        let valid = Data(#"{"type":"hello","protocolVersion":1,"serverVersion":"0.1.0","seq":42,"connectionId":"wsc_0123456789abcdef0123456789abcdef"}"#.utf8)
+        let parsedValid = DeskRealtimeFrameParser.helloFrame(from: valid)
+        XCTAssertEqual(parsedValid?.seq, 42)
+        XCTAssertEqual(parsedValid?.connectionId, "wsc_0123456789abcdef0123456789abcdef")
+
+        let omitted = Data(#"{"type":"hello","protocolVersion":1,"serverVersion":"0.1.0","seq":43}"#.utf8)
+        let parsedOmitted = DeskRealtimeFrameParser.helloFrame(from: omitted)
+        XCTAssertEqual(parsedOmitted?.seq, 43)
+        XCTAssertNil(parsedOmitted?.connectionId)
+
+        let invalidPayloads = [
+            #"{"type":"hello","protocolVersion":1,"seq":44,"connectionId":""}"#,
+            #"{"type":"hello","protocolVersion":1,"seq":44,"connectionId":" wsc_0123456789abcdef0123456789abcdef "}"#,
+            #"{"type":"hello","protocolVersion":1,"seq":44,"connectionId":"wsc_bad space"}"#,
+            #"{"type":"hello","protocolVersion":1,"seq":44,"connectionId":"wsc_bad\r\nHeader: 1"}"#,
+            #"{"type":"hello","protocolVersion":1,"seq":44,"connectionId":"wsc_한글"}"#
+        ]
+        for raw in invalidPayloads {
+            let parsed = DeskRealtimeFrameParser.helloFrame(from: Data(raw.utf8))
+            XCTAssertEqual(parsed?.seq, 44)
+            XCTAssertNil(parsed?.connectionId)
+        }
+    }
+
+    func testRealtimeConnectionIdStoreIsMemoryOnlyAndOriginScoped() throws {
+        let storeA = RealtimeConnectionIdStore()
+        let storeB = RealtimeConnectionIdStore()
+        let hostA = try XCTUnwrap(URL(string: "https://desk-a.tail.ts.net"))
+        let hostB = try XCTUnwrap(URL(string: "https://desk-b.tail.ts.net"))
+        let owner1 = UUID()
+        let owner2 = UUID()
+
+        let stored = storeA.set("wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", baseURL: hostA, owner: owner1)
+        XCTAssertEqual(stored, "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertEqual(storeA.connectionId(for: hostA), "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertNil(storeA.connectionId(for: hostB))
+        XCTAssertNil(storeB.connectionId(for: hostA))
+
+        let defaultsDump = UserDefaults.standard.dictionaryRepresentation().values.map { "\($0)" }.joined(separator: " ")
+        XCTAssertFalse(defaultsDump.contains("wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
+
+        storeA.clear(owner: owner2)
+        XCTAssertEqual(storeA.connectionId(for: hostA), "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+        storeA.clear(owner: owner1)
+        XCTAssertNil(storeA.connectionId(for: hostA))
+    }
+
+    func testApiClientAttachesConnectionIdOnSessionGetsAndStopAndClearsOn401And403() async throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://desk-hdr.tail.ts.net"))
+        let otherHost = try XCTUnwrap(URL(string: "https://other.tail.ts.net"))
+        let connectionIdStore = RealtimeConnectionIdStore()
+        let owner = UUID()
+        let connId = "wsc_11112222333344445555666677778888"
+        connectionIdStore.set(connId, baseURL: baseURL, owner: owner)
+
+        ConnectionIdCaptureURLProtocol.reset { request in
+            let url = try XCTUnwrap(request.url)
+            let path = url.path
+            if path.hasSuffix("/subagents/stop") {
+                let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: nil))
+                return (response, Data(#"{"status":"requested"}"#.utf8))
+            }
+            if path.hasSuffix("/auth-401") {
+                let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil))
+                return (response, Data(#"{"error":{"code":"unauthorized","message":"expired"}}"#.utf8))
+            }
+            if path.hasSuffix("/auth-403") {
+                let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil))
+                return (response, Data(#"{"error":{"code":"forbidden","message":"denied"}}"#.utf8))
+            }
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (response, Data(#"{"session":{"id":"sess-1","status":"running"},"items":[]}"#.utf8))
+        }
+
+        let apiClient = AgentFlowAPIClient(session: makeCapturedURLSession(), connectionIdStore: connectionIdStore)
+        let tokenStore = ConnectionIdTestTokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: apiClient)
+        let profile = RemoteHostProfile(id: "p-hdr", label: "Desk", baseURL: baseURL, scope: .standard)
+        try await profileStore.saveProfile(profile, bearerToken: "cds_tok")
+        _ = try await profileStore.selectProfile(id: profile.id)
+        connectionIdStore.set(connId, baseURL: baseURL, owner: owner)
+
+        let repo = LiveAgentFlowRepository(apiClient: apiClient, profileStore: profileStore, signer: ConnectionIdStubSigner())
+
+        _ = try await repo.fetchSessionDetail(sessionId: "sess-1")
+        let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/sessions/sess-1/snapshot", bearerToken: "cds_tok")
+        let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/sessions/sess-1/threads/th-1/items", bearerToken: "cds_tok")
+        let stopStatus = try await repo.stopSubagent(sessionId: "sess-1", itemId: "item-1", controlId: "ctrl-1")
+        XCTAssertEqual(stopStatus, .requested)
+
+        let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/sessions/sess-1", bearerToken: nil)
+        let _: EmptyJsonResponse = try await apiClient.get(baseURL: otherHost, path: "/api/sessions/sess-1", bearerToken: "cds_tok")
+        let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/.well-known/afdesk/environment", bearerToken: "cds_tok")
+
+        let captured = ConnectionIdCaptureURLProtocol.snapshot()
+        XCTAssertEqual(captured.count, 7)
+        XCTAssertEqual(captured[0].request.value(forHTTPHeaderField: "X-AF-Connection-Id"), connId)
+        XCTAssertEqual(captured[1].request.value(forHTTPHeaderField: "X-AF-Connection-Id"), connId)
+        XCTAssertEqual(captured[2].request.value(forHTTPHeaderField: "X-AF-Connection-Id"), connId)
+        XCTAssertEqual(captured[3].request.value(forHTTPHeaderField: "X-AF-Connection-Id"), connId)
+
+        let stopBodyData = try XCTUnwrap(captured[3].body)
+        let stopBodyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: stopBodyData) as? [String: String])
+        XCTAssertEqual(stopBodyObj, ["itemId": "item-1", "controlId": "ctrl-1"])
+
+        XCTAssertNil(captured[4].request.value(forHTTPHeaderField: "X-AF-Connection-Id"))
+        XCTAssertNil(captured[5].request.value(forHTTPHeaderField: "X-AF-Connection-Id"))
+        XCTAssertNil(captured[6].request.value(forHTTPHeaderField: "X-AF-Connection-Id"))
+
+        do {
+            let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/auth-401", bearerToken: "cds_tok")
+            XCTFail("Expected 401")
+        } catch DomainError.unauthorized {}
+        XCTAssertNil(connectionIdStore.currentConnectionId)
+
+        connectionIdStore.set(connId, baseURL: baseURL, owner: owner)
+        XCTAssertEqual(connectionIdStore.currentConnectionId, connId)
+        do {
+            let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/auth-403", bearerToken: "cds_tok")
+            XCTFail("Expected 403")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "forbidden")
+        }
+        XCTAssertNil(connectionIdStore.currentConnectionId)
+    }
+
+    @MainActor
+    func testHostSwitchAndBackgroundClearConnectionIdAlongsideControls() async throws {
+        let hostA = try XCTUnwrap(URL(string: "https://desk-switch-a.tail.ts.net"))
+        let hostB = try XCTUnwrap(URL(string: "https://desk-switch-b.tail.ts.net"))
+        let connectionIdStore = RealtimeConnectionIdStore()
+        let apiClient = AgentFlowAPIClient(connectionIdStore: connectionIdStore)
+        let tokenStore = ConnectionIdTestTokenStore()
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: apiClient)
+        let profileA = RemoteHostProfile(id: "host-a", label: "A", baseURL: hostA, scope: .standard)
+        let profileB = RemoteHostProfile(id: "host-b", label: "B", baseURL: hostB, scope: .standard)
+        try await profileStore.saveProfile(profileA, bearerToken: "cds_a")
+        try await profileStore.saveProfile(profileB, bearerToken: "cds_b")
+        _ = try await profileStore.selectProfile(id: profileA.id)
+
+        let owner = UUID()
+        connectionIdStore.set("wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", baseURL: hostA, owner: owner)
+        XCTAssertEqual(connectionIdStore.connectionId(for: hostA), "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
+        _ = try await profileStore.selectProfile(id: profileB.id)
+        XCTAssertNil(connectionIdStore.currentConnectionId)
+
+        connectionIdStore.set("wsc_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", baseURL: hostB, owner: owner)
+        let session = makeRunningSession(id: "sess-bg")
+        let child = makeControllableChild(id: "item-bg", childThreadId: "child-bg", controlId: "ctrl-bg")
+        let repo = SubagentStopRecordingRepo(
+            stopHandler: { _, _, _ in .requested },
+            detailHandler: { _ in ProjectSessionDetail(session: session, observedSubagents: [child]) }
+        )
+        let store = await MainActor.run {
+            AppStores.makeProjectSessionStore(
+                projectRepo: repo,
+                onClearRealtimeConnectionId: { connectionIdStore.clearAll() }
+            )
+        }
+        await MainActor.run {
+            store.send(.open(sessionId: "sess-bg", projectName: "desk", cachedSession: session))
+        }
+        await waitUntil { store.state.observedSubagents.first?.effectiveControlId == "ctrl-bg" }
+        XCTAssertEqual(connectionIdStore.currentConnectionId, "wsc_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+        await MainActor.run {
+            ProjectSessionView.handleScenePhaseChange(from: .active, to: .background, store: store)
+        }
+        XCTAssertNil(connectionIdStore.currentConnectionId)
+        let controlAfterBg = await MainActor.run { store.state.observedSubagents.first?.effectiveControlId }
+        XCTAssertNil(controlAfterBg)
+    }
+
+    func testStreamSessionEventsStoresConnectionIdRefetchesOnNewHelloAndClearsOnDisconnectAndReadonly() async throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://desk-ws-conn.tail.ts.net"))
+        let connectionIdStore = RealtimeConnectionIdStore()
+        let tokenStore = ConnectionIdTestTokenStore()
+        let profileStore = RemoteProfileStore(
+            tokenStore: tokenStore,
+            apiClient: AgentFlowAPIClient(connectionIdStore: connectionIdStore)
+        )
+        let stdProfile = RemoteHostProfile(id: "std-ws", label: "Desk", baseURL: baseURL, scope: .standard)
+        try await profileStore.saveProfile(stdProfile, bearerToken: "cds_ws")
+        _ = try await profileStore.selectProfile(id: stdProfile.id)
+
+        let disconnectGate = TestGate()
+        let reconnectGate = TestGate()
+        let socket1 = ConnectionIdTestSocket(steps: [
+            .receive(#"{"type":"hello","protocolVersion":1,"seq":10,"connectionId":"wsc_11111111111111111111111111111111"}"#),
+            .wait(disconnectGate),
+            .fail(.networkConnectionLost)
+        ])
+        let socket2 = ConnectionIdTestSocket(steps: [
+            .wait(reconnectGate),
+            .receive(#"{"type":"hello","protocolVersion":1,"seq":11,"connectionId":"wsc_22222222222222222222222222222222"}"#),
+            .suspendUntilCancelled
+        ])
+
+        final class SocketQueue: @unchecked Sendable {
+            private let lock = NSLock()
+            private var sockets: [ConnectionIdTestSocket]
+            init(_ sockets: [ConnectionIdTestSocket]) { self.sockets = sockets }
+            func next() -> ConnectionIdTestSocket {
+                lock.withLock {
+                    if !sockets.isEmpty { return sockets.removeFirst() }
+                    return ConnectionIdTestSocket(steps: [.suspendUntilCancelled])
+                }
+            }
+        }
+
+        let queue = SocketQueue([socket1, socket2])
+        let client = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in queue.next() },
+            retrySleep: { _ in },
+            connectionIdStore: connectionIdStore
+        )
+
+        var seen: [(event: DeskSessionEvent, connId: String?)] = []
+        for await event in client.streamSessionEvents(sessionId: "sess-ws") {
+            seen.append((event, connectionIdStore.connectionId(for: baseURL)))
+            if seen.count == 1 {
+                await disconnectGate.release()
+            } else if seen.count == 2 {
+                await reconnectGate.release()
+            } else if seen.count == 3 {
+                break
+            }
+        }
+
+        XCTAssertEqual(seen.count, 3)
+        XCTAssertEqual(seen[0].event, .resync(sessionId: "sess-ws"))
+        XCTAssertEqual(seen[0].connId, "wsc_11111111111111111111111111111111")
+        XCTAssertEqual(seen[1].event, .disconnected(sessionId: "sess-ws"))
+        XCTAssertNil(seen[1].connId)
+        XCTAssertEqual(seen[2].event, .resync(sessionId: "sess-ws"))
+        XCTAssertEqual(seen[2].connId, "wsc_22222222222222222222222222222222")
+
+        XCTAssertNil(connectionIdStore.connectionId(for: baseURL))
+
+        let roProfile = RemoteHostProfile(id: "ro-ws", label: "ReadOnly", baseURL: baseURL, scope: .readonly)
+        try await profileStore.saveProfile(roProfile, bearerToken: "cds_ro")
+        _ = try await profileStore.selectProfile(id: roProfile.id)
+
+        let roSocket = ConnectionIdTestSocket(steps: [
+            .receive(#"{"type":"hello","protocolVersion":1,"seq":20}"#),
+            .receive(#"{"type":"events","events":[{"seq":21,"type":"agent.turn.progress","payload":{"sessionId":"sess-ro","turnId":"t-1","label":"working"}}]}"#),
+            .suspendUntilCancelled
+        ])
+        let roClient = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in roSocket },
+            retrySleep: { _ in },
+            connectionIdStore: connectionIdStore
+        )
+
+        var roEvents: [DeskSessionEvent] = []
+        for await event in roClient.streamSessionEvents(sessionId: "sess-ro") {
+            roEvents.append(event)
+            if roEvents.count == 1 {
+                break
+            }
+        }
+        XCTAssertEqual(roEvents, [.progress(sessionId: "sess-ro", turnId: "t-1", label: "working")])
+        XCTAssertNil(connectionIdStore.currentConnectionId)
+    }
+
+    @MainActor
+    func testNewHelloConnectionIdTriggersActiveSessionRefetchWithUpdatedHeader() async throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://desk-refetch.tail.ts.net"))
+        let connectionIdStore = RealtimeConnectionIdStore()
+        let tokenStore = ConnectionIdTestTokenStore()
+        let apiClient = AgentFlowAPIClient(session: makeCapturedURLSession(), connectionIdStore: connectionIdStore)
+        let profileStore = RemoteProfileStore(tokenStore: tokenStore, apiClient: apiClient)
+        let profile = RemoteHostProfile(id: "refetch-host", label: "Desk", baseURL: baseURL, scope: .standard)
+        try await profileStore.saveProfile(profile, bearerToken: "cds_refetch")
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        ConnectionIdCaptureURLProtocol.reset { request in
+            let url = try XCTUnwrap(request.url)
+            let connHeader = request.value(forHTTPHeaderField: "X-AF-Connection-Id")
+            let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            let controlFields = connHeader.map { ",\"controllable\":true,\"controlId\":\"grant-for-\($0)\"" } ?? ""
+            let body = """
+            {"session":{"id":"sess-refetch","projectId":"proj-1","title":"Parent","status":"running","role":"agent","provider":"claude"},
+             "items":[{"turnId":"t-1","position":1,"item":{"id":"item-1","kind":"subagent","status":"in_progress","childThreadId":"child-1"\(controlFields)}}]}
+            """
+            return (response, Data(body.utf8))
+        }
+
+        let repo = LiveAgentFlowRepository(apiClient: apiClient, profileStore: profileStore, signer: ConnectionIdStubSigner())
+        let store = AppStores.makeProjectSessionStore(
+            projectRepo: repo,
+            onClearRealtimeConnectionId: { connectionIdStore.clearAll() }
+        )
+        store.send(.open(sessionId: "sess-refetch", projectName: "desk", cachedSession: makeRunningSession(id: "sess-refetch")))
+        await waitUntil { !store.state.isFetching && store.state.observedSubagents.count == 1 }
+        XCTAssertNil(store.state.observedSubagents.first?.effectiveControlId)
+
+        let socket = ConnectionIdTestSocket(steps: [
+            .receive(#"{"type":"hello","protocolVersion":1,"seq":50,"connectionId":"wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#),
+            .suspendUntilCancelled
+        ])
+        let realtimeClient = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in socket },
+            retrySleep: { _ in },
+            connectionIdStore: connectionIdStore
+        )
+
+        let streamTask = Task { @MainActor in
+            for await event in realtimeClient.streamSessionEvents(sessionId: "sess-refetch") {
+                if Task.isCancelled { break }
+                ProjectSessionView.handleRealtimeEvent(event, store: store)
+            }
+        }
+        await waitUntil { store.state.observedSubagents.first?.effectiveControlId == "grant-for-wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+        streamTask.cancel()
+        await streamTask.value
+
+        let captured = ConnectionIdCaptureURLProtocol.snapshot()
+        XCTAssertEqual(captured.count, 2)
+        XCTAssertNil(captured[0].request.value(forHTTPHeaderField: "X-AF-Connection-Id"))
+        XCTAssertEqual(captured[1].request.value(forHTTPHeaderField: "X-AF-Connection-Id"), "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertEqual(store.state.observedSubagents.first?.effectiveControlId, "grant-for-wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    }
 }
