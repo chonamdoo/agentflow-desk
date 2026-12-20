@@ -1,9 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use crate::mcp_schema_compat::{
-    is_class_b_off, is_class_b_off_value as parse_class_b_off_env,
-};
+pub use crate::mcp_schema_compat::{is_class_b_off, is_class_b_off_value as parse_class_b_off_env};
 use crate::providers::SupportedProvider;
 
 /// Unship Trigger: remove this module once `af` natively supports macOS `--managed` (`afdesk/7`) model and effort pinning.
