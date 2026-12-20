@@ -9,6 +9,7 @@ import { createBrowserStt, type SpeechToText } from "@/lib/voice/engines";
 import type { SamplesListener } from "@/lib/voice/mic-capture";
 import { createSegmentedStt } from "@/lib/voice/segmented-stt";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { renderWithClient } from "./utils";
 
 const RATE = 16_000;
@@ -238,7 +239,7 @@ describe("dictation toolbar", () => {
     fireEvent.click(mic());
     const run = runs[0];
     if (!run) throw new Error("No active dictation");
-    return { run, stop, cancel, send, stopWork, onKeyDown, view };
+    return { run, runs, stop, cancel, send, stopWork, onKeyDown, view };
   }
 
   it("never turns a held stop action into a send when work ends", () => {
@@ -272,6 +273,50 @@ describe("dictation toolbar", () => {
       expect(send).not.toHaveBeenCalled();
     },
   );
+  it.each(["unmount", "restart", "epoch"])(
+    "revokes stopped recording after a switch and %s",
+    (mode) => {
+      useComposerStore.getState().setText(KEY, "");
+      const { run, runs, view, cancel, send } = begin();
+      fireEvent.click(mic());
+      fireEvent.click(screen.getByText("Change conversation"));
+      expect(cancel).not.toHaveBeenCalled();
+      cancel.mockImplementationOnce(() => run.onEnd("during release"));
+      if (mode === "unmount") view.unmount();
+      if (mode === "epoch") act(() => useComposerDraftAuthEpoch.setState((epoch) => epoch + 1));
+      if (mode === "restart") fireEvent.click(mic());
+      act(() => {
+        run.onText({ final: "old result", draft: "" });
+        run.onEnd("stale fallback");
+      });
+      expect(getDraft(useComposerStore.getState(), KEY).text).toBe("");
+      expect(getDraft(useComposerStore.getState(), "other").text).toBe("");
+      expect(cancel).toHaveBeenCalledTimes(1);
+      if (mode === "restart") {
+        const current = runs[1];
+        if (!current) throw Error("Recording did not restart");
+        fireEvent.click(sendButton());
+        act(() => {
+          current.onText({ final: "new result", draft: "" });
+          current.onEnd();
+          current.onEnd();
+        });
+        expect(textbox().value).toBe("new result");
+      }
+      expect(send).toHaveBeenCalledTimes(mode === "restart" ? 1 : 0);
+      if (mode !== "unmount") view.unmount();
+      expect(cancel).toHaveBeenCalledTimes(1);
+    },
+  );
+  it("releases ownership once detached transcription has ended", () => {
+    const { run, cancel, view } = begin();
+    fireEvent.click(mic());
+    fireEvent.click(screen.getByText("Change conversation"));
+    act(() => run.onEnd("unconfirmed words"));
+    expect(getDraft(useComposerStore.getState(), KEY).text).toBe("Fix unconfirmed words");
+    view.unmount();
+    expect(cancel).not.toHaveBeenCalled();
+  });
   it.each(["cancel", "escape", "unmount"])("aborts the pending conversion on %s", (mode) => {
     const { run, send, cancel, view } = begin();
     fireEvent.click(sendButton());
