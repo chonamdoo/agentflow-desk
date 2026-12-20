@@ -197,6 +197,7 @@ SERVER_TEST_TARGETS=(
   "personal_connector_read"
   "personal_oauth_lifecycle"
   "personal_gmail_read"
+  "personal_workflow_read"
   "personal_assist_e2e"
   "personal_assist_release_e2e"
   "bot_delete_resend_e2e"

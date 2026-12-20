@@ -45,6 +45,11 @@ struct Search {
     cursor: Option<String>,
 }
 
+pub(crate) fn valid_workflow_search(args: &Value) -> bool {
+    serde_json::from_value::<Search>(args.clone())
+        .is_ok_and(|s| s.cursor.is_none() && s.validate().is_ok())
+}
+
 impl Search {
     fn validate(&self) -> Outcome<()> {
         let offset = match self.time_zone.as_str() {

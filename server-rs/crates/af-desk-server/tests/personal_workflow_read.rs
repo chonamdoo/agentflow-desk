@@ -1,0 +1,335 @@
+#![forbid(unsafe_code)]
+
+#[path = "common/gmail.rs"]
+mod gmail;
+#[path = "common/personal.rs"]
+mod personal;
+#[path = "common/codemode.rs"]
+pub mod support;
+use af_desk_server::{server::RunningServer, vault::InMemoryKeyStore};
+use hyper::{Method, StatusCode};
+use personal::*;
+use serde_json::{Value, json};
+use std::{fs, sync::Arc};
+
+const GRANT: &str = "/api/personal-connections/workflow-permission";
+const RUN: &str = "/api/bots/bot-mail/workflows/mail-filter/run";
+
+async fn send(
+    server: &RunningServer,
+    method: Method,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    support::http_req_with_bearer(server.port(), method, path, TOKEN, Some(body))
+        .await
+        .unwrap()
+}
+
+fn permission(id: &str, allow: bool) -> Value {
+    json!({"connectorId":id,"botId":"bot-mail","workflowId":"mail-filter","operation":"mail.list","allow":allow})
+}
+
+async fn setup(s: &RunningServer, term: &str, remember: bool) -> String {
+    let target = link(s, "first", "alpha", remember).await;
+    let id = target["connectionId"].as_str().unwrap();
+    let db = s.state().db.clone().unwrap();
+    db.create_bot(&json!({"botId":"bot-mail","slug":"bot-mail","displayName":"Mail Bot","agentHarness":"codex","subagentConfig":{"mode":"off"}})).unwrap();
+    let mut args = gmail::search(id)["args"].clone();
+    args["search"] = json!(term);
+    let def = json!({"workflowId":"mail-filter","name":"Inbox","enabled":true,"trigger":{"type":"manual"},"steps":[
+        {"kind":"connector_read","stepName":"list","connectorId":id,"operation":"mail.list","args":args,"outputKey":"mail"},
+        {"kind":"tabular_query","stepName":"filter","inputFormat":"json","sourceStateKey":"mail","outputKey":"selected","sql":"SELECT * FROM rows WHERE subject = 'Selected'"}
+    ]});
+    let (status, reply) = send(s, Method::POST, "/api/bots/bot-mail/workflows", def).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["workflow"]["workflowId"], "mail-filter");
+    id.into()
+}
+
+#[tokio::test]
+async fn only_approved_read_and_filter_can_complete_without_persisting_mail() {
+    let root = temp_root("workflow");
+    let (s, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let provider = gmail::provider(&s).await;
+    let id = setup(&s, "workflow", false).await;
+    let run = json!({"workflowRunId":"run-pa05"});
+    let denied = send(&s, Method::POST, RUN, run.clone()).await;
+    assert_eq!(denied.0, StatusCode::SERVICE_UNAVAILABLE, "{}", denied.1);
+    assert!(provider.calls.lock().unwrap().is_empty());
+    let mut wrong = permission(&id, true);
+    wrong["operation"] = json!("mail.send");
+    let wrong = send(&s, Method::PUT, GRANT, wrong).await;
+    assert_eq!(wrong.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(wrong.1["error"]["code"], "unsupported_personal_workflow");
+    let allowed = send(&s, Method::PUT, GRANT, permission(&id, true)).await;
+    assert_eq!(allowed.0, StatusCode::OK, "{}", allowed.1);
+    let (code, response) = send(&s, Method::POST, RUN, run.clone()).await;
+    assert_eq!(code, StatusCode::CREATED, "{response}");
+    assert_eq!(response["workflowRun"]["status"], "SUCCEEDED");
+    assert_eq!(response["outcome"]["readCount"], 2);
+    assert_eq!(response["outcome"]["filteredCount"], 1);
+    assert_eq!(response["outcome"]["untrusted"], true);
+    let db = s.state().db.clone().unwrap();
+    let steps = db.list_workflow_steps("run-pa05").unwrap();
+    for marker in [
+        "alpha@example.test",
+        "NO_SNIPPET",
+        "MOCK_",
+        "Private subject",
+    ] {
+        assert!(!format!("{steps} {response}").contains(marker));
+    }
+    assert_eq!(
+        send(&s, Method::POST, RUN, run).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(provider.calls.lock().unwrap().len(), 3);
+    drop(db);
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn late_result_cannot_advance_after_revocation_or_stop() {
+    for action in ["regrant", "stop", "cancel", "edit"] {
+        let root = temp_root("workflow-stop");
+        let (s, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+        let provider = gmail::provider(&s).await;
+        let id = setup(&s, "workflow pause", false).await;
+        let db = s.state().db.clone().unwrap();
+        assert_eq!(
+            send(&s, Method::PUT, GRANT, permission(&id, true)).await.0,
+            StatusCode::OK
+        );
+        let change = async {
+            provider.entered.notified().await;
+            if action == "cancel" {
+                db.cancel_workflow_run("late").unwrap();
+            } else if action == "edit" {
+                db.update_bot_workflow_definition(
+                    "bot-mail",
+                    "mail-filter",
+                    &json!({"name":"Changed"}),
+                )
+                .unwrap();
+            } else if action == "stop" {
+                db.set_estop_with_expired_approvals(true).unwrap();
+                db.set_estop_with_expired_approvals(false).unwrap();
+            } else {
+                for allow in [false, true] {
+                    assert_eq!(
+                        send(&s, Method::PUT, GRANT, permission(&id, allow)).await.0,
+                        StatusCode::OK
+                    );
+                }
+            }
+            provider.resume.notify_one();
+        };
+        let read = send(&s, Method::POST, RUN, json!({"workflowRunId":"late"}));
+        let ((status, _), ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(read, change)
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        let result = db.list_workflow_steps("late").unwrap();
+        assert_eq!(result["steps"], json!([]));
+        assert_eq!(result["workflowRun"]["completedSteps"], 0);
+        assert_eq!(provider.calls.lock().unwrap().len(), 1);
+        drop(db);
+        s.shutdown().await;
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn changing_definition_requires_explicit_new_permission() {
+    let root = temp_root("workflow-edit");
+    let (s, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let provider = gmail::provider(&s).await;
+    let id = setup(&s, "workflow", false).await;
+    assert_eq!(
+        send(&s, Method::PUT, GRANT, permission(&id, true)).await.0,
+        StatusCode::OK
+    );
+    let direct = send(
+        &s,
+        Method::POST,
+        "/api/personal-connections/read",
+        gmail::search(&id),
+    )
+    .await;
+    assert_eq!(direct.0, StatusCode::FORBIDDEN);
+    assert_eq!(direct.1["error"]["code"], "personal_read_denied");
+    let path = RUN.strip_suffix("/run").unwrap();
+    let updated = send(&s, Method::PATCH, path, json!({"name":"Updated"})).await;
+    assert_eq!(updated.0, StatusCode::OK, "{}", updated.1);
+    assert_eq!(
+        send(&s, Method::POST, RUN, json!({})).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(provider.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        send(&s, Method::PUT, GRANT, permission(&id, true)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&s, Method::PUT, GRANT, permission(&id, false)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &s,
+            Method::POST,
+            "/api/personal-connections/read",
+            gmail::search(&id)
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn startup_fences_old_reply_before_claim_and_recovery_commits_once() {
+    for renew in [false, true] {
+        let root = temp_root("workflow-recover");
+        let keys = Arc::new(InMemoryKeyStore::new());
+        let (s, _, _) = spawn_test_server(&root, keys.clone()).await;
+        let service = gmail::provider(&s).await;
+        let id = setup(&s, "workflow pause", true).await;
+        let db = s.state().db.clone().unwrap();
+        assert_eq!(
+            send(&s, Method::PUT, GRANT, permission(&id, true)).await.0,
+            StatusCode::OK
+        );
+        let run = json!({"workflowRunId":"resume"});
+        let interrupt = async {
+            service.entered.notified().await;
+            assert_eq!(
+                send(&s, Method::POST, RUN, run.clone()).await.0,
+                StatusCode::CONFLICT
+            );
+            db.start_personal_workflow_server().unwrap();
+            service.resume.notify_one();
+        };
+        let read = send(&s, Method::POST, RUN, run.clone());
+        let ((status, _), ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(read, interrupt)
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        let pending = db.list_workflow_steps("resume").unwrap();
+        assert_eq!(pending["steps"], json!([]));
+        assert_eq!(pending["workflowRun"]["status"], "PENDING");
+        assert_eq!(service.calls.lock().unwrap().len(), 1);
+        drop(db);
+        s.shutdown().await;
+        let (again, _, _) = spawn_test_server(&root, keys).await;
+        let mock = gmail::provider(&again).await;
+        if renew {
+            for allow in [false, true] {
+                assert_eq!(
+                    send(&again, Method::PUT, GRANT, permission(&id, allow))
+                        .await
+                        .0,
+                    StatusCode::OK
+                );
+            }
+            assert_eq!(
+                send(&again, Method::POST, RUN, run).await.0,
+                StatusCode::CONFLICT
+            );
+            assert!(mock.calls.lock().unwrap().is_empty());
+        } else {
+            mock.resume.notify_one();
+            let (first, second) = tokio::join!(
+                send(&again, Method::POST, RUN, run.clone()),
+                send(&again, Method::POST, RUN, run)
+            );
+            let mut statuses = [first.0, second.0];
+            statuses.sort();
+            assert_eq!(
+                statuses,
+                [StatusCode::CREATED, StatusCode::CONFLICT],
+                "{first:?} {second:?}"
+            );
+            let result = again
+                .state()
+                .db
+                .as_ref()
+                .unwrap()
+                .list_workflow_steps("resume")
+                .unwrap();
+            assert_eq!(result["steps"].as_array().unwrap().len(), 2);
+            assert_eq!(result["workflowRun"]["status"], "SUCCEEDED");
+            assert_eq!(result["workflowRun"]["stateJson"], "{}");
+            assert_eq!(mock.calls.lock().unwrap().len(), 3);
+        }
+        again.shutdown().await;
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+async fn capability(s: &RunningServer) -> Value {
+    let (status, v) =
+        support::http_req_with_bearer(s.port(), Method::GET, "/api/snapshot", TOKEN, None)
+            .await
+            .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    v["capabilities"]["items"]["personal_assist.connector_read"]["state"].clone()
+}
+
+#[tokio::test]
+async fn stored_legacy_definitions_and_other_scopes_do_not_inherit_approval() {
+    let root = temp_root("workflow-legacy");
+    let (s, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let provider = gmail::provider(&s).await;
+    let id = setup(&s, "workflow", false).await;
+    let db = s.state().db.clone().unwrap();
+    assert_eq!(capability(&s).await, "unavailable");
+    assert_eq!(
+        send(&s, Method::PUT, GRANT, permission(&id, true)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(capability(&s).await, "available");
+    let source = db
+        .get_bot_workflow_definition("bot-mail", "mail-filter")
+        .unwrap();
+    let mut steps = source["definition"]["steps"].clone();
+    db.create_bot_workflow_definition(
+        "bot-mail",
+        &json!({"workflowId":"other","enabled":true,"name":"Legacy","steps":steps}),
+    )
+    .unwrap();
+    let path = "/api/bots/bot-mail/workflows/other/run";
+    assert_eq!(
+        send(&s, Method::POST, path, json!({})).await.0,
+        StatusCode::FORBIDDEN
+    );
+    steps[0].as_object_mut().unwrap().remove("args");
+    for operation in ["mail.list", "mail.send"] {
+        steps[0]["operation"] = json!(operation);
+        db.update_bot_workflow_definition("bot-mail", "other", &json!({"steps":steps}))
+            .unwrap();
+        let legacy = db.get_bot_workflow_definition("bot-mail", "other").unwrap();
+        assert_eq!(legacy["definition"]["steps"][0]["operation"], operation);
+        assert_eq!(
+            send(&s, Method::POST, path, json!({})).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert_eq!(
+        send(&s, Method::PUT, GRANT, permission(&id, false)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(capability(&s).await, "unavailable");
+    assert!(provider.calls.lock().unwrap().is_empty());
+    drop(db);
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}

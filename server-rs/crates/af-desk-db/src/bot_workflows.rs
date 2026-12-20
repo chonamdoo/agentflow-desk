@@ -9,6 +9,8 @@ use crate::read_bots::{get_bot_on_conn, row_to_workflow_run_json};
 use crate::write::{append_event_on_conn, new_uuid, now_millis, sha256_lower_hex, with_write_tx};
 use crate::write_bots::estop_epoch_on_conn;
 
+pub mod personal;
+
 pub const MAX_WORKFLOW_STEPS: usize = 64;
 pub const MAX_WORKFLOW_SKILLS: usize = 24;
 pub const MAX_TABULAR_INPUT_ROWS: usize = 10_000;
@@ -819,7 +821,7 @@ fn execute_steps(
                 Err(c) => Err(sf(c)),
             },
             "file" => exec_file_step(dir, step, &mut rs),
-            "connector_read" => Err(sf("E_WF_CONNECTOR_UNWIRED")),
+            "connector_read" => Err(sf("E_WF_CONNECTOR_CONTEXT_REQUIRED")),
             "code" if rs.taint == 1 || rs.ceil <= 1 => {
                 Err(("E_POLICY_ASK_CEILING".into(), "NEEDS_YOU"))
             }
@@ -991,6 +993,7 @@ fn upsert_def_tx(
             q,
             params![wf_id, bid, ver, sh, nm, dsc, en, ts, ks, ds, now],
         )?;
+        personal::invalidate_definition(tx, &bid, &wf_id, Some(&sh))?;
         let ev_n = if create {
             "workflow.definition.created"
         } else {
@@ -1048,6 +1051,7 @@ impl DeskDb {
                         format!("Workflow {wf_id} not found"),
                     ));
                 }
+                personal::invalidate_definition(tx, &bid, wf_id, None)?;
                 let ev = json!({ "workflowId": wf_id, "botId": bid });
                 append_event_on_conn(tx, None, "workflow.definition.deleted", &ev)?;
                 Ok(json!({ "ok": true, "workflowId": wf_id }))
@@ -1125,6 +1129,7 @@ impl DeskDb {
             let ep = effective_policy_epoch(tx, bot_ep)?;
             let def = get_def_json(tx, &bid, wf_id)?;
             let steps = def["definition"]["steps"].as_array().cloned().unwrap_or_default();
+            if steps.iter().any(|s|s["kind"]=="connector_read") {return Err(br("Use the authorized workflow read route")); }
             if steps.is_empty() { return Err(bd("workflow has no steps")); }
             if has_row(tx, "workflow_runs", "workflow_run_id", &rid)? { return Err(cf("workflow_run_exists", format!("Run {rid} exists"))); }
             let is = serde_json::to_string(&Value::Object(init))?;

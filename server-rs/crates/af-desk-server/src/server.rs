@@ -656,7 +656,14 @@ impl ServerState {
             batch2_state.personal.initialize_on_boot(opened_db, dir);
         }
         let local_mcp_active = config.legacy_upstream.is_none() && db.is_some() && bound_port > 0;
+        let personal_workflow_server = match &db {
+            Some(db) if config.legacy_upstream.is_none() => {
+                Some(db.start_personal_workflow_server()?)
+            }
+            _ => None,
+        };
         let batch3_state = Arc::new(Batch3State {
+            personal_workflow_server,
             room_devices: Arc::downgrade(&batch2_state),
             report_mcp_host: local_mcp_active.then(|| {
                 Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
@@ -3783,6 +3790,12 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_live_browser(state.live_browser.as_deref())
         .with_lsp_runtime_disabled(
             state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
+        )
+        .with_personal_connector_read(
+            state
+                .db
+                .as_deref()
+                .zip(state.batch3_state.personal_workflow_server.as_ref()),
         )
         .with_personal_reply_style(state.personal_reply_style_state())
 }

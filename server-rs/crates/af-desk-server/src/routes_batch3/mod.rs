@@ -84,6 +84,8 @@ pub type ActiveBotTurnMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::Send
 
 #[derive(Default)]
 pub struct Batch3State {
+    pub(crate) personal_workflow_server:
+        Option<af_desk_db::bot_workflows::personal::WorkflowServer>,
     pub(crate) personal_oauth: personal_oauth::State,
     pub(crate) personal_reads: crate::personal_connections::ReadService,
     pub studios: Mutex<BTreeMap<String, Value>>,
@@ -1140,6 +1142,16 @@ pub async fn try_handle_batch3_with_headers(
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
+    if *method == Method::PUT && decoded_path == crate::personal_connections::WORKFLOW_PERMISSION {
+        return Some(bot_workflows::personal::permission(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::READ {
+        return Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "personal_read_denied",
+            "Start an approved workflow.",
+        ));
+    }
     if let Some(id) = crate::personal_connections::revoke_id(method, decoded_path) {
         return Some(crate::personal_connections::revoke(id, ctx).await);
     }

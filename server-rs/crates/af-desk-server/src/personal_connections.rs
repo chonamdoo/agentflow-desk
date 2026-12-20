@@ -22,7 +22,8 @@ use crate::{
 pub mod gmail;
 
 const ROOT: &str = "/api/personal-connections/";
-const READ: &str = "/api/personal-connections/read";
+pub(crate) const WORKFLOW_PERMISSION: &str = "/api/personal-connections/workflow-permission";
+pub(crate) const READ: &str = "/api/personal-connections/read";
 const MAX_BODY: usize = 64 * 1024;
 
 fn identifier(s: &str) -> bool {
@@ -43,7 +44,9 @@ pub(crate) fn revoke_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
 pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
     (raw.starts_with(ROOT) || path.starts_with(ROOT))
         && (raw != path
-            || !((*method == Method::POST && path == READ) || revoke_id(method, path).is_some()))
+            || !((*method == Method::POST && path == READ)
+                || (*method == Method::PUT && path == WORKFLOW_PERMISSION)
+                || revoke_id(method, path).is_some()))
 }
 
 pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {

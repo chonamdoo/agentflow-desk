@@ -51,6 +51,14 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             operation TEXT NOT NULL,
             PRIMARY KEY (connection_id,device,bot,context_kind,context_id,operation)
         );
+        CREATE TABLE IF NOT EXISTS personal_workflow_server (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), boot TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS personal_workflow_attempts (
+            run_id TEXT PRIMARY KEY NOT NULL REFERENCES workflow_runs(workflow_run_id) ON DELETE CASCADE,
+            boot TEXT NOT NULL, connection_id TEXT NOT NULL, permission_version INTEGER NOT NULL,
+            stop_epoch INTEGER NOT NULL
+        );
         CREATE TRIGGER IF NOT EXISTS personal_clear_permissions
         AFTER UPDATE OF status ON personal_connections WHEN NEW.status <> 'active'
         BEGIN
@@ -78,12 +86,14 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
 pub enum ReadContext {
     Direct(String),
     Workflow(String),
+    Attempt(crate::bot_workflows::personal::Attempt),
 }
 
 impl ReadContext {
     fn parts(&self) -> (&'static str, &str) {
         match self {
             Self::Direct(id) => ("direct", id),
+            Self::Attempt(a) => ("workflow", &a.workflow),
             Self::Workflow(id) => ("workflow", id),
         }
     }
@@ -103,8 +113,8 @@ pub struct ReadPermit {
     pub connector: String,
     pub kind: String,
     pub account: String,
-    version: i64,
-    stop_epoch: i64,
+    pub(crate) version: i64,
+    pub(crate) stop_epoch: i64,
     binding: String,
 }
 
@@ -186,6 +196,20 @@ impl DeskDb {
                 WHERE id=?1 AND owner=?2 AND binding=?3 AND status='active'", params![id,who.owner,binding])? != 1 {
                 return Err(missing());
             }
+            if kind=="workflow" && who.device.starts_with("local:") {
+                if allow && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_definitions d
+                     JOIN personal_connections c ON c.id=?1
+                     JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
+                     WHERE d.bot_id=?2 AND d.workflow_id=?3 AND d.enabled=1
+                     AND printf('local:%d:%s',d.version,d.definition_sha256)=?4
+                     AND json_extract(d.definition_json,'$.steps[0].connectorId')=?1
+                     AND json_extract(d.definition_json,'$.steps[0].operation')=?5)",
+                    params![id,who.bot,context,who.device,operation], |r|r.get::<_,bool>(0))? {return Err(denied());}
+                tx.execute("DELETE FROM personal_read_permissions WHERE connection_id=?1 AND bot=?2
+                    AND context_kind='workflow' AND context_id=?3 AND operation=?4 AND device GLOB 'local:*'",
+                    params![id,who.bot,context,operation])?;
+            }
             let values = params![id,who.device,who.bot,kind,context,operation];
             tx.execute("DELETE FROM personal_read_permissions WHERE connection_id=?1 AND device=?2
                 AND bot=?3 AND context_kind=?4 AND context_id=?5 AND operation=?6", values)?;
@@ -207,35 +231,7 @@ impl DeskDb {
         expected: Option<&ReadPermit>,
         commit: impl FnOnce(ReadPermit) -> T,
     ) -> Result<T, DbError> {
-        self.with_write_tx(|tx| {
-            if is_estop_on_conn(tx)? { return Err(denied()); }
-            let binding = owner_binding(tx, &who.owner)?;
-            let (kind, context) = who.context.parts();
-            let stop_epoch = estop_epoch_on_conn(tx)?;
-            if !tx.query_row("SELECT EXISTS(SELECT 1 FROM personal_connections WHERE id=?1 AND owner=?2 AND binding=?3 AND status='active')", params![id,who.owner,binding], |r|r.get::<_,bool>(0))? {
-                return Err(missing());
-            }
-            let permit = tx.query_row(
-                "SELECT c.connector, COALESCE(e.kind,s.kind), c.account, c.version
-                 FROM personal_connections c
-                 JOIN personal_read_permissions p ON p.connection_id=c.id
-                 LEFT JOIN external_connectors e ON e.id=c.connector AND e.state='connected'
-                 LEFT JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
-                 JOIN bots b ON b.bot_id=p.bot AND b.state='active'
-                    AND b.policy_epoch=p.policy_epoch AND b.binding_generation=p.binding_generation
-                 WHERE c.id=?1 AND c.owner=?2 AND c.binding=?3 AND c.status='active'
-                    AND ((e.id IS NOT NULL) <> (s.instance IS NOT NULL))
-                    AND NOT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=c.id)
-                    AND p.device=?4 AND p.bot=?5 AND p.context_kind=?6 AND p.context_id=?7 AND p.operation=?8",
-                params![id,who.owner,binding,who.device,who.bot,kind,context,operation],
-                |r| Ok(ReadPermit { connection: id.into(), connector: r.get(0)?, kind: r.get(1)?,
-                    account:r.get(2)?, version:r.get(3)?, stop_epoch, binding:binding.clone() })
-            ).optional()?.ok_or_else(denied)?;
-            if expected.is_some_and(|before| before != &permit) {
-                return Err(DbError::Conflict {code:"permission_changed",message:"Permission changed".into()});
-            }
-            Ok(commit(permit))
-        })
+        self.with_write_tx(|tx| read_permit(tx, id, who, operation, expected).map(commit))
     }
 
     pub fn revoke_personal_connection(&self, owner: &str, id: &str) -> Result<bool, DbError> {
@@ -279,4 +275,49 @@ pub(crate) fn verify_connector_owner(tx: &Connection, connector: &str) -> Result
         return Err(missing());
     }
     Ok(())
+}
+
+pub(crate) fn read_permit(
+    tx: &Connection,
+    id: &str,
+    who: &ReadPrincipal,
+    operation: &str,
+    expected: Option<&ReadPermit>,
+) -> Result<ReadPermit, DbError> {
+    if is_estop_on_conn(tx)? {
+        return Err(denied());
+    }
+    let binding = owner_binding(tx, &who.owner)?;
+    let (kind, context) = who.context.parts();
+    let stop_epoch = estop_epoch_on_conn(tx)?;
+    if !tx.query_row("SELECT EXISTS(SELECT 1 FROM personal_connections WHERE id=?1 AND owner=?2 AND binding=?3 AND status='active')", params![id,who.owner,binding], |r|r.get::<_,bool>(0))? {
+                return Err(missing());
+            }
+    let permit = tx.query_row(
+                "SELECT c.connector, COALESCE(e.kind,s.kind), c.account, c.version
+                 FROM personal_connections c
+                 JOIN personal_read_permissions p ON p.connection_id=c.id
+                 LEFT JOIN external_connectors e ON e.id=c.connector AND e.state='connected'
+                 LEFT JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
+                 JOIN bots b ON b.bot_id=p.bot AND b.state='active'
+                    AND b.policy_epoch=p.policy_epoch AND b.binding_generation=p.binding_generation
+                 WHERE c.id=?1 AND c.owner=?2 AND c.binding=?3 AND c.status='active'
+                    AND ((e.id IS NOT NULL) <> (s.instance IS NOT NULL))
+                    AND NOT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=c.id)
+                    AND p.device=?4 AND p.bot=?5 AND p.context_kind=?6 AND p.context_id=?7 AND p.operation=?8",
+                params![id,who.owner,binding,who.device,who.bot,kind,context,operation],
+                |r| Ok(ReadPermit { connection: id.into(), connector: r.get(0)?, kind: r.get(1)?,
+                    account:r.get(2)?, version:r.get(3)?, stop_epoch, binding:binding.clone() })
+            ).optional()?.ok_or_else(denied)?;
+    if expected.is_some_and(|before| before != &permit) {
+        return Err(DbError::Conflict {
+            code: "permission_changed",
+            message: "Permission changed".into(),
+        });
+    }
+
+    if let ReadContext::Attempt(a) = &who.context {
+        crate::bot_workflows::personal::check_attempt(tx, a, &permit, who)?;
+    }
+    Ok(permit)
 }
