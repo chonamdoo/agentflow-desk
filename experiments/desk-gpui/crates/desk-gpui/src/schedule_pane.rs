@@ -411,6 +411,8 @@ pub struct SchedulePane {
     tz_offset_minutes: i32,
     offset_detected: bool,
     time_help: bool,
+    time_trigger: FocusHandle,
+    time_close: FocusHandle,
     request_gen: u64,
     loading: bool,
     load_failed: bool,
@@ -443,6 +445,8 @@ impl SchedulePane {
             tz_offset_minutes,
             offset_detected: offset.is_some(),
             time_help: false,
+            time_trigger: cx.focus_handle().tab_stop(true),
+            time_close: cx.focus_handle().tab_stop(true),
             request_gen: 0,
             loading: false,
             load_failed: false,
@@ -663,6 +667,12 @@ impl SchedulePane {
         map
     }
 
+    fn close_time_help(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.time_help = false;
+        self.time_trigger.focus(window);
+        cx.notify();
+    }
+
     fn render_top_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
         let heading = format_range_heading_ko(self.view_mode, self.anchor_date);
         let hint = if self.offset_detected {
@@ -832,8 +842,7 @@ impl SchedulePane {
                     .child(
                         div()
                             .id("schedule-time-help")
-                            .tab_index(0)
-                            .focusable()
+                            .track_focus(&self.time_trigger)
                             .cursor_pointer()
                             .tooltip(crate::ui_components::build_room_hint_tooltip(hint, palette))
                             .size(px(space::S8U))
@@ -849,7 +858,6 @@ impl SchedulePane {
                             .on_key_down(cx.listener(
                                 |this, event: &gpui::KeyDownEvent, window, cx| {
                                     match event.keystroke.key.as_str() {
-                                        "escape" if this.time_help => this.time_help = false,
                                         "enter" | "space" => this.time_help = !this.time_help,
                                         _ => return,
                                     }
@@ -858,7 +866,8 @@ impl SchedulePane {
                                     cx.notify();
                                 },
                             ))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.time_trigger.focus(window);
                                 this.time_help = !this.time_help;
                                 cx.notify();
                             })),
@@ -2501,6 +2510,29 @@ impl Render for SchedulePane {
 
         let mut root = div()
             .id("schedule-pane")
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                let mods = event.keystroke.modifiers;
+                if !this.time_help || mods.control || mods.platform || mods.alt {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "escape" => this.close_time_help(window, cx),
+                    "enter" | "space" if this.time_close.is_focused(window) => {
+                        this.close_time_help(window, cx)
+                    }
+                    "tab" if !mods.shift && this.time_trigger.is_focused(window) => {
+                        this.time_close.focus(window)
+                    }
+                    "tab" if mods.shift && this.time_close.is_focused(window) => {
+                        this.time_trigger.focus(window)
+                    }
+                    "tab" if mods.shift => window.focus_prev(),
+                    "tab" => window.focus_next(),
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }))
             .relative()
             .track_focus(&self.focus_handle)
             .size_full()
@@ -2542,10 +2574,11 @@ impl Render for SchedulePane {
                                 "닫기",
                                 palette,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.time_help = false;
-                                cx.notify();
-                            })),
+                            .track_focus(&self.time_close)
+                            .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_time_help(window, cx)),
+                            ),
                         ),
                 )
             });
