@@ -203,6 +203,7 @@ fun BotAvatar(
         state = state,
         silhouette = identity.silhouette,
         hueSlot = identity.hue,
+        preset = identity.preset,
         groundColor = ground,
         size = size,
         modifier = modifier,

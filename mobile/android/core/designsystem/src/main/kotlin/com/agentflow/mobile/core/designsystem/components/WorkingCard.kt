@@ -135,6 +135,7 @@ data class WorkingBotSubject(
     val displayName: String,
     val silhouette: BotSilhouette,
     val hueSlot: AgentHueSlot,
+    val preset: Int? = null,
 ) {
     companion object {
         fun fromSeed(displayName: String, seed: String): WorkingBotSubject {
@@ -143,6 +144,7 @@ data class WorkingBotSubject(
                 displayName = displayName,
                 silhouette = identity.silhouette,
                 hueSlot = identity.hue,
+                preset = identity.preset,
             )
         }
     }
@@ -414,6 +416,7 @@ fun WorkingCard(
                         state = model.botCharacterState,
                         silhouette = model.bot.silhouette,
                         hueSlot = model.bot.hueSlot,
+                        preset = model.bot.preset,
                         groundColor = headerBg,
                         size = 26.dp,
                     )

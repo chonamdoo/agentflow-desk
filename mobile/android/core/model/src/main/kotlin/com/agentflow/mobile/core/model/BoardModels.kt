@@ -98,6 +98,7 @@ data class ThreadBot(
     val cardState: CardState,
     val characterState: BotCharacterState,
     val pendingCount: Int,
+    val identitySeed: String = botId,
 )
 
 @Immutable
