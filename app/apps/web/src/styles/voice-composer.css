@@ -260,6 +260,13 @@
   outline: var(--border-thick) solid var(--ring);
   outline-offset: var(--s0_5u);
 }
+@container entry (width <= 38.75rem) {
+  .voice-composer
+    .message-responsive[data-expanded="false"]:has(.message-options, .home-target)
+    .message-shortcuts {
+    order: -2;
+  }
+}
 @container writing (width <= 556px) {
   .voice-composer .message-responsive[data-expanded="false"] {
     gap: var(--s1u);
