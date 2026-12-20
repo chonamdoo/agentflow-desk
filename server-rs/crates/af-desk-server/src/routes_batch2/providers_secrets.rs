@@ -407,34 +407,34 @@ pub async fn handle(
                     pending.push(async move {
                         let outcome = probe_account_quota(provider, &id, account, ctx).await;
                         if let Some(acc) = account {
-                            let snapshot = match outcome {
-                                Ok(Some(true)) if provider != SupportedProvider::Codex => {
-                                    AccountProbeSnapshot::ready(Some("ok"))
+                            if provider == SupportedProvider::Codex {
+                                let quota_tag = matches!(outcome, Ok(Some(true))).then_some("ok");
+                                let probe_res = probe_codex_subscription_cli_account(
+                                    acc,
+                                    ctx.data_dir,
+                                    env_ref,
+                                    quota_tag,
+                                    false,
+                                )
+                                .await;
+                                if probe_res.should_persist {
+                                    persist_probe_entry(ctx.data_dir, &id, &probe_res.snapshot);
                                 }
-                                Ok(Some(true)) => {
-                                    let mut snap = probe_subscription_cli_account(
-                                        provider,
-                                        acc,
-                                        ctx.data_dir,
-                                        env_ref,
-                                    )
-                                    .await;
-                                    if snap.auth_state == "ready" {
-                                        snap.quota_status = Some("ok".to_string());
+                            } else {
+                                let snapshot = match outcome {
+                                    Ok(Some(true)) => AccountProbeSnapshot::ready(Some("ok")),
+                                    _ => {
+                                        probe_subscription_cli_account(
+                                            provider,
+                                            acc,
+                                            ctx.data_dir,
+                                            env_ref,
+                                        )
+                                        .await
                                     }
-                                    snap
-                                }
-                                _ => {
-                                    probe_subscription_cli_account(
-                                        provider,
-                                        acc,
-                                        ctx.data_dir,
-                                        env_ref,
-                                    )
-                                    .await
-                                }
-                            };
-                            persist_probe_entry(ctx.data_dir, &id, &snapshot);
+                                };
+                                persist_probe_entry(ctx.data_dir, &id, &snapshot);
+                            }
                         }
                         batch_quota_probe_result(&id, outcome)
                     });
@@ -767,6 +767,10 @@ pub async fn handle(
                             ctx.skip_csp,
                         ));
                     }
+                    let refresh_token = body
+                        .get("refreshToken")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
@@ -835,6 +839,36 @@ pub async fn handle(
                                         && provider != SupportedProvider::Codex
                                     {
                                         (AccountProbeSnapshot::ready(Some("ok")), true)
+                                    } else if provider == SupportedProvider::Codex {
+                                        let outcome = probe_codex_subscription_cli_account(
+                                            &acc,
+                                            ctx.data_dir,
+                                            &probe_env,
+                                            (quota_fresh == Some(true)).then_some("ok"),
+                                            refresh_token,
+                                        )
+                                        .await;
+                                        let ok = outcome.snapshot.probe_ok()
+                                            && quota_fresh != Some(false);
+                                        if !outcome.should_persist {
+                                            let status_ctx =
+                                                load_account_status_context_with_secrets(
+                                                    ctx, secrets,
+                                                )
+                                                .await;
+                                            let mut wrapped =
+                                                wrap_provider_account_with_status(acc, &status_ctx);
+                                            if let Some(obj) = wrapped.as_object_mut() {
+                                                obj.insert("ok".to_string(), Value::Bool(ok));
+                                            }
+                                            return Some(json_response_opts(
+                                                StatusCode::OK,
+                                                &wrapped,
+                                                ctx.csp_host,
+                                                ctx.skip_csp,
+                                            ));
+                                        }
+                                        (outcome.snapshot, ok)
                                     } else {
                                         let mut snap = probe_subscription_cli_account(
                                             provider,
@@ -2298,12 +2332,23 @@ async fn build_account_status_context(
     }
 }
 
-fn persist_probe_entry(data_dir: &Path, account_id: &str, snapshot: &AccountProbeSnapshot) {
+pub(crate) fn persist_probe_entry(
+    data_dir: &Path,
+    account_id: &str,
+    snapshot: &AccountProbeSnapshot,
+) {
     let _guard = PROBE_CACHE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let mut map = read_probes_map(data_dir);
+    if let Some(existing) = map.get(account_id)
+        && let (Some(existing_gen), Some(incoming_gen)) =
+            (existing.auth_generation, snapshot.auth_generation)
+        && incoming_gen < existing_gen
+    {
+        return;
+    }
     map.insert(account_id.to_string(), snapshot.clone());
     if let Ok(encoded) = serde_json::to_vec_pretty(&map) {
         let _ = write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded);
@@ -2550,40 +2595,70 @@ async fn probe_subscription_cli_account(
             AccountProbeSnapshot::error(format_run_detail("claude auth status", &run))
         }
         SupportedProvider::Codex => {
-            let isolated =
-                account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
-            let profile_dir = if isolated {
-                match ensure_isolated_profile_dir(data_dir, account) {
-                    Ok(Some(dir)) => Some(dir),
-                    Ok(None) => {
-                        return AccountProbeSnapshot::error(
-                            "격리된 프로필 경로가 누락되었습니다".to_string(),
-                        );
-                    }
-                    Err(ProfileDirError::Invalid(m) | ProfileDirError::Io(m)) => {
-                        return AccountProbeSnapshot::error(redact_sensitive_text(&m));
-                    }
-                }
-            } else {
-                None
-            };
-            let prev_map = read_probes_map(data_dir);
-            let prev_snap = account
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| prev_map.get(id));
-            crate::providers::codex_auth::probe_codex_account_for_route(
-                &bin,
-                data_dir,
-                account,
-                profile_dir.as_deref(),
-                env,
-                prev_snap,
-                None,
-            )
-            .await
+            probe_codex_subscription_cli_account(account, data_dir, env, None, false)
+                .await
+                .snapshot
         }
     }
+}
+
+async fn probe_codex_subscription_cli_account(
+    account: &Value,
+    data_dir: &Path,
+    env: &SetupProbeEnv,
+    quota_status: Option<&str>,
+    refresh_token: bool,
+) -> crate::providers::codex_auth::CodexRouteProbeOutcome {
+    let desc = SupportedProvider::Codex.descriptor();
+    let Some(bin) = find_executable(desc.binary_name, env) else {
+        return crate::providers::codex_auth::CodexRouteProbeOutcome {
+            snapshot: AccountProbeSnapshot::not_connected(Some(format!(
+                "{} CLI가 설치되지 않았습니다",
+                desc.display_name
+            ))),
+            should_persist: true,
+        };
+    };
+    let isolated = account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+    let profile_dir = if isolated {
+        match ensure_isolated_profile_dir(data_dir, account) {
+            Ok(Some(dir)) => Some(dir),
+            Ok(None) => {
+                return crate::providers::codex_auth::CodexRouteProbeOutcome {
+                    snapshot: AccountProbeSnapshot::error(
+                        "격리된 프로필 경로가 누락되었습니다".to_string(),
+                    ),
+                    should_persist: true,
+                };
+            }
+            Err(ProfileDirError::Invalid(m) | ProfileDirError::Io(m)) => {
+                return crate::providers::codex_auth::CodexRouteProbeOutcome {
+                    snapshot: AccountProbeSnapshot::error(redact_sensitive_text(&m)),
+                    should_persist: true,
+                };
+            }
+        }
+    } else {
+        None
+    };
+    let prev_map = read_probes_map(data_dir);
+    let prev_snap = account
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| prev_map.get(id));
+    crate::providers::codex_auth::probe_codex_account_for_route(
+        crate::providers::codex_auth::CodexRouteProbeInput {
+            bin: &bin,
+            data_dir,
+            account,
+            profile_dir: profile_dir.as_deref(),
+            probe_env: env,
+            previous_snapshot: prev_snap,
+            quota_status,
+            refresh_token,
+        },
+    )
+    .await
 }
 
 fn default_endpoint_for_provider(provider_kind: &str) -> Option<&'static str> {
@@ -3793,20 +3868,33 @@ async fn handle_provider_account_logout(
         );
     }
 
+    let exclusive_guard = crate::providers::codex_auth::global_codex_coordinator()
+        .lock_account_exclusive(ctx.data_dir, &id)
+        .await;
+
     let check_id = id.clone();
     let now_ts = now_iso();
     let blocking_reason = run_db(ctx.db, move |db| {
+        let accounts = db.list_provider_accounts()?;
+        let fallback_default_is_target =
+            select_active_account_for_provider(&accounts, SupportedProvider::Codex.id(), None)
+                .and_then(|a| a.get("id").and_then(Value::as_str).map(ToString::to_string))
+                .as_deref()
+                == Some(check_id.as_str());
         let sessions = db.list_sessions(None, None, None, false)?;
-        let account_session_ids: Vec<String> = sessions
-            .iter()
-            .filter(|s| s.account_id.as_deref() == Some(check_id.as_str()))
-            .map(|s| s.id.clone())
-            .collect();
-        if sessions.iter().any(|s| {
-            s.account_id.as_deref() == Some(check_id.as_str())
-                && s.status.eq_ignore_ascii_case("running")
-        }) {
-            return Ok(Some("turn_running"));
+        let mut account_session_ids = Vec::new();
+        for s in &sessions {
+            let matches_account = s.account_id.as_deref() == Some(check_id.as_str())
+                || (s.account_id.is_none()
+                    && SupportedProvider::from_id(&s.provider) == Ok(SupportedProvider::Codex)
+                    && fallback_default_is_target);
+            if !matches_account {
+                continue;
+            }
+            if s.status.eq_ignore_ascii_case("running") || db.has_active_session_turn(&s.id)? {
+                return Ok(Some("turn_running"));
+            }
+            account_session_ids.push(s.id.clone());
         }
         let pending = db.list_session_tool_approvals(None, Some("pending"), &now_ts)?;
         if pending
@@ -3871,7 +3959,7 @@ async fn handle_provider_account_logout(
         previous_bound: None,
     };
     match crate::providers::codex_auth::global_codex_coordinator()
-        .logout_account(&req)
+        .logout_account_with_lock(&req, &exclusive_guard)
         .await
     {
         Ok(result) => {

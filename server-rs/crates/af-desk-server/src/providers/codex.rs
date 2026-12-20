@@ -1436,17 +1436,22 @@ pub(crate) async fn initialize_codex_metadata_with_home(
             .unwrap_or("Codex initialize failed")
             .to_owned());
     }
-    if let (Some(expected), Some(reported)) = (
-        expected_codex_home,
-        init.pointer("/result/codexHome")
+    if let Some(expected) = expected_codex_home {
+        let Some(reported) = init
+            .pointer("/result/codexHome")
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty()),
-    ) && !crate::providers::codex_auth::canonical_paths_match(expected, Path::new(reported))
-    {
-        return Err(
-            "Codex CLI resolved a different CODEX_HOME than the isolated profile".to_owned(),
-        );
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(
+                "Codex CLI did not report codexHome for isolated profile verification".to_owned(),
+            );
+        };
+        if !crate::providers::codex_auth::canonical_paths_match(expected, Path::new(reported)) {
+            return Err(
+                "Codex CLI resolved a different CODEX_HOME than the isolated profile".to_owned(),
+            );
+        }
     }
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n")

@@ -266,6 +266,22 @@ case "${{1:-}}" in
     exit 0
     ;;
   exec|--search)
+    if [ -f "$HOME_DIR/mode_auth_expired_turn" ]; then
+      printf '%s|auth_expired_turn\n' "$HOME_DIR" >> "{exec_log}"
+      echo "invalid_grant: token_revoked, please re-authenticate" >&2
+      exit 1
+    fi
+    if [ -f "$HOME_DIR/mode_late_stale_auth_turn" ]; then
+      printf 'running\n' > "$HOME_DIR/turn_started"
+      i=0
+      while [ -f "$HOME_DIR/hold_gate" ] && [ "$i" -lt 400 ]; do
+        /bin/sleep 0.02
+        i=$((i + 1))
+      done
+      printf '%s|stale_auth_turn\n' "$HOME_DIR" >> "{exec_log}"
+      echo "Not logged in" >&2
+      exit 1
+    fi
     if [ -f "$HOME_DIR/hold_gate" ]; then
       printf 'running\n' > "$HOME_DIR/turn_started"
       i=0
@@ -677,8 +693,18 @@ case "${{1:-}}" in
     if [ "${{2:-}}" = "status" ]; then
       case "$MODE" in
         shared_keyring)
-          echo "Logged in using ChatGPT"
-          exit 0
+          CFG_STORE="file"
+          if [ -f "$HOME_DIR/config.toml" ]; then
+            case "$(/bin/cat "$HOME_DIR/config.toml")" in
+              *keyring*) CFG_STORE="keyring" ;;
+            esac
+          fi
+          if [ "$CFG_STORE" = "keyring" ]; then
+            echo "Logged in using ChatGPT"
+            exit 0
+          fi
+          echo "Not logged in"
+          exit 1
           ;;
         isolated_keyring)
           if [ -f "$HOME_DIR/keyring_slot" ]; then
@@ -740,7 +766,17 @@ case "${{1:-}}" in
           case "$line" in *'"id":42'*) RID="42" ;; esac
           case "$MODE" in
             shared_keyring)
-              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"requiresOpenaiAuth":true,"userId":"shared-u","account":{{"type":"chatgpt","email":"shared@example.com","planType":"pro"}}}}}}\n' "$RID"
+              CFG_STORE="file"
+              if [ -f "$HOME_DIR/config.toml" ]; then
+                case "$(/bin/cat "$HOME_DIR/config.toml")" in
+                  *keyring*) CFG_STORE="keyring" ;;
+                esac
+              fi
+              if [ "$CFG_STORE" = "keyring" ]; then
+                printf '{{"jsonrpc":"2.0","id":%s,"result":{{"requiresOpenaiAuth":true,"userId":"shared-u","account":{{"type":"chatgpt","email":"shared@example.com","planType":"pro"}}}}}}\n' "$RID"
+              else
+                printf '{{"jsonrpc":"2.0","id":%s,"result":{{"requiresOpenaiAuth":true,"account":null}}}}\n' "$RID"
+              fi
               ;;
             isolated_keyring)
               if [ -f "$HOME_DIR/keyring_slot" ]; then
@@ -811,6 +847,11 @@ exit 1
     }
 
     fs::write(root.join("mode.txt"), "shared_keyring").unwrap();
+    fs::write(
+        root.join("data/profiles/acc-shared/config.toml"),
+        "cli_auth_credentials_store = \"keyring\"\n",
+    )
+    .unwrap();
     let (st, shared) = api(
         srv.port,
         Method::POST,
@@ -1152,6 +1193,85 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     assert_ne!(locked["status"]["authState"], "needs_login");
     let _ = fs::remove_file(dir_rec.join("mode_keychain_locked"));
 
+    srv.shutdown();
+    let mut srv = spawn_server(&root, &[]).await;
+
+    seed_profile_login(
+        &dir_rec,
+        "user-intruder-after-restart",
+        "intruder@example.com",
+        "org-intruder",
+        "Intruder",
+        "pro",
+        10,
+    );
+    let (_, mismatch_after_lock_and_restart) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/acc-codex-rec/probe",
+        None,
+    )
+    .await;
+    assert_eq!(
+        mismatch_after_lock_and_restart["status"]["verificationState"],
+        "unverified"
+    );
+    assert_eq!(
+        mismatch_after_lock_and_restart["status"]["failureClass"],
+        "account_org_mismatch"
+    );
+
+    let (_, proj_rec) = api(
+        srv.port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({ "name": "Proj Rec", "path": root.join("proj-a").display().to_string() })),
+    )
+    .await;
+    let proj_rec_id = proj_rec["project"]["id"].as_str().unwrap().to_string();
+    let (_, sess_rec_resp) = api(
+        srv.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_rec_id,
+            "role": "agent",
+            "provider": "codex",
+            "accountId": "acc-codex-rec",
+            "purpose": "codex runtime preflight and recovery"
+        })),
+    )
+    .await;
+    let sess_rec = sess_rec_resp["sessionId"].as_str().unwrap().to_string();
+
+    let (st_blocked_msg, _) = api(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sess_rec}/messages"),
+        Some(json!({ "text": "BLOCKED_ON_MISMATCH" })),
+    )
+    .await;
+    assert_eq!(st_blocked_msg, StatusCode::OK);
+    let blocked_turn = wait_session_idle_after(srv.port, &sess_rec, 1).await;
+    assert_eq!(
+        blocked_turn["turns"][0]["error"]["code"],
+        "account_identity_unverified"
+    );
+    assert!(
+        !exec_log.exists(),
+        "mismatched account must fail preflight with 0 CLI exec calls"
+    );
+
+    seed_profile_login(
+        &dir_rec,
+        "user-rec",
+        "rec@example.com",
+        "org-rec",
+        "Rec",
+        "pro",
+        20,
+    );
+
     fs::write(dir_rec.join("mode_network_error"), "1").unwrap();
     let (_, net_err) = api(
         srv.port,
@@ -1169,11 +1289,133 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
         srv.port,
         Method::POST,
         "/api/provider-accounts/acc-codex-rec/probe",
-        None,
+        Some(json!({ "refreshToken": true })),
     )
     .await;
     assert_eq!(recovered_probe["status"]["verificationState"], "verified");
     assert_eq!(recovered_probe["status"]["identitySubject"], "user-rec");
+    let gen_after_refresh = recovered_probe["status"]["authGeneration"]
+        .as_i64()
+        .expect("authGeneration after refresh");
+    assert!(gen_after_refresh >= 2);
+
+    fs::write(dir_rec.join("mode_auth_expired_turn"), "1").unwrap();
+    let (st_exp_msg, _) = api(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sess_rec}/messages"),
+        Some(json!({ "text": "EXPIRED_TURN" })),
+    )
+    .await;
+    assert_eq!(st_exp_msg, StatusCode::OK);
+    let exp_turn = wait_session_idle_after(srv.port, &sess_rec, 2).await;
+    assert_eq!(exp_turn["turns"][1]["error"]["code"], "auth_required");
+    let _ = fs::remove_file(dir_rec.join("mode_auth_expired_turn"));
+    let exec_count_before_reauth = fs::read_to_string(&exec_log)
+        .expect("exec log")
+        .lines()
+        .count();
+
+    seed_profile_login(
+        &dir_rec,
+        "user-wrong-reauth",
+        "wrong@example.com",
+        "org-wrong",
+        "Wrong",
+        "pro",
+        10,
+    );
+    let (_, wrong_reauth) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/acc-codex-rec/probe",
+        None,
+    )
+    .await;
+    assert_eq!(wrong_reauth["status"]["verificationState"], "unverified");
+    assert_eq!(
+        wrong_reauth["status"]["failureClass"],
+        "account_org_mismatch"
+    );
+    assert_eq!(
+        fs::read_to_string(&exec_log)
+            .expect("exec log")
+            .lines()
+            .count(),
+        exec_count_before_reauth,
+        "wrong reauth must trigger 0 auto-resent turns"
+    );
+
+    seed_profile_login(
+        &dir_rec,
+        "user-rec",
+        "rec@example.com",
+        "org-rec",
+        "Rec",
+        "pro",
+        20,
+    );
+    let (_, right_reauth) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/acc-codex-rec/probe",
+        None,
+    )
+    .await;
+    assert_eq!(right_reauth["status"]["verificationState"], "verified");
+    assert_eq!(right_reauth["status"]["identitySubject"], "user-rec");
+    assert_eq!(
+        fs::read_to_string(&exec_log)
+            .expect("exec log")
+            .lines()
+            .count(),
+        exec_count_before_reauth,
+        "reauth recovery must trigger 0 auto-resent turns until user retries"
+    );
+
+    fs::write(dir_rec.join("mode_late_stale_auth_turn"), "1").unwrap();
+    fs::write(dir_rec.join("hold_gate"), "1").unwrap();
+    let (st_stale_msg, _) = api(
+        srv.port,
+        Method::POST,
+        &format!("/api/sessions/{sess_rec}/messages"),
+        Some(json!({ "text": "STALE_AUTH_TURN" })),
+    )
+    .await;
+    assert_eq!(st_stale_msg, StatusCode::OK);
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while tokio::time::Instant::now() < deadline && !dir_rec.join("turn_started").exists() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(dir_rec.join("turn_started").exists());
+
+    let (_, mid_refresh) = api(
+        srv.port,
+        Method::POST,
+        "/api/provider-accounts/acc-codex-rec/probe",
+        Some(json!({ "refreshToken": true })),
+    )
+    .await;
+    assert_eq!(mid_refresh["status"]["verificationState"], "verified");
+    let _ = fs::remove_file(dir_rec.join("hold_gate"));
+    let stale_turn = wait_session_idle_after(srv.port, &sess_rec, 3).await;
+    assert_eq!(
+        stale_turn["turns"][2]["error"]["code"],
+        "auth_generation_stale"
+    );
+    let _ = fs::remove_file(dir_rec.join("mode_late_stale_auth_turn"));
+
+    let (_, after_stale_list) = api(srv.port, Method::GET, "/api/provider-accounts", None).await;
+    let rec_entry = after_stale_list["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "acc-codex-rec")
+        .unwrap();
+    assert_eq!(
+        rec_entry["status"]["verificationState"], "verified",
+        "stale pre-refresh auth error must not expire refreshed account"
+    );
 
     srv.shutdown();
 
@@ -1212,10 +1454,7 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     let wrong_outcome = coord.verify_reauth_recovery(&req, &expected_bound).await;
     assert!(matches!(
         wrong_outcome,
-        CodexReauthRecoveryOutcome::IdentityMismatch {
-            auto_resend_count: 0,
-            ..
-        }
+        CodexReauthRecoveryOutcome::IdentityMismatch { .. }
     ));
 
     seed_profile_login(
@@ -1231,13 +1470,10 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
     match ok_outcome {
         CodexReauthRecoveryOutcome::Recovered {
             auth_generation,
-            reconnect_only_failed_connection,
-            auto_resend_count,
             identity,
+            ..
         } => {
             assert!(auth_generation >= 2);
-            assert!(reconnect_only_failed_connection);
-            assert_eq!(auto_resend_count, 0);
             assert_eq!(identity.subject().as_deref(), Some("user-rec"));
             assert_eq!(
                 classify_codex_runtime_auth_error("Not logged in", 1, auth_generation),
@@ -1281,12 +1517,11 @@ async fn codex_transient_errors_keychain_lock_and_reauth_recovery() {
         CodexCredentialsStoreMode::File,
     );
     assert!(next_gen > prev_gen);
-    assert_eq!(
+    assert!(
         coord
             .verify_reauth_recovery(&req, &expected_bound)
             .await
-            .is_recovered_gen_above(next_gen),
-        true
+            .is_recovered_gen_above(next_gen)
     );
 }
 
@@ -1300,8 +1535,6 @@ impl RecoveryTestExt for CodexReauthRecoveryOutcome {
             self,
             CodexReauthRecoveryOutcome::Recovered {
                 auth_generation,
-                auto_resend_count: 0,
-                reconnect_only_failed_connection: true,
                 ..
             } if *auth_generation > min_gen
         )

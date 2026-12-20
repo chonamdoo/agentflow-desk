@@ -11,10 +11,10 @@ use af_redact::redact_sensitive_text;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::watch;
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock, watch};
 
 use crate::model_discovery::{non_empty_str, read_json_line_matching, terminate_child};
-use crate::provider_secrets_store::AccountProbeSnapshot;
+use crate::provider_secrets_store::{AccountProbeSnapshot, read_probes_map};
 use crate::providers::drivers::{apply_isolated_env_clear, isolated_bin_dir_from_env};
 use crate::providers::{ProfileDirEnv, SupportedProvider};
 use crate::setup_status::{
@@ -52,6 +52,15 @@ impl CodexCredentialsStoreMode {
             Self::Auto => "auto",
             Self::Ephemeral => "ephemeral",
             Self::Unknown => "unknown",
+        }
+    }
+
+    pub const fn config_toml_value(self) -> Option<&'static str> {
+        match self {
+            Self::File => Some("file"),
+            Self::Keyring => Some("keyring"),
+            Self::Auto => Some("auto"),
+            Self::Ephemeral | Self::Unknown => None,
         }
     }
 
@@ -201,6 +210,10 @@ impl CodexAccountIdentity {
     }
 
     pub fn matches_bound(&self, bound: &CodexBoundIdentity) -> bool {
+        let has_expected = bound.subject.is_some() || bound.org.is_some();
+        if !has_expected {
+            return false;
+        }
         if let Some(ref expected_sub) = bound.subject {
             let expected_lower = expected_sub.to_ascii_lowercase();
             let current_sub_matches = self
@@ -216,11 +229,14 @@ impl CodexAccountIdentity {
                 return false;
             }
         }
-        if let (Some(expected_org), Some(current_org)) =
-            (bound.org.as_deref(), self.org().as_deref())
-            && !expected_org.eq_ignore_ascii_case(current_org)
-        {
-            return false;
+        match (bound.org.as_deref(), self.org().as_deref()) {
+            (Some(expected_org), Some(current_org)) => {
+                if !expected_org.eq_ignore_ascii_case(current_org) {
+                    return false;
+                }
+            }
+            (Some(_), None) => return false,
+            (None, _) => {}
         }
         true
     }
@@ -237,8 +253,9 @@ pub struct CodexBoundIdentity {
 impl CodexBoundIdentity {
     pub(crate) fn from_snapshot(snap: &AccountProbeSnapshot) -> Option<Self> {
         let subject = snap
-            .identity_subject
+            .bound_subject
             .as_deref()
+            .or(snap.identity_subject.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
@@ -250,8 +267,9 @@ impl CodexBoundIdentity {
                     .map(str::to_ascii_lowercase)
             });
         let org = snap
-            .identity_org
+            .bound_org
             .as_deref()
+            .or(snap.identity_org.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
@@ -275,6 +293,8 @@ pub struct CodexAccountProbeResult {
     pub identity_source: CodexIdentitySource,
     pub credentials_store: CodexCredentialsStoreMode,
     pub identity: Option<CodexAccountIdentity>,
+    pub bound_subject: Option<String>,
+    pub bound_org: Option<String>,
     pub failure_class: Option<CodexAuthFailureClass>,
     pub auth_generation: i64,
     pub error_message: Option<String>,
@@ -286,6 +306,11 @@ pub struct CodexAccountProbeResult {
 
 impl CodexAccountProbeResult {
     pub(crate) fn to_probe_snapshot(&self, quota_status: Option<&str>) -> AccountProbeSnapshot {
+        let observed_subject = self
+            .identity
+            .as_ref()
+            .and_then(CodexAccountIdentity::subject);
+        let observed_org = self.identity.as_ref().and_then(CodexAccountIdentity::org);
         AccountProbeSnapshot {
             auth_state: self.auth_state.clone(),
             account_email: self.identity.as_ref().and_then(|id| id.email.clone()),
@@ -296,11 +321,10 @@ impl CodexAccountProbeResult {
             verification_state: Some(self.verification_state.as_str().to_string()),
             isolation_status: Some(self.isolation_status.as_str().to_string()),
             identity_source: Some(self.identity_source.as_str().to_string()),
-            identity_subject: self
-                .identity
-                .as_ref()
-                .and_then(CodexAccountIdentity::subject),
-            identity_org: self.identity.as_ref().and_then(CodexAccountIdentity::org),
+            identity_subject: observed_subject.clone(),
+            identity_org: observed_org.clone(),
+            bound_subject: self.bound_subject.clone().or(observed_subject),
+            bound_org: self.bound_org.clone().or(observed_org),
             auth_generation: Some(self.auth_generation),
             failure_class: self.failure_class.map(|c| c.as_str().to_string()),
             recheck_attempt: None,
@@ -334,25 +358,32 @@ pub enum CodexRuntimeAuthDecision {
 pub enum CodexReauthRecoveryOutcome {
     Recovered {
         auth_generation: i64,
-        reconnect_only_failed_connection: bool,
-        auto_resend_count: u32,
         identity: CodexAccountIdentity,
+        isolation_status: CodexIsolationStatus,
+        credentials_store: CodexCredentialsStoreMode,
     },
     IdentityMismatch {
         expected_subject: Option<String>,
         observed_subject: Option<String>,
         expected_org: Option<String>,
         observed_org: Option<String>,
-        auto_resend_count: u32,
     },
-    StillNeedsLogin {
-        auto_resend_count: u32,
-    },
+    StillNeedsLogin,
     CheckFailed {
         failure_class: CodexAuthFailureClass,
         message: String,
-        auto_resend_count: u32,
     },
+}
+
+pub(crate) struct CodexTurnPreflight {
+    pub(crate) started_generation: i64,
+}
+
+pub(crate) struct CodexTurnErrorReconciliation {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) persist_needs_login: bool,
+    pub(crate) updated_snapshot: Option<AccountProbeSnapshot>,
 }
 
 struct InflightWatch {
@@ -366,7 +397,7 @@ struct CodexAccountSlot {
     last_result: Mutex<Option<(i64, CodexAccountProbeResult)>>,
     inflight_probe: tokio::sync::Mutex<Option<InflightWatch>>,
     inflight_refresh: tokio::sync::Mutex<Option<InflightWatch>>,
-    logout_lock: tokio::sync::Mutex<()>,
+    op_lock: Arc<RwLock<()>>,
 }
 
 impl Default for CodexAccountSlot {
@@ -377,7 +408,7 @@ impl Default for CodexAccountSlot {
             last_result: Mutex::new(None),
             inflight_probe: tokio::sync::Mutex::new(None),
             inflight_refresh: tokio::sync::Mutex::new(None),
-            logout_lock: tokio::sync::Mutex::new(()),
+            op_lock: Arc::new(RwLock::new(())),
         }
     }
 }
@@ -431,7 +462,10 @@ impl Drop for InflightResetGuard {
 struct CanaryDirGuard(PathBuf);
 
 impl CanaryDirGuard {
-    fn create(data_dir: &Path) -> Result<Self, String> {
+    fn create_for_store_mode(
+        data_dir: &Path,
+        store_mode: CodexCredentialsStoreMode,
+    ) -> Result<Self, String> {
         let base = if data_dir.is_dir() {
             data_dir.to_path_buf()
         } else {
@@ -444,7 +478,16 @@ impl CanaryDirGuard {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700));
         }
-        Ok(Self(path))
+        let guard = Self(path);
+        if let Some(store_str) = store_mode.config_toml_value() {
+            let cfg_path = guard.0.join("config.toml");
+            fs::write(
+                &cfg_path,
+                format!("cli_auth_credentials_store = \"{store_str}\"\n"),
+            )
+            .map_err(|err| format!("격리 검증 config.toml 생성 실패: {err}"))?;
+        }
+        Ok(guard)
     }
 
     fn path(&self) -> &Path {
@@ -513,6 +556,15 @@ impl CodexAccountCoordinator {
         }
     }
 
+    pub(crate) async fn lock_account_exclusive(
+        &self,
+        data_dir: &Path,
+        account_id: &str,
+    ) -> OwnedRwLockWriteGuard<()> {
+        let slot = self.get_slot(data_dir, account_id);
+        Arc::clone(&slot.op_lock).write_owned().await
+    }
+
     pub(crate) fn seed_bound_identity_from_snapshot(
         &self,
         data_dir: &Path,
@@ -563,10 +615,12 @@ impl CodexAccountCoordinator {
     ) -> i64 {
         let slot = self.get_slot(data_dir, account_id);
         let next_gen = slot.auth_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let subject = identity.subject();
+        let org = identity.org();
         let bound = CodexBoundIdentity {
-            subject: identity.subject(),
+            subject: subject.clone(),
             email: identity.email.clone(),
-            org: identity.org(),
+            org: org.clone(),
             auth_generation: next_gen,
         };
         if let Ok(mut g) = slot.bound_identity.lock() {
@@ -581,6 +635,8 @@ impl CodexAccountCoordinator {
             identity_source: CodexIdentitySource::CliStatus,
             credentials_store,
             identity: Some(identity),
+            bound_subject: subject,
+            bound_org: org,
             failure_class: None,
             auth_generation: next_gen,
             error_message: None,
@@ -645,9 +701,15 @@ impl CodexAccountCoordinator {
             )
         };
 
-        let previous_bound = slot.bound_identity.lock().ok().and_then(|g| g.clone());
-        let raw_result =
-            execute_codex_probe(req, refresh_token, started_gen, previous_bound.as_ref()).await;
+        let raw_result = if refresh_token {
+            let _exclusive_guard = slot.op_lock.write().await;
+            let previous_bound = slot.bound_identity.lock().ok().and_then(|g| g.clone());
+            execute_codex_probe(req, true, started_gen, previous_bound.as_ref()).await
+        } else {
+            let _shared_guard = slot.op_lock.read().await;
+            let previous_bound = slot.bound_identity.lock().ok().and_then(|g| g.clone());
+            execute_codex_probe(req, false, started_gen, previous_bound.as_ref()).await
+        };
 
         let final_result = self.commit_probe_result(&slot, started_gen, refresh_token, raw_result);
 
@@ -675,13 +737,16 @@ impl CodexAccountCoordinator {
         slot: &CodexAccountSlot,
         started_gen: i64,
     ) -> CodexAccountProbeResult {
+        let current_gen = slot.auth_generation.load(Ordering::Acquire);
         if let Ok(last) = slot.last_result.lock()
-            && let Some((_, cached)) = last.as_ref()
+            && let Some((cached_gen, cached)) = last.as_ref()
+            && *cached_gen >= current_gen
         {
             let mut cloned = cached.clone();
             cloned.status_checks_executed = 0;
             return cloned;
         }
+        let bound = slot.bound_identity.lock().ok().and_then(|g| g.clone());
         CodexAccountProbeResult {
             auth_state: "error".to_string(),
             verification_state: CodexVerificationState::Unverified,
@@ -689,18 +754,17 @@ impl CodexAccountCoordinator {
             identity_source: CodexIdentitySource::None,
             credentials_store: CodexCredentialsStoreMode::Unknown,
             identity: None,
+            bound_subject: bound.as_ref().and_then(|b| b.subject.clone()),
+            bound_org: bound.as_ref().and_then(|b| b.org.clone()),
             failure_class: Some(CodexAuthFailureClass::AuthCheckDelayed),
-            auth_generation: slot
-                .auth_generation
-                .load(Ordering::Acquire)
-                .max(started_gen),
+            auth_generation: current_gen.max(started_gen),
             error_message: Some(
                 "Codex 로그인 상태 확인이 중단되었습니다. 다시 확인해 주세요".to_string(),
             ),
             multi_account_supported: false,
             individual_logout_supported: false,
             status_checks_executed: 0,
-            stale_discarded: false,
+            stale_discarded: started_gen < current_gen,
         }
     }
 
@@ -722,9 +786,24 @@ impl CodexAccountCoordinator {
                 newer.status_checks_executed = result.status_checks_executed;
                 return newer;
             }
-            result.auth_generation = current_gen;
-            result.stale_discarded = true;
-            return result;
+            let bound = slot.bound_identity.lock().ok().and_then(|g| g.clone());
+            return CodexAccountProbeResult {
+                auth_state: "unknown".to_string(),
+                verification_state: CodexVerificationState::Unverified,
+                isolation_status: CodexIsolationStatus::Unverified,
+                identity_source: CodexIdentitySource::None,
+                credentials_store: result.credentials_store,
+                identity: None,
+                bound_subject: bound.as_ref().and_then(|b| b.subject.clone()),
+                bound_org: bound.as_ref().and_then(|b| b.org.clone()),
+                failure_class: Some(CodexAuthFailureClass::AuthCheckDelayed),
+                auth_generation: started_gen,
+                error_message: None,
+                multi_account_supported: false,
+                individual_logout_supported: false,
+                status_checks_executed: result.status_checks_executed,
+                stale_discarded: true,
+            };
         }
 
         if refresh_token && result.verification_state == CodexVerificationState::Verified {
@@ -739,12 +818,25 @@ impl CodexAccountCoordinator {
             && id.has_non_secret_identity()
             && let Ok(mut bound_guard) = slot.bound_identity.lock()
         {
+            let sub = id.subject();
+            let org = id.org();
+            result.bound_subject = sub.clone();
+            result.bound_org = org.clone();
             *bound_guard = Some(CodexBoundIdentity {
-                subject: id.subject(),
+                subject: sub,
                 email: id.email.clone(),
-                org: id.org(),
+                org,
                 auth_generation: result.auth_generation,
             });
+        } else if let Ok(bound_guard) = slot.bound_identity.lock()
+            && let Some(ref bound) = *bound_guard
+        {
+            if result.bound_subject.is_none() {
+                result.bound_subject = bound.subject.clone();
+            }
+            if result.bound_org.is_none() {
+                result.bound_org = bound.org.clone();
+            }
         }
 
         if let Ok(mut last_guard) = slot.last_result.lock() {
@@ -756,6 +848,17 @@ impl CodexAccountCoordinator {
     pub async fn logout_account(
         &self,
         req: &CodexProbeRequest<'_>,
+    ) -> Result<CodexLogoutResult, CodexLogoutError> {
+        let guard = self
+            .lock_account_exclusive(req.data_dir, req.account_id)
+            .await;
+        self.logout_account_with_lock(req, &guard).await
+    }
+
+    pub(crate) async fn logout_account_with_lock(
+        &self,
+        req: &CodexProbeRequest<'_>,
+        _exclusive_guard: &OwnedRwLockWriteGuard<()>,
     ) -> Result<CodexLogoutResult, CodexLogoutError> {
         if !req.isolated {
             return Err(CodexLogoutError::Unsupported(
@@ -769,7 +872,23 @@ impl CodexAccountCoordinator {
         };
 
         let slot = self.get_slot(req.data_dir, req.account_id);
-        let _logout_guard = slot.logout_lock.lock().await;
+
+        let persisted_map = read_probes_map(req.data_dir);
+        if let Some(persisted) = persisted_map.get(req.account_id) {
+            if let Some(gen_val) = persisted.auth_generation {
+                slot.auth_generation
+                    .fetch_max(gen_val.max(1), Ordering::AcqRel);
+            }
+            if matches!(
+                persisted.isolation_status.as_deref(),
+                Some("host_shared" | "unsupported")
+            ) {
+                return Err(CodexLogoutError::Unsupported(
+                    "저장된 격리 검증 결과 공유 OS 자격 증명 저장소가 감지되어 개별 로그아웃을 차단했습니다"
+                        .to_string(),
+                ));
+            }
+        }
 
         let previous_isolation = slot
             .last_result
@@ -786,13 +905,43 @@ impl CodexAccountCoordinator {
         }
 
         let (extra_env, env_remove) = build_codex_subscription_env(Some(profile_dir));
-        let canary = verify_canary_isolation(
-            req.bin,
-            req.data_dir,
-            req.probe_env,
-            CodexCredentialsStoreMode::Auto,
-        )
-        .await;
+        let pre_probe =
+            run_codex_app_server_probe(req.bin, req.probe_env, &extra_env, &env_remove, false)
+                .await;
+        let observed_store = match pre_probe {
+            AppServerProbeOutcome::Ok(probe) => {
+                if probe.credentials_store == CodexCredentialsStoreMode::Ephemeral {
+                    return Err(CodexLogoutError::Unsupported(
+                        "임시(ephemeral) 저장소는 개별 로그아웃을 지원하지 않습니다".to_string(),
+                    ));
+                }
+                let Some(reported) = probe.reported_codex_home.as_deref() else {
+                    return Err(CodexLogoutError::Unsupported(
+                        "Codex CLI가 codexHome을 확인하지 않아 개별 로그아웃을 차단했습니다"
+                            .to_string(),
+                    ));
+                };
+                if !canonical_paths_match(reported, profile_dir) {
+                    return Err(CodexLogoutError::Unsupported(
+                        "Codex CLI가 격리된 CODEX_HOME과 다른 경로를 사용하여 개별 로그아웃을 차단했습니다"
+                            .to_string(),
+                    ));
+                }
+                probe.credentials_store
+            }
+            AppServerProbeOutcome::RpcError(msg) if is_keychain_locked_error(&msg) => {
+                return Err(CodexLogoutError::Failed(redact_sensitive_text(&msg)));
+            }
+            AppServerProbeOutcome::RpcError(msg) | AppServerProbeOutcome::Unavailable(msg) => {
+                return Err(CodexLogoutError::Unsupported(format!(
+                    "로그아웃 전 Codex 프로필 격리를 확인할 수 없어 차단했습니다: {}",
+                    redact_sensitive_text(&msg)
+                )));
+            }
+        };
+
+        let canary =
+            verify_canary_isolation(req.bin, req.data_dir, req.probe_env, observed_store).await;
         match canary {
             CanaryIsolationVerdict::SharedStoreDetected => {
                 return Err(CodexLogoutError::Unsupported(
@@ -845,6 +994,25 @@ impl CodexAccountCoordinator {
             }
         }
 
+        let verify_run = run_codex_cli_subcommand(
+            req.bin,
+            &["login", "status"],
+            req.probe_env,
+            &extra_env,
+            &env_remove,
+            req.probe_env.command_timeout,
+        )
+        .await;
+        let verify_combined = format!("{}\n{}", verify_run.stdout, verify_run.stderr);
+        if !verify_run.timed_out
+            && verify_run.spawn_error.is_none()
+            && parse_codex_login(verify_run.code, &verify_combined).logged_in
+        {
+            return Err(CodexLogoutError::Failed(
+                "codex logout 후에도 이 프로필의 로그인이 유지되고 있습니다".to_string(),
+            ));
+        }
+
         let post_gen = slot.auth_generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Ok(mut bound) = slot.bound_identity.lock() {
             *bound = None;
@@ -854,8 +1022,10 @@ impl CodexAccountCoordinator {
             verification_state: CodexVerificationState::NeedsLogin,
             isolation_status: CodexIsolationStatus::IsolatedVerified,
             identity_source: CodexIdentitySource::None,
-            credentials_store: CodexCredentialsStoreMode::Unknown,
+            credentials_store: observed_store,
             identity: None,
+            bound_subject: None,
+            bound_org: None,
             failure_class: Some(CodexAuthFailureClass::CliAuthExpired),
             auth_generation: post_gen,
             error_message: Some("Codex 로그아웃이 완료되었습니다. 다시 로그인하세요".to_string()),
@@ -881,6 +1051,7 @@ impl CodexAccountCoordinator {
         expected_bound: &CodexBoundIdentity,
     ) -> CodexReauthRecoveryOutcome {
         let slot = self.get_slot(req.data_dir, req.account_id);
+        let _exclusive_guard = slot.op_lock.write().await;
         let started_gen = slot.auth_generation.load(Ordering::Acquire);
         let raw = execute_codex_probe(req, false, started_gen, None).await;
 
@@ -891,7 +1062,6 @@ impl CodexAccountCoordinator {
                     observed_subject: id.subject(),
                     expected_org: expected_bound.org.clone(),
                     observed_org: id.org(),
-                    auto_resend_count: 0,
                 };
             }
             if !id.matches_bound(expected_bound) {
@@ -900,7 +1070,6 @@ impl CodexAccountCoordinator {
                     observed_subject: id.subject(),
                     expected_org: expected_bound.org.clone(),
                     observed_org: id.org(),
-                    auto_resend_count: 0,
                 };
             }
             if raw.verification_state == CodexVerificationState::Verified {
@@ -913,17 +1082,15 @@ impl CodexAccountCoordinator {
                 );
                 return CodexReauthRecoveryOutcome::Recovered {
                     auth_generation: next_gen,
-                    reconnect_only_failed_connection: true,
-                    auto_resend_count: 0,
                     identity: id.clone(),
+                    isolation_status: raw.isolation_status,
+                    credentials_store: raw.credentials_store,
                 };
             }
         }
 
         if raw.verification_state == CodexVerificationState::NeedsLogin {
-            return CodexReauthRecoveryOutcome::StillNeedsLogin {
-                auto_resend_count: 0,
-            };
+            return CodexReauthRecoveryOutcome::StillNeedsLogin;
         }
 
         CodexReauthRecoveryOutcome::CheckFailed {
@@ -933,7 +1100,161 @@ impl CodexAccountCoordinator {
             message: raw
                 .error_message
                 .unwrap_or_else(|| "재인증 후 계정 신원을 확인하지 못했습니다".to_string()),
-            auto_resend_count: 0,
+        }
+    }
+}
+
+pub(crate) fn preflight_codex_turn_account(
+    data_dir: &Path,
+    account_id: Option<&str>,
+) -> Result<CodexTurnPreflight, (&'static str, String)> {
+    let Some(acct_id) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(CodexTurnPreflight {
+            started_generation: 1,
+        });
+    };
+    let coordinator = global_codex_coordinator();
+    let probes = read_probes_map(data_dir);
+    if let Some(snap) = probes.get(acct_id) {
+        coordinator.seed_bound_identity_from_snapshot(data_dir, acct_id, snap);
+        if snap.verification_state.as_deref() == Some("unsupported") {
+            return Err((
+                "account_multi_login_unsupported",
+                snap.error_message.clone().unwrap_or_else(|| {
+                    "프로필 격리가 지원되지 않아 이 Codex 계정으로 실행할 수 없습니다".to_string()
+                }),
+            ));
+        }
+        if snap.failure_class.as_deref() == Some("account_org_mismatch") {
+            return Err((
+                "account_identity_unverified",
+                snap.error_message.clone().unwrap_or_else(|| {
+                    "이 Codex 프로필의 계정 또는 조직이 기존 연결과 다릅니다. 다시 확인하세요"
+                        .to_string()
+                }),
+            ));
+        }
+    }
+    let started_generation = coordinator.current_generation(data_dir, acct_id);
+    Ok(CodexTurnPreflight { started_generation })
+}
+
+pub(crate) fn reconcile_codex_turn_error(
+    data_dir: &Path,
+    account_id: Option<&str>,
+    started_generation: i64,
+    error_code: &'static str,
+    error_message: &str,
+) -> CodexTurnErrorReconciliation {
+    if error_code != "auth_required" {
+        return CodexTurnErrorReconciliation {
+            code: error_code,
+            message: error_message.to_string(),
+            persist_needs_login: false,
+            updated_snapshot: None,
+        };
+    }
+    let current_generation = account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| global_codex_coordinator().current_generation(data_dir, id))
+        .unwrap_or(started_generation);
+
+    match classify_codex_runtime_auth_error(error_message, started_generation, current_generation) {
+        CodexRuntimeAuthDecision::IgnoreStaleGeneration => CodexTurnErrorReconciliation {
+            code: "auth_generation_stale",
+            message: "이전 인증 세대에서 발생한 오류입니다. 현재 연결은 유지되며 사용자가 다시 시도할 때 새 인증을 사용합니다"
+                .to_string(),
+            persist_needs_login: false,
+            updated_snapshot: None,
+        },
+        CodexRuntimeAuthDecision::TransientPreserveLogin(class) => {
+            let msg = match class {
+                CodexAuthFailureClass::OsKeychainLocked => {
+                    "OS 자격 증명 저장소가 잠겨 있어 인증을 확인하지 못했습니다. 잠금을 해제한 뒤 다시 시도하세요"
+                        .to_string()
+                }
+                CodexAuthFailureClass::NetworkError => {
+                    "일시적인 네트워크 또는 갱신 오류입니다. 로그인은 유지되며 잠시 후 다시 시도하세요"
+                        .to_string()
+                }
+                CodexAuthFailureClass::CliAuthExpired
+                | CodexAuthFailureClass::AuthCheckDelayed
+                | CodexAuthFailureClass::AccountOrgMismatch
+                | CodexAuthFailureClass::ModelRestricted
+                | CodexAuthFailureClass::WorkspacePermissionDenied
+                | CodexAuthFailureClass::SubscriptionLimitExhausted
+                | CodexAuthFailureClass::UsageApiFailed => error_message.to_string(),
+            };
+            CodexTurnErrorReconciliation {
+                code: "auth_check_transient",
+                message: msg,
+                persist_needs_login: false,
+                updated_snapshot: None,
+            }
+        }
+        CodexRuntimeAuthDecision::NotAuthExpiry(class) => {
+            let mapped = match class {
+                CodexAuthFailureClass::ModelRestricted => "unsupported_model",
+                CodexAuthFailureClass::WorkspacePermissionDenied => "workspace_permission_denied",
+                CodexAuthFailureClass::SubscriptionLimitExhausted => "usage_limit_reached",
+                CodexAuthFailureClass::UsageApiFailed => "usage_api_failed",
+                CodexAuthFailureClass::CliAuthExpired
+                | CodexAuthFailureClass::AuthCheckDelayed
+                | CodexAuthFailureClass::NetworkError
+                | CodexAuthFailureClass::OsKeychainLocked
+                | CodexAuthFailureClass::AccountOrgMismatch => "cli_error",
+            };
+            CodexTurnErrorReconciliation {
+                code: mapped,
+                message: error_message.to_string(),
+                persist_needs_login: false,
+                updated_snapshot: None,
+            }
+        }
+        CodexRuntimeAuthDecision::RequiresReauth => {
+            let updated_snapshot = account_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|id| {
+                    let prev_map = read_probes_map(data_dir);
+                    let prev = prev_map.get(id);
+                    let bound = global_codex_coordinator()
+                        .bound_identity(data_dir, id)
+                        .or_else(|| prev.and_then(CodexBoundIdentity::from_snapshot));
+                    AccountProbeSnapshot {
+                        auth_state: "needs_login".to_string(),
+                        account_email: prev.and_then(|p| p.account_email.clone()),
+                        login_expires_at: None,
+                        last_checked_at: now_iso(),
+                        error_message: Some(
+                            "Codex 인증이 만료되었습니다. 같은 계정으로 다시 로그인한 뒤 재시도하세요"
+                                .to_string(),
+                        ),
+                        quota_status: None,
+                        verification_state: Some(
+                            CodexVerificationState::NeedsLogin.as_str().to_string(),
+                        ),
+                        isolation_status: prev.and_then(|p| p.isolation_status.clone()),
+                        identity_source: Some(CodexIdentitySource::None.as_str().to_string()),
+                        identity_subject: None,
+                        identity_org: None,
+                        bound_subject: bound.as_ref().and_then(|b| b.subject.clone()),
+                        bound_org: bound.as_ref().and_then(|b| b.org.clone()),
+                        auth_generation: Some(current_generation),
+                        failure_class: Some(
+                            CodexAuthFailureClass::CliAuthExpired.as_str().to_string(),
+                        ),
+                        recheck_attempt: None,
+                        next_retry_at: None,
+                    }
+                });
+            CodexTurnErrorReconciliation {
+                code: "auth_required",
+                message: error_message.to_string(),
+                persist_needs_login: true,
+                updated_snapshot,
+            }
         }
     }
 }
@@ -1018,28 +1339,34 @@ pub fn is_keychain_locked_error(output: &str) -> bool {
         || contains_ascii_ci(output, "user interaction is not allowed")
         || contains_ascii_ci(output, "errsecinteractionnotallowed")
         || contains_ascii_ci(output, "keyring locked")
-        || contains_ascii_ci(output, "secret service")
-        || contains_ascii_ci(output, "dbus")
+        || contains_ascii_ci(output, "secret service error")
+        || contains_ascii_ci(output, "secret service unavailable")
+        || contains_ascii_ci(output, "dbus error")
         || contains_ascii_ci(output, "credential store locked")
-        || contains_ascii_ci(output, "cannot unlock")
+        || contains_ascii_ci(output, "cannot unlock keychain")
+        || contains_ascii_ci(output, "cannot unlock keyring")
         || contains_ascii_ci(output, "keyring error")
-        || contains_ascii_ci(output, "os credential store")
+        || contains_ascii_ci(output, "os credential store is locked")
 }
 
 pub fn is_transient_network_or_refresh_error(output: &str) -> bool {
     contains_ascii_ci(output, "timed out")
-        || contains_ascii_ci(output, "timeout")
+        || contains_ascii_ci(output, "request timeout")
         || contains_ascii_ci(output, "connection refused")
         || contains_ascii_ci(output, "connection reset")
         || contains_ascii_ci(output, "network is unreachable")
         || contains_ascii_ci(output, "temporary failure in name resolution")
-        || contains_ascii_ci(output, "dns")
+        || contains_ascii_ci(output, "dns lookup failed")
+        || contains_ascii_ci(output, "dns error")
         || contains_ascii_ci(output, "temporarily unavailable")
         || contains_ascii_ci(output, "service unavailable")
         || contains_ascii_ci(output, "bad gateway")
-        || contains_ascii_ci(output, "502")
-        || contains_ascii_ci(output, "503")
-        || contains_ascii_ci(output, "504")
+        || contains_ascii_ci(output, "http 502")
+        || contains_ascii_ci(output, "http 503")
+        || contains_ascii_ci(output, "http 504")
+        || contains_ascii_ci(output, "status 502")
+        || contains_ascii_ci(output, "status 503")
+        || contains_ascii_ci(output, "status 504")
         || contains_ascii_ci(output, "econnreset")
         || contains_ascii_ci(output, "etimedout")
         || contains_ascii_ci(output, "refresh in progress")
@@ -1050,7 +1377,9 @@ fn is_rate_limit_error(output: &str) -> bool {
     contains_ascii_ci(output, "rate limit")
         || contains_ascii_ci(output, "usage limit")
         || contains_ascii_ci(output, "too many requests")
-        || contains_ascii_ci(output, "429")
+        || contains_ascii_ci(output, "http 429")
+        || contains_ascii_ci(output, "status 429")
+        || contains_ascii_ci(output, "429 too many")
 }
 
 fn is_model_restricted_error(output: &str) -> bool {
@@ -1062,11 +1391,11 @@ fn is_model_restricted_error(output: &str) -> bool {
 }
 
 fn is_workspace_permission_error(output: &str) -> bool {
-    contains_ascii_ci(output, "permission denied")
-        || contains_ascii_ci(output, "insufficient_permissions")
+    contains_ascii_ci(output, "insufficient_permissions")
         || contains_ascii_ci(output, "workspace permission")
         || contains_ascii_ci(output, "forbidden for workspace")
         || contains_ascii_ci(output, "403 forbidden")
+        || contains_ascii_ci(output, "organization policy denied")
 }
 
 fn is_usage_api_error(output: &str) -> bool {
@@ -1081,6 +1410,10 @@ pub fn is_explicit_auth_expiry_error(output: &str) -> bool {
         || contains_ascii_ci(output, "login required")
         || contains_ascii_ci(output, "please login")
         || contains_ascii_ci(output, "unauthenticated")
+        || contains_ascii_ci(output, "unauthorized")
+        || contains_ascii_ci(output, "http 401")
+        || contains_ascii_ci(output, "status 401")
+        || contains_ascii_ci(output, "401 unauthorized")
         || contains_ascii_ci(output, "auth expired")
         || contains_ascii_ci(output, "token expired")
         || contains_ascii_ci(output, "refresh_token_reused")
@@ -1395,13 +1728,15 @@ async fn run_codex_app_server_logout(
             .map_err(|e| e.to_string())?;
         stdin.flush().await.map_err(|e| e.to_string())?;
         let init = read_json_line_matching(&mut lines, |v| v["id"] == 1).await?;
-        if let Some(reported) = init
+        let Some(reported) = init
             .pointer("/result/codexHome")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && !canonical_paths_match(Path::new(reported), expected_profile_dir)
-        {
+        else {
+            return Err("codexHome missing before account/logout".to_string());
+        };
+        if !canonical_paths_match(Path::new(reported), expected_profile_dir) {
             return Err("codexHome mismatch before account/logout".to_string());
         }
         stdin
@@ -1471,7 +1806,7 @@ async fn verify_canary_isolation(
     probe_env: &SetupProbeEnv,
     store_mode: CodexCredentialsStoreMode,
 ) -> CanaryIsolationVerdict {
-    let canary_guard = match CanaryDirGuard::create(data_dir) {
+    let canary_guard = match CanaryDirGuard::create_for_store_mode(data_dir, store_mode) {
         Ok(g) => g,
         Err(msg) => return CanaryIsolationVerdict::CheckFailed(msg),
     };
@@ -1505,9 +1840,12 @@ async fn verify_canary_isolation(
     if store_mode.uses_os_store_candidate() {
         match run_codex_app_server_probe(bin, probe_env, &canary_env, &canary_remove, false).await {
             AppServerProbeOutcome::Ok(probe) => {
-                if let Some(reported) = probe.reported_codex_home.as_deref()
-                    && !canonical_paths_match(reported, canary_guard.path())
-                {
+                let Some(reported) = probe.reported_codex_home.as_deref() else {
+                    return CanaryIsolationVerdict::CheckFailed(
+                        "격리 검증 응답에 codexHome이 없습니다".to_string(),
+                    );
+                };
+                if !canonical_paths_match(reported, canary_guard.path()) {
                     return CanaryIsolationVerdict::SharedStoreDetected;
                 }
                 if probe.identity.is_some() {
@@ -1518,12 +1856,24 @@ async fn verify_canary_isolation(
                 if is_keychain_locked_error(&msg) {
                     return CanaryIsolationVerdict::KeychainLocked(redact_sensitive_text(&msg));
                 }
+                return CanaryIsolationVerdict::CheckFailed(redact_sensitive_text(&msg));
             }
-            AppServerProbeOutcome::Unavailable(_) => {}
+            AppServerProbeOutcome::Unavailable(msg) => {
+                return CanaryIsolationVerdict::CheckFailed(redact_sensitive_text(&msg));
+            }
         }
     }
 
     CanaryIsolationVerdict::Isolated
+}
+
+fn preserved_bound_fields(
+    previous_bound: Option<&CodexBoundIdentity>,
+) -> (Option<String>, Option<String>) {
+    (
+        previous_bound.and_then(|b| b.subject.clone()),
+        previous_bound.and_then(|b| b.org.clone()),
+    )
 }
 
 async fn execute_codex_probe(
@@ -1533,6 +1883,7 @@ async fn execute_codex_probe(
     previous_bound: Option<&CodexBoundIdentity>,
 ) -> CodexAccountProbeResult {
     let (extra_env, env_remove) = build_codex_subscription_env(req.profile_dir);
+    let (bound_subject, bound_org) = preserved_bound_fields(previous_bound);
     let mut checks_executed: u64 = 1;
 
     let status_run = run_codex_cli_subcommand(
@@ -1553,6 +1904,8 @@ async fn execute_codex_probe(
             identity_source: CodexIdentitySource::None,
             credentials_store: CodexCredentialsStoreMode::Unknown,
             identity: None,
+            bound_subject,
+            bound_org,
             failure_class: Some(CodexAuthFailureClass::AuthCheckDelayed),
             auth_generation,
             error_message: Some(
@@ -1572,6 +1925,8 @@ async fn execute_codex_probe(
             identity_source: CodexIdentitySource::None,
             credentials_store: CodexCredentialsStoreMode::Unknown,
             identity: None,
+            bound_subject,
+            bound_org,
             failure_class: Some(CodexAuthFailureClass::AuthCheckDelayed),
             auth_generation,
             error_message: Some(redact_sensitive_text(&format_run_detail(
@@ -1594,6 +1949,8 @@ async fn execute_codex_probe(
             identity_source: CodexIdentitySource::None,
             credentials_store: CodexCredentialsStoreMode::Keyring,
             identity: None,
+            bound_subject,
+            bound_org,
             failure_class: Some(CodexAuthFailureClass::OsKeychainLocked),
             auth_generation,
             error_message: Some(
@@ -1614,6 +1971,8 @@ async fn execute_codex_probe(
             identity_source: CodexIdentitySource::None,
             credentials_store: CodexCredentialsStoreMode::Unknown,
             identity: None,
+            bound_subject,
+            bound_org,
             failure_class: Some(CodexAuthFailureClass::NetworkError),
             auth_generation,
             error_message: Some(
@@ -1652,6 +2011,8 @@ async fn execute_codex_probe(
                 workspace_name: None,
                 plan_type: None,
             }),
+            bound_subject,
+            bound_org,
             failure_class: Some(CodexAuthFailureClass::AccountOrgMismatch),
             auth_generation,
             error_message: Some(
@@ -1680,6 +2041,8 @@ async fn execute_codex_probe(
             identity_source: CodexIdentitySource::None,
             credentials_store: CodexCredentialsStoreMode::Unknown,
             identity: None,
+            bound_subject,
+            bound_org,
             failure_class: Some(CodexAuthFailureClass::CliAuthExpired),
             auth_generation,
             error_message: Some("Codex 로그인이 필요합니다".to_string()),
@@ -1698,6 +2061,8 @@ async fn execute_codex_probe(
             identity_source: CodexIdentitySource::None,
             credentials_store: CodexCredentialsStoreMode::Unknown,
             identity: None,
+            bound_subject,
+            bound_org,
             failure_class: Some(CodexAuthFailureClass::AuthCheckDelayed),
             auth_generation,
             error_message: Some(redact_sensitive_text(&format_run_detail(
@@ -1736,6 +2101,8 @@ async fn execute_codex_probe(
                     identity_source: CodexIdentitySource::None,
                     credentials_store: CodexCredentialsStoreMode::Keyring,
                     identity: None,
+                    bound_subject,
+                    bound_org,
                     failure_class: Some(CodexAuthFailureClass::OsKeychainLocked),
                     auth_generation,
                     error_message: Some(
@@ -1756,6 +2123,8 @@ async fn execute_codex_probe(
                     identity_source: CodexIdentitySource::None,
                     credentials_store: CodexCredentialsStoreMode::Unknown,
                     identity: None,
+                    bound_subject,
+                    bound_org,
                     failure_class: Some(CodexAuthFailureClass::NetworkError),
                     auth_generation,
                     error_message: Some(
@@ -1779,6 +2148,8 @@ async fn execute_codex_probe(
                     identity_source: CodexIdentitySource::None,
                     credentials_store: CodexCredentialsStoreMode::Unknown,
                     identity: None,
+                    bound_subject,
+                    bound_org,
                     failure_class: Some(CodexAuthFailureClass::CliAuthExpired),
                     auth_generation,
                     error_message: Some(
@@ -1797,6 +2168,8 @@ async fn execute_codex_probe(
                 identity_source: CodexIdentitySource::None,
                 credentials_store: CodexCredentialsStoreMode::Unknown,
                 identity: None,
+                bound_subject,
+                bound_org,
                 failure_class: Some(CodexAuthFailureClass::AuthCheckDelayed),
                 auth_generation,
                 error_message: Some(redact_sensitive_text(&msg)),
@@ -1825,6 +2198,8 @@ async fn execute_codex_probe(
                             identity_source: CodexIdentitySource::None,
                             credentials_store: CodexCredentialsStoreMode::Unknown,
                             identity: None,
+                            bound_subject,
+                            bound_org,
                             failure_class: None,
                             auth_generation,
                             error_message: Some(
@@ -1845,6 +2220,8 @@ async fn execute_codex_probe(
                             identity_source: CodexIdentitySource::None,
                             credentials_store: CodexCredentialsStoreMode::Keyring,
                             identity: None,
+                            bound_subject,
+                            bound_org,
                             failure_class: Some(CodexAuthFailureClass::OsKeychainLocked),
                             auth_generation,
                             error_message: Some(
@@ -1871,6 +2248,8 @@ async fn execute_codex_probe(
                 identity_source: CodexIdentitySource::None,
                 credentials_store: CodexCredentialsStoreMode::Unknown,
                 identity: None,
+                bound_subject,
+                bound_org,
                 failure_class: None,
                 auth_generation,
                 error_message: None,
@@ -1891,6 +2270,8 @@ async fn execute_codex_probe(
                 identity_source: CodexIdentitySource::None,
                 credentials_store,
                 identity,
+                bound_subject,
+                bound_org,
                 failure_class: None,
                 auth_generation,
                 error_message: Some(
@@ -1904,10 +2285,50 @@ async fn execute_codex_probe(
             };
         }
 
-        if let (Some(expected_dir), Some(reported_dir)) =
-            (req.profile_dir, reported_codex_home.as_deref())
-            && !canonical_paths_match(expected_dir, reported_dir)
-        {
+        let Some(expected_dir) = req.profile_dir else {
+            return CodexAccountProbeResult {
+                auth_state: "error".to_string(),
+                verification_state: CodexVerificationState::Unsupported,
+                isolation_status: CodexIsolationStatus::Unsupported,
+                identity_source: CodexIdentitySource::None,
+                credentials_store,
+                identity,
+                bound_subject,
+                bound_org,
+                failure_class: None,
+                auth_generation,
+                error_message: Some("격리된 CODEX_HOME 경로가 누락되었습니다".to_string()),
+                multi_account_supported: false,
+                individual_logout_supported: false,
+                status_checks_executed: checks_executed,
+                stale_discarded: false,
+            };
+        };
+
+        let Some(reported_dir) = reported_codex_home.as_deref() else {
+            return CodexAccountProbeResult {
+                auth_state: "error".to_string(),
+                verification_state: CodexVerificationState::Unverified,
+                isolation_status: CodexIsolationStatus::Unverified,
+                identity_source: CodexIdentitySource::None,
+                credentials_store,
+                identity,
+                bound_subject,
+                bound_org,
+                failure_class: Some(CodexAuthFailureClass::AuthCheckDelayed),
+                auth_generation,
+                error_message: Some(
+                    "Codex CLI가 적용된 CODEX_HOME 경로를 보고하지 않아 프로필 격리를 검증할 수 없습니다"
+                        .to_string(),
+                ),
+                multi_account_supported: false,
+                individual_logout_supported: false,
+                status_checks_executed: checks_executed,
+                stale_discarded: false,
+            };
+        };
+
+        if !canonical_paths_match(expected_dir, reported_dir) {
             return CodexAccountProbeResult {
                 auth_state: "error".to_string(),
                 verification_state: CodexVerificationState::Unsupported,
@@ -1915,6 +2336,8 @@ async fn execute_codex_probe(
                 identity_source: CodexIdentitySource::None,
                 credentials_store,
                 identity,
+                bound_subject,
+                bound_org,
                 failure_class: None,
                 auth_generation,
                 error_message: Some(
@@ -1939,6 +2362,8 @@ async fn execute_codex_probe(
                     identity_source: CodexIdentitySource::None,
                     credentials_store,
                     identity,
+                    bound_subject,
+                    bound_org,
                     failure_class: None,
                     auth_generation,
                     error_message: Some(
@@ -1959,6 +2384,8 @@ async fn execute_codex_probe(
                     identity_source: CodexIdentitySource::None,
                     credentials_store,
                     identity,
+                    bound_subject,
+                    bound_org,
                     failure_class: Some(CodexAuthFailureClass::OsKeychainLocked),
                     auth_generation,
                     error_message: Some(
@@ -1979,6 +2406,8 @@ async fn execute_codex_probe(
                     identity_source: CodexIdentitySource::None,
                     credentials_store,
                     identity,
+                    bound_subject,
+                    bound_org,
                     failure_class: Some(CodexAuthFailureClass::AuthCheckDelayed),
                     auth_generation,
                     error_message: Some(redact_sensitive_text(&msg)),
@@ -2007,6 +2436,8 @@ async fn execute_codex_probe(
                 identity_source: CodexIdentitySource::None,
                 credentials_store,
                 identity: None,
+                bound_subject,
+                bound_org,
                 failure_class: Some(CodexAuthFailureClass::CliAuthExpired),
                 auth_generation,
                 error_message: Some("Codex 로그인이 필요합니다".to_string()),
@@ -2023,6 +2454,8 @@ async fn execute_codex_probe(
             identity_source: CodexIdentitySource::None,
             credentials_store,
             identity: None,
+            bound_subject,
+            bound_org,
             failure_class: None,
             auth_generation,
             error_message: None,
@@ -2041,6 +2474,8 @@ async fn execute_codex_probe(
             identity_source: CodexIdentitySource::CliStatus,
             credentials_store,
             identity: Some(id),
+            bound_subject,
+            bound_org,
             failure_class: Some(CodexAuthFailureClass::AccountOrgMismatch),
             auth_generation,
             error_message: Some(
@@ -2062,6 +2497,8 @@ async fn execute_codex_probe(
             identity_source: CodexIdentitySource::None,
             credentials_store,
             identity: Some(id),
+            bound_subject,
+            bound_org,
             failure_class: None,
             auth_generation,
             error_message: Some(
@@ -2085,6 +2522,8 @@ async fn execute_codex_probe(
             identity_source: CodexIdentitySource::CliStatus,
             credentials_store,
             identity: Some(id),
+            bound_subject,
+            bound_org,
             failure_class: Some(CodexAuthFailureClass::AccountOrgMismatch),
             auth_generation,
             error_message: Some(
@@ -2098,6 +2537,8 @@ async fn execute_codex_probe(
         };
     }
 
+    let next_bound_subject = id.subject();
+    let next_bound_org = id.org();
     let multi = isolation_status == CodexIsolationStatus::IsolatedVerified;
     CodexAccountProbeResult {
         auth_state: "ready".to_string(),
@@ -2106,6 +2547,8 @@ async fn execute_codex_probe(
         identity_source: CodexIdentitySource::CliStatus,
         credentials_store,
         identity: Some(id),
+        bound_subject: next_bound_subject,
+        bound_org: next_bound_org,
         failure_class: None,
         auth_generation,
         error_message: None,
@@ -2116,15 +2559,35 @@ async fn execute_codex_probe(
     }
 }
 
+pub(crate) struct CodexRouteProbeOutcome {
+    pub(crate) snapshot: AccountProbeSnapshot,
+    pub(crate) should_persist: bool,
+}
+
+pub(crate) struct CodexRouteProbeInput<'a> {
+    pub(crate) bin: &'a Path,
+    pub(crate) data_dir: &'a Path,
+    pub(crate) account: &'a Value,
+    pub(crate) profile_dir: Option<&'a Path>,
+    pub(crate) probe_env: &'a SetupProbeEnv,
+    pub(crate) previous_snapshot: Option<&'a AccountProbeSnapshot>,
+    pub(crate) quota_status: Option<&'a str>,
+    pub(crate) refresh_token: bool,
+}
+
 pub(crate) async fn probe_codex_account_for_route(
-    bin: &Path,
-    data_dir: &Path,
-    account: &Value,
-    profile_dir: Option<&Path>,
-    probe_env: &SetupProbeEnv,
-    previous_snapshot: Option<&AccountProbeSnapshot>,
-    quota_status: Option<&str>,
-) -> AccountProbeSnapshot {
+    input: CodexRouteProbeInput<'_>,
+) -> CodexRouteProbeOutcome {
+    let CodexRouteProbeInput {
+        bin,
+        data_dir,
+        account,
+        profile_dir,
+        probe_env,
+        previous_snapshot,
+        quota_status,
+        refresh_token,
+    } = input;
     let account_id = account
         .get("id")
         .and_then(Value::as_str)
@@ -2134,6 +2597,9 @@ pub(crate) async fn probe_codex_account_for_route(
     if let Some(prev) = previous_snapshot {
         coordinator.seed_bound_identity_from_snapshot(data_dir, account_id, prev);
     }
+    let prev_bound = previous_snapshot
+        .and_then(CodexBoundIdentity::from_snapshot)
+        .or_else(|| coordinator.bound_identity(data_dir, account_id));
     let req = CodexProbeRequest {
         bin,
         data_dir,
@@ -2141,38 +2607,213 @@ pub(crate) async fn probe_codex_account_for_route(
         isolated,
         profile_dir,
         probe_env,
-        previous_bound: previous_snapshot.and_then(CodexBoundIdentity::from_snapshot),
+        previous_bound: prev_bound.clone(),
     };
-    let result = coordinator.probe_account(&req).await;
+
+    if !refresh_token
+        && let Some(ref bound) = prev_bound
+        && matches!(
+            previous_snapshot.and_then(|s| s.verification_state.as_deref()),
+            Some("needs_login")
+        )
+    {
+        match coordinator.verify_reauth_recovery(&req, bound).await {
+            CodexReauthRecoveryOutcome::Recovered {
+                auth_generation,
+                identity,
+                isolation_status,
+                ..
+            } => {
+                let sub = identity.subject();
+                let org = identity.org();
+                return CodexRouteProbeOutcome {
+                    snapshot: AccountProbeSnapshot {
+                        auth_state: "ready".to_string(),
+                        account_email: identity.email,
+                        login_expires_at: None,
+                        last_checked_at: now_iso(),
+                        error_message: None,
+                        quota_status: quota_status.map(ToString::to_string),
+                        verification_state: Some(
+                            CodexVerificationState::Verified.as_str().to_string(),
+                        ),
+                        isolation_status: Some(isolation_status.as_str().to_string()),
+                        identity_source: Some(CodexIdentitySource::CliStatus.as_str().to_string()),
+                        identity_subject: sub.clone(),
+                        identity_org: org.clone(),
+                        bound_subject: sub,
+                        bound_org: org,
+                        auth_generation: Some(auth_generation),
+                        failure_class: None,
+                        recheck_attempt: None,
+                        next_retry_at: None,
+                    },
+                    should_persist: true,
+                };
+            }
+            CodexReauthRecoveryOutcome::IdentityMismatch {
+                observed_subject,
+                observed_org,
+                ..
+            } => {
+                return CodexRouteProbeOutcome {
+                    snapshot: AccountProbeSnapshot {
+                        auth_state: "error".to_string(),
+                        account_email: None,
+                        login_expires_at: None,
+                        last_checked_at: now_iso(),
+                        error_message: Some(
+                            "재인증한 Codex 계정 또는 조직이 기존 연결과 달라 복구를 차단했습니다"
+                                .to_string(),
+                        ),
+                        quota_status: None,
+                        verification_state: Some(
+                            CodexVerificationState::Unverified.as_str().to_string(),
+                        ),
+                        isolation_status: previous_snapshot
+                            .and_then(|p| p.isolation_status.clone()),
+                        identity_source: Some(CodexIdentitySource::CliStatus.as_str().to_string()),
+                        identity_subject: observed_subject,
+                        identity_org: observed_org,
+                        bound_subject: bound.subject.clone(),
+                        bound_org: bound.org.clone(),
+                        auth_generation: Some(coordinator.current_generation(data_dir, account_id)),
+                        failure_class: Some(
+                            CodexAuthFailureClass::AccountOrgMismatch
+                                .as_str()
+                                .to_string(),
+                        ),
+                        recheck_attempt: None,
+                        next_retry_at: None,
+                    },
+                    should_persist: true,
+                };
+            }
+            CodexReauthRecoveryOutcome::StillNeedsLogin => {
+                return CodexRouteProbeOutcome {
+                    snapshot: AccountProbeSnapshot {
+                        auth_state: "needs_login".to_string(),
+                        account_email: previous_snapshot.and_then(|p| p.account_email.clone()),
+                        login_expires_at: None,
+                        last_checked_at: now_iso(),
+                        error_message: Some("Codex 로그인이 필요합니다".to_string()),
+                        quota_status: None,
+                        verification_state: Some(
+                            CodexVerificationState::NeedsLogin.as_str().to_string(),
+                        ),
+                        isolation_status: previous_snapshot
+                            .and_then(|p| p.isolation_status.clone()),
+                        identity_source: Some(CodexIdentitySource::None.as_str().to_string()),
+                        identity_subject: None,
+                        identity_org: None,
+                        bound_subject: bound.subject.clone(),
+                        bound_org: bound.org.clone(),
+                        auth_generation: Some(coordinator.current_generation(data_dir, account_id)),
+                        failure_class: Some(
+                            CodexAuthFailureClass::CliAuthExpired.as_str().to_string(),
+                        ),
+                        recheck_attempt: None,
+                        next_retry_at: None,
+                    },
+                    should_persist: true,
+                };
+            }
+            CodexReauthRecoveryOutcome::CheckFailed {
+                failure_class,
+                message,
+            } => {
+                return CodexRouteProbeOutcome {
+                    snapshot: AccountProbeSnapshot {
+                        auth_state: "error".to_string(),
+                        account_email: previous_snapshot.and_then(|p| p.account_email.clone()),
+                        login_expires_at: None,
+                        last_checked_at: now_iso(),
+                        error_message: Some(message),
+                        quota_status: None,
+                        verification_state: Some(
+                            CodexVerificationState::Unverified.as_str().to_string(),
+                        ),
+                        isolation_status: previous_snapshot
+                            .and_then(|p| p.isolation_status.clone()),
+                        identity_source: Some(CodexIdentitySource::None.as_str().to_string()),
+                        identity_subject: None,
+                        identity_org: None,
+                        bound_subject: bound.subject.clone(),
+                        bound_org: bound.org.clone(),
+                        auth_generation: Some(coordinator.current_generation(data_dir, account_id)),
+                        failure_class: Some(failure_class.as_str().to_string()),
+                        recheck_attempt: None,
+                        next_retry_at: None,
+                    },
+                    should_persist: true,
+                };
+            }
+        }
+    }
+
+    let result = if refresh_token {
+        coordinator.refresh_account_token(&req).await
+    } else {
+        coordinator.probe_account(&req).await
+    };
+    if result.stale_discarded {
+        let latest = read_probes_map(data_dir)
+            .remove(account_id)
+            .unwrap_or_else(|| result.to_probe_snapshot(None));
+        return CodexRouteProbeOutcome {
+            snapshot: latest,
+            should_persist: false,
+        };
+    }
     let effective_quota = if result.auth_state == "ready" {
         quota_status
     } else {
         None
     };
-    result.to_probe_snapshot(effective_quota)
+    CodexRouteProbeOutcome {
+        snapshot: result.to_probe_snapshot(effective_quota),
+        should_persist: true,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("af-codex-auth-unit-{tag}-{}", new_uuid()));
+            fs::create_dir_all(&dir).expect("mkdir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn write_script(path: &Path, content: &str) {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("mkdir");
         }
         fs::write(path, content).expect("write script");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
-
-    fn fresh_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("af-codex-auth-unit-{tag}-{}", new_uuid()));
-        fs::create_dir_all(&dir).expect("mkdir");
-        dir
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
     }
 
     #[test]
-    fn parses_non_secret_codex_identity_and_detects_mismatch() {
+    fn parses_non_secret_codex_identity_and_detects_mismatch_strictly() {
         let payload = json!({
             "requiresOpenaiAuth": true,
             "userId": "user-123",
@@ -2218,6 +2859,21 @@ mod tests {
             auth_generation: 1,
         };
         assert!(!id.matches_bound(&wrong_org));
+
+        let missing_org_id = CodexAccountIdentity {
+            workspace_id: None,
+            workspace_name: None,
+            ..id.clone()
+        };
+        assert!(!missing_org_id.matches_bound(&same_bound));
+
+        let empty_bound = CodexBoundIdentity {
+            subject: None,
+            email: None,
+            org: None,
+            auth_generation: 1,
+        };
+        assert!(!id.matches_bound(&empty_bound));
     }
 
     #[test]
@@ -2261,12 +2917,22 @@ mod tests {
             )
         );
         assert_eq!(
+            classify_codex_runtime_auth_error("HTTP 401 Unauthorized", 2, 2),
+            CodexRuntimeAuthDecision::RequiresReauth
+        );
+        assert_eq!(
             classify_codex_runtime_auth_error(
                 "invalid_grant: token_revoked, please re-authenticate",
                 2,
                 2
             ),
             CodexRuntimeAuthDecision::RequiresReauth
+        );
+        assert_eq!(
+            classify_codex_runtime_auth_error("EACCES: permission denied opening /tmp/foo", 2, 2),
+            CodexRuntimeAuthDecision::TransientPreserveLogin(
+                CodexAuthFailureClass::AuthCheckDelayed
+            )
         );
     }
 
@@ -2280,22 +2946,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detects_shared_os_keychain_fallback_and_fails_closed() {
-        let root = fresh_dir("shared-keychain");
-        let data_dir = root.join("data");
-        let bin_dir = root.join("bin");
-        let home_dir = root.join("home");
+    async fn detects_shared_os_keychain_only_when_canary_inherits_store_mode() {
+        let root = TestTempDir::new("shared-keychain");
+        let data_dir = root.path().join("data");
+        let bin_dir = root.path().join("bin");
+        let home_dir = root.path().join("home");
         let profile_a = data_dir.join("profiles/acc-a");
         fs::create_dir_all(&profile_a).expect("mkdir a");
         fs::create_dir_all(&home_dir).expect("mkdir home");
+        fs::write(
+            profile_a.join("config.toml"),
+            "cli_auth_credentials_store = \"keyring\"\n",
+        )
+        .expect("write profile config");
         let bin = bin_dir.join("codex");
         write_script(
             &bin,
             r#"#!/bin/sh
 set -eu
+STORE="file"
+if [ -f "$CODEX_HOME/config.toml" ]; then
+  case "$(/bin/cat "$CODEX_HOME/config.toml")" in
+    *keyring*) STORE="keyring" ;;
+    *auto*) STORE="auto" ;;
+  esac
+fi
 if [ "$1" = "login" ] && [ "$2" = "status" ]; then
-  echo "Logged in using ChatGPT"
-  exit 0
+  if [ "$STORE" = "keyring" ]; then
+    echo "Logged in using ChatGPT"
+    exit 0
+  fi
+  echo "Not logged in"
+  exit 1
 fi
 if [ "$1" = "app-server" ]; then
   while IFS= read -r line; do
@@ -2304,10 +2986,14 @@ if [ "$1" = "app-server" ]; then
         printf '{"jsonrpc":"2.0","id":1,"result":{"codexHome":"%s"}}\n' "$CODEX_HOME"
         ;;
       *'"method":"config/read"'*)
-        echo '{"jsonrpc":"2.0","id":2,"result":{"config":{"cli_auth_credentials_store":"keyring"}}}'
+        printf '{"jsonrpc":"2.0","id":2,"result":{"config":{"cli_auth_credentials_store":"%s"}}}\n' "$STORE"
         ;;
       *'"method":"account/read"'*)
-        echo '{"jsonrpc":"2.0","id":3,"result":{"requiresOpenaiAuth":true,"userId":"shared-user","account":{"type":"chatgpt","email":"shared@example.com","planType":"pro"}}}'
+        if [ "$STORE" = "keyring" ]; then
+          echo '{"jsonrpc":"2.0","id":3,"result":{"requiresOpenaiAuth":true,"userId":"shared-user","account":{"type":"chatgpt","email":"shared@example.com","planType":"pro"}}}'
+        else
+          echo '{"jsonrpc":"2.0","id":3,"result":{"requiresOpenaiAuth":true,"account":null}}'
+        fi
         break
         ;;
     esac
@@ -2339,21 +3025,87 @@ exit 1
             .await
             .expect_err("shared store must block logout");
         assert!(matches!(logout_err, CodexLogoutError::Unsupported(_)));
-        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fails_closed_when_isolated_cli_omits_codex_home() {
+        let root = TestTempDir::new("missing-codex-home");
+        let data_dir = root.path().join("data");
+        let bin_dir = root.path().join("bin");
+        let home_dir = root.path().join("home");
+        let profile_a = data_dir.join("profiles/acc-a");
+        fs::create_dir_all(&profile_a).expect("mkdir a");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let bin = bin_dir.join("codex");
+        write_script(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  if [ "$CODEX_HOME" = "{profile}" ]; then
+    echo "Logged in using ChatGPT"
+    exit 0
+  fi
+  echo "Not logged in"
+  exit 1
+fi
+if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*)
+        echo '{{"jsonrpc":"2.0","id":1,"result":{{"userAgent":"old-codex"}}}}'
+        ;;
+      *'"method":"config/read"'*)
+        echo '{{"jsonrpc":"2.0","id":2,"result":{{"config":{{"cli_auth_credentials_store":"file"}}}}}}'
+        ;;
+      *'"method":"account/read"'*)
+        echo '{{"jsonrpc":"2.0","id":3,"result":{{"requiresOpenaiAuth":true,"userId":"u-a","account":{{"type":"chatgpt","email":"a@example.com","planType":"pro"}}}}}}'
+        break
+        ;;
+    esac
+  done
+  exit 0
+fi
+exit 1
+"#,
+                profile = profile_a.display()
+            ),
+        );
+        let probe_env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(5));
+        let coord = CodexAccountCoordinator::default();
+        let req = CodexProbeRequest {
+            bin: &bin,
+            data_dir: &data_dir,
+            account_id: "acc-a",
+            isolated: true,
+            profile_dir: Some(&profile_a),
+            probe_env: &probe_env,
+            previous_bound: None,
+        };
+        let res = coord.probe_account(&req).await;
+        assert_eq!(res.isolation_status, CodexIsolationStatus::Unverified);
+        assert_eq!(res.verification_state, CodexVerificationState::Unverified);
+        assert!(!res.multi_account_supported);
+        assert!(!res.individual_logout_supported);
+        assert!(matches!(
+            coord.logout_account(&req).await,
+            Err(CodexLogoutError::Unsupported(_))
+        ));
     }
 
     #[tokio::test]
     async fn coalesces_concurrent_probes_and_refreshes_and_discards_stale_generation() {
-        let root = fresh_dir("coalesce-gen");
-        let data_dir = root.join("data");
-        let bin_dir = root.join("bin");
-        let home_dir = root.join("home");
+        let root = TestTempDir::new("coalesce-gen");
+        let data_dir = root.path().join("data");
+        let bin_dir = root.path().join("bin");
+        let home_dir = root.path().join("home");
         let profile_a = data_dir.join("profiles/acc-a");
         fs::create_dir_all(&profile_a).expect("mkdir a");
         fs::create_dir_all(&home_dir).expect("mkdir home");
-        let counter_file = root.join("status-hits.log");
-        let refresh_counter = root.join("refresh-hits.log");
-        let gate_file = root.join("release-gate");
+        let counter_file = root.path().join("status-hits.log");
+        let refresh_counter = root.path().join("refresh-hits.log");
+        let gate_file = root.path().join("release-gate");
         let bin = bin_dir.join("codex");
         write_script(
             &bin,
@@ -2564,7 +3316,5 @@ exit 1
             CodexVerificationState::Verified
         );
         assert_eq!(late_result.auth_generation, newer_gen);
-
-        let _ = fs::remove_dir_all(&root);
     }
 }

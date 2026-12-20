@@ -32,6 +32,10 @@ pub(crate) struct AccountProbeSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) identity_org: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bound_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bound_org: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auth_generation: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) failure_class: Option<String>,
