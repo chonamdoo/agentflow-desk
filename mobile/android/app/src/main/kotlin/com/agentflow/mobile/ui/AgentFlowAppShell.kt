@@ -800,6 +800,7 @@ fun AgentFlowAppShell(
                         workItemsActions = projectSessionViewModel.workItemsActions,
                         starterActions = projectSessionViewModel.starterActions,
                         recallActions = projectSessionViewModel.recallActions,
+                        subagentActions = projectSessionViewModel.subagentActions,
                         onOpenExistingSession = openSession,
                     )
                 }

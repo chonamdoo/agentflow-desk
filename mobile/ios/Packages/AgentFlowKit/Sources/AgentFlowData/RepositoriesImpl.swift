@@ -1837,7 +1837,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             return ProjectSessionDetail(
                 session: detail.session,
                 messages: detail.messages,
-                hasResolvedCardState: detail.session.linkedCardState != nil
+                hasResolvedCardState: detail.session.linkedCardState != nil,
+                reportedTodoLists: detail.reportedTodoLists,
+                observedSubagents: detail.observedSubagents
             )
         }
         do {
@@ -1850,7 +1852,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             return ProjectSessionDetail(
                 session: detail.session.withLinkedCardState(resolvedCardState),
                 messages: detail.messages,
-                hasResolvedCardState: true
+                hasResolvedCardState: true,
+                reportedTodoLists: detail.reportedTodoLists,
+                observedSubagents: detail.observedSubagents
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -1858,7 +1862,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             return ProjectSessionDetail(
                 session: detail.session,
                 messages: detail.messages,
-                hasResolvedCardState: detail.session.linkedCardState != nil
+                hasResolvedCardState: detail.session.linkedCardState != nil,
+                reportedTodoLists: detail.reportedTodoLists,
+                observedSubagents: detail.observedSubagents
             )
         }
     }
@@ -1955,6 +1961,39 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             bearerToken: token
         )
         return response.status ?? "interrupted"
+    }
+
+    public func stopSubagent(
+        sessionId: String,
+        itemId: String,
+        controlId: String
+    ) async throws -> SubagentStopStatus {
+        let (profile, token) = try await activeContext()
+        guard profile.scope == .standard else {
+            throw DomainError.serverRefused(
+                code: "mobile_readonly",
+                message: "보기 전용으로 연결된 기기에서는 하위 에이전트를 멈출 수 없습니다."
+            )
+        }
+        let trimmedItemId = itemId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedItemId.isEmpty,
+              !controlId.isEmpty,
+              controlId.trimmingCharacters(in: .whitespacesAndNewlines) == controlId else {
+            throw DomainError.invalidInput("유효한 하위 에이전트 제어 정보가 없습니다.")
+        }
+        let encodedSession = try encodedSegment(sessionId, field: "sessionId")
+        let response: StopSubagentResponseDTO = try await apiClient.post(
+            baseURL: profile.baseURL,
+            path: "/api/sessions/\(encodedSession)/subagents/stop",
+            body: StopSubagentRequestDTO(itemId: trimmedItemId, controlId: controlId),
+            bearerToken: token
+        )
+        switch response.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "requested":
+            return .requested
+        default:
+            return .unknown
+        }
     }
 
     public func fetchIssues(projectId: String) async throws -> [IssueSummary] {
