@@ -1,4 +1,5 @@
 import AgentFlowAGUI
+import AgentFlowDesignSystem
 @testable import AgentFlowData
 import AgentFlowDomain
 @testable import AgentFlowFeatures
@@ -537,6 +538,54 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
             XCTAssertNil(verdict["interrupt"])
             XCTAssertEqual(try String(contentsOf: server.rootDir.appendingPathComponent("other/README.md"), encoding: .utf8), "Draft")
             XCTAssertFalse(FileManager.default.fileExists(atPath: server.rootDir.appendingPathComponent("first/.decision-receipt").path))
+        }
+    }
+
+    @MainActor
+    func testReopeningExpressFormPreservesRejectedPrefixAndDoesNotResubmit() async throws {
+        let rejected = #"<a2ui>root = Card(Modal(Text("blocked")))</a2ui>"#
+        let accepted = #"<a2ui>root = Card(Column([TextField("안건", "전시")]))</a2ui>"#
+        try await withRealServer(
+            providerScript: try Self.providerScript(reply: "앞" + rejected + "중간" + accepted + "뒤"),
+            label: "ExpressReplay"
+        ) { server, repo in
+            let projectDir = server.rootDir.appendingPathComponent("express-replay", isDirectory: true)
+            try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+
+            let createdProject = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/projects"),
+                token: server.token,
+                body: ["source": ["type": "local", "path": projectDir.path]]
+            )
+            let projectId = try XCTUnwrap((createdProject["project"] as? [String: Any])?["id"] as? String)
+            let started = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/sessions"),
+                token: server.token,
+                body: [
+                    "projectId": projectId,
+                    "provider": "codex",
+                    "purpose": "Express form replay",
+                    "input": ["text": "입력 양식을 보여 주세요."]
+                ]
+            )
+            XCTAssertEqual(started["status"] as? String, "started")
+            let sessionId = try XCTUnwrap(started["sessionId"] as? String)
+
+            try await waitUntil(description: "stored Express form") {
+                let detail = try await repo.fetchSessionDetail(sessionId: sessionId)
+                return detail.messages.contains { $0.role == .assistant && $0.genuiBlocksJson != nil }
+            }
+            for _ in 0..<2 {
+                let detail = try await repo.fetchSessionDetail(sessionId: sessionId)
+                XCTAssertEqual(detail.messages.filter { $0.role == .user }.count, 1)
+                let message = try XCTUnwrap(detail.messages.last { $0.role == .assistant })
+                let blocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
+                XCTAssertEqual(blocks.map(\.block.rawKind), ["form"])
+                XCTAssertEqual(blocks.map(\.fenceIndex), [1])
+                XCTAssertEqual(blocks.map(\.isSelectable), [false])
+                let segments = MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(blocks.map(\.fenceIndex)))
+                XCTAssertEqual(segments, [.text("앞" + rejected + "중간"), .fence(1), .text("뒤")])
+            }
         }
     }
 

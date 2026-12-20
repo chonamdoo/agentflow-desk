@@ -1,6 +1,9 @@
 pub use af_protocol::provider_cli_update::{
-    ProviderCliUpdateOutcome, ProviderCliUpdateRecord, ProviderCliUpdateState,
-    ProviderCliUpdateStatus,
+    ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
+    ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason, ProviderCliUpdateFailureClass,
+    ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
+    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateSummaryDisplayState,
+    ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger,
 };
 use reqwest::Method;
 use serde_json::json;

@@ -22,21 +22,30 @@ export type SkillEvaluationConfig = z.infer<typeof SkillEvaluationConfig>;
 
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const identifier = z.string().regex(/^[a-zA-Z0-9._:/ -]{1,100}$/);
-const row = z.strictObject({
-  provider,
-  model: identifier,
-  task: z.enum(["simple", "complex"]),
-  arm: z.enum(["pre", "post"]),
-  passed: z.boolean(),
-  tokens: z.int().min(1).max(1_000_000_000).nullable(),
-  elapsedMs: z.int().min(1).max(86_400_000),
-  runId: identifier,
-  inputHash: hash,
-  graderHash: hash,
-  evidenceHash: hash,
-  delivered: z.boolean(),
-  completed: z.boolean(),
+const mcp = z.strictObject({
+  skillId: z.string().regex(/^[a-z0-9-]{1,64}$/),
+  skillHash: hash,
+  status: z.enum(["read", "listed", "failed"]),
 });
+
+const row = z
+  .strictObject({
+    provider,
+    model: identifier,
+    task: z.enum(["simple", "complex"]),
+    arm: z.enum(["pre", "post"]),
+    passed: z.boolean(),
+    tokens: z.int().min(1).max(1_000_000_000).nullable(),
+    elapsedMs: z.int().min(1).max(86_400_000),
+    runId: identifier,
+    inputHash: hash,
+    graderHash: hash,
+    evidenceHash: hash,
+    delivered: z.boolean(),
+    completed: z.boolean(),
+    mcp: mcp.optional(),
+  })
+  .refine((r) => !r.mcp || r.arm === "post");
 
 export const SkillEvaluationImport = z.strictObject({
   planId: z.string().min(1),
@@ -59,6 +68,7 @@ const run = z.object({
     z.object({
       provider,
       model: z.string(),
+      mcp: mcp.optional(),
       decision: z.enum(["unmeasured", "insufficient", "keep", "recommend", "regression"]),
       reducedTasks: z.array(z.enum(["simple", "complex"])),
       pairs: count,
