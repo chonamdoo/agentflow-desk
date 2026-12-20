@@ -14,6 +14,12 @@ import {
 } from "@codeden/contracts";
 import { serverOrigin } from "@/lib/api";
 import { isClientDisconnected } from "@/lib/offline-guard";
+import {
+  getPersonalAssistAuthorityState,
+  reportPersonalAssistAccessLost,
+  reportPersonalAssistUnavailable,
+  subscribePersonalAssistAuthority,
+} from "@/lib/personal-assist-authority";
 import { announcePersonalExamplesChanged } from "@/lib/personal-example-changes";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -34,17 +40,57 @@ class DeviceMissing extends StyleSessionEnded {}
 
 export async function openPersonalContext(signal: AbortSignal) {
   const connection = useConnectionStore.getState();
-  function checkSession() {
+  const authorityEpoch = getPersonalAssistAuthorityState().epoch;
+  const sessionController = new AbortController();
+  let disposed = false;
+
+  function isSessionValid() {
     const current = useConnectionStore.getState();
-    if (
+    const authority = getPersonalAssistAuthorityState();
+    return !(
       signal.aborted ||
+      sessionController.signal.aborted ||
+      authority.epoch !== authorityEpoch ||
+      authority.gate !== "open" ||
       current.auth !== "ok" ||
       current.checkingDrafts ||
       current.accountScope !== connection.accountScope ||
       current.draftScope !== connection.draftScope ||
       current.hostInstanceId !== connection.hostInstanceId ||
       isClientDisconnected()
-    ) {
+    );
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    signal.removeEventListener("abort", abortSession);
+    unsubscribeAuthority();
+    unsubscribeConnection();
+    if (typeof window !== "undefined") window.removeEventListener("offline", checkAndAbort);
+    if (!sessionController.signal.aborted) sessionController.abort();
+  }
+
+  function abortSession() {
+    dispose();
+  }
+
+  function checkAndAbort() {
+    if (!isSessionValid()) dispose();
+  }
+
+  const unsubscribeAuthority = subscribePersonalAssistAuthority(checkAndAbort);
+  const unsubscribeConnection = useConnectionStore.subscribe(checkAndAbort);
+  if (typeof window !== "undefined") window.addEventListener("offline", checkAndAbort);
+  if (signal.aborted || !isSessionValid()) {
+    dispose();
+  } else {
+    signal.addEventListener("abort", abortSession, { once: true });
+  }
+
+  function checkSession() {
+    if (!isSessionValid()) {
+      dispose();
       throw new StyleSessionEnded("Session ended");
     }
   }
@@ -58,7 +104,7 @@ export async function openPersonalContext(signal: AbortSignal) {
   async function request(path: string, method = "GET", body?: object) {
     checkSession();
     const res = await fetch(`${serverOrigin}/api/personal-assist/${path}`, {
-      signal,
+      signal: sessionController.signal,
       credentials: "include",
       cache: "no-store",
       redirect: "error",
@@ -69,9 +115,15 @@ export async function openPersonalContext(signal: AbortSignal) {
     });
     checkSession();
     if (!res.ok) {
-      if (res.status === 401 || res.status === 403) throw new StyleSessionEnded();
+      if (res.status === 401 || res.status === 403) {
+        reportPersonalAssistAccessLost();
+        throw new StyleSessionEnded();
+      }
       if (res.status === 404 && path.startsWith("devices/")) throw new DeviceMissing();
-      if (res.status === 503) throw new StyleUnavailable();
+      if (res.status === 503) {
+        reportPersonalAssistUnavailable();
+        throw new StyleUnavailable();
+      }
       if (
         (path === "style/examples" || path === "drafts") &&
         method === "POST" &&
@@ -91,7 +143,13 @@ export async function openPersonalContext(signal: AbortSignal) {
     if (!result.success) throw new StyleSessionEnded();
     return result.data;
   }
-  const context = await identity();
+  let context: PersonalAssistContext;
+  try {
+    context = await identity();
+  } catch (error) {
+    dispose();
+    throw error;
+  }
   const { accountId } = context;
   async function verify() {
     const next = await identity();
@@ -104,7 +162,7 @@ export async function openPersonalContext(signal: AbortSignal) {
     if (style.accountId !== accountId) throw new StyleSessionEnded("Account changed");
     return style;
   }
-  return { context, request, verify, checkSession, readStyle };
+  return { context, request, verify, checkSession, readStyle, dispose };
 }
 
 export async function openPersonalStyle(signal: AbortSignal) {

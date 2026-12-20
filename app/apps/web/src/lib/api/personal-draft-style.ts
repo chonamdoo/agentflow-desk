@@ -12,6 +12,10 @@ import {
   StyleUnavailable,
 } from "@/lib/api/personal-reply-style";
 import {
+  onPersonalAssistDiscard,
+  subscribePersonalAssistAuthority,
+} from "@/lib/personal-assist-authority";
+import {
   createDraftStore,
   type DraftAction,
   type DraftVersion,
@@ -45,11 +49,18 @@ export async function createPersonalDraft(
   signal: AbortSignal,
 ): Promise<PersonalDraft> {
   const session = await openPersonalContext(signal);
-  if (session.context.accountId !== owner.accountId || session.context.deviceId !== owner.deviceId)
-    throw new StyleSessionEnded("Draft request belongs to another session");
-  const reply = await session.request("drafts", "POST", body);
-  await session.verify();
-  return PersonalDraft.parse(reply);
+  try {
+    if (
+      session.context.accountId !== owner.accountId ||
+      session.context.deviceId !== owner.deviceId
+    )
+      throw new StyleSessionEnded("Draft request belongs to another session");
+    const reply = await session.request("drafts", "POST", body);
+    await session.verify();
+    return PersonalDraft.parse(reply);
+  } finally {
+    session.dispose();
+  }
 }
 
 export type PersonalDraftSession = Awaited<ReturnType<typeof openPersonalDraft>>;
@@ -61,9 +72,17 @@ export async function openPersonalDraft(
 ) {
   const draft = PersonalDraft.parse(input);
   const session = await openPersonalContext(signal);
-  if (session.context.accountId !== owner.accountId || session.context.deviceId !== owner.deviceId)
-    throw new StyleSessionEnded("Draft belongs to another session");
-  session.checkSession();
+  try {
+    if (
+      session.context.accountId !== owner.accountId ||
+      session.context.deviceId !== owner.deviceId
+    )
+      throw new StyleSessionEnded("Draft belongs to another session");
+    session.checkSession();
+  } catch (error) {
+    session.dispose();
+    throw error;
+  }
 
   const store = createDraftStore(openDraftState(draft, owner));
   const path = `drafts/${encodeURIComponent(draft.requestId)}/apply-style`;
@@ -127,6 +146,8 @@ export async function openPersonalDraft(
     if (document.hidden) store.dispatch({ type: "cancel" });
     else void revalidate();
   }
+  const unsubscribeAuthority = subscribePersonalAssistAuthority(checkAccess);
+  const unsubscribeDiscard = onPersonalAssistDiscard(end);
   const unsubscribeConnection = useConnectionStore.subscribe((next, prev) => {
     if (checkAccess() && next.socket === "open" && prev.socket !== "open") void revalidate();
   });
@@ -143,6 +164,8 @@ export async function openPersonalDraft(
   signal.addEventListener("abort", end);
 
   function end() {
+    unsubscribeAuthority();
+    unsubscribeDiscard();
     unsubscribeConnection();
     unsubscribeExamples();
     window.removeEventListener("offline", checkAccess);
@@ -150,6 +173,7 @@ export async function openPersonalDraft(
     window.removeEventListener("pageshow", revalidate);
     document.removeEventListener("visibilitychange", visibilityChanged);
     signal.removeEventListener("abort", end);
+    session.dispose();
     store.dispatch({ type: "end" });
   }
 

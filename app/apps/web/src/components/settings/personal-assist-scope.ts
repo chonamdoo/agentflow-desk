@@ -1,6 +1,10 @@
 import { useState, useSyncExternalStore } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useClientDisconnected } from "@/lib/offline-guard";
+import {
+  getPersonalAssistAuthorityState,
+  subscribePersonalAssistAuthority,
+} from "@/lib/personal-assist-authority";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -38,12 +42,22 @@ export function usePersonalStyleScope() {
 
 export function usePersonalAssistScope() {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const authority = useSyncExternalStore(
+    subscribePersonalAssistAuthority,
+    getPersonalAssistAuthorityState,
+    getPersonalAssistAuthorityState,
+  );
   const connected = useConnectionStore((s) => s.auth === "ok" && !s.checkingDrafts);
   const instance = useConnectionStore((s) => s.hostInstanceId);
   const scope = useConnectionStore((s) => s.draftScope);
   const account = useConnectionStore((s) => s.accountScope);
   const offline = useClientDisconnected();
-  if (!connected || offline || !isCapabilityAvailable(capabilities, "personal_assist.reply_style"))
+  if (
+    !connected ||
+    offline ||
+    authority.gate !== "open" ||
+    !isCapabilityAvailable(capabilities, "personal_assist.reply_style")
+  )
     return null;
-  return JSON.stringify([instance, scope, account]);
+  return JSON.stringify([instance, scope, account, authority.epoch]);
 }

@@ -130,22 +130,24 @@ function PersonalStyleEditor({
     setConfirm(false);
     try {
       const next = await current.change(change);
+      if (signal?.aborted) return;
       setStyle(next);
       if (change.kind !== "remove") setDraft("");
       session.current = current;
     } catch (error) {
+      if (signal?.aborted) return;
       if (error instanceof StyleChangeRejected) {
         session.current = current;
         setRejected(true);
       } else {
-        if (!signal?.aborted && isPersonalAccessLost(error)) setOwner(null);
+        if (isPersonalAccessLost(error)) setOwner(null);
         if (!(error instanceof StyleSessionEnded))
           setFailure(change.kind === "revoke" ? "revokeFailed" : "unconfirmed");
         setStyle(null);
         setDraft("");
       }
     } finally {
-      setPending(false);
+      if (!signal?.aborted) setPending(false);
     }
   }
 

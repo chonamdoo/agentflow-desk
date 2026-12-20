@@ -530,16 +530,36 @@ export type BotRealtimeEvent = z.infer<typeof BotRealtimeEvent>;
  * Untyped row of the append-only `events` table (§6): `seq, session_id, type, payload, ts`.
  * Use `EventEnvelope` to parse it into the typed union.
  */
+export const PERSONAL_ASSIST_NOTICE_EVENT_TYPES = [
+  "personal_assist.capability_changed",
+  "personal_assist.access_revoked",
+] as const;
+export type PersonalAssistNoticeEventType = (typeof PERSONAL_ASSIST_NOTICE_EVENT_TYPES)[number];
+
+export const PersonalAssistNoticeEnvelope = z.object({
+  seq: z.int().nonnegative(),
+  sessionId: Id.nullable(),
+  type: z.enum(PERSONAL_ASSIST_NOTICE_EVENT_TYPES),
+  payload: z.unknown(),
+  ts: z.union([Timestamp, z.int().nonnegative()]),
+});
+export type PersonalAssistNoticeEnvelope = z.infer<typeof PersonalAssistNoticeEnvelope>;
+
+const EPHEMERAL_EVENT_TYPES = new Set<string>([
+  "bot.chat.progress",
+  ...PERSONAL_ASSIST_NOTICE_EVENT_TYPES,
+]);
+
 export const RawEventEnvelope = z
   .object({
     seq: z.int().nonnegative(),
     sessionId: Id.nullable(),
     type: z.string(),
     payload: z.unknown(),
-    ts: Timestamp,
+    ts: z.union([Timestamp, z.int().nonnegative()]),
   })
-  .refine((env) => env.seq > 0 || env.type === "bot.chat.progress", {
-    message: "Only ephemeral bot.chat.progress events may carry seq 0",
+  .refine((env) => env.seq > 0 || EPHEMERAL_EVENT_TYPES.has(env.type), {
+    message: "Only ephemeral events may carry seq 0",
     path: ["seq"],
   });
 export type RawEventEnvelope = z.infer<typeof RawEventEnvelope>;

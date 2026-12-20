@@ -157,6 +157,7 @@ export function createDraftStore(initial: DraftState) {
           reportError(error);
         }
       }
+      if (state.phase === "ended") listeners.clear();
     },
     subscribe(listener: () => void) {
       listeners.add(listener);
