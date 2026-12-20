@@ -22,6 +22,7 @@ import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { type MessageKey, translate } from "@/lib/i18n";
+import { snapshotKey } from "@/lib/queries";
 import { useLocaleStore } from "@/stores/locale";
 import { useUiStore } from "@/stores/ui";
 
@@ -78,9 +79,11 @@ function createMatchMediaController(initialWidth: number) {
 function makeClientWithOptions({
   sessions = [],
   emptyProjects = false,
+  setupCompleted,
 }: {
   sessions?: Session[];
   emptyProjects?: boolean;
+  setupCompleted?: boolean;
 } = {}): CodeDenClient {
   const base = createMockClient();
   return {
@@ -89,6 +92,13 @@ function makeClientWithOptions({
       const snapshot = await base.getSnapshot();
       return {
         ...snapshot,
+        settings: {
+          ...snapshot.settings,
+          setup: {
+            ...snapshot.settings.setup,
+            completed: setupCompleted ?? snapshot.settings.setup.completed,
+          },
+        },
         projects: emptyProjects ? [] : snapshot.projects,
         sessions: [...snapshot.sessions, ...sessions],
       };
@@ -257,11 +267,10 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
       history: createMemoryHistory({ initialEntries: ["/"] }),
     });
 
+    const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
-      <ClientProvider client={makeClientWithOptions()}>
-        <QueryClientProvider
-          client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-        >
+      <ClientProvider client={makeClientWithOptions({ setupCompleted: true })}>
+        <QueryClientProvider client={queries}>
           <TooltipProvider>
             <RouterProvider router={router} />
           </TooltipProvider>
@@ -280,6 +289,20 @@ describe("AppShell single chrome owner & zero-remount viewport transitions", () 
     fireEvent.change(textarea, { target: { value: "한글 초안 작성중" } });
     expect(document.activeElement).toBe(textarea);
     expect(textarea.getAttribute("data-composing")).toBe("true");
+
+    let refresh: Promise<void> | undefined;
+    act(() => {
+      refresh = queries.refetchQueries({ queryKey: snapshotKey });
+    });
+    expect(queries.isFetching({ queryKey: snapshotKey })).toBe(1);
+    expect(screen.queryByTestId("initial-connection")).toBeNull();
+    expect(screen.getByTestId("fixture-composer")).toBe(textarea);
+    expect(document.activeElement).toBe(textarea);
+    await act(async () => {
+      await refresh;
+    });
+    expect(router.state.location.pathname).toBe("/");
+    expect(screen.queryByTestId("initial-connection")).toBeNull();
 
     for (const width of [767, 640, 639, 640, 767, 768, 360]) {
       act(() => {

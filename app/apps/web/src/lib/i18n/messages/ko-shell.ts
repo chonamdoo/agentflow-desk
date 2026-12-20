@@ -1,6 +1,8 @@
 import type { enShell } from "./en-shell";
 
 export const koShell: Record<keyof typeof enShell, string> = {
+  "initialConnection.title": "서버에 연결하고 있습니다",
+  "initialConnection.elapsed": "{seconds}초 경과 · 대기 중",
   "nav.home": "홈",
   "nav.orchestrator": "홈",
   "nav.think": "생각 / 아이디어",

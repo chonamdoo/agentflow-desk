@@ -1,16 +1,20 @@
+import type { DesktopRemoteDisconnect, Snapshot } from "@codeden/contracts";
 import { Link, Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
 import { PanelRight } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
+import { useNow } from "@/components/factory-view/hooks";
 import { usePmWorkspace, useRoleSession } from "@/components/orchestration/role-chat";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
 import { SetupFixDialogHost } from "@/components/setup/fix-dialog";
 import { HandoffDialog } from "@/components/thread/handoff-dialog";
 import { ReviewDialog } from "@/components/thread/review-dialog";
+import { BrandLogo } from "@/components/ui/brand-logo";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
 import { useI18n } from "@/lib/i18n";
+import { useClientDisconnected } from "@/lib/offline-guard";
 import { useSession, useSnapshot } from "@/lib/queries";
 import { hasRightPanel } from "@/lib/session-workspace";
 import { isSetupCompleted } from "@/lib/setup-compat";
@@ -38,8 +42,7 @@ import { SidebarRail } from "./sidebar/sidebar-rail";
 import { UpdateBanner } from "./update-banner";
 import "@/routes/pm-start.css";
 
-function useFirstRunRedirect() {
-  const { data } = useSnapshot();
+function useFirstRunRedirect(data: Snapshot | undefined) {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const pending = data ? !isSetupCompleted(data.settings) : false;
@@ -48,12 +51,58 @@ function useFirstRunRedirect() {
   }, [pending, pathname, navigate]);
 }
 
+function InitialConnection() {
+  const { t } = useI18n();
+  const now = useNow(1000);
+  const [started] = useState(now);
+  const seconds = Math.max(0, Math.floor((now - started) / 1000));
+  return (
+    <main
+      data-testid="initial-connection"
+      className="flex min-h-dvh flex-col items-center justify-center bg-[var(--bg)] px-6 py-8 text-center text-[var(--fg)]"
+    >
+      <BrandLogo size={66} />
+      <p role="status" className="mt-[calc(var(--s5u)_+_var(--s1u)/2)] text-xl font-bold leading-7">
+        {t("initialConnection.title")}
+      </p>
+      <p
+        role="timer"
+        aria-live="off"
+        className="mt-[var(--s3_5u)] text-[length:var(--t-title)] leading-[1.7] text-[var(--fg3)] tabular-nums"
+      >
+        {t("initialConnection.elapsed", { seconds })}
+      </p>
+    </main>
+  );
+}
+
+export function AppShell() {
+  const { data, isLoading, failureCount, errorUpdatedAt } = useSnapshot();
+  const offline = useClientDisconnected();
+  const remoteDisconnect = useRemoteDisconnect();
+  useFirstRunRedirect(data);
+  const waiting =
+    isLoading && failureCount === 0 && errorUpdatedAt === 0 && !offline && !remoteDisconnect;
+  const [entered, setEntered] = useState(!waiting);
+  if (!waiting && !entered) setEntered(true);
+  return (
+    <>
+      <LiveEffects />
+      {waiting && !entered ? (
+        <InitialConnection />
+      ) : (
+        <Workspace remoteDisconnect={remoteDisconnect} />
+      )}
+    </>
+  );
+}
+
 /**
  * Sidebar · centre · right panel, with resizable dividers and an optional terminal drawer
  * (§13). On phones and portrait tablets the sidebar is a drawer and the right panel a
  * full-screen sheet; touch tablets in landscape keep the icon rail and an overlay panel.
  */
-export function AppShell() {
+function Workspace({ remoteDisconnect }: { remoteDisconnect: DesktopRemoteDisconnect | null }) {
   const layout = useLayoutStore();
   const viewport = useViewport();
   const viewportWidth = useWindowWidth();
@@ -77,7 +126,6 @@ export function AppShell() {
   }, [sessionId, layout.setActiveRightSessionId]);
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
-  useFirstRunRedirect();
   const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
   const collapsed = viewport.railNav || layout.sidebarCollapsed;
   const sidebarWidth = resolveSidebarWidth(layout.sidebarWidth, viewportWidth);
@@ -91,7 +139,6 @@ export function AppShell() {
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
   const panel = sessionId && (hasWorkbench || hasSideChat) ? sessionId : null;
-  const remoteDisconnect = useRemoteDisconnect();
   const isDisconnected = Boolean(remoteDisconnect);
 
   const effectiveBottomChrome =
@@ -259,7 +306,6 @@ export function AppShell() {
       {!isDisconnected && <ReviewDialog />}
       <ShortcutsDialog />
       <SetupFixDialogHost />
-      <LiveEffects />
     </div>
   );
 }
