@@ -13,6 +13,11 @@ enum Fault {
     Replay,
     Effect,
     NoRecovery,
+    WrongVersion,
+    OldCommit,
+    DoubleClaim,
+    KeepRows,
+    IgnoreDefinition,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +34,8 @@ enum Event {
     Recover,
     Effect,
     Cancel,
+    OldFilter,
+    Edit,
 }
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
@@ -55,6 +62,9 @@ enum Phase {
 struct State {
     phase: Phase,
     grant: Grant,
+    bound: Grant,
+    definition_changed: bool,
+    old_buffered: bool,
     restarted: bool,
     sent: u8,
     completed: u8,
@@ -62,10 +72,20 @@ struct State {
     effect: bool,
 }
 
+impl State {
+    fn authorized(self) -> bool {
+        matches!(self.grant, Grant::Bound | Grant::NewVersion)
+    }
+    fn current(self) -> bool {
+        self.authorized() && self.grant == self.bound && !self.definition_changed
+    }
+}
+
 fn step(mut s: State, e: Event, f: Fault) -> State {
     use Phase::*;
     match e {
         Allow if s.grant == Grant::Off => s.grant = Grant::Bound,
+        Edit if s.phase != Initial => s.definition_changed = true,
         Revoke if s.grant == Grant::Bound => {
             s.grant = Grant::Removed;
             if matches!(s.phase, Waiting | Buffered) && f != Fault::UseStale {
@@ -75,25 +95,30 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
         Regrant if s.grant == Grant::Removed => s.grant = Grant::NewVersion,
         Begin | OtherScope
             if s.phase == Initial
-                && ((matches!(e, Begin) && (s.grant == Grant::Bound || f == Fault::Implicit))
+                && ((matches!(e, Begin) && (s.authorized() || f == Fault::Implicit))
                     || (matches!(e, OtherScope)
                         && s.grant == Grant::Bound
                         && f == Fault::Other)) =>
         {
             s.sent += 1;
+            s.bound = s.grant;
             s.phase = Waiting;
         }
         ReceiveA | ReceiveB
             if s.phase == Waiting
                 && (s.restarted == matches!(e, ReceiveB)
                     || (s.restarted && f == Fault::IgnoreGeneration))
-                && (s.grant == Grant::Bound || f == Fault::UseStale) =>
+                && (s.current() || (s.grant == Grant::Removed && f == Fault::UseStale)) =>
         {
             s.phase = Buffered;
             s.persisted = f == Fault::Persist;
         }
-        Filter if s.phase == Buffered && (s.grant == Grant::Bound || f == Fault::UseStale) => {
+        Filter
+            if s.phase == Buffered
+                && (s.current() || (s.grant == Grant::Removed && f == Fault::UseStale)) =>
+        {
             s.completed += 1;
+            s.persisted = f == Fault::KeepRows;
             s.phase = Complete;
         }
         Cancel if matches!(s.phase, Waiting | Buffered | Interrupted) => s.phase = Stopped,
@@ -102,12 +127,23 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
                 && (matches!(s.phase, Waiting | Buffered)
                     || (s.phase == Complete && f == Fault::Replay)) =>
         {
+            s.old_buffered = s.phase == Buffered;
             s.restarted = true;
             s.phase = Interrupted;
         }
+        OldFilter if s.old_buffered && s.sent == 2 && s.current() && f == Fault::OldCommit => {
+            s.completed += 1
+        }
+        Recover if s.phase == Waiting && s.sent == 2 && f == Fault::DoubleClaim => s.sent += 1,
         Recover
             if s.phase == Interrupted
-                && (s.grant == Grant::Bound || f == Fault::Resume)
+                && (s.current()
+                    || (s.grant == Grant::Removed && f == Fault::Resume)
+                    || (s.authorized() && s.grant != s.bound && f == Fault::WrongVersion)
+                    || (s.authorized()
+                        && s.grant == s.bound
+                        && s.definition_changed
+                        && f == Fault::IgnoreDefinition))
                 && f != Fault::NoRecovery =>
         {
             s.sent += 1;
@@ -123,9 +159,17 @@ fn violation(b: State, e: Event, a: State) -> Option<&'static str> {
     use Phase::*;
     match e {
         OtherScope if a.sent > b.sent => Some("wrong_scope"),
-        Begin if a.sent > b.sent && b.grant != Grant::Bound => Some("unapproved_read"),
-        Recover if a.sent > b.sent && b.grant != Grant::Bound => Some("unauthorized_retry"),
-        Recover if b.phase == Interrupted && b.grant == Grant::Bound && a.phase != Waiting => {
+        Begin if a.sent > b.sent && !b.authorized() => Some("unapproved_read"),
+        OldFilter if a.completed > b.completed => Some("stale_commit"),
+        Recover if a.sent > 2 => Some("duplicate_claim"),
+        Recover if a.sent > b.sent && b.authorized() && b.bound != b.grant => {
+            Some("permission_replaced")
+        }
+        Recover if a.sent > b.sent && b.authorized() && b.definition_changed => {
+            Some("definition_replaced")
+        }
+        Recover if a.sent > b.sent && !b.authorized() => Some("unauthorized_retry"),
+        Recover if b.phase == Interrupted && b.current() && a.phase != Waiting => {
             Some("recovery_missing")
         }
         ReceiveA | ReceiveB
@@ -135,7 +179,7 @@ fn violation(b: State, e: Event, a: State) -> Option<&'static str> {
         {
             Some("old_reply")
         }
-        Filter if a.completed > b.completed && b.grant != Grant::Bound => Some("stale_filter"),
+        Filter if a.completed > b.completed && !b.current() => Some("stale_filter"),
         _ if a.completed > 1 => Some("duplicate_completion"),
         _ if a.persisted => Some("durable_mail"),
         _ if a.effect => Some("external_effect"),
@@ -156,6 +200,11 @@ pub(super) fn verify() -> bool {
         (Fault::Replay, Some("duplicate_completion")),
         (Fault::Effect, Some("external_effect")),
         (Fault::NoRecovery, Some("recovery_missing")),
+        (Fault::WrongVersion, Some("permission_replaced")),
+        (Fault::OldCommit, Some("stale_commit")),
+        (Fault::DoubleClaim, Some("duplicate_claim")),
+        (Fault::KeepRows, Some("durable_mail")),
+        (Fault::IgnoreDefinition, Some("definition_replaced")),
     ] {
         let result = explore(
             State::default(),
@@ -164,7 +213,7 @@ pub(super) fn verify() -> bool {
             |&before, &fault| {
                 [
                     Allow, Begin, OtherScope, ReceiveA, ReceiveB, Filter, Revoke, Regrant, Restart,
-                    Recover, Effect, Cancel,
+                    Recover, Effect, Cancel, OldFilter, Edit,
                 ]
                 .into_iter()
                 .filter_map(|event| {
@@ -226,4 +275,20 @@ fn cancel_and_changed_grants_end_the_attempt() {
         }
         assert_eq!((s.sent, s.completed), (1, 0));
     }
+}
+
+#[test]
+fn only_a_new_run_can_bind_a_replacement_grant() {
+    let mut old = State::default();
+    for e in [Allow, Begin, Restart, Revoke, Regrant, Recover] {
+        old = step(old, e, Fault::None);
+    }
+    assert_eq!(old.sent, 1);
+    assert_eq!(old.phase, Phase::Interrupted);
+    let mut fresh = State::default();
+    for e in [Allow, Revoke, Regrant, Begin, ReceiveA, Filter] {
+        fresh = step(fresh, e, Fault::None);
+    }
+    assert_eq!(fresh.bound, Grant::NewVersion);
+    assert_eq!(fresh.completed, 1);
 }
