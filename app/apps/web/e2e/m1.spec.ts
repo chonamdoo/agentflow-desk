@@ -48,12 +48,17 @@ for (const language of ["ko", "en"]) {
         (res) => res.url() === `${origin}/api/setup/status?refresh=1`,
       );
       await recheck.click();
-      expect((await refreshed).status()).toBe(200);
+      const authenticated = await refreshed;
+      expect(authenticated.status()).toBe(200);
+      expect(Boolean(await authenticated.request().headerValue("cookie"))).toBe(true);
       await expect(recheck).toBeEnabled();
       await recheck.focus();
       await expect(recheck).toBeFocused();
       const rejected = page.waitForResponse(
-        (res) => res.url().startsWith(`${origin}/api/`) && res.status() === 401,
+        async (res) =>
+          res.url().startsWith(`${origin}/api/`) &&
+          res.status() === 401 &&
+          (await res.request().headerValue("cookie")) === null,
       );
       await context.clearCookies();
       await page.keyboard.press("Enter");
