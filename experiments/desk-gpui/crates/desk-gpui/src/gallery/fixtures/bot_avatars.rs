@@ -6,7 +6,8 @@ use gpui::{
 
 use super::{card_panel, centered_scroll, gallery_entries, sv};
 use crate::bot_avatars::{
-    ResolvedBotAvatar as Av, render_composite_group_avatar, render_resolved_bot_avatar,
+    PRESET_COUNT, ResolvedBotAvatar as Av, render_composite_group_avatar,
+    render_resolved_bot_avatar,
 };
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 use crate::theme::{ThemePalette, space, type_scale};
@@ -36,7 +37,7 @@ fn typical(fx: &mut FixtureCx) -> GalleryView {
         let custom = custom_avatar();
         let presets = row()
             .children(
-                (0..pal.agents.len()).map(|i| av(&Av::Preset(i), Some(pal.done), space::S7U, pal)),
+                (0..PRESET_COUNT).map(|i| av(&Av::Preset(i), Some(pal.done), space::S7U, pal)),
             )
             .child(labelled(
                 pal,
@@ -93,7 +94,7 @@ fn dense(fx: &mut FixtureCx) -> GalleryView {
                 let item = if i == pips.len() - 1 {
                     custom.clone()
                 } else {
-                    Av::Preset(i % pal.agents.len())
+                    Av::Preset(i % PRESET_COUNT)
                 };
                 matrix = matrix.child(av(&item, *pip, sz, pal));
             }

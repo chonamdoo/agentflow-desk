@@ -305,6 +305,13 @@ pub fn bot_character_avatar(
 
 impl AssetSource for DeskAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = crate::bot_avatars::PRESET_ASSETS
+            .iter()
+            .flatten()
+            .find(|(name, _)| *name == path)
+        {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
         let found = IconName::ALL
             .iter()
             .copied()
@@ -318,6 +325,12 @@ impl AssetSource for DeskAssets {
         let items = IconName::ALL
             .iter()
             .map(|icon| icon.path())
+            .chain(
+                crate::bot_avatars::PRESET_ASSETS
+                    .iter()
+                    .flatten()
+                    .map(|(path, _)| *path),
+            )
             .filter(|asset_path| {
                 prefix.is_empty()
                     || asset_path
@@ -378,6 +391,22 @@ mod tests {
                 trimmed.contains("currentColor"),
                 "svg for {icon:?} must use currentColor"
             );
+        }
+    }
+
+    #[test]
+    fn bot_profiles_have_both_embedded_themes_and_names() {
+        let assets = DeskAssets;
+        assert_eq!(assets.list("profiles").unwrap().len(), 32);
+        let mut unique = std::collections::HashSet::new();
+        for i in 0..16 {
+            assert!(!crate::bot_avatars::PRESET_NAMES[i].is_empty());
+            for suffix in ["", "-dark"] {
+                let path = format!("profiles/preset-{i}{suffix}.svg");
+                let svg = assets.load(&path).unwrap().unwrap();
+                assert!(svg.starts_with(b"<svg"));
+                assert!(unique.insert(svg));
+            }
         }
     }
 
