@@ -1160,6 +1160,7 @@ pub async fn handle(
                             let probe_result_cell_run = std::sync::Arc::clone(&probe_result_cell);
                             let acc_for_probe = acc.clone();
                             let secrets_for_probe = secrets.clone();
+                            let probe_started = now_iso();
                             let outcome = ctx
                                 .state
                                 .auth_checks
@@ -1261,40 +1262,6 @@ pub async fn handle(
                                                     }
                                                     fresh
                                                 } else {
-                                                    if codex_out.should_persist
-                                                        && eligible_quota_subscription_for(
-                                                            &acc_for_probe,
-                                                            provider,
-                                                        )
-                                                        && !is_provider_disabled(
-                                                            provider.id(),
-                                                            &read_disabled_providers(ctx.data_dir),
-                                                        )
-                                                        && let Some(account_id) =
-                                                            acc_for_probe["id"].as_str()
-                                                    {
-                                                        let started = now_iso();
-                                                        let begin_key = account_id.to_owned();
-                                                        if let Ok(generation) =
-                                                            run_db(ctx.db, move |db| {
-                                                                db.begin_codex_quota_probe(
-                                                                    &begin_key,
-                                                                )
-                                                            })
-                                                            .await
-                                                        {
-                                                            let apply_key = account_id.to_owned();
-                                                            let _ = run_db(ctx.db, move |db| {
-                                                                db.apply_codex_quota_probe(
-                                                                    &apply_key,
-                                                                    generation,
-                                                                    &started,
-                                                                    Vec::new(),
-                                                                )
-                                                            })
-                                                            .await;
-                                                        }
-                                                    }
                                                     None
                                                 };
                                                 let ok = codex_out.snapshot.probe_ok()
@@ -1362,14 +1329,80 @@ pub async fn handle(
                                 Some((_, ok, false)) => ok,
                                 other if !epoch_current => other.is_some_and(|(_, ok, _)| ok),
                                 other => {
-                                    persist_checked_probe_outcome(
+                                    let should_mark_codex_stale = resolved
+                                        == Some(SupportedProvider::Codex)
+                                        && eligible_quota_subscription_for(
+                                            &acc,
+                                            SupportedProvider::Codex,
+                                        )
+                                        && !is_provider_disabled(
+                                            SupportedProvider::Codex.id(),
+                                            &read_disabled_providers(ctx.data_dir),
+                                        )
+                                        && other.as_ref().is_some_and(|(s, _, _)| {
+                                            s.effective_verification_state() != "verified"
+                                        })
+                                        && matches!(
+                                            outcome,
+                                            crate::account_auth_runtime::AuthCommitOutcome::Committed(_)
+                                                | crate::account_auth_runtime::AuthCommitOutcome::RejectedOrgMismatch { .. }
+                                                | crate::account_auth_runtime::AuthCommitOutcome::RejectedAccountMismatch { .. }
+                                        );
+                                    let ok = persist_checked_probe_outcome(
                                         ctx,
                                         &acc_id,
                                         acc_gen,
                                         outcome,
                                         other.map(|(s, _, _)| s),
                                     )
-                                    .await
+                                    .await;
+                                    if should_mark_codex_stale {
+                                        let gid = acc_id.clone();
+                                        let gen_matches =
+                                            run_db(ctx.db, move |db| db.get_provider_account(&gid))
+                                                .await
+                                                .ok()
+                                                .and_then(|latest| {
+                                                    latest
+                                                        .get("authGeneration")
+                                                        .and_then(Value::as_i64)
+                                                })
+                                                == Some(acc_gen);
+                                        if gen_matches {
+                                            ctx.state.usage_cache.invalidate_account(&acc_id);
+                                            let begin_key = acc_id.clone();
+                                            match run_db(ctx.db, move |db| {
+                                                db.begin_codex_quota_probe(&begin_key)
+                                            })
+                                            .await
+                                            {
+                                                Ok(generation) => {
+                                                    let apply_key = acc_id.clone();
+                                                    let started = probe_started.clone();
+                                                    if let Err(err) = run_db(ctx.db, move |db| {
+                                                        db.apply_codex_quota_probe(
+                                                            &apply_key,
+                                                            generation,
+                                                            &started,
+                                                            Vec::new(),
+                                                        )
+                                                    })
+                                                    .await
+                                                    {
+                                                        eprintln!(
+                                                            "[af-desk] failed to mark codex quota windows stale for {acc_id}: {err}"
+                                                        );
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    eprintln!(
+                                                        "[af-desk] failed to begin codex quota probe for {acc_id}: {err}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ok
                                 }
                             };
                             if final_ok
