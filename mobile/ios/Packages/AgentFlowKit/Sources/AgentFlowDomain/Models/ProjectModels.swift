@@ -419,6 +419,18 @@ public struct SessionSubagentStats: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+public enum SubagentStopStatus: String, Codable, Sendable, Equatable, Hashable {
+    case requested
+    case unknown
+}
+
+public enum SubagentStopPhase: Sendable, Equatable, Hashable {
+    case stopping(controlId: String)
+    case requested
+    case unknown
+    case notice(String)
+}
+
 public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let id: String
     public let turnId: String?
@@ -428,6 +440,19 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
     public let description: String?
     public let summary: String?
     public let stats: SessionSubagentStats?
+    public let controllable: Bool
+    public let controlId: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case turnId
+        case childThreadId
+        case status
+        case agentType
+        case description
+        case summary
+        case stats
+    }
 
     public init(
         id: String,
@@ -437,7 +462,9 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
         agentType: String? = nil,
         description: String? = nil,
         summary: String? = nil,
-        stats: SessionSubagentStats? = nil
+        stats: SessionSubagentStats? = nil,
+        controllable: Bool = false,
+        controlId: String? = nil
     ) {
         self.id = id
         self.turnId = turnId
@@ -447,6 +474,91 @@ public struct SessionObservedSubagent: Identifiable, Codable, Sendable, Equatabl
         self.description = description
         self.summary = summary
         self.stats = stats
+        if controllable,
+           status == .running,
+           let controlId,
+           !controlId.isEmpty,
+           controlId.trimmingCharacters(in: .whitespacesAndNewlines) == controlId {
+            self.controllable = true
+            self.controlId = controlId
+        } else {
+            self.controllable = false
+            self.controlId = nil
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.turnId = try container.decodeIfPresent(String.self, forKey: .turnId)
+        self.childThreadId = try container.decode(String.self, forKey: .childThreadId)
+        self.status = try container.decode(SessionSubagentLifecycleStatus.self, forKey: .status)
+        self.agentType = try container.decodeIfPresent(String.self, forKey: .agentType)
+        self.description = try container.decodeIfPresent(String.self, forKey: .description)
+        self.summary = try container.decodeIfPresent(String.self, forKey: .summary)
+        self.stats = try container.decodeIfPresent(SessionSubagentStats.self, forKey: .stats)
+        self.controllable = false
+        self.controlId = nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encodeIfPresent(turnId, forKey: .turnId)
+        try container.encode(childThreadId, forKey: .childThreadId)
+        try container.encode(status, forKey: .status)
+        try container.encodeIfPresent(agentType, forKey: .agentType)
+        try container.encodeIfPresent(description, forKey: .description)
+        try container.encodeIfPresent(summary, forKey: .summary)
+        try container.encodeIfPresent(stats, forKey: .stats)
+    }
+
+    public var effectiveControlId: String? {
+        guard controllable,
+              status == .running,
+              let controlId,
+              !controlId.isEmpty,
+              controlId.trimmingCharacters(in: .whitespacesAndNewlines) == controlId else {
+            return nil
+        }
+        return controlId
+    }
+
+    public func strippingControl() -> SessionObservedSubagent {
+        guard controllable || controlId != nil else { return self }
+        return SessionObservedSubagent(
+            id: id,
+            turnId: turnId,
+            childThreadId: childThreadId,
+            status: status,
+            agentType: agentType,
+            description: description,
+            summary: summary,
+            stats: stats,
+            controllable: false,
+            controlId: nil
+        )
+    }
+
+    public static func sanitizedControls(
+        _ subagents: [SessionObservedSubagent],
+        sessionId: String
+    ) -> [SessionObservedSubagent] {
+        let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        var counts: [String: Int] = [:]
+        for child in subagents {
+            if let controlId = child.effectiveControlId {
+                counts[controlId, default: 0] += 1
+            }
+        }
+        return subagents.map { child in
+            guard let controlId = child.effectiveControlId,
+                  controlId != trimmedSessionId,
+                  counts[controlId] == 1 else {
+                return child.strippingControl()
+            }
+            return child
+        }
     }
 }
 
