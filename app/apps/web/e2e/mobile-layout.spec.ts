@@ -566,3 +566,45 @@ test("wide and touch transitions keep navigation, sheets, links, follow-up draft
     await touchContext.close();
   }
 });
+
+test("the full guide card and opened instructions fit above the composer at 360x740", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    viewport: { width: 360, height: 740 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  try {
+    const page = await context.newPage();
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    const { settings } = await api<{ settings: { appearance: { language: string } } }>(
+      page,
+      "GET",
+      "/snapshot",
+    );
+    try {
+      for (const [language, title] of [
+        ["en", "See how it works"],
+        ["ko", "사용법 보기"],
+      ] as const) {
+        await api(page, "PATCH", "/settings", { appearance: { language } });
+        await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}/new`);
+        const card = page.getByTestId("starter-card-guide");
+        await expect(card).toContainText(title);
+        await page.evaluate(() => document.fonts.ready);
+        await expect(card).toBeInViewport({ ratio: 1 });
+        await card.tap();
+        await expect(page.getByTestId("new-session-guide")).toBeInViewport({ ratio: 1 });
+        await page.getByTestId("starter-guide-close").tap();
+        await expect(card).toHaveAttribute("aria-expanded", "false");
+      }
+    } finally {
+      await api(page, "PATCH", "/settings", {
+        appearance: { language: settings.appearance.language },
+      });
+    }
+  } finally {
+    await context.close();
+  }
+});
