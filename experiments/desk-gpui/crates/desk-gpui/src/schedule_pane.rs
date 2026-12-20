@@ -283,7 +283,7 @@ pub fn occurrence_status_spec(status: &str) -> (&'static str, &'static str, Stat
 /// Parses signed `±HHMM` output (such as `"+0900"` or `"-0700"`) into minutes east of UTC.
 pub fn parse_utc_offset_hhmm(raw: &str) -> Option<i32> {
     let trimmed = raw.trim();
-    if trimmed.len() != 5 {
+    if trimmed.len() != 5 || !trimmed.as_bytes()[1..].iter().all(u8::is_ascii_digit) {
         return None;
     }
     let sign = match trimmed.as_bytes()[0] {
@@ -293,58 +293,38 @@ pub fn parse_utc_offset_hhmm(raw: &str) -> Option<i32> {
     };
     let hours: i32 = trimmed[1..3].parse().ok()?;
     let minutes: i32 = trimmed[3..5].parse().ok()?;
-    if hours > 14 || minutes >= 60 {
+    if hours > 14 || minutes >= 60 || (hours == 14 && minutes > 0) {
         return None;
     }
     Some(sign * (hours * 60 + minutes))
 }
 
-/// Extracts an IANA timezone identifier from a symlink path containing `zoneinfo/`.
-pub fn extract_iana_timezone_from_path(path: &str) -> Option<String> {
-    let marker = "zoneinfo/";
-    let idx = path.find(marker)?;
-    let tz = path[idx + marker.len()..].trim().trim_start_matches('/');
-    if tz.is_empty() || tz.contains("..") {
-        return None;
-    }
-    Some(tz.to_string())
+fn device_offset() -> Option<i32> {
+    static OFFSET: OnceLock<Option<i32>> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        std::process::Command::new("date")
+            .arg("+%z")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|s| parse_utc_offset_hhmm(&s))
+    })
 }
 
-fn detect_local_timezone() -> (i32, String) {
-    static LOCAL_TZ: OnceLock<(i32, String)> = OnceLock::new();
-    LOCAL_TZ
-        .get_or_init(|| {
-            let offset_minutes = std::process::Command::new("date")
-                .arg("+%z")
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .and_then(|out| String::from_utf8(out.stdout).ok())
-                .and_then(|s| parse_utc_offset_hhmm(&s))
-                .unwrap_or(540);
-            let iana = std::env::var("TZ")
-                .ok()
-                .map(|s| s.trim().trim_start_matches(':').to_string())
-                .filter(|s| !s.is_empty() && s.contains('/'))
-                .or_else(|| {
-                    std::fs::read_link("/etc/localtime")
-                        .ok()
-                        .and_then(|p| p.to_str().and_then(extract_iana_timezone_from_path))
-                })
-                .unwrap_or_else(|| {
-                    if offset_minutes == 540 {
-                        "Asia/Seoul".to_string()
-                    } else if offset_minutes == 0 {
-                        "UTC".to_string()
-                    } else {
-                        let sign = if offset_minutes >= 0 { '+' } else { '-' };
-                        let abs = offset_minutes.abs();
-                        format!("UTC{sign}{:02}:{:02}", abs / 60, abs % 60)
-                    }
-                });
-            (offset_minutes, iana)
-        })
-        .clone()
+fn time_basis(minutes: i32, detected: bool) -> String {
+    let sign = if minutes < 0 { "-" } else { "+" };
+    let offset = minutes.unsigned_abs();
+    let basis = if detected {
+        "이 기기의 시간"
+    } else {
+        "기기 시간을 확인할 수 없어 기본 시간"
+    };
+    format!(
+        "{basis}(UTC{sign}{:02}:{:02})으로 표시합니다. 예약의 원래 시간대는 편집에서 확인하세요.",
+        offset / 60,
+        offset % 60
+    )
 }
 
 fn current_utc_ms() -> i64 {
@@ -429,7 +409,8 @@ pub struct SchedulePane {
     anchor_date: CivilDate,
     today: CivilDate,
     tz_offset_minutes: i32,
-    timezone_label: String,
+    offset_detected: bool,
+    time_help: bool,
     request_gen: u64,
     loading: bool,
     load_failed: bool,
@@ -450,7 +431,8 @@ pub struct SchedulePane {
 
 impl SchedulePane {
     pub fn new(cx: &mut Context<Self>, callbacks: SchedulePaneCallbacks) -> Self {
-        let (tz_offset_minutes, timezone_label) = detect_local_timezone();
+        let offset = device_offset();
+        let tz_offset_minutes = offset.unwrap_or(540);
         let (today, _, _) = local_date_time_from_utc_ms(current_utc_ms(), tz_offset_minutes);
         Self {
             focus_handle: cx.focus_handle(),
@@ -459,7 +441,8 @@ impl SchedulePane {
             anchor_date: today,
             today,
             tz_offset_minutes,
-            timezone_label,
+            offset_detected: offset.is_some(),
+            time_help: false,
             request_gen: 0,
             loading: false,
             load_failed: false,
@@ -514,7 +497,7 @@ impl SchedulePane {
         self.anchor_date = anchor_date;
         self.tz_offset_minutes = tz_offset_minutes;
         self.view_mode = view_mode;
-        self.timezone_label = resp.timezone;
+        self.offset_detected = true;
         self.routines = resp.routines;
         self.occurrences = resp.occurrences;
         self.upcoming = resp.upcoming;
@@ -619,9 +602,6 @@ impl SchedulePane {
                 self.load_failed = false;
                 self.loaded_window = Some(self.current_query_window());
                 self.error_message = None;
-                if !resp.timezone.trim().is_empty() {
-                    self.timezone_label = resp.timezone;
-                }
                 self.routines = resp.routines;
                 self.occurrences = resp.occurrences;
                 self.upcoming = resp.upcoming;
@@ -685,7 +665,11 @@ impl SchedulePane {
 
     fn render_top_bar(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> Div {
         let heading = format_range_heading_ko(self.view_mode, self.anchor_date);
-        let tz_caption = format!("표준시 {}", self.timezone_label);
+        let hint = if self.offset_detected {
+            "이 기기의 시간으로 표시합니다."
+        } else {
+            "기본 시간으로 표시합니다."
+        };
         let (cta_bg, cta_fg) = primary_action_style(palette, true);
         let on_new = self.callbacks.on_new_schedule.clone();
         let on_automations = self.callbacks.on_open_automations.clone();
@@ -847,10 +831,37 @@ impl SchedulePane {
                     .gap(px(space::S2U))
                     .child(
                         div()
-                            .text_size(px(type_scale::XS2))
-                            .text_color(rgb(palette.fg3))
-                            .whitespace_nowrap()
-                            .child(tz_caption),
+                            .id("schedule-time-help")
+                            .tab_index(0)
+                            .focusable()
+                            .cursor_pointer()
+                            .tooltip(crate::ui_components::build_room_hint_tooltip(hint, palette))
+                            .size(px(space::S8U))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .hover(|s| s.bg(rgb(palette.s2)))
+                            .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+                            .text_size(px(type_scale::MESSAGE))
+                            .text_color(rgb(palette.fg2))
+                            .child("ⓘ")
+                            .on_key_down(cx.listener(
+                                |this, event: &gpui::KeyDownEvent, window, cx| {
+                                    match event.keystroke.key.as_str() {
+                                        "escape" if this.time_help => this.time_help = false,
+                                        "enter" | "space" => this.time_help = !this.time_help,
+                                        _ => return,
+                                    }
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                },
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.time_help = !this.time_help;
+                                cx.notify();
+                            })),
                     )
                     .child(mode_switcher)
                     .child(
@@ -2505,7 +2516,39 @@ impl Render for SchedulePane {
                     .top_0()
                     .child(ScheduleWidthProbe { pane: cx.entity() }),
             )
-            .child(self.render_top_bar(palette, cx));
+            .child(self.render_top_bar(palette, cx))
+            .when(self.time_help, |root| {
+                root.child(
+                    div()
+                        .id("schedule-time-detail")
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2U))
+                        .px(px(space::S5U))
+                        .py(px(space::S2U))
+                        .bg(rgb(palette.s2))
+                        .text_size(px(type_scale::BODY))
+                        .text_color(rgb(palette.fg))
+                        .child(div().flex_1().min_w_0().child(format!(
+                            "시간 표시 기준 · {}",
+                            time_basis(self.tz_offset_minutes, self.offset_detected)
+                        )))
+                        .child(
+                            crate::ui_components::render_secondary_button(
+                                "schedule-help-close",
+                                "닫기",
+                                palette,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.time_help = false;
+                                cx.notify();
+                            })),
+                        ),
+                )
+            });
 
         if let Some(err) = self.error_message.as_ref() {
             root = root.child(
@@ -2733,11 +2776,8 @@ mod tests {
         assert_eq!(parse_utc_offset_hhmm("+0000"), Some(0));
         assert_eq!(parse_utc_offset_hhmm("bad"), None);
 
-        assert_eq!(
-            extract_iana_timezone_from_path("/var/db/timezone/zoneinfo/Asia/Seoul"),
-            Some("Asia/Seoul".to_string())
-        );
-        assert_eq!(extract_iana_timezone_from_path("/etc/localtime"), None);
+        assert!(time_basis(540, true).contains("UTC+09:00"));
+        assert!(time_basis(-210, true).contains("UTC-03:30"));
     }
 
     #[test]
@@ -2864,5 +2904,38 @@ mod tests {
         assert!(src.contains("schedule-upcoming-delete-confirm"));
         assert!(src.contains("schedule-day-delete"));
         assert!(src.contains("schedule-fallback-delete"));
+    }
+}
+
+#[cfg(test)]
+mod time_basis_tests {
+    use super::*;
+
+    #[test]
+    fn all_minute_offsets_match_display_and_calendar_arithmetic() {
+        for minutes in -840_i32..=840 {
+            let sign = if minutes < 0 { '-' } else { '+' };
+            let magnitude = minutes.abs();
+            let hh = magnitude / 60;
+            let mm = magnitude % 60;
+            assert_eq!(
+                parse_utc_offset_hhmm(&format!("{sign}{hh:02}{mm:02}")),
+                Some(minutes)
+            );
+            let (_, hour, minute) = local_date_time_from_utc_ms(0, minutes);
+            assert_eq!(
+                i32::from(hour) * 60 + i32::from(minute),
+                minutes.rem_euclid(1440)
+            );
+            assert!(time_basis(minutes, true).contains(&format!("UTC{sign}{hh:02}:{mm:02}")));
+        }
+    }
+
+    #[test]
+    fn invalid_offset_is_not_advertised_as_detected() {
+        for text in ["+0한", "-1401", "+1460", "+1260", "++100", "UTC", "-1500"] {
+            assert_eq!(parse_utc_offset_hhmm(text), None);
+        }
+        assert!(time_basis(540, false).contains("기본 시간(UTC+09:00)"));
     }
 }
