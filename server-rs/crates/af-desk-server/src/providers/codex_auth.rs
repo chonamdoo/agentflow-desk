@@ -252,33 +252,57 @@ pub struct CodexBoundIdentity {
 
 impl CodexBoundIdentity {
     pub(crate) fn from_snapshot(snap: &AccountProbeSnapshot) -> Option<Self> {
-        let subject = snap
+        let is_verified = snap.verification_state.as_deref() == Some("verified");
+        let explicit_subject = snap
             .bound_subject
             .as_deref()
-            .or(snap.identity_subject.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| {
-                snap.account_email
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_ascii_lowercase)
-            });
-        let org = snap
-            .bound_org
-            .as_deref()
-            .or(snap.identity_org.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let explicit_org = snap
+            .bound_org
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let subject = explicit_subject.or_else(|| {
+            if !is_verified {
+                return None;
+            }
+            snap.identity_subject
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    snap.account_email
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase)
+                })
+        });
+        let org = explicit_org.or_else(|| {
+            if !is_verified {
+                return None;
+            }
+            snap.identity_org
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
         if subject.is_none() && org.is_none() {
             return None;
         }
+        let email = if is_verified {
+            snap.account_email.clone()
+        } else {
+            None
+        };
         Some(Self {
             subject,
-            email: snap.account_email.clone(),
+            email,
             org,
             auth_generation: snap.auth_generation.unwrap_or(1).max(1),
         })
@@ -3691,6 +3715,26 @@ exit 1
         );
         assert_eq!(mismatch_snap.identity_subject.as_deref(), Some("u-b"));
         assert_eq!(mismatch_snap.identity_org.as_deref(), Some("org-b"));
+        let reloaded_mismatch =
+            CodexBoundIdentity::from_snapshot(&mismatch_snap).expect("bound subject preserved");
+        assert_eq!(reloaded_mismatch.subject.as_deref(), Some("u-a"));
+        assert_eq!(
+            reloaded_mismatch.org, None,
+            "reloading mismatch snapshot must not poison bound org from identity_org"
+        );
+        assert_eq!(reloaded_mismatch.email, None);
+        let original_a = CodexAccountIdentity {
+            account_type: "chatgpt".to_string(),
+            email: Some("a@example.com".to_string()),
+            user_id: Some("u-a".to_string()),
+            workspace_id: None,
+            workspace_name: None,
+            plan_type: Some("pro".to_string()),
+        };
+        assert!(
+            original_a.matches_bound(&reloaded_mismatch),
+            "original account A without org must still match after mismatch snapshot reload"
+        );
 
         let unsupported_first_probe = CodexAccountProbeResult {
             auth_state: "error".to_string(),
@@ -3718,6 +3762,26 @@ exit 1
             unsupported_snap.bound_org, None,
             "unverified or unsupported first probe must not bind org"
         );
+        assert_eq!(
+            CodexBoundIdentity::from_snapshot(&unsupported_snap),
+            None,
+            "reloading unsupported snapshot must not derive bound identity from observed fields"
+        );
+
+        let legacy_verified_snap = AccountProbeSnapshot {
+            auth_state: "ready".to_string(),
+            account_email: Some("legacy@example.com".to_string()),
+            verification_state: Some("verified".to_string()),
+            identity_subject: Some("u-legacy".to_string()),
+            identity_org: Some("org-legacy".to_string()),
+            auth_generation: Some(4),
+            ..AccountProbeSnapshot::default()
+        };
+        let reloaded_legacy = CodexBoundIdentity::from_snapshot(&legacy_verified_snap)
+            .expect("legacy verified snapshot must remain compatible");
+        assert_eq!(reloaded_legacy.subject.as_deref(), Some("u-legacy"));
+        assert_eq!(reloaded_legacy.org.as_deref(), Some("org-legacy"));
+        assert_eq!(reloaded_legacy.auth_generation, 4);
     }
 
     #[tokio::test]
