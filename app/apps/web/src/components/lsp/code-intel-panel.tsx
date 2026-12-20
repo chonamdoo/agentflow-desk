@@ -63,7 +63,7 @@ type DocResults = {
   key: string;
   failure: LspFailure | null;
   diagnostics: { supported: boolean; items: LspDiagnostic[] } | null;
-  symbols: LspSymbol[] | null;
+  symbols: { supported: boolean; items: LspSymbol[] } | null;
   preview: { base: string; text: string; supported: boolean; items: LspDiagnostic[] } | null;
   draft: string | null;
 };
@@ -631,7 +631,9 @@ export function CodeIntelPanel({
                         disabled={busy}
                         onClick={() =>
                           run("document_symbols", "기호 읽기", {}, (data) =>
-                            patchDoc({ symbols: data.symbols }),
+                            patchDoc({
+                              symbols: { supported: data.supported, items: data.symbols },
+                            }),
                           )
                         }
                       >
@@ -672,13 +674,18 @@ export function CodeIntelPanel({
                         )}
                       </div>
                     )}
-                    {symbols && (
-                      <ul aria-label="기호 목록">
-                        {symbols.length === 0 && (
-                          <li className="text-[var(--fg3,var(--muted-foreground))]">결과 없음</li>
-                        )}
-                        {keyed(symbols, (s) => `${s.name}:${rangeKey(s.path, s.range)}`).map(
-                          ({ key, item: s }) => {
+                    {symbols &&
+                      (!symbols.supported ? (
+                        <p>이 언어 서버는 기호 목록을 지원하지 않아 결과가 불완전합니다.</p>
+                      ) : (
+                        <ul aria-label="기호 목록">
+                          {symbols.items.length === 0 && (
+                            <li className="text-[var(--fg3,var(--muted-foreground))]">결과 없음</li>
+                          )}
+                          {keyed(
+                            symbols.items,
+                            (s) => `${s.name}:${rangeKey(s.path, s.range)}`,
+                          ).map(({ key, item: s }) => {
                             const line = s.range.startLine + 1;
                             const column = displayColumn(
                               sourceText,
@@ -703,10 +710,9 @@ export function CodeIntelPanel({
                                 </button>
                               </li>
                             );
-                          },
-                        )}
-                      </ul>
-                    )}
+                          })}
+                        </ul>
+                      ))}
                   </div>
                 )}
 
