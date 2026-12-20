@@ -185,8 +185,10 @@ fun AgentFlowAppShell(
     val personalLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(personalLifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                personalAssistantViewModel.onAppBackgrounded()
+            when (event) {
+                Lifecycle.Event.ON_STOP -> personalAssistantViewModel.onAppBackgrounded()
+                Lifecycle.Event.ON_START -> personalAssistantViewModel.onAppForegrounded()
+                else -> Unit
             }
         }
         personalLifecycleOwner.lifecycle.addObserver(observer)
@@ -1018,9 +1020,9 @@ fun AgentFlowAppShell(
                         }
                     }
                     DisposableEffect(Unit) {
-                        personalAssistantViewModel.startForegroundPolling()
+                        personalAssistantViewModel.onScreenVisible()
                         onDispose {
-                            personalAssistantViewModel.stopForegroundPolling()
+                            personalAssistantViewModel.onScreenHidden()
                         }
                     }
                     PersonalAssistantScreen(

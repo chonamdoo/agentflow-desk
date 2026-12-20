@@ -37,6 +37,7 @@ import com.agentflow.mobile.domain.repository.PersonalAssistResult
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import java.io.IOException
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.SerializationException
@@ -429,7 +430,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             }
             if (!approveResp.isSuccessful) {
                 val mapped = mapErrorResponse(approveResp)
-                if (approveResp.code() == 409) {
+                if (mapped is PersonalAssistResult.AlreadyDecided) {
                     val latest = fetchLatestActionSafe(fresh.actionId, bound)
                     if (latest != null && !latest.isAwaitingDecision) {
                         return PersonalAssistResult.AlreadyDecided(
@@ -469,7 +470,7 @@ class PersonalAssistRepositoryImpl @Inject constructor(
             }
             if (!response.isSuccessful) {
                 val mapped = mapErrorResponse(response)
-                if (response.code() == 409) {
+                if (mapped is PersonalAssistResult.AlreadyDecided) {
                     val latest = fetchLatestActionSafe(actionId, bound)
                     if (latest != null && !latest.isAwaitingDecision) {
                         return PersonalAssistResult.AlreadyDecided(
@@ -741,11 +742,16 @@ class PersonalAssistRepositoryImpl @Inject constructor(
     private suspend fun fetchLatestActionSafe(
         actionId: String,
         bound: BoundHost,
-    ): PersonalActionSummaryModel? = runCatching {
+    ): PersonalActionSummaryModel? = try {
         val resp = api.getPersonalAction(actionId, bound.binding)
-        if (!isStillBound(bound)) return null
-        if (resp.isSuccessful) resp.body()?.action?.let(::mapAction) else null
-    }.getOrNull()
+        if (!isStillBound(bound)) null else if (resp.isSuccessful) resp.body()?.action?.let(::mapAction) else null
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: IOException) {
+        null
+    } catch (_: SerializationException) {
+        null
+    }
 
     private fun mapErrorResponse(response: Response<*>): PersonalAssistResult<Nothing> {
         val rawBody = runCatching { response.errorBody()?.string() }.getOrNull().orEmpty()

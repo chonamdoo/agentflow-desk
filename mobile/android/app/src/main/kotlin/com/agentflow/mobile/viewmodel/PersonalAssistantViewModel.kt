@@ -38,6 +38,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 sealed interface DeviceConsentPreview {
@@ -118,9 +120,13 @@ class PersonalAssistantViewModel @Inject constructor(
     val state: StateFlow<PersonalAssistantUiState> = _state.asStateFlow()
 
     private val generation = AtomicLong(0L)
+    private val presenceSeq = AtomicLong(0L)
+    private val presenceMutex = Mutex()
+    private var screenVisible = false
     private var calendarPreviouslyGranted = false
     private var calendarSelectionExplicitlyModified = false
     private var activeLoadJob: Job? = null
+    private var activePreviewJob: Job? = null
     private var activeQueryJob: Job? = null
     private var activeActionJob: Job? = null
     private var activeHandoffJob: Job? = null
@@ -143,6 +149,7 @@ class PersonalAssistantViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        screenVisible = false
         pollingJob?.cancel()
         removeInvalidationListener()
         super.onCleared()
@@ -151,10 +158,12 @@ class PersonalAssistantViewModel @Inject constructor(
     private fun advanceGenerationAndCancelWork(): Long {
         val next = generation.incrementAndGet()
         activeLoadJob?.cancel()
+        activePreviewJob?.cancel()
         activeQueryJob?.cancel()
         activeActionJob?.cancel()
         activeHandoffJob?.cancel()
         pollingJob?.cancel()
+        pollingJob = null
         return next
     }
 
@@ -165,6 +174,37 @@ class PersonalAssistantViewModel @Inject constructor(
             add(PersonalQueryKind.CALENDAR_BUSY)
         }
         add(PersonalQueryKind.CONTACT_SELECTED)
+    }
+
+    private suspend fun sendPresenceSerialized(
+        online: Boolean,
+        supportedKinds: List<PersonalQueryKind>,
+    ) {
+        val seq = presenceSeq.incrementAndGet()
+        presenceMutex.withLock {
+            if (presenceSeq.get() != seq) return
+            repository.updateDevicePresence(
+                online = online,
+                supportedKinds = supportedKinds,
+            )
+        }
+    }
+
+    fun onScreenVisible() {
+        screenVisible = true
+        refreshAll()
+        startForegroundPolling()
+    }
+
+    fun onScreenHidden() {
+        screenVisible = false
+        stopForegroundPolling()
+    }
+
+    fun onAppForegrounded() {
+        if (!screenVisible) return
+        refreshAll()
+        startForegroundPolling()
     }
 
     fun startForegroundPolling() {
@@ -179,7 +219,7 @@ class PersonalAssistantViewModel @Inject constructor(
                 if (!_state.value.canShareDeviceData) continue
                 ticks += 1
                 if (ticks % 10 == 0) {
-                    repository.updateDevicePresence(
+                    sendPresenceSerialized(
                         online = true,
                         supportedKinds = supportedKindsNow(),
                     )
@@ -230,7 +270,7 @@ class PersonalAssistantViewModel @Inject constructor(
         }
         if (wasShareable) {
             viewModelScope.launch {
-                repository.updateDevicePresence(online = false, supportedKinds = emptyList())
+                sendPresenceSerialized(online = false, supportedKinds = emptyList())
             }
         }
     }
@@ -297,10 +337,13 @@ class PersonalAssistantViewModel @Inject constructor(
             }
             if (revoked && wasShareable) {
                 viewModelScope.launch {
-                    repository.updateDevicePresence(
+                    sendPresenceSerialized(
                         online = true,
                         supportedKinds = listOf(PersonalQueryKind.CONTACT_SELECTED),
                     )
+                }
+                if (screenVisible) {
+                    startForegroundPolling()
                 }
             }
         }
@@ -359,10 +402,10 @@ class PersonalAssistantViewModel @Inject constructor(
                     }
                     _state.update { current ->
                         val allIds = calendars.map { it.calendarId }.toSet()
-                        val nextSelection = when {
-                            !calendarSelectionExplicitlyModified && current.selectedCalendarIds.isEmpty() -> allIds
-                            calendarSelectionExplicitlyModified -> current.selectedCalendarIds.intersect(allIds)
-                            else -> current.selectedCalendarIds.intersect(allIds)
+                        val nextSelection = if (!calendarSelectionExplicitlyModified && current.selectedCalendarIds.isEmpty()) {
+                            allIds
+                        } else {
+                            current.selectedCalendarIds.intersect(allIds)
                         }
                         current.copy(
                             loading = false,
@@ -383,7 +426,7 @@ class PersonalAssistantViewModel @Inject constructor(
                         )
                     }
                     if (canShare) {
-                        repository.updateDevicePresence(
+                        sendPresenceSerialized(
                             online = true,
                             supportedKinds = supportedKindsNow(),
                         )
@@ -395,6 +438,9 @@ class PersonalAssistantViewModel @Inject constructor(
                                 _state.update { it.copy(pendingDeviceQueries = fresh) }
                             }
                             else -> Unit
+                        }
+                        if (screenVisible) {
+                            startForegroundPolling()
                         }
                     } else {
                         _state.update { it.copy(pendingDeviceQueries = emptyList(), consentPreview = null) }
@@ -462,7 +508,8 @@ class PersonalAssistantViewModel @Inject constructor(
             return
         }
         val gen = generation.get()
-        viewModelScope.launch {
+        activePreviewJob?.cancel()
+        activePreviewJob = viewModelScope.launch {
             val result = withContext(ioDispatcher) {
                 calendarProvider.readBusyIntervals(
                     calendarIds = selectedIds,

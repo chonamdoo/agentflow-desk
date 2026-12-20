@@ -51,8 +51,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -133,6 +135,7 @@ class PersonalAssistantViewModelAndUiTest {
         var respondGate: CompletableDeferred<Unit>? = null
         var respondCalls: Int = 0
         var approveCalls: Int = 0
+        var pendingFetchCalls: Int = 0
         val presenceOnlineHistory = mutableListOf<Boolean>()
         var approveResult: PersonalAssistResult<PersonalActionSummaryModel>? = null
         var handoffResult: PersonalAssistResult<PersonalWebHandoffStatusModel> =
@@ -181,8 +184,10 @@ class PersonalAssistantViewModelAndUiTest {
             )
         }
 
-        override suspend fun fetchPendingDeviceQueries(): PersonalAssistResult<List<PendingDeviceQueryRequest>> =
-            PersonalAssistResult.Success(pendingQueries)
+        override suspend fun fetchPendingDeviceQueries(): PersonalAssistResult<List<PendingDeviceQueryRequest>> {
+            pendingFetchCalls += 1
+            return PersonalAssistResult.Success(pendingQueries)
+        }
 
         override suspend fun respondToDeviceQuery(
             request: PendingDeviceQueryRequest,
@@ -420,6 +425,35 @@ class PersonalAssistantViewModelAndUiTest {
         assertEquals(PersonalWebHandoffState.OWNER_HOST_REQUIRED, status.state)
         assertFalse(status.supportsDirectHandoffOnDevice)
         assertTrue(status.guidance.contains("소유자 컴퓨터 화면"))
+    }
+
+    @Test
+    fun backgroundThenForegroundResumesPollingAndRepublishesOnlinePresence() = runTest {
+        val repo = FakePersonalAssistRepository().apply {
+            pendingQueries = listOf(sampleCalendarRequest())
+        }
+        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader()).apply {
+            ioDispatcher = testDispatcher
+        }
+
+        vm.onScreenVisible()
+        runCurrent()
+        assertEquals(listOf(true), repo.presenceOnlineHistory)
+        val fetchesBeforeBackground = repo.pendingFetchCalls
+
+        vm.onAppBackgrounded()
+        runCurrent()
+        assertEquals(listOf(true, false), repo.presenceOnlineHistory)
+
+        vm.onAppForegrounded()
+        runCurrent()
+        assertEquals(listOf(true, false, true), repo.presenceOnlineHistory)
+
+        advanceTimeBy(3_500L)
+        runCurrent()
+        assertTrue(repo.pendingFetchCalls > fetchesBeforeBackground + 1)
+
+        vm.onScreenHidden()
     }
 
     @Test

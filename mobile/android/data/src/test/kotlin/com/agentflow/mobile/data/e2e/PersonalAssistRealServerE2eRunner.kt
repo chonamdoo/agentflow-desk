@@ -324,6 +324,7 @@ object PersonalAssistRealServerE2eRunner {
             require(pending.size == 1) { "expected 1 pending request, got ${pending.size}" }
             val req = pending[0]
             require(req.requestId == "req-e2e-cal-1") { "unexpected requestId ${req.requestId}" }
+            require(req.queryKind == PersonalQueryKind.CALENDAR_BUSY) { "unexpected queryKind ${req.queryKind}" }
 
             val busyIntervals = PersonalAccessPolicy.filterAndClampBusyIntervals(
                 rawIntervals = listOf(1797728400000L to 1797732000000L),
