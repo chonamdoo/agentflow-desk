@@ -980,4 +980,54 @@ describe("CodeIntelPanel", () => {
       screen.queryByRole("group", { name: "typescript-language-server 설치 안내" }),
     ).toBeNull();
   });
+
+  it("shows an unsupported notice instead of empty results for document_symbols when supported is false (#1014)", async () => {
+    let reply = readReply({
+      operation: "document_symbols",
+      supported: false,
+      symbols: [],
+    });
+    stubFetch((url) => {
+      if (url.endsWith("/api/lsp/status")) return json(status([server()]));
+      return json(reply);
+    });
+    const { onNavigate } = renderPanel();
+    await openPanel();
+    fireEvent.click(await screen.findByRole("tab", { name: "이동" }));
+    fireEvent.click(screen.getByRole("button", { name: "기호 목록" }));
+    expect(
+      await screen.findByText("이 언어 서버는 기호 목록을 지원하지 않아 결과가 불완전합니다."),
+    ).toBeTruthy();
+    expect(screen.queryByText("결과 없음")).toBeNull();
+    expect(screen.queryByRole("list", { name: "기호 목록" })).toBeNull();
+
+    reply = readReply({
+      operation: "document_symbols",
+      supported: true,
+      symbols: [],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "기호 목록" }));
+    const emptyList = await screen.findByRole("list", { name: "기호 목록" });
+    expect(within(emptyList).getByText("결과 없음")).toBeTruthy();
+    expect(screen.queryByText(/기호 목록을 지원하지 않아/)).toBeNull();
+
+    reply = readReply({
+      operation: "document_symbols",
+      supported: true,
+      symbols: [
+        {
+          name: "helper",
+          kind: 12,
+          path: "src/main.rs",
+          range: RANGE(0, 3, 9),
+          selectionRange: RANGE(0, 3, 9),
+        },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "기호 목록" }));
+    const list = await screen.findByRole("list", { name: "기호 목록" });
+    const item = await within(list).findByRole("button", { name: /helper.*1행 4열/ });
+    fireEvent.click(item);
+    expect(onNavigate).toHaveBeenCalledWith("src/main.rs", 1);
+  });
 });
