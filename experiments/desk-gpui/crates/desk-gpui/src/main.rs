@@ -3525,6 +3525,7 @@ impl DeskApp {
         let backend_for_compact = backend.clone();
         let backend_for_export = backend.clone();
         let backend_for_subagent_stop = backend.clone();
+        let dictation_owner = cx.weak_entity();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -3867,6 +3868,7 @@ impl DeskApp {
                     let _ = thread_diff_tx.try_send(BackendMsg::ToggleDiffPane);
                 }),
             );
+            pane.dictation_owner = Some(dictation_owner);
             pane
         });
         cx.subscribe(
@@ -5396,7 +5398,11 @@ impl DeskApp {
             cx.observe(&app.thread_pane, |app, _, cx| {
                 app.settle_thread_draft_owner(None, cx);
             }),
-            cx.observe_self(|app, cx| app.settle_thread_draft_owner(None, cx)),
+            cx.observe_self(|app, cx| {
+                app.thread_pane
+                    .update(cx, |pane, _| pane.sync_dictation_scope(app));
+                app.settle_thread_draft_owner(None, cx);
+            }),
         ];
 
         cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
