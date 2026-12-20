@@ -68,8 +68,23 @@ test("custom range, subscription badge and provider actions fit their cards on n
     await expect(row.getByRole("switch")).toBeVisible();
     for (const width of [320, 360]) {
       await page.setViewportSize({ width, height: 740 });
+      await row.evaluate((el) => el.scrollIntoView({ block: "center", behavior: "instant" }));
+      await expect(row).toBeInViewport({ ratio: 1 });
       await inside(row.getByRole("switch"), row);
-      await inside(row.getByRole("button", { name: /계정 삭제/ }), row);
+      const details = row.getByTestId("provider-account-detail-btn-narrow-account");
+      await inside(details, row);
+      await inside(row.getByRole("button", { name: "상태 확인: 검토팀" }), row);
+      await page.screenshot({ path: test.info().outputPath(`actions-${width}.png`) });
+      await details.tap();
+      const dialog = page.getByTestId("account-detail-dialog");
+      const disconnect = dialog.getByRole("button", { name: "이 앱에서 연결 해제" });
+      await expect(disconnect).toBeEnabled();
+      await disconnect.scrollIntoViewIfNeeded();
+      await expect(disconnect).toBeInViewport({ ratio: 1 });
+      await inside(disconnect, dialog);
+      await page.screenshot({ path: test.info().outputPath(`detail-${width}.png`) });
+      await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
     }
   } finally {
     await server.stop();
