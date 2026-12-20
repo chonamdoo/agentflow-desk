@@ -59,6 +59,23 @@ test('a small document change starts no probe and still binds the checkout',t=>{
   assert.deepEqual(probeFolders(evidence),[])
 })
 
+test('selection and coverage share their reads but replay checks the range independently',t=>{
+  const {home,commit,run}=setup(t)
+  const trace=join(home,'calls')
+  const real=execFileSync('/usr/bin/which',['git'],{encoding:'utf8'}).trim()
+  writeFileSync(join(home,'git'),'#!/bin/sh\nprintf "%s\\n" "$*" >> "$QA_TRACE"\nexec "$QA_GIT" "$@"\n',{mode:0o755})
+  for (const [path,expected,lists] of [['README.md','not_needed',0],['app/src/lease-store.mjs','held',2]]) {
+    writeFileSync(trace,'')
+    const {result}=run(commit(path,'changed\n'),{},{PATH:home+':'+process.env.PATH,QA_GIT:real,QA_TRACE:trace})
+    assert.equal(result.state,expected)
+    const calls=readFileSync(trace,'utf8').trim().split('\n')
+    assert.equal(calls.filter(line=>line.includes(' --find-renames=')).length,2)
+    assert.equal(calls.filter(line=>line.includes(' --no-renames ')).length,1)
+    assert.equal(calls.filter(line=>line.includes(' cat-file blob ') && line.endsWith(':tools/local-verification/fixture-sensitive-paths.txt')).length,lists)
+    assert.deepEqual([result.metrics.modelCalls,result.metrics.tokens],[0,null])
+  }
+})
+
 test('a covered risky change runs each selected check once and stores bound evidence',t=>{
   const {cwd,evidence,commit,run,base}=setup(t)
   commit(scope,readFileSync(join(cwd,scope),'utf8')+'\n')

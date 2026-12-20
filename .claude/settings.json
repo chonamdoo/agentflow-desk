@@ -22,7 +22,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh -c 'root=${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}; exec sh \"$root/tools/claude-dev-hook.sh\"'"
+            "command": "sh -c '\nroot=${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}\nhook=\"$root/tools/claude-dev-hook.sh\"\nif [ -f \"$hook\" ] && [ -s \"$hook\" ] && [ -r \"$hook\" ]; then exec sh \"$hook\"; fi\nif [ \"${AF_DESK_DEV_HOOKS:-0}\" != 1 ] && [ \"${AF_VERIFY_REQUIRED-0}\" = 0 ] && [ -z \"${AF_VERIFY_PROJECT+x}${AF_VERIFY_PR+x}${AF_VERIFY_TASK+x}\" ]; then exit 0; fi\necho \"Stop hook unavailable. Check the project path.\" >&2\nif [ -t 0 ]; then echo \"Verification blocked. See diagnostics.\"; exit 2; fi\nif command -v node >/dev/null 2>&1; then\n  node -e \"process.exit(JSON.parse(require(\\\"fs\\\").readFileSync(0,\\\"utf8\\\"))?.stop_hook_active === true ? 10 : 11)\" 2>/dev/null\nelse\n  PATH=\"$PATH:/usr/bin:/bin\" python3 -I -S -c \"import json,sys; sys.exit(10 if json.load(sys.stdin).get(\\\"stop_hook_active\\\") is True else 11)\" 2>/dev/null\nfi\nif [ \"$?\" = 10 ]; then echo \"Release without completion. Report to the supervisor.\" >&2; exit 1; fi\necho \"Verification blocked. See diagnostics.\"\nexit 2\n'"
           }
         ]
       }

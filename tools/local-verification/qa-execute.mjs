@@ -5,8 +5,8 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { runQa } from './qa-run.mjs'
-import { fixtureList, gitChanges, planQa } from './qa-scope.mjs'
-import { existingChecks, select } from './qa-shadow.mjs'
+import { fixtureList, gitChanges, needsList, planQa } from './qa-scope.mjs'
+import { buildRecord, existingChecks } from './qa-shadow.mjs'
 
 const here = realpathSync(fileURLToPath(import.meta.url))
 const digest = value => createHash('sha256').update(value).digest('hex')
@@ -89,6 +89,9 @@ const sidebarTest = 'app/apps/web/test/sidebar-project-group-layout.test.tsx'
 const executionTest = 'tools/local-verification/qa-execute.test.mjs'
 const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md']
 
+const managedFiles = ['managed-task','managed-qa','managed-run'].flatMap(name =>
+  ['.mjs','.test.mjs'].map(suffix => 'tools/local-verification/'+name+suffix))
+
 function completionProbes({root,scratch,changes}) {
   const source = join(root,hook)
   const env = {PATH:process.env.PATH,HOME:scratch,TMPDIR:scratch,LC_ALL:'C'}
@@ -152,7 +155,7 @@ function contractProbes({root,scratch}, {file,test,observe,valid,invalid,corrupt
   }
   let folder
   return {
-    focused:{rules:['tests'],timeoutMs:120000,run:signal => runTests(root,scratch,[test],signal)},
+    focused:{rules:['tests'],timeoutMs:120000,run:signal => runTests(root,scratch,[test].flat(),signal)},
     pair:{rule:kind,subjects:{[kind]:async value => ({accepted:await observe(source,value)})},
       positive:{input:valid,expected:{accepted:true}},negative:{input:invalid[0],expected:{accepted:false}}},
     property:{rules:[kind],run:()=>audit(source)},
@@ -161,7 +164,7 @@ function contractProbes({root,scratch}, {file,test,observe,valid,invalid,corrupt
         folder=mkdtempSync(join(scratch,'contract-'))
         const copy=join(folder,file)
         mkdirSync(dirname(copy),{recursive:true})
-        if (file===commandFiles[0]) {
+        if (file===commandFiles[0] || file===managedFiles[0]) {
           for (const name of ['tools/local-verification','tools/skill-eval-loop/qa-behavior.mjs',
             'tools/skill-eval-loop/qa-behavior-replay.mjs','skills/skills.lock.json'])
             cpSync(join(root,name),join(folder,name),{recursive:true})
@@ -220,6 +223,19 @@ function commandProbes(context) {
       const parse=path===here ? parseRequest : (await load(path)).parseRequest
       try { return parse(args.with(slot,value)).provider===value }
       catch (error) { if (error.message==='invalid_provider') return false; throw error }
+    }})
+}
+
+function managedProbes(context) {
+  return contractProbes(context,{file:managedFiles[0],test:managedFiles.filter(file=>file.endsWith('.test.mjs')),
+    kind:'managed_provider',valid:'codex',invalid:['invalid','','Claude','--provider'],
+    corrupt:text=>text.replace('(claude|codex|agy):','(claude|codex|agy|invalid):'),
+    observe:async (path,value)=>{
+      const {parseRequest:parse}=await load(path)
+      try {
+        const {tasks}=parse(['evidence','--project','desk',value+':1:probe'],{},context.root)
+        return tasks.length===1 && tasks[0].provider===value
+      } catch (error) { if (error.message==='invalid_task') return false; throw error }
     }})
 }
 
@@ -286,7 +302,9 @@ function sidebarProbes({root,scratch}) {
 }
 
 const catalog = [{
-  id:'stop',files:[hook,smoke],checks:every,probes:completionProbes
+  id:'stop',files:[hook,smoke,'.claude/settings.json'],checks:every,probes:completionProbes
+},{
+  id:'managed',files:managedFiles,checks:every,probes:managedProbes
 },{
   id:'adapter',files:[completion,adapterTest],checks:every,probes:adapterProbes
 },{
@@ -383,10 +401,14 @@ function bind({base,head,evidence}, cwd) {
 export async function executeQa(request, cwd) {
   const started = performance.now(), {base,head,provider,task} = request
   const {root,folder} = bind(request,cwd)
-  const changes = gitChanges(base,head,root), record = select({base,head},root), {extra,blocked} = record.selection
+  check(commit.test(base) && commit.test(head),'invalid_shadow_request')
+  const changes = gitChanges(base,head,root)
+  const fixtures = changes.some(needsList) ? fixtureList(base,root) : null
+  const record = buildRecord({base,head,required:[],explicitQa:false,phase:'final'},changes,fixtures,root)
+  const {extra,blocked} = record.selection
   const touched = git(root,'diff-tree','-r','--name-only','--no-renames','--ignore-submodules=none','-z',base,head,'--').split('\0').filter(Boolean)
   const known = new Set(changes.flatMap(({path,oldPath}) => [path,oldPath]))
-  const {targets,uncovered} = coverage(changes,fixtureList(base,root))
+  const {targets,uncovered} = coverage(changes,fixtures)
   const holds = [...uncovered,touched.every(path => known.has(path)) ? null : 'changes_mismatch',
     touched.some(executor) && extra.length!==every.length ? 'selector_weakened' : null].filter(Boolean)
   if (targets.some(target=>target.ids.some(id=>!extra.includes(id)))) holds.push('selection_mismatch')

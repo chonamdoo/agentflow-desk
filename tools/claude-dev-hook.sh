@@ -107,13 +107,20 @@ if [ "$STRICT_MODE" -eq 1 ] || [ -t 0 ]; then
   deny_stop
 fi
 REPEATED=0
-node -e '
+if command -v node >/dev/null 2>&1; then
+  node -e '
 let input;
 try { input = JSON.parse(require("node:fs").readFileSync(0, "utf8")); } catch {}
 process.exitCode = input?.stop_hook_active === true ? 10 : 11;
 ' || REPEATED=$?
+else
+  PATH="$PATH:/usr/bin:/bin" python3 -I -S -c '
+import json, sys
+event = json.load(sys.stdin)
+sys.exit(10 if isinstance(event, dict) and event.get("stop_hook_active") is True else 11)
+' 2>/dev/null || REPEATED=$?
+fi
 case "$REPEATED" in
   10) release_without_completion "still failing after one blocked stop" ;;
-  11) deny_stop ;;
-  *) release_without_completion "cannot tell whether this stop was already blocked" ;;
+  *) deny_stop ;;
 esac

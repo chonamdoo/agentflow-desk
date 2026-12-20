@@ -277,6 +277,32 @@ esac
 expect_hook "strict lint failure after a blocked stop" 2 "$NEXT_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" --strict
 expect_hook "string stop_hook_active" 2 '{"stop_hook_active":"true"}' AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
 expect_hook "malformed stop input" 2 '"stop_hook_active": true' AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+
+NO_NODE="$TMP_DIR/no-node"
+mkdir "$NO_NODE"
+for tool in git sh dirname grep; do
+  ln -s "$(command -v "$tool")" "$NO_NODE/$tool"
+done
+ln -s "$(command -v python3)" "$NO_NODE/python3"
+expect_hook "missing Node first stop" 2 "$FIRST_STOP" PATH="$NO_NODE" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+expect_hook "missing Node repeated stop" 1 "$NEXT_STOP" PATH="$NO_NODE" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+expect_hook "missing Node strict" 2 "$NEXT_STOP" PATH="$NO_NODE" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" --strict
+expect_hook "missing Node non-boolean" 2 '{"stop_hook_active":1}' PATH="$NO_NODE" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+expect_hook "missing Node invalid JSON" 2 '{"stop_hook_active":true' PATH="$NO_NODE" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+
+mv "$HOOK_FILE" "$TMP_DIR/stop-hook"
+for search in "$PATH" "$NO_NODE"; do
+  expect_hook "missing hook initial" 2 "$FIRST_STOP" PATH="$search" AF_DESK_DEV_HOOKS=1 CLAUDE_PROJECT_DIR="$REPO_TMP" sh -c "$HOOK_CMD"
+  expect_hook "missing hook repeated" 1 "$NEXT_STOP" PATH="$search" AF_DESK_DEV_HOOKS=1 CLAUDE_PROJECT_DIR="$REPO_TMP" sh -c "$HOOK_CMD"
+  case "$HOOK_OUT" in
+    *"without completion"*"supervisor"*) ;;
+    *) echo "FAIL: no handoff when Stop script is absent" >&2; exit 1 ;;
+  esac
+  expect_hook "missing hook malformed event" 2 '{"stop_hook_active":"true"}' PATH="$search" AF_VERIFY_PROJECT=desk CLAUDE_PROJECT_DIR="$REPO_TMP" sh -c "$HOOK_CMD"
+  expect_hook "missing root managed" 2 "$FIRST_STOP" PATH="$search" AF_VERIFY_REQUIRED=1 CLAUDE_PROJECT_DIR="$TMP_DIR/missing" sh -c "$HOOK_CMD"
+  expect_hook "missing root inactive" 0 "$FIRST_STOP" PATH="$search" CLAUDE_PROJECT_DIR="$TMP_DIR/missing" sh -c "$HOOK_CMD"
+done
+mv "$TMP_DIR/stop-hook" "$HOOK_FILE"
 mv "$REPO_TMP/tools/lint-diff.sh" "$TMP_DIR/lint-diff.sh"
 expect_hook "missing staged linter" 2 "$FIRST_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
 mv "$TMP_DIR/lint-diff.sh" "$REPO_TMP/tools/lint-diff.sh"
@@ -324,6 +350,9 @@ expect_hook "managed task without the adapter" 2 "$FIRST_STOP" AF_VERIFY_PROJECT
 mkdir -p "$REPO_TMP/tools/local-verification"
 cp "$REPO_ROOT/tools/local-verification/complete.sh" "$REPO_TMP/tools/local-verification/complete.sh"
 
+expect_hook "missing Node managed" 2 "$FIRST_STOP" PATH="$NO_NODE" AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1980 CLAUDE_PROJECT_DIR="$REPO_TMP" sh -c "$HOOK_CMD"
+grep -q 'node is required' "$TMP_DIR/stderr"
+expect_hook "missing Node managed repeated" 1 "$NEXT_STOP" PATH="$NO_NODE" AF_VERIFY_PROJECT=desk AF_VERIFY_PR=7 AF_VERIFY_TASK=issue-1980 CLAUDE_PROJECT_DIR="$REPO_TMP" sh -c "$HOOK_CMD"
 expect_hook "unmanaged session" 0 "$FIRST_STOP" sh "$HOOK_FILE"
 expect_hook "explicitly optional session" 0 "$FIRST_STOP" AF_VERIFY_REQUIRED=0 sh "$HOOK_FILE"
 expect_hook "required session without context" 2 "$FIRST_STOP" AF_VERIFY_REQUIRED=1 sh "$HOOK_FILE"
