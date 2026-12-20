@@ -98,6 +98,7 @@ define_capability_ids!(
     ProvidersGoogleGenerateContent => "providers.google_generate_content",
     BotsMemoryRestoreReview => "bots.memory_restore_review",
     PersonalConnectorRead => "personal_assist.connector_read",
+    PersonalWebRead => "personal_assist.web_read",
     PersonalAssistReplyStyle => "personal_assist.reply_style",
     ProvidersMultiAccountLogin => "providers.multi_account_login",
 );

@@ -3859,6 +3859,7 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_lsp_runtime_disabled(
             state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
         )
+        .with_db(state.db.as_deref())
         .with_personal_connector_read(
             state
                 .db

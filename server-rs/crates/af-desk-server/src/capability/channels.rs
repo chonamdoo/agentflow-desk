@@ -1,4 +1,4 @@
-use super::{Capability, Row, Verb, available, disabled, route};
+use super::{Capability, Row, Verb, available, disabled, live_browser_available, route};
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -26,6 +26,20 @@ pub(super) const ROWS: &[Row] = &[
             } else {
                 disabled(ctx)
             }
+        },
+    },
+    Row {
+        capability: Capability::PersonalWebRead,
+        routes: &[route(Verb::Post, "/api/personal-connections/web")],
+        state: |ctx| {
+            let has_site = ctx
+                .db()
+                .and_then(|db| db.has_verified_public_web_read_site().ok())
+                .unwrap_or(false);
+            if !has_site {
+                return disabled(ctx);
+            }
+            live_browser_available(ctx)
         },
     },
     Row {

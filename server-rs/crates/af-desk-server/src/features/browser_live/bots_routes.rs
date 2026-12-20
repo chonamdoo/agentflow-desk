@@ -798,7 +798,7 @@ async fn handle_detected_wall(
     }))
 }
 
-fn detect_wall_from_inspection(inspection: &PageInspection) -> Option<WallDetection> {
+pub(super) fn detect_wall_from_inspection(inspection: &PageInspection) -> Option<WallDetection> {
     let has_password_field = inspection
         .sensitive_fields
         .iter()
@@ -820,7 +820,7 @@ fn detect_wall_from_inspection(inspection: &PageInspection) -> Option<WallDetect
     })
 }
 
-async fn capture_and_save_redacted_screenshot(
+pub(super) async fn capture_and_save_redacted_screenshot(
     manager: &LiveBrowserManager,
     bot_id: &str,
     sess: &super::BotBrowserSession,

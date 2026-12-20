@@ -24,6 +24,36 @@ pub struct BotRunWallState {
 }
 
 impl DeskDb {
+    pub fn has_verified_public_web_read_site(&self) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT scope_json FROM bot_capabilities WHERE capability = 'browser.read'",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if val.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let has_verified = val
+                    .get("publicSites")
+                    .and_then(Value::as_array)
+                    .is_some_and(|sites| {
+                        sites.iter().any(|site| {
+                            site.get("automationAllowed").and_then(Value::as_bool) == Some(true)
+                        })
+                    });
+                if has_verified {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     pub fn bot_browser_policy(&self, bot_id: &str) -> Result<BotBrowserDbPolicy, DbError> {
         let (estop, _, _) = self.get_estop_state()?;
         self.with_conn(|conn| {

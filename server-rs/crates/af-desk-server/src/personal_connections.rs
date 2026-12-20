@@ -28,6 +28,7 @@ pub(crate) mod slack;
 const ROOT: &str = "/api/personal-connections/";
 pub(crate) const WORKFLOW_PERMISSION: &str = "/api/personal-connections/workflow-permission";
 pub(crate) const READ: &str = "/api/personal-connections/read";
+pub(crate) const WEB_READ: &str = "/api/personal-connections/web";
 const MAX_BODY: usize = 64 * 1024;
 
 pub(crate) const MANAGEMENT: &str = "/api/personal-connections/management";
@@ -51,7 +52,7 @@ pub(crate) fn revoke_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
 pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
     (raw.starts_with(ROOT) || path.starts_with(ROOT))
         && (raw != path
-            || !((*method == Method::POST && matches!(path, READ | slack::LINK))
+            || !((*method == Method::POST && matches!(path, READ | slack::LINK | WEB_READ))
                 || (*method == Method::PUT && matches!(path, WORKFLOW_PERMISSION | chat::GRANT))
                 || crate::routes_batch3::personal_management::matches(method, path)
                 || revoke_id(method, path).is_some()))

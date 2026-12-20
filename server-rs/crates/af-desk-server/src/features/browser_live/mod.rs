@@ -1,6 +1,7 @@
 pub mod bots_routes;
 mod cdp;
 mod egress;
+pub mod public_read;
 pub mod workbench_routes;
 pub mod workbench_ws;
 
@@ -8,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock as StdRwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
 
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use uuid::Uuid;
 
 use crate::capability::{CAPABILITY_UNAVAILABLE_CODE, Capability, Reason, reason_status};
 use crate::features::browser_core::policy::{PolicyError, validate_bot_navigation_url};
+use crate::features::browser_core::public_read::SiteRateLimit;
 use crate::features::browser_core::wall::WallDetection;
 use crate::qa_browser::policy::PNG_MAGIC;
 
@@ -75,6 +77,24 @@ impl LiveBrowserError {
     pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
+            code,
+            message: message.into(),
+            capability: None,
+        }
+    }
+
+    pub fn unprocessable(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            message: message.into(),
+            capability: None,
+        }
+    }
+
+    pub fn too_many_requests(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
             code,
             message: message.into(),
             capability: None,
@@ -338,6 +358,7 @@ pub struct LiveBrowserManager {
     allowed_test_bot_ports: Arc<StdRwLock<BTreeSet<u16>>>,
     workbench_sessions: Mutex<BTreeMap<String, Arc<WorkbenchSessionSlot>>>,
     bot_sessions: Mutex<BTreeMap<String, Arc<Mutex<Option<BotBrowserSession>>>>>,
+    public_read_calls: StdMutex<BTreeMap<(String, String), Vec<Instant>>>,
     lifecycle: RwLock<()>,
     shutdown: watch::Receiver<bool>,
 }
@@ -356,6 +377,7 @@ impl LiveBrowserManager {
             allowed_test_bot_ports: Arc::new(StdRwLock::new(BTreeSet::new())),
             workbench_sessions: Mutex::new(BTreeMap::new()),
             bot_sessions: Mutex::new(BTreeMap::new()),
+            public_read_calls: StdMutex::new(BTreeMap::new()),
             lifecycle: RwLock::new(()),
             shutdown,
         }))
@@ -397,6 +419,57 @@ impl LiveBrowserManager {
         {
             guard.insert(port);
         }
+    }
+
+    pub(crate) fn is_synthetic_test_origin(&self, origin: &str) -> bool {
+        #[cfg(feature = "test-support")]
+        {
+            let Ok(parsed) = Url::parse(origin) else {
+                return false;
+            };
+            let Some(port) = parsed.port() else {
+                return false;
+            };
+            let is_local = matches!(parsed.host(), Some(Host::Ipv4(ip)) if ip == Ipv4Addr::LOCALHOST)
+                || matches!(parsed.host(), Some(Host::Domain(d)) if d.eq_ignore_ascii_case("localhost"));
+            is_local
+                && self
+                    .allowed_test_bot_ports
+                    .read()
+                    .map(|g| g.contains(&port))
+                    .unwrap_or(false)
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            let _ = origin;
+            false
+        }
+    }
+
+    pub(crate) fn check_and_record_public_read_call(
+        &self,
+        bot_id: &str,
+        site_id: &str,
+        limit: &SiteRateLimit,
+    ) -> LiveBrowserResult<()> {
+        let now = Instant::now();
+        let window = Duration::from_secs(limit.window_secs);
+        let mut map = self
+            .public_read_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map
+            .entry((bot_id.to_string(), site_id.to_string()))
+            .or_default();
+        entry.retain(|ts| now.duration_since(*ts) < window);
+        if entry.len() >= usize::try_from(limit.max_calls).unwrap_or(usize::MAX) {
+            return Err(LiveBrowserError::too_many_requests(
+                "rate_limit_exceeded",
+                "Site public read rate limit exceeded",
+            ));
+        }
+        entry.push(now);
+        Ok(())
     }
 
     async fn resolve_binary(&self, cap: Capability) -> LiveBrowserResult<PathBuf> {

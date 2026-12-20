@@ -15,7 +15,12 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use uuid::Uuid;
 
+use crate::features::browser_core::public_read::{
+    ExtractedFieldSchema, ExtractedFieldSpec, PublicReadAction, RawDomExtraction,
+    matches_allowed_path,
+};
 use crate::features::browser_core::redaction::{RedactionBox, SensitiveInputField};
+use crate::features::browser_core::sanitizer::canonicalize_http_origin;
 use crate::qa_browser::policy::{PNG_MAGIC, decode_base64};
 
 use super::{LiveBrowserError, LiveBrowserResult};
@@ -131,6 +136,22 @@ struct TabInternal {
     active: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct ReadOnlyGuardStats {
+    pub blocked_mutating_count: u64,
+    pub blocked_cross_origin_count: u64,
+    pub blocked_path_count: u64,
+    pub blocked_document_cross_origin: Option<String>,
+    pub blocked_document_path: Option<String>,
+    pub last_document_status: Option<u16>,
+}
+
+struct ReadOnlyNetworkGuard {
+    allowed_origin: String,
+    allowed_path_patterns: Vec<String>,
+    stats: ReadOnlyGuardStats,
+}
+
 struct SharedCdpState {
     decision_epoch: u64,
     tabs: Vec<TabInternal>,
@@ -139,6 +160,7 @@ struct SharedCdpState {
     viewport: AppliedViewport,
     screencast: Option<ActiveScreencast>,
     screencast_session: Option<String>,
+    read_only_guard: Option<ReadOnlyNetworkGuard>,
 }
 
 #[derive(Clone, Copy)]
@@ -195,6 +217,7 @@ impl LiveCdpClient {
             viewport: AppliedViewport::default(),
             screencast: None,
             screencast_session: None,
+            read_only_guard: None,
         }));
         let task = tokio::spawn(
             CdpConnection {
@@ -1014,6 +1037,165 @@ impl LiveCdpClient {
         Ok(value.as_str().unwrap_or_default().to_string())
     }
 
+    pub(super) async fn enable_read_only_guard(
+        &self,
+        allowed_origin: String,
+        allowed_path_patterns: Vec<String>,
+    ) -> LiveBrowserResult<()> {
+        let (_, session_id) = self.resolve_tab_session(None).await?;
+        {
+            let mut state = self.shared.lock().await;
+            state.read_only_guard = Some(ReadOnlyNetworkGuard {
+                allowed_origin,
+                allowed_path_patterns,
+                stats: ReadOnlyGuardStats::default(),
+            });
+        }
+        let _ = self
+            .send(
+                "Browser.setDownloadBehavior",
+                json!({ "behavior": "deny" }),
+                None,
+            )
+            .await;
+        self.send("Network.enable", json!({}), Some(session_id.clone()))
+            .await?;
+        self.send(
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*" }] }),
+            Some(session_id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn read_only_guard_stats(&self) -> ReadOnlyGuardStats {
+        self.shared
+            .lock()
+            .await
+            .read_only_guard
+            .as_ref()
+            .map(|g| g.stats.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn disable_read_only_guard(&self) {
+        self.shared.lock().await.read_only_guard = None;
+        if let Ok((_, session_id)) = self.resolve_tab_session(None).await {
+            let _ = self
+                .send("Fetch.disable", json!({}), Some(session_id.clone()))
+                .await;
+            let _ = self
+                .send("Network.disable", json!({}), Some(session_id))
+                .await;
+        }
+    }
+
+    pub(super) async fn enforce_only_allowed_tabs(
+        &self,
+        allowed_origin: &str,
+        allowed_path_patterns: &[String],
+    ) -> LiveBrowserResult<Option<String>> {
+        let primary_target_id = {
+            let state = self.shared.lock().await;
+            state
+                .tabs
+                .iter()
+                .find(|t| t.active)
+                .or_else(|| state.tabs.first())
+                .map(|t| t.target_id.clone())
+        };
+        let targets = self.send("Target.getTargets", json!({}), None).await?;
+        let mut disallowed_url = None;
+        if let Some(items) = targets["targetInfos"].as_array() {
+            for info in items {
+                if info["type"].as_str() != Some("page") {
+                    continue;
+                }
+                let Some(target_id) = info["targetId"].as_str() else {
+                    continue;
+                };
+                let url = info["url"].as_str().unwrap_or("about:blank");
+                if primary_target_id.as_deref() == Some(target_id) {
+                    continue;
+                }
+                let allowed = url == "about:blank"
+                    || (canonicalize_http_origin(url)
+                        .ok()
+                        .is_some_and(|o| o == allowed_origin)
+                        && url::Url::parse(url).ok().is_some_and(|u| {
+                            matches_allowed_path(u.path(), allowed_path_patterns)
+                        }));
+                if !allowed && disallowed_url.is_none() {
+                    disallowed_url = Some(url.to_string());
+                }
+                let _ = self
+                    .send("Target.closeTarget", json!({ "targetId": target_id }), None)
+                    .await;
+            }
+        }
+        Ok(disallowed_url)
+    }
+
+    pub(super) async fn extract_public_fields(
+        &self,
+        action: PublicReadAction,
+        schema: &ExtractedFieldSchema,
+        selected_fields: &[&ExtractedFieldSpec],
+    ) -> LiveBrowserResult<RawDomExtraction> {
+        let (_, session_id) = self.resolve_tab_session(None).await?;
+        let spec = json!({
+            "action": action.as_str(),
+            "containerSelector": schema.container_selector,
+            "itemSelector": schema.item_selector,
+            "emptyStateSelector": schema.empty_state_selector,
+            "maxItems": schema.max_items,
+            "fields": selected_fields.iter().map(|f| json!({
+                "name": f.name,
+                "selector": f.selector,
+                "maxLen": f.max_len,
+            })).collect::<Vec<_>>(),
+        });
+        let spec_json = serde_json::to_string(&spec)
+            .map_err(|_| LiveBrowserError::gateway("Could not serialize extraction schema"))?;
+        let script = format!(
+            r#"(() => {{
+                const cfg = {spec_json};
+                const container = document.querySelector(cfg.containerSelector);
+                const emptyEl = cfg.emptyStateSelector ? document.querySelector(cfg.emptyStateSelector) : null;
+                if (!container) {{
+                    return {{ containerFound: false, emptyStateFound: Boolean(emptyEl), items: [] }};
+                }}
+                const readFields = (root) => {{
+                    const out = {{}};
+                    for (const f of cfg.fields) {{
+                        const el = root.querySelector(f.selector);
+                        if (!el) {{
+                            out[f.name] = null;
+                        }} else {{
+                            const txt = (el.textContent || "").trim();
+                            out[f.name] = txt.slice(0, f.maxLen * 4);
+                        }}
+                    }}
+                    return out;
+                }};
+                const items = [];
+                if (cfg.action === "list") {{
+                    const nodes = Array.from(container.querySelectorAll(cfg.itemSelector)).slice(0, cfg.maxItems);
+                    for (const node of nodes) {{
+                        items.push(readFields(node));
+                    }}
+                }} else {{
+                    items.push(readFields(container));
+                }}
+                return {{ containerFound: true, emptyStateFound: Boolean(emptyEl), items }};
+            }})()"#
+        );
+        let value = self.evaluate_in_session(&session_id, &script).await?;
+        serde_json::from_value::<RawDomExtraction>(value)
+            .map_err(|_| LiveBrowserError::gateway("Invalid public field extraction payload"))
+    }
+
     pub(super) async fn click_selector(&self, selector: &str) -> LiveBrowserResult<bool> {
         let (resolved_tab_id, session_id) = self.resolve_tab_session(None).await?;
         let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".to_string());
@@ -1262,7 +1444,7 @@ impl CdpConnection {
         }
     }
 
-    async fn handle_event(&self, value: &Value) {
+    async fn handle_event(&mut self, value: &Value) {
         let Some(method) = value.get("method").and_then(Value::as_str) else {
             return;
         };
@@ -1278,6 +1460,98 @@ impl CdpConnection {
             self.shared.lock().await.decision_epoch += 1;
         }
         match method {
+            "Fetch.requestPaused" => {
+                let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(sess) = event_session else {
+                    return;
+                };
+                let req_method = params["request"]["method"]
+                    .as_str()
+                    .unwrap_or("GET")
+                    .to_ascii_uppercase();
+                let req_url = params["request"]["url"].as_str().unwrap_or("");
+                let resource_type = params["resourceType"].as_str().unwrap_or("");
+                let allow = {
+                    let mut state = self.shared.lock().await;
+                    if let Some(guard) = state.read_only_guard.as_mut() {
+                        if req_method != "GET" && req_method != "HEAD" {
+                            guard.stats.blocked_mutating_count += 1;
+                            false
+                        } else if req_url == "about:blank" {
+                            true
+                        } else {
+                            let origin_ok = canonicalize_http_origin(req_url)
+                                .ok()
+                                .is_some_and(|o| o == guard.allowed_origin);
+                            if !origin_ok {
+                                guard.stats.blocked_cross_origin_count += 1;
+                                if resource_type == "Document"
+                                    && guard.stats.blocked_document_cross_origin.is_none()
+                                {
+                                    guard.stats.blocked_document_cross_origin =
+                                        Some(req_url.to_string());
+                                }
+                                false
+                            } else if resource_type == "Document" {
+                                let path_ok = url::Url::parse(req_url).ok().is_some_and(|u| {
+                                    matches_allowed_path(u.path(), &guard.allowed_path_patterns)
+                                });
+                                if !path_ok {
+                                    guard.stats.blocked_path_count += 1;
+                                    if guard.stats.blocked_document_path.is_none() {
+                                        guard.stats.blocked_document_path =
+                                            Some(req_url.to_string());
+                                    }
+                                    false
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            }
+                        }
+                    } else {
+                        true
+                    }
+                };
+                self.sequence += 1;
+                let reply = if allow {
+                    json!({
+                        "id": self.sequence,
+                        "method": "Fetch.continueRequest",
+                        "params": { "requestId": request_id },
+                        "sessionId": sess,
+                    })
+                } else {
+                    json!({
+                        "id": self.sequence,
+                        "method": "Fetch.failRequest",
+                        "params": {
+                            "requestId": request_id,
+                            "errorReason": "BlockedByClient",
+                        },
+                        "sessionId": sess,
+                    })
+                };
+                let _ = self
+                    .socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await;
+            }
+            "Network.responseReceived" => {
+                if params.get("type").and_then(Value::as_str) == Some("Document")
+                    && let Some(status) = params["response"]["status"]
+                        .as_u64()
+                        .and_then(|s| u16::try_from(s).ok())
+                {
+                    let mut state = self.shared.lock().await;
+                    if let Some(guard) = state.read_only_guard.as_mut() {
+                        guard.stats.last_document_status = Some(status);
+                    }
+                }
+            }
             "Page.screencastFrame" => {
                 let Some(data) = params.get("data").and_then(Value::as_str) else {
                     return;
