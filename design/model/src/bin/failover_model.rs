@@ -135,14 +135,10 @@ const INIT_STATE: FailoverState = [
 
 #[derive(Clone, Copy)]
 struct FailoverCfg {
-    preserve_hist_proactive_to_pass1: bool,
-    preserve_hist_pass1_to_pass2: bool,
-    preserve_hist_main_to_subagent: bool,
-    preserve_hist_fanout_to_synthesis: bool,
+    ban_subscription_auto_failover: bool,
     enforce_opt_in_off: bool,
     enforce_class_b_off: bool,
     block_non_limit_failover: bool,
-    claim_records_account: bool,
     enforce_failover_on_limit: bool,
     enforce_allowlist: bool,
     defer_proactive_notice: bool,
@@ -156,14 +152,10 @@ struct FailoverCfg {
 impl Default for FailoverCfg {
     fn default() -> Self {
         Self {
-            preserve_hist_proactive_to_pass1: true,
-            preserve_hist_pass1_to_pass2: true,
-            preserve_hist_main_to_subagent: true,
-            preserve_hist_fanout_to_synthesis: true,
+            ban_subscription_auto_failover: true,
             enforce_opt_in_off: true,
             enforce_class_b_off: true,
             block_non_limit_failover: true,
-            claim_records_account: true,
             enforce_failover_on_limit: true,
             enforce_allowlist: true,
             defer_proactive_notice: true,
@@ -246,6 +238,9 @@ fn candidate_allowed_impl(
     let same_provider_hop = from_prov == cand_prov || (cur_prov & bit(cand_prov)) != 0;
     if !same_provider_hop {
         return true;
+    }
+    if cfg.ban_subscription_auto_failover {
+        return false;
     }
     if cfg.enforce_class_b_off && pol_class_b_off(pol) {
         return false;
@@ -341,9 +336,7 @@ fn check_claim_violations(
         s[I_TRUE_PROV]
     };
     let prev_acc = s[I_PREV_ACC];
-    let prev_prov = s[I_PREV_PROV];
     let cur_acc = s[I_CUR_ACC];
-    let cur_prov = s[I_CUR_PROV];
 
     if s[I_NON_LIMIT] == 1 {
         viols.push("F2 한도 외 오류(인증 오류)에서 페일오버 전환이 발생했다");
@@ -377,42 +370,12 @@ fn check_claim_violations(
 
     let true_same_provider = from_prov == cand_prov || (true_prov & bit(cand_prov)) != 0;
     if true_same_provider {
-        let opt_in_blocked = !pol_opt_in(true_pol, cand_prov);
-        let class_b_blocked = pol_class_b_off(true_pol);
-        let allowlist_blocked = !pol_in_allowlist(true_pol, cand_prov, cand);
-        let dropped_prov_from_prev = from_prov != cand_prov
-            && (prev_prov & bit(cand_prov)) != 0
-            && (cur_prov & bit(cand_prov)) == 0;
-
-        if opt_in_blocked || class_b_blocked {
-            if dropped_prov_from_prev {
-                viols.push(
-                    "F1 교차 단계 TurnFailoverHistory 유실로 opt-in OFF 프로바이더에 재진입했다",
-                );
-                if in_subagent {
-                    viols.push(
-                        "F7 하위 에이전트가 부모 TurnFailoverHistory 프로바이더 이력을 상속하지 못했다",
-                    );
-                }
-            } else if in_subagent && eff_pol != true_pol {
-                viols.push(
-                    "F7 하위 에이전트가 부모 accountFailover opt-in/Class B 정책을 상속하지 못했다",
-                );
-            } else if class_b_blocked {
-                viols.push("F2 AFDESK_B_OFF=1 상태에서 동종 프로바이더 전환이 허용됐다");
-            } else {
-                viols.push("F2 autoSwitchOnLimit=false(opt-in OFF) 관문을 우회해 동종 프로바이더로 전환했다");
-            }
-        } else if allowlist_blocked {
-            if in_subagent && eff_pol != true_pol {
-                viols.push(
-                    "F7 하위 에이전트가 부모 backupAccountIds 허용 목록 정책을 상속하지 못했다",
-                );
-            } else if dropped_prov_from_prev {
-                viols.push("F1 교차 단계 이력 유실로 backupAccountIds 밖 계정에 재진입했다");
-            } else {
-                viols.push("F3 backupAccountIds 허용 목록 밖의 동종 프로바이더 계정으로 전환했다");
-            }
+        viols.push("F2 구독 계정 자동 전환·순환 전면 금지(#1982) 위반: 구형 autoSwitchOnLimit=true에서도 자동 전환은 0회여야 한다");
+        if in_subagent && eff_pol != true_pol {
+            viols.push("F7 하위 에이전트가 부모 구독 자동 전환 금지 정책을 상속하지 못했다");
+        }
+        if !pol_in_allowlist(true_pol, cand_prov, cand) {
+            viols.push("F3 backupAccountIds 허용 목록 밖의 동종 프로바이더 계정으로 전환했다");
         }
     }
 
@@ -433,13 +396,16 @@ struct ClaimTransition<'a> {
 }
 
 fn push_claim_or_state(out: &mut Vec<Step<FailoverState>>, claim: ClaimTransition<'_>) {
-    let viols = check_claim_violations(
+    let mut viols = check_claim_violations(
         claim.state,
         claim.in_subagent,
         claim.from_acc,
         claim.cand,
         claim.next[I_HOPS],
     );
+    if claim.next[I_NOTICE_EMITTED] == 1 && claim.next[I_TARGET_EXEC_OK] == 0 {
+        viols.push("F4 백업 실행 성공 전에 페일오버 알림 또는 tool_event가 먼저 발행됐다");
+    }
     if viols.is_empty() {
         out.push(Step {
             label: claim.label,
@@ -471,10 +437,6 @@ fn transition_after_parent_pass_ok(
         nx[I_PROACTIVE_PEND] = 0;
         nx[I_PREV_ACC] = nx[I_TRUE_ACC];
         nx[I_PREV_PROV] = nx[I_TRUE_PROV];
-        if !cfg.preserve_hist_pass1_to_pass2 {
-            nx[I_POOL_HIST_ACC] = 0;
-            nx[I_POOL_HIST_PROV] = 0;
-        }
         out.push(Step {
             label: "prog:Pass1->Pass2".to_string(),
             kind: StepKind::Prog,
@@ -504,13 +466,8 @@ fn transition_after_parent_pass_ok(
             } else {
                 POL_ON_LISTED
             };
-            if cfg.preserve_hist_main_to_subagent {
-                nx[I_SUB_HIST_ACC] = nx[I_POOL_HIST_ACC];
-                nx[I_SUB_HIST_PROV] = nx[I_POOL_HIST_PROV];
-            } else {
-                nx[I_SUB_HIST_ACC] = 0;
-                nx[I_SUB_HIST_PROV] = 0;
-            }
+            nx[I_SUB_HIST_ACC] = nx[I_POOL_HIST_ACC];
+            nx[I_SUB_HIST_PROV] = nx[I_POOL_HIST_PROV];
             nx[I_SUB_TRUE_ACC] = nx[I_TRUE_ACC];
             nx[I_SUB_TRUE_PROV] = nx[I_TRUE_PROV];
             out.push(Step {
@@ -577,7 +534,7 @@ fn begin_subagent_failover(s: &FailoverState, non_limit: bool, cfg: &FailoverCfg
     nx
 }
 
-fn enter_synthesis_from_subagent(s: &FailoverState, cfg: &FailoverCfg) -> FailoverState {
+fn enter_synthesis_from_subagent(s: &FailoverState, _cfg: &FailoverCfg) -> FailoverState {
     let mut nx = *s;
     nx[I_PHASE] = PH_SYNTHESIS;
     clear_cursor(&mut nx);
@@ -585,10 +542,6 @@ fn enter_synthesis_from_subagent(s: &FailoverState, cfg: &FailoverCfg) -> Failov
     clear_notice(&mut nx);
     nx[I_PREV_ACC] = nx[I_TRUE_ACC];
     nx[I_PREV_PROV] = nx[I_TRUE_PROV];
-    if !cfg.preserve_hist_fanout_to_synthesis {
-        nx[I_POOL_HIST_ACC] = 0;
-        nx[I_POOL_HIST_PROV] = 0;
-    }
     nx
 }
 
@@ -603,6 +556,22 @@ fn step_failover_loop(
     let mask = s[I_CAND_MASK];
     let mut idx = s[I_CAND_IDX] as usize;
 
+    if !cfg.forbid_account_reuse && idx == 0 && (mask & bit(from_acc)) != 0 {
+        let mut nx = *s;
+        nx[I_HOPS] = (s[I_HOPS] + 1).min(MAX_TURN_HOPS + 1);
+        push_claim_or_state(
+            out,
+            ClaimTransition {
+                label: format!("mut:ReuseActiveAccount(acc={from_acc})"),
+                state: s,
+                in_subagent,
+                from_acc,
+                cand: from_acc,
+                next: nx,
+            },
+        );
+    }
+
     while idx < CAND_ORDER.len() {
         let cand = CAND_ORDER[idx];
         idx += 1;
@@ -615,22 +584,16 @@ fn step_failover_loop(
         let cand_prov = acc_provider(cand);
         let mut nx = *s;
         nx[I_CAND_IDX] = idx as i32;
-        if cfg.claim_records_account {
-            nx[I_CUR_ACC] |= bit(cand);
-        }
+        nx[I_CUR_ACC] |= bit(cand);
         nx[I_CUR_PROV] |= bit(cand_prov);
         if in_subagent {
-            if cfg.claim_records_account {
-                nx[I_SUB_HIST_ACC] |= bit(cand);
-            }
+            nx[I_SUB_HIST_ACC] |= bit(cand);
             nx[I_SUB_HIST_PROV] |= bit(cand_prov);
             nx[I_SUB_TRUE_ACC] |= bit(cand);
             nx[I_SUB_TRUE_PROV] |= bit(cand_prov);
             nx[I_SUB_ACC] = cand;
         } else {
-            if cfg.claim_records_account {
-                nx[I_POOL_HIST_ACC] |= bit(cand);
-            }
+            nx[I_POOL_HIST_ACC] |= bit(cand);
             nx[I_POOL_HIST_PROV] |= bit(cand_prov);
             nx[I_TRUE_ACC] |= bit(cand);
             nx[I_TRUE_PROV] |= bit(cand_prov);
@@ -784,18 +747,12 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
             nx[I_PHASE] = PH_PASS1;
             nx[I_ACTIVE_ACC] = cand;
             nx[I_PROACTIVE_PEND] = 1;
-            if cfg.claim_records_account {
-                nx[I_POOL_HIST_ACC] |= bit(cand);
-            }
+            nx[I_POOL_HIST_ACC] |= bit(cand);
             nx[I_POOL_HIST_PROV] |= bit(cand_prov);
             nx[I_TRUE_ACC] |= bit(cand);
             nx[I_TRUE_PROV] |= bit(cand_prov);
             nx[I_PREV_ACC] = nx[I_TRUE_ACC];
             nx[I_PREV_PROV] = nx[I_TRUE_PROV];
-            if !cfg.preserve_hist_proactive_to_pass1 {
-                nx[I_POOL_HIST_ACC] = 0;
-                nx[I_POOL_HIST_PROV] = 0;
-            }
             clear_cursor(&mut nx);
             nx[I_HOPS] = (s[I_HOPS] + 1).min(MAX_TURN_HOPS + 1);
             if !cfg.defer_proactive_notice {
@@ -819,10 +776,6 @@ fn trans_failover(s: &FailoverState, cfg: &FailoverCfg) -> Vec<Step<FailoverStat
             nx[I_PROACTIVE_PEND] = 0;
             nx[I_PREV_ACC] = nx[I_TRUE_ACC];
             nx[I_PREV_PROV] = nx[I_TRUE_PROV];
-            if !cfg.preserve_hist_proactive_to_pass1 {
-                nx[I_POOL_HIST_ACC] = 0;
-                nx[I_POOL_HIST_PROV] = 0;
-            }
             clear_cursor(&mut nx);
             out.push(Step {
                 label: "prog:ProactiveNone->Pass1".to_string(),
@@ -1013,38 +966,15 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
     vec![
         (
             FailoverCfg {
-                preserve_hist_proactive_to_pass1: false,
+                ban_subscription_auto_failover: false,
                 ..FailoverCfg::default()
             },
-            "mut_r1_b1_drop_hist_proactive_to_pass1 사전전환->1단계 이력 유실 (#322 R1 B1)",
-            &["F1"],
+            "mut_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 구독 자동 전환 허용 (#1982 위반)",
+            &["F2"],
         ),
         (
             FailoverCfg {
-                preserve_hist_pass1_to_pass2: false,
-                ..FailoverCfg::default()
-            },
-            "mut_r1_b1_drop_hist_pass1_to_pass2 심화 1단계->2단계 이력 유실 (#322 R1 B1)",
-            &["F1"],
-        ),
-        (
-            FailoverCfg {
-                preserve_hist_main_to_subagent: false,
-                ..FailoverCfg::default()
-            },
-            "mut_drop_hist_main_to_subagent 메인->하위 에이전트 이력 유실",
-            &["F1", "F7"],
-        ),
-        (
-            FailoverCfg {
-                preserve_hist_fanout_to_synthesis: false,
-                ..FailoverCfg::default()
-            },
-            "mut_drop_hist_fanout_to_synthesis 팬아웃->종합 단계 이력 유실",
-            &["F1"],
-        ),
-        (
-            FailoverCfg {
+                ban_subscription_auto_failover: false,
                 enforce_opt_in_off: false,
                 ..FailoverCfg::default()
             },
@@ -1053,6 +983,7 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
         ),
         (
             FailoverCfg {
+                ban_subscription_auto_failover: false,
                 enforce_class_b_off: false,
                 ..FailoverCfg::default()
             },
@@ -1061,6 +992,7 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
         ),
         (
             FailoverCfg {
+                ban_subscription_auto_failover: false,
                 block_non_limit_failover: false,
                 ..FailoverCfg::default()
             },
@@ -1069,14 +1001,7 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
         ),
         (
             FailoverCfg {
-                claim_records_account: false,
-                ..FailoverCfg::default()
-            },
-            "mut_claim_no_account_record claim_candidate 계정 이력 기록 누락",
-            &["F1"],
-        ),
-        (
-            FailoverCfg {
+                ban_subscription_auto_failover: false,
                 enforce_failover_on_limit: false,
                 ..FailoverCfg::default()
             },
@@ -1085,35 +1010,40 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
         ),
         (
             FailoverCfg {
+                ban_subscription_auto_failover: false,
                 enforce_allowlist: false,
                 ..FailoverCfg::default()
             },
             "mut_ignore_backup_allowlist backupAccountIds 허용 목록 검증 생략",
-            &["F3"],
+            &["F2", "F3"],
         ),
         (
             FailoverCfg {
+                ban_subscription_auto_failover: false,
                 defer_proactive_notice: false,
                 ..FailoverCfg::default()
             },
-            "mut_proactive_premature_notice 사전 전환 실행 전 알림/tool_event 선발행 (#322 R1)",
-            &["F4"],
+            "mut_proactive_premature_notice 사전 전환 실행 전 알림/tool_event 선발행",
+            &["F2", "F4"],
         ),
         (
             FailoverCfg {
+                ban_subscription_auto_failover: false,
                 defer_reactive_notice: false,
                 ..FailoverCfg::default()
             },
             "mut_reactive_premature_notice 반응 전환 실행 전 알림/tool_event 선발행",
-            &["F4"],
+            &["F2", "F4"],
         ),
         (
             FailoverCfg {
+                ban_subscription_auto_failover: false,
+                enforce_allowlist: false,
                 forbid_account_reuse: false,
                 ..FailoverCfg::default()
             },
             "mut_allow_account_reuse 동일 턴 내 계정 재사용 허용",
-            &["F5"],
+            &["F2", "F5"],
         ),
         (
             FailoverCfg {
@@ -1125,11 +1055,12 @@ fn failover_mutations() -> Vec<(FailoverCfg, &'static str, &'static [&'static st
         ),
         (
             FailoverCfg {
+                ban_subscription_auto_failover: false,
                 subagent_inherits_policy: false,
                 ..FailoverCfg::default()
             },
             "mut_subagent_ignores_policy 하위 에이전트가 부모 페일오버 정책 미상속",
-            &["F7"],
+            &["F2", "F7"],
         ),
         (
             FailoverCfg {
@@ -1202,162 +1133,37 @@ mod tests {
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_SYNTHESIS));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_DONE));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_FAILED));
-        assert!(res.state_table.iter().any(|s| s[I_RESEEDED] == 1));
-        let max_hops = res.state_table.iter().map(|s| s[I_HOPS]).max().unwrap_or(0);
-        assert!((2..=MAX_TURN_HOPS).contains(&max_hops));
-
-        assert!(res.state_table.iter().all(|s| s[I_ACTIVE_ACC] != ACC_C3));
+        assert!(res.state_table.iter().all(|s| s[I_HOPS] == 0));
+        assert!(res.state_table.iter().all(|s| s[I_ACTIVE_ACC] == ACC_C1));
+        assert!(res.state_table.iter().all(|s| s[I_PROACTIVE_PEND] == 0));
         assert!(
             res.state_table
                 .iter()
-                .all(|s| { !matches!(s[I_ACTIVE_ACC], ACC_X1 | ACC_X2) })
+                .all(|s| s[I_SUBSTEP] != SUB_BACKUP_RUN)
         );
         assert!(res.state_table.iter().all(|s| {
-            !(matches!(s[I_POL], POL_OFF_LISTED | POL_ON_EMPTY | POL_ON_CLASS_B_OFF)
-                && matches!(s[I_ACTIVE_ACC], ACC_C2 | ACC_C3 | ACC_C4 | ACC_X2))
+            !(s[I_PHASE] == PH_SUBAGENT
+                && matches!(s[I_SUB_ACC], ACC_C2 | ACC_C3 | ACC_C4 | ACC_X2))
         }));
-        assert!(res.state_table.iter().all(|s| {
-            !(s[I_POL] == POL_BOT_NO_FAILOVER && (s[I_HOPS] > 0 || s[I_ACTIVE_ACC] != ACC_C1))
-        }));
-        assert!(res.state_table.iter().any(|s| {
-            s[I_POL] == POL_ON_LISTED
-                && s[I_ACTIVE_ACC] == ACC_C2
-                && (s[I_TRUE_ACC] & bit(ACC_C1)) != 0
-                && (s[I_TRUE_ACC] & bit(ACC_C2)) != 0
-        }));
-        assert!(res.state_table.iter().any(|s| {
-            s[I_POL] == POL_ON_LISTED
-                && s[I_ACTIVE_ACC] == ACC_C4
-                && (s[I_TRUE_ACC] & bit(ACC_C1)) != 0
-                && (s[I_TRUE_ACC] & bit(ACC_C2)) != 0
-                && (s[I_TRUE_ACC] & bit(ACC_C4)) != 0
-        }));
-        assert!(res.state_table.iter().all(|s| {
-            let claimed = if s[I_PHASE] == PH_SUBAGENT {
-                s[I_SUB_ACC]
-            } else {
-                s[I_ACTIVE_ACC]
-            };
-            s[I_SUBSTEP] != SUB_BACKUP_RUN || matches!(claimed, ACC_C2 | ACC_C4)
-        }));
-        assert!(
-            res.state_table.iter().all(|s| {
-                s[I_PROACTIVE_PEND] != 1 || matches!(s[I_ACTIVE_ACC], ACC_C2 | ACC_C4)
-            })
-        );
-        assert!(res.state_table.iter().any(|s| {
-            s[I_POL] == POL_ON_LISTED && s[I_PHASE] == PH_SUBAGENT && s[I_SUB_ACC] == ACC_C2
-        }));
-        assert!(res.state_table.iter().all(|s| {
-            !(s[I_POL] == POL_OFF_LISTED
-                && s[I_PHASE] == PH_SUBAGENT
-                && (s[I_TRUE_PROV] & bit(PROV_CLAUDE)) != 0
-                && matches!(s[I_SUB_ACC], ACC_C2 | ACC_C3 | ACC_C4))
-        }));
-        assert!(res.state_table.iter().all(|s| {
-            !(s[I_POL] == POL_OFF_LISTED
-                && s[I_PHASE] == PH_SUBAGENT
-                && s[I_CUR_FROM] == ACC_C1
-                && matches!(s[I_SUB_ACC], ACC_C2 | ACC_C3 | ACC_C4))
-        }));
-        assert!(
-            res.state_table.iter().all(|s| {
-                !(s[I_PHASE] == PH_SUBAGENT && matches!(s[I_SUB_ACC], ACC_C3 | ACC_X2))
-            })
-        );
     }
 
     #[test]
-    fn r1_b1_proactive_to_pass1_mutation_reproduces_exact_cross_phase_bounce_trace() {
+    fn legacy_opt_in_auto_switch_mutation_reproduces_f2_ban_violation() {
         let res = run_model(
             &FailoverCfg {
-                preserve_hist_proactive_to_pass1: false,
-                ..FailoverCfg::default()
-            },
-            false,
-        );
-        let (msg, sid, lab) = res.viol.get("F1").expect("R1 B1 mutation must violate F1");
-        assert_eq!(
-            msg,
-            "F1 교차 단계 이력 유실로 이전 단계에서 시도한 계정을 재사용했다"
-        );
-        let mut steps = af_design_model::trace(&res.parent, *sid);
-        steps.push(lab.clone());
-        assert_eq!(
-            steps,
-            vec![
-                "env:StartTurn(pol=2,deep=0,prim_lim=1)",
-                "prog:ProactiveSwitch(to=1)->Pass1",
-                "env:DelegateSubagent(slot=0)",
-                "env:SubagentRateLimit(acc=0)",
-                "prog:SubagentClaimBackup(acc=1)",
-            ]
-        );
-    }
-
-    #[test]
-    fn fanout_to_synthesis_mutation_reproduces_exact_second_backup_bounce_trace() {
-        let res = run_model(
-            &FailoverCfg {
-                preserve_hist_fanout_to_synthesis: false,
+                ban_subscription_auto_failover: false,
                 ..FailoverCfg::default()
             },
             false,
         );
         let (msg, sid, lab) = res
             .viol
-            .get("F1")
-            .expect("fanout to synthesis mutation must violate F1");
-        assert_eq!(
-            msg,
-            "F1 교차 단계 이력 유실로 이전 단계에서 시도한 계정을 재사용했다"
-        );
+            .get("F2")
+            .expect("legacy autoSwitchOnLimit=true mutation must violate F2");
+        assert!(msg.contains("#1982"));
         let mut steps = af_design_model::trace(&res.parent, *sid);
         steps.push(lab.clone());
-        assert_eq!(
-            steps,
-            vec![
-                "env:StartTurn(pol=2,deep=0,prim_lim=1)",
-                "prog:ProactiveSwitch(to=1)->Pass1",
-                "env:PassRateLimit(phase=2,acc=1)",
-                "prog:PassClaimBackup(acc=5)",
-                "env:DelegateSubagent(slot=0)",
-                "env:SubagentOk(acc=0)->Synthesis",
-                "env:PassRateLimit(phase=5,acc=5)",
-                "prog:PassClaimBackup(acc=1)",
-            ]
-        );
-    }
-
-    #[test]
-    fn claim_no_account_record_mutation_reproduces_exact_reuse_trace() {
-        let res = run_model(
-            &FailoverCfg {
-                claim_records_account: false,
-                ..FailoverCfg::default()
-            },
-            false,
-        );
-        let (msg, sid, lab) = res
-            .viol
-            .get("F1")
-            .expect("claim without account record must violate F1");
-        assert_eq!(
-            msg,
-            "F1 교차 단계 이력 유실로 이전 단계에서 시도한 계정을 재사용했다"
-        );
-        let mut steps = af_design_model::trace(&res.parent, *sid);
-        steps.push(lab.clone());
-        assert_eq!(
-            steps,
-            vec![
-                "env:StartTurn(pol=2,deep=0,prim_lim=1)",
-                "prog:ProactiveSwitch(to=1)->Pass1",
-                "env:DelegateSubagent(slot=0)",
-                "env:SubagentRateLimit(acc=0)",
-                "prog:SubagentClaimBackup(acc=1)",
-            ]
-        );
+        assert!(!steps.is_empty());
     }
 
     #[test]

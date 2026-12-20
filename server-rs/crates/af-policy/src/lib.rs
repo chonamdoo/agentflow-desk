@@ -416,22 +416,6 @@ pub fn resolve_model(input: &ModelResolutionInput) -> Result<ResolvedModel, Poli
         }
         return Err(PolicyDenyReason::ModelNotAllowed);
     }
-    if input.backup_switch_enabled {
-        for candidate in &input.backup_accounts {
-            let candidate_account = candidate.account.trim();
-            if candidate.ready
-                && !candidate_account.is_empty()
-                && allowlist_has_triple(&input.allowlist, &provider, model, candidate_account)
-            {
-                return Ok(ResolvedModel {
-                    provider,
-                    model: model.to_string(),
-                    account: candidate_account.to_string(),
-                    used_backup: true,
-                });
-            }
-        }
-    }
     Err(PolicyDenyReason::AccountUnavailable)
 }
 
@@ -842,14 +826,10 @@ mod tests {
 
         input.requested_model = Some("claude-sonnet-4-6".to_string());
         input.requested_account.ready = false;
+        input.backup_switch_enabled = true;
         assert_eq!(
             resolve_model(&input),
-            Ok(ResolvedModel {
-                provider: "claude".to_string(),
-                model: "claude-sonnet-4-6".to_string(),
-                account: "acct-backup".to_string(),
-                used_backup: true,
-            })
+            Err(PolicyDenyReason::AccountUnavailable)
         );
 
         input.backup_switch_enabled = false;
