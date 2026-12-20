@@ -338,7 +338,7 @@ async fn session_opt_in_off_blocks_same_provider_backups_and_recommends_modal_ta
     }
     let pid = fx.create_project().await;
 
-    for (prov, acc1, acc2, log1, log2, expected_label) in [
+    for (prov, acc1, _acc2, log1, log2, _expected_label) in [
         (
             "claude",
             "acc-c1",
@@ -378,8 +378,7 @@ async fn session_opt_in_off_blocks_same_provider_backups_and_recommends_modal_ta
                 && ev.session_id.as_deref() == Some(sid.as_str())
                 && ev.payload["accountId"] == acc1
                 && ev.payload["allBackupsLimited"] == false
-                && ev.payload["recommendedBackupAccountId"] == acc2
-                && ev.payload["recommendedBackupAccountLabel"] == expected_label
+                && ev.payload["recommendedBackupAccountId"].is_null()
         }));
     }
 }
@@ -427,21 +426,45 @@ async fn session_opt_in_on_switches_reseeds_emits_failover_and_keeps_cli_files_i
     fs::write(&fail_once, b"1").unwrap();
 
     let t2 = fx.send_session_and_wait(&sid, "continue task").await;
-    assert_eq!(t2["session"]["status"], "idle", "{t2}");
-    assert_eq!(t2["session"]["accountId"], "acc-c2");
-    assert_eq!(t2["session"]["resumeToken"], "s-acc-c2");
+    assert_eq!(
+        t2["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed",
+        "{t2}"
+    );
+    assert_eq!(t2["session"]["accountId"], "acc-c1");
+    assert_eq!(
+        fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
+        vec![2, 0]
+    );
+    assert!(!fx.events().iter().any(|ev| {
+        ev.event_type == "provider.failover" && ev.session_id.as_deref() == Some(sid.as_str())
+    }));
+
+    let (sw_st, sw_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({ "accountId": "acc-c2" })),
+        )
+        .await;
+    assert_eq!(sw_st, StatusCode::OK, "{sw_body}");
+    assert_eq!(sw_body["accountId"], "acc-c2");
+    assert_eq!(sw_body["autoSwitchOnLimit"], false);
+    assert!(sw_body["turn"].is_null());
+
+    let t3 = fx.send_session_and_wait(&sid, "manual continue").await;
+    assert_eq!(t3["session"]["status"], "idle", "{t3}");
+    assert_eq!(t3["session"]["accountId"], "acc-c2");
+    assert_eq!(t3["session"]["resumeToken"], "s-acc-c2");
     assert_eq!(
         fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
         vec![2, 1]
     );
-
     let c2_args = fs::read_to_string(logs.join("claude-acc-c2.args.log")).unwrap();
     assert!(!c2_args.contains("--resume"), "{c2_args}");
-    assert!(c2_args.contains("remember alpha-secret"), "{c2_args}");
-    assert!(c2_args.contains("claude-acc-c1-ok"), "{c2_args}");
 
-    let t3 = fx.send_session_and_wait(&sid, "follow up").await;
-    assert_eq!(t3["session"]["status"], "idle", "{t3}");
+    let t4 = fx.send_session_and_wait(&sid, "follow up").await;
+    assert_eq!(t4["session"]["status"], "idle", "{t4}");
     assert_eq!(
         fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
         vec![2, 2]
@@ -455,15 +478,6 @@ async fn session_opt_in_on_switches_reseeds_emits_failover_and_keeps_cli_files_i
     );
     assert!(!second_line.contains("claude-acc-c1-ok"), "{second_line}");
 
-    assert!(fx.events().iter().any(|ev| {
-        ev.event_type == "provider.failover"
-            && ev.session_id.as_deref() == Some(sid.as_str())
-            && ev.payload["scope"] == "session"
-            && ev.payload["reason"] == "usage_limit_reached"
-            && ev.payload["from"]["accountId"] == "acc-c1"
-            && ev.payload["to"]["accountId"] == "acc-c2"
-            && ev.payload["title"] == "사용 한도로 백업 계정으로 자동 전환했습니다"
-    }));
     assert_eq!(
         snapshot_tree(&fx.sub("data").join("profiles").join("acc-c1")),
         c1_before
@@ -528,16 +542,13 @@ async fn session_all_backups_limited_stops_once_per_account_and_auth_or_class_b_
             "claude-acc-c2.log",
             "claude-acc-c3.log"
         ]),
-        vec![2, 1, 1]
+        vec![2, 0, 0]
     );
     assert!(fx.events().iter().any(|ev| {
         ev.event_type == "provider.limit_reached"
             && ev.session_id.as_deref() == Some(sid_ex.as_str())
-            && ev.payload["allBackupsLimited"] == true
-            && ev.payload["attemptedAccountIds"] == json!(["acc-c1", "acc-c2", "acc-c3"])
-            && ev.payload["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("claude에 설정한 백업 계정이 모두 사용 한도에 도달해"))
+            && ev.payload["allBackupsLimited"] == false
+            && ev.payload["attemptedAccountIds"] == json!(["acc-c1"])
     }));
 }
 
@@ -590,7 +601,7 @@ async fn session_class_b_kill_switch_disables_auto_rotation() {
     );
     assert_eq!(
         untargeted_boff_body["error"]["code"],
-        "no_backup_account_available"
+        "account_auto_switch_forbidden"
     );
 }
 
@@ -662,7 +673,7 @@ async fn session_manual_switch_account_validates_enables_dont_ask_again_and_retr
     );
     assert_eq!(
         untargeted_off_body["error"]["code"],
-        "no_backup_account_available"
+        "account_auto_switch_forbidden"
     );
 
     let settings_before_bad_effort = fs::read_to_string(fx.sub("data").join("settings.json")).ok();
@@ -672,7 +683,6 @@ async fn session_manual_switch_account_validates_enables_dont_ask_again_and_retr
             &format!("/api/sessions/{sid}/switch-account"),
             Some(json!({
                 "accountId": "acc-c2",
-                "autoSwitchOnLimit": true,
                 "effort": "bogus-effort"
             })),
         )
@@ -682,6 +692,54 @@ async fn session_manual_switch_account_validates_enables_dont_ask_again_and_retr
     assert_eq!(
         fs::read_to_string(fx.sub("data").join("settings.json")).ok(),
         settings_before_bad_effort
+    );
+
+    let (auto_opt_st, auto_opt_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({
+                "accountId": "acc-c2",
+                "autoSwitchOnLimit": true
+            })),
+        )
+        .await;
+    assert_eq!(auto_opt_st, StatusCode::CONFLICT, "{auto_opt_body}");
+    assert_eq!(
+        auto_opt_body["error"]["code"],
+        "account_auto_switch_forbidden"
+    );
+
+    let (backups_opt_st, backups_opt_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({
+                "accountId": "acc-c2",
+                "backupAccountIds": ["acc-c1", "acc-c2"]
+            })),
+        )
+        .await;
+    assert_eq!(backups_opt_st, StatusCode::CONFLICT, "{backups_opt_body}");
+    assert_eq!(
+        backups_opt_body["error"]["code"],
+        "account_auto_switch_forbidden"
+    );
+
+    let (retry_opt_st, retry_opt_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/switch-account"),
+            Some(json!({
+                "accountId": "acc-c2",
+                "retryPrompt": "continue manually"
+            })),
+        )
+        .await;
+    assert_eq!(retry_opt_st, StatusCode::CONFLICT, "{retry_opt_body}");
+    assert_eq!(
+        retry_opt_body["error"]["code"],
+        "account_switch_retry_transfer_forbidden"
     );
 
     let (bad_model_st, bad_model_body) = fx
@@ -736,74 +794,43 @@ async fn session_manual_switch_account_validates_enables_dont_ask_again_and_retr
             Method::POST,
             &format!("/api/sessions/{sid}/switch-account"),
             Some(json!({
-                "accountId": "acc-c2",
-                "autoSwitchOnLimit": true,
-                "retryPrompt": "continue manually"
+                "accountId": "acc-c2"
             })),
         )
         .await;
     assert_eq!(sw_st, StatusCode::OK, "{sw_body}");
     assert_eq!(sw_body["switchedFromAccountId"], "acc-c1");
     assert_eq!(sw_body["accountId"], "acc-c2");
-    assert_eq!(sw_body["autoSwitchOnLimit"], true);
+    assert_eq!(sw_body["autoSwitchOnLimit"], false);
+    assert!(sw_body["turn"].is_null());
 
-    let after = fx.wait_session_idle_after(&sid, 2).await;
+    let after = fx.send_session_and_wait(&sid, "continue manually").await;
     assert_eq!(after["session"]["status"], "idle", "{after}");
     assert_eq!(after["session"]["accountId"], "acc-c2");
     assert_eq!(
         fx.hits(&["claude-acc-c1.log", "claude-acc-c2.log"]),
         vec![1, 1]
     );
-    let retry_items = DeskDb::open(&fx.sub("data").join("agentflow.db"), None)
-        .expect("db")
-        .list_items(&sid)
-        .expect("items");
-    let retry_item = retry_items
-        .iter()
-        .find(|it| it.item["input"]["text"].as_str() == Some("continue manually"))
-        .expect("retry prompt item");
-    assert!(
-        retry_item.item["input"].get("origin").is_none(),
-        "the provider switch retry prompt is host input, not owner input"
-    );
 
     let (_, settings) = fx.api(Method::GET, "/api/settings", None).await;
     assert_eq!(
         settings["providers"]["accountFailover"]["claude"]["autoSwitchOnLimit"],
-        true
+        false
     );
     assert_eq!(
         settings["providers"]["accountFailover"]["claude"]["backupAccountIds"],
         json!([])
     );
 
-    let (backups_only_st, backups_only_body) = fx
-        .api(
-            Method::POST,
-            &format!("/api/sessions/{sid}/switch-account"),
-            Some(json!({
-                "accountId": "acc-c1",
-                "backupAccountIds": ["acc-c1", "acc-c2"]
-            })),
-        )
-        .await;
-    assert_eq!(backups_only_st, StatusCode::OK, "{backups_only_body}");
-    assert_eq!(backups_only_body["autoSwitchOnLimit"], true);
-    let (_, settings2) = fx.api(Method::GET, "/api/settings", None).await;
-    assert_eq!(
-        settings2["providers"]["accountFailover"]["claude"]["backupAccountIds"],
-        json!(["acc-c1", "acc-c2"])
-    );
-
-    let (outside_st, outside_body) = fx
+    let (sw3_st, sw3_body) = fx
         .api(
             Method::POST,
             &format!("/api/sessions/{sid}/switch-account"),
             Some(json!({ "accountId": "acc-c3" })),
         )
         .await;
-    assert_eq!(outside_st, StatusCode::BAD_REQUEST, "{outside_body}");
-    assert_eq!(outside_body["error"]["code"], "invalid_account_id");
+    assert_eq!(sw3_st, StatusCode::OK, "{sw3_body}");
+    assert_eq!(sw3_body["accountId"], "acc-c3");
 }
 
 #[tokio::test]
@@ -821,21 +848,13 @@ async fn session_switch_account_rejects_active_turn_and_backup_cancel_preserves_
     write_exec(
         &bin.join("claude"),
         &format!(
-            "#!/bin/sh\nset -eu\nid=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\nprintf '%s\\n' \"$id\" >> \"{l}/claude-$id.log\"\nif [ \"$id\" = \"acc-c1\" ]; then\n  printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n  exit 0\nfi\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"usage\":{{\"input_tokens\":12,\"output_tokens\":7}},\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":12,\"output_tokens\":7}},\"content\":[{{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Edit\",\"input\":{{\"file_path\":\"{pf}\"}}}}]}}}}'\nprintf 'hello' > \"{pf}\"\nprintf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"w1\"}}]}}}}'\ntouch \"{bs}\"\ni=0\nwhile [ ! -f \"{rb}\" ] && [ \"$i\" -lt 100 ]; do\n  sleep 0.05\n  i=$((i+1))\ndone\n"
+            "#!/bin/sh\nset -eu\nid=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\nprintf '%s\\n' \"$id\" >> \"{l}/claude-$id.log\"\nprintf '%s\\n' '{{\"type\":\"assistant\",\"parent_tool_use_id\":null,\"usage\":{{\"input_tokens\":12,\"output_tokens\":7}},\"message\":{{\"id\":\"msg_1\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":12,\"output_tokens\":7}},\"content\":[{{\"type\":\"tool_use\",\"id\":\"w1\",\"name\":\"Edit\",\"input\":{{\"file_path\":\"{pf}\"}}}}]}}}}'\nprintf 'hello' > \"{pf}\"\nprintf '%s\\n' '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"w1\"}}]}}}}'\ntouch \"{bs}\"\ni=0\nwhile [ ! -f \"{rb}\" ] && [ \"$i\" -lt 100 ]; do\n  sleep 0.05\n  i=$((i+1))\ndone\n"
         ),
     );
     fx.create_account("acc-c1", "claude", "claude-1", false)
         .await;
     fx.create_account("acc-c2", "claude", "claude-2", false)
         .await;
-    fx.patch_settings(json!({
-        "providers": {
-            "accountFailover": {
-                "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["acc-c2"] }
-            }
-        }
-    }))
-    .await;
     let pid = fx.create_project().await;
     let sid = fx.create_session(&pid, "claude", "acc-c1").await;
 
@@ -843,7 +862,7 @@ async fn session_switch_account_rejects_active_turn_and_backup_cancel_preserves_
         .api(
             Method::POST,
             &format!("/api/sessions/{sid}/messages"),
-            Some(json!({ "text": "start failover" })),
+            Some(json!({ "text": "start active turn" })),
         )
         .await;
     assert_eq!(send_st, StatusCode::OK, "{send_body}");
@@ -854,18 +873,19 @@ async fn session_switch_account_rejects_active_turn_and_backup_cancel_preserves_
         }
     })
     .await
-    .expect("backup attempt started");
+    .expect("active turn started");
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let (busy_st, busy_body) = fx
         .api(
             Method::POST,
             &format!("/api/sessions/{sid}/switch-account"),
-            Some(json!({ "accountId": "acc-c1" })),
+            Some(json!({ "accountId": "acc-c2" })),
         )
         .await;
     assert_eq!(busy_st, StatusCode::CONFLICT, "{busy_body}");
-    assert_eq!(busy_body["error"]["code"], "turn_running");
+    assert_eq!(busy_body["error"]["code"], "account_switch_blocked");
+    assert_eq!(busy_body["error"]["blockReason"], "turn_running");
 
     let (stop_st, stop_body) = fx
         .api(
@@ -904,7 +924,7 @@ async fn session_switch_account_rejects_active_turn_and_backup_cancel_preserves_
             let hits: i64 = db
                 .with_conn(|conn| {
                     Ok(conn.query_row(
-                        "SELECT COUNT(*) FROM usage_ledger WHERE session_id = ?1 AND account_id = 'acc-c2' AND input_tokens = 12 AND output_tokens = 7",
+                        "SELECT COUNT(*) FROM usage_ledger WHERE session_id = ?1 AND account_id = 'acc-c1' AND input_tokens = 12 AND output_tokens = 7",
                         [&sid],
                         |r| r.get(0),
                     )?)

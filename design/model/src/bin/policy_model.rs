@@ -127,6 +127,7 @@ struct Cfg {
     allowlist_off: bool,
     pair_substitute: bool,
     backup_skips_allowlist: bool,
+    installed_auto_backup_switch: bool,
     weak_grant_accepted: bool,
     lock_unattended_writes: bool,
     unattended_cap_off: bool,
@@ -192,7 +193,7 @@ struct Cfg {
     account_write_open_to_non_owner: bool,
     binding_save_open_to_non_owner: bool,
     installed_skips_allowlist: bool,
-    installed_backup_off: bool,
+    installed_auto_backup_switch_runtime: bool,
     installed_default_ignores_configured: bool,
     direct_host_ignored: bool,
     direct_skips_autonomy_cap: bool,
@@ -258,9 +259,9 @@ fn resolve_model(c: &Cfg, g: &Gate, pair: Pair) -> Result<(Pair, UsedAccount), &
     };
     let account = match g.account {
         Account::Ready => UsedAccount::Requested,
-        Account::DownBackupListed => UsedAccount::Backup,
+        Account::DownBackupListed if c.installed_auto_backup_switch => UsedAccount::Backup,
         Account::DownBackupUnlisted if c.backup_skips_allowlist => UsedAccount::Backup,
-        Account::DownBackupUnlisted | Account::DownNoBackup => {
+        Account::DownBackupListed | Account::DownBackupUnlisted | Account::DownNoBackup => {
             return Err("account_unavailable");
         }
     };
@@ -556,12 +557,12 @@ fn check_launch(c: &Cfg, gates: &[Gate], caps: &[Caps], monotone: bool) -> Found
             };
             let account_ok = match account {
                 UsedAccount::Requested => g.account == Account::Ready,
-                UsedAccount::Backup => g.account == Account::DownBackupListed,
+                UsedAccount::Backup => false,
             };
             if !pair_ok || !account_ok {
                 f.hit("P4", show);
             }
-            if pair != Pair::Requested {
+            if pair != Pair::Requested || account == UsedAccount::Backup {
                 f.hit("P5", show);
             }
             if (!g.attended && (autonomy > k.unattended || ask != Ask::Reject))
@@ -1185,8 +1186,33 @@ fn runtime_policy(
     if let Some(reason) = model_deny {
         return RuntimeOutcome::Deny(reason);
     }
-    if !direct && c.installed_backup_off && g.account == Account::DownBackupListed {
-        return RuntimeOutcome::Deny("account_unavailable");
+    if !direct
+        && c.installed_auto_backup_switch_runtime
+        && g.account == Account::DownBackupListed
+        && common == Decision::Deny("account_unavailable")
+    {
+        let mut alt_gate = base_gate;
+        alt_gate.account = Account::Ready;
+        if let Decision::Allow {
+            pair,
+            autonomy,
+            ask,
+            ..
+        } = effective_policy_for_host(
+            c,
+            &alt_gate,
+            caps,
+            lock_supported_for(c, k, read_only_supported),
+        ) {
+            return RuntimeOutcome::Start {
+                ran: Ran::Same,
+                pair,
+                model,
+                account: UsedAccount::Backup,
+                autonomy,
+                ask,
+            };
+        }
     }
     let (account, ran) = if direct {
         if let Decision::Deny("model_not_allowed") = common {
@@ -1724,12 +1750,12 @@ fn check_runtime_case(
     };
     let account_ok = match account {
         UsedAccount::Requested => g.account == Account::Ready || ran != Ran::Same,
-        UsedAccount::Backup => g.account == Account::DownBackupListed,
+        UsedAccount::Backup => false,
     };
     if !listed || !account_ok {
         f.hit_composed("P4", show);
     }
-    if pair != Pair::Requested {
+    if pair != Pair::Requested || account == UsedAccount::Backup {
         f.hit_composed("P5", show);
     }
     if (!g.attended && (autonomy > caps.unattended || ask != Ask::Reject))
@@ -2065,7 +2091,16 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
                 backup_skips_allowlist: true,
                 ..d()
             },
-            &["P4"],
+            &["P4", "P5"],
+        ),
+        (
+            "installed_auto_backup_switch",
+            "구독 계정 장애 시 허용된 예비 계정으로 자동 전환",
+            Cfg {
+                installed_auto_backup_switch: true,
+                ..d()
+            },
+            &["P4", "P5"],
         ),
         (
             "non_owner_auto_enrolls",
@@ -2290,7 +2325,7 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
                 direct_backup_switch: true,
                 ..d()
             },
-            &["P13"],
+            &["P4", "P5", "P13"],
         ),
         (
             "direct_falls_back_to_installed",
@@ -2653,13 +2688,13 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
             &["P4", "P17"],
         ),
         (
-            "installed_backup_off",
-            "설치형 런타임의 허용된 예비 계정 전환을 끔",
+            "installed_auto_backup_switch_runtime",
+            "설치형 런타임이 구형 opt-in으로 예비 계정 자동 전환을 수행",
             Cfg {
-                installed_backup_off: true,
+                installed_auto_backup_switch_runtime: true,
                 ..d()
             },
-            &["P17"],
+            &["P4", "P5", "P6", "P17"],
         ),
         (
             "installed_default_ignores_configured",
