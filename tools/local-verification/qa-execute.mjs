@@ -215,7 +215,7 @@ function commandProbes(context) {
   check(slot>0 && args[slot]==='claude','invalid_example')
   return contractProbes(context,{file:commandFiles[0],test:executionTest,kind:'provider_validation',
     valid:'codex',invalid:['invalid','','Claude','--provider'],
-    corrupt:text=>text.replace("includes(values.provider),'invalid_provider'","includes(values.provider) || true,'invalid_provider'"),
+    corrupt:text=>text.replace(/^  check\(\['claude','codex','agy'\]\.includes\(values\.provider\)/m,"  check(true"),
     observe:async (path,value)=>{
       const parse=path===here ? parseRequest : (await load(path)).parseRequest
       try { return parse(args.with(slot,value)).provider===value }
@@ -262,7 +262,10 @@ function sidebarProbes({root,scratch}) {
     }},positive:{input:yes,expected:{tone:'done',projectStatus:'ready'}},negative:{input:no,expected:{tone:'running',projectStatus:'working'}}},
     mutation:{source,intended:[{rule:'sidebar',kind:'false_done'}],
       create:()=>{
-        folder=mkdtempSync(join(scratch,'web-'))
+        const isolated=mkdtempSync(join(scratch,'web-'))
+        folder=join(isolated,'app')
+        for (const token of ['preview.json','web-shell.json'])
+          cpSync(join(root,'design/tokens',token),join(isolated,'design/tokens',token))
         for (const path of ['apps/web/src','apps/web/test','apps/web/vitest.config.ts','apps/web/tsconfig.json',
           'apps/web/package.json','tsconfig.base.json','package.json'])
           cpSync(join(app,path),join(folder,path),{recursive:true})
@@ -278,7 +281,7 @@ function sidebarProbes({root,scratch}) {
         check(assertion(rows,yes),'broken_positive_control')
         if (failed.length) check(!assertion(rows,no) && failed.every(row=>row.title.includes('only with run.done:')),'unexpected_failure')
         return {checks:{sidebar:rows.length},failures:failed.length?[{rule:'sidebar',kind:'false_done'}]:[]}
-      },dispose:()=>rmSync(folder,{recursive:true,force:true})}
+      },dispose:()=>rmSync(dirname(folder),{recursive:true,force:true})}
   }
 }
 
@@ -413,7 +416,7 @@ export async function executeQa(request, cwd) {
   return {...result,reasons:result.reasons.slice(0,10),reasonCount:result.reasons.length,evidence:{path,sha256:digest(body)}}
 }
 
-if (import.meta.main) {
+if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href===import.meta.url) {
   try {
     const result = await executeQa(parseRequest(process.argv.slice(2)),process.cwd())
     console.log(JSON.stringify(result))
