@@ -844,17 +844,8 @@ async fn resolve_provider_auth(
         if service_kind == "google_calendar" {
             let token =
                 personal_oauth::google_calendar_write_access(ctx, connection_id, Some(account_id))?;
-            let base_url = if ctx
-                .state
-                .connector_egress_override("connector.test.example:80")
-                .is_some()
-            {
-                "http://connector.test.example".to_string()
-            } else {
-                calendar::API_BASE.to_string()
-            };
             return Ok(ProviderAuth {
-                base_url,
+                base_url: personal_oauth::endpoint(ctx, calendar::API_BASE),
                 bearer: token.as_str().to_string(),
             });
         }
