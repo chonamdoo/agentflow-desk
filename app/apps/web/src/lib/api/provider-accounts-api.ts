@@ -887,11 +887,18 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
       const id = `acct_${items.length + 1}`;
       const ts = new Date().toISOString();
       const isolated = req.profileIsolation === "isolated_dir";
+      const sameProviderCount = items.filter(
+        (entry) => entry.account.providerKind === req.providerKind,
+      ).length;
+      const defaultDisplayNumber = sameProviderCount + 1;
+      const resolvedLabel = req.label?.trim() || `계정 ${defaultDisplayNumber}`;
       const created: ProviderAccountWithStatus = {
         account: {
           id,
           providerKind: req.providerKind,
-          label: req.label,
+          label: resolvedLabel,
+          defaultDisplayNumber,
+          displayAlias: req.displayAlias ?? null,
           authMode: req.authMode,
           profileIsolation: isolated ? "isolated_dir" : "host_default",
           profileDir: isolated ? `/tmp/mock-profiles/${id}` : null,

@@ -741,23 +741,35 @@ struct SettingsAccountFailoverGate: View {
     let accountFailover: AccountFailoverStore
 
     var body: some View {
-        if connection.state.activeProfile != nil {
-            SettingsAccountFailoverGateView(store: accountFailover)
-                .equatable()
-                .id("settings-failover-gate")
+        if let active = connection.state.activeProfile {
+            SettingsAccountFailoverGateView(
+                store: accountFailover,
+                hostName: active.label,
+                canEditWorkspace: connection.state.canEditWorkspace
+            )
+            .equatable()
+            .id("settings-failover-gate")
         }
     }
 }
 
 private struct SettingsAccountFailoverGateView: View, Equatable {
     let store: AccountFailoverStore
+    let hostName: String
+    let canEditWorkspace: Bool
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         ObjectIdentifier(lhs.store) == ObjectIdentifier(rhs.store)
+            && lhs.hostName == rhs.hostName
+            && lhs.canEditWorkspace == rhs.canEditWorkspace
     }
 
     var body: some View {
-        AccountFailoverSettingsContainer(store: store)
+        AccountFailoverSettingsContainer(
+            store: store,
+            hostName: hostName,
+            canEditWorkspace: canEditWorkspace
+        )
     }
 }
 

@@ -39,7 +39,12 @@ class AccountFailoverSettingsTest {
         assertEquals("노을", expired.displayLabel)
         assertEquals("Claude · 노을에 다시 로그인하세요", AccountRecoveryClassifier.classify(expired)?.title)
 
+        val fallbackNum = expired.copy(id = "cl3", label = "legacy-raw-id", displayAlias = null, defaultDisplayNumber = 3, verificationState = null)
+        assertEquals("계정 3", fallbackNum.displayLabel)
+        assertFalse(fallbackNum.isVerified)
+
         val transient = expired.copy(id = "cl1", displayAlias = null, failureClass = "auth_check_delayed", verificationState = "verified")
+        assertTrue(transient.isVerified)
         assertEquals("연결을 다시 확인하고 있어요", AccountRecoveryClassifier.classify(transient)?.title)
 
         val mismatch = expired.copy(id = "cx1", provider = AccountFailoverProvider.CODEX, failureClass = "account_org_mismatch")
@@ -51,9 +56,25 @@ class AccountFailoverSettingsTest {
         val snapshot = AccountFailoverSnapshot(
             policies = persistentMapOf(),
             accounts = persistentListOf(
-                ProviderAccountItem("cx1", AccountFailoverProvider.CODEX, "계정 1", "subscription_cli", true, 0, remainingPercent = 65, defaultDisplayNumber = 1, verificationState = "verified"),
+                ProviderAccountItem(
+                    id = "cx1",
+                    provider = AccountFailoverProvider.CODEX,
+                    label = "계정 1",
+                    authMode = "subscription_cli",
+                    enabled = true,
+                    priority = 0,
+                    remainingPercent = 65,
+                    quotaWindows = persistentListOf(
+                        AccountQuotaWindowSummary("5h", "5시간 한도", 65, false, "16:20"),
+                        AccountQuotaWindowSummary("weekly", "주간 한도", 88, false, "일 00:00"),
+                    ),
+                    usageCheckedAt = "2026-12-20T05:10:00Z",
+                    defaultDisplayNumber = 1,
+                    verificationState = "verified",
+                    lastCheckedAt = "2026-12-20T05:00:00Z",
+                ),
                 ProviderAccountItem("cx2", AccountFailoverProvider.CODEX, "계정 2", "subscription_cli", true, 1, remainingPercent = 0, isLimited = true, defaultDisplayNumber = 2, displayAlias = "새벽", verificationState = "verified"),
-                ProviderAccountItem("cx3", AccountFailoverProvider.CODEX, "계정 3", "subscription_cli", true, 2, remainingPercent = null, defaultDisplayNumber = 3, verificationState = "unverified"),
+                ProviderAccountItem("cx3", AccountFailoverProvider.CODEX, "계정 3", "api_key", true, 2, remainingPercent = null, defaultDisplayNumber = 3, verificationState = "verified"),
             ),
             allowConversationAccountSwitch = false,
         )
@@ -67,10 +88,6 @@ class AccountFailoverSettingsTest {
                 AccountFailoverSectionPanel(
                     stateProvider = { uiState },
                     onRetryLoad = {},
-                    onToggleAutoSwitch = { _, _ -> },
-                    onMoveBackup = { _, _, _ -> },
-                    onAddBackup = { _, _ -> },
-                    onRemoveBackup = { _, _ -> },
                     hostName = "Studio Mac",
                     canSwitchConversationAccount = false,
                 )
@@ -79,8 +96,10 @@ class AccountFailoverSettingsTest {
 
         composeRule.onNodeWithTag("mobile-connected-accounts-panel").assertIsDisplayed()
         composeRule.onNodeWithText("계정 1").assertIsDisplayed()
+        composeRule.onNodeWithText("5시간 한도 잔여 65% · 주간 한도 잔여 88%").assertIsDisplayed()
         composeRule.onNodeWithText("새벽").assertIsDisplayed()
         composeRule.onNodeWithText("계정 3").assertIsDisplayed()
+        composeRule.onNodeWithText("API 키 과금 · 구독 한도와 별도").assertIsDisplayed()
         composeRule.onNodeWithText("한도 도달 (0%)").assertIsDisplayed()
         composeRule.onAllNodesWithText("자동 전환", substring = true).assertCountEquals(0)
         composeRule.onAllNodesWithText("다음에 묻지 않기", substring = true).assertCountEquals(0)
@@ -108,7 +127,6 @@ class AccountFailoverSettingsTest {
             AgentFlowTheme {
                 LimitNoticeDialog(
                     notice = notice,
-                    onEnableAutoSwitch = {},
                     onOpenSettings = {},
                     onDismiss = {},
                 )
@@ -142,10 +160,6 @@ class AccountFailoverSettingsTest {
                 AccountFailoverSectionPanel(
                     stateProvider = { uiState },
                     onRetryLoad = {},
-                    onToggleAutoSwitch = { _, _ -> },
-                    onMoveBackup = { _, _, _ -> },
-                    onAddBackup = { _, _ -> },
-                    onRemoveBackup = { _, _ -> },
                     hostName = "Studio Mac",
                     canSwitchConversationAccount = true,
                     onSelectConversationAccount = { selectedIds += it.id },
@@ -157,5 +171,36 @@ class AccountFailoverSettingsTest {
         composeRule.onNodeWithTag("connected-account-detail-codex-cx1").performClick()
         composeRule.onNodeWithText("이번 새 대화에 선택").assertIsDisplayed().performClick()
         assertEquals(listOf("cx1"), selectedIds)
+    }
+
+    @Test
+    fun mobileReadonlyDeviceBlocksSwitchingEvenWhenHostAllowsSwitch() {
+        val snapshot = AccountFailoverSnapshot(
+            policies = persistentMapOf(),
+            accounts = persistentListOf(
+                ProviderAccountItem("cx1", AccountFailoverProvider.CODEX, "계정 1", "subscription_cli", true, 0, remainingPercent = 65, defaultDisplayNumber = 1, verificationState = "verified"),
+            ),
+            allowConversationAccountSwitch = true,
+        )
+        val uiState = AccountFailoverUiState(
+            slices = AccountFailoverProjection.buildSlices(snapshot),
+            allowConversationAccountSwitch = true,
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme {
+                AccountFailoverSectionPanel(
+                    stateProvider = { uiState },
+                    onRetryLoad = {},
+                    hostName = "Studio Mac",
+                    canSwitchConversationAccount = false,
+                    onSelectConversationAccount = null,
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Studio Mac · 조회 전용").assertIsDisplayed()
+        composeRule.onNodeWithTag("connected-account-detail-codex-cx1").performClick()
+        composeRule.onAllNodesWithText("이번 새 대화에 선택").assertCountEquals(0)
     }
 }

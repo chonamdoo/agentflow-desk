@@ -16,6 +16,28 @@ public enum AccountFailoverProvider: String, CaseIterable, Identifiable, Sendabl
     }
 }
 
+public struct AccountQuotaWindowSummary: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let label: String
+    public let remainingPercent: Int?
+    public let isLimited: Bool
+    public let resetsAt: String?
+
+    public init(
+        id: String,
+        label: String,
+        remainingPercent: Int?,
+        isLimited: Bool,
+        resetsAt: String?
+    ) {
+        self.id = id
+        self.label = label
+        self.remainingPercent = remainingPercent
+        self.isLimited = isLimited
+        self.resetsAt = resetsAt
+    }
+}
+
 public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
     public let id, label, authMode: String
     public let provider: AccountFailoverProvider
@@ -23,6 +45,8 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
     public let priority: Int
     public let remainingPercent: Int?
     public let resetsAt: String?
+    public let quotaWindows: [AccountQuotaWindowSummary]
+    public let usageCheckedAt: String?
     public let displayAlias: String?
     public let defaultDisplayNumber: Int?
     public let verificationState: String?
@@ -40,6 +64,8 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
         remainingPercent: Int? = nil,
         isLimited: Bool = false,
         resetsAt: String? = nil,
+        quotaWindows: [AccountQuotaWindowSummary] = [],
+        usageCheckedAt: String? = nil,
         displayAlias: String? = nil,
         defaultDisplayNumber: Int? = nil,
         verificationState: String? = nil,
@@ -56,6 +82,8 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
         self.remainingPercent = remainingPercent
         self.isLimited = isLimited
         self.resetsAt = resetsAt
+        self.quotaWindows = quotaWindows
+        self.usageCheckedAt = usageCheckedAt
         self.displayAlias = displayAlias
         self.defaultDisplayNumber = defaultDisplayNumber
         self.verificationState = verificationState
@@ -68,15 +96,16 @@ public struct ProviderAccountItem: Identifiable, Sendable, Equatable {
         if let alias = displayAlias?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
             return alias
         }
+        if let num = defaultDisplayNumber { return "계정 \(num)" }
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { return trimmed }
-        if let num = defaultDisplayNumber { return "계정 \(num)" }
         return id
     }
 
     public var isSubscriptionCli: Bool { authMode == "subscription_cli" }
+    public var isApiKeyBilling: Bool { authMode == "api_key" }
     public var isVerified: Bool {
-        enabled && (verificationState == nil || verificationState == "verified")
+        enabled && verificationState == "verified"
     }
 }
 
@@ -142,16 +171,19 @@ public struct AccountFailoverSettingsSlice: Sendable, Equatable {
     public let errorMessage: String?
     public let slices: [ProviderFailoverSlice]
     public let allowConversationAccountSwitch: Bool
+    public let selectedNewChatAccounts: [AccountFailoverProvider: String]
     public init(
         isLoading: Bool = false,
         errorMessage: String? = nil,
         slices: [ProviderFailoverSlice] = AccountFailoverProjection.defaultSlices(),
-        allowConversationAccountSwitch: Bool = false
+        allowConversationAccountSwitch: Bool = false,
+        selectedNewChatAccounts: [AccountFailoverProvider: String] = [:]
     ) {
         self.isLoading = isLoading
         self.errorMessage = errorMessage
         self.slices = slices
         self.allowConversationAccountSwitch = allowConversationAccountSwitch
+        self.selectedNewChatAccounts = selectedNewChatAccounts
     }
 }
 
@@ -211,7 +243,8 @@ public enum AccountRecoveryClassifier {
                 actionLabel: "다시 확인"
             )
         case "usage_api_failed":
-            let detail = account.lastCheckedAt.map { "마지막 확인 시각: \($0)" } ?? "마지막 확인 시각 정보 없음"
+            let checked = account.usageCheckedAt ?? account.lastCheckedAt
+            let detail = checked.map { "마지막 사용량 확인 시각: \($0)" } ?? "마지막 사용량 확인 시각 정보 없음"
             return AccountRecoveryBanner(
                 title: "지금은 사용량을 확인할 수 없어요",
                 detail: detail,
@@ -343,6 +376,7 @@ public struct AccountFailoverState: Sendable, Equatable {
     public var policyEpoch: Int = 0
     public var hasLoadedSnapshot: Bool = false
     public var providerPatchEpochs: [AccountFailoverProvider: Int] = [:]
+    public var selectedNewChatAccounts: [AccountFailoverProvider: String] = [:]
 
     public init(
         snapshot: AccountFailoverSnapshot = AccountFailoverSnapshot(),
@@ -351,18 +385,21 @@ public struct AccountFailoverState: Sendable, Equatable {
         isLoading: Bool = false,
         errorMessage: String? = nil,
         activeFailoverToast: ProviderFailoverNotification? = nil,
-        activeLimitNotice: ProviderLimitReachedNotice? = nil
+        activeLimitNotice: ProviderLimitReachedNotice? = nil,
+        selectedNewChatAccounts: [AccountFailoverProvider: String] = [:]
     ) {
         self.snapshot = snapshot
         self.savingProviders = savingProviders
         self.providerErrors = providerErrors
         self.isLoading = isLoading
         self.errorMessage = errorMessage
+        self.selectedNewChatAccounts = selectedNewChatAccounts
         self.settingsSlice = AccountFailoverSettingsSlice(
             isLoading: isLoading,
             errorMessage: errorMessage,
             slices: AccountFailoverProjection.buildSlices(snapshot: snapshot, savingProviders: savingProviders, providerErrors: providerErrors),
-            allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch
+            allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
+            selectedNewChatAccounts: selectedNewChatAccounts
         )
         self.activeFailoverToast = activeFailoverToast
         self.activeLimitNotice = activeLimitNotice
@@ -373,7 +410,8 @@ public struct AccountFailoverState: Sendable, Equatable {
             isLoading: isLoading,
             errorMessage: errorMessage,
             slices: AccountFailoverProjection.buildSlices(snapshot: snapshot, savingProviders: savingProviders, providerErrors: providerErrors),
-            allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch
+            allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch,
+            selectedNewChatAccounts: selectedNewChatAccounts
         )
     }
 }
@@ -382,14 +420,10 @@ public enum AccountFailoverIntent: Sendable, Equatable {
     case load, dismissFailoverToast, dismissLimitNotice, dismissShellError, resetForConnectionChange
     case loaded(AccountFailoverSnapshot, generation: Int, startEpoch: Int)
     case loadFailed(String, generation: Int)
-    case setAutoSwitch(provider: AccountFailoverProvider, enabled: Bool)
-    case moveBackup(provider: AccountFailoverProvider, accountId: String, delta: Int)
-    case addBackup(provider: AccountFailoverProvider, accountId: String)
-    case removeBackup(provider: AccountFailoverProvider, accountId: String)
+    case selectConversationAccount(provider: AccountFailoverProvider, accountId: String)
     case patchSucceeded(provider: AccountFailoverProvider, policies: [AccountFailoverProvider: ProviderFailoverPolicyData], generation: Int)
     case patchFailed(provider: AccountFailoverProvider, message: String, generation: Int, fromLimitNotice: Bool)
     case receivedRealtime(DeskFailoverRealtimeEvent)
-    case enableAutoSwitchFromLimitNotice(ProviderLimitReachedNotice)
 }
 
 public enum AccountFailoverEffect: Sendable, Equatable {
@@ -415,6 +449,13 @@ public struct AccountFailoverReducer: MviReducer {
                 accounts: snapshot.accounts,
                 allowConversationAccountSwitch: snapshot.allowConversationAccountSwitch
             )
+            if !snapshot.allowConversationAccountSwitch {
+                next.selectedNewChatAccounts = [:]
+            } else {
+                next.selectedNewChatAccounts = next.selectedNewChatAccounts.filter { provider, accountId in
+                    snapshot.accounts.contains { $0.provider == provider && $0.id == accountId && $0.isVerified }
+                }
+            }
             next.hasLoadedSnapshot = true
             next.isLoading = false
             next.errorMessage = nil
@@ -427,8 +468,13 @@ public struct AccountFailoverReducer: MviReducer {
             next.errorMessage = message
             next.rebuildSlice()
             return ReduceResult(state: next)
-        case .setAutoSwitch, .moveBackup, .addBackup, .removeBackup, .enableAutoSwitchFromLimitNotice:
-            next.activeLimitNotice = nil
+        case .selectConversationAccount(let provider, let accountId):
+            guard next.snapshot.allowConversationAccountSwitch,
+                  next.snapshot.accounts.contains(where: { $0.provider == provider && $0.id == accountId && $0.isVerified }) else {
+                return ReduceResult(state: next)
+            }
+            next.selectedNewChatAccounts[provider] = accountId
+            next.rebuildSlice()
             return ReduceResult(state: next)
         case .patchSucceeded, .patchFailed:
             next.savingProviders = []
@@ -453,6 +499,7 @@ public struct AccountFailoverReducer: MviReducer {
             next.loadGeneration += 1
             next.policyEpoch += 1
             next.providerPatchEpochs = [:]
+            next.selectedNewChatAccounts = [:]
             next.snapshot = AccountFailoverSnapshot()
             next.hasLoadedSnapshot = false
             next.savingProviders = []

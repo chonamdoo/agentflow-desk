@@ -157,7 +157,7 @@ async fn desk_client_probe_round_trips_missing_needs_login_and_ready() {
     let claude = client
         .create_provider_account(&CreateProviderAccountRequest {
             provider_kind: "claude".to_string(),
-            label: "Claude Probe E2E".to_string(),
+            label: Some("Claude Probe E2E".to_string()),
             display_alias: None,
             auth_mode: ProviderAccountAuthMode::SubscriptionCli,
             profile_isolation: Some("isolated_dir".to_string()),
@@ -171,7 +171,7 @@ async fn desk_client_probe_round_trips_missing_needs_login_and_ready() {
     let ollama = client
         .create_provider_account(&CreateProviderAccountRequest {
             provider_kind: "ollama".to_string(),
-            label: "Ollama Closed E2E".to_string(),
+            label: Some("Ollama Closed E2E".to_string()),
             display_alias: None,
             auth_mode: ProviderAccountAuthMode::LocalNone,
             profile_isolation: None,
@@ -281,7 +281,8 @@ async fn subscriptions_are_listed_with_provider_mode_and_label_before_account_ma
         let created = client
             .create_provider_account(&CreateProviderAccountRequest {
                 provider_kind: provider.to_string(),
-                label: format!("Studio {provider}"),
+                label: Some(format!("Studio {provider}")),
+                display_alias: None,
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: Some("isolated_dir".to_string()),
                 api_key: None,

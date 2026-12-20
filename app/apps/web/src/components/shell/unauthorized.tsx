@@ -1,6 +1,7 @@
 import { KeyRound, RefreshCw, TerminalSquare } from "lucide-react";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { serverOrigin } from "@/lib/api";
 import { useConnectionStore } from "@/stores/connection";
 import { Logo } from "./logo";
 
@@ -12,7 +13,7 @@ export function UnauthorizedScreen() {
     setChecking(true);
     setStatusMessage(null);
     try {
-      const res = await fetch("/api/snapshot", {
+      const res = await fetch(`${serverOrigin}/api/snapshot`, {
         method: "GET",
         credentials: "include",
         headers: { accept: "application/json" },

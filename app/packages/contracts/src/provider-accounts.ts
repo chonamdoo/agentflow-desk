@@ -174,7 +174,7 @@ export type ProviderAccountsListResponse = z.infer<typeof ProviderAccountsListRe
 export const CreateProviderAccountRequest = z
   .object({
     providerKind: ProviderKind,
-    label: z.string().trim().min(1).max(60),
+    label: z.string().trim().min(1).max(60).optional(),
     displayAlias: z.string().trim().max(14).nullable().optional(),
     authMode: AccountAuthMode,
     apiKey: z.string().trim().min(1).max(4096).optional(),

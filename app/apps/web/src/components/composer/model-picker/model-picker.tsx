@@ -14,7 +14,8 @@ import {
   effectiveAccountDisplayName,
   useProviderAccountsList,
 } from "@/lib/api/provider-accounts-api";
-import { useSetupStatus } from "@/lib/queries";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useOptionalSnapshotData, useSetupStatus } from "@/lib/queries";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { isCustom, withCustomModels } from "./custom";
 import { EffortColumn, focusEffort } from "./effort-column";
@@ -106,6 +107,11 @@ export function ModelPicker({
 }: ModelPickerProps) {
   const navigate = useNavigate();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const multiAccountLoginAvailable = isCapabilityAvailable(
+    capabilities,
+    "providers.multi_account_login",
+  );
   const accountsQuery = useProviderAccountsList({ enabled: accounts === undefined });
   const effectiveAccounts = accounts ?? accountsQuery.data?.accounts;
   const [open, setOpen] = useState(false);
@@ -486,7 +492,9 @@ export function ModelPicker({
             </div>
             {sessionAccount && (
               <p className="text-xs text-muted-foreground">
-                계정을 바꾸면 새 대화가 시작되며 이전 초안은 원래 계정에 보존됩니다.
+                {multiAccountLoginAvailable
+                  ? "계정을 바꾸면 새 대화가 시작되며 이전 초안은 원래 계정에 보존됩니다."
+                  : "현재 대화에 적용할 계정을 바꿉니다."}
               </p>
             )}
           </div>

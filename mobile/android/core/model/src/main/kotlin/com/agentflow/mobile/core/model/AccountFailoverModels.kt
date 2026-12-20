@@ -19,6 +19,14 @@ enum class AccountFailoverProvider(val wire: String, val displayName: String) {
     }
 }
 
+@Immutable data class AccountQuotaWindowSummary(
+    val id: String,
+    val label: String,
+    val remainingPercent: Int? = null,
+    val isLimited: Boolean = false,
+    val resetsAt: String? = null,
+)
+
 @Immutable data class ProviderAccountItem(
     val id: String,
     val provider: AccountFailoverProvider,
@@ -29,6 +37,8 @@ enum class AccountFailoverProvider(val wire: String, val displayName: String) {
     val remainingPercent: Int? = null,
     val isLimited: Boolean = false,
     val resetsAt: String? = null,
+    val quotaWindows: ImmutableList<AccountQuotaWindowSummary> = persistentListOf(),
+    val usageCheckedAt: String? = null,
     val displayAlias: String? = null,
     val defaultDisplayNumber: Int? = null,
     val verificationState: String? = null,
@@ -38,13 +48,14 @@ enum class AccountFailoverProvider(val wire: String, val displayName: String) {
     val unavailableReason: String? = null,
 ) {
     val isSubscriptionCli: Boolean get() = authMode == "subscription_cli"
+    val isApiKeyBilling: Boolean get() = authMode == "api_key"
     val displayLabel: String
         get() = displayAlias?.trim()?.takeIf { it.isNotEmpty() }
-            ?: label.trim().takeIf { it.isNotEmpty() }
             ?: defaultDisplayNumber?.let { "계정 $it" }
+            ?: label.trim().takeIf { it.isNotEmpty() }
             ?: id
     val isVerified: Boolean
-        get() = enabled && (verificationState == null || verificationState == "verified")
+        get() = enabled && verificationState == "verified"
 }
 
 @Immutable data class ProviderFailoverPolicyData(
@@ -75,6 +86,7 @@ enum class AccountFailoverProvider(val wire: String, val displayName: String) {
     val errorMessage: String? = null,
     val slices: ImmutableList<ProviderFailoverSlice> = AccountFailoverProjection.defaultSlices(),
     val allowConversationAccountSwitch: Boolean = false,
+    val selectedNewChatAccounts: ImmutableMap<AccountFailoverProvider, String> = persistentMapOf(),
 )
 
 @Immutable data class AccountRecoveryBanner(
@@ -120,7 +132,8 @@ object AccountRecoveryClassifier {
             )
             "usage_api_failed" -> AccountRecoveryBanner(
                 title = "지금은 사용량을 확인할 수 없어요",
-                detail = account.lastCheckedAt?.let { "마지막 확인 시각: $it" } ?: "마지막 확인 시각 정보 없음",
+                detail = (account.usageCheckedAt ?: account.lastCheckedAt)?.let { "마지막 사용량 확인 시각: $it" }
+                    ?: "마지막 사용량 확인 시각 정보 없음",
                 actionLabel = "다시 확인",
             )
             else -> when (account.verificationState) {

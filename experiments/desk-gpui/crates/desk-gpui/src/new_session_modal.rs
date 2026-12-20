@@ -28,7 +28,9 @@ use crate::model_picker::{
     normalize_selection, render_model_picker_anchored_overlay,
     render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
 };
-use crate::provider_accounts_view::is_provider_in_disabled_list;
+use crate::provider_accounts_view::{
+    effective_account_display_name, is_provider_in_disabled_list,
+};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors,
     primary_action_style, radius, space, status_badge, type_scale,
@@ -1638,15 +1640,17 @@ impl NewSessionState {
     }
 
     pub fn selected_account_label(&self) -> String {
+        let matching = self.accounts_for_selected_provider();
         self.selected_account_id
             .as_deref()
             .and_then(|aid| {
-                self.accounts
+                matching
                     .iter()
+                    .copied()
                     .find(|a| a.account.id == aid)
-                    .map(|a| a.account.label.clone())
+                    .map(|a| effective_account_display_name(a, &matching))
             })
-            .unwrap_or_else(|| "자동(우선순위)".to_string())
+            .unwrap_or_else(|| "프로젝트 기본 계정".to_string())
     }
 
     pub fn selected_project(&self) -> Option<&ProjectOption> {

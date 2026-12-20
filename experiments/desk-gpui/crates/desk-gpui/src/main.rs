@@ -2483,6 +2483,7 @@ pub struct DeskApp {
     last_workspace_mode: CenterMode,
     pub project_tab: ProjectTab,
     projects: Vec<ProjectOverview>,
+    project_default_accounts: HashMap<String, std::collections::BTreeMap<String, String>>,
     archived_project_ids: HashSet<String>,
     pub active_project_id: Option<String>,
     orchestrator_session_id: Option<String>,
@@ -5311,6 +5312,7 @@ impl DeskApp {
             last_workspace_mode: center_mode,
             project_tab: ProjectTab::Chat,
             projects: Vec::new(),
+            project_default_accounts: HashMap::new(),
             archived_project_ids: HashSet::new(),
             active_project_id: None,
             orchestrator_session_id: None,
@@ -6331,11 +6333,98 @@ impl DeskApp {
         } else {
             thread_pane::PickerScope::Home
         };
+        let (active_account_label, can_switch_account_new_session) =
+            self.resolve_thread_active_account_indicator(selection.as_ref());
         self.thread_pane.update(cx, |pane, cx| {
             pane.set_provider_registry(thread_registry, cx);
             pane.set_model_picker_state(scope, catalog, selection, false, cx);
             pane.set_auth_needed_providers(auth_needed, cx);
+            pane.set_active_account_indicator(
+                active_account_label,
+                can_switch_account_new_session,
+                cx,
+            );
         });
+    }
+
+    fn resolve_thread_active_account_indicator(
+        &self,
+        selection: Option<&ModelSelection>,
+    ) -> (Option<String>, bool) {
+        let provider_id = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.sessions_meta.get(sid))
+            .map(|m| m.provider.as_str())
+            .or_else(|| selection.map(|s| s.provider.as_str()));
+        let Some(provider_raw) = provider_id else {
+            return (None, false);
+        };
+        let norm_provider = self.provider_registry.normalize_or_raw(provider_raw);
+        let same_provider: Vec<&desk_protocol::ProviderAccountWithStatus> = self
+            .provider_accounts_state
+            .accounts
+            .iter()
+            .filter(|a| {
+                a.account.archived_at.is_none()
+                    && self
+                        .provider_registry
+                        .normalize_or_raw(&a.account.provider_kind)
+                        == norm_provider
+            })
+            .collect();
+        if same_provider.is_empty() {
+            return (None, false);
+        }
+        let session_acct_id = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.sessions_meta.get(sid))
+            .and_then(|m| m.account_id.as_deref());
+        let project_default_id = self
+            .active_project_id
+            .as_deref()
+            .and_then(|pid| self.project_default_accounts.get(pid))
+            .and_then(|map| map.get(&norm_provider))
+            .map(String::as_str);
+        let target_id = session_acct_id.or(project_default_id);
+        let target = target_id
+            .and_then(|tid| same_provider.iter().copied().find(|a| a.account.id == tid))
+            .or_else(|| same_provider.iter().copied().find(|a| a.account.enabled))
+            .or_else(|| same_provider.first().copied());
+        let label = target.map(|item| {
+            crate::provider_accounts_view::effective_account_display_name(item, &same_provider)
+        });
+        let enabled_count = same_provider.iter().filter(|a| a.account.enabled).count();
+        let can_switch =
+            self.provider_accounts_state.multi_account_login_available && enabled_count > 1;
+        (label, can_switch)
+    }
+
+    fn sync_provider_accounts_project_context(&mut self) {
+        let selected_id = self
+            .active_project_id
+            .clone()
+            .or_else(|| self.projects.first().map(|p| p.id.clone()));
+        if let Some(pid) = selected_id {
+            self.provider_accounts_state.active_project_id = Some(pid.clone());
+            self.provider_accounts_state.active_project_name = self
+                .projects
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.name.clone());
+            self.provider_accounts_state.active_project_default_accounts = self
+                .project_default_accounts
+                .get(&pid)
+                .cloned()
+                .unwrap_or_default();
+        } else {
+            self.provider_accounts_state.active_project_id = None;
+            self.provider_accounts_state.active_project_name = None;
+            self.provider_accounts_state
+                .active_project_default_accounts
+                .clear();
+        }
     }
 
     fn provider_reauth_info(&self, provider_id: &str) -> (bool, Option<String>) {
@@ -6933,6 +7022,9 @@ impl DeskApp {
     fn choose_settings_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.provider_accounts_state.accounts_collapsed =
             page == SettingsPage::Native(SettingsTab::Models);
+        if page == SettingsPage::Native(SettingsTab::Models) {
+            self.sync_provider_accounts_project_context();
+        }
         self.settings_page = page;
         self.settings_detail_open = true;
         self.settings_scroll.set_offset(Point::default());
@@ -7205,16 +7297,20 @@ impl DeskApp {
         connection: u64,
         cx: &mut Context<Self>,
     ) -> Entity<AddAccountModal> {
-        let backend = backend.clone();
+        let create_backend = backend.clone();
+        let rename_backend = backend.clone();
         let close_tx = backend.ui_tx.clone();
         cx.new(move |cx| {
             AddAccountModal::new(
                 cx,
-                Arc::new(move |req| backend.create_provider_account(connection, req)),
+                Arc::new(move |req| create_backend.create_provider_account(connection, req)),
                 Arc::new(move || {
                     let _ = close_tx.try_send(BackendMsg::CloseAddAccountModal(connection));
                 }),
             )
+            .with_rename_handler(Arc::new(move |account_id, alias| {
+                rename_backend.rename_provider_account_alias(connection, account_id, alias);
+            }))
         })
     }
 
@@ -12201,6 +12297,7 @@ impl DeskApp {
                         modal.state.sync_accounts(list.accounts);
                     });
                     self.sync_picker_auth_needed(cx);
+                    self.sync_thread_model_picker(cx);
                     cx.notify();
                 }
                 Err(err) => {
@@ -12412,11 +12509,27 @@ impl DeskApp {
                         }
                     }
                     self.provider_accounts_state.pending_impact = None;
+                    if self.show_add_account_modal
+                        && self.add_account_modal.read(cx).state.is_rename_mode()
+                    {
+                        self.show_add_account_modal = false;
+                        self.schedule_workspace_focus();
+                    }
                     self.backend.refresh_provider_accounts();
+                    self.backend.refresh_snapshot();
                     if self.center_mode == CenterMode::Reports {
                         self.backend.load_usage_server_limits();
                     }
                     self.backend.refresh_usage_limits();
+                } else if self.show_add_account_modal
+                    && self.add_account_modal.read(cx).state.is_rename_mode()
+                {
+                    let err_msg = res.as_ref().err().cloned();
+                    self.add_account_modal.update(cx, |m, cx| {
+                        m.state.submitting = false;
+                        m.state.error_message = err_msg;
+                        cx.notify();
+                    });
                 }
                 if !is_latest {
                     return;
@@ -12445,9 +12558,22 @@ impl DeskApp {
                         account_id,
                         mode,
                         loading: true,
+                        submitting: false,
                         impact: None,
                         error: None,
                     });
+                cx.notify();
+            }
+            BackendMsg::ProviderAccountImpactSubmitting(_, request, account_id, mode) => {
+                if !self.backend.latest_account_action(request) {
+                    return;
+                }
+                if let Some(dialog) = &mut self.provider_accounts_state.pending_impact
+                    && dialog.account_id == account_id
+                    && dialog.mode == mode
+                {
+                    dialog.submitting = true;
+                }
                 cx.notify();
             }
             BackendMsg::ProviderAccountImpactLoaded(_, request, account_id, mode, res) => {
@@ -12459,6 +12585,7 @@ impl DeskApp {
                         account_id,
                         mode,
                         loading: false,
+                        submitting: false,
                         impact: res.as_ref().ok().cloned(),
                         error: res.err(),
                     });
@@ -12749,11 +12876,40 @@ impl DeskApp {
                 self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
                 let host_kind = self.provider_accounts_state.host_kind;
                 let account_registry = self.provider_registry.clone();
+                let existing_accounts = self.provider_accounts_state.accounts.clone();
                 self.show_add_account_modal = true;
                 self.pending_add_account_focus = true;
                 self.add_account_modal.update(cx, |m, cx| {
                     m.state.set_registry(account_registry);
-                    m.state.reset(host_kind);
+                    m.state.reset_with_accounts(host_kind, existing_accounts);
+                    m.theme_mode = self.theme_mode;
+                    cx.notify();
+                });
+                cx.notify();
+            }
+            BackendMsg::OpenRenameAliasModal(connection, account_id) => {
+                let Some(target) = self
+                    .provider_accounts_state
+                    .accounts
+                    .iter()
+                    .find(|item| item.account.id == account_id)
+                    .cloned()
+                else {
+                    return;
+                };
+                self.add_account_modal = Self::new_account_modal(&self.backend, connection, cx);
+                let account_registry = self.provider_registry.clone();
+                let existing_accounts = self.provider_accounts_state.accounts.clone();
+                self.show_add_account_modal = true;
+                self.pending_add_account_focus = true;
+                self.add_account_modal.update(cx, |m, cx| {
+                    m.state.set_registry(account_registry);
+                    m.state.open_rename_alias(
+                        target.account.id.clone(),
+                        target.account.provider_kind.clone(),
+                        target.account.display_alias.as_deref(),
+                        existing_accounts,
+                    );
                     m.theme_mode = self.theme_mode;
                     cx.notify();
                 });
@@ -13596,7 +13752,14 @@ impl DeskApp {
                 .unwrap_or(serde_json::Value::Null);
             self.af_workflow_defaults =
                 af_workflow_codec::parse_workflow_defaults_from_settings(&registry, &snap.settings);
+            self.project_default_accounts = snap
+                .projects
+                .iter()
+                .map(|p| (p.id.clone(), p.default_accounts.clone()))
+                .collect();
             self.provider_accounts_state.sync_from_snapshot(snap);
+            self.provider_accounts_state
+                .sync_active_project(self.active_project_id.as_deref(), &snap.projects);
             let role_providers = self.enabled_picker_providers();
             self.settings_pane
                 .update(cx, |pane, _| pane.role_providers = role_providers);
@@ -14274,6 +14437,7 @@ impl DeskApp {
             self.active_project_id = self.projects.first().map(|p| p.id.clone());
             self.sync_self_improvement_project_scope();
         }
+        self.sync_provider_accounts_project_context();
         if self.center_mode == CenterMode::Automations {
             let pid = self.active_project_id.clone();
             let pname = pid
@@ -18978,6 +19142,12 @@ impl DeskApp {
                         ProviderSettingsAction::OpenAddAccount => {
                             let _ =
                                 ui_tx.try_send(BackendMsg::OpenAddAccountModal(view_generation));
+                        }
+                        ProviderSettingsAction::OpenRenameAlias { account_id } => {
+                            let _ = ui_tx.try_send(BackendMsg::OpenRenameAliasModal(
+                                view_generation,
+                                account_id,
+                            ));
                         }
                         ProviderSettingsAction::SelectTab(tab) => {
                             let _ = ui_tx.try_send(BackendMsg::ProviderSettingsTabSelected(tab));

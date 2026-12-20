@@ -6634,6 +6634,7 @@ pub fn measure_settings_pane_layout_in_window(
         default_provider: Some("claude".to_string()),
         default_model: Some("opus".to_string()),
         default_effort: Some("medium".to_string()),
+        default_accounts: Default::default(),
         autonomy: Some("auto".to_string()),
         autonomy_mode: "assisted".to_string(),
         factory_limits: None,
@@ -7178,33 +7179,14 @@ pub fn measure_settings_pane_layout_in_window(
                         }
                     }
                     if tab == SettingsTab::Models {
-                        let toggle_bounds: Vec<Bounds<Pixels>> = probed
+                        let failover_toggle_count = probed
                             .iter()
                             .filter(|(tag, _)| tag.starts_with("account-failover-toggles["))
-                            .map(|(_, b)| *b)
-                            .collect();
-                        if toggle_bounds.len() != ACCOUNT_FAILOVER_PROVIDERS.len() {
+                            .count();
+                        if failover_toggle_count != 0 {
                             return Err(format!(
-                                "expected {} account-failover-toggles, got {} on Models at {win_w}x{win_h} ({mode:?})",
-                                ACCOUNT_FAILOVER_PROVIDERS.len(),
-                                toggle_bounds.len()
+                                "expected 0 legacy account-failover-toggles on Models, got {failover_toggle_count} at {win_w}x{win_h} ({mode:?})"
                             ));
-                        }
-                        for (i, tb) in toggle_bounds.iter().enumerate() {
-                            let tw = f32::from(tb.size.width);
-                            let th = f32::from(tb.size.height);
-                            if tw < 64.0 || !(16.0..=38.0).contains(&th) {
-                                return Err(format!(
-                                    "account-failover-toggle #{i} wrapped or crushed ({tw:.1}x{th:.1}) on Models at {win_w}x{win_h} ({mode:?})"
-                                ));
-                            }
-                            for (j, other) in toggle_bounds.iter().enumerate().take(i) {
-                                if bounds_overlap(tb, other) {
-                                    return Err(format!(
-                                        "account-failover-toggles #{j} and #{i} overlap on Models at {win_w}x{win_h} ({mode:?})"
-                                    ));
-                                }
-                            }
                         }
                     }
                     if tab == SettingsTab::Environment {
@@ -7481,6 +7463,7 @@ mod tests {
             default_provider: None,
             default_model: None,
             default_effort: None,
+            default_accounts: Default::default(),
             autonomy: None,
             autonomy_mode: "assisted".to_string(),
             factory_limits: None,

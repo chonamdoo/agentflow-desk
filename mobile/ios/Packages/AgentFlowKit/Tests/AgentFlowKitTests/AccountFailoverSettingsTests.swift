@@ -1,10 +1,80 @@
-import AgentFlowData
+@testable import AgentFlowData
 import AgentFlowDomain
 import Foundation
 import Security
 import XCTest
 
+private final class SimulatedKeychainBackend: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: Data] = [:]
+    var readStatusOverride: OSStatus?
+    var updateStatusOverride: OSStatus?
+    var deleteCallCount = 0
+
+    func makeOperations() -> KeychainOperations {
+        KeychainOperations(
+            copyMatching: { [self] query in
+                lock.lock()
+                defer { lock.unlock() }
+                if let status = readStatusOverride {
+                    return (status, nil)
+                }
+                let account = (query[kSecAttrAccount as String] as? String) ?? ""
+                if let data = entries[account] {
+                    return (errSecSuccess, data)
+                }
+                return (errSecItemNotFound, nil)
+            },
+            update: { [self] query, attrs in
+                lock.lock()
+                defer { lock.unlock() }
+                if let status = updateStatusOverride {
+                    return status
+                }
+                let account = (query[kSecAttrAccount as String] as? String) ?? ""
+                guard entries[account] != nil else {
+                    return errSecItemNotFound
+                }
+                guard let data = attrs[kSecValueData as String] as? Data else {
+                    return errSecParam
+                }
+                entries[account] = data
+                return errSecSuccess
+            },
+            add: { [self] attrs in
+                lock.lock()
+                defer { lock.unlock() }
+                let account = (attrs[kSecAttrAccount as String] as? String) ?? ""
+                guard entries[account] == nil else {
+                    return errSecDuplicateItem
+                }
+                guard let data = attrs[kSecValueData as String] as? Data else {
+                    return errSecParam
+                }
+                entries[account] = data
+                return errSecSuccess
+            },
+            delete: { [self] query in
+                lock.lock()
+                defer { lock.unlock() }
+                deleteCallCount += 1
+                let account = (query[kSecAttrAccount as String] as? String) ?? ""
+                entries.removeValue(forKey: account)
+                return errSecSuccess
+            }
+        )
+    }
+}
+
 final class AccountFailoverSettingsTests: XCTestCase {
+    private let defaultsProfilesKey = "agentflow.remote.profiles.v1"
+    private let defaultsActiveKey = "agentflow.remote.activeProfileId.v1"
+
+    override func tearDown() {
+        UserDefaults.standard.removeObject(forKey: defaultsProfilesKey)
+        UserDefaults.standard.removeObject(forKey: defaultsActiveKey)
+        super.tearDown()
+    }
 
     func testDisplayAliasAndRecoveryClassificationMatchContract() {
         let aliased = ProviderAccountItem(
@@ -17,6 +87,11 @@ final class AccountFailoverSettingsTests: XCTestCase {
             remainingPercent: 64,
             isLimited: false,
             resetsAt: "2026-12-20T09:00:00Z",
+            quotaWindows: [
+                AccountQuotaWindowSummary(id: "5h", label: "5시간 한도", remainingPercent: 64, isLimited: false, resetsAt: "2026-12-20T09:00:00Z"),
+                AccountQuotaWindowSummary(id: "weekly", label: "주간 한도", remainingPercent: 88, isLimited: false, resetsAt: "2026-12-27T00:00:00Z")
+            ],
+            usageCheckedAt: "2026-12-20T05:10:00Z",
             displayAlias: "노을",
             defaultDisplayNumber: 2,
             verificationState: "verified",
@@ -26,21 +101,37 @@ final class AccountFailoverSettingsTests: XCTestCase {
         )
         XCTAssertEqual(aliased.displayLabel, "노을")
         XCTAssertTrue(aliased.isVerified)
+        XCTAssertEqual(aliased.quotaWindows.count, 2)
+        XCTAssertEqual(aliased.usageCheckedAt, "2026-12-20T05:10:00Z")
+        XCTAssertEqual(aliased.lastCheckedAt, "2026-12-20T05:00:00Z")
         XCTAssertNil(AccountRecoveryClassifier.classify(aliased))
 
         let fallbackNumber = ProviderAccountItem(
             id: "cx3",
             provider: .codex,
-            label: "",
+            label: "legacy-id",
             authMode: "subscription_cli",
             enabled: true,
             priority: 2,
             defaultDisplayNumber: 3,
-            verificationState: "unverified"
+            verificationState: nil
         )
         XCTAssertEqual(fallbackNumber.displayLabel, "계정 3")
         XCTAssertFalse(fallbackNumber.isVerified)
-        XCTAssertEqual(AccountRecoveryClassifier.classify(fallbackNumber)?.title, "계정 미확인")
+
+        let unverified = ProviderAccountItem(
+            id: "cx4",
+            provider: .codex,
+            label: "",
+            authMode: "subscription_cli",
+            enabled: true,
+            priority: 3,
+            defaultDisplayNumber: 4,
+            verificationState: "unverified"
+        )
+        XCTAssertEqual(unverified.displayLabel, "계정 4")
+        XCTAssertFalse(unverified.isVerified)
+        XCTAssertEqual(AccountRecoveryClassifier.classify(unverified)?.title, "계정 미확인")
 
         let expired = ProviderAccountItem(
             id: "cl2",
@@ -87,11 +178,11 @@ final class AccountFailoverSettingsTests: XCTestCase {
         XCTAssertTrue(FailoverNoticeCopy.limitReachedBody(provider: "Codex", resetsAt: "16:20").contains("16:20"))
     }
 
-    func testReducerKeepsAutoSwitchDisabledAndPropagatesMobileSwitchSetting() {
+    func testReducerPropagatesMobileSwitchSettingAndTracksSelectedAccount() {
         let reducer = AccountFailoverReducer()
         let acct1 = ProviderAccountItem(id: "cx1", provider: .codex, label: "계정 1", authMode: "subscription_cli", enabled: true, priority: 0, defaultDisplayNumber: 1, verificationState: "verified")
         let acct2 = ProviderAccountItem(id: "cx2", provider: .codex, label: "계정 2", authMode: "subscription_cli", enabled: true, priority: 1, displayAlias: "새벽", defaultDisplayNumber: 2, verificationState: "verified")
-        let acct3 = ProviderAccountItem(id: "cx3", provider: .codex, label: "계정 3", authMode: "subscription_cli", enabled: true, priority: 2, defaultDisplayNumber: 3, verificationState: "verified")
+        let acct3 = ProviderAccountItem(id: "cx3", provider: .codex, label: "계정 3", authMode: "subscription_cli", enabled: true, priority: 2, defaultDisplayNumber: 3, verificationState: "unverified")
 
         let loadResult = reducer.reduce(state: AccountFailoverState(), intent: .load)
         let loaded = reducer.reduce(
@@ -112,28 +203,61 @@ final class AccountFailoverSettingsTests: XCTestCase {
         XCTAssertEqual(codexSlice?.autoSwitchOnLimit, false)
         XCTAssertEqual(codexSlice?.allAccounts.map(\.displayLabel), ["계정 1", "새벽", "계정 3"])
 
-        let noOpPatch = reducer.reduce(state: loaded, intent: .setAutoSwitch(provider: .codex, enabled: true))
-        XCTAssertTrue(noOpPatch.effects.isEmpty)
-        XCTAssertEqual(noOpPatch.state.settingsSlice.slices.first { $0.provider == .codex }?.autoSwitchOnLimit, false)
+        let picked = reducer.reduce(state: loaded, intent: .selectConversationAccount(provider: .codex, accountId: "cx2")).state
+        XCTAssertEqual(picked.settingsSlice.selectedNewChatAccounts[.codex], "cx2")
+
+        let unverifiedPick = reducer.reduce(state: picked, intent: .selectConversationAccount(provider: .codex, accountId: "cx3")).state
+        XCTAssertEqual(unverifiedPick.settingsSlice.selectedNewChatAccounts[.codex], "cx2")
+
+        let reset = reducer.reduce(state: picked, intent: .resetForConnectionChange).state
+        XCTAssertTrue(reset.settingsSlice.selectedNewChatAccounts.isEmpty)
     }
 
-    func testKeychainStorePreservesExistingTokenOnWriteErrorAndDistinguishesLockedRead() throws {
-        let store = InMemoryTokenStore()
-        try store.saveToken("original-token", forKey: "host-1")
-        XCTAssertEqual(store.loadTokenResult(forKey: "host-1"), .found("original-token"))
+    func testKeychainTokenStorePreservesTokenOnWriteErrorAndHostGuardThrowsKeychainLocked() async throws {
+        let backend = SimulatedKeychainBackend()
+        let store = KeychainTokenStore(service: "app.agentflow.ios.test", ops: backend.makeOperations())
+        try store.saveToken("original-token", forKey: "token.host-1")
+        XCTAssertEqual(store.loadTokenResult(forKey: "token.host-1"), .found("original-token"))
 
-        store.simulatedWriteError = errSecInteractionNotAllowed
-        XCTAssertThrowsError(try store.saveToken("replacement-token", forKey: "host-1"))
-        store.simulatedWriteError = nil
-        XCTAssertEqual(store.loadTokenResult(forKey: "host-1"), .found("original-token"))
+        backend.updateStatusOverride = errSecInteractionNotAllowed
+        XCTAssertThrowsError(try store.saveToken("replacement-token", forKey: "token.host-1"))
+        XCTAssertEqual(backend.deleteCallCount, 0)
+        backend.updateStatusOverride = nil
+        XCTAssertEqual(store.loadTokenResult(forKey: "token.host-1"), .found("original-token"))
 
-        store.simulatedReadError = errSecInteractionNotAllowed
-        XCTAssertEqual(
-            store.loadTokenResult(forKey: "host-1"),
-            .lockedOrUnavailable(errSecInteractionNotAllowed)
+        let profileStore = RemoteProfileStore(
+            tokenStore: store,
+            apiClient: AgentFlowAPIClient(session: URLSession(configuration: .ephemeral))
         )
-        store.simulatedReadError = nil
-        XCTAssertEqual(store.loadTokenResult(forKey: "host-1"), .found("original-token"))
-        XCTAssertEqual(store.loadTokenResult(forKey: "missing"), .notFound)
+        let url = try XCTUnwrap(URL(string: "https://host-1.tail.ts.net"))
+        let profile = RemoteHostProfile(
+            id: "host-1",
+            label: "Host 1",
+            baseURL: url,
+            environmentId: "env-1",
+            scope: .standard,
+            transport: nil
+        )
+        try await profileStore.saveProfile(profile, bearerToken: "original-token")
+
+        backend.readStatusOverride = errSecInteractionNotAllowed
+        do {
+            _ = try await profileStore.activeRequestContext()
+            XCTFail("Expected DomainError.keychainLocked")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .keychainLocked(errSecInteractionNotAllowed))
+        }
+
+        do {
+            _ = try await profileStore.boundRequestContext(for: profile, requireWrite: false)
+            XCTFail("Expected DomainError.keychainLocked")
+        } catch let error as DomainError {
+            XCTAssertEqual(error, .keychainLocked(errSecInteractionNotAllowed))
+        }
+
+        backend.readStatusOverride = nil
+        let context = try await profileStore.boundRequestContext(for: profile, requireWrite: false)
+        XCTAssertEqual(context.token, "original-token")
+        XCTAssertEqual(store.loadTokenResult(forKey: "token.missing"), .notFound)
     }
 }

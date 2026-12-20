@@ -783,7 +783,7 @@ async fn assert_subscription_layout(
                 .block_on(client.create_provider_account(
                     &desk_protocol::CreateProviderAccountRequest {
                         provider_kind: "claude".into(),
-                        label: "Journey".into(),
+                        label: Some("Journey".into()),
                         display_alias: None,
                         auth_mode: desk_protocol::ProviderAccountAuthMode::SubscriptionCli,
                         profile_isolation: Some("isolated_dir".into()),

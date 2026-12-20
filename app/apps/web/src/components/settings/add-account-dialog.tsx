@@ -111,8 +111,7 @@ export function AddAccountDialog({
     try {
       const created = await client.providerAccounts.create({
         providerKind: effectiveProvider,
-        label: validation.resolvedDisplay,
-        ...(validation.alias ? { displayAlias: validation.alias } : {}),
+        ...(validation.alias ? { label: validation.alias, displayAlias: validation.alias } : {}),
         authMode: resolvedAuthMode,
         ...(resolvedAuthMode === "subscription_cli" ? { profileIsolation: "isolated_dir" } : {}),
         ...(resolvedAuthMode === "api_key" ? { apiKey: apiKey.trim() } : {}),

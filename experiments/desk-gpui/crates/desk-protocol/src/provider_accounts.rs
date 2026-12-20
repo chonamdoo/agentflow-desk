@@ -352,7 +352,8 @@ pub struct ProviderAccountsListResponse {
 #[serde(rename_all = "camelCase")]
 pub struct CreateProviderAccountRequest {
     pub provider_kind: String,
-    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_alias: Option<String>,
     pub auth_mode: ProviderAccountAuthMode,
@@ -948,7 +949,7 @@ mod tests {
         let created = client
             .create_provider_account(&CreateProviderAccountRequest {
                 provider_kind: "agy".to_string(),
-                label: "AGY Work".to_string(),
+                label: Some("AGY Work".to_string()),
                 display_alias: None,
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: Some("isolated_dir".to_string()),
@@ -1031,7 +1032,7 @@ mod tests {
     fn create_provider_account_request_serializes_profile_isolation_only_when_present() {
         let isolated = CreateProviderAccountRequest {
             provider_kind: "codex".to_string(),
-            label: "Codex Isolated".to_string(),
+            label: Some("Codex Isolated".to_string()),
             display_alias: None,
             auth_mode: ProviderAccountAuthMode::SubscriptionCli,
             profile_isolation: Some("isolated_dir".to_string()),
@@ -1048,7 +1049,7 @@ mod tests {
 
         let api_key = CreateProviderAccountRequest {
             provider_kind: "claude".to_string(),
-            label: "Claude Key".to_string(),
+            label: Some("Claude Key".to_string()),
             display_alias: None,
             auth_mode: ProviderAccountAuthMode::ApiKey,
             profile_isolation: None,

@@ -2428,8 +2428,23 @@ public struct ProviderAccountDetailDTO: Decodable, Sendable {
     public let priority, defaultDisplayNumber: Int?
 }
 
+public struct ProviderAccountUsageMetaDTO: Decodable, Sendable {
+    public let fetchedAt: String?
+    public let validity: String?
+    public let unavailableReason: String?
+}
+
+public struct ProviderAccountQuotaSnapshotDTO: Decodable, Sendable {
+    public let windows: [UsageLimitsDTO.Window]?
+    public let worstRemainingPercent: Double?
+    public let status: String?
+    public let resetsAt: FlexibleTimestamp?
+}
+
 public struct ProviderAccountStatusDTO: Decodable, Sendable {
     public let accountId, authState, verificationState, isolationStatus, failureClass, lastCheckedAt: String?
+    public let quotaSnapshot: ProviderAccountQuotaSnapshotDTO?
+    public let usage: ProviderAccountUsageMetaDTO?
 }
 
 public struct ProviderAccountEnvelopeDTO: Decodable, Sendable {

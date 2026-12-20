@@ -31,6 +31,7 @@ fn sample_project(id: &str, name: &str) -> Project {
         default_provider: Some("claude".to_string()),
         default_model: None,
         default_effort: None,
+        default_accounts: Default::default(),
         autonomy: None,
         autonomy_mode: "assisted".to_string(),
         factory_limits: None,

@@ -61,6 +61,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverUiState
+import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.BudgetLevel
 import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
@@ -122,10 +123,7 @@ fun SettingsScreen(
     bots: List<BotSummary> = emptyList(),
     accountFailoverState: () -> AccountFailoverUiState = { AccountFailoverUiState() },
     onLoadAccountFailover: () -> Unit = {},
-    onToggleAccountFailover: (AccountFailoverProvider, Boolean) -> Unit = { _, _ -> },
-    onMoveBackupAccount: (AccountFailoverProvider, String, Int) -> Unit = { _, _, _ -> },
-    onAddBackupAccount: (AccountFailoverProvider, String) -> Unit = { _, _ -> },
-    onRemoveBackupAccount: (AccountFailoverProvider, String) -> Unit = { _, _ -> },
+    onSelectConversationAccount: ((ProviderAccountItem) -> Unit)? = null,
     updatesState: UpdatesUiState? = null,
     onRefreshUpdates: (() -> Unit)? = null,
     onRequestProviderCliUpdate: ((CliProviderId) -> Unit)? = null,
@@ -403,15 +401,13 @@ fun SettingsScreen(
                     else SettingsRow("연결을 확인하세요", onClick = onOpenPairing)
                 }
                 item(key = "account-failover-panel", contentType = "account-failover-panel") {
+                    val allowSwitch = writable && accountFailoverState().allowConversationAccountSwitch
                     AccountFailoverSectionPanel(
                         stateProvider = accountFailoverState,
                         onRetryLoad = onLoadAccountFailover,
-                        onToggleAutoSwitch = onToggleAccountFailover,
-                        onMoveBackup = onMoveBackupAccount,
-                        onAddBackup = onAddBackupAccount,
-                        onRemoveBackup = onRemoveBackupAccount,
                         hostName = host.displayName,
-                        canSwitchConversationAccount = writable && accountFailoverState().allowConversationAccountSwitch,
+                        canSwitchConversationAccount = allowSwitch,
+                        onSelectConversationAccount = if (allowSwitch) onSelectConversationAccount else null,
                     )
                 }
             }

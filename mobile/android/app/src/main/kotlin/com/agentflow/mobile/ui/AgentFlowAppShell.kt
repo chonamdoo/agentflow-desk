@@ -1260,10 +1260,7 @@ fun AgentFlowAppShell(
                         bots = snapshot?.bots.orEmpty(),
                         accountFailoverState = { accountFailoverState },
                         onLoadAccountFailover = settingsViewModel::loadAccountFailover,
-                        onToggleAccountFailover = settingsViewModel::setAutoSwitchOnLimit,
-                        onMoveBackupAccount = settingsViewModel::moveBackupAccount,
-                        onAddBackupAccount = settingsViewModel::addBackupAccount,
-                        onRemoveBackupAccount = settingsViewModel::removeBackupAccount,
+                        onSelectConversationAccount = settingsViewModel::selectConversationAccount,
                         projects = snapshot?.projects.orEmpty(),
                     )
                 }
@@ -1426,7 +1423,6 @@ fun AgentFlowAppShell(
     activeLimitNotice?.let { limitNotice ->
         LimitNoticeDialog(
             notice = limitNotice,
-            onEnableAutoSwitch = { settingsViewModel.enableAutoSwitchFromLimitNotice(limitNotice) },
             onOpenSettings = {
                 settingsViewModel.dismissLimitNotice()
                 push(AppDestination.Settings())

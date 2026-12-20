@@ -20,7 +20,7 @@ import {
   Terminal,
   Unlink,
 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
 import { SubscriptionStrip } from "@/components/shell/sidebar/subscription-strip";
@@ -451,6 +451,7 @@ export function ProviderAccountsSettings({
   const [impactLoading, setImpactLoading] = useState(false);
   const [impactError, setImpactError] = useState<string | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const impactRequestSeqRef = useRef(0);
 
   const [prevInitialTab, setPrevInitialTab] = useState(initialTab);
   if (initialTab !== prevInitialTab) {
@@ -641,17 +642,26 @@ export function ProviderAccountsSettings({
   };
 
   const openImpactDialog = async (accountId: string, mode: "logout" | "disconnect") => {
+    const requestSeq = ++impactRequestSeqRef.current;
     setImpactDialog({ accountId, mode });
     setImpactData(null);
     setImpactError(null);
     setImpactLoading(true);
     try {
       const impact = await client.providerAccounts.getImpact(accountId);
+      if (impactRequestSeqRef.current !== requestSeq || impact.accountId !== accountId) {
+        return;
+      }
       setImpactData(impact);
     } catch (error) {
+      if (impactRequestSeqRef.current !== requestSeq) {
+        return;
+      }
       setImpactError(formatProviderAccountMutationError(error, "영향 범위를 불러오지 못했습니다."));
     } finally {
-      setImpactLoading(false);
+      if (impactRequestSeqRef.current === requestSeq) {
+        setImpactLoading(false);
+      }
     }
   };
 
@@ -1427,7 +1437,10 @@ export function ProviderAccountsSettings({
       <Dialog
         open={impactDialog !== null}
         onOpenChange={(open) => {
-          if (!open && !confirmBusy) setImpactDialog(null);
+          if (!open && !confirmBusy) {
+            impactRequestSeqRef.current += 1;
+            setImpactDialog(null);
+          }
         }}
       >
         <DialogContent className="sm:max-w-lg" data-testid="account-impact-dialog">

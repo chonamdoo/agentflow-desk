@@ -507,6 +507,21 @@ data class ProviderAccountDetailDto(
 )
 
 @Serializable
+data class ProviderAccountUsageMetaDto(
+    val fetchedAt: String? = null,
+    val validity: String? = null,
+    val unavailableReason: String? = null,
+)
+
+@Serializable
+data class ProviderAccountQuotaSnapshotDto(
+    val windows: List<RateLimitWindowDto> = emptyList(),
+    val worstRemainingPercent: Double? = null,
+    val status: String = "unknown",
+    val resetsAt: String? = null,
+)
+
+@Serializable
 data class ProviderAccountStatusDto(
     val accountId: String = "",
     val authState: String = "unknown",
@@ -514,6 +529,8 @@ data class ProviderAccountStatusDto(
     val isolationStatus: String? = null,
     val failureClass: String? = null,
     val lastCheckedAt: String? = null,
+    val quotaSnapshot: ProviderAccountQuotaSnapshotDto? = null,
+    val usage: ProviderAccountUsageMetaDto? = null,
 )
 
 @Serializable

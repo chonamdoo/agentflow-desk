@@ -735,6 +735,12 @@ pub enum BackendMsg {
         String,
         crate::provider_accounts_view::AccountImpactActionMode,
     ),
+    ProviderAccountImpactSubmitting(
+        u64,
+        u64,
+        String,
+        crate::provider_accounts_view::AccountImpactActionMode,
+    ),
     ProviderAccountImpactLoaded(
         u64,
         u64,
@@ -775,6 +781,7 @@ pub enum BackendMsg {
     CopyProviderLoginCommand(String),
     OpenProviderLoginCommandInTerminal(AccountLoginCommandResponse),
     OpenAddAccountModal(u64),
+    OpenRenameAliasModal(u64, String),
     CloseAddAccountModal(u64),
     OpenSettingsFromToast,
     DismissFailoverToast,
@@ -1015,6 +1022,7 @@ impl BackendMsg {
             | Self::ProviderAccountProbeStarted(generation, ..)
             | Self::ProviderAccountActionResult(generation, ..)
             | Self::ProviderAccountImpactStarted(generation, ..)
+            | Self::ProviderAccountImpactSubmitting(generation, ..)
             | Self::ProviderAccountImpactLoaded(generation, ..)
             | Self::ProviderCliUpdateLoaded { generation, .. }
             | Self::ProviderCliReinstallStarted { generation, .. }
@@ -1037,6 +1045,7 @@ impl BackendMsg {
                 ..
             }
             | Self::OpenAddAccountModal(generation)
+            | Self::OpenRenameAliasModal(generation, _)
             | Self::CloseAddAccountModal(generation)
             | Self::ServerReady { generation, .. }
             | Self::HostStatusLoaded {
@@ -4132,6 +4141,12 @@ impl BackendController {
             return;
         };
         let tx = self.ui_tx.clone();
+        let _ = tx.try_send(BackendMsg::ProviderAccountImpactSubmitting(
+            generation,
+            request,
+            account_id.clone(),
+            mode,
+        ));
         self.runtime.spawn(async move {
             let fresh = match client.get_provider_account_impact(&account_id).await {
                 Ok(impact) => impact,
@@ -4151,9 +4166,11 @@ impl BackendController {
             };
             let busy =
                 fresh.blocking_work.running_turns > 0 || fresh.blocking_work.pending_approvals > 0;
-            let unsupported = mode
+            let unsupported = (mode
                 == crate::provider_accounts_view::AccountImpactActionMode::Logout
-                && !fresh.capabilities.individual_logout_supported;
+                && !fresh.capabilities.individual_logout_supported)
+                || (mode == crate::provider_accounts_view::AccountImpactActionMode::Disconnect
+                    && !fresh.capabilities.disconnect_supported);
             if busy
                 || unsupported
                 || crate::provider_accounts_view::impact_snapshot_changed(&expected_impact, &fresh)
@@ -4168,7 +4185,14 @@ impl BackendController {
                     ))
                     .await;
                 let notice = if unsupported {
-                    "이 서비스는 공식 개별 로그아웃을 지원하지 않습니다.".to_string()
+                    match mode {
+                        crate::provider_accounts_view::AccountImpactActionMode::Logout => {
+                            "이 서비스는 공식 개별 로그아웃을 지원하지 않습니다.".to_string()
+                        }
+                        crate::provider_accounts_view::AccountImpactActionMode::Disconnect => {
+                            "이 계정은 앱 연결 해제를 지원하지 않습니다.".to_string()
+                        }
+                    }
                 } else if busy {
                     "실행 중인 작업이나 승인 대기가 있어 중단했습니다. 완료 후 다시 시도하세요."
                         .to_string()

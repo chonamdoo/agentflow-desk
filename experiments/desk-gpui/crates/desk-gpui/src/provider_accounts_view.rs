@@ -150,6 +150,7 @@ pub struct AccountImpactDialogState {
     pub account_id: String,
     pub mode: AccountImpactActionMode,
     pub loading: bool,
+    pub submitting: bool,
     pub impact: Option<ProviderAccountImpactResponse>,
     pub error: Option<String>,
 }
@@ -237,6 +238,48 @@ fn is_reserved_account_number(value: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
+pub fn normalize_alias_nfc(input: &str) -> String {
+    const S_BASE: u32 = 0xAC00;
+    const L_BASE: u32 = 0x1100;
+    const V_BASE: u32 = 0x1161;
+    const T_BASE: u32 = 0x11A7;
+    const L_COUNT: u32 = 19;
+    const V_COUNT: u32 = 21;
+    const T_COUNT: u32 = 28;
+    const N_COUNT: u32 = V_COUNT * T_COUNT;
+    const S_COUNT: u32 = L_COUNT * N_COUNT;
+
+    let mut out: Vec<char> = Vec::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        if let Some(&prev) = out.last() {
+            let prev_code = prev as u32;
+            if (L_BASE..L_BASE + L_COUNT).contains(&prev_code)
+                && (V_BASE..V_BASE + V_COUNT).contains(&code)
+            {
+                let l_idx = prev_code - L_BASE;
+                let v_idx = code - V_BASE;
+                if let Some(composed) = char::from_u32(S_BASE + (l_idx * V_COUNT + v_idx) * T_COUNT)
+                {
+                    *out.last_mut().expect("non-empty") = composed;
+                    continue;
+                }
+            } else if (S_BASE..S_BASE + S_COUNT).contains(&prev_code)
+                && (prev_code - S_BASE) % T_COUNT == 0
+                && (T_BASE + 1..T_BASE + T_COUNT).contains(&code)
+            {
+                let t_idx = code - T_BASE;
+                if let Some(composed) = char::from_u32(prev_code + t_idx) {
+                    *out.last_mut().expect("non-empty") = composed;
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out.into_iter().collect()
+}
+
 pub fn validate_account_alias(
     raw_input: &str,
     target: Option<&ProviderAccountWithStatus>,
@@ -247,7 +290,8 @@ pub fn validate_account_alias(
         None => (same_provider_items.len() + 1) as i64,
     };
     let base_label = format!("계정 {base_num}");
-    let collapsed = raw_input
+    let nfc_input = normalize_alias_nfc(raw_input);
+    let collapsed = nfc_input
         .trim()
         .split(' ')
         .filter(|part| !part.is_empty())
@@ -270,8 +314,10 @@ pub fn validate_account_alias(
         {
             return false;
         }
-        let other_display = effective_account_display_name(other, same_provider_items);
-        let other_base = default_account_number_label(other, same_provider_items);
+        let other_display =
+            normalize_alias_nfc(&effective_account_display_name(other, same_provider_items));
+        let other_base =
+            normalize_alias_nfc(&default_account_number_label(other, same_provider_items));
         other_display == collapsed || other_base == collapsed
     });
     if has_conflict {
@@ -438,12 +484,16 @@ pub fn impact_snapshot_changed(
             != after.preserved_records.usage_records_preserved
         || before.capabilities.individual_logout_supported
             != after.capabilities.individual_logout_supported
+        || before.capabilities.disconnect_supported != after.capabilities.disconnect_supported
 }
 
 #[derive(Debug, Clone)]
 pub enum ProviderSettingsAction {
     OpenSetup,
     OpenAddAccount,
+    OpenRenameAlias {
+        account_id: String,
+    },
     SelectTab(ProviderSettingsTab),
     ToggleProviderEnabled {
         id: String,
@@ -751,6 +801,8 @@ impl ProviderAccountsViewState {
         self.registry = snap.provider_registry();
         self.installed_providers = snap.runner.providers.clone();
         self.sync_from_settings(&snap.settings);
+        let preferred_project_id = self.active_project_id.clone();
+        self.sync_active_project(preferred_project_id.as_deref(), &snap.projects);
         self.multi_account_login_available = is_capability_available(
             snap.capabilities.as_ref(),
             CapabilityId::ProvidersMultiAccountLogin,
@@ -760,6 +812,25 @@ impl ProviderAccountsViewState {
         if !self.cli_update_available {
             self.cli_update_fetched_generation = None;
             self.cli_update_fetched_providers.clear();
+        }
+    }
+
+    pub fn sync_active_project(
+        &mut self,
+        preferred_project_id: Option<&str>,
+        projects: &[desk_protocol::Project],
+    ) {
+        let selected = preferred_project_id
+            .and_then(|pid| projects.iter().find(|p| p.id == pid && p.archived_at.is_none()))
+            .or_else(|| projects.iter().find(|p| p.archived_at.is_none()));
+        if let Some(proj) = selected {
+            self.active_project_id = Some(proj.id.clone());
+            self.active_project_name = Some(proj.name.clone());
+            self.active_project_default_accounts = proj.default_accounts.clone();
+        } else {
+            self.active_project_id = None;
+            self.active_project_name = None;
+            self.active_project_default_accounts.clear();
         }
     }
 
@@ -2324,6 +2395,40 @@ fn render_provider_accounts_settings_observed_internal(
                                 ),
                         )
                         .when_some(
+                            classify_account_recovery(
+                                item,
+                                &display_provider_name(&state.registry, &acct.provider_kind),
+                                &state
+                                    .accounts
+                                    .iter()
+                                    .filter(|entry| {
+                                        entry.account.provider_kind == acct.provider_kind
+                                    })
+                                    .collect::<Vec<_>>(),
+                                state.is_account_auth_expired(&acct.id),
+                            ),
+                            |col, guide| {
+                                let tone_color = match guide.kind {
+                                    ProviderAccountRecoveryKind::LoginExpired
+                                    | ProviderAccountRecoveryKind::AccountMismatch
+                                    | ProviderAccountRecoveryKind::DeviceRevoked
+                                    | ProviderAccountRecoveryKind::PermissionDenied => palette.failed,
+                                    ProviderAccountRecoveryKind::LimitExhausted
+                                    | ProviderAccountRecoveryKind::Transient
+                                    | ProviderAccountRecoveryKind::UsageFailed => palette.needs,
+                                    ProviderAccountRecoveryKind::Unsupported => palette.text_tertiary,
+                                };
+                                col.child(
+                                    div()
+                                        .w_full()
+                                        .min_w(px(space::S9U))
+                                        .text_size(px(type_scale::XS2))
+                                        .text_color(rgb(tone_color))
+                                        .child(format!("{} · {}", guide.title, guide.detail)),
+                                )
+                            },
+                        )
+                        .when_some(
                             status
                                 .error_message
                                 .as_deref()
@@ -2444,6 +2549,20 @@ fn render_provider_accounts_settings_observed_internal(
                     },
                 ));
             }
+            {
+                let rename_cb = on_action.clone();
+                let rename_id = acct.id.clone();
+                actions_row = actions_row.child(small_btn(
+                    palette,
+                    ("acct-alias-rename", idx),
+                    "별칭 바꾸기",
+                    move || {
+                        rename_cb(ProviderSettingsAction::OpenRenameAlias {
+                            account_id: rename_id.clone(),
+                        })
+                    },
+                ));
+            }
             if acct
                 .display_alias
                 .as_deref()
@@ -2543,19 +2662,33 @@ fn render_provider_accounts_settings_observed_internal(
                     .child(heading),
             );
         if impact_state.loading {
-            impact_box = impact_box.child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child("영향 범위를 확인하는 중입니다…"),
-            );
+            impact_box = impact_box
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.text_tertiary))
+                        .child("영향 범위를 확인하는 중입니다…"),
+                )
+                .child(render_wrap_row_tight().child(small_btn(
+                    palette,
+                    "account-impact-cancel-loading",
+                    "취소",
+                    move || cancel_cb(ProviderSettingsAction::DismissImpactDialog),
+                )));
         } else if let Some(err) = &impact_state.error {
-            impact_box = impact_box.child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.failed))
-                    .child(err.clone()),
-            );
+            impact_box = impact_box
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.failed))
+                        .child(err.clone()),
+                )
+                .child(render_wrap_row_tight().child(small_btn(
+                    palette,
+                    "account-impact-cancel-error",
+                    "취소",
+                    move || cancel_cb(ProviderSettingsAction::DismissImpactDialog),
+                )));
         } else if let Some(impact) = &impact_state.impact {
             let projects_text = if impact.affected_projects.is_empty() {
                 "없음 (0개)".to_string()
@@ -2630,14 +2763,24 @@ fn render_provider_accounts_settings_observed_internal(
             }
             let busy = impact.blocking_work.running_turns > 0
                 || impact.blocking_work.pending_approvals > 0;
-            let unsupported = mode == AccountImpactActionMode::Logout
-                && !impact.capabilities.individual_logout_supported;
+            let unsupported = (mode == AccountImpactActionMode::Logout
+                && !impact.capabilities.individual_logout_supported)
+                || (mode == AccountImpactActionMode::Disconnect
+                    && !impact.capabilities.disconnect_supported);
             if unsupported {
+                let unsupported_msg = match mode {
+                    AccountImpactActionMode::Logout => {
+                        "이 서비스는 공식 개별 로그아웃을 지원하지 않습니다. 전체 로그아웃을 대신 실행하지 않습니다."
+                    }
+                    AccountImpactActionMode::Disconnect => {
+                        "이 계정은 앱 연결 해제를 지원하지 않습니다."
+                    }
+                };
                 impact_box = impact_box.child(
                     div()
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.failed))
-                        .child("이 서비스는 공식 개별 로그아웃을 지원하지 않습니다. 전체 로그아웃을 대신 실행하지 않습니다."),
+                        .child(unsupported_msg),
                 );
             } else if busy {
                 impact_box = impact_box.child(
@@ -2647,34 +2790,45 @@ fn render_provider_accounts_settings_observed_internal(
                         .child("실행 중인 작업이나 승인 대기가 끝난 뒤 다시 시도하세요."),
                 );
             }
+            let submitting = impact_state.submitting;
             let mut btn_row = render_wrap_row_tight().child(small_btn(
                 palette,
                 "account-impact-cancel",
                 "취소",
-                move || cancel_cb(ProviderSettingsAction::DismissImpactDialog),
+                move || {
+                    if !submitting {
+                        cancel_cb(ProviderSettingsAction::DismissImpactDialog);
+                    }
+                },
             ));
             if !busy && !unsupported {
-                let confirm_label = match mode {
-                    AccountImpactActionMode::Logout => "이 계정 로그아웃",
-                    AccountImpactActionMode::Disconnect => "앱 연결 해제",
+                let confirm_label = match (mode, submitting) {
+                    (_, true) => "처리 중…",
+                    (AccountImpactActionMode::Logout, false) => "이 계정 로그아웃",
+                    (AccountImpactActionMode::Disconnect, false) => "앱 연결 해제",
                 };
                 let expected_impact = impact.clone();
                 btn_row = btn_row.child(small_btn(
                     palette,
                     "account-impact-confirm",
                     confirm_label,
-                    move || match mode {
-                        AccountImpactActionMode::Logout => {
-                            confirm_cb(ProviderSettingsAction::ConfirmLogoutAccount {
-                                account_id: target_id.clone(),
-                                expected_impact: expected_impact.clone(),
-                            })
+                    move || {
+                        if submitting {
+                            return;
                         }
-                        AccountImpactActionMode::Disconnect => {
-                            confirm_cb(ProviderSettingsAction::ConfirmDisconnectAccount {
-                                account_id: target_id.clone(),
-                                expected_impact: expected_impact.clone(),
-                            })
+                        match mode {
+                            AccountImpactActionMode::Logout => {
+                                confirm_cb(ProviderSettingsAction::ConfirmLogoutAccount {
+                                    account_id: target_id.clone(),
+                                    expected_impact: expected_impact.clone(),
+                                })
+                            }
+                            AccountImpactActionMode::Disconnect => {
+                                confirm_cb(ProviderSettingsAction::ConfirmDisconnectAccount {
+                                    account_id: target_id.clone(),
+                                    expected_impact: expected_impact.clone(),
+                                })
+                            }
                         }
                     },
                 ));
@@ -5100,7 +5254,7 @@ mod tests {
             let claude = client
                 .create_provider_account(&CreateProviderAccountRequest {
                     provider_kind: "claude".to_string(),
-                    label: "Claude View E2E".to_string(),
+                    label: Some("Claude View E2E".to_string()),
                     display_alias: None,
                     auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                     profile_isolation: Some("isolated_dir".to_string()),
@@ -5114,7 +5268,7 @@ mod tests {
             let ollama = client
                 .create_provider_account(&CreateProviderAccountRequest {
                     provider_kind: "ollama".to_string(),
-                    label: "Ollama Closed".to_string(),
+                    label: Some("Ollama Closed".to_string()),
                     display_alias: None,
                     auth_mode: ProviderAccountAuthMode::LocalNone,
                     profile_isolation: None,

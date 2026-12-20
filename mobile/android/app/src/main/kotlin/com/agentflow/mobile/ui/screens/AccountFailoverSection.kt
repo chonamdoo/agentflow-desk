@@ -21,29 +21,26 @@ val LocalAccountFailoverComposeObserver = staticCompositionLocalOf<((String) -> 
 fun AccountFailoverSectionPanel(
     stateProvider: () -> AccountFailoverUiState,
     onRetryLoad: () -> Unit,
-    onToggleAutoSwitch: (AccountFailoverProvider, Boolean) -> Unit,
-    onMoveBackup: (AccountFailoverProvider, String, Int) -> Unit,
-    onAddBackup: (AccountFailoverProvider, String) -> Unit,
-    onRemoveBackup: (AccountFailoverProvider, String) -> Unit,
     hostName: String? = null,
     canSwitchConversationAccount: Boolean = false,
     onSelectConversationAccount: ((ProviderAccountItem) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val _unusedToggle = onToggleAutoSwitch
-    val _unusedMove = onMoveBackup
-    val _unusedAdd = onAddBackup
-    val _unusedRemove = onRemoveBackup
     val state = stateProvider()
     val tokens = AgentFlowTokens.colors
     var selectedAccount by remember { mutableStateOf<ProviderAccountItem?>(null) }
     var showTroubleshoot by remember { mutableStateOf(false) }
+    val effectiveSwitchEnabled = canSwitchConversationAccount && onSelectConversationAccount != null
 
     Column(
         modifier = modifier.fillMaxWidth().testTag("mobile-connected-accounts-panel"),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
     ) {
-        AccountFailoverHeader(hostName = hostName, canSwitchConversationAccount = canSwitchConversationAccount, onOpenTroubleshoot = { showTroubleshoot = true })
+        AccountFailoverHeader(
+            hostName = hostName,
+            canSwitchConversationAccount = effectiveSwitchEnabled,
+            onOpenTroubleshoot = { showTroubleshoot = true },
+        )
         if (state.isLoading && state.slices.all { it.allAccounts.isEmpty() }) {
             Text("연결된 컴퓨터의 계정 목록을 불러오는 중입니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
         }
@@ -55,6 +52,7 @@ fun AccountFailoverSectionPanel(
             key(slice.provider.wire) {
                 ProviderConnectedAccountsCard(
                     slice = slice,
+                    selectedAccountId = state.selectedNewChatAccounts[slice.provider],
                     onSelectAccount = { selectedAccount = it },
                 )
             }
@@ -64,22 +62,47 @@ fun AccountFailoverSectionPanel(
     selectedAccount?.let { account ->
         val recovery = AccountRecoveryClassifier.classify(account)
         val displayHost = hostName?.takeIf { it.isNotBlank() } ?: "연결된 컴퓨터"
-        val allowPick = canSwitchConversationAccount && account.isVerified && onSelectConversationAccount != null
+        val allowPick = effectiveSwitchEnabled && account.isVerified
+        val isPicked = state.selectedNewChatAccounts[account.provider] == account.id
         AlertDialog(
             onDismissRequest = { selectedAccount = null },
             title = { Text("${account.provider.displayName} · ${account.displayLabel}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
-                    Text(
-                        FailoverNoticeCopy.quotaBadgeLabel(account.remainingPercent, account.isLimited),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = if (account.isLimited) tokens.accessibleToneTextColor(StatusTone.FAILED) else tokens.fg2,
-                    )
-                    account.resetsAt?.takeIf { it.isNotBlank() }?.let { reset ->
-                        Text("초기화 예정: $reset", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
+                    if (account.isApiKeyBilling) {
+                        Text(
+                            "API 키 과금 방식 · 구독 사용량 한도와 분리되어 집계됩니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg2,
+                        )
+                    } else if (account.quotaWindows.isNotEmpty()) {
+                        account.quotaWindows.forEach { win ->
+                            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
+                                Text(
+                                    "${win.label}: ${FailoverNoticeCopy.quotaBadgeLabel(win.remainingPercent, win.isLimited)}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (win.isLimited) tokens.accessibleToneTextColor(StatusTone.FAILED) else tokens.fg2,
+                                )
+                                win.resetsAt?.takeIf { it.isNotBlank() }?.let { reset ->
+                                    Text("초기화 예정: $reset", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
+                                }
+                            }
+                        }
+                    } else {
+                        Text(
+                            FailoverNoticeCopy.quotaBadgeLabel(account.remainingPercent, account.isLimited),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (account.isLimited) tokens.accessibleToneTextColor(StatusTone.FAILED) else tokens.fg2,
+                        )
+                        account.resetsAt?.takeIf { it.isNotBlank() }?.let { reset ->
+                            Text("초기화 예정: $reset", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
+                        }
+                    }
+                    account.usageCheckedAt?.takeIf { it.isNotBlank() }?.let { usageChecked ->
+                        Text("사용량 마지막 확인: $usageChecked", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
                     }
                     account.lastCheckedAt?.takeIf { it.isNotBlank() }?.let { checked ->
-                        Text("마지막 확인: $checked", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
+                        Text("인증 상태 확인: $checked", style = MaterialTheme.typography.bodySmall, color = tokens.fg3)
                     }
                     if (recovery != null) {
                         NoticeBox(title = recovery.title, body = recovery.detail, tone = NoticeTone.WARN)
@@ -99,7 +122,7 @@ fun AccountFailoverSectionPanel(
                             selectedAccount = null
                         },
                         modifier = Modifier.testTag("mobile-pick-conversation-account"),
-                    ) { Text("이번 새 대화에 선택") }
+                    ) { Text(if (isPicked) "새 대화 계정 선택됨" else "이번 새 대화에 선택") }
                 } else {
                     TextButton(onClick = { onRetryLoad(); selectedAccount = null }) { Text("다시 확인") }
                 }
@@ -173,6 +196,7 @@ fun AccountFailoverHeader(
 @Composable
 private fun ProviderConnectedAccountsCard(
     slice: ProviderFailoverSlice,
+    selectedAccountId: String?,
     onSelectAccount: (ProviderAccountItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -193,14 +217,29 @@ private fun ProviderConnectedAccountsCard(
             accounts.forEach { account ->
                 key(account.id) {
                     val recovery = AccountRecoveryClassifier.classify(account)
-                    val subtitle = recovery?.title ?: FailoverNoticeCopy.quotaBadgeLabel(account.remainingPercent, account.isLimited)
+                    val quotaLine = when {
+                        account.isApiKeyBilling -> "API 키 과금 · 구독 한도와 별도"
+                        account.quotaWindows.isNotEmpty() -> account.quotaWindows.joinToString(" · ") { win ->
+                            "${win.label} ${FailoverNoticeCopy.quotaBadgeLabel(win.remainingPercent, win.isLimited)}"
+                        }
+                        else -> FailoverNoticeCopy.quotaBadgeLabel(account.remainingPercent, account.isLimited)
+                    }
+                    val subtitle = recovery?.title ?: quotaLine
                     Row(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("connected-account-${account.provider.wire}-${account.id}"),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
-                            Text(account.displayLabel, style = MaterialTheme.typography.bodyLarge, color = tokens.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(account.displayLabel, style = MaterialTheme.typography.bodyLarge, color = tokens.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (selectedAccountId == account.id) {
+                                    StatusPill("새 대화 선택됨", StatusTone.DONE)
+                                }
+                            }
                             Text(
                                 subtitle,
                                 style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
@@ -243,11 +282,9 @@ fun FailoverToastBanner(
 @Composable
 fun LimitNoticeDialog(
     notice: DeskRealtimeEvent.ProviderLimitReached,
-    onEnableAutoSwitch: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val _unusedAuto = onEnableAutoSwitch
     val tokens = AgentFlowTokens.colors
     val providerDisplay = AccountFailoverProvider.fromWire(notice.provider)?.displayName ?: notice.provider
     AlertDialog(

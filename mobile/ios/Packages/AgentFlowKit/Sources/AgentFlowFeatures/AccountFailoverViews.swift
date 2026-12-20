@@ -22,15 +22,17 @@ struct AccountFailoverSettingsContainer: View {
     var hostName: String? = nil
     var canEditWorkspace: Bool = false
     var body: some View {
+        let allowSwitch = canEditWorkspace && store.state.settingsSlice.allowConversationAccountSwitch
         AccountFailoverSectionView(
             state: store.state.settingsSlice,
             hostName: hostName,
-            canSwitchConversationAccount: canEditWorkspace && store.state.settingsSlice.allowConversationAccountSwitch,
-            onRetryLoad: { store.send(.load) },
-            onToggleAutoSwitch: { _, _ in },
-            onMoveBackup: { _, _, _ in },
-            onAddBackup: { _, _ in },
-            onRemoveBackup: { _, _ in }
+            canSwitchConversationAccount: allowSwitch,
+            onSelectConversationAccount: allowSwitch
+                ? { account in
+                    store.send(.selectConversationAccount(provider: account.provider, accountId: account.id))
+                }
+                : nil,
+            onRetryLoad: { store.send(.load) }
         ).task { store.send(.load) }
     }
 }
@@ -42,9 +44,6 @@ struct AccountFailoverSectionView: View {
     var canSwitchConversationAccount: Bool = false
     var onSelectConversationAccount: ((ProviderAccountItem) -> Void)? = nil
     let onRetryLoad: () -> Void
-    let onToggleAutoSwitch: (AccountFailoverProvider, Bool) -> Void
-    let onMoveBackup: (AccountFailoverProvider, String, Int) -> Void
-    let onAddBackup, onRemoveBackup: (AccountFailoverProvider, String) -> Void
 
     @State private var selectedAccount: ProviderAccountItem?
     @State private var showTroubleshoot = false
@@ -52,10 +51,11 @@ struct AccountFailoverSectionView: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let displayHost = (hostName?.isEmpty == false ? hostName! : "연결된 컴퓨터")
+        let effectiveSwitchEnabled = canSwitchConversationAccount && onSelectConversationAccount != nil
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             AccountFailoverHeaderView(
                 title: FailoverNoticeCopy.sectionTitle,
-                noticeTitle: "\(displayHost) · \(canSwitchConversationAccount ? "새 대화 계정 선택 허용됨" : "조회 전용")",
+                noticeTitle: "\(displayHost) · \(effectiveSwitchEnabled ? "새 대화 계정 선택 허용됨" : "조회 전용")",
                 noticeBody: FailoverNoticeCopy.hostManagedBody,
                 onTroubleshoot: { showTroubleshoot = true }
             )
@@ -69,14 +69,19 @@ struct AccountFailoverSectionView: View {
                 Button("다시 확인", action: onRetryLoad).buttonStyle(SurfaceSecondaryButtonStyle()).accessibilityIdentifier("accounts-retry")
             }
             ForEach(state.slices) { slice in
-                ProviderConnectedAccountsCardView(slice: slice, onSelectAccount: { selectedAccount = $0 }).equatable()
+                ProviderConnectedAccountsCardView(
+                    slice: slice,
+                    selectedAccountId: state.selectedNewChatAccounts[slice.provider],
+                    onSelectAccount: { selectedAccount = $0 }
+                ).equatable()
             }
         }
         .sheet(item: $selectedAccount) { account in
             ConnectedAccountDetailSheet(
                 account: account,
                 hostName: displayHost,
-                canSwitch: canSwitchConversationAccount && account.isVerified && onSelectConversationAccount != nil,
+                isSelectedForNewChat: state.selectedNewChatAccounts[account.provider] == account.id,
+                canSwitch: effectiveSwitchEnabled && account.isVerified,
                 onSelect: {
                     onSelectConversationAccount?(account)
                     selectedAccount = nil
@@ -127,9 +132,22 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accountFailoverBodyObserver) private var bodyObserver
     let slice: ProviderFailoverSlice
+    let selectedAccountId: String?
     let onSelectAccount: (ProviderAccountItem) -> Void
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.slice == rhs.slice
+        lhs.slice == rhs.slice && lhs.selectedAccountId == rhs.selectedAccountId
+    }
+
+    private func quotaSummaryLine(for account: ProviderAccountItem) -> String {
+        if account.isApiKeyBilling {
+            return "API 키 과금 · 구독 한도와 별도"
+        }
+        if !account.quotaWindows.isEmpty {
+            return account.quotaWindows.map { win in
+                "\(win.label) \(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: win.remainingPercent, isLimited: win.isLimited))"
+            }.joined(separator: " · ")
+        }
+        return FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited)
     }
 
     var body: some View {
@@ -148,10 +166,15 @@ private struct ProviderConnectedAccountsCardView: View, Equatable {
             } else {
                 ForEach(accounts) { account in
                     let recovery = AccountRecoveryClassifier.classify(account)
-                    let subtitle = recovery?.title ?? FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited)
+                    let subtitle = recovery?.title ?? quotaSummaryLine(for: account)
                     HStack(spacing: AgentFlowSpace.u2) {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                            Text(account.displayLabel).font(AgentFlowFont.ui).foregroundStyle(palette.fg).lineLimit(1)
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Text(account.displayLabel).font(AgentFlowFont.ui).foregroundStyle(palette.fg).lineLimit(1)
+                                if selectedAccountId == account.id {
+                                    StatusPill(text: "새 대화 선택됨", tone: .done)
+                                }
+                            }
                             Text(subtitle).font(AgentFlowFont.monoSmall).foregroundStyle((account.isLimited || recovery != nil) ? palette.failed : palette.fg3)
                         }
                         Spacer(minLength: 0)
@@ -177,6 +200,7 @@ private struct ConnectedAccountDetailSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let account: ProviderAccountItem
     let hostName: String
+    let isSelectedForNewChat: Bool
     let canSwitch: Bool
     let onSelect, onRecheck, onDismiss: () -> Void
     var body: some View {
@@ -187,14 +211,34 @@ private struct ConnectedAccountDetailSheet: View {
                 Text("\(account.provider.displayName) · \(account.displayLabel)")
                     .font(AgentFlowFont.title)
                     .foregroundStyle(palette.fg)
-                Text(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited))
-                    .font(AgentFlowFont.body)
-                    .foregroundStyle(account.isLimited ? palette.failed : palette.fg2)
-                if let reset = account.resetsAt, !reset.isEmpty {
-                    Text("초기화 예정: \(reset)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                if account.isApiKeyBilling {
+                    Text("API 키 과금 방식 · 구독 사용량 한도와 분리되어 집계됩니다.")
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(palette.fg2)
+                } else if !account.quotaWindows.isEmpty {
+                    ForEach(account.quotaWindows) { win in
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                            Text("\(win.label): \(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: win.remainingPercent, isLimited: win.isLimited))")
+                                .font(AgentFlowFont.body)
+                                .foregroundStyle(win.isLimited ? palette.failed : palette.fg2)
+                            if let reset = win.resetsAt, !reset.isEmpty {
+                                Text("초기화 예정: \(reset)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                            }
+                        }
+                    }
+                } else {
+                    Text(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited))
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(account.isLimited ? palette.failed : palette.fg2)
+                    if let reset = account.resetsAt, !reset.isEmpty {
+                        Text("초기화 예정: \(reset)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                    }
                 }
-                if let checked = account.lastCheckedAt, !checked.isEmpty {
-                    Text("마지막 확인: \(checked)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                if let usageChecked = account.usageCheckedAt, !usageChecked.isEmpty {
+                    Text("사용량 마지막 확인: \(usageChecked)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                }
+                if let authChecked = account.lastCheckedAt, !authChecked.isEmpty {
+                    Text("인증 상태 확인: \(authChecked)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 }
                 if let recovery {
                     InlineNotice(tone: .needs, icon: "exclamationmark.triangle", title: recovery.title, detail: recovery.detail)
@@ -207,7 +251,7 @@ private struct ConnectedAccountDetailSheet: View {
                     Button(FailoverNoticeCopy.dismissLabel, action: onDismiss).buttonStyle(SurfaceSecondaryButtonStyle())
                     Spacer(minLength: 0)
                     if canSwitch {
-                        Button("이번 새 대화에 선택", action: onSelect)
+                        Button(isSelectedForNewChat ? "새 대화 계정 선택됨" : "이번 새 대화에 선택", action: onSelect)
                             .buttonStyle(AchromaticPrimaryButtonStyle())
                             .accessibilityIdentifier("mobile-pick-conversation-account")
                     } else {
@@ -298,7 +342,6 @@ struct AccountFailoverLimitSheetHost: View {
         Color.clear.frame(width: 0, height: 0).sheet(item: Binding(get: { store.state.activeLimitNotice }, set: { if $0 == nil { store.send(.dismissLimitNotice) } })) { notice in
             LimitReachedNoticeSheet(
                 notice: notice,
-                onEnableAutoSwitch: {},
                 onOpenSettings: { store.send(.dismissLimitNotice); onOpenSettings() },
                 onDismiss: { store.send(.dismissLimitNotice) }
             ).id(notice.id)
@@ -338,7 +381,7 @@ struct FailoverToastBannerView: View {
 struct LimitReachedNoticeSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let notice: ProviderLimitReachedNotice
-    let onEnableAutoSwitch, onOpenSettings, onDismiss: () -> Void
+    let onOpenSettings, onDismiss: () -> Void
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let providerDisplay = AccountFailoverProvider(wire: notice.provider)?.displayName ?? notice.provider

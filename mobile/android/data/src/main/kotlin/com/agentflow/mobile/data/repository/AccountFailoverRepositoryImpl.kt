@@ -3,10 +3,13 @@ package com.agentflow.mobile.data.repository
 import com.agentflow.mobile.core.model.*
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.DeskSettingsDto
+import com.agentflow.mobile.core.network.dto.ProviderAccountQuotaSnapshotDto
+import com.agentflow.mobile.core.network.dto.ProviderAccountUsageMetaDto
 import com.agentflow.mobile.core.network.dto.RateLimitWindowDto
 import com.agentflow.mobile.domain.repository.*
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.math.roundToInt
 import kotlinx.collections.immutable.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.*
@@ -45,23 +48,33 @@ class AccountFailoverRepositoryImpl @Inject constructor(
             val provider = AccountFailoverProvider.fromWire(d.providerKind) ?: return@mapNotNull null
             val id = d.id.ifBlank { envelope.id }
             if (id.isBlank()) return@mapNotNull null
-            val q = summarizeQuota(limits, provider, id)
+            val q = buildQuota(
+                statusSnapshot = envelope.status?.quotaSnapshot,
+                usageMeta = envelope.status?.usage,
+                windows = limits,
+                provider = provider,
+                accountId = id,
+                authMode = d.authMode,
+            )
             ProviderAccountItem(
                 id = id,
                 provider = provider,
-                label = d.label.ifBlank { id },
+                label = d.label,
                 authMode = d.authMode,
                 enabled = d.enabled,
                 priority = d.priority,
                 remainingPercent = q.remainingPercent,
                 isLimited = q.isLimited,
                 resetsAt = q.resetsAt,
+                quotaWindows = q.windows,
+                usageCheckedAt = q.usageCheckedAt,
                 displayAlias = d.displayAlias,
                 defaultDisplayNumber = d.defaultDisplayNumber,
                 verificationState = envelope.status?.verificationState,
                 isolationStatus = envelope.status?.isolationStatus,
                 failureClass = envelope.status?.failureClass,
                 lastCheckedAt = envelope.status?.lastCheckedAt,
+                unavailableReason = envelope.status?.usage?.unavailableReason,
             )
         }.toImmutableList()
         AccountFailoverSnapshot(
@@ -79,21 +92,61 @@ class AccountFailoverRepositoryImpl @Inject constructor(
         IllegalStateException("구독 계정 자동 전환은 지원하지 않습니다. 계정 관리는 연결된 컴퓨터에서 수행하세요."),
     )
 
-    private data class AccountQuotaSummary(val remainingPercent: Int?, val isLimited: Boolean, val resetsAt: String?)
+    private data class AccountQuotaResult(
+        val remainingPercent: Int?,
+        val isLimited: Boolean,
+        val resetsAt: String?,
+        val windows: ImmutableList<AccountQuotaWindowSummary>,
+        val usageCheckedAt: String?,
+    )
 
-    private fun summarizeQuota(windows: List<RateLimitWindowDto>, provider: AccountFailoverProvider, accountId: String): AccountQuotaSummary {
-        val matching = windows.filter {
-            AccountFailoverProvider.fromWire(it.provider) == provider &&
-                !it.stale &&
-                !it.status.equals("expired", ignoreCase = true) &&
-                !it.status.equals("stale", ignoreCase = true) &&
-                it.accountId?.trim() == accountId
+    private fun buildQuota(
+        statusSnapshot: ProviderAccountQuotaSnapshotDto?,
+        usageMeta: ProviderAccountUsageMetaDto?,
+        windows: List<RateLimitWindowDto>,
+        provider: AccountFailoverProvider,
+        accountId: String,
+        authMode: String,
+    ): AccountQuotaResult {
+        if (authMode == "api_key") {
+            return AccountQuotaResult(null, false, null, persistentListOf(), usageMeta?.fetchedAt)
         }
-        if (matching.isEmpty()) return AccountQuotaSummary(null, false, null)
-        return AccountQuotaSummary(
-            remainingPercent = matching.mapNotNull { AccountFailoverProjection.remainingPercentFromUsed(it.usedPercent) }.minOrNull(),
-            isLimited = matching.any { it.status.equals("limited", ignoreCase = true) },
-            resetsAt = matching.mapNotNull { it.resetsAt?.trim()?.takeIf(String::isNotEmpty) }.minOrNull(),
+        val merged = statusSnapshot?.windows.orEmpty() + windows.filter {
+            AccountFailoverProvider.fromWire(it.provider) == provider && it.accountId?.trim() == accountId
+        }
+        val seen = mutableSetOf<String>()
+        val summaries = mutableListOf<AccountQuotaWindowSummary>()
+        for (win in merged) {
+            if (win.stale || win.status.equals("expired", ignoreCase = true) || win.status.equals("stale", ignoreCase = true)) {
+                continue
+            }
+            val key = win.windowId.ifBlank { win.label }
+            if (!seen.add(key)) continue
+            val lowered = "${win.windowId} ${win.label}".lowercase()
+            val displayLabel = when {
+                "5h" in lowered || "five" in lowered || "session" in lowered -> "5시간 한도"
+                "week" in lowered || "7d" in lowered -> "주간 한도"
+                else -> win.label.ifBlank { win.windowId }
+            }
+            summaries += AccountQuotaWindowSummary(
+                id = key,
+                label = displayLabel,
+                remainingPercent = AccountFailoverProjection.remainingPercentFromUsed(win.usedPercent),
+                isLimited = win.status.equals("limited", ignoreCase = true),
+                resetsAt = win.resetsAt?.trim()?.takeIf(String::isNotEmpty),
+            )
+        }
+        val snapshotLimited = statusSnapshot?.status.equals("limited", ignoreCase = true)
+        val isLimited = summaries.any { it.isLimited } || snapshotLimited
+        val fallbackRemaining = statusSnapshot?.worstRemainingPercent?.roundToInt()?.coerceIn(0, 100)
+        val primaryRemaining = summaries.firstOrNull()?.remainingPercent ?: fallbackRemaining
+        val primaryReset = summaries.firstOrNull()?.resetsAt ?: statusSnapshot?.resetsAt?.trim()?.takeIf(String::isNotEmpty)
+        return AccountQuotaResult(
+            remainingPercent = primaryRemaining,
+            isLimited = isLimited,
+            resetsAt = primaryReset,
+            windows = summaries.toImmutableList(),
+            usageCheckedAt = usageMeta?.fetchedAt?.trim()?.takeIf(String::isNotEmpty),
         )
     }
 }
