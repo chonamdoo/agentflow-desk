@@ -345,6 +345,7 @@ public enum DeskRealtimeFrameParser {
             switch envelope.type {
             case "personal_assist.style_changed": return .styleChanged
             case "personal_assist.access_revoked": return .accessRevoked
+            case "personal_assist.capability_changed": return .capabilityChanged
             default: return nil
             }
         }
@@ -473,6 +474,8 @@ public enum DeskRealtimeFrameParser {
 package enum PersonalAssistNotice: Sendable, Equatable {
     case styleChanged
     case accessRevoked
+    case capabilityChanged
+    case disconnected
     case reconnected
 }
 
@@ -632,7 +635,11 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     }
 
     package func streamPersonalAssistNotices() -> AsyncStream<PersonalAssistNotice> {
-        streamWebSocketFrames(onResync: { .reconnected }) { data, _ in
+        streamWebSocketFrames(
+            onResync: { .reconnected },
+            onDisconnect: { .disconnected },
+            emitResyncOnInitialHello: true
+        ) { data, _ in
             DeskRealtimeFrameParser.parsePersonalAssistNotices(from: data)
         }
     }
@@ -700,6 +707,8 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
 
     private func streamWebSocketFrames<Element: Sendable>(
         onResync: (@Sendable () -> Element)? = nil,
+        onDisconnect: (@Sendable () -> Element)? = nil,
+        emitResyncOnInitialHello: Bool = false,
         decode: @escaping @Sendable (Data, inout DeskRealtimeFrameParser.SessionCursor) -> [Element]
     ) -> AsyncStream<Element> {
         let profileStore = self.profileStore
@@ -709,9 +718,14 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
             let task = Task {
                 var reconnectState = DeskRealtimeReconnectState()
                 var cursor = DeskRealtimeFrameParser.SessionCursor()
+                var needsReconnectResync = false
                 while !Task.isCancelled {
                     guard let profile = await profileStore.activeProfile(),
                           let wsURL = Self.webSocketURL(for: profile) else {
+                        if !needsReconnectResync, let disconnectItem = onDisconnect?() {
+                            needsReconnectResync = true
+                            continuation.yield(disconnectItem)
+                        }
                         break
                     }
                     let rawToken = await profileStore.bearerToken(for: profile.id)
@@ -739,10 +753,16 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                             if let headSeq = DeskRealtimeFrameParser.helloSequence(from: data) {
                                 let previous = reconnectState.lastSeenSeq
                                 let decision = reconnectState.handleHello(headSeq: headSeq)
+                                let shouldResync = emitResyncOnInitialHello || decision.shouldResync || needsReconnectResync
                                 cursor.resume(from: headSeq, subscribingFrom: decision.subscribeFromSeq, previous: previous)
                                 let subscribePayload = #"{"type":"subscribe","fromSeq":\#(decision.subscribeFromSeq)}"#
-                                try? await socket.send(.string(subscribePayload))
-                                if decision.shouldResync, let resyncItem = onResync?() {
+                                if emitResyncOnInitialHello {
+                                    try await socket.send(.string(subscribePayload))
+                                } else {
+                                    try? await socket.send(.string(subscribePayload))
+                                }
+                                needsReconnectResync = false
+                                if shouldResync, let resyncItem = onResync?() {
                                     continuation.yield(resyncItem)
                                 }
                                 continue
@@ -761,6 +781,10 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                         }
                     } catch {
                         socket.cancel(with: .goingAway, reason: nil)
+                        if !Task.isCancelled, !needsReconnectResync, let disconnectItem = onDisconnect?() {
+                            needsReconnectResync = true
+                            continuation.yield(disconnectItem)
+                        }
                     }
 
                     socket.cancel(with: .normalClosure, reason: nil)

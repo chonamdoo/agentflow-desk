@@ -64,8 +64,15 @@ final class PersonalAssistAuthority {
     @ObservationIgnored private var permit: PersonalSendPermit?
     @ObservationIgnored private var draftFloor = 0
     @ObservationIgnored private var exampleFloor = 0
+    @ObservationIgnored private let requiresConnection: Bool
+    @ObservationIgnored private var connected: Bool
     @ObservationIgnored private var suspended = false
     @ObservationIgnored private var access: (any PersonalDraftAccess)?
+
+    init(requiresConnection: Bool = false) {
+        self.requiresConnection = requiresConnection
+        self.connected = !requiresConnection
+    }
 
     var grant: PersonalAssistGrant? {
         guard gate.stage == .open, let settings else { return nil }
@@ -87,27 +94,34 @@ final class PersonalAssistAuthority {
     func attach(_ access: any PersonalDraftAccess, suspended: Bool) {
         self.access = access
         self.suspended = suspended
-        refresh()
+        if connected {
+            refresh()
+        } else {
+            revokeAccess()
+        }
     }
 
     func detach() {
+        connected = !requiresConnection
         revokeAccess()
         access = nil
     }
 
     func refresh() {
+        guard connected else { return }
         gate.advance()
         stopUnsent()
         pump()
     }
 
     func retry() {
-        guard case .failed = gate.stage else { return }
+        guard connected, case .failed = gate.stage else { return }
         refresh()
     }
 
     func suspend() {
         suspended = true
+        guard connected else { return }
         gate.advance()
         stopUnsent()
         switch work {
@@ -128,9 +142,41 @@ final class PersonalAssistAuthority {
     }
 
     func stylesChanged() {
+        guard connected else { return }
         if work == .apply { stop() }
         editor.state?.examplesChanged()
         refresh()
+    }
+
+    func handle(_ notice: PersonalAssistNotice) {
+        switch notice {
+        case .accessRevoked: revokeAccess()
+        case .disconnected: disconnect()
+        case .capabilityChanged: capabilityChanged()
+        case .reconnected: reconnect()
+        case .styleChanged: stylesChanged()
+        }
+    }
+
+    func disconnect() {
+        connected = false
+        revokeAccess()
+    }
+
+    func reconnect() {
+        connected = true
+        capabilityChanged()
+    }
+
+    func capabilityChanged() {
+        stop()
+        gate.advance()
+        if connected {
+            wipe(acceptingFrom: gate.generation)
+            pump()
+        } else {
+            deny(at: gate.generation)
+        }
     }
 
     func revokeAccess() {
@@ -324,7 +370,7 @@ final class PersonalAssistAuthority {
     }
 
     private func pump() {
-        guard let access, !suspended, work == nil else { return }
+        guard let access, !suspended, connected, work == nil else { return }
         let generation = gate.generation
         switch gate.stage {
         case .needsSettings:

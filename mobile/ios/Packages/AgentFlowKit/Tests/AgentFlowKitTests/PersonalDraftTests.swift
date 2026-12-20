@@ -226,8 +226,11 @@ final class PersonalDraftTests: XCTestCase {
     }
 
     func testPrivateNoticesAreParsedFromRealtimeFrames() {
-        let frame = Data(#"{"type":"events","events":[{"seq":1,"type":"personal_assist.style_changed","payload":{},"sessionId":null,"ts":1766000000000},{"seq":2,"type":"personal_assist.access_revoked","payload":{},"sessionId":null,"ts":1766000000000},{"seq":3,"type":"room.updated","payload":{},"ts":1766000000000}]}"#.utf8)
-        XCTAssertEqual(DeskRealtimeFrameParser.parsePersonalAssistNotices(from: frame), [.styleChanged, .accessRevoked])
+        let frame = Data(#"{"type":"events","events":[{"seq":0,"type":"personal_assist.capability_changed","payload":{},"sessionId":null,"ts":1766000000000},{"seq":1,"type":"personal_assist.style_changed","payload":{},"sessionId":null,"ts":1766000000000},{"seq":2,"type":"personal_assist.access_revoked","payload":{},"sessionId":null,"ts":1766000000000},{"seq":3,"type":"room.updated","payload":{},"ts":1766000000000}]}"#.utf8)
+        XCTAssertEqual(
+            DeskRealtimeFrameParser.parsePersonalAssistNotices(from: frame),
+            [.capabilityChanged, .styleChanged, .accessRevoked]
+        )
     }
 
     func testOnlyTheCurrentVersionCanBeAppliedOrRestored() {
@@ -330,6 +333,8 @@ final class PersonalDraftTests: XCTestCase {
             { authority, _, _ in authority.refresh() },
             { authority, _, _ in authority.suspend() },
             { authority, _, _ in authority.revokeAccess() },
+            { authority, _, _ in authority.handle(.capabilityChanged) },
+            { authority, _, _ in authority.handle(.disconnected) },
         ]
         for interrupt in interruptions {
             let authority = PersonalAssistAuthority()
@@ -642,5 +647,473 @@ final class PersonalDraftTests: XCTestCase {
         let third = try XCTUnwrap(editor.beginCreate(settings))
         XCTAssertEqual(first.key, second.key)
         XCTAssertNotEqual(second.key, third.key)
+    }
+
+    func testRealtimeStreamEmitsCapabilityChangedDisconnectAndReconnect() async throws {
+        final class ScriptedPersonalSocket: DeskWebSocketConnection, @unchecked Sendable {
+            private let lock = NSLock()
+            private var steps: [Result<URLSessionWebSocketTask.Message, any Error>]
+
+            init(_ steps: [Result<URLSessionWebSocketTask.Message, any Error>]) {
+                self.steps = steps
+            }
+
+            func resume() {}
+            func send(_ message: URLSessionWebSocketTask.Message) async throws {}
+            func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+
+            func receive() async throws -> URLSessionWebSocketTask.Message {
+                let next: Result<URLSessionWebSocketTask.Message, any Error>? = lock.withLock {
+                    guard !steps.isEmpty else { return nil }
+                    return steps.removeFirst()
+                }
+                guard let next else {
+                    try await Task.sleep(for: .seconds(10))
+                    throw CancellationError()
+                }
+                return try next.get()
+            }
+        }
+
+        final class SocketQueue: @unchecked Sendable {
+            private let lock = NSLock()
+            private var sockets: [ScriptedPersonalSocket]
+            init(_ sockets: [ScriptedPersonalSocket]) { self.sockets = sockets }
+            func next() -> any DeskWebSocketConnection {
+                lock.withLock {
+                    guard !sockets.isEmpty else { return ScriptedPersonalSocket([]) }
+                    return sockets.removeFirst()
+                }
+            }
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [DraftServer.self]
+        let api = AgentFlowAPIClient(session: URLSession(configuration: config))
+        let store = RemoteProfileStore(tokenStore: DraftTokens(), apiClient: api)
+        let profile = RemoteHostProfile(
+            id: "ws-desk", label: "Desk",
+            baseURL: try XCTUnwrap(URL(string: "https://desk.tail.ts.net")), scope: .standard
+        )
+        try await store.saveProfile(profile, bearerToken: "tok_test")
+        _ = try await store.selectProfile(id: profile.id)
+
+        let capabilityFrame = #"{"type":"events","events":[{"seq":0,"type":"personal_assist.capability_changed","payload":{},"sessionId":null,"ts":1766000000000}]}"#
+        let revokedFrame = #"{"type":"events","events":[{"seq":1,"type":"personal_assist.access_revoked","payload":{},"sessionId":null,"ts":1766000000000}]}"#
+        let styleFrame = #"{"type":"events","events":[{"seq":2,"type":"personal_assist.style_changed","payload":{},"sessionId":null,"ts":1766000000000}]}"#
+        let queue = SocketQueue([
+            ScriptedPersonalSocket([
+                .success(.string(#"{"type":"hello","seq":1}"#)),
+                .success(.string(capabilityFrame)),
+                .success(.string(revokedFrame)),
+                .failure(URLError(.networkConnectionLost)),
+            ]),
+            ScriptedPersonalSocket([
+                .success(.string(#"{"type":"hello","seq":2}"#)),
+                .success(.string(styleFrame)),
+            ]),
+        ])
+        let realtime = LiveDeskRoomRealtimeClient(
+            profileStore: store,
+            webSocketFactory: { _ in queue.next() },
+            retrySleep: { _ in }
+        )
+
+        var received: [PersonalAssistNotice] = []
+        for await notice in realtime.streamPersonalAssistNotices() {
+            received.append(notice)
+            if received.count == 6 { break }
+        }
+        XCTAssertEqual(
+            received,
+            [.reconnected, .capabilityChanged, .accessRevoked, .disconnected, .reconnected, .styleChanged]
+        )
+    }
+
+    private static let snapshotPath = "/api/snapshot"
+    private static let availableSnapshot = (
+        200, #"{"capabilities":{"schema":1,"items":{"personal_assist.reply_style":{"state":"available"}}}}"#
+    )
+    private static let unavailableSnapshot = (
+        200, #"{"capabilities":{"schema":1,"items":{"personal_assist.reply_style":{"state":"unavailable","reason":"disabled"}}}}"#
+    )
+    private static let missingCapabilitySnapshot = (
+        200, #"{"capabilities":{"schema":1,"items":{}}}"#
+    )
+
+    @MainActor
+    private func openStyledAuthority(_ client: WorkspaceClient) async throws -> (PersonalAssistAuthority, PersonalAssistGrant, PersonalDraftVersion) {
+        DraftServer.reset(Self.writeReplies())
+        let authority = PersonalAssistAuthority()
+        authority.attach(client, suspended: false)
+        await finishWork(authority)
+        let grant = try XCTUnwrap(authority.grant)
+        authority.open(grant)
+        authority.type("감사 인사", as: grant)
+        authority.typeExample("임시 예문", as: grant)
+        authority.create(grant)
+        await finishWork(authority)
+        let version = try XCTUnwrap(authority.editor.state?.version)
+        authority.apply(grant, at: version)
+        await finishWork(authority)
+        XCTAssertEqual(authority.editor.state?.body, "고맙습니다")
+        XCTAssertEqual(authority.editor.state?.phase, .applied)
+        XCTAssertEqual(authority.exampleText, "임시 예문")
+        return (authority, grant, try XCTUnwrap(authority.editor.state?.version))
+    }
+
+    @MainActor
+    func testCapabilityChangedImmediatelyDiscardsAndRequiresSnapshotAndContextToReopen() async throws {
+        let client = try await Self.makeClient()
+        let blockedCases: [((Int, String), (Int, String), PersonalAssistGate.Stage)] = [
+            (Self.unavailableSnapshot, (200, Self.context), .denied),
+            (Self.missingCapabilitySnapshot, (200, Self.context), .denied),
+            ((200, "{}"), (200, Self.context), .denied),
+            ((500, "{}"), (200, Self.context), .failed(.settings)),
+            ((503, "{}"), (200, Self.context), .denied),
+            (Self.availableSnapshot, (403, "{}"), .denied),
+            (Self.availableSnapshot, (503, "{}"), .denied),
+            (Self.availableSnapshot, (401, "{}"), .denied),
+        ]
+
+        for (snapshotReply, contextReply, expectedStage) in blockedCases {
+            let (authority, oldGrant, oldVersion) = try await openStyledAuthority(client)
+            var replies = Self.writeReplies()
+            replies[Self.snapshotPath] = [snapshotReply]
+            replies[Self.contextPath] = [contextReply]
+            DraftServer.reset(replies, holding: Self.snapshotPath)
+
+            authority.handle(.capabilityChanged)
+            XCTAssertNil(authority.grant)
+            XCTAssertFalse(authority.editor.opened)
+            XCTAssertNil(authority.editor.state)
+            XCTAssertEqual(authority.editor.input, "")
+            XCTAssertEqual(authority.exampleText, "")
+            XCTAssertEqual(authority.gate.stage, .needsSettings)
+
+            authority.open(oldGrant)
+            authority.type("늦은 입력", as: oldGrant)
+            authority.typeExample("늦은 예문", as: oldGrant)
+            authority.edit("늦은 수정", as: oldGrant, at: oldVersion)
+            XCTAssertFalse(authority.editor.opened)
+            XCTAssertEqual(authority.exampleText, "")
+
+            for _ in 0..<500 where !DraftServer.holding { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(DraftServer.holding)
+            XCTAssertNil(authority.grant)
+            DraftServer.release()
+            await finishWork(authority)
+
+            XCTAssertNil(authority.grant)
+            XCTAssertEqual(authority.gate.stage, expectedStage)
+            XCTAssertFalse(authority.editor.opened)
+            XCTAssertNil(authority.editor.state)
+            XCTAssertEqual(authority.exampleText, "")
+        }
+
+        let (authority, oldGrant, _) = try await openStyledAuthority(client)
+        DraftServer.reset(Self.writeReplies(), holding: Self.contextPath)
+        authority.handle(.capabilityChanged)
+        XCTAssertNil(authority.grant)
+        XCTAssertFalse(authority.editor.opened)
+        XCTAssertNil(authority.editor.state)
+        XCTAssertEqual(authority.exampleText, "")
+        for _ in 0..<500 where !DraftServer.holding { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(DraftServer.holding)
+        XCTAssertNil(authority.grant)
+        DraftServer.release()
+        await finishWork(authority)
+
+        let freshGrant = try XCTUnwrap(authority.grant)
+        XCTAssertNotEqual(freshGrant.generation, oldGrant.generation)
+        XCTAssertNotEqual(freshGrant.draftSerial, oldGrant.draftSerial)
+        XCTAssertFalse(authority.editor.opened)
+        XCTAssertNil(authority.editor.state)
+        XCTAssertEqual(authority.exampleText, "")
+        authority.typeExample("옛 입력", as: oldGrant)
+        XCTAssertEqual(authority.exampleText, "")
+    }
+
+    @MainActor
+    func testCapabilityChangedDiscardsInFlightAndLateArrivingResponses() async throws {
+        let client = try await Self.makeClient()
+        let heldPaths = [Self.createPath, Self.applyPath, Self.stylePath + "/examples"]
+        for heldPath in heldPaths {
+            DraftServer.reset(Self.writeReplies())
+            let authority = PersonalAssistAuthority()
+            authority.attach(client, suspended: false)
+            await finishWork(authority)
+            let grant = try XCTUnwrap(authority.grant)
+            authority.open(grant)
+            authority.type("감사 인사", as: grant)
+            authority.typeExample("예문 내용", as: grant)
+            if heldPath == Self.applyPath {
+                authority.create(grant)
+                await finishWork(authority)
+            }
+
+            var replies = Self.writeReplies()
+            replies[Self.snapshotPath] = heldPath == Self.stylePath + "/examples"
+                ? [Self.availableSnapshot, Self.unavailableSnapshot]
+                : [Self.unavailableSnapshot]
+            DraftServer.reset(replies, holding: heldPath)
+
+            switch heldPath {
+            case Self.createPath:
+                authority.create(grant)
+            case Self.applyPath:
+                let version = try XCTUnwrap(authority.editor.state?.version)
+                authority.apply(grant, at: version)
+            default:
+                authority.save(grant)
+            }
+            let inFlight = try XCTUnwrap(authority.task)
+            for _ in 0..<500 where !DraftServer.holding { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertTrue(DraftServer.holding)
+
+            authority.handle(.capabilityChanged)
+            XCTAssertNil(authority.grant)
+            XCTAssertFalse(authority.editor.opened)
+            XCTAssertNil(authority.editor.state)
+            XCTAssertEqual(authority.editor.input, "")
+            XCTAssertEqual(authority.exampleText, "")
+
+            DraftServer.release()
+            await inFlight.value
+            await finishWork(authority)
+
+            XCTAssertNil(authority.grant)
+            XCTAssertEqual(authority.gate.stage, .denied)
+            XCTAssertFalse(authority.editor.opened)
+            XCTAssertNil(authority.editor.state)
+            XCTAssertEqual(authority.editor.input, "")
+            XCTAssertEqual(authority.exampleText, "")
+        }
+
+        DraftServer.reset(Self.writeReplies())
+        let authority = PersonalAssistAuthority()
+        authority.attach(client, suspended: false)
+        await finishWork(authority)
+        let grant = try XCTUnwrap(authority.grant)
+        authority.open(grant)
+        authority.type("감사 인사", as: grant)
+        authority.create(grant)
+        await finishWork(authority)
+        let version = try XCTUnwrap(authority.editor.state?.version)
+        DraftServer.reset(Self.writeReplies(), holding: Self.applyPath)
+        authority.apply(grant, at: version)
+        let inFlight = try XCTUnwrap(authority.task)
+        for _ in 0..<500 where !DraftServer.holding { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertTrue(DraftServer.holding)
+        authority.handle(.capabilityChanged)
+        XCTAssertNil(authority.grant)
+        XCTAssertNil(authority.editor.state)
+        DraftServer.release()
+        await inFlight.value
+        await finishWork(authority)
+        XCTAssertNotNil(authority.grant)
+        XCTAssertFalse(authority.editor.opened)
+        XCTAssertNil(authority.editor.state)
+        XCTAssertEqual(authority.editor.input, "")
+    }
+
+    @MainActor
+    func testCapabilityChangedReopensWhenFeatureBecomesAvailable() async throws {
+        let client = try await Self.makeClient()
+        var initial = Self.writeReplies()
+        initial[Self.snapshotPath] = [Self.unavailableSnapshot]
+        DraftServer.reset(initial)
+        let authority = PersonalAssistAuthority()
+        authority.attach(client, suspended: false)
+        await finishWork(authority)
+        XCTAssertNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .denied)
+
+        DraftServer.reset(Self.writeReplies())
+        authority.handle(.capabilityChanged)
+        await finishWork(authority)
+        XCTAssertNotNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .open)
+    }
+
+    @MainActor
+    func testDisconnectAccessRevokedHttp503AndAccountSwitchImmediatelyDiscardAndBlock() async throws {
+        let client = try await Self.makeClient()
+
+        let (disconnectedAuthority, _, _) = try await openStyledAuthority(client)
+        disconnectedAuthority.handle(.disconnected)
+        XCTAssertNil(disconnectedAuthority.grant)
+        XCTAssertEqual(disconnectedAuthority.gate.stage, .denied)
+        XCTAssertFalse(disconnectedAuthority.editor.opened)
+        XCTAssertNil(disconnectedAuthority.editor.state)
+        XCTAssertEqual(disconnectedAuthority.exampleText, "")
+
+        var unavailable = Self.writeReplies()
+        unavailable[Self.snapshotPath] = [Self.unavailableSnapshot]
+        DraftServer.reset(unavailable)
+        disconnectedAuthority.handle(.reconnected)
+        await finishWork(disconnectedAuthority)
+        XCTAssertNil(disconnectedAuthority.grant)
+        XCTAssertEqual(disconnectedAuthority.gate.stage, .denied)
+
+        DraftServer.reset(Self.writeReplies())
+        disconnectedAuthority.handle(.reconnected)
+        await finishWork(disconnectedAuthority)
+        XCTAssertNotNil(disconnectedAuthority.grant)
+        XCTAssertFalse(disconnectedAuthority.editor.opened)
+        XCTAssertNil(disconnectedAuthority.editor.state)
+        XCTAssertEqual(disconnectedAuthority.exampleText, "")
+
+        let (revokedAuthority, _, _) = try await openStyledAuthority(client)
+        revokedAuthority.handle(.accessRevoked)
+        XCTAssertNil(revokedAuthority.grant)
+        XCTAssertEqual(revokedAuthority.gate.stage, .denied)
+        XCTAssertFalse(revokedAuthority.editor.opened)
+        XCTAssertNil(revokedAuthority.editor.state)
+        XCTAssertEqual(revokedAuthority.exampleText, "")
+
+        let mutationFailures: [(String, (Int, String), (Int, String), (Int, String))] = [
+            (Self.createPath, Self.availableSnapshot, (200, Self.context), (503, "{}")),
+            (Self.applyPath, Self.availableSnapshot, (200, Self.context), (503, "{}")),
+            (Self.stylePath + "/examples", Self.availableSnapshot, (200, Self.context), (503, "{}")),
+            (Self.stylePath + "/revoke", Self.availableSnapshot, (200, Self.context), (503, "{}")),
+            (Self.stylePath + "/examples", Self.unavailableSnapshot, (200, Self.context), (201, "{}")),
+            (Self.stylePath + "/revoke", Self.missingCapabilitySnapshot, (200, Self.context), (200, #"{"revoked":true}"#)),
+            (Self.stylePath + "/examples", Self.availableSnapshot, (401, "{}"), (201, "{}")),
+            (Self.stylePath + "/examples", Self.availableSnapshot, (200, #"{"accountId":"user:2","deviceId":"ios.2"}"#), (201, "{}")),
+            (Self.createPath, Self.availableSnapshot, (200, #"{"accountId":"user:2","deviceId":"ios.2"}"#), (200, "{}")),
+        ]
+        for (path, snapshotReply, contextReply, postReply) in mutationFailures {
+            DraftServer.reset(Self.writeReplies())
+            let authority = PersonalAssistAuthority()
+            authority.attach(client, suspended: false)
+            await finishWork(authority)
+            let grant = try XCTUnwrap(authority.grant)
+            authority.open(grant)
+            authority.type("감사 인사", as: grant)
+            authority.typeExample("예문 저장", as: grant)
+            if path == Self.applyPath {
+                authority.create(grant)
+                await finishWork(authority)
+            }
+
+            var replies = Self.writeReplies()
+            replies[Self.snapshotPath] = [snapshotReply]
+            replies[Self.contextPath] = [contextReply]
+            replies[path] = [postReply]
+            DraftServer.reset(replies)
+
+            switch path {
+            case Self.createPath:
+                authority.create(grant)
+            case Self.applyPath:
+                let version = try XCTUnwrap(authority.editor.state?.version)
+                authority.apply(grant, at: version)
+            case Self.stylePath + "/examples":
+                authority.save(grant)
+            default:
+                authority.revokeExamples(grant)
+            }
+            await finishWork(authority)
+
+            XCTAssertNil(authority.grant, "path \(path) must clear grant")
+            XCTAssertEqual(authority.gate.stage, .denied, "path \(path) must deny")
+            XCTAssertFalse(authority.editor.opened)
+            XCTAssertNil(authority.editor.state)
+            XCTAssertEqual(authority.editor.input, "")
+            XCTAssertEqual(authority.exampleText, "")
+            if snapshotReply.1 != Self.availableSnapshot.1 || contextReply.0 != 200 || contextReply.1 != Self.context {
+                XCTAssertTrue(DraftServer.received.isEmpty, "path \(path) must not post when blocked")
+            }
+        }
+
+        let (detachedAuthority, _, _) = try await openStyledAuthority(client)
+        detachedAuthority.detach()
+        XCTAssertNil(detachedAuthority.grant)
+        XCTAssertEqual(detachedAuthority.gate.stage, .denied)
+        XCTAssertFalse(detachedAuthority.editor.opened)
+        XCTAssertNil(detachedAuthority.editor.state)
+        XCTAssertEqual(detachedAuthority.exampleText, "")
+    }
+
+    @MainActor
+    func testDisconnectedBlocksResumeAndRefreshUntilReconnected() async throws {
+        let client = try await Self.makeClient()
+        let (authority, _, _) = try await openStyledAuthority(client)
+        authority.handle(.disconnected)
+        XCTAssertNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .denied)
+        XCTAssertFalse(authority.editor.opened)
+        XCTAssertNil(authority.editor.state)
+        XCTAssertEqual(authority.exampleText, "")
+
+        DraftServer.reset(Self.writeReplies())
+        authority.suspend()
+        authority.resume()
+        authority.refresh()
+        authority.retry()
+        authority.handle(.styleChanged)
+        await finishWork(authority)
+        XCTAssertNil(authority.work)
+        XCTAssertNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .denied)
+        XCTAssertFalse(authority.editor.opened)
+
+        authority.handle(.reconnected)
+        await finishWork(authority)
+        XCTAssertNotNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .open)
+        XCTAssertFalse(authority.editor.opened)
+        XCTAssertNil(authority.editor.state)
+
+        authority.handle(.disconnected)
+        authority.suspend()
+        authority.handle(.reconnected)
+        await finishWork(authority)
+        XCTAssertNil(authority.work)
+        XCTAssertNil(authority.grant)
+        authority.resume()
+        await finishWork(authority)
+        XCTAssertNotNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .open)
+    }
+
+    @MainActor
+    func testConnectionGatedAuthorityWaitsForInitialRealtimeConnectRegardlessOfAttachOrder() async throws {
+        let client = try await Self.makeClient()
+        DraftServer.reset(Self.writeReplies())
+
+        let attachFirst = PersonalAssistAuthority(requiresConnection: true)
+        attachFirst.attach(client, suspended: false)
+        await finishWork(attachFirst)
+        XCTAssertNil(attachFirst.work)
+        XCTAssertNil(attachFirst.grant)
+        XCTAssertEqual(attachFirst.gate.stage, .denied)
+
+        attachFirst.handle(.reconnected)
+        await finishWork(attachFirst)
+        XCTAssertNotNil(attachFirst.grant)
+        XCTAssertEqual(attachFirst.gate.stage, .open)
+
+        attachFirst.detach()
+        attachFirst.attach(client, suspended: false)
+        await finishWork(attachFirst)
+        XCTAssertNil(attachFirst.work)
+        XCTAssertNil(attachFirst.grant)
+        XCTAssertEqual(attachFirst.gate.stage, .denied)
+
+        attachFirst.handle(.reconnected)
+        await finishWork(attachFirst)
+        XCTAssertNotNil(attachFirst.grant)
+
+        let connectFirst = PersonalAssistAuthority(requiresConnection: true)
+        connectFirst.handle(.reconnected)
+        await finishWork(connectFirst)
+        XCTAssertNil(connectFirst.work)
+        XCTAssertNil(connectFirst.grant)
+        connectFirst.attach(client, suspended: false)
+        await finishWork(connectFirst)
+        XCTAssertNotNil(connectFirst.grant)
+        XCTAssertEqual(connectFirst.gate.stage, .open)
     }
 }
