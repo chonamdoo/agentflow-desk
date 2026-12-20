@@ -1,0 +1,314 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test } from "@playwright/test";
+import { processesMentioning } from "./support/process-sweep";
+import { startE2eServer } from "./support/server";
+
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+
+function fakeClaudeScript(base: string, versionText: string): string {
+  return `
+import { appendFileSync, existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+
+const base = ${JSON.stringify(base)};
+const versionText = ${JSON.stringify(versionText)};
+const args = process.argv.slice(2);
+
+if (args.includes("--version") || args.includes("-v")) {
+  process.stdout.write(versionText + "\\n");
+  process.exit(0);
+}
+
+const out = (value) => process.stdout.write(JSON.stringify(value) + "\\n");
+const releasePath = base + "/gate-release";
+const logPath = base + "/stop-task-log.jsonl";
+const children = ["child1", "child2"];
+const stopped = new Set();
+
+out({
+  type: "system",
+  subtype: "task_started",
+  task_id: "bash-bg-1",
+  task_type: "local_bash",
+  description: "Shell check",
+});
+
+for (const cid of children) {
+  out({
+    type: "assistant",
+    message: {
+      content: [
+        {
+          type: "tool_use",
+          id: cid,
+          name: "Agent",
+          input: { description: "Worker " + cid, subagent_type: "research", prompt: "work" },
+        },
+      ],
+    },
+  });
+}
+
+for (const cid of children) {
+  out({
+    type: "system",
+    subtype: "task_started",
+    task_id: "task-" + cid,
+    tool_use_id: cid,
+    task_type: "local_agent",
+    description: "Worker " + cid,
+  });
+}
+
+if (args.includes("--input-format")) {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (msg?.type === "control_request" && msg?.request?.subtype === "stop_task") {
+      const reqId = String(msg.request_id ?? "");
+      const taskId = String(msg.request.task_id ?? "");
+      appendFileSync(logPath, JSON.stringify({ request_id: reqId, task_id: taskId }) + "\\n");
+      out({
+        type: "control_response",
+        response: { subtype: "success", request_id: reqId, response: {} },
+      });
+      if (taskId.startsWith("task-")) {
+        const cid = taskId.slice("task-".length);
+        stopped.add(cid);
+        out({
+          type: "system",
+          subtype: "task_notification",
+          task_id: taskId,
+          tool_use_id: cid,
+          status: "stopped",
+          summary: "Stopped by operator",
+        });
+      }
+    }
+  });
+}
+
+const started = Date.now();
+while (!existsSync(releasePath) && Date.now() - started < 60_000) {
+  await new Promise((done) => setTimeout(done, 50));
+}
+
+for (const cid of children) {
+  if (!stopped.has(cid)) {
+    out({
+      type: "system",
+      subtype: "task_notification",
+      task_id: "task-" + cid,
+      tool_use_id: cid,
+      status: "completed",
+      summary: "Completed " + cid,
+    });
+  }
+}
+
+out({
+  type: "assistant",
+  message: { content: [{ type: "text", text: "Parent finished cleanly" }] },
+});
+out({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  result: "Parent finished cleanly",
+  session_id: "claude-e2e-1747",
+});
+process.exit(0);
+`;
+}
+
+function createFakeClaudeBin(base: string, versionText: string): string {
+  const script = join(base, "fake-claude.mjs");
+  writeFileSync(script, fakeClaudeScript(base, versionText));
+  const bin = join(base, "af-bin", "fake-claude");
+  writeFileSync(
+    bin,
+    `#!/bin/sh\nexec ${shellQuote(process.execPath)} ${shellQuote(script)} "$@"\n`,
+    { mode: 0o755 },
+  );
+  return bin;
+}
+
+test("1747 web stops only target claude subagent, preserves sibling and parent, survives reload", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  let dir = "";
+  const server = await startE2eServer({
+    pinPath: true,
+    env: (base, env) => {
+      dir = base;
+      const bin = createFakeClaudeBin(base, "2.1.353 (Claude Code)");
+      return {
+        ...env,
+        AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
+        AFDESK_TEST_PROVIDER_BIN: bin,
+      };
+    },
+  });
+
+  try {
+    const api = async (method: string, path: string, data?: object) => {
+      const response = await page.request.fetch(`${server.url}/api${path}`, {
+        method,
+        headers: { authorization: `Bearer ${server.token}` },
+        data,
+      });
+      expect(response.ok(), `${path}: ${await response.text()}`).toBe(true);
+      return response.json();
+    };
+
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    await api("PATCH", `/projects/${project.id}`, {
+      defaultProvider: "claude",
+      autonomy: "supervised",
+    });
+    const { session } = await api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      autonomy: "supervised",
+      input: { text: "run parallel subagents" },
+    });
+
+    await page.goto(`${server.url}/sessions/${session.id}`);
+
+    const child1Card = page
+      .locator('[data-testid="subagent-card"]')
+      .filter({ hasText: "Worker child1" });
+    const child2Card = page
+      .locator('[data-testid="subagent-card"]')
+      .filter({ hasText: "Worker child2" });
+
+    await expect(child1Card).toBeVisible({ timeout: 20_000 });
+    await expect(child2Card).toBeVisible({ timeout: 20_000 });
+    await expect(child1Card.getByTestId("subagent-stop-button")).toBeVisible({ timeout: 15_000 });
+    await expect(child2Card.getByTestId("subagent-stop-button")).toBeVisible({ timeout: 15_000 });
+
+    await child1Card.getByTestId("subagent-stop-button").click();
+
+    await expect(page.getByText("하위 작업 멈춤을 요청했습니다.")).toBeVisible({ timeout: 10_000 });
+    await expect(child1Card).toContainText("Stopped by operator", { timeout: 15_000 });
+    await expect(child1Card.getByTestId("subagent-stop-button")).toHaveCount(0);
+
+    await expect(child2Card).toContainText("Starting");
+    await expect(child2Card.getByTestId("subagent-stop-button")).toBeVisible();
+
+    const persistedStorage = await page.evaluate(() => ({
+      local: JSON.stringify(localStorage),
+      session: JSON.stringify(sessionStorage),
+    }));
+    expect(persistedStorage.local).not.toContain("controlId");
+    expect(persistedStorage.session).not.toContain("controlId");
+
+    writeFileSync(join(dir, "gate-release"), "");
+
+    await expect(child2Card).toContainText("Completed child2", { timeout: 15_000 });
+    await expect(page.getByText("Parent finished cleanly")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("subagent-stop-button")).toHaveCount(0);
+
+    const stopLogLines = readFileSync(join(dir, "stop-task-log.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { request_id: string; task_id: string });
+    expect(stopLogLines).toHaveLength(1);
+    expect(stopLogLines[0]?.task_id).toBe("task-child1");
+
+    await page.reload();
+    await expect(child1Card).toContainText("Stopped by operator", { timeout: 15_000 });
+    await expect(child2Card).toContainText("Completed child2", { timeout: 15_000 });
+    await expect(page.getByText("Parent finished cleanly")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByTestId("subagent-stop-button")).toHaveCount(0);
+  } finally {
+    try {
+      if (dir) writeFileSync(join(dir, "gate-release"), "");
+    } finally {
+      await server.stop();
+    }
+    await expect.poll(() => processesMentioning(dir), { timeout: 10_000 }).toEqual([]);
+  }
+});
+
+test("1747 web hides subagent stop button fail-closed on unsupported old claude version", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  let dir = "";
+  const server = await startE2eServer({
+    pinPath: true,
+    env: (base, env) => {
+      dir = base;
+      const bin = createFakeClaudeBin(base, "2.1.352 (Claude Code)");
+      return {
+        ...env,
+        AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
+        AFDESK_TEST_PROVIDER_BIN: bin,
+      };
+    },
+  });
+
+  try {
+    const api = async (method: string, path: string, data?: object) => {
+      const response = await page.request.fetch(`${server.url}/api${path}`, {
+        method,
+        headers: { authorization: `Bearer ${server.token}` },
+        data,
+      });
+      expect(response.ok(), `${path}: ${await response.text()}`).toBe(true);
+      return response.json();
+    };
+
+    await page.goto(server.launchUrl);
+    await api("POST", "/setup/complete", {});
+    const { project } = await api("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    await api("PATCH", `/projects/${project.id}`, {
+      defaultProvider: "claude",
+      autonomy: "supervised",
+    });
+    const { session } = await api("POST", "/sessions", {
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      autonomy: "supervised",
+      input: { text: "run parallel subagents on old claude" },
+    });
+
+    await page.goto(`${server.url}/sessions/${session.id}`);
+
+    const child1Card = page
+      .locator('[data-testid="subagent-card"]')
+      .filter({ hasText: "Worker child1" });
+    await expect(child1Card).toBeVisible({ timeout: 20_000 });
+    await expect(child1Card).toContainText("Starting");
+    await expect(page.getByTestId("subagent-stop-button")).toHaveCount(0);
+
+    writeFileSync(join(dir, "gate-release"), "");
+    await expect(child1Card).toContainText("Completed child1", { timeout: 15_000 });
+    await expect(page.getByTestId("subagent-stop-button")).toHaveCount(0);
+  } finally {
+    try {
+      if (dir) writeFileSync(join(dir, "gate-release"), "");
+    } finally {
+      await server.stop();
+    }
+    await expect.poll(() => processesMentioning(dir), { timeout: 10_000 }).toEqual([]);
+  }
+});

@@ -330,6 +330,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   );
   const offPersonalConnection = useConnectionStore.subscribe((next, prev) => {
     if (stopped) return;
+    if (
+      (prev.auth === "ok" && next.auth !== "ok") ||
+      (!prev.disconnected && next.disconnected) ||
+      prev.accountScope !== next.accountScope ||
+      (prev.hostInstanceId !== next.hostInstanceId && next.hostInstanceId !== null) ||
+      prev.connectionPeriod !== next.connectionPeriod
+    ) {
+      useTranscriptsStore.getState().clearSubagentControls();
+    }
     if (prev.auth === "ok" && next.auth !== "ok") {
       blockPersonalAssistCapability();
       return;
@@ -357,9 +366,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     previousSocketState = state;
     conn().setSocket(state);
     if (disconnectedFromLive && !stopped) {
+      useTranscriptsStore.getState().clearSubagentControls();
       blockPersonalAssistCapability();
     }
     if (reconnected && !stopped) {
+      useTranscriptsStore.getState().clearSubagentControls();
       resetBotChatProgressStore();
       void verifyDrafts();
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
@@ -670,6 +681,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           }
           break;
         case "resync":
+          useTranscriptsStore.getState().clearSubagentControls();
           resetBotChatProgressStore();
           if (msg.reason === "server_restarted") {
             blockPersonalAssistCapability();
@@ -731,6 +743,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     offSwarmBatch();
     offState();
     unsubscribe?.();
+    useTranscriptsStore.getState().clearSubagentControls();
     resetBotChatProgressStore();
   };
 }

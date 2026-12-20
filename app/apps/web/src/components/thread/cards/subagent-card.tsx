@@ -1,5 +1,13 @@
 import type { ItemOf } from "@codeden/contracts";
-import { ArrowUpRight, Bot, CheckCircle2, CircleSlash, Loader2, XCircle } from "lucide-react";
+import {
+  ArrowUpRight,
+  Bot,
+  CheckCircle2,
+  CircleSlash,
+  Loader2,
+  Square,
+  XCircle,
+} from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { subagentCostLines, subagentCostText } from "@/components/usage/format";
 import { useSubagentCost } from "@/components/usage/subagent-cost";
@@ -9,6 +17,7 @@ import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { entryLabel } from "../work/tool-meta";
+import { useSubagentStop } from "./use-subagent-stop";
 
 /** Latest activity line of the child thread, for the live status. */
 function useChildActivity(
@@ -41,78 +50,123 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
   const openChild = useLayoutStore((s) => s.openChildThread);
   const { line, steps } = useChildActivity(sessionId, item.childThreadId);
   const { cost, billing } = useSubagentCost(sessionId, item);
+  const { canStop, stopPhase, requestStop } = useSubagentStop(sessionId, item);
   const running = item.status === "in_progress";
   const failed = item.status === "failed";
   const finished = item.status === "completed";
   const endedLabel = finished ? "Finished" : failed ? "Failed" : "Cancelled";
-  // What the finished run cost and used, when the provider reports it (§7.3).
   const costText = running ? null : subagentCostText(cost);
   const stats = running ? [] : [...(costText ? [costText] : []), ...subagentStatsParts(item.stats)];
   const title = [...subagentCostLines(cost, billing), subagentStatsTitle(item.stats)]
     .filter(Boolean)
     .join("\n");
+  const stopTargetLabel = item.description ?? item.agentType ?? "하위 작업";
 
   return (
-    <button
-      type="button"
-      onClick={() => openChild(sessionId, item.childThreadId)}
-      className="group flex w-full items-start gap-3 rounded-xl border border-border bg-card px-3.5 py-3 text-left transition-colors hover:border-primary/30 hover:bg-card/80"
+    <div
+      data-testid="subagent-card"
+      data-subagent-item-id={item.id}
+      data-child-thread-id={item.childThreadId}
+      className="group flex w-full items-center gap-2 rounded-xl border border-border bg-card px-3.5 py-3 transition-colors hover:border-primary/30 hover:bg-card/80"
     >
-      <span className="relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-chart-4/12 text-chart-4">
-        <Bot className="size-4" />
-        {running && (
-          <span className="absolute -top-0.5 -right-0.5 size-2.5 rounded-full border-2 border-card bg-status-running" />
-        )}
-      </span>
-      <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-2">
-          <span className="min-w-0 truncate text-[13px] font-medium">
-            {item.description ?? "Subagent"}
-          </span>
-          {item.agentType && (
-            <span className="shrink-0 rounded-full bg-muted px-2 py-px font-mono text-3xs text-muted-foreground">
-              {item.agentType}
-            </span>
+      <button
+        type="button"
+        onClick={() => openChild(sessionId, item.childThreadId)}
+        className="flex min-w-0 flex-1 items-start gap-3 text-left"
+      >
+        <span className="relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-chart-4/12 text-chart-4">
+          <Bot className="size-4" />
+          {running && (
+            <span className="absolute -top-0.5 -right-0.5 size-2.5 rounded-full border-2 border-card bg-status-running" />
           )}
         </span>
-        <span
-          className={cn(
-            "mt-1 flex items-center gap-1.5 text-2xs",
-            running ? "text-muted-foreground" : "text-muted-foreground/80",
-          )}
-        >
-          {running ? (
-            <Loader2 className="size-3 shrink-0 animate-spin text-status-running" />
-          ) : failed ? (
-            <XCircle className="size-3 shrink-0 text-status-failed" />
-          ) : finished ? (
-            <CheckCircle2 className="size-3 shrink-0 text-status-done" />
-          ) : (
-            <CircleSlash className="size-3 shrink-0 text-muted-foreground" />
-          )}
-          <span className={cn("truncate", running && "text-shine")}>
-            {running ? (line ?? "Starting…") : (item.summary ?? endedLabel)}
-          </span>
-          {stats.length > 0 ? (
-            <span
-              data-testid="subagent-figures"
-              className="shrink-0 text-muted-foreground/60 tabular-nums"
-              title={title}
-            >
-              · {stats.join(" · ")}
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-2">
+            <span className="min-w-0 truncate text-[length:var(--t-ui)] font-medium">
+              {item.description ?? "Subagent"}
             </span>
-          ) : (
-            steps > 0 && (
-              <span className="shrink-0 text-muted-foreground/60 tabular-nums">
-                · {steps} steps
+            {item.agentType && (
+              <span className="shrink-0 rounded-full bg-muted px-2 py-[var(--s0_5u)] font-mono text-3xs text-muted-foreground">
+                {item.agentType}
               </span>
-            )
-          )}
+            )}
+          </span>
+          <span
+            className={cn(
+              "mt-1 flex items-center gap-1.5 text-2xs",
+              running ? "text-muted-foreground" : "text-muted-foreground/80",
+            )}
+          >
+            {running ? (
+              <Loader2 className="size-3 shrink-0 animate-spin text-status-running" />
+            ) : failed ? (
+              <XCircle className="size-3 shrink-0 text-status-failed" />
+            ) : finished ? (
+              <CheckCircle2 className="size-3 shrink-0 text-status-done" />
+            ) : (
+              <CircleSlash className="size-3 shrink-0 text-muted-foreground" />
+            )}
+            <span className={cn("truncate", running && "text-shine")}>
+              {running ? (line ?? "Starting…") : (item.summary ?? endedLabel)}
+            </span>
+            {stats.length > 0 ? (
+              <span
+                data-testid="subagent-figures"
+                className="shrink-0 text-muted-foreground/60 tabular-nums"
+                title={title}
+              >
+                · {stats.join(" · ")}
+              </span>
+            ) : (
+              steps > 0 && (
+                <span className="shrink-0 text-muted-foreground/60 tabular-nums">
+                  · {steps} steps
+                </span>
+              )
+            )}
+          </span>
         </span>
-      </span>
-      <span className="flex shrink-0 items-center gap-1 self-center text-2xs text-muted-foreground opacity-70 transition-opacity group-hover:opacity-100">
-        Open <ArrowUpRight className="size-3.5" />
-      </span>
-    </button>
+        <span className="flex shrink-0 items-center gap-1 self-center text-2xs text-muted-foreground opacity-70 transition-opacity group-hover:opacity-100">
+          Open <ArrowUpRight className="size-3.5" />
+        </span>
+      </button>
+      {canStop ? (
+        <button
+          type="button"
+          data-testid="subagent-stop-button"
+          aria-label={`${stopTargetLabel} 멈추기`}
+          onClick={() => void requestStop()}
+          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1 text-2xs font-medium text-destructive transition-colors hover:bg-destructive/15"
+        >
+          <Square className="size-2.5 fill-current" />
+          <span>멈추기</span>
+        </button>
+      ) : stopPhase === "stopping" ? (
+        <span
+          data-testid="subagent-stop-status"
+          data-stop-phase="stopping"
+          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-muted px-2.5 py-1 text-2xs font-medium text-muted-foreground"
+        >
+          <Loader2 className="size-2.5 animate-spin" />
+          <span>멈추는 중…</span>
+        </span>
+      ) : stopPhase === "requested" ? (
+        <span
+          data-testid="subagent-stop-status"
+          data-stop-phase="requested"
+          className="inline-flex shrink-0 items-center rounded-md border border-border bg-muted px-2.5 py-1 text-2xs font-medium text-muted-foreground"
+        >
+          멈춤 요청됨
+        </span>
+      ) : stopPhase === "unknown" ? (
+        <span
+          data-testid="subagent-stop-status"
+          data-stop-phase="unknown"
+          className="inline-flex shrink-0 items-center rounded-md border border-status-waiting/30 bg-status-waiting/10 px-2.5 py-1 text-2xs font-medium text-status-waiting"
+        >
+          결과 확인 필요
+        </span>
+      ) : null}
+    </div>
   );
 }
