@@ -53,7 +53,7 @@ impl Drop for TempWorkspace {
 #[test]
 fn every_affinity_table_entry_matches_an_embedded_reviewed_release() {
     let releases = reviewed_releases().expect("reviewed releases");
-    assert_eq!(releases.len(), 92);
+    assert_eq!(releases.len(), 93);
     let embedded_ids: BTreeSet<&str> = releases.iter().map(|r| r.id.as_str()).collect();
     assert!(
         embedded_ids.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
@@ -1664,6 +1664,28 @@ fn behavior_qa_routes_requests_without_capturing_validation_code() {
                 .expect("resolve");
         assert_eq!(
             resolution.skills.iter().any(|s| s.id == "qa"),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn express_authoring_requires_an_a2ui_hint() {
+    let workspace = TempWorkspace::new("a2ui-authoring");
+    for (query, expected) in [
+        ("A2UI Express 선택 카드를 만들어줘", true),
+        ("Write an a2ui form", true),
+        ("a2ui-express", true),
+        ("Create an Express.js server", false),
+        ("Build a web UI with an input form", false),
+        ("선택 카드를 만들어줘", false),
+    ] {
+        let resolution =
+            resolve_auto_skills(&workspace.root, AutoSkillTaskKind::General, Some(query), 6)
+                .expect("resolve");
+        assert_eq!(
+            resolution.skills.iter().any(|s| s.id == "a2ui-express"),
             expected,
             "{query}"
         );

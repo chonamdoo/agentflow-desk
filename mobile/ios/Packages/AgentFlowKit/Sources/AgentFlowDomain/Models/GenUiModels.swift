@@ -359,7 +359,8 @@ public enum A2UiSurfaceValidator {
     public static func validate(
         _ surface: A2UiSurface,
         agentName: String,
-        isSubmitted: Bool = false
+        isSubmitted: Bool = false,
+        session: Bool = false
     ) -> A2UiValidationResult {
         guard !surface.components.isEmpty else {
             return .rejected(code: "invalid_surface", message: "Empty components", fallbackText: "유효하지 않은 A2UI 블록입니다.")
@@ -403,6 +404,9 @@ public enum A2UiSurfaceValidator {
         }
         let column = cardChildren[0]
 
+        if session, let input = sessionInput(column: column, byId: byId, surface: surface, agentName: agentName, fallback: fallback) {
+            return input
+        }
         if let formRes = tryForm(column: column, byId: byId, surface: surface, agentName: agentName, fallback: fallback, isSubmitted: isSubmitted) {
             return formRes
         }
@@ -508,6 +512,53 @@ public enum A2UiSurfaceValidator {
     private static func asksSecret(_ text: String) -> Bool {
         let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return secretHints.contains { lower.contains($0) }
+    }
+
+    private static func sessionInput(
+        column: A2UiComponentNode, byId: [String: A2UiComponentNode],
+        surface: A2UiSurface, agentName: String, fallback: String
+    ) -> A2UiValidationResult? {
+        let nodes = children(of: column, byId: byId)
+        guard let button = nodes.last, button.component == "Button",
+              case .object(let action)? = button.props["action"],
+              case .object(let event)? = action["event"],
+              case .string(let name)? = event["name"],
+              name == "choice.submit" || name == "form.submit" else { return nil }
+        let invalid = A2UiValidationResult.rejected(code: "invalid_composition", message: "Invalid session input", fallbackText: fallback)
+        guard action.count == 1, nodes.count == column.childIds.count, Set(nodes.map(\.id)).count == nodes.count,
+              button.childIds.count == 1, let caption = children(of: button, byId: byId).first,
+              caption.component == "Text" else { return invalid }
+        let label = nodeText(caption, model: surface.dataModel)
+        let headings = nodes.prefix { $0.component == "Text" }
+        let title = headings.map { nodeText($0, model: surface.dataModel) }.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !label.isEmpty else { return invalid }
+        let controls = nodes.dropFirst(headings.count).dropLast()
+        if name == "form.submit" {
+            guard !controls.isEmpty, controls.allSatisfy({ $0.component == "TextField" }),
+                  let parsed = tryForm(column: column, byId: byId, surface: surface, agentName: agentName, fallback: fallback, isSubmitted: false)
+            else { return invalid }
+            guard case .valid(let form) = parsed else { return parsed }
+            guard Set(form.fields.map(\.label)).count == controls.count else { return invalid }
+            return relabel(form, title: title, submitLabel: label)
+        }
+        guard controls.count == 1, let picker = controls.first, picker.component == "ChoicePicker",
+              case .array(let raw)? = picker.props["options"], !raw.isEmpty else { return invalid }
+        var options: [GenUiOption] = []
+        var ids = Set<String>()
+        var titles = Set<String>()
+        for item in raw {
+            guard case .object(let option) = item, case .string(let rawId)? = option["id"],
+                  case .string(let rawLabel)? = option["label"] else { return invalid }
+            let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let text = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, !text.isEmpty, ids.insert(id).inserted, titles.insert(text).inserted else { return invalid }
+            options.append(GenUiOption(id: id, title: text, subtitle: ""))
+        }
+        let block = GenUiBlock(
+            id: surface.surfaceId, rawKind: GenUiAllowedKind.choiceList.rawValue, agentName: agentName,
+            title: title, options: options, plainTextFallback: fallback
+        )
+        return relabel(block, title: title, submitLabel: label)
     }
 
     private static func tryChoiceList(
