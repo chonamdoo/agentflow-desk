@@ -311,7 +311,6 @@ settings-browser-interact-toggle
 settings-browser-read-toggle
 settings-edit-workflows-btn
 settings-nav-dev-config
-settings-nav-usage
 settings-workflow-project-select
 shared-artifact
 shortcuts-os-mac

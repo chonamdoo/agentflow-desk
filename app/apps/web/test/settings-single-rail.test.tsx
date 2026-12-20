@@ -113,6 +113,10 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트");
     expect(screen.getByTestId("settings-exit-btn").textContent).toContain("작업으로 돌아가기");
 
+    const usage = within(rail).getByTestId("settings-nav-usage");
+    expect(usage.getAttribute("href")).toBe("/settings/usage");
+    expect(usage.getAttribute("data-section")).toBe("usage");
+    expect(rail.querySelectorAll("a[data-section][data-testid]")).toHaveLength(1);
     const search = screen.getByTestId("settings-search-input") as HTMLInputElement;
     fireEvent.change(search, { target: { value: "단축키" } });
     expect(within(rail).getByText("단축키")).toBeTruthy();

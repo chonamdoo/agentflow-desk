@@ -26,7 +26,14 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { type CSSProperties, type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  type MouseEvent,
+  type ReactNode,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
 import { RecallMemorySettings } from "@/components/recall/recall-panels";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
@@ -581,32 +588,32 @@ export function SettingsPage({
                   </div>
                   {group.sections.map((s) => {
                     const current = s.id === active?.id;
-                    return (
-                      <Link
-                        key={s.id}
-                        ref={current ? selectedRef : undefined}
-                        to="/settings/$section"
-                        params={{ section: s.id }}
-                        state={true}
-                        data-testid={s.id === "usage" ? "settings-nav-usage" : undefined}
-                        replace
-                        aria-current={current ? "page" : undefined}
-                        onClick={(event) => {
-                          if (
-                            !indexOpen ||
-                            event.button !== 0 ||
-                            event.ctrlKey ||
-                            event.altKey ||
-                            event.shiftKey ||
-                            event.metaKey
-                          )
-                            return;
-                          returnFocus.current = true;
-                          setIndexFor(null);
-                        }}
-                        data-section={s.id}
-                        className="set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]"
-                      >
+                    const linkProps = {
+                      ref: current ? selectedRef : undefined,
+                      to: "/settings/$section",
+                      params: { section: s.id },
+                      state: true,
+                      replace: true,
+                      "aria-current": current ? "page" : undefined,
+                      onClick: (event: MouseEvent<HTMLAnchorElement>) => {
+                        if (
+                          !indexOpen ||
+                          event.button !== 0 ||
+                          event.ctrlKey ||
+                          event.altKey ||
+                          event.shiftKey ||
+                          event.metaKey
+                        )
+                          return;
+                        returnFocus.current = true;
+                        setIndexFor(null);
+                      },
+                      "data-section": s.id,
+                      className:
+                        "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]",
+                    } as const;
+                    const content = (
+                      <>
                         <s.icon
                           className={cn(
                             "size-[var(--sz-icon-md)] shrink-0",
@@ -620,6 +627,15 @@ export function SettingsPage({
                           </small>
                         </span>
                         <ChevronRight className="hidden size-[var(--sz-icon-md)] shrink-0 compact-navigation:block" />
+                      </>
+                    );
+                    return s.id === "usage" ? (
+                      <Link key={s.id} {...linkProps} data-testid="settings-nav-usage">
+                        {content}
+                      </Link>
+                    ) : (
+                      <Link key={s.id} {...linkProps}>
+                        {content}
                       </Link>
                     );
                   })}
