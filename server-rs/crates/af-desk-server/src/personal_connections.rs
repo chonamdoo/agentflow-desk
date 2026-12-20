@@ -22,6 +22,7 @@ use crate::{
 pub(crate) mod calendar;
 pub(crate) mod chat;
 pub mod gmail;
+pub(crate) mod slack;
 
 const ROOT: &str = "/api/personal-connections/";
 pub(crate) const WORKFLOW_PERMISSION: &str = "/api/personal-connections/workflow-permission";
@@ -49,7 +50,7 @@ pub(crate) fn revoke_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
 pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
     (raw.starts_with(ROOT) || path.starts_with(ROOT))
         && (raw != path
-            || !((*method == Method::POST && path == READ)
+            || !((*method == Method::POST && matches!(path, READ | slack::LINK))
                 || (*method == Method::PUT && matches!(path, WORKFLOW_PERMISSION | chat::GRANT))
                 || crate::routes_batch3::personal_management::matches(method, path)
                 || revoke_id(method, path).is_some()))
@@ -209,12 +210,14 @@ struct PageReference {
 #[derive(Default)]
 pub struct ReadService {
     gmail: gmail::Cache,
+    pub(crate) slack: slack::State,
     references: Mutex<HashMap<String, PageReference>>,
 }
 
 impl ReadService {
     pub(crate) fn clear_connection(&self, id: &str) {
         self.gmail.clear(|permit| permit.connection == id);
+        self.slack.clear_connection(id);
         self.references
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -223,6 +226,7 @@ impl ReadService {
 
     pub(crate) fn clear_connector(&self, id: &str) {
         self.gmail.clear(|permit| permit.connector == id);
+        self.slack.clear_connector(id);
         self.references
             .lock()
             .unwrap_or_else(|e| e.into_inner())

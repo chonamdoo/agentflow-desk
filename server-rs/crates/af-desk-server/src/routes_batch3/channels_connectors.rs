@@ -1215,6 +1215,7 @@ async fn upsert_connector_with_vault(
 
     match res {
         Ok(rec) => {
+            ctx.state.personal_reads.clear_connector(&rec.id);
             let status_json = match channel_provider {
                 Some(provider) => build_messenger_adapter_status(provider, Some(&rec), &vault),
                 None => hydrate_connector_status(&vault, &rec),

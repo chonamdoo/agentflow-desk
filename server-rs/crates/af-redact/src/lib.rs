@@ -50,6 +50,10 @@ pub fn contains_known_plaintext_secret_prefix(text: &str) -> bool {
         .any(|prefix| text.contains(prefix))
 }
 
+pub fn is_slack_user_token(token: &str) -> bool {
+    token.starts_with("xoxp-") || token.starts_with("xoxe.xoxp-")
+}
+
 pub(crate) const MAX_REDACT_DEPTH: usize = 8;
 const DEFAULT_PREVIEW_LIMIT: usize = 200;
 

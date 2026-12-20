@@ -84,13 +84,22 @@ pub(super) async fn handle(ctx: &Batch3Context<'_>, path: &str) -> Response<Full
         ]);
         run_db(ctx.db, move |db| {
             db.personal_management(
-                |link, suspended| {
-                    personal_oauth::connection_status(
-                        &state.personal_oauth,
-                        vault.as_deref(),
-                        link,
-                        suspended,
-                    )
+                |link, suspended, ext_meta| {
+                    if link.kind == "slack" {
+                        crate::personal_connections::slack::management_status(
+                            &state.personal_reads.slack,
+                            vault.as_deref(),
+                            link,
+                            ext_meta,
+                        )
+                    } else {
+                        personal_oauth::connection_status(
+                            &state.personal_oauth,
+                            vault.as_deref(),
+                            link,
+                            suspended,
+                        )
+                    }
                 },
                 |connections| respond(json!({"connections":connections,"services":services})),
             )
