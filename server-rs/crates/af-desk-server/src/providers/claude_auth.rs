@@ -611,7 +611,10 @@ pub fn enforce_claude_subscription_spawn_boundary(
         }
     }
     let fallback_home_claude = if effective_config_dir.is_none() {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude"))
+        env.get("HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+            .map(|h| h.join(".claude"))
     } else {
         None
     };
@@ -733,17 +736,46 @@ pub(crate) fn classify_claude_non_json_failure(run: &CommandRun) -> ClaudeAuthFa
     ClaudeAuthFailureClass::UnknownTransient
 }
 
+fn contains_http_status_code(message: &str, code: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = code.as_bytes();
+    for (idx, window) in bytes.windows(needle.len()).enumerate() {
+        if window != needle {
+            continue;
+        }
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_idx = idx + needle.len();
+        let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphanumeric();
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let prefix = lower[..idx].trim_end();
+        if prefix.ends_with("http")
+            || prefix.ends_with("status")
+            || prefix.ends_with("status:")
+            || prefix.ends_with("code")
+            || prefix.ends_with("code:")
+            || prefix.ends_with("error")
+            || prefix.ends_with("error:")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn classify_claude_turn_error(
     code: &str,
     message: &str,
     status_code: Option<i64>,
 ) -> ClaudeAuthFailureClass {
     let inferred_status = status_code.or_else(|| {
-        if contains_ascii_ci(message, "403") {
+        if contains_http_status_code(message, "403") {
             Some(403)
-        } else if contains_ascii_ci(message, "429") {
+        } else if contains_http_status_code(message, "429") {
             Some(429)
-        } else if contains_ascii_ci(message, "401") {
+        } else if contains_http_status_code(message, "401") {
             Some(401)
         } else {
             None
@@ -899,11 +931,11 @@ pub fn current_claude_auth_generation(data_dir: &Path, account_id: &str) -> u64 
         .unwrap_or(0)
 }
 
-fn persist_claude_auth_record_cas(
+fn persist_claude_auth_record_cas_status(
     data_dir: &Path,
     expected_prev_gen: u64,
     record: ClaudeAccountAuthRecord,
-) -> ClaudeAccountAuthRecord {
+) -> (ClaudeAccountAuthRecord, bool) {
     let _guard = CLAUDE_AUTH_STORE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
@@ -912,11 +944,19 @@ fn persist_claude_auth_record_cas(
     if let Some(latest) = map.get(&record.account_id)
         && latest.auth_generation > expected_prev_gen
     {
-        return latest.clone();
+        return (latest.clone(), false);
     }
     map.insert(record.account_id.clone(), record.clone());
     write_private_auth_store(data_dir, &map);
-    record
+    (record, true)
+}
+
+fn persist_claude_auth_record_cas(
+    data_dir: &Path,
+    expected_prev_gen: u64,
+    record: ClaudeAccountAuthRecord,
+) -> ClaudeAccountAuthRecord {
+    persist_claude_auth_record_cas_status(data_dir, expected_prev_gen, record).0
 }
 
 pub fn remove_claude_auth_record(data_dir: &Path, account_id: &str) {
@@ -1021,6 +1061,7 @@ async fn verify_isolated_config_dir(
         return cached;
     }
     let Some(canary) = create_isolation_canary_dir(data_dir) else {
+        store_canary_isolation(bin, &env.home, ClaudeIsolationStatus::Unverified);
         return ClaudeIsolationStatus::Unverified;
     };
     let mut canary_env = BTreeMap::new();
@@ -1041,9 +1082,11 @@ async fn verify_isolated_config_dir(
     )
     .await;
     if canary_run.timed_out || canary_run.spawn_error.is_some() {
+        store_canary_isolation(bin, &env.home, ClaudeIsolationStatus::Unverified);
         return ClaudeIsolationStatus::Unverified;
     }
     let Some(canary_status) = parse_claude_auth_status(&canary_run.stdout) else {
+        store_canary_isolation(bin, &env.home, ClaudeIsolationStatus::Unverified);
         return ClaudeIsolationStatus::Unverified;
     };
     if let Some(reported_canary) = canary_status.config_directory.as_deref()
@@ -1060,6 +1103,7 @@ async fn verify_isolated_config_dir(
         store_canary_isolation(bin, &env.home, ClaudeIsolationStatus::IsolatedVerified);
         return ClaudeIsolationStatus::IsolatedVerified;
     }
+    store_canary_isolation(bin, &env.home, ClaudeIsolationStatus::Unverified);
     ClaudeIsolationStatus::Unverified
 }
 
@@ -1461,6 +1505,25 @@ async fn probe_claude_subscription_account_inner(
             return ClaudeAccountProbeResult { snapshot, record };
         }
 
+        if isolated && isolation_status != ClaudeIsolationStatus::IsolatedVerified {
+            let msg = "Claude Code 프로필 격리를 확인할 수 없습니다. 기존 로그인은 유지됩니다"
+                .to_string();
+            let mut candidate = preserve_existing_identity_on_transient(
+                account_id,
+                prev.as_ref(),
+                profile_dir.as_deref(),
+                ClaudeAuthFailureClass::UnknownTransient,
+            );
+            candidate.isolation_status = isolation_status;
+            let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+            let snapshot = snapshot_from_record_if_superseded(
+                &record,
+                AccountProbeSnapshot::error(msg),
+                prev_gen,
+            );
+            return ClaudeAccountProbeResult { snapshot, record };
+        }
+
         if let Err(billing_err) = check_claude_status_billing_boundary(&status) {
             CLAUDE_BILLING_COLLISION_BLOCKS.fetch_add(1, Ordering::Relaxed);
             let msg = failure_message(billing_err);
@@ -1532,6 +1595,21 @@ async fn probe_claude_subscription_account_inner(
         let observed_org = status.org_id.clone();
 
         if let Some(ref existing) = prev {
+            let has_bound_identity = existing.identity_account_hash.is_some()
+                || existing.identity_email_hash.is_some()
+                || existing.identity_subject_hash.is_some();
+            let has_account_overlap =
+                existing.identity_account_hash.is_some() && observed_account_hash.is_some();
+            let has_email_overlap =
+                existing.identity_email_hash.is_some() && observed_email_hash.is_some();
+            let has_fallback_overlap = existing.identity_account_hash.is_none()
+                && existing.identity_email_hash.is_none()
+                && existing.identity_subject_hash.is_some()
+                && observed_subject.is_some();
+            let disjoint_identity = has_bound_identity
+                && !has_account_overlap
+                && !has_email_overlap
+                && !has_fallback_overlap;
             let account_hash_mismatch = match (
                 existing.identity_account_hash.as_deref(),
                 observed_account_hash.as_deref(),
@@ -1561,7 +1639,8 @@ async fn probe_claude_subscription_account_inner(
                 (Some(_), None) => true,
                 _ => false,
             };
-            if account_hash_mismatch
+            if disjoint_identity
+                || account_hash_mismatch
                 || email_hash_mismatch
                 || fallback_subject_mismatch
                 || org_mismatch
@@ -1652,7 +1731,8 @@ async fn probe_claude_subscription_account_inner(
             failure_class: None,
             expiring_soon,
         };
-        let record = persist_claude_auth_record_cas(data_dir, prev_gen, candidate);
+        let (record, accepted) =
+            persist_claude_auth_record_cas_status(data_dir, prev_gen, candidate);
         let normal_snap = if expiring_soon {
             AccountProbeSnapshot {
                 auth_state: "expiring".to_string(),
@@ -1674,7 +1754,7 @@ async fn probe_claude_subscription_account_inner(
                 quota_status: None,
             }
         };
-        let snapshot = if record.auth_generation != next_gen {
+        let snapshot = if !accepted {
             snapshot_from_record_if_superseded(&record, normal_snap, prev_gen)
         } else {
             normal_snap
@@ -1890,15 +1970,28 @@ pub async fn preflight_claude_subscription_turn(
         .and_then(Value::as_str)
         .unwrap_or("default:claude")
         .to_string();
+    let isolated = account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
     let result =
         probe_claude_subscription_account_with_options(account, data_dir, env, false).await;
     match result.record.verification_state {
-        ClaudeVerificationState::Verified => Ok(ClaudeTurnPreflight {
-            account_id,
-            auth_generation: result.record.auth_generation,
-            verification_state: result.record.verification_state,
-            isolation_status: result.record.isolation_status,
-        }),
+        ClaudeVerificationState::Verified => {
+            if isolated && result.record.isolation_status != ClaudeIsolationStatus::IsolatedVerified
+            {
+                return Err(ClaudePreflightError {
+                    code: "account_identity_unverified",
+                    message:
+                        "Claude Code 프로필 격리를 확인할 수 없습니다. 기존 로그인은 유지됩니다"
+                            .to_string(),
+                    failure_class: ClaudeAuthFailureClass::UnknownTransient,
+                });
+            }
+            Ok(ClaudeTurnPreflight {
+                account_id,
+                auth_generation: result.record.auth_generation,
+                verification_state: result.record.verification_state,
+                isolation_status: result.record.isolation_status,
+            })
+        }
         ClaudeVerificationState::Unsupported => Err(ClaudePreflightError {
             code: "account_multi_login_unsupported",
             message: failure_message(
@@ -2422,6 +2515,169 @@ exit 0
             ClaudeVerificationState::Verified
         );
         assert!(second.record.identity_account_hash.is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn unverified_canary_isolation_fails_closed_and_preserves_existing_bound_identity() {
+        let root = unique_tmp_dir("unverified-canary");
+        let data_dir = root.join("data");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        let cfg_dir = data_dir.join("profiles/acc-canary");
+        fs::create_dir_all(&cfg_dir).expect("cfg");
+        let fail_canary_flag = root.join("fail_canary");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+CFG="${{CLAUDE_CONFIG_DIR:-}}"
+if [ "$CFG" = "{cfg}" ]; then
+  echo '{{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","email":"keep@example.test","orgId":"org-1","configDirectory":"{cfg}"}}'
+  exit 0
+fi
+if [ -f "{flag}" ]; then
+  echo "transient canary error" >&2
+  exit 1
+fi
+echo '{{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty","configDirectory":"'"$CFG"'"}}'
+exit 0
+"#,
+            cfg = cfg_dir.display(),
+            flag = fail_canary_flag.display()
+        );
+        let bin = bin_dir.join("claude");
+        fs::write(&bin, script).expect("write bin");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(3));
+        let acc = json!({
+            "id": "acc-canary",
+            "providerKind": "claude",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-canary",
+            "enabled": true
+        });
+
+        let ok_first = probe_claude_subscription_account(&acc, &data_dir, &env).await;
+        assert_eq!(
+            ok_first.record.verification_state,
+            ClaudeVerificationState::Verified
+        );
+        assert_eq!(
+            ok_first.record.isolation_status,
+            ClaudeIsolationStatus::IsolatedVerified
+        );
+        let bound_hash = ok_first.record.identity_email_hash.clone();
+        assert!(bound_hash.is_some());
+
+        fs::write(&fail_canary_flag, "1").expect("flag");
+        let unverified = probe_claude_subscription_account(&acc, &data_dir, &env).await;
+        assert_eq!(
+            unverified.record.verification_state,
+            ClaudeVerificationState::Unverified
+        );
+        assert_eq!(
+            unverified.record.isolation_status,
+            ClaudeIsolationStatus::Unverified
+        );
+        assert_eq!(unverified.legacy_auth_state(), "error");
+        assert_eq!(unverified.record.identity_email_hash, bound_hash);
+
+        let preflight_err = preflight_claude_subscription_turn(&acc, &data_dir, &env)
+            .await
+            .expect_err("unverified canary must fail closed on turn preflight");
+        assert_eq!(preflight_err.code, "account_identity_unverified");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn disjoint_identifier_sets_fail_closed_as_account_org_mismatch() {
+        let root = unique_tmp_dir("disjoint-id");
+        let data_dir = root.join("data");
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&bin_dir).expect("bin");
+        fs::create_dir_all(&home_dir).expect("home");
+
+        let cfg_dir = data_dir.join("profiles/acc-disjoint");
+        fs::create_dir_all(&cfg_dir).expect("cfg");
+        let script = r#"#!/bin/sh
+set -eu
+CFG="${CLAUDE_CONFIG_DIR:-}"
+if [ -f "$CFG/state.json" ]; then
+  /bin/cat "$CFG/state.json"
+  exit 0
+fi
+echo '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty","configDirectory":"'"$CFG"'"}'
+exit 0
+"#;
+        let bin = bin_dir.join("claude");
+        fs::write(&bin, script).expect("write bin");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(3));
+        let acc = json!({
+            "id": "acc-disjoint",
+            "providerKind": "claude",
+            "authMode": "subscription_cli",
+            "profileIsolation": "isolated_dir",
+            "profileDir": "profiles/acc-disjoint",
+            "enabled": true
+        });
+
+        fs::write(
+            cfg_dir.join("state.json"),
+            json!({
+                "loggedIn": true,
+                "authMethod": "claude.ai",
+                "apiProvider": "firstParty",
+                "email": "alpha@example.test",
+                "orgId": "org-1",
+                "configDirectory": cfg_dir.display().to_string()
+            })
+            .to_string(),
+        )
+        .expect("s1");
+        let first = probe_claude_subscription_account(&acc, &data_dir, &env).await;
+        assert_eq!(
+            first.record.verification_state,
+            ClaudeVerificationState::Verified
+        );
+
+        fs::write(
+            cfg_dir.join("state.json"),
+            json!({
+                "loggedIn": true,
+                "authMethod": "claude.ai",
+                "apiProvider": "firstParty",
+                "accountUuid": "uuid-completely-different",
+                "orgId": "org-1",
+                "configDirectory": cfg_dir.display().to_string()
+            })
+            .to_string(),
+        )
+        .expect("s2");
+        let second = probe_claude_subscription_account(&acc, &data_dir, &env).await;
+        assert_eq!(
+            second.record.verification_state,
+            ClaudeVerificationState::Unverified
+        );
+        assert_eq!(
+            second.record.failure_class,
+            Some(ClaudeAuthFailureClass::AccountOrgMismatch)
+        );
+        assert_eq!(
+            second.record.identity_email_hash,
+            first.record.identity_email_hash
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

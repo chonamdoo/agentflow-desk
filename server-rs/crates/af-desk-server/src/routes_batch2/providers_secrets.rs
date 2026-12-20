@@ -4269,7 +4269,11 @@ mod tests {
             r#"#!/bin/sh
 set -eu
 [ "$1" = "auth" ] && [ "$2" = "status" ]
-[ "${{CLAUDE_CONFIG_DIR:-}}" = "{}/profiles/c-iso" ]
+[ -n "${{CLAUDE_CONFIG_DIR:-}}" ]
+if [ "${{CLAUDE_CONFIG_DIR:-}}" != "{}/profiles/c-iso" ]; then
+  echo '{{"loggedIn":false,"authMethod":"none","configDirectory":"'"$CLAUDE_CONFIG_DIR"'"}}'
+  exit 0
+fi
 if [ -f "$CLAUDE_CONFIG_DIR/expiring" ]; then
   IFS= read -r EXP < "$CLAUDE_CONFIG_DIR/expiring"
   printf '{{"loggedIn":true,"email":"ok@example.com","loginExpiresAt":"%s"}}\n' "$EXP"
