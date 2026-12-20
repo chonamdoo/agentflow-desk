@@ -12509,8 +12509,10 @@ impl DeskApp {
                         }
                     }
                     self.provider_accounts_state.pending_impact = None;
-                    if self.show_add_account_modal
+                    if is_latest
+                        && self.show_add_account_modal
                         && self.add_account_modal.read(cx).state.is_rename_mode()
+                        && self.add_account_modal.read(cx).state.submitting
                     {
                         self.show_add_account_modal = false;
                         self.schedule_workspace_focus();
@@ -12521,8 +12523,10 @@ impl DeskApp {
                         self.backend.load_usage_server_limits();
                     }
                     self.backend.refresh_usage_limits();
-                } else if self.show_add_account_modal
+                } else if is_latest
+                    && self.show_add_account_modal
                     && self.add_account_modal.read(cx).state.is_rename_mode()
+                    && self.add_account_modal.read(cx).state.submitting
                 {
                     let err_msg = res.as_ref().err().cloned();
                     self.add_account_modal.update(cx, |m, cx| {

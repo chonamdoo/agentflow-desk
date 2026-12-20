@@ -12,7 +12,6 @@ import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AccountFailoverUiState
 import com.agentflow.mobile.core.model.ProviderAccountItem
-import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import kotlinx.coroutines.flow.update
@@ -3223,15 +3222,11 @@ class SettingsViewModel @Inject constructor(
     val activeLimitNotice: StateFlow<DeskRealtimeEvent.ProviderLimitReached?> = mutableLimitNotice.asStateFlow()
 
     private var failoverSnapshot = AccountFailoverSnapshot()
-    private var failoverSnapshotLoaded = false
-    private var savingProviders = emptySet<AccountFailoverProvider>()
     private var providerErrors = emptyMap<AccountFailoverProvider, String?>()
     private var realtimeJob: Job? = null
     private var loadJob: Job? = null
     private var loadGeneration = 0L
     private var connectionEpoch = 0L
-    private var policyEpoch = 0L
-    private val providerPatchEpochs = mutableMapOf<AccountFailoverProvider, Long>()
 
     fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
@@ -3263,8 +3258,8 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun resetAccountFailoverForConnectionChange() {
-        loadJob?.cancel(); loadGeneration += 1; connectionEpoch += 1; providerPatchEpochs.clear()
-        failoverSnapshot = AccountFailoverSnapshot(); failoverSnapshotLoaded = false; savingProviders = emptySet(); providerErrors = emptyMap()
+        loadJob?.cancel(); loadGeneration += 1; connectionEpoch += 1
+        failoverSnapshot = AccountFailoverSnapshot(); providerErrors = emptyMap()
         mutableFailoverToast.value = null; mutableLimitNotice.value = null; mutableAccountFailover.value = AccountFailoverUiState()
     }
 
@@ -3278,7 +3273,7 @@ class SettingsViewModel @Inject constructor(
             accountFailoverRepository.load()
                 .onSuccess { loaded ->
                     if (gen != loadGeneration || conn != connectionEpoch) return@onSuccess
-                    failoverSnapshot = loaded.copy(policies = persistentMapOf()); failoverSnapshotLoaded = true
+                    failoverSnapshot = loaded.copy(policies = persistentMapOf())
                     providerErrors = emptyMap()
                     publishFailoverState(false, null)
                 }
@@ -3298,7 +3293,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     private fun publishFailoverState(isLoading: Boolean, errorMessage: String?) {
-        val slices = AccountFailoverProjection.buildSlices(failoverSnapshot, savingProviders, providerErrors)
+        val slices = AccountFailoverProjection.buildSlices(failoverSnapshot, emptySet(), providerErrors)
         mutableAccountFailover.update { current ->
             val filteredSelections = if (!failoverSnapshot.allowConversationAccountSwitch) {
                 persistentMapOf()

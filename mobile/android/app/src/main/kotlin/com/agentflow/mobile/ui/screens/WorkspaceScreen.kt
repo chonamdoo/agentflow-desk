@@ -44,6 +44,7 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowProjectMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.HostProfile
@@ -94,6 +95,7 @@ internal fun WorkspaceScreen(
     onBack: () -> Unit,
     onOpenDrawer: (ProjectDrawer) -> Unit,
     onAllWork: () -> Unit,
+    selectedNewChatAccounts: Map<AccountFailoverProvider, String> = emptyMap(),
 ) {
     val writable = online && MobileScope.isMobileOwner(host.scope) && MobileScope.isMobileOwner(scope)
     var tab by rememberSaveable { mutableStateOf(ProjectTab.OVERVIEW) }
@@ -355,8 +357,19 @@ internal fun WorkspaceScreen(
     }
     form?.let { current ->
         if (current == ProjectForm.ADD || project != null) {
-            ProjectEditor(current, project, target, writable, busy, error, onModels,
-                loadVision = { workspace.vision(host, it) }, onClose = { show(null) }, submit = ::apply)
+            ProjectEditor(
+                current,
+                project,
+                target,
+                writable,
+                busy,
+                error,
+                onModels,
+                loadVision = { workspace.vision(host, it) },
+                onClose = { show(null) },
+                submit = ::apply,
+                selectedNewChatAccounts = if (writable) selectedNewChatAccounts else emptyMap(),
+            )
         }
     }
 }

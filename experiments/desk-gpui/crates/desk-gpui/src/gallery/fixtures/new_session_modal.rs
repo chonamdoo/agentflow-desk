@@ -97,7 +97,7 @@ fn expected_typical() -> Vec<String> {
         NEW_SESSION_SUBTITLE_KO.to_string(),
         "프로젝트: 데모 프로젝트".to_string(),
         "프로바이더: claude".to_string(),
-        "계정: 자동(우선순위)".to_string(),
+        "계정: 프로젝트 기본 계정".to_string(),
         "작업 시작".to_string(),
     ]
 }

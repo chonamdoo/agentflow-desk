@@ -421,14 +421,11 @@ public enum AccountFailoverIntent: Sendable, Equatable {
     case loaded(AccountFailoverSnapshot, generation: Int, startEpoch: Int)
     case loadFailed(String, generation: Int)
     case selectConversationAccount(provider: AccountFailoverProvider, accountId: String)
-    case patchSucceeded(provider: AccountFailoverProvider, policies: [AccountFailoverProvider: ProviderFailoverPolicyData], generation: Int)
-    case patchFailed(provider: AccountFailoverProvider, message: String, generation: Int, fromLimitNotice: Bool)
     case receivedRealtime(DeskFailoverRealtimeEvent)
 }
 
 public enum AccountFailoverEffect: Sendable, Equatable {
     case fetchAll(generation: Int, startEpoch: Int)
-    case patchPolicy(provider: AccountFailoverProvider, autoSwitchOnLimit: Bool?, backupAccountIds: [String]?, generation: Int, fromLimitNotice: Bool)
 }
 
 public struct AccountFailoverReducer: MviReducer {
@@ -474,10 +471,6 @@ public struct AccountFailoverReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.selectedNewChatAccounts[provider] = accountId
-            next.rebuildSlice()
-            return ReduceResult(state: next)
-        case .patchSucceeded, .patchFailed:
-            next.savingProviders = []
             next.rebuildSlice()
             return ReduceResult(state: next)
         case .receivedRealtime(.failover(let notice)):

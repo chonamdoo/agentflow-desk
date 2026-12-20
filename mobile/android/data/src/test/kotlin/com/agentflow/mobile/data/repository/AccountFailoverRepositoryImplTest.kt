@@ -2,6 +2,7 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.DeskSettingsDto
 import com.agentflow.mobile.core.network.dto.MobileSettingsDto
@@ -14,6 +15,8 @@ import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
@@ -140,5 +143,26 @@ class AccountFailoverRepositoryImplTest {
         assertTrue(result.isFailure)
         assertFalse(result.exceptionOrNull() is UnauthorizedSessionException)
         assertTrue(result.exceptionOrNull() is CancellationException)
+    }
+
+    @Test
+    fun newSessionBodyIncludesSelectedAccountIdAndProviderForMobileNewChat() {
+        val project = RegisteredProject(
+            projectId = "proj-1",
+            name = "Demo",
+            path = "/tmp/demo",
+            defaultProvider = "codex",
+        )
+        val body = newSessionBody(
+            WorkspaceEdit.Start(
+                project = project,
+                title = "계정 2 새 대화",
+                provider = "codex",
+                accountId = "cx2",
+            ),
+        )
+        assertEquals("proj-1", body["projectId"]?.jsonPrimitive?.content)
+        assertEquals("codex", body["provider"]?.jsonPrimitive?.content)
+        assertEquals("cx2", body["accountId"]?.jsonPrimitive?.content)
     }
 }

@@ -260,4 +260,20 @@ final class AccountFailoverSettingsTests: XCTestCase {
         XCTAssertEqual(context.token, "original-token")
         XCTAssertEqual(store.loadTokenResult(forKey: "token.missing"), .notFound)
     }
+
+    func testCreateGeneralSessionRequestEncodesSelectedAccountIdAndProvider() throws {
+        let built = try WorkspaceClient.buildCreateGeneralSessionRequest(
+            projectId: "proj-1",
+            prompt: "새 계정으로 시작",
+            attachments: [],
+            requestId: "req-1",
+            provider: "codex",
+            accountId: "cx2"
+        )
+        let encoded = try JSONEncoder().encode(built.body)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(json["projectId"] as? String, "proj-1")
+        XCTAssertEqual(json["provider"] as? String, "codex")
+        XCTAssertEqual(json["accountId"] as? String, "cx2")
+    }
 }
