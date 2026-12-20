@@ -218,6 +218,11 @@ pub(super) const ROWS: &[Row] = &[
         state: available,
     },
     Row {
+        capability: Capability::ProvidersCliAutoUpdate,
+        routes: &[],
+        state: providers_cli_auto_update_state,
+    },
+    Row {
         capability: Capability::QaHeadlessBrowser,
         routes: &[],
         state: qa_headless_browser,
@@ -339,6 +344,10 @@ fn providers_multi_account_login_state(_probe: &ProbeCtx<'_>) -> State {
     } else {
         State::Unavailable(Reason::Disabled)
     }
+}
+
+fn providers_cli_auto_update_state(probe: &ProbeCtx<'_>) -> State {
+    probe.cli_auto_update_state()
 }
 
 #[cfg(test)]
