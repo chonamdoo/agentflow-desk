@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
 use af_desk_db::personal_connections::actions::{
     CalendarCreatePayload, ChannelSendPayload, ClaimPersonalActionInput, ClaimedPersonalAction,
     DecidePersonalActionInput, EditPersonalActionInput, FinalizePersonalActionInput,
@@ -94,6 +97,8 @@ struct ProposeBody {
     payload: Value,
     #[serde(default)]
     ttl_ms: Option<i64>,
+    #[serde(default)]
+    confirm_repeat: bool,
 }
 
 #[derive(Deserialize)]
@@ -186,6 +191,38 @@ fn validate_timezone_if_calendar(kind: PersonalActionKind, payload: &Value) -> R
     tz.parse::<chrono_tz::Tz>()
         .map(|_| ())
         .map_err(|_| "timeZone must be a valid IANA time zone".to_string())
+}
+
+struct ActiveLeaseGuard {
+    leases: Arc<Mutex<HashSet<String>>>,
+    lease_id: String,
+}
+
+impl ActiveLeaseGuard {
+    fn acquire(leases: Arc<Mutex<HashSet<String>>>, lease_id: String) -> Self {
+        leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(lease_id.clone());
+        Self { leases, lease_id }
+    }
+}
+
+impl Drop for ActiveLeaseGuard {
+    fn drop(&mut self) {
+        self.leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.lease_id);
+    }
+}
+
+fn snapshot_active_leases(ctx: &Batch3Context<'_>) -> HashSet<String> {
+    ctx.state
+        .personal_action_leases
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 fn install_owner(db: &DeskDb) -> Result<String, DbError> {
@@ -350,10 +387,11 @@ async fn handle_list(ctx: &Batch3Context<'_>, actor: PersonalActionActor) -> Res
         Ok(b) => b,
         Err(r) => return *r,
     };
+    let active_leases = snapshot_active_leases(ctx);
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
         let actions = db
-            .list_personal_actions(&owner, &boot)?
+            .list_personal_actions(&owner, &boot, &active_leases)?
             .into_iter()
             .filter(|a| device_scope_allows(&a.device_scope, &actor))
             .collect::<Vec<_>>();
@@ -387,9 +425,10 @@ async fn handle_get(
         Ok(b) => b,
         Err(r) => return *r,
     };
+    let active_leases = snapshot_active_leases(ctx);
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
-        let action = db.get_personal_action(&owner, &boot, &action_id)?;
+        let action = db.get_personal_action(&owner, &boot, &action_id, &active_leases)?;
         if !device_scope_allows(&action.device_scope, &actor) {
             return Err(DbError::Forbidden {
                 code: "device_scope_denied",
@@ -426,9 +465,10 @@ async fn handle_audit(
         Ok(b) => b,
         Err(r) => return *r,
     };
+    let active_leases = snapshot_active_leases(ctx);
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
-        let action = db.get_personal_action(&owner, &boot, &action_id)?;
+        let action = db.get_personal_action(&owner, &boot, &action_id, &active_leases)?;
         if !device_scope_allows(&action.device_scope, &actor) {
             return Err(DbError::Forbidden {
                 code: "device_scope_denied",
@@ -509,6 +549,7 @@ async fn handle_propose(
             action_kind,
             raw_payload: body.payload,
             ttl_ms: body.ttl_ms,
+            confirm_repeat: body.confirm_repeat,
         })
     })
     .await;
@@ -553,9 +594,10 @@ async fn handle_edit(
         Err(r) => return *r,
     };
     let aid_check = action_id.clone();
+    let active_leases = snapshot_active_leases(ctx);
     let current_kind = match run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
-        let cur = db.get_personal_action(&owner, &boot, &aid_check)?;
+        let cur = db.get_personal_action(&owner, &boot, &aid_check, &active_leases)?;
         Ok(PersonalActionKind::parse(&cur.action_kind))
     })
     .await
@@ -951,39 +993,49 @@ fn build_reconcile_request(
     provider_result_id: Option<&str>,
 ) -> ProviderHttpRequest {
     let base = auth.base_url.trim_end_matches('/');
-    let headers = vec![
-        (
-            "Authorization".to_string(),
-            format!("Bearer {}", auth.bearer),
-        ),
-        (
-            "X-AgentFlow-Effect-Id".to_string(),
-            target.effect_id.clone(),
-        ),
-    ];
-    let encoded_effect: String =
-        url::form_urlencoded::byte_serialize(target.effect_id.as_bytes()).collect();
+    let headers = vec![(
+        "Authorization".to_string(),
+        format!("Bearer {}", auth.bearer),
+    )];
     let url = match target.action_kind {
         PersonalActionKind::MailSend => {
             if let Some(pid) = provider_result_id {
                 let enc: String = url::form_urlencoded::byte_serialize(pid.as_bytes()).collect();
-                format!("{base}/gmail/v1/users/me/messages/{enc}")
+                format!(
+                    "{base}/gmail/v1/users/me/messages/{enc}?format=metadata&metadataHeaders=Message-ID&metadataHeaders=X-AgentFlow-Effect-Id"
+                )
             } else {
-                format!("{base}/gmail/v1/users/me/messages?q=rfc822msgid:{encoded_effect}")
+                let msg_id = format!("rfc822msgid:<{}@agentflow.local>", target.effect_id);
+                let enc_q: String =
+                    url::form_urlencoded::byte_serialize(msg_id.as_bytes()).collect();
+                format!("{base}/gmail/v1/users/me/messages?q={enc_q}")
             }
         }
         PersonalActionKind::ChannelSend => {
-            let enc_ch: String =
-                url::form_urlencoded::byte_serialize(target.reconcile_scope.as_bytes()).collect();
-            format!(
-                "{base}/conversations.history?channel={enc_ch}&limit=20&include_all_metadata=true"
-            )
+            if let Some((channel_id, thread_ts)) = target.reconcile_scope.split_once('\t') {
+                let enc_ch: String =
+                    url::form_urlencoded::byte_serialize(channel_id.as_bytes()).collect();
+                let enc_ts: String =
+                    url::form_urlencoded::byte_serialize(thread_ts.as_bytes()).collect();
+                format!(
+                    "{base}/conversations.replies?channel={enc_ch}&ts={enc_ts}&limit=20&include_all_metadata=true"
+                )
+            } else {
+                let enc_ch: String =
+                    url::form_urlencoded::byte_serialize(target.reconcile_scope.as_bytes())
+                        .collect();
+                format!(
+                    "{base}/conversations.history?channel={enc_ch}&limit=20&include_all_metadata=true"
+                )
+            }
         }
         PersonalActionKind::CalendarCreate => {
             let enc_cal: String =
                 url::form_urlencoded::byte_serialize(target.reconcile_scope.as_bytes()).collect();
+            let prop = format!("afEffectId={}", target.effect_id);
+            let enc_prop: String = url::form_urlencoded::byte_serialize(prop.as_bytes()).collect();
             format!(
-                "{base}/calendar/v3/calendars/{enc_cal}/events?privateExtendedProperty=afEffectId%3D{encoded_effect}"
+                "{base}/calendar/v3/calendars/{enc_cal}/events?privateExtendedProperty={enc_prop}"
             )
         }
     };
@@ -1001,44 +1053,50 @@ enum ReconcileVerdict {
     Inconclusive,
 }
 
+fn gmail_metadata_matches_effect(body: &Value, effect_id: &str) -> bool {
+    let expected_msg_id = format!("<{effect_id}@agentflow.local>");
+    let Some(headers) = body.pointer("/payload/headers").and_then(Value::as_array) else {
+        return false;
+    };
+    headers.iter().any(|h| {
+        let name = h.get("name").and_then(Value::as_str).unwrap_or("");
+        let value = h
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        (name.eq_ignore_ascii_case("X-AgentFlow-Effect-Id") && value == effect_id)
+            || (name.eq_ignore_ascii_case("Message-ID") && value == expected_msg_id)
+    })
+}
+
 fn interpret_reconcile_response(
     target: &ReconcileTarget,
     status: u16,
     body: &Value,
     provider_result_id: Option<&str>,
 ) -> ReconcileVerdict {
-    if status == 404 && provider_result_id.is_some() {
-        return ReconcileVerdict::ConfirmedAbsent;
-    }
     if !(200..300).contains(&status) {
         return ReconcileVerdict::Inconclusive;
     }
     match target.action_kind {
         PersonalActionKind::MailSend => {
             if let Some(pid) = provider_result_id {
-                if body.get("id").and_then(Value::as_str) == Some(pid) {
+                if body.get("id").and_then(Value::as_str) == Some(pid)
+                    && gmail_metadata_matches_effect(body, &target.effect_id)
+                {
                     return ReconcileVerdict::Found(pid.to_string());
                 }
                 return ReconcileVerdict::Inconclusive;
             }
-            if let Some(messages) = body.get("messages").and_then(Value::as_array) {
-                if let Some(id) = messages
+            if let Some(messages) = body.get("messages").and_then(Value::as_array)
+                && let Some(id) = messages
                     .first()
                     .and_then(|m| m.get("id"))
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                {
-                    return ReconcileVerdict::Found(id.to_string());
-                }
-                if body.get("nextPageToken").and_then(Value::as_str).is_some() {
-                    return ReconcileVerdict::Inconclusive;
-                }
-                return ReconcileVerdict::ConfirmedAbsent;
-            }
-            if body.get("resultSizeEstimate").and_then(Value::as_u64) == Some(0)
-                && body.get("nextPageToken").is_none()
             {
-                return ReconcileVerdict::ConfirmedAbsent;
+                return ReconcileVerdict::Found(id.to_string());
             }
             ReconcileVerdict::Inconclusive
         }
@@ -1054,19 +1112,20 @@ fn interpret_reconcile_response(
                     .pointer("/metadata/event_payload/effect_id")
                     .and_then(Value::as_str)
                     == Some(target.effect_id.as_str());
-                let matches_pid = provider_result_id
-                    .is_some_and(|pid| msg.get("ts").and_then(Value::as_str) == Some(pid));
-                if (matches_effect || matches_pid)
+                if matches_effect
                     && let Some(ts) = msg.get("ts").and_then(Value::as_str)
                     && !ts.is_empty()
                 {
                     return ReconcileVerdict::Found(ts.to_string());
                 }
             }
-            if body.get("has_more").and_then(Value::as_bool) == Some(true) {
-                return ReconcileVerdict::Inconclusive;
+            if provider_result_id.is_none()
+                && body.get("has_more").and_then(Value::as_bool) == Some(false)
+                && messages.len() < 20
+            {
+                return ReconcileVerdict::ConfirmedAbsent;
             }
-            ReconcileVerdict::ConfirmedAbsent
+            ReconcileVerdict::Inconclusive
         }
         PersonalActionKind::CalendarCreate => {
             let Some(items) = body.get("items").and_then(Value::as_array) else {
@@ -1077,19 +1136,20 @@ fn interpret_reconcile_response(
                     .pointer("/extendedProperties/private/afEffectId")
                     .and_then(Value::as_str)
                     == Some(target.effect_id.as_str());
-                let matches_pid = provider_result_id
-                    .is_some_and(|pid| item.get("id").and_then(Value::as_str) == Some(pid));
-                if (matches_effect || matches_pid || items.len() == 1)
+                if matches_effect
                     && let Some(id) = item.get("id").and_then(Value::as_str)
                     && !id.is_empty()
                 {
                     return ReconcileVerdict::Found(id.to_string());
                 }
             }
-            if body.get("nextPageToken").and_then(Value::as_str).is_some() {
-                return ReconcileVerdict::Inconclusive;
+            if provider_result_id.is_none()
+                && body.get("nextPageToken").and_then(Value::as_str).is_none()
+                && items.is_empty()
+            {
+                return ReconcileVerdict::ConfirmedAbsent;
             }
-            ReconcileVerdict::ConfirmedAbsent
+            ReconcileVerdict::Inconclusive
         }
     }
 }
@@ -1119,18 +1179,22 @@ async fn handle_execute(
     let actor_claim = actor.clone();
     let boot_claim = boot.clone();
     let aid_claim = action_id.clone();
+    let active_leases = snapshot_active_leases(ctx);
     let (owner, claimed) = match run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
-        let claimed = db.claim_personal_action_lease(ClaimPersonalActionInput {
-            owner: owner.clone(),
-            actor: actor_claim,
-            boot_id: boot_claim,
-            action_id: aid_claim,
-            approval_id: body.approval_id,
-            canonical_payload_sha256: body.canonical_payload_sha256,
-            permission_version: body.permission_version,
-            effect_id: body.effect_id,
-        })?;
+        let claimed = db.claim_personal_action_lease(
+            ClaimPersonalActionInput {
+                owner: owner.clone(),
+                actor: actor_claim,
+                boot_id: boot_claim,
+                action_id: aid_claim,
+                approval_id: body.approval_id,
+                canonical_payload_sha256: body.canonical_payload_sha256,
+                permission_version: body.permission_version,
+                effect_id: body.effect_id,
+            },
+            &active_leases,
+        )?;
         Ok((owner, claimed))
     })
     .await
@@ -1138,6 +1202,10 @@ async fn handle_execute(
         Ok(pair) => pair,
         Err(err) => return action_db_error_response(err, ctx),
     };
+    let _lease_guard = ActiveLeaseGuard::acquire(
+        Arc::clone(&ctx.state.personal_action_leases),
+        claimed.lease_id.clone(),
+    );
 
     let auth = match resolve_provider_auth(
         ctx,
@@ -1154,7 +1222,7 @@ async fn handle_execute(
             let a = actor.clone();
             let aid = claimed.action_id.clone();
             let lid = claimed.lease_id.clone();
-            let _ = run_db(ctx.db, move |db| {
+            if let Err(err) = run_db(ctx.db, move |db| {
                 db.finalize_personal_action_outcome(FinalizePersonalActionInput {
                     owner: &o,
                     actor: &a,
@@ -1165,7 +1233,10 @@ async fn handle_execute(
                     external_ref: None,
                 })
             })
-            .await;
+            .await
+            {
+                return action_db_error_response(err, ctx);
+            }
             return ctx.err(status, code, &msg);
         }
     };
@@ -1177,7 +1248,7 @@ async fn handle_execute(
             let a = actor.clone();
             let aid = claimed.action_id.clone();
             let lid = claimed.lease_id.clone();
-            let _ = run_db(ctx.db, move |db| {
+            if let Err(err) = run_db(ctx.db, move |db| {
                 db.finalize_personal_action_outcome(FinalizePersonalActionInput {
                     owner: &o,
                     actor: &a,
@@ -1188,7 +1259,10 @@ async fn handle_execute(
                     external_ref: None,
                 })
             })
-            .await;
+            .await
+            {
+                return action_db_error_response(err, ctx);
+            }
             return ctx.err(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_action_payload",
@@ -1197,28 +1271,32 @@ async fn handle_execute(
         }
     };
 
-    if ctx.host_state.current_mode().as_str() != "normal" {
+    if let Err(resp) = rt::require_connector_gate_open(ctx).await {
+        let code = if ctx.host_state.current_mode().as_str() != "normal" {
+            "host_boot_hold"
+        } else {
+            "estop_active"
+        };
         let o = owner.clone();
         let a = actor.clone();
         let aid = claimed.action_id.clone();
         let lid = claimed.lease_id.clone();
-        let _ = run_db(ctx.db, move |db| {
+        if let Err(err) = run_db(ctx.db, move |db| {
             db.finalize_personal_action_outcome(FinalizePersonalActionInput {
                 owner: &o,
                 actor: &a,
                 action_id: &aid,
                 lease_id: &lid,
                 outcome: PersonalActionOutcome::FailedConfirmed,
-                outcome_code: "host_boot_hold",
+                outcome_code: code,
                 external_ref: None,
             })
         })
-        .await;
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "host_boot_hold",
-            "Host entered boot hold before external dispatch",
-        );
+        .await
+        {
+            return action_db_error_response(err, ctx);
+        }
+        return resp;
     }
 
     let o_reval = owner.clone();
@@ -1388,9 +1466,16 @@ async fn handle_reconcile(
 
     let a_load = actor.clone();
     let aid_load = action_id.clone();
+    let active_leases = snapshot_active_leases(ctx);
     let (owner, target) = match run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
-        let target = db.load_personal_action_for_reconcile(&owner, &a_load, &boot, &aid_load)?;
+        let target = db.load_personal_action_for_reconcile(
+            &owner,
+            &a_load,
+            &boot,
+            &aid_load,
+            &active_leases,
+        )?;
         Ok((owner, target))
     })
     .await

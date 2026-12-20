@@ -89,6 +89,7 @@ pub struct Batch3State {
         Option<af_desk_db::bot_workflows::personal::WorkflowServer>,
     pub(crate) personal_oauth: personal_oauth::State,
     pub(crate) personal_reads: crate::personal_connections::ReadService,
+    pub(crate) personal_action_leases: Arc<Mutex<std::collections::HashSet<String>>>,
     pub studios: Mutex<BTreeMap<String, Value>>,
     pub recipes: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,

@@ -1482,6 +1482,14 @@ impl DeskDb {
                     });
                 }
 
+                if rec.approval_id.starts_with("pa_appr_") {
+                    return Err(DbError::Forbidden {
+                        code: "personal_action_approval_required",
+                        message:
+                            "Personal action approvals must be decided via /api/personal-connections/actions"
+                                .to_string(),
+                    });
+                }
                 let next_approval_status = if rec.action == "approve" {
                     "approved"
                 } else {

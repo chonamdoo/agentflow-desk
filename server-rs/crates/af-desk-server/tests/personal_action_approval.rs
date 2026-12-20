@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -221,11 +221,19 @@ enum ProviderWriteMode {
     StallAfterWrite,
 }
 
+#[derive(Default)]
+struct SyntheticProviderRecords {
+    gmail_messages: Vec<(String, String)>,
+    slack_messages: Vec<(String, Option<String>, String, String)>,
+    calendar_events: Vec<(String, String, String)>,
+}
+
 struct MutableSyntheticProvider {
     addr: SocketAddr,
     mode: Arc<Mutex<ProviderWriteMode>>,
     write_count: Arc<AtomicUsize>,
     lookup_count: Arc<AtomicUsize>,
+    records: Arc<Mutex<SyntheticProviderRecords>>,
     stall_signal: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
@@ -239,13 +247,13 @@ impl MutableSyntheticProvider {
         let mode = Arc::new(Mutex::new(initial_mode));
         let write_count = Arc::new(AtomicUsize::new(0));
         let lookup_count = Arc::new(AtomicUsize::new(0));
-        let effects: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let records = Arc::new(Mutex::new(SyntheticProviderRecords::default()));
         let stall_signal: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
 
         let m_bg = Arc::clone(&mode);
         let w_bg = Arc::clone(&write_count);
         let l_bg = Arc::clone(&lookup_count);
-        let e_bg = Arc::clone(&effects);
+        let r_bg = Arc::clone(&records);
         let s_bg = Arc::clone(&stall_signal);
         let (tx, mut rx) = oneshot::channel::<()>();
 
@@ -258,7 +266,7 @@ impl MutableSyntheticProvider {
                         let m = Arc::clone(&m_bg);
                         let w = Arc::clone(&w_bg);
                         let l = Arc::clone(&l_bg);
-                        let e = Arc::clone(&e_bg);
+                        let r = Arc::clone(&r_bg);
                         let s = Arc::clone(&s_bg);
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
@@ -266,18 +274,23 @@ impl MutableSyntheticProvider {
                                 let m = Arc::clone(&m);
                                 let w = Arc::clone(&w);
                                 let l = Arc::clone(&l);
-                                let e = Arc::clone(&e);
+                                let r = Arc::clone(&r);
                                 let s = Arc::clone(&s);
                                 async move {
                                     let method = req.method().clone();
                                     let path = req.uri().path().to_string();
-                                    let effect_hdr = req
+                                    let query = req.uri().query().unwrap_or("").to_string();
+                                    let query_map: HashMap<String, String> =
+                                        url::form_urlencoded::parse(query.as_bytes())
+                                            .into_owned()
+                                            .collect();
+                                    let post_effect_hdr = req
                                         .headers()
                                         .get("x-agentflow-effect-id")
                                         .and_then(|v| v.to_str().ok())
                                         .unwrap_or("")
                                         .to_string();
-                                    let _bytes = req
+                                    let bytes = req
                                         .into_body()
                                         .collect()
                                         .await
@@ -286,46 +299,120 @@ impl MutableSyntheticProvider {
 
                                     if method == Method::GET {
                                         l.fetch_add(1, Ordering::SeqCst);
-                                        let found = e
-                                            .lock()
-                                            .expect("lock effects")
-                                            .get(&effect_hdr)
-                                            .cloned();
-                                        let body = if path.contains("/gmail/v1/users/me/messages") {
-                                            if let Some(id) = found {
-                                                json!({ "messages": [{ "id": id }] })
-                                            } else {
-                                                json!({ "messages": [], "resultSizeEstimate": 0 })
+                                        let guard = r.lock().expect("lock records");
+                                        if let Some(msg_id) =
+                                            path.strip_prefix("/gmail/v1/users/me/messages/")
+                                        {
+                                            if let Some((id, eid)) =
+                                                guard.gmail_messages.iter().find(|(id, _)| id == msg_id)
+                                            {
+                                                let body = json!({
+                                                    "id": id,
+                                                    "payload": {
+                                                        "headers": [
+                                                            { "name": "X-AgentFlow-Effect-Id", "value": eid },
+                                                            { "name": "Message-ID", "value": format!("<{eid}@agentflow.local>") }
+                                                        ]
+                                                    }
+                                                });
+                                                return Ok::<_, hyper::Error>(
+                                                    Response::builder()
+                                                        .status(StatusCode::OK)
+                                                        .header("content-type", "application/json")
+                                                        .body(Full::new(Bytes::from(body.to_string())))
+                                                        .expect("gmail meta resp"),
+                                                );
                                             }
-                                        } else if path.contains("/conversations.history") {
-                                            if let Some(ts) = found {
-                                                json!({
-                                                    "ok": true,
-                                                    "has_more": false,
-                                                    "messages": [{
+                                            return Ok(Response::builder()
+                                                .status(StatusCode::NOT_FOUND)
+                                                .header("content-type", "application/json")
+                                                .body(Full::new(Bytes::from(r#"{"error":{"code":404}}"#)))
+                                                .expect("gmail 404 resp"));
+                                        }
+                                        let body = if path == "/gmail/v1/users/me/messages" {
+                                            let q = query_map.get("q").map(String::as_str).unwrap_or("");
+                                            let matched: Vec<Value> = guard
+                                                .gmail_messages
+                                                .iter()
+                                                .filter(|(_, eid)| {
+                                                    q == format!("rfc822msgid:<{eid}@agentflow.local>")
+                                                })
+                                                .map(|(id, _)| json!({ "id": id }))
+                                                .collect();
+                                            json!({
+                                                "messages": matched,
+                                                "resultSizeEstimate": matched.len()
+                                            })
+                                        } else if path.ends_with("/conversations.history") {
+                                            let ch = query_map
+                                                .get("channel")
+                                                .map(String::as_str)
+                                                .unwrap_or("");
+                                            let msgs: Vec<Value> = guard
+                                                .slack_messages
+                                                .iter()
+                                                .filter(|(c, thread_ts, _, _)| {
+                                                    c == ch && thread_ts.is_none()
+                                                })
+                                                .map(|(_, _, ts, eid)| {
+                                                    json!({
                                                         "ts": ts,
                                                         "metadata": {
                                                             "event_type": "af_personal_action",
-                                                            "event_payload": { "effect_id": effect_hdr }
+                                                            "event_payload": { "effect_id": eid }
                                                         }
-                                                    }]
+                                                    })
                                                 })
-                                            } else {
-                                                json!({ "ok": true, "has_more": false, "messages": [] })
-                                            }
-                                        } else if path.contains("/calendar/v3/calendars/") {
-                                            if let Some(id) = found {
-                                                json!({
-                                                    "items": [{
+                                                .collect();
+                                            json!({ "ok": true, "has_more": false, "messages": msgs })
+                                        } else if path.ends_with("/conversations.replies") {
+                                            let ch = query_map
+                                                .get("channel")
+                                                .map(String::as_str)
+                                                .unwrap_or("");
+                                            let parent_ts =
+                                                query_map.get("ts").map(String::as_str).unwrap_or("");
+                                            let msgs: Vec<Value> = guard
+                                                .slack_messages
+                                                .iter()
+                                                .filter(|(c, thread_ts, _, _)| {
+                                                    c == ch && thread_ts.as_deref() == Some(parent_ts)
+                                                })
+                                                .map(|(_, _, ts, eid)| {
+                                                    json!({
+                                                        "ts": ts,
+                                                        "thread_ts": parent_ts,
+                                                        "metadata": {
+                                                            "event_type": "af_personal_action",
+                                                            "event_payload": { "effect_id": eid }
+                                                        }
+                                                    })
+                                                })
+                                                .collect();
+                                            json!({ "ok": true, "has_more": false, "messages": msgs })
+                                        } else if let Some(rest) =
+                                            path.strip_prefix("/calendar/v3/calendars/")
+                                            && let Some(cal_id) = rest.strip_suffix("/events")
+                                        {
+                                            let prop = query_map
+                                                .get("privateExtendedProperty")
+                                                .map(String::as_str)
+                                                .unwrap_or("");
+                                            let wanted_eid = prop.strip_prefix("afEffectId=").unwrap_or("");
+                                            let items: Vec<Value> = guard
+                                                .calendar_events
+                                                .iter()
+                                                .filter(|(c, _, eid)| c == cal_id && eid == wanted_eid)
+                                                .map(|(_, id, eid)| {
+                                                    json!({
                                                         "id": id,
                                                         "extendedProperties": {
-                                                            "private": { "afEffectId": effect_hdr }
+                                                            "private": { "afEffectId": eid }
                                                         }
-                                                    }]
+                                                    })
                                                 })
-                                            } else {
-                                                json!({ "items": [] })
-                                            }
+                                                .collect();
+                                            json!({ "items": items })
                                         } else {
                                             json!({})
                                         };
@@ -338,6 +425,50 @@ impl MutableSyntheticProvider {
                                         );
                                     }
 
+                                    let parsed_req: Value =
+                                        serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                                    let record_write = |ext_id: &str| {
+                                        let mut guard = r.lock().expect("lock records");
+                                        if path.contains("/gmail/v1/users/me/messages/send") {
+                                            guard
+                                                .gmail_messages
+                                                .push((ext_id.to_string(), post_effect_hdr.clone()));
+                                        } else if path.contains("/chat.postMessage") {
+                                            let ch = parsed_req["channel"]
+                                                .as_str()
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let thread_ts = parsed_req["thread_ts"]
+                                                .as_str()
+                                                .map(str::to_string);
+                                            let eid = parsed_req
+                                                .pointer("/metadata/event_payload/effect_id")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .to_string();
+                                            guard.slack_messages.push((
+                                                ch,
+                                                thread_ts,
+                                                ext_id.to_string(),
+                                                eid,
+                                            ));
+                                        } else if let Some(rest) =
+                                            path.strip_prefix("/calendar/v3/calendars/")
+                                            && let Some(cal_id) = rest.strip_suffix("/events")
+                                        {
+                                            let eid = parsed_req
+                                                .pointer("/extendedProperties/private/afEffectId")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .to_string();
+                                            guard.calendar_events.push((
+                                                cal_id.to_string(),
+                                                ext_id.to_string(),
+                                                eid,
+                                            ));
+                                        }
+                                    };
+
                                     let cur_mode = *m.lock().expect("lock mode");
                                     match cur_mode {
                                         ProviderWriteMode::DropWithoutWrite => Ok(Response::builder()
@@ -347,7 +478,7 @@ impl MutableSyntheticProvider {
                                         ProviderWriteMode::DropAfterWrite => {
                                             let n = w.fetch_add(1, Ordering::SeqCst) + 1;
                                             let ext_id = format!("msg-lost-{n}");
-                                            e.lock().expect("lock effects").insert(effect_hdr, ext_id);
+                                            record_write(&ext_id);
                                             Ok(Response::builder()
                                                 .status(StatusCode::BAD_GATEWAY)
                                                 .body(Full::new(Bytes::from("response lost")))
@@ -356,7 +487,7 @@ impl MutableSyntheticProvider {
                                         ProviderWriteMode::StallAfterWrite => {
                                             let n = w.fetch_add(1, Ordering::SeqCst) + 1;
                                             let ext_id = format!("evt-crash-{n}");
-                                            e.lock().expect("lock effects").insert(effect_hdr, ext_id);
+                                            record_write(&ext_id);
                                             if let Some(sig) = s.lock().expect("lock sig").take() {
                                                 let _ = sig.send(());
                                             }
@@ -370,9 +501,7 @@ impl MutableSyntheticProvider {
                                         ProviderWriteMode::Normal => {
                                             let n = w.fetch_add(1, Ordering::SeqCst) + 1;
                                             let ext_id = format!("ext-ok-{n}");
-                                            e.lock()
-                                                .expect("lock effects")
-                                                .insert(effect_hdr, ext_id.clone());
+                                            record_write(&ext_id);
                                             let body = if path.contains("/chat.postMessage") {
                                                 json!({ "ok": true, "ts": ext_id })
                                             } else {
@@ -401,9 +530,18 @@ impl MutableSyntheticProvider {
             mode,
             write_count,
             lookup_count,
+            records,
             stall_signal,
             shutdown_tx: Some(tx),
         }
+    }
+
+    fn seed_unrelated_gmail(&self, id: &str, effect_id: &str) {
+        self.records
+            .lock()
+            .expect("lock records")
+            .gmail_messages
+            .push((id.to_string(), effect_id.to_string()));
     }
 
     fn set_mode(&self, next: ProviderWriteMode) {
@@ -1236,19 +1374,22 @@ async fn zero_execution_gates_readonly_expired_tampered_edited_revoked_rejected_
         device_id: "desktop_owner:local-human".to_string(),
     };
     let claimed = db
-        .claim_personal_action_lease(ClaimPersonalActionInput {
-            owner: scope.owner.clone(),
-            actor: local_actor.clone(),
-            boot_id: current_boot.clone(),
-            action_id: aid_reval.clone(),
-            approval_id: action_reval["approvalId"].as_str().unwrap().to_string(),
-            canonical_payload_sha256: action_reval["canonicalPayloadSha256"]
-                .as_str()
-                .unwrap()
-                .to_string(),
-            permission_version: action_reval["permissionVersion"].as_i64().unwrap(),
-            effect_id: action_reval["effectId"].as_str().unwrap().to_string(),
-        })
+        .claim_personal_action_lease(
+            ClaimPersonalActionInput {
+                owner: scope.owner.clone(),
+                actor: local_actor.clone(),
+                boot_id: current_boot.clone(),
+                action_id: aid_reval.clone(),
+                approval_id: action_reval["approvalId"].as_str().unwrap().to_string(),
+                canonical_payload_sha256: action_reval["canonicalPayloadSha256"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                permission_version: action_reval["permissionVersion"].as_i64().unwrap(),
+                effect_id: action_reval["effectId"].as_str().unwrap().to_string(),
+            },
+            &HashSet::new(),
+        )
         .expect("claim lease before mid-flight revoke");
     let (st, _) = grant_action(
         h.port(),
@@ -1283,6 +1424,27 @@ async fn zero_execution_gates_readonly_expired_tampered_edited_revoked_rejected_
     assert_eq!(st, StatusCode::OK);
     assert_eq!(reval_view["action"]["state"], "failed_confirmed");
 
+    let (st, multi_rcpt_err) = owner_req(
+        h.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": scope.gmail_conn_id,
+            "botId": scope.bot_id,
+            "conversationId": scope.conversation_id,
+            "actionKind": "mail.send",
+            "deviceScope": "local_only",
+            "payload": {
+                "to": ["one@example.test,two@example.test"],
+                "subject": "Comma injection test",
+                "body": "Must be rejected"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{multi_rcpt_err}");
+    assert_eq!(multi_rcpt_err["error"]["code"], "invalid_action_payload");
+
     let action_estop = propose_and_request_approval(
         h.port(),
         &scope.gmail_conn_id,
@@ -1299,6 +1461,34 @@ async fn zero_execution_gates_readonly_expired_tampered_edited_revoked_rejected_
     .await;
     let aid_estop = action_estop["actionId"].as_str().unwrap();
     let proof_estop = bound_body(&action_estop);
+
+    let (st_tkt, issued_tkt) = owner_req(
+        h.port(),
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": action_estop["approvalId"],
+            "action": "approve",
+            "payloadSha256": action_estop["canonicalPayloadSha256"],
+            "policyEpoch": action_estop["policyEpoch"]
+        })),
+    )
+    .await;
+    if st_tkt == StatusCode::CREATED {
+        let (st_disp, disp_err) = owner_req(
+            h.port(),
+            "POST",
+            "/api/bots/tickets/dispatch",
+            Some(json!({ "kind": "ticket", "ticket": issued_tkt["ticket"] })),
+        )
+        .await;
+        assert_eq!(st_disp, StatusCode::FORBIDDEN, "{disp_err}");
+        assert_eq!(
+            disp_err["error"]["code"],
+            "personal_action_approval_required"
+        );
+    }
+
     let (st, _) = owner_req(
         h.port(),
         "POST",
@@ -1319,6 +1509,19 @@ async fn zero_execution_gates_readonly_expired_tampered_edited_revoked_rejected_
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{estop_exec}");
     assert_eq!(estop_exec["error"]["code"], "estop_active");
+
+    let estop_audit_count: i64 = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM personal_action_audit \
+                 WHERE action_id = ?1 AND event_kind = 'revoked' AND outcome_code = 'estop_active'",
+                [aid_estop],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("check estop audit");
+    assert_eq!(estop_audit_count, 1);
 
     db.set_estop_with_expired_approvals(false)
         .expect("disable estop");
@@ -1444,13 +1647,39 @@ async fn response_loss_after_external_success_zero_retries_reconnect_dedup_and_r
             "conversationId": scope.conversation_id,
             "actionKind": "mail.send",
             "deviceScope": "owner_devices",
-            "payload": mail_payload.clone()
+            "payload": mail_payload.clone(),
+            "confirmRepeat": true
         })),
     )
     .await;
     assert_eq!(st_reprop, StatusCode::CONFLICT, "{reprop_err}");
     assert_eq!(reprop_err["error"]["code"], "effect_reconcile_required");
     assert_eq!(provider.write_count(), 1);
+
+    let (st_fake404, fake404_resp) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{action_id}/reconcile"),
+        Some(json!({ "providerResultId": "fake-missing-id-404" })),
+    )
+    .await;
+    assert_eq!(
+        st_fake404,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{fake404_resp}"
+    );
+    assert_eq!(fake404_resp["state"], "outcome_uncertain");
+
+    provider.seed_unrelated_gmail("msg-unrelated-999", "pa_eff_other_action");
+    let (st_spoof, spoof_resp) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{action_id}/reconcile"),
+        Some(json!({ "providerResultId": "msg-unrelated-999" })),
+    )
+    .await;
+    assert_eq!(st_spoof, StatusCode::SERVICE_UNAVAILABLE, "{spoof_resp}");
+    assert_eq!(spoof_resp["state"], "outcome_uncertain");
 
     let (st_rec, rec_resp) = owner_req(
         h.port(),
@@ -1463,22 +1692,199 @@ async fn response_loss_after_external_success_zero_retries_reconnect_dedup_and_r
     assert_eq!(rec_resp["state"], "succeeded");
     assert_eq!(rec_resp["externalRef"], "msg-lost-1");
     assert_eq!(provider.write_count(), 1);
-    assert!(provider.lookup_count() >= 1);
+    assert!(provider.lookup_count() >= 3);
+
+    let (st_default_dup, default_dup_err) = owner_req(
+        h.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": reconnected_conn_id,
+            "botId": scope.bot_id,
+            "conversationId": scope.conversation_id,
+            "actionKind": "mail.send",
+            "deviceScope": "owner_devices",
+            "payload": mail_payload.clone()
+        })),
+    )
+    .await;
+    assert_eq!(st_default_dup, StatusCode::CONFLICT, "{default_dup_err}");
+    assert_eq!(default_dup_err["error"]["code"], "effect_already_succeeded");
+
+    provider.set_mode(ProviderWriteMode::Normal);
+    let (st_repeat, repeat_prop) = owner_req(
+        h.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": reconnected_conn_id,
+            "botId": scope.bot_id,
+            "conversationId": scope.conversation_id,
+            "actionKind": "mail.send",
+            "deviceScope": "owner_devices",
+            "payload": mail_payload,
+            "confirmRepeat": true
+        })),
+    )
+    .await;
+    assert_eq!(st_repeat, StatusCode::CREATED, "{repeat_prop}");
+    let repeat_id = repeat_prop["action"]["actionId"].as_str().unwrap();
+    let (st, repeat_req) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{repeat_id}/request-approval"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{repeat_req}");
+    let repeat_proof = bound_body(&repeat_req["action"]);
+    let (st, _) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{repeat_id}/approve"),
+        Some(repeat_proof.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, repeat_exec) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{repeat_id}/execute"),
+        Some(repeat_proof),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{repeat_exec}");
+    assert_eq!(repeat_exec["state"], "succeeded");
+    assert_eq!(provider.write_count(), 2);
 
     provider.set_mode(ProviderWriteMode::DropWithoutWrite);
-    let absent_payload = json!({
-        "to": ["bob@example.test"],
-        "subject": "Confirmed Absent Retry",
-        "body": "Provider dropped before applying."
+    let gmail_lag_payload = json!({
+        "to": ["lag@example.test"],
+        "subject": "Gmail Search Lag Must Stay Uncertain",
+        "body": "Empty Gmail search cannot prove absence."
     });
-    let action2 = propose_and_request_approval(
+    let action_lag = propose_and_request_approval(
         h.port(),
         &reconnected_conn_id,
         &scope.bot_id,
         &scope.conversation_id,
         "mail.send",
         "local_only",
-        absent_payload.clone(),
+        gmail_lag_payload,
+    )
+    .await;
+    let aid_lag = action_lag["actionId"].as_str().unwrap().to_string();
+    let proof_lag = bound_body(&action_lag);
+    let (st, _) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid_lag}/approve"),
+        Some(proof_lag.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, exec_lag) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid_lag}/execute"),
+        Some(proof_lag),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{exec_lag}");
+    assert_eq!(exec_lag["state"], "outcome_uncertain");
+    let (st, rec_lag) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid_lag}/reconcile"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{rec_lag}");
+    assert_eq!(rec_lag["state"], "outcome_uncertain");
+
+    let (st, _) = grant_action(
+        h.port(),
+        &scope.slack_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "channel.send",
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    provider.set_mode(ProviderWriteMode::DropAfterWrite);
+    let thread_action = propose_and_request_approval(
+        h.port(),
+        &scope.slack_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "channel.send",
+        "local_only",
+        json!({
+            "channelId": "C_THREAD",
+            "threadTs": "1700000100.000200",
+            "text": "Thread reply response loss test"
+        }),
+    )
+    .await;
+    let thread_aid = thread_action["actionId"].as_str().unwrap();
+    let thread_proof = bound_body(&thread_action);
+    let (st, _) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{thread_aid}/approve"),
+        Some(thread_proof.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, thread_exec) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{thread_aid}/execute"),
+        Some(thread_proof),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{thread_exec}");
+    assert_eq!(thread_exec["state"], "outcome_uncertain");
+    assert_eq!(provider.write_count(), 3);
+    let (st, thread_rec) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{thread_aid}/reconcile"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{thread_rec}");
+    assert_eq!(thread_rec["state"], "succeeded");
+    assert_eq!(provider.write_count(), 3);
+
+    let (st, _) = grant_action(
+        h.port(),
+        &scope.gcal_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "calendar.create",
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    provider.set_mode(ProviderWriteMode::DropWithoutWrite);
+    let absent_cal_payload = json!({
+        "calendarId": "primary",
+        "title": "Confirmed Absent Calendar Event",
+        "start": "2026-12-23T09:00:00+09:00",
+        "end": "2026-12-23T10:00:00+09:00",
+        "timeZone": "Asia/Seoul",
+        "sendInvites": false
+    });
+    let action2 = propose_and_request_approval(
+        h.port(),
+        &scope.gcal_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "calendar.create",
+        "local_only",
+        absent_cal_payload.clone(),
     )
     .await;
     let aid2 = action2["actionId"].as_str().unwrap().to_string();
@@ -1500,7 +1906,7 @@ async fn response_loss_after_external_success_zero_retries_reconnect_dedup_and_r
     .await;
     assert_eq!(st, StatusCode::BAD_GATEWAY, "{exec2}");
     assert_eq!(exec2["state"], "outcome_uncertain");
-    assert_eq!(provider.write_count(), 1);
+    assert_eq!(provider.write_count(), 3);
 
     let (st, rec2) = owner_req(
         h.port(),
@@ -1511,17 +1917,17 @@ async fn response_loss_after_external_success_zero_retries_reconnect_dedup_and_r
     .await;
     assert_eq!(st, StatusCode::OK, "{rec2}");
     assert_eq!(rec2["state"], "failed_confirmed");
-    assert_eq!(provider.write_count(), 1);
+    assert_eq!(provider.write_count(), 3);
 
     provider.set_mode(ProviderWriteMode::Normal);
     let action3 = propose_and_request_approval(
         h.port(),
-        &reconnected_conn_id,
+        &scope.gcal_conn_id,
         &scope.bot_id,
         &scope.conversation_id,
-        "mail.send",
+        "calendar.create",
         "local_only",
-        absent_payload,
+        absent_cal_payload,
     )
     .await;
     let aid3 = action3["actionId"].as_str().unwrap();
@@ -1543,7 +1949,136 @@ async fn response_loss_after_external_success_zero_retries_reconnect_dedup_and_r
     .await;
     assert_eq!(st, StatusCode::OK, "{exec3}");
     assert_eq!(exec3["state"], "succeeded");
-    assert_eq!(provider.write_count(), 2);
+    assert_eq!(provider.write_count(), 4);
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn in_boot_abandoned_claim_recovers_to_outcome_uncertain_without_restart() {
+    let h = TestHarness::start("in-boot-recovery").await;
+    let provider = MutableSyntheticProvider::start(ProviderWriteMode::Normal).await;
+    let scope = seed_personal_scope(&h, provider.addr).await;
+
+    let (st, _) = grant_action(
+        h.port(),
+        &scope.gcal_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "calendar.create",
+        true,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let action = propose_and_request_approval(
+        h.port(),
+        &scope.gcal_conn_id,
+        &scope.bot_id,
+        &scope.conversation_id,
+        "calendar.create",
+        "local_only",
+        json!({
+            "calendarId": "primary",
+            "title": "Abandoned In-Boot Claim",
+            "start": "2026-12-24T11:00:00+09:00",
+            "end": "2026-12-24T12:00:00+09:00",
+            "timeZone": "Asia/Seoul",
+            "sendInvites": false
+        }),
+    )
+    .await;
+    let aid = action["actionId"].as_str().unwrap().to_string();
+    let proof = bound_body(&action);
+    let (st, _) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid}/approve"),
+        Some(proof.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let db = h.db();
+    let boot: String = db
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT boot FROM personal_workflow_server WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("boot id");
+    let local_actor = PersonalActionActor {
+        kind: PersonalActionActorKind::LocalOwner,
+        actor: "desktop_owner:local-human".to_string(),
+        device_id: "desktop_owner:local-human".to_string(),
+    };
+    let claimed = db
+        .claim_personal_action_lease(
+            ClaimPersonalActionInput {
+                owner: scope.owner.clone(),
+                actor: local_actor.clone(),
+                boot_id: boot.clone(),
+                action_id: aid.clone(),
+                approval_id: action["approvalId"].as_str().unwrap().to_string(),
+                canonical_payload_sha256: action["canonicalPayloadSha256"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                permission_version: action["permissionVersion"].as_i64().unwrap(),
+                effect_id: action["effectId"].as_str().unwrap().to_string(),
+            },
+            &HashSet::new(),
+        )
+        .expect("claim in-boot lease");
+    db.revalidate_and_mark_dispatch_attempted(
+        &scope.owner,
+        &local_actor,
+        &boot,
+        &claimed.action_id,
+        &claimed.lease_id,
+    )
+    .expect("mark dispatch attempted");
+
+    let (st, view) = owner_req(
+        h.port(),
+        "GET",
+        &format!("/api/personal-connections/actions/{aid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{view}");
+    assert_eq!(view["action"]["state"], "outcome_uncertain");
+    assert_eq!(
+        view["action"]["outcomeCode"],
+        "claim_abandoned_after_dispatch"
+    );
+
+    let (st_exec, exec_err) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid}/execute"),
+        Some(proof),
+    )
+    .await;
+    assert_eq!(st_exec, StatusCode::CONFLICT, "{exec_err}");
+    assert_eq!(
+        exec_err["error"]["code"],
+        "outcome_uncertain_reconcile_required"
+    );
+
+    let (st_rec, rec) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid}/reconcile"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st_rec, StatusCode::OK, "{rec}");
+    assert_eq!(rec["state"], "failed_confirmed");
+    assert_eq!(provider.write_count(), 0);
 
     h.shutdown().await;
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::DateTime;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -189,6 +189,7 @@ pub struct ProposePersonalActionInput {
     pub action_kind: PersonalActionKind,
     pub raw_payload: Value,
     pub ttl_ms: Option<i64>,
+    pub confirm_repeat: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -449,6 +450,29 @@ fn normalize_text_body(
     Ok(normalized)
 }
 
+fn is_single_valid_email(addr: &str) -> bool {
+    if addr.is_empty()
+        || addr.len() > 320
+        || has_control_or_crlf(addr)
+        || addr.chars().any(|c| {
+            c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>' | '"' | '\\' | '(' | ')')
+        })
+    {
+        return false;
+    }
+    let mut parts = addr.split('@');
+    let Some(local) = parts.next() else {
+        return false;
+    };
+    let Some(domain) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() || local.is_empty() || domain.is_empty() {
+        return false;
+    }
+    domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+}
+
 fn normalize_email_list(
     raw: &[String],
     min: usize,
@@ -464,11 +488,7 @@ fn normalize_email_list(
     let mut set = BTreeSet::new();
     for entry in raw {
         let trimmed = entry.trim().to_ascii_lowercase();
-        if trimmed.is_empty()
-            || trimmed.len() > 320
-            || has_control_or_crlf(&trimmed)
-            || !trimmed.contains('@')
-        {
+        if !is_single_valid_email(&trimmed) {
             return Err(invalid_input(
                 "invalid_action_payload",
                 format!("{field} contains an invalid recipient"),
@@ -619,6 +639,10 @@ pub fn normalize_action_payload(
                 ));
             }
             let text = normalize_text_body(&parsed.text, 16_384, "text")?;
+            let reconcile_scope = match thread_ts {
+                Some(ref ts) => format!("{channel_id}\t{ts}"),
+                None => channel_id.clone(),
+            };
             let normalized = ChannelSendPayload {
                 channel_id: channel_id.clone(),
                 thread_ts,
@@ -631,7 +655,7 @@ pub fn normalize_action_payload(
                 canonical_value,
                 canonical_json,
                 target_ref,
-                reconcile_scope: channel_id,
+                reconcile_scope,
             })
         }
         PersonalActionKind::CalendarCreate => {
@@ -925,13 +949,14 @@ fn check_effect_dedup_on_tx(
     account_id: &str,
     effect_fingerprint: &str,
     exclude_action_id: Option<&str>,
+    confirm_repeat: bool,
 ) -> Result<(), DbError> {
-    let existing: Option<(String, String)> = tx
+    let unresolved: Option<String> = tx
         .query_row(
-            "SELECT action_id, state FROM personal_action_approvals \
+            "SELECT action_id FROM personal_action_approvals \
              WHERE owner = ?1 AND service_kind = ?2 AND account_id = ?3 \
                AND effect_fingerprint = ?4 \
-               AND state IN ('claimed', 'outcome_uncertain', 'succeeded') \
+               AND state IN ('claimed', 'outcome_uncertain') \
                AND (?5 IS NULL OR action_id <> ?5) \
              LIMIT 1",
             params![
@@ -941,20 +966,47 @@ fn check_effect_dedup_on_tx(
                 effect_fingerprint,
                 exclude_action_id
             ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()?;
-    if let Some((_existing_id, state)) = existing {
-        if state == "succeeded" {
-            return Err(DbError::Conflict {
-                code: "effect_already_succeeded",
-                message: "This exact external effect has already succeeded".into(),
-            });
-        }
+    if unresolved.is_some() {
         return Err(DbError::Conflict {
             code: "effect_reconcile_required",
-            message: "An unresolved or uncertain attempt exists for this effect; reconcile before retrying".into(),
+            message:
+                "An unresolved or uncertain attempt exists for this effect; reconcile before retrying"
+                    .into(),
         });
+    }
+    if !confirm_repeat {
+        let succeeded: Option<Option<String>> = tx
+            .query_row(
+                "SELECT external_ref FROM personal_action_approvals \
+                 WHERE owner = ?1 AND service_kind = ?2 AND account_id = ?3 \
+                   AND effect_fingerprint = ?4 AND state = 'succeeded' \
+                   AND (?5 IS NULL OR action_id <> ?5) \
+                 ORDER BY completed_at DESC LIMIT 1",
+                params![
+                    owner,
+                    service_kind,
+                    account_id,
+                    effect_fingerprint,
+                    exclude_action_id
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ext_ref) = succeeded {
+            let suffix = ext_ref
+                .as_deref()
+                .map(|r| format!(" (externalRef={r})"))
+                .unwrap_or_default();
+            return Err(DbError::Conflict {
+                code: "effect_already_succeeded",
+                message: format!(
+                    "This exact external effect has already succeeded{suffix}; set confirmRepeat=true to propose an intentional repeat"
+                ),
+            });
+        }
     }
     Ok(())
 }
@@ -1110,6 +1162,14 @@ pub(crate) fn recover_personal_actions_on_boot_on_tx(
     tx: &Connection,
     boot: &str,
 ) -> Result<usize, DbError> {
+    recover_stale_claimed_actions_on_tx(tx, boot, &HashSet::new())
+}
+
+pub(crate) fn recover_stale_claimed_actions_on_tx(
+    tx: &Connection,
+    boot: &str,
+    active_leases: &HashSet<String>,
+) -> Result<usize, DbError> {
     struct StaleClaimRow {
         action_id: String,
         effect_id: String,
@@ -1117,17 +1177,19 @@ pub(crate) fn recover_personal_actions_on_boot_on_tx(
         connection_id: String,
         target_ref: String,
         permission_version: i64,
+        lease_id: Option<String>,
+        lease_boot_id: Option<String>,
         dispatch_attempted_at: Option<i64>,
     }
     let now = now_millis();
     let mut stmt = tx.prepare(
         "SELECT action_id, effect_id, action_kind, connection_id, target_ref, \
-                permission_version, dispatch_attempted_at \
+                permission_version, lease_id, lease_boot_id, dispatch_attempted_at \
          FROM personal_action_approvals \
-         WHERE state = 'claimed' AND COALESCE(lease_boot_id, '') <> ?1",
+         WHERE state = 'claimed'",
     )?;
-    let stale: Vec<StaleClaimRow> = stmt
-        .query_map([boot], |r| {
+    let claimed_rows: Vec<StaleClaimRow> = stmt
+        .query_map([], |r| {
             Ok(StaleClaimRow {
                 action_id: r.get(0)?,
                 effect_id: r.get(1)?,
@@ -1135,76 +1197,282 @@ pub(crate) fn recover_personal_actions_on_boot_on_tx(
                 connection_id: r.get(3)?,
                 target_ref: r.get(4)?,
                 permission_version: r.get(5)?,
-                dispatch_attempted_at: r.get(6)?,
+                lease_id: r.get(6)?,
+                lease_boot_id: r.get(7)?,
+                dispatch_attempted_at: r.get(8)?,
             })
         })?
         .collect::<Result<_, _>>()?;
-    let count = stale.len();
-    for row in stale {
-        let StaleClaimRow {
-            action_id,
-            effect_id,
-            action_kind,
-            connection_id,
-            target_ref,
-            permission_version: version,
-            dispatch_attempted_at: dispatched,
-        } = row;
-        if dispatched.is_some() {
+    let mut recovered = 0usize;
+    for row in claimed_rows {
+        let same_boot = row.lease_boot_id.as_deref() == Some(boot);
+        if same_boot
+            && row
+                .lease_id
+                .as_deref()
+                .is_some_and(|lid| active_leases.contains(lid))
+        {
+            continue;
+        }
+        recovered += 1;
+        let (actor_label, code_after, code_before) = if same_boot {
+            (
+                "system:lease_recovery",
+                "claim_abandoned_after_dispatch",
+                "claim_abandoned_before_dispatch",
+            )
+        } else {
+            (
+                "system:boot_recovery",
+                "server_restarted_after_dispatch",
+                "server_restarted_before_dispatch",
+            )
+        };
+        if row.dispatch_attempted_at.is_some() {
             tx.execute(
                 "UPDATE personal_action_approvals \
-                 SET state = 'outcome_uncertain', outcome_code = 'server_restarted_after_dispatch', \
-                     payload_json = NULL, updated_at = ?2 \
+                 SET state = 'outcome_uncertain', outcome_code = ?2, \
+                     payload_json = NULL, updated_at = ?3 \
                  WHERE action_id = ?1 AND state = 'claimed'",
-                params![action_id, now],
+                params![row.action_id, code_after, now],
             )?;
             append_audit_on_tx(
                 tx,
                 &AuditInsert {
-                    action_id: &action_id,
-                    effect_id: &effect_id,
+                    action_id: &row.action_id,
+                    effect_id: &row.effect_id,
                     event_kind: "outcome_uncertain",
-                    actor: "system:boot_recovery",
-                    device_id: "system:boot_recovery",
-                    action_kind: &action_kind,
-                    connection_id: &connection_id,
-                    target_ref: &target_ref,
+                    actor: actor_label,
+                    device_id: actor_label,
+                    action_kind: &row.action_kind,
+                    connection_id: &row.connection_id,
+                    target_ref: &row.target_ref,
                     outcome: "outcome_uncertain",
-                    outcome_code: "server_restarted_after_dispatch",
+                    outcome_code: code_after,
                     external_ref: None,
-                    permission_version: version,
+                    permission_version: row.permission_version,
                     now,
                 },
             )?;
         } else {
             tx.execute(
                 "UPDATE personal_action_approvals \
-                 SET state = 'failed_confirmed', outcome_code = 'server_restarted_before_dispatch', \
-                     payload_json = NULL, completed_at = ?2, updated_at = ?2 \
+                 SET state = 'failed_confirmed', outcome_code = ?2, \
+                     payload_json = NULL, completed_at = ?3, updated_at = ?3 \
                  WHERE action_id = ?1 AND state = 'claimed'",
-                params![action_id, now],
+                params![row.action_id, code_before, now],
             )?;
             append_audit_on_tx(
                 tx,
                 &AuditInsert {
-                    action_id: &action_id,
-                    effect_id: &effect_id,
+                    action_id: &row.action_id,
+                    effect_id: &row.effect_id,
                     event_kind: "failed_confirmed",
-                    actor: "system:boot_recovery",
-                    device_id: "system:boot_recovery",
-                    action_kind: &action_kind,
-                    connection_id: &connection_id,
-                    target_ref: &target_ref,
+                    actor: actor_label,
+                    device_id: actor_label,
+                    action_kind: &row.action_kind,
+                    connection_id: &row.connection_id,
+                    target_ref: &row.target_ref,
                     outcome: "failed_confirmed",
-                    outcome_code: "server_restarted_before_dispatch",
+                    outcome_code: code_before,
                     external_ref: None,
-                    permission_version: version,
+                    permission_version: row.permission_version,
                     now,
                 },
             )?;
         }
     }
-    Ok(count)
+    Ok(recovered)
+}
+
+pub(crate) fn revoke_pending_personal_actions_on_estop_on_tx(
+    tx: &Connection,
+    now: i64,
+) -> Result<(), DbError> {
+    if !crate::write_sessions::table_exists_on_conn(tx, "personal_action_approvals")? {
+        return Ok(());
+    }
+    struct RevokeRow {
+        action_id: String,
+        effect_id: String,
+        action_kind: String,
+        connection_id: String,
+        target_ref: String,
+        permission_version: i64,
+    }
+    let mut stmt = tx.prepare(
+        "SELECT action_id, effect_id, action_kind, connection_id, target_ref, permission_version \
+         FROM personal_action_approvals \
+         WHERE state IN ('proposed', 'pending_approval')",
+    )?;
+    let rows: Vec<RevokeRow> = stmt
+        .query_map([], |r| {
+            Ok(RevokeRow {
+                action_id: r.get(0)?,
+                effect_id: r.get(1)?,
+                action_kind: r.get(2)?,
+                connection_id: r.get(3)?,
+                target_ref: r.get(4)?,
+                permission_version: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    for row in rows {
+        tx.execute(
+            "UPDATE personal_action_approvals \
+             SET state = 'revoked', outcome_code = 'estop_active', \
+                 payload_json = NULL, updated_at = ?2 \
+             WHERE action_id = ?1 AND state IN ('proposed', 'pending_approval')",
+            params![row.action_id, now],
+        )?;
+        append_audit_on_tx(
+            tx,
+            &AuditInsert {
+                action_id: &row.action_id,
+                effect_id: &row.effect_id,
+                event_kind: "revoked",
+                actor: "system:estop",
+                device_id: "system:estop",
+                action_kind: &row.action_kind,
+                connection_id: &row.connection_id,
+                target_ref: &row.target_ref,
+                outcome: "revoked",
+                outcome_code: "estop_active",
+                external_ref: None,
+                permission_version: row.permission_version,
+                now,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn revoke_pending_personal_actions_for_connection_on_tx(
+    tx: &Connection,
+    connection_id: &str,
+    owner: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    struct RevokeRow {
+        action_id: String,
+        approval_id: Option<String>,
+        effect_id: String,
+        action_kind: String,
+        target_ref: String,
+        permission_version: i64,
+    }
+    let mut stmt = tx.prepare(
+        "SELECT action_id, approval_id, effect_id, action_kind, target_ref, permission_version \
+         FROM personal_action_approvals \
+         WHERE connection_id = ?1 AND state IN ('proposed', 'pending_approval')",
+    )?;
+    let rows: Vec<RevokeRow> = stmt
+        .query_map([connection_id], |r| {
+            Ok(RevokeRow {
+                action_id: r.get(0)?,
+                approval_id: r.get(1)?,
+                effect_id: r.get(2)?,
+                action_kind: r.get(3)?,
+                target_ref: r.get(4)?,
+                permission_version: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    for row in rows {
+        if let Some(ref aid) = row.approval_id {
+            tx.execute(
+                "UPDATE bot_approvals SET status = 'void' \
+                 WHERE approval_id = ?1 AND status IN ('pending', 'approved')",
+                [aid],
+            )?;
+        }
+        tx.execute(
+            "UPDATE personal_action_approvals \
+             SET state = 'revoked', outcome_code = 'connection_revoked', \
+                 payload_json = NULL, updated_at = ?2 \
+             WHERE action_id = ?1 AND state IN ('proposed', 'pending_approval')",
+            params![row.action_id, now],
+        )?;
+        append_audit_on_tx(
+            tx,
+            &AuditInsert {
+                action_id: &row.action_id,
+                effect_id: &row.effect_id,
+                event_kind: "revoked",
+                actor: owner,
+                device_id: "desktop_owner:local-human",
+                action_kind: &row.action_kind,
+                connection_id,
+                target_ref: &row.target_ref,
+                outcome: "revoked",
+                outcome_code: "connection_revoked",
+                external_ref: None,
+                permission_version: row.permission_version,
+                now,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn reject_personal_action_for_approval_on_tx(
+    tx: &Connection,
+    approval_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    if !crate::write_sessions::table_exists_on_conn(tx, "personal_action_approvals")? {
+        return Ok(());
+    }
+    let row: Option<(String, String, String, String, String, i64)> = tx
+        .query_row(
+            "SELECT action_id, effect_id, action_kind, connection_id, target_ref, permission_version \
+             FROM personal_action_approvals \
+             WHERE approval_id = ?1 AND state IN ('proposed', 'pending_approval')",
+            [approval_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((action_id, effect_id, action_kind, connection_id, target_ref, permission_version)) =
+        row
+    else {
+        return Ok(());
+    };
+    tx.execute(
+        "UPDATE personal_action_approvals \
+         SET state = 'rejected', outcome_code = 'operator_denied', \
+             payload_json = NULL, completed_at = ?2, updated_at = ?2 \
+         WHERE action_id = ?1 AND state IN ('proposed', 'pending_approval')",
+        params![action_id, now],
+    )?;
+    append_audit_on_tx(
+        tx,
+        &AuditInsert {
+            action_id: &action_id,
+            effect_id: &effect_id,
+            event_kind: "rejected",
+            actor,
+            device_id: actor,
+            action_kind: &action_kind,
+            connection_id: &connection_id,
+            target_ref: &target_ref,
+            outcome: "rejected",
+            outcome_code: "operator_denied",
+            external_ref: None,
+            permission_version,
+            now,
+        },
+    )?;
+    Ok(())
 }
 
 fn consume_single_use_approval_on_tx(
@@ -1447,6 +1715,7 @@ impl DeskDb {
                 &live.account_id,
                 &effect_fingerprint,
                 None,
+                input.confirm_repeat,
             )?;
             let canonical_payload_sha256 = compute_canonical_payload_sha256(&BindingHashInput {
                 owner: &input.owner,
@@ -1561,6 +1830,7 @@ impl DeskDb {
                 &live.account_id,
                 &effect_fingerprint,
                 Some(&rec.action_id),
+                false,
             )?;
             let ttl = input
                 .ttl_ms
@@ -1711,6 +1981,7 @@ impl DeskDb {
                 &live.account_id,
                 &rec.effect_fingerprint,
                 Some(&rec.action_id),
+                true,
             )?;
             let approval_id = format!("pa_appr_{}", new_uuid());
             tx.execute(
@@ -1997,11 +2268,12 @@ impl DeskDb {
     pub fn claim_personal_action_lease(
         &self,
         input: ClaimPersonalActionInput,
+        active_leases: &HashSet<String>,
     ) -> Result<ClaimedPersonalAction, DbError> {
         let now = now_millis();
         self.with_write_tx(|tx| {
             current(tx, &input.boot_id)?;
-            recover_personal_actions_on_boot_on_tx(tx, &input.boot_id)?;
+            recover_stale_claimed_actions_on_tx(tx, &input.boot_id, active_leases)?;
             let rec = load_action_row(tx, &input.owner, &input.action_id)?;
             if !device_scope_allows(&rec.device_scope, &input.actor) {
                 return Err(DbError::Forbidden {
@@ -2193,6 +2465,7 @@ impl DeskDb {
                 &rec.account_id,
                 &rec.effect_fingerprint,
                 Some(&rec.action_id),
+                true,
             )?;
             let lease_id = format!("pa_lease_{}", new_uuid());
             consume_single_use_approval_on_tx(
@@ -2453,28 +2726,32 @@ impl DeskDb {
         actor: &PersonalActionActor,
         boot_id: &str,
         action_id: &str,
+        active_leases: &HashSet<String>,
     ) -> Result<ReconcileTarget, DbError> {
         self.with_write_tx(|tx| {
             current(tx, boot_id)?;
-            recover_personal_actions_on_boot_on_tx(tx, boot_id)?;
+            recover_stale_claimed_actions_on_tx(tx, boot_id, active_leases)?;
             if is_estop_on_conn(tx)? {
-                return Err(DbError::Conflict {
+                return Ok(Err(DbError::Conflict {
                     code: "estop_active",
                     message: "Global E-Stop is active".into(),
-                });
+                }));
             }
             let rec = load_action_row(tx, owner, action_id)?;
             if !device_scope_allows(&rec.device_scope, actor) {
-                return Err(DbError::Forbidden {
+                return Ok(Err(DbError::Forbidden {
                     code: "device_scope_denied",
                     message: "Device is not allowed to reconcile this personal action".into(),
-                });
+                }));
             }
             if rec.state != "outcome_uncertain" {
-                return Err(DbError::Conflict {
+                return Ok(Err(DbError::Conflict {
                     code: "action_not_uncertain",
-                    message: format!("Action state '{}' does not require reconciliation", rec.state),
-                });
+                    message: format!(
+                        "Action state '{}' does not require reconciliation",
+                        rec.state
+                    ),
+                }));
             }
             let binding = owner_binding(tx, owner)?;
             let conn_row: Option<(String, String, bool)> = tx
@@ -2501,13 +2778,14 @@ impl DeskDb {
                 )
                 .optional()?;
             let Some((active_conn_id, active_connector_id, is_oauth_source)) = conn_row else {
-                return Err(DbError::Conflict {
+                return Ok(Err(DbError::Conflict {
                     code: "reconcile_connection_unavailable",
-                    message: "Active connection required to query provider for reconciliation".into(),
-                });
+                    message: "Active connection required to query provider for reconciliation"
+                        .into(),
+                }));
             };
             let action_kind = PersonalActionKind::parse(&rec.action_kind).ok_or_else(denied)?;
-            Ok(ReconcileTarget {
+            Ok(Ok(ReconcileTarget {
                 action_id: rec.action_id,
                 effect_id: rec.effect_id,
                 connection_id: active_conn_id,
@@ -2518,8 +2796,8 @@ impl DeskDb {
                 permission_version: rec.permission_version,
                 target_ref: rec.target_ref,
                 reconcile_scope: rec.reconcile_scope,
-            })
-        })
+            }))
+        })?
     }
 
     pub fn apply_personal_action_reconcile(
@@ -2594,10 +2872,11 @@ impl DeskDb {
         owner: &str,
         boot_id: &str,
         action_id: &str,
+        active_leases: &HashSet<String>,
     ) -> Result<PersonalActionSummary, DbError> {
         self.with_write_tx(|tx| {
             current(tx, boot_id)?;
-            recover_personal_actions_on_boot_on_tx(tx, boot_id)?;
+            recover_stale_claimed_actions_on_tx(tx, boot_id, active_leases)?;
             let rec = load_action_row(tx, owner, action_id)?;
             Ok(rec.to_summary(true))
         })
@@ -2607,10 +2886,11 @@ impl DeskDb {
         &self,
         owner: &str,
         boot_id: &str,
+        active_leases: &HashSet<String>,
     ) -> Result<Vec<PersonalActionSummary>, DbError> {
         self.with_write_tx(|tx| {
             current(tx, boot_id)?;
-            recover_personal_actions_on_boot_on_tx(tx, boot_id)?;
+            recover_stale_claimed_actions_on_tx(tx, boot_id, active_leases)?;
             let binding = owner_binding(tx, owner)?;
             let mut stmt = tx.prepare(
                 "SELECT action_id FROM personal_action_approvals \
