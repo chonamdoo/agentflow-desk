@@ -2697,6 +2697,8 @@ pub(crate) enum ResolvedBotsComposerTarget<'a> {
 }
 
 pub struct BotsPane {
+    pause_target: Option<BotListItemView>,
+    pause_focus: FocusHandle,
     pub focus_handle: FocusHandle,
     pub(crate) room_retry_focus: FocusHandle,
     pub(crate) room_discard_focus: FocusHandle,
@@ -2902,6 +2904,8 @@ impl BotsPane {
         Self {
             focus_handle: cx.focus_handle(),
             room_retry_focus: cx.focus_handle().tab_stop(true),
+            pause_target: None,
+            pause_focus: cx.focus_handle(),
             room_discard_focus: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
             bots: Vec::new(),
@@ -7139,6 +7143,26 @@ impl BotsPane {
         cx.notify();
     }
 
+    fn pause_available(&self, bot: &BotListItemView) -> bool {
+        !self.busy
+            && self.selection.active_room_id().is_none()
+            && self.active_bot() == Some(bot)
+            && !is_bot_paused(bot)
+    }
+
+    fn finish_pause(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bot) = self.pause_target.take() else {
+            return;
+        };
+        if self.pause_focus.is_focused(window) {
+            self.focus_handle.focus(window);
+            if confirm && self.pause_available(&bot) {
+                (self.callbacks.on_toggle_state)(bot.bot_id, "paused".to_owned());
+            }
+        }
+        cx.notify();
+    }
+
     fn open_bot_avatar_picker(&mut self, bot_id: String, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -10108,6 +10132,31 @@ impl Render for BotsPane {
             ));
         }
 
+        if let Some(bot) = &self.pause_target {
+            if self.pause_available(bot) && self.pause_focus.is_focused(window) {
+                let content = div().py(px(space::legacy::PX3)).child(format!(
+                    "{}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
+                    display_bot_title(bot)
+                ));
+                root = root.child(
+                    crate::ui_components::decision::Decision {
+                        title: "이 봇 멈추기",
+                        submit: "멈추기",
+                        enabled: true,
+                    }
+                    .render(
+                        content,
+                        &self.pause_focus,
+                        palette,
+                        Self::finish_pause,
+                        window,
+                        cx,
+                    ),
+                );
+            } else {
+                self.pause_target = None;
+            }
+        }
         root
     }
 }
@@ -10332,14 +10381,14 @@ impl BotsPane {
         };
         let subtitle = format!("{} · {}", bot_role_subtitle(bot), status_text);
         let paused = is_bot_paused(bot);
-        let next_state = if paused { "active" } else { "paused" }.to_string();
+        let toggle_target = bot.clone();
         let toggle_label = if paused {
             "다시 켜기"
         } else {
             "이 봇 멈추기"
         };
         let bot_id = bot.bot_id.clone();
-        let on_toggle_state = self.callbacks.on_toggle_state.clone();
+
         let busy = self.busy;
         let inspector_open = self.inspector_open;
         let state_tone = badge_spec.tone;
@@ -10548,11 +10597,24 @@ impl BotsPane {
                     })
                     .whitespace_nowrap()
                     .cursor_pointer()
-                    .on_click(move |_, _, _| {
-                        if !busy {
-                            on_toggle_state(bot_id.clone(), next_state.clone());
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.busy
+                            || this.active_bot() != Some(&toggle_target)
+                            || this.selection.active_room_id().is_some()
+                        {
+                            return;
                         }
-                    })
+                        if paused {
+                            (this.callbacks.on_toggle_state)(
+                                toggle_target.bot_id.clone(),
+                                "active".to_owned(),
+                            );
+                        } else {
+                            this.pause_target = Some(toggle_target.clone());
+                            this.pause_focus.focus(window);
+                            cx.notify();
+                        }
+                    }))
                     .child(toggle_label),
             )
             .when(estop_active, |d| {
