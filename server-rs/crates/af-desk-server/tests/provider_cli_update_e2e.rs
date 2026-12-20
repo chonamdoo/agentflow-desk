@@ -13,11 +13,15 @@ use af_desk_server::automation_engine::{
 };
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::power_gate::{FakePowerStateProvider, PowerGate, PowerStateProvider};
-use af_desk_server::provider_update::canonicalize_root_path;
+use af_desk_server::provider_update::{
+    CliUpdateDescriptor, CliUpdateRegistry, LookupCacheConfig, ManualLookupClock,
+    ProviderCliUpdateCheckStatus, TestRegistryOverride, canonicalize_root_path,
+};
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::providers::{
-    AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnInstructions,
-    TurnRequest, TurnTransport,
+    AccountRuntimeEnv, CliInstallMethod, CliInstallMethodSpec, CliUpdateSpec, IsolationScope,
+    OfficialVersionSource, ResolvedPermission, SupportedProvider, TurnInstructions, TurnRequest,
+    TurnTransport,
 };
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
@@ -1427,4 +1431,1090 @@ fn auto_update_disable_env_comes_from_descriptor_table_for_agy_only() {
             TurnTransport::AcpSession { .. } => panic!("expected OneShotCli for {}", provider.id()),
         }
     }
+}
+
+struct MockRegistryRoute {
+    status: u16,
+    body: String,
+    delay_ms: u64,
+}
+
+struct MockRegistryHit {
+    path: String,
+    headers: BTreeMap<String, String>,
+}
+
+struct MockLoopbackRegistry {
+    base_url: String,
+    routes: Arc<std::sync::Mutex<BTreeMap<String, MockRegistryRoute>>>,
+    hits: Arc<std::sync::Mutex<Vec<MockRegistryHit>>>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl MockLoopbackRegistry {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock registry");
+        let port = listener.local_addr().expect("mock registry addr").port();
+        let routes: Arc<std::sync::Mutex<BTreeMap<String, MockRegistryRoute>>> =
+            Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let hits: Arc<std::sync::Mutex<Vec<MockRegistryHit>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let routes_bg = Arc::clone(&routes);
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break; };
+                        let routes_conn = Arc::clone(&routes_bg);
+                        let hits_conn = Arc::clone(&hits_bg);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let routes_req = Arc::clone(&routes_conn);
+                                let hits_req = Arc::clone(&hits_conn);
+                                async move {
+                                    let path = req.uri().path().to_string();
+                                    let mut headers = BTreeMap::new();
+                                    for (k, v) in req.headers() {
+                                        if let Ok(s) = v.to_str() {
+                                            headers.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+                                        }
+                                    }
+                                    hits_req
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .push(MockRegistryHit { path: path.clone(), headers });
+                                    let route = routes_req
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get(&path)
+                                        .map(|r| (r.status, r.body.clone(), r.delay_ms));
+                                    let (status, body, delay_ms) = route.unwrap_or((
+                                        404,
+                                        json!({ "error": "not_found" }).to_string(),
+                                        0,
+                                    ));
+                                    if delay_ms > 0 {
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                                    }
+                                    let resp = hyper::Response::builder()
+                                        .status(status)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .expect("mock response");
+                                    Ok::<_, std::convert::Infallible>(resp)
+                                }
+                            });
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(io, svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            base_url: format!("http://127.0.0.1:{port}"),
+            routes,
+            hits,
+            shutdown_tx: Some(shutdown_tx),
+        }
+    }
+
+    fn set_json(&self, path: &str, status: u16, body: Value, delay_ms: u64) {
+        self.routes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                path.to_string(),
+                MockRegistryRoute {
+                    status,
+                    body: body.to_string(),
+                    delay_ms,
+                },
+            );
+    }
+
+    fn hit_count(&self, path: &str) -> usize {
+        self.hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|h| h.path == path)
+            .count()
+    }
+
+    fn total_hits(&self) -> usize {
+        self.hits.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    fn all_hits(&self) -> Vec<(String, BTreeMap<String, String>)> {
+        self.hits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|h| (h.path.clone(), h.headers.clone()))
+            .collect()
+    }
+
+    fn clear_hits(&self) {
+        self.hits.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
+    fn stop(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+#[tokio::test]
+async fn official_lookup_covers_all_three_providers_states_security_and_zero_update_runs() {
+    let mut fx = UpdateFx::start(HostMode::Normal).await;
+    let mock = MockLoopbackRegistry::start().await;
+    let clock = Arc::new(ManualLookupClock::new(1_766_188_800_000));
+
+    af_desk_server::test_support::set_test_provider_update_lookup_clock(fx.server(), clock.clone());
+    af_desk_server::test_support::set_test_provider_update_lookup_cache_config(
+        fx.server(),
+        LookupCacheConfig {
+            success_ttl_ms: 10_000,
+            failure_backoff_base_ms: 5_000,
+            failure_backoff_max_ms: 20_000,
+        },
+    );
+
+    let claude = fx.install_fake_provider(
+        "claude",
+        &FakeProviderConfig {
+            initial_version: "2.1.350",
+            next_version: "2.1.353",
+        },
+    );
+    let agy = fx.install_fake_provider(
+        "agy",
+        &FakeProviderConfig {
+            initial_version: "1.6.0",
+            next_version: "1.6.1",
+        },
+    );
+
+    let npm_pkg_bin = fx
+        .root
+        .join("node/lib/node_modules/@openai/codex/bin/codex.js");
+    fs::create_dir_all(npm_pkg_bin.parent().expect("parent")).expect("mkdir npm codex");
+    let codex_update_log = fx.root.join("codex-npm-update.log");
+    fs::write(
+        &npm_pkg_bin,
+        format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then\n  printf 'codex-cli 0.179.0\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            codex_update_log.display()
+        ),
+    )
+    .expect("write fake npm codex");
+    fs::set_permissions(&npm_pkg_bin, fs::Permissions::from_mode(0o755)).expect("chmod npm codex");
+    std::os::unix::fs::symlink(&npm_pkg_bin, fx.bin_dir.join("codex")).expect("symlink codex");
+
+    mock.set_json(
+        "/npm/@openai/codex/latest",
+        200,
+        json!({
+            "name": "@openai/codex",
+            "version": "0.180.0",
+            "dist": {
+                "integrity": "sha512-0123456789abcdef0123456789abcdef",
+                "tarball": format!("{}/npm/@openai/codex/-/codex-0.180.0.tgz", mock.base_url),
+                "signatures": [{ "keyid": "SHA256:test", "sig": "abcdef123456" }]
+            }
+        }),
+        0,
+    );
+    mock.set_json(
+        "/github/openai/codex/releases/latest",
+        200,
+        json!({
+            "tag_name": "rust-v0.180.0",
+            "published_at": "2026-12-19T00:00:00Z",
+            "prerelease": false,
+            "draft": false,
+            "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.180.0"
+        }),
+        0,
+    );
+    mock.set_json(
+        "/github/anthropics/claude-code/releases/latest",
+        200,
+        json!({
+            "tag_name": "v2.1.353",
+            "published_at": "2026-12-18T20:34:55Z",
+            "prerelease": false,
+            "draft": false,
+            "html_url": "https://github.com/anthropics/claude-code/releases/tag/v2.1.353"
+        }),
+        0,
+    );
+
+    af_desk_server::test_support::set_test_provider_update_registry(
+        fx.server(),
+        Some(TestRegistryOverride {
+            base_url: mock.base_url.clone(),
+            enable_unmapped_provider_endpoint: false,
+        }),
+    );
+
+    let (st, codex_status) = fx
+        .req(Method::GET, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{codex_status}");
+    assert_eq!(codex_status["currentVersion"], "0.179.0");
+    assert_eq!(codex_status["latestVersion"], "0.180.0");
+    assert_eq!(codex_status["newVersionAvailable"], true);
+    assert_eq!(codex_status["checkStatus"], "update_available");
+    assert_eq!(codex_status["latestPublishedAt"], "2026-12-19T00:00:00Z");
+    assert!(codex_status["checkedAt"].is_string());
+    assert_eq!(codex_status["installMethod"], "npm");
+    assert_eq!(
+        codex_status["executablePath"],
+        fs::canonicalize(&npm_pkg_bin)
+            .expect("canon codex")
+            .display()
+            .to_string()
+    );
+
+    let (st, claude_status) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{claude_status}");
+    assert_eq!(claude_status["currentVersion"], "2.1.350");
+    assert_eq!(claude_status["latestVersion"], "2.1.353");
+    assert_eq!(claude_status["newVersionAvailable"], true);
+    assert_eq!(claude_status["checkStatus"], "update_available");
+    assert_eq!(claude_status["latestPublishedAt"], "2026-12-18T20:34:55Z");
+    assert_eq!(claude_status["installMethod"], "native");
+
+    let (st, agy_unmapped) = fx.req(Method::GET, "/api/providers/agy/update", None).await;
+    assert_eq!(st, StatusCode::OK, "{agy_unmapped}");
+    assert_eq!(agy_unmapped["currentVersion"], "1.6.0");
+    assert!(agy_unmapped["latestVersion"].is_null());
+    assert!(agy_unmapped["newVersionAvailable"].is_null());
+    assert_eq!(agy_unmapped["checkStatus"], "unavailable");
+    assert_eq!(mock.hit_count("/provider/agy/latest"), 0);
+
+    for (path, headers) in mock.all_hits() {
+        assert!(
+            !headers.contains_key("authorization") && !headers.contains_key("cookie"),
+            "lookup to {path} must never include credentials: {headers:?}"
+        );
+    }
+
+    mock.set_json(
+        "/provider/agy/latest",
+        200,
+        json!({
+            "version": "1.6.0",
+            "publishedAt": "2026-12-18T00:00:00Z",
+            "prerelease": false
+        }),
+        0,
+    );
+    af_desk_server::test_support::set_test_provider_update_registry(
+        fx.server(),
+        Some(TestRegistryOverride {
+            base_url: mock.base_url.clone(),
+            enable_unmapped_provider_endpoint: true,
+        }),
+    );
+
+    let (st, agy_up_to_date) = fx.req(Method::GET, "/api/providers/agy/update", None).await;
+    assert_eq!(st, StatusCode::OK, "{agy_up_to_date}");
+    assert_eq!(agy_up_to_date["latestVersion"], "1.6.0");
+    assert_eq!(agy_up_to_date["newVersionAvailable"], false);
+    assert_eq!(agy_up_to_date["checkStatus"], "up_to_date");
+    assert_eq!(agy_up_to_date["latestPublishedAt"], "2026-12-18T00:00:00Z");
+
+    clock.advance_ms(11_000);
+    mock.set_json(
+        "/github/anthropics/claude-code/releases/latest",
+        200,
+        json!({
+            "tag_name": "v2.2.0-beta.1",
+            "published_at": "2026-12-19T00:00:00Z",
+            "prerelease": true,
+            "draft": false,
+            "html_url": "https://github.com/anthropics/claude-code/releases/tag/v2.2.0-beta.1"
+        }),
+        0,
+    );
+    let (st, claude_pre) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{claude_pre}");
+    assert!(claude_pre["latestVersion"].is_null());
+    assert!(claude_pre["newVersionAvailable"].is_null());
+    assert_eq!(claude_pre["checkStatus"], "unavailable");
+
+    clock.advance_ms(21_000);
+    mock.set_json(
+        "/github/anthropics/claude-code/releases/latest",
+        200,
+        json!({
+            "tag_name": "v0.9.0",
+            "published_at": "2026-12-19T00:00:00Z",
+            "prerelease": false,
+            "draft": false,
+            "html_url": "https://github.com/anthropics/claude-code/releases/tag/v0.9.0"
+        }),
+        0,
+    );
+    let (st, claude_incompat) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{claude_incompat}");
+    assert!(claude_incompat["latestVersion"].is_null());
+    assert_eq!(claude_incompat["checkStatus"], "unavailable");
+
+    clock.advance_ms(21_000);
+    mock.set_json(
+        "/npm/@openai/codex/latest",
+        200,
+        json!({
+            "name": "@openai/codex",
+            "version": "0.181.0",
+            "signatureValid": false,
+            "dist": {
+                "integrity": "sha512-0123456789abcdef0123456789abcdef",
+                "tarball": format!("{}/npm/@openai/codex/-/codex-0.181.0.tgz", mock.base_url),
+                "signatures": [{ "keyid": "SHA256:test", "sig": "abcdef123456" }]
+            }
+        }),
+        0,
+    );
+    let (st, codex_bad_sig) = fx
+        .req(Method::GET, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{codex_bad_sig}");
+    assert!(codex_bad_sig["latestVersion"].is_null());
+    assert_eq!(codex_bad_sig["checkStatus"], "unavailable");
+
+    clock.advance_ms(21_000);
+    mock.set_json(
+        "/provider/agy/latest",
+        503,
+        json!({ "error": "offline" }),
+        0,
+    );
+    let (st, agy_offline) = fx.req(Method::GET, "/api/providers/agy/update", None).await;
+    assert_eq!(st, StatusCode::OK, "{agy_offline}");
+    assert!(agy_offline["latestVersion"].is_null());
+    assert_eq!(agy_offline["checkStatus"], "unavailable");
+
+    assert_eq!(claude.update_lines().len(), 0);
+    assert_eq!(agy.update_lines().len(), 0);
+    assert_eq!(read_non_empty_lines(&codex_update_log).len(), 0);
+
+    mock.stop();
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn mobile_reads_cached_five_field_cli_summary_via_updates_while_provider_update_stays_403() {
+    let mut fx = UpdateFx::start(HostMode::Normal).await;
+    let mock = MockLoopbackRegistry::start().await;
+    let clock = Arc::new(ManualLookupClock::new(1_766_188_800_000));
+
+    let claude = fx.install_fake_provider(
+        "claude",
+        &FakeProviderConfig {
+            initial_version: "2.1.350",
+            next_version: "2.1.353",
+        },
+    );
+    af_desk_server::test_support::set_test_provider_update_lookup_clock(fx.server(), clock);
+    mock.set_json(
+        "/github/anthropics/claude-code/releases/latest",
+        200,
+        json!({
+            "tag_name": "v2.1.353",
+            "published_at": "2026-12-18T20:34:55Z",
+            "prerelease": false,
+            "draft": false,
+            "html_url": "https://github.com/anthropics/claude-code/releases/tag/v2.1.353"
+        }),
+        0,
+    );
+    af_desk_server::test_support::set_test_provider_update_registry(
+        fx.server(),
+        Some(TestRegistryOverride {
+            base_url: mock.base_url.clone(),
+            enable_unmapped_provider_endpoint: false,
+        }),
+    );
+
+    let (st, std_issued) = fx
+        .req(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "allowLoopback": true, "scope": "mobile:standard" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{std_issued}");
+    let (st, std_exchanged) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": std_issued["code"],
+                "env": std_issued["environmentId"],
+                "deviceId": "m-summary-std",
+                "deviceName": "Std Phone",
+                "platform": "ios"
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{std_exchanged}");
+    let std_token = std_exchanged["sessionToken"].as_str().expect("std token");
+
+    let (st, ro_issued) = fx
+        .req(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "allowLoopback": true, "scope": "mobile:readonly" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ro_issued}");
+    let (st, ro_exchanged) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": ro_issued["code"],
+                "env": ro_issued["environmentId"],
+                "deviceId": "m-summary-ro",
+                "deviceName": "RO Phone",
+                "platform": "android"
+            })),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{ro_exchanged}");
+    let ro_token = ro_exchanged["sessionToken"].as_str().expect("ro token");
+
+    let (st, cold_mob) = fx
+        .req_with_token(Method::GET, "/api/updates", None, Some(ro_token))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cold_mob}");
+    assert_eq!(mock.total_hits(), 0);
+    let cold_items = cold_mob["cliUpdateSummary"]
+        .as_array()
+        .expect("summary arr");
+    assert!(
+        cold_items.is_empty(),
+        "cold cache omits unobserved CLIs: {cold_items:?}"
+    );
+
+    let (st, setup_status) = fx.req(Method::GET, "/api/setup/status", None).await;
+    assert_eq!(st, StatusCode::OK, "{setup_status}");
+    assert_eq!(mock.total_hits(), 0);
+    let (st, setup_mob) = fx
+        .req_with_token(Method::GET, "/api/updates", None, Some(ro_token))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{setup_mob}");
+    assert_eq!(mock.total_hits(), 0);
+    let setup_items = setup_mob["cliUpdateSummary"]
+        .as_array()
+        .expect("setup summary arr");
+    assert_eq!(setup_items.len(), 1);
+    assert_eq!(setup_items[0]["provider"], "claude");
+    assert_eq!(setup_items[0]["currentVersion"], "2.1.350");
+    assert!(setup_items[0]["latestVersion"].is_null());
+    assert_eq!(setup_items[0]["displayState"], "unavailable");
+    assert!(setup_items[0]["checkedAt"].is_null());
+    assert_eq!(setup_items[0].as_object().expect("obj").len(), 5);
+
+    let (st, owner_get) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner_get}");
+    assert_eq!(owner_get["latestVersion"], "2.1.353");
+    let hits_after_owner = mock.total_hits();
+    assert_eq!(hits_after_owner, 1);
+
+    for tok in [std_token, ro_token] {
+        let (st, mob_updates) = fx
+            .req_with_token(Method::GET, "/api/updates", None, Some(tok))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{mob_updates}");
+        assert_eq!(mock.total_hits(), hits_after_owner);
+        let items = mob_updates["cliUpdateSummary"]
+            .as_array()
+            .expect("summary arr");
+        let claude_item = items
+            .iter()
+            .find(|item| item["provider"] == "claude")
+            .expect("claude summary");
+        assert_eq!(claude_item["currentVersion"], "2.1.350");
+        assert_eq!(claude_item["latestVersion"], "2.1.353");
+        assert_eq!(claude_item["displayState"], "update_available");
+        assert!(claude_item["checkedAt"].is_string());
+        assert_eq!(claude_item.as_object().expect("obj").len(), 5);
+
+        let (st_get, _) = fx
+            .req_with_token(Method::GET, "/api/providers/claude/update", None, Some(tok))
+            .await;
+        assert_eq!(st_get, StatusCode::FORBIDDEN);
+        let (st_post, _) = fx
+            .req_with_token(
+                Method::POST,
+                "/api/providers/claude/update",
+                None,
+                Some(tok),
+            )
+            .await;
+        assert_eq!(st_post, StatusCode::FORBIDDEN);
+    }
+
+    fs::remove_file(fx.bin_dir.join("claude")).expect("remove claude");
+    let (st, missing_owner) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{missing_owner}");
+    assert_eq!(missing_owner["installed"], false);
+    let (st, after_remove_mob) = fx
+        .req_with_token(Method::GET, "/api/updates", None, Some(std_token))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{after_remove_mob}");
+    assert_eq!(after_remove_mob["cliUpdateSummary"], json!([]));
+    assert_eq!(claude.update_lines().len(), 0);
+
+    mock.stop();
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn concurrent_status_lookups_coalesce_and_respect_ttl_and_failure_backoff() {
+    let mut fx = UpdateFx::start(HostMode::Normal).await;
+    let mock = MockLoopbackRegistry::start().await;
+    let clock = Arc::new(ManualLookupClock::new(1_766_188_800_000));
+
+    let claude = fx.install_fake_provider(
+        "claude",
+        &FakeProviderConfig {
+            initial_version: "2.1.350",
+            next_version: "2.1.353",
+        },
+    );
+    af_desk_server::test_support::set_test_provider_update_lookup_clock(fx.server(), clock.clone());
+    af_desk_server::test_support::set_test_provider_update_lookup_cache_config(
+        fx.server(),
+        LookupCacheConfig {
+            success_ttl_ms: 10_000,
+            failure_backoff_base_ms: 5_000,
+            failure_backoff_max_ms: 20_000,
+        },
+    );
+    mock.set_json(
+        "/github/anthropics/claude-code/releases/latest",
+        200,
+        json!({
+            "tag_name": "v2.1.353",
+            "published_at": "2026-12-18T20:34:55Z",
+            "prerelease": false,
+            "draft": false,
+            "html_url": "https://github.com/anthropics/claude-code/releases/tag/v2.1.353"
+        }),
+        80,
+    );
+    af_desk_server::test_support::set_test_provider_update_registry(
+        fx.server(),
+        Some(TestRegistryOverride {
+            base_url: mock.base_url.clone(),
+            enable_unmapped_provider_endpoint: false,
+        }),
+    );
+
+    let port = fx.server().port();
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        tasks.push(tokio::spawn(async move {
+            let stream = TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect");
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+                .await
+                .expect("handshake");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/providers/claude/update")
+                .header("host", format!("127.0.0.1:{port}"))
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Full::new(Bytes::new()))
+                .expect("req");
+            let resp = sender.send_request(req).await.expect("send");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+            serde_json::from_slice::<Value>(&bytes).expect("json")
+        }));
+    }
+    for task in tasks {
+        let body = task.await.expect("join");
+        assert_eq!(body["latestVersion"], "2.1.353");
+        assert_eq!(body["checkStatus"], "update_available");
+    }
+    assert_eq!(
+        mock.hit_count("/github/anthropics/claude-code/releases/latest"),
+        1
+    );
+
+    clock.advance_ms(9_999);
+    let (st, cached) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{cached}");
+    assert_eq!(
+        mock.hit_count("/github/anthropics/claude-code/releases/latest"),
+        1
+    );
+
+    clock.advance_ms(1);
+    mock.set_json(
+        "/github/anthropics/claude-code/releases/latest",
+        503,
+        json!({ "error": "down" }),
+        0,
+    );
+    let (st, failed) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{failed}");
+    assert_eq!(failed["checkStatus"], "unavailable");
+    assert_eq!(
+        mock.hit_count("/github/anthropics/claude-code/releases/latest"),
+        2
+    );
+
+    clock.advance_ms(4_999);
+    let (st, backed_off) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{backed_off}");
+    assert_eq!(
+        mock.hit_count("/github/anthropics/claude-code/releases/latest"),
+        2
+    );
+
+    clock.advance_ms(1);
+    mock.set_json(
+        "/github/anthropics/claude-code/releases/latest",
+        200,
+        json!({
+            "tag_name": "v2.1.354",
+            "published_at": "2026-12-19T12:00:00Z",
+            "prerelease": false,
+            "draft": false,
+            "html_url": "https://github.com/anthropics/claude-code/releases/tag/v2.1.354"
+        }),
+        0,
+    );
+    let (st, refreshed) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{refreshed}");
+    assert_eq!(refreshed["latestVersion"], "2.1.354");
+    assert_eq!(
+        mock.hit_count("/github/anthropics/claude-code/releases/latest"),
+        3
+    );
+    assert_eq!(claude.update_lines().len(), 0);
+
+    mock.clear_hits();
+    assert_eq!(mock.total_hits(), 0);
+    mock.stop();
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn update_verdicts_cover_semver_downgrade_format_preview_unparseable_and_path_swap() {
+    let mut fx = UpdateFx::start(HostMode::Normal).await;
+    let codex = fx.install_fake_provider(
+        "codex",
+        &FakeProviderConfig {
+            initial_version: "1.9",
+            next_version: "1.10",
+        },
+    );
+
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let upgraded = fx.wait_update_idle("codex").await;
+    assert_eq!(upgraded["lastUpdate"]["outcome"], "updated");
+    assert_eq!(upgraded["lastUpdate"]["outcomeDetail"], "upgraded");
+    assert!(upgraded["lastUpdate"]["failureClass"].is_null());
+
+    fs::write(&codex.next_ver_file, "v1.10.0+build.9\n").expect("write equiv version");
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let equiv = fx.wait_update_idle("codex").await;
+    assert_eq!(equiv["lastUpdate"]["outcome"], "unchanged");
+    assert_eq!(equiv["lastUpdate"]["outcomeDetail"], "unchanged");
+    assert!(equiv["lastUpdate"]["failureClass"].is_null());
+
+    fs::write(&codex.next_ver_file, "2.0.0\n").expect("write 2.0");
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let to_two = fx.wait_update_idle("codex").await;
+    assert_eq!(to_two["lastUpdate"]["outcome"], "updated");
+
+    fs::write(&codex.next_ver_file, "1.9.0\n").expect("write downgrade");
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let downgraded = fx.wait_update_idle("codex").await;
+    assert_eq!(downgraded["lastUpdate"]["outcome"], "failed");
+    assert_eq!(downgraded["lastUpdate"]["outcomeDetail"], "downgraded");
+    assert_eq!(downgraded["lastUpdate"]["failureClass"], "permanent");
+
+    fs::write(&codex.next_ver_file, "2.1.0-rc.1\n").expect("write preview");
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let preview_up = fx.wait_update_idle("codex").await;
+    assert_eq!(preview_up["lastUpdate"]["outcome"], "updated");
+    assert_eq!(preview_up["lastUpdate"]["outcomeDetail"], "upgraded");
+
+    fs::write(&codex.next_ver_file, "corrupted-non-semver\n").expect("write unparseable");
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let unparseable = fx.wait_update_idle("codex").await;
+    assert_eq!(unparseable["lastUpdate"]["outcome"], "unknown");
+    assert_eq!(
+        unparseable["lastUpdate"]["outcomeDetail"],
+        "version_unparseable"
+    );
+    assert_eq!(unparseable["lastUpdate"]["failureClass"], "uncertain");
+
+    let hijack_dir_a = fx.root.join("dir-a");
+    let hijack_dir_b = fx.root.join("dir-b");
+    fs::create_dir_all(&hijack_dir_a).expect("mkdir a");
+    fs::create_dir_all(&hijack_dir_b).expect("mkdir b");
+    let target_a = hijack_dir_a.join("agy");
+    let target_b = hijack_dir_b.join("agy");
+    let agy_link = fx.bin_dir.join("agy");
+    fs::write(
+        &target_b,
+        "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then\n  printf '9.9.9\\n'\n  exit 0\nfi\nexit 0\n",
+    )
+    .expect("write target b");
+    fs::set_permissions(&target_b, fs::Permissions::from_mode(0o755)).expect("chmod b");
+    fs::write(
+        &target_a,
+        format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then\n  printf '1.0.0\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"update\" ]; then\n  /bin/ln -sfn \"{}\" \"{}\"\n  exit 0\nfi\nexit 0\n",
+            target_b.display(),
+            agy_link.display()
+        ),
+    )
+    .expect("write target a");
+    fs::set_permissions(&target_a, fs::Permissions::from_mode(0o755)).expect("chmod a");
+    std::os::unix::fs::symlink(&target_a, &agy_link).expect("symlink agy");
+
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/agy/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let swapped = fx.wait_update_idle("agy").await;
+    assert_eq!(swapped["lastUpdate"]["outcome"], "failed");
+    assert_eq!(
+        swapped["lastUpdate"]["outcomeDetail"],
+        "binary_path_changed"
+    );
+    assert_eq!(swapped["lastUpdate"]["failureClass"], "permanent");
+
+    let claude_versions = fx.root.join("home/.local/share/claude/versions");
+    fs::create_dir_all(&claude_versions).expect("mkdir versions");
+    let claude_v1 = claude_versions.join("2.1.353");
+    let claude_v2 = claude_versions.join("2.1.354");
+    let claude_link = fx.bin_dir.join("claude");
+    fs::write(
+        &claude_v2,
+        "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then\n  printf '2.1.354 (Claude Code)\\n'\n  exit 0\nfi\nexit 0\n",
+    )
+    .expect("write v2");
+    fs::set_permissions(&claude_v2, fs::Permissions::from_mode(0o755)).expect("chmod v2");
+    fs::write(
+        &claude_v1,
+        format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then\n  printf '2.1.353 (Claude Code)\\n'\n  exit 0\nfi\nif [ \"${{1:-}}\" = \"update\" ]; then\n  /bin/ln -sfn \"{}\" \"{}\"\n  exit 0\nfi\nexit 0\n",
+            claude_v2.display(),
+            claude_link.display()
+        ),
+    )
+    .expect("write v1");
+    fs::set_permissions(&claude_v1, fs::Permissions::from_mode(0o755)).expect("chmod v1");
+    std::os::unix::fs::symlink(&claude_v1, &claude_link).expect("symlink claude");
+
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let versioned_swap = fx.wait_update_idle("claude").await;
+    assert_eq!(versioned_swap["lastUpdate"]["outcome"], "updated");
+    assert_eq!(versioned_swap["lastUpdate"]["outcomeDetail"], "upgraded");
+    assert!(versioned_swap["lastUpdate"]["failureClass"].is_null());
+
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn unsupported_install_methods_and_error_classification_reject_cleanly() {
+    let mut fx = UpdateFx::start(HostMode::Normal).await;
+
+    let nix_bin = fx.root.join("nix/store/hash-claude/bin/claude");
+    fs::create_dir_all(nix_bin.parent().expect("nix parent")).expect("mkdir nix");
+    let nix_log = fx.root.join("nix-update.log");
+    fs::write(
+        &nix_bin,
+        format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then\n  printf '2.1.353\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            nix_log.display()
+        ),
+    )
+    .expect("write nix claude");
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).expect("chmod nix");
+    std::os::unix::fs::symlink(&nix_bin, fx.bin_dir.join("claude")).expect("symlink nix");
+
+    let (st, nix_status) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{nix_status}");
+    assert_eq!(nix_status["installMethod"], "nix");
+    assert_eq!(nix_status["checkStatus"], "unsupported_install_method");
+
+    let (st, nix_post) = fx
+        .req(Method::POST, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{nix_post}");
+    assert_eq!(nix_post["error"]["code"], "provider_update_unsupported");
+    assert_eq!(read_non_empty_lines(&nix_log).len(), 0);
+
+    let brew_bin = fx.root.join("opt/homebrew/Cellar/codex/0.179.0/bin/codex");
+    fs::create_dir_all(brew_bin.parent().expect("brew parent")).expect("mkdir brew");
+    let brew_log = fx.root.join("brew-update.log");
+    fs::write(
+        &brew_bin,
+        format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then\n  printf '0.179.0\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            brew_log.display()
+        ),
+    )
+    .expect("write brew codex");
+    fs::set_permissions(&brew_bin, fs::Permissions::from_mode(0o755)).expect("chmod brew");
+    std::os::unix::fs::symlink(&brew_bin, fx.bin_dir.join("codex")).expect("symlink brew");
+
+    let (st, brew_status) = fx
+        .req(Method::GET, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{brew_status}");
+    assert_eq!(brew_status["installMethod"], "homebrew");
+    assert_eq!(brew_status["checkStatus"], "unsupported_install_method");
+
+    let (st, brew_post) = fx
+        .req(Method::POST, "/api/providers/codex/update", None)
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{brew_post}");
+    assert_eq!(brew_post["error"]["code"], "provider_update_unsupported");
+    assert_eq!(read_non_empty_lines(&brew_log).len(), 0);
+
+    let agy_bin = fx.bin_dir.join("agy");
+    let agy_err_file = fx.root.join("agy-err.txt");
+    fs::write(&agy_err_file, "HTTP 503 Service Unavailable\n").expect("write err");
+    fs::write(
+        &agy_bin,
+        format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then\n  printf '1.6.0\\n'\n  exit 0\nfi\n/bin/cat \"{}\" >&2\nexit 1\n",
+            agy_err_file.display()
+        ),
+    )
+    .expect("write agy fail");
+    fs::set_permissions(&agy_bin, fs::Permissions::from_mode(0o755)).expect("chmod agy");
+
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/agy/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let transient = fx.wait_update_idle("agy").await;
+    assert_eq!(transient["lastUpdate"]["outcome"], "failed");
+    assert_eq!(
+        transient["lastUpdate"]["outcomeDetail"],
+        "transient_network"
+    );
+    assert_eq!(transient["lastUpdate"]["failureClass"], "transient");
+
+    fs::write(&agy_err_file, "EACCES: permission denied\n").expect("write eacces");
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/agy/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let permanent = fx.wait_update_idle("agy").await;
+    assert_eq!(permanent["lastUpdate"]["outcome"], "failed");
+    assert_eq!(
+        permanent["lastUpdate"]["outcomeDetail"],
+        "auth_or_source_error"
+    );
+    assert_eq!(permanent["lastUpdate"]["failureClass"], "permanent");
+
+    fs::write(&agy_err_file, "unexpected opaque crash\n").expect("write opaque");
+    let (st, _) = fx
+        .req(Method::POST, "/api/providers/agy/update", None)
+        .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let uncertain = fx.wait_update_idle("agy").await;
+    assert_eq!(uncertain["lastUpdate"]["outcome"], "failed");
+    assert_eq!(uncertain["lastUpdate"]["outcomeDetail"], "nonzero_exit");
+    assert_eq!(uncertain["lastUpdate"]["failureClass"], "uncertain");
+
+    fx.shutdown_server().await;
+}
+
+#[tokio::test]
+async fn extensible_registry_supports_future_cli_and_excludes_api_only_models() {
+    static FUTURE_METHODS: &[CliInstallMethodSpec] = &[CliInstallMethodSpec {
+        method: CliInstallMethod::Native,
+        version_source: OfficialVersionSource::GithubReleases {
+            owner: "example",
+            repo: "future-cli",
+            tag_prefixes: &["v"],
+        },
+        channel: "stable",
+        self_update_supported: true,
+        update_argv: &["self-update"],
+        min_compatible_version: Some("1.0.0"),
+        max_compatible_major: None,
+    }];
+
+    let root =
+        std::env::temp_dir().join(format!("af-future-cli-registry-{}", uuid::Uuid::new_v4()));
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let future_bin = bin_dir.join("future-cli");
+    fs::write(
+        &future_bin,
+        "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then\n  printf '1.2.0\\n'\n  exit 0\nfi\nexit 0\n",
+    )
+    .expect("write future cli");
+    fs::set_permissions(&future_bin, fs::Permissions::from_mode(0o755)).expect("chmod future");
+
+    let mut reg = CliUpdateRegistry::for_supported_providers();
+    reg.register(CliUpdateDescriptor {
+        id: "future-cli".to_string(),
+        binary_name: "future-cli".to_string(),
+        spec: CliUpdateSpec {
+            managed_local_cli: true,
+            latest_version_check: true,
+            opt_in_auto_update: false,
+            update_argv: &["self-update"],
+            disable_auto_update_env: None,
+            latest_version_source: None,
+            install_methods: FUTURE_METHODS,
+        },
+    });
+    reg.register(CliUpdateDescriptor {
+        id: "local-ollama".to_string(),
+        binary_name: "future-cli".to_string(),
+        spec: CliUpdateSpec {
+            managed_local_cli: false,
+            latest_version_check: false,
+            opt_in_auto_update: false,
+            update_argv: &[],
+            disable_auto_update_env: None,
+            latest_version_source: None,
+            install_methods: &[],
+        },
+    });
+
+    let probe_env = SetupProbeEnv::for_isolated_path(bin_dir, root.clone(), Duration::from_secs(5));
+    let mock = MockLoopbackRegistry::start().await;
+    mock.set_json(
+        "/github/example/future-cli/releases/latest",
+        200,
+        json!({
+            "tag_name": "v1.3.0",
+            "published_at": "2026-12-19T00:00:00Z",
+            "prerelease": false,
+            "draft": false,
+            "html_url": "https://github.com/example/future-cli/releases/tag/v1.3.0"
+        }),
+        0,
+    );
+
+    let mgr = af_desk_server::provider_update::ProviderUpdateManager::new();
+    let future_desc = reg.get("future-cli").expect("future desc");
+    let local_desc = reg.get("local-ollama").expect("local desc");
+
+    let local_snap = mgr
+        .lookup_latest_version_for_descriptor(local_desc, &probe_env, true)
+        .await;
+    assert!(!local_snap.installed);
+    assert_eq!(
+        local_snap.check_status,
+        ProviderCliUpdateCheckStatus::UnsupportedInstallMethod
+    );
+    assert_eq!(mock.total_hits(), 0);
+
+    let fut_snap_offline = mgr
+        .lookup_latest_version_for_descriptor(future_desc, &probe_env, true)
+        .await;
+    assert!(fut_snap_offline.installed);
+    assert_eq!(fut_snap_offline.current_version.as_deref(), Some("1.2.0"));
+    assert_eq!(
+        fut_snap_offline.check_status,
+        ProviderCliUpdateCheckStatus::Unavailable
+    );
+
+    mgr.set_registry_override_for_test(Some(TestRegistryOverride {
+        base_url: mock.base_url.clone(),
+        enable_unmapped_provider_endpoint: false,
+    }));
+    let fut_snap_online = mgr
+        .lookup_latest_version_for_descriptor(future_desc, &probe_env, true)
+        .await;
+    assert!(fut_snap_online.installed);
+    assert_eq!(fut_snap_online.latest_version.as_deref(), Some("1.3.0"));
+    assert_eq!(fut_snap_online.new_version_available, Some(true));
+    assert_eq!(
+        fut_snap_online.latest_published_at.as_deref(),
+        Some("2026-12-19T00:00:00Z")
+    );
+    assert_eq!(
+        fut_snap_online.check_status,
+        ProviderCliUpdateCheckStatus::UpdateAvailable
+    );
+    assert_eq!(
+        mock.hit_count("/github/example/future-cli/releases/latest"),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&root);
+    mock.stop();
 }

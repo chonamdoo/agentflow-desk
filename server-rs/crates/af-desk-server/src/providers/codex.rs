@@ -254,9 +254,13 @@ impl ProviderAdapter for CodexAdapter {
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
         },
         cli_update: CliUpdateSpec {
+            managed_local_cli: true,
+            latest_version_check: true,
+            opt_in_auto_update: false,
             update_argv: &["update"],
             disable_auto_update_env: None,
-            latest_version_source: None,
+            latest_version_source: Some("https://registry.npmjs.org/@openai/codex"),
+            install_methods: crate::provider_update::CODEX_INSTALL_METHODS,
         },
     };
 }

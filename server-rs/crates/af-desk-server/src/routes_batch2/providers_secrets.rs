@@ -1233,6 +1233,7 @@ pub async fn handle(
             .setup_status_cache
             .get_status(ctx.data_dir, setup_completed, refresh)
             .await;
+        ctx.state.provider_update.observe_setup_status(&status);
         return Some(json_response_opts(
             StatusCode::OK,
             &status,
@@ -2009,6 +2010,7 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         "agentflow-desk"
     };
 
+    let cli_update_summary = ctx.state.provider_update.cached_cli_update_summary();
     let payload = json!({
         "current": ctx.version,
         "currentVersion": ctx.version,
@@ -2031,6 +2033,7 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         "rollbackTo": Value::Null,
         "canRollback": false,
         "warning": Value::Null,
+        "cliUpdateSummary": cli_update_summary,
     });
 
     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
