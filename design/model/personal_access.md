@@ -30,6 +30,14 @@
 - `ChangePermission → Revoke → CleanupFailed → Reconnect → Revoke → CleanupOk`에서 예전 화면의 권한 버전이 달라도 원래 연결은 즉시 차단된다. 정리 실패 뒤 재요청해도 새 연결은 유지한다.
 - `Dispatch → LoseReply → Revoke → CleanupOk → Reconnect → AskAgain`에서 연결과 요청 식별자가 바뀌어도 재승인을 거절한다. `ConfirmSent`이면 계속 거절하고 `ConfirmAbsent`일 때만 새 승인을 허용한다. 계정 식별자의 신뢰성과 실제 외부 결과 대조는 PA13~15에서 검증한다.
 
+## 개인 로그인 복귀와 제공자 권한 취소 (#2031)
+
+`oauth.rs`는 로그인 한 건과 추가 연결 한 건을 검사한다. 유효한 응답을 받을 수 없던 경로를 `NoReceiver`로 보존했다. 정상 경로는 27개 상태와 45개 전이에서 반례가 없다. 검사를 하나씩 제거한 9가지 경우에는 각각 예상한 반례가 나온다.
+
+- `Return → Complete → Refresh → Local → Reply` 뒤에는 갱신 응답으로 연결이 되살아나지 않는다.
+- `Return → Complete → Preview → AddSibling → Confirm`에서는 확인한 영향 범위가 달라져 원격 요청이 나가지 않는다.
+- `Return`은 정해진 주소의 유효한 응답이다. 실제 포트, 주소, PKCE, 계정 확인과 비밀 저장은 서버 시험에서 검증한다.
+
 ## 반례 재현
 
 ```sh
