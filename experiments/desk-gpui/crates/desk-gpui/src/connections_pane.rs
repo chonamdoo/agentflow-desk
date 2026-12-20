@@ -110,6 +110,19 @@ pub fn connector_kind_group(kind: ExternalConnectorKind) -> ConnectorSectionGrou
     }
 }
 
+fn account_caption<'a>(
+    label: Option<&str>,
+    kind: ExternalConnectorKind,
+    id: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> String {
+    if let Some(name) = label.map(str::trim).filter(|text| !text.is_empty()) {
+        return name.to_owned();
+    }
+    let number = ids.filter(|candidate| *candidate < id).count() + 1;
+    format!("{} · 연결 {number}", connector_kind_label(kind))
+}
+
 pub fn connector_kind_label(kind: ExternalConnectorKind) -> &'static str {
     match kind {
         ExternalConnectorKind::Slack => "Slack",
@@ -315,6 +328,15 @@ impl ConnectionsPane {
         )
     }
 
+    fn identifier(&self, item: &ExternalConnectorStatus) -> String {
+        account_caption(
+            item.account_label.as_deref(),
+            item.kind,
+            &item.id,
+            self.connectors.iter().map(|c| c.id.as_str()),
+        )
+    }
+
     fn can_unlink(&self, target: &ExternalConnectorStatus) -> bool {
         self.active_tab == ConnectionsTab::Connectors
             && !self.busy
@@ -380,9 +402,7 @@ impl ConnectionsPane {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let mut meta_parts = vec![transport_mode_label(item.transport_mode).to_string()];
-        if let Some(acct) = item.account_label.as_deref().filter(|s| !s.is_empty()) {
-            meta_parts.push(acct.to_string());
-        }
+        meta_parts.push(self.identifier(item));
         if let Some(fp) = item
             .credential_fingerprint
             .as_deref()
@@ -1093,11 +1113,7 @@ impl Render for ConnectionsPane {
                             .text_color(rgb(palette.fg))
                             .child(item.label.clone()),
                     )
-                    .child(
-                        item.account_label
-                            .clone()
-                            .unwrap_or_else(|| connector_kind_label(item.kind).to_owned()),
-                    )
+                    .child(self.identifier(item))
                     .child(
                         div()
                             .bg(rgb(palette.s2))
@@ -1158,6 +1174,24 @@ mod tests {
         assert_eq!(
             connector_kind_group(ExternalConnectorKind::X),
             ConnectorSectionGroup::EmailSocial
+        );
+    }
+
+    #[test]
+    fn missing_accounts_are_distinct_without_showing_internal_ids() {
+        let kind = ExternalConnectorKind::Gmail;
+        let ids = ["hidden-a", "hidden-b"];
+        let first = account_caption(None, kind, ids[0], ids.into_iter());
+        let second = account_caption(Some("  "), kind, ids[1], ids.into_iter());
+        assert_ne!(first, second);
+        assert!(!first.contains("hidden") && !second.contains("hidden"));
+        assert_eq!(
+            first,
+            account_caption(Some(""), kind, ids[0], ids.into_iter().rev())
+        );
+        assert_eq!(
+            account_caption(Some("  개인  "), kind, ids[1], ids.into_iter()),
+            "개인"
         );
     }
 
