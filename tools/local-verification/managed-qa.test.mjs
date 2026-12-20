@@ -66,10 +66,13 @@ test('plain documents can omit additional checks, but only for a current clean c
   assert.equal(result.requiredChecks.status, 'not_executed_here')
   writeFileSync(join(cwd, 'new-file'), 'untracked')
   assert.equal((await run(valid)).state, 'held')
+  rmSync(join(cwd, 'new-file'))
   commit('README.md')
   assert.equal((await run(valid)).state, 'held')
+  const current = item(commit('README.md'))
+  assert.equal((await run(current)).state, 'not_needed')
   rmSync(evidence, { recursive: true })
-  assert.equal((await run(item(commit('README.md')))).state, 'held')
+  assert.equal((await run(current)).state, 'held')
 })
 
 test('a covered edit executes all five checks and requires saved evidence', async t => {

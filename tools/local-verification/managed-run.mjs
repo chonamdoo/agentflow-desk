@@ -28,7 +28,7 @@ export function assignment(args, environment, cwd) {
 
 function launch(provider, options, env, cwd) {
   return new Promise(resolve => {
-    const child = spawn(provider, options, { cwd, env, stdio: 'inherit' })
+    const child = spawn(provider, options, { cwd, env, stdio: ['inherit', 2, 2] })
     child.once('error', () => resolve(false))
     child.once('close', status => resolve(status === 0))
   })

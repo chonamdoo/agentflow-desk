@@ -107,20 +107,28 @@ if [ "$STRICT_MODE" -eq 1 ] || [ -t 0 ]; then
   deny_stop
 fi
 REPEATED=0
-if command -v node >/dev/null 2>&1; then
-  node -e '
-let input;
-try { input = JSON.parse(require("node:fs").readFileSync(0, "utf8")); } catch {}
-process.exitCode = input?.stop_hook_active === true ? 10 : 11;
-' || REPEATED=$?
-else
-  PATH="$PATH:/usr/bin:/bin" python3 -I -S -c '
-import json, sys
-event = json.load(sys.stdin)
-sys.exit(10 if isinstance(event, dict) and event.get("stop_hook_active") is True else 11)
-' 2>/dev/null || REPEATED=$?
+if STOP_INPUT=$(/bin/cat); then
+  if command -v node >/dev/null 2>&1; then
+    printf "%s" "$STOP_INPUT" | node -e "
+let data;
+try { data = JSON.parse(require(\"node:fs\").readFileSync(0,\"utf8\")); } catch {}
+process.exitCode = data?.stop_hook_active === true ? 10 : 11;
+" 2>/dev/null || REPEATED=$?
+  fi
+  if [ "$REPEATED" != 10 ] && [ "$REPEATED" != 11 ]; then
+    REPEATED=0
+    printf "%s" "$STOP_INPUT" | PATH="$PATH:/usr/bin:/bin" python3 -I -S -c "
+import json,sys
+try:
+    event = json.load(sys.stdin)
+except ValueError:
+    event = None
+sys.exit(10 if isinstance(event,dict) and event.get(\"stop_hook_active\") is True else 11)
+" 2>/dev/null || REPEATED=$?
+  fi
 fi
 case "$REPEATED" in
   10) release_without_completion "still failing after one blocked stop" ;;
-  *) deny_stop ;;
+  11) deny_stop ;;
+  *) release_without_completion "could not read the Stop event" ;;
 esac

@@ -31,6 +31,7 @@ function setup(t) {
     const {AF_VERIFY_PROJECT,AF_VERIFY_PR,AF_VERIFY_TASK,AF_VERIFY_REQUIRED,HOME}=process.env
     require('node:fs').appendFileSync(HOME+'/calls',JSON.stringify([require('node:path').basename(process.argv[1]),
       AF_VERIFY_PROJECT,AF_VERIFY_PR,AF_VERIFY_TASK,AF_VERIFY_REQUIRED])+'\\n')
+    console.log('{"complete":true,"source":"provider"}')
     if(process.env.BAD)process.exit(1)
   `)
   writeFileSync(join(cwd,tools,'complete.sh'),`
@@ -62,7 +63,9 @@ function setup(t) {
     const out = spawnSync(process.execPath,[join(cwd,tools,'managed-run.mjs'),finish?'finish':'run','--project','desk',
       provider+':7:run-1','--evidence',folder,...(finish?[]:['--'])],
       {cwd,env:{...env,HEAD:head,BASE:base,PROVIDER:provider,...extra},encoding:'utf8',timeout:30000})
-    assert.ok(out.stdout || out.stderr, String(out.error))
+    assert.ok(out.stdout, String(out.error ?? out.stderr))
+    if (!finish && !extra.REJECT) assert.match(out.stderr, /"source":"provider"/)
+    assert.doesNotMatch(out.stdout, /"source":"provider"/)
     return { code: out.status, result: JSON.parse(out.stdout || out.stderr) }
   }
   const calls = () => existsSync(record)?readFileSync(record,'utf8').trim().split('\n').map(row=>JSON.parse(row)):[]
