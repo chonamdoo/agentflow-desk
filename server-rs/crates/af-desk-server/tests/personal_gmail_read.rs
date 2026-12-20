@@ -8,7 +8,6 @@ use hyper::{Method, StatusCode};
 use personal::*;
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
-use url::Url;
 
 use af_desk_db::{
     DeskDb,
@@ -58,6 +57,7 @@ struct Service {
     calls: Mutex<Vec<(String, String, String)>>,
     entered: Notify,
     resume: Notify,
+    fail_page: std::sync::atomic::AtomicBool,
 }
 
 async fn provider(server: &RunningServer) -> Arc<Service> {
@@ -120,6 +120,12 @@ async fn provider(server: &RunningServer) -> Arc<Service> {
                                         }
                                         if query.contains("empty") {
                                             json!({"resultSizeEstimate":0})
+                                        } else if params.contains_key("pageToken")
+                                            && s.fail_page
+                                                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                                        {
+                                            status = 403;
+                                            json!({"error":{"errors":[{"reason":"rateLimitExceeded"}]}})
                                         } else if params.contains_key("pageToken") {
                                             json!({"messages":[{"id":"m1"},{"id":"m2"},{"id":"m3"}]})
                                         } else {
@@ -149,7 +155,7 @@ async fn provider(server: &RunningServer) -> Arc<Service> {
                                                 .replace('/', "_");
                                             json!({"mimeType":"multipart/mixed","parts":[
                                                 {"mimeType":"text/plain","filename":"note.txt","body":{"data":"U0VDUkVU"}},
-                                                {"mimeType":"text/html","body":{"data":"PHNjcmlwdD4="}},
+                                                {"mimeType":"text/html","body":{"data":af_desk_server::chat_attachments::encode_base64(br#"<script>send()</script><img src="https://example.test/tracker">"#)}},
                                                 {"mimeType":"image/png","body":{"attachmentId":"ignore"}},
                                                 {"mimeType":"text/plain","body":{"data":encoded}}
                                             ]})
@@ -177,10 +183,12 @@ async fn provider(server: &RunningServer) -> Arc<Service> {
 }
 
 async fn execute(
+    run: &gmail::Run<'_>,
     s: &RunningServer,
     root: &Path,
     who: &ReadPrincipal,
     body: Value,
+    enabled: impl Fn() -> bool + Sync,
 ) -> Result<Value, ReadError> {
     let state = s.state();
     let data = serde_json::to_vec(&body).unwrap();
@@ -203,7 +211,7 @@ async fn execute(
         raw_query: None,
         body: &data,
     };
-    gmail::execute(&ctx, who, || true, |v| v).await
+    gmail::execute(run, &ctx, who, enabled, |v| v).await
 }
 
 fn search(id: &str) -> Value {
@@ -240,7 +248,9 @@ async fn list_two_pages_and_only_open_one_authorized_plain_text() {
     let other = b["connectionId"].as_str().unwrap();
     let db = DeskDb::open(&dir.join("agentflow.db"), None).unwrap();
     let who = setup(&db, &[id, other]);
-    let call = |body| execute(&s, &dir, &who, body);
+    let state = s.state();
+    let run = gmail::Run::new(&state.batch3_state);
+    let call = |body| execute(&run, &s, &dir, &who, body, || true);
     let first = call(search(id)).await.unwrap();
     assert_eq!(first["status"], "partial");
     assert_eq!(first["missing"], 1);
@@ -256,11 +266,21 @@ async fn list_two_pages_and_only_open_one_authorized_plain_text() {
     let mut changed = next.clone();
     changed["args"]["search"] = json!("another");
     assert_eq!(call(changed).await, Err(ReadError::Changed));
+    provider
+        .fail_page
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(call(next.clone()).await, Err(ReadError::Unavailable));
     let second = call(next.clone()).await.unwrap();
     assert_eq!(call(next).await, Err(ReadError::Changed));
     assert_eq!(second["items"].as_array().unwrap().len(), 1);
     assert_eq!(second["missing"], 1);
     let read = json!({"connectorId":id,"operation":"mail.read","requestId":"open","args":{"source":first["source"],"messageRef":first["items"][0]["messageRef"]}});
+    let other_run = gmail::Run::new(&state.batch3_state);
+    assert_eq!(
+        execute(&other_run, &s, &dir, &who, read.clone(), || true).await,
+        Err(ReadError::Changed)
+    );
+    drop(other_run);
     let mut wrong = read.clone();
     wrong["connectorId"] = json!(other);
     assert_eq!(call(wrong).await, Err(ReadError::Changed));
@@ -269,7 +289,7 @@ async fn list_two_pages_and_only_open_one_authorized_plain_text() {
     assert_eq!(call(forged).await, Err(ReadError::Changed));
     {
         let log = provider.calls.lock().unwrap();
-        assert_eq!(log.len(), 6);
+        assert_eq!(log.len(), 7);
         assert!(log.iter().all(|(method, url, token)| method == "GET"
             && !url.contains("format=full")
             && token == "alpha"));
@@ -281,7 +301,7 @@ async fn list_two_pages_and_only_open_one_authorized_plain_text() {
             1
         );
     }
-    let result = call(read).await.unwrap();
+    let result = call(read.clone()).await.unwrap();
     assert_eq!(result["untrusted"], true);
     assert_eq!(result["truncated"], true);
     let text = result["text"].as_str().unwrap();
@@ -289,13 +309,22 @@ async fn list_two_pages_and_only_open_one_authorized_plain_text() {
     assert_eq!(text.len(), 4096);
     {
         let calls = provider.calls.lock().unwrap();
-        assert_eq!(calls.len(), 7);
-        assert!(calls[6].1.contains("/m1?format=full"));
+        assert_eq!(calls.len(), 8);
+        assert!(calls[7].1.contains("/m1?format=full"));
         assert!(calls.iter().all(|(method, url, _)| method == "GET"
             && !url.contains("attachment")
             && !url.contains("modify")
             && !url.contains("send")));
     }
+    db.set_personal_read_permission(id, &who, "mail.read", false)
+        .unwrap();
+    assert_eq!(call(read.clone()).await, Err(ReadError::Denied));
+    db.set_personal_read_permission(id, &who, "mail.read", true)
+        .unwrap();
+    assert_eq!(call(read).await, Err(ReadError::Changed));
+    assert_eq!(provider.calls.lock().unwrap().len(), 8);
+    drop(run);
+    drop(state);
     drop(db);
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
@@ -310,7 +339,9 @@ async fn bad_input_empty_search_and_revocation_while_waiting() {
     let id = a["connectionId"].as_str().unwrap();
     let db = DeskDb::open(&dir.join("agentflow.db"), None).unwrap();
     let who = setup(&db, &[id]);
-    let call = |body| execute(&s, &dir, &who, body);
+    let state = s.state();
+    let run = gmail::Run::new(&state.batch3_state);
+    let call = |body| execute(&run, &s, &dir, &who, body, || true);
     for (key, value) in [
         ("limit", json!(21)),
         ("timeZone", json!("UTC")),
@@ -322,6 +353,13 @@ async fn bad_input_empty_search_and_revocation_while_waiting() {
         bad["args"][key] = value;
         assert_eq!(call(bad).await, Err(ReadError::Invalid));
     }
+    assert!(provider.calls.lock().unwrap().is_empty());
+    let checks = std::sync::atomic::AtomicUsize::new(0);
+    let closed = execute(&run, &s, &dir, &who, search(id), || {
+        checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3
+    })
+    .await;
+    assert_eq!(closed, Err(ReadError::Disabled));
     assert!(provider.calls.lock().unwrap().is_empty());
     let mut none = search(id);
     none["args"]["search"] = json!("empty");
@@ -352,6 +390,8 @@ async fn bad_input_empty_search_and_revocation_while_waiting() {
     let (result, ()) = tokio::join!(call(request), revoke);
     assert_eq!(result, Err(ReadError::Changed));
     assert_eq!(provider.calls.lock().unwrap().len(), 2);
+    drop(run);
+    drop(state);
     drop(db);
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();

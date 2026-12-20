@@ -9,7 +9,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Mutex,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use url::Url;
@@ -89,13 +92,53 @@ struct Selection {
     message_ref: String,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct History {
     seen: HashSet<String>,
     tokens: HashSet<String>,
 }
 
+pub struct Run<'a> {
+    id: Uuid,
+    cache: &'a Cache,
+}
+
+impl<'a> Run<'a> {
+    pub fn new(state: &'a crate::routes_batch3::Batch3State) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            cache: &state.personal_reads.gmail,
+        }
+    }
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        self.cache
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, r| r.run != self.id);
+    }
+}
+
+struct Lease {
+    used: Arc<AtomicBool>,
+    committed: bool,
+    created: Instant,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.used.store(false, Ordering::Release);
+        }
+    }
+}
+
 struct Reference {
+    used: Arc<AtomicBool>,
+    run: Uuid,
     who: ReadPrincipal,
     permit: ReadPermit,
     created: Instant,
@@ -119,20 +162,31 @@ impl Cache {
         &self,
         access: &Access<'_>,
         search: &mut Search,
-    ) -> Outcome<(Option<String>, History)> {
+    ) -> Outcome<(Option<String>, History, Option<Lease>)> {
         let Some(cursor) = search.cursor.take() else {
-            return Ok((None, History::default()));
+            return Ok((None, History::default(), None));
         };
-        let mut cache = self.0.lock().map_err(|_| ReadError::Unavailable)?;
+        let cache = self.0.lock().map_err(|_| ReadError::Unavailable)?;
         let r = cache
-            .values_mut()
+            .values()
             .find(|r| r.next.as_ref().is_some_and(|n| n.0 == cursor))
             .ok_or(ReadError::Changed)?;
         if !r.matches(access) || r.search != *search {
             return Err(ReadError::Changed);
         }
-        let (_, token, history) = r.next.take().ok_or(ReadError::Changed)?;
-        Ok((Some(token), history))
+        let (_, token, history) = r.next.as_ref().ok_or(ReadError::Changed)?;
+        if r.used.swap(true, Ordering::AcqRel) {
+            return Err(ReadError::Changed);
+        }
+        Ok((
+            Some(token.clone()),
+            history.clone(),
+            Some(Lease {
+                used: r.used.clone(),
+                committed: false,
+                created: r.created,
+            }),
+        ))
     }
 
     fn selected(&self, access: &Access<'_>, selection: &Selection) -> Outcome<(String, Search)> {
@@ -151,11 +205,15 @@ impl Cache {
 
 impl Reference {
     fn matches(&self, a: &Access<'_>) -> bool {
-        self.created.elapsed() < TTL && self.who == *a.who && self.permit == a.permit
+        self.run == a.run
+            && self.created.elapsed() < TTL
+            && self.who == *a.who
+            && self.permit == a.permit
     }
 }
 
 struct Access<'a> {
+    run: Uuid,
     ctx: &'a Batch3Context<'a>,
     who: &'a ReadPrincipal,
     permit: ReadPermit,
@@ -211,6 +269,25 @@ impl Access<'_> {
         match response.status {
             200 => serde_json::from_slice(&response.body).map_err(|_| ReadError::Unavailable),
             401 => Err(ReadError::Reauthenticate),
+            403 if serde_json::from_slice::<Value>(&response.body)
+                .ok()
+                .is_some_and(|v| {
+                    v["error"]["errors"].as_array().is_some_and(|e| {
+                        e.iter().any(|item| {
+                            matches!(
+                                item["reason"].as_str(),
+                                Some(
+                                    "rateLimitExceeded"
+                                        | "userRateLimitExceeded"
+                                        | "dailyLimitExceeded"
+                                )
+                            )
+                        })
+                    })
+                }) =>
+            {
+                Err(ReadError::Unavailable)
+            }
             403 => Err(ReadError::Denied),
             _ => Err(ReadError::Unavailable),
         }
@@ -232,7 +309,8 @@ impl Access<'_> {
 
     async fn list(&self, mut search: Search) -> Outcome<Output> {
         search.validate()?;
-        let (position, mut history) = self.check(|| self.cache().reserve(self, &mut search))?;
+        let (position, mut history, lease) =
+            self.check(|| self.cache().reserve(self, &mut search))?;
         let mut url = self.url(None)?;
         url.query_pairs_mut()
             .append_pair("maxResults", &search.limit.to_string())
@@ -281,7 +359,18 @@ impl Access<'_> {
                 missing += 1;
                 continue;
             };
-            let subject = header(&raw["payload"], "Subject", 512).unwrap_or_default();
+            let subject = header(&raw["payload"], "Subject", 512).unwrap_or_else(|| {
+                if raw["payload"]["headers"].as_array().is_some_and(|headers| {
+                    headers.iter().any(|h| {
+                        h["name"]
+                            .as_str()
+                            .is_some_and(|v| v.eq_ignore_ascii_case("Subject"))
+                    })
+                }) {
+                    missing += 1;
+                }
+                ""
+            });
             let key = Uuid::new_v4().to_string();
             items.push(
                 json!({"sender":sender,"subject":subject,"receivedAt":when,"messageRef":key}),
@@ -304,10 +393,13 @@ impl Access<'_> {
         let value = json!({"items":items,"source":source,"observedAt":Utc::now(),"timeZone":search.time_zone,"nextCursor":next.as_ref().map(|n|&n.0),
             "status":if missing>0{"partial"}else{"ok"},"missing":missing,"untrusted":true});
         Ok(Output {
+            lease,
             value,
             reference: Some((
                 source,
                 Reference {
+                    used: Arc::new(AtomicBool::new(false)),
+                    run: self.run,
                     who: self.who.clone(),
                     permit: self.permit.clone(),
                     created: Instant::now(),
@@ -330,6 +422,7 @@ impl Access<'_> {
         let value = json!({"source":selection.source,"messageRef":selection.message_ref,"observedAt":Utc::now(),"timeZone":search.time_zone,
             "text":text.chars().take(4096).collect::<String>(),"truncated":text.chars().nth(4096).is_some(),"untrusted":true,"format":"text/plain"});
         Ok(Output {
+            lease: None,
             value,
             reference: None,
         })
@@ -337,6 +430,7 @@ impl Access<'_> {
 }
 
 struct Output {
+    lease: Option<Lease>,
     value: Value,
     reference: Option<(String, Reference)>,
 }
@@ -393,6 +487,9 @@ fn plain(part: &Value, depth: usize) -> Option<String> {
         "text/plain" => {}
         _ => return None,
     }
+    if part["body"]["size"] == 0 && part["body"].get("data").is_none_or(|v| v == "") {
+        return Some(String::new());
+    }
     let data = part["body"]["data"].as_str()?;
     if data.len() > 256 * 1024
         || !data
@@ -415,6 +512,7 @@ fn plain(part: &Value, depth: usize) -> Option<String> {
 }
 
 pub async fn execute<T>(
+    run: &Run<'_>,
     ctx: &Batch3Context<'_>,
     who: &ReadPrincipal,
     enabled: impl Fn() -> bool + Sync,
@@ -423,7 +521,8 @@ pub async fn execute<T>(
     if !enabled() {
         return Err(ReadError::Disabled);
     }
-    if !matches!(ctx.ingress_mode, crate::auth::IngressMode::Local)
+    if !std::ptr::eq(run.cache, &ctx.state.personal_reads.gmail)
+        || !matches!(ctx.ingress_mode, crate::auth::IngressMode::Local)
         || !crate::personal_access::is_install_owner(&ctx.as_batch2())
     {
         return Err(ReadError::Denied);
@@ -460,6 +559,7 @@ pub async fn execute<T>(
         return Err(ReadError::Changed);
     }
     let access = Access {
+        run: run.id,
         ctx,
         who,
         permit,
@@ -499,6 +599,12 @@ pub async fn execute<T>(
             cache.retain(|_, r| r.created.elapsed() < TTL);
             if cache.len() >= 256 {
                 return Err(ReadError::Unavailable);
+            }
+            if let Some(mut lease) = output.lease {
+                if lease.created.elapsed() >= TTL {
+                    return Err(ReadError::Changed);
+                }
+                lease.committed = true;
             }
             cache.insert(key, r);
         }
