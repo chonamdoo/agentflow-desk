@@ -225,7 +225,14 @@ test("a very long MCP tool result never makes the transcript scroll sideways", a
     await test.step(`no horizontal overflow at ${viewport.width}px`, async () => {
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
       if ((await row.getAttribute("aria-expanded")) === "true") await row.click();
-      await expect(row.getByText("12ms")).toBeInViewport();
+      await row.evaluate((element) => {
+        const container = element.closest('[data-testid="transcript-scroll"]');
+        if (!container) throw new Error("transcript not rendered");
+        const bounds = container.getBoundingClientRect();
+        const rect = element.getBoundingClientRect();
+        container.scrollTop += rect.top + rect.height / 2 - bounds.top - bounds.height / 2;
+      });
+      await expect(row.getByText("12ms")).toBeInViewport({ ratio: 1 });
       await page.screenshot({ path: testInfo.outputPath(`${viewport.name}-collapsed.png`) });
       expect.soft(await overflow(page)).toEqual(NO_OVERFLOW);
 

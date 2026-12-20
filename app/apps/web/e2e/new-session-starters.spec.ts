@@ -282,9 +282,12 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     }
 
     await context.setOffline(true);
-    await expect(page.getByText(/오프라인 상태여서|offline/i).first()).toBeVisible();
+    const offlineNotice = page.getByTestId("starter-issue-status");
+    await expect(offlineNotice).toHaveAttribute("data-issue-status", "offline");
+    await expect(offlineNotice).toBeVisible();
+    await expect(offlineNotice).toContainText(/오프라인 상태여서|You are offline/i);
     await page.getByTestId("starter-card-guide").click();
-    await expect(page.getByTestId("new-session-guide")).toBeVisible();
+    await expect(page.getByTestId("new-session-guide")).toBeInViewport({ ratio: 1 });
     await page.getByTestId("starter-guide-close").click();
     await context.setOffline(false);
 
@@ -465,7 +468,7 @@ test("local project touch web (390x844, hasTouch: true): compact priority view, 
     }
 
     await page.getByTestId("starter-card-guide").tap();
-    await expect(page.getByTestId("new-session-guide")).toBeVisible();
+    await expect(page.getByTestId("new-session-guide")).toBeInViewport({ ratio: 1 });
     await page.getByTestId("starter-guide-close").tap();
     await expect(page.getByTestId("new-session-guide")).toBeHidden();
 
