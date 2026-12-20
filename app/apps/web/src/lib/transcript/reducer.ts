@@ -10,6 +10,7 @@ import {
   type TurnStatus,
   type Usage,
 } from "@codeden/contracts";
+import { sanitizeSubagentItem } from "./subagent-control";
 
 export interface TurnState {
   id: string;
@@ -110,7 +111,7 @@ export function transcriptFromSnapshot(snap: SessionSnapshot): TranscriptState {
   const records = [...snap.items].sort((a, b) => a.position - b.position);
   for (const r of records) {
     state.items[r.item.id] = {
-      item: r.item,
+      item: sanitizeSubagentItem(r.item),
       turnId: r.turnId,
       threadId: r.threadId,
       position: r.position,
@@ -242,7 +243,7 @@ export function applyAgentEvent(
         ? { ...item, text: existing.item.text }
         : item;
     state.items[item.id] = {
-      item: nextItem,
+      item: sanitizeSubagentItem(nextItem),
       threadId,
       turnId,
       ...(existing?.position !== undefined ? { position: existing.position } : {}),
@@ -316,7 +317,7 @@ export function applyAgentEvent(
           if (entry.turnId === event.turnId && entry.item.status === "in_progress") {
             state.items[itemId] = {
               ...entry,
-              item: { ...entry.item, status: "cancelled" },
+              item: sanitizeSubagentItem({ ...entry.item, status: "cancelled" }),
             };
           }
         }
