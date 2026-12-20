@@ -13,6 +13,43 @@ final class ScheduleCalendarWindowTests: XCTestCase {
         seoul.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
     }
 
+    func testSwitchingRangesPreservesDeviceDayAcrossTimeZonesAndClockChanges() throws {
+        for zone in ["Asia/Seoul", "America/New_York", "Pacific/Auckland"] {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = try XCTUnwrap(TimeZone(identifier: zone))
+            for instant in [date(2026, 3, 8, 18), date(2026, 11, 1, 16), date(2027, 1, 1)] {
+                for start in ScheduleCalendarRange.allCases {
+                    let source = ScheduleCalendarWindow(range: start, containing: instant, calendar: calendar)
+                    for end in ScheduleCalendarRange.allCases {
+                        let result = source.switching(to: end, calendar: calendar)
+                        XCTAssertEqual(result.range, end)
+                        XCTAssertEqual(result.selectedDay, calendar.startOfDay(for: instant))
+                        XCTAssertTrue(result.contains(instant))
+                        XCTAssertFalse(result.contains(result.end))
+                    }
+                }
+            }
+        }
+    }
+
+    func testRoutineActionsKeepTheirScopeAndHostRestrictions() {
+        for scope: MobileScope? in [nil, .readonly, .standard] {
+            for mode: HostMode? in [nil, .normal, .bootHold, .quarantine, .adopting] {
+                for stopped in [true, false] {
+                    let allowed = scope == .standard && !stopped
+                    XCTAssertEqual(
+                        MobileBotActionGate.canManageBotRoutines(scope: scope, estopActive: stopped, hostMode: mode),
+                        allowed && (mode == nil || mode == .normal || mode == .bootHold)
+                    )
+                    XCTAssertEqual(
+                        MobileBotActionGate.canRunBotRoutineNow(scope: scope, estopActive: stopped, hostMode: mode),
+                        allowed && (mode == nil || mode == .normal)
+                    )
+                }
+            }
+        }
+    }
+
     func testWeekWindowStartsMondayAndSpansSevenDays() {
         let window = ScheduleCalendarWindow(range: .week, containing: date(2026, 12, 12, 15, 30), calendar: seoul)
         XCTAssertEqual(window.start, date(2026, 12, 7))

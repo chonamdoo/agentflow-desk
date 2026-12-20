@@ -86,7 +86,7 @@ public struct SchedulesView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack {
-                    Text("활성 \(activeCount)건 · 전체 \(snapshot.routines.count)건 · \(snapshot.timezone)")
+                    Text("활성 \(activeCount)건 · 전체 \(snapshot.routines.count)건")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                     Spacer(minLength: 0)
@@ -121,7 +121,6 @@ public struct SchedulesView: View {
                     ScheduleCalendarSection(
                         window: calendarWindow,
                         calendar: .current,
-                        timezone: snapshot.timezone,
                         occurrences: occurrences,
                         isLoading: isLoading,
                         today: Date(),
