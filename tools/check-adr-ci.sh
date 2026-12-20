@@ -206,6 +206,7 @@ SERVER_TEST_TARGETS=(
   "personal_slack_read"
   "personal_imap_read"
   "personal_browser_read"
+  "personal_browser_handoff"
   "personal_device_query"
   "personal_action_approval"
   "personal_assist_e2e"

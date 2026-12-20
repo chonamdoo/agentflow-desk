@@ -1,3 +1,4 @@
+pub mod handoff;
 pub mod policy;
 pub mod public_read;
 pub mod redaction;

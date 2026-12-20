@@ -617,6 +617,12 @@ impl ServerState {
                 shutdown_tx.subscribe(),
             )?;
             manager.protect_port(bound_port);
+            if let Some(db_ref) = db.as_ref() {
+                let active_ids = db_ref
+                    .reap_stale_web_sessions_on_boot(manager.server_boot_id())
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                manager.cleanup_stale_web_sessions_on_boot(&active_ids);
+            }
             Some(manager)
         } else {
             None
@@ -1522,6 +1528,16 @@ impl RunningServer {
     pub fn allow_test_bot_fixture_port(&self, port: u16) {
         if let Some(manager) = &self.state.live_browser {
             manager.allow_test_bot_fixture_port(port);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_test_web_session_keystore(
+        &self,
+        keystore: Arc<dyn af_vault::keystore::MasterKeyStore>,
+    ) {
+        if let Some(manager) = &self.state.live_browser {
+            manager.set_test_web_session_keystore(keystore);
         }
     }
 
@@ -3416,7 +3432,9 @@ async fn handle_http_request(
     let ignore_get_head_body_limit = matches!(parts.method, Method::GET | Method::HEAD)
         && !is_ws_upgrade
         && auth_parts.decoded_path != crate::personal_connections::MANAGEMENT
-        && auth_parts.decoded_path != crate::personal_connections::device::PENDING;
+        && auth_parts.decoded_path != crate::personal_connections::device::PENDING
+        && crate::personal_connections::handoff_session_id(&parts.method, &auth_parts.decoded_path)
+            .is_none();
     if !ignore_get_head_body_limit {
         let cl_over = parse_content_length_header(&parts.headers)
             .is_some_and(|cl| cl > max_body_bytes)

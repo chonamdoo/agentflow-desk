@@ -1,4 +1,32 @@
-use super::{Capability, Row, Verb, available, disabled, live_browser_available, route};
+use super::{
+    Capability, ProbeCtx, Row, State, Verb, available, disabled, live_browser_available, route,
+};
+
+fn personal_web_read_state(ctx: &ProbeCtx<'_>) -> State {
+    let has_site = ctx
+        .db()
+        .and_then(|db| db.has_verified_public_web_read_site().ok())
+        .unwrap_or(false);
+    if !has_site {
+        return disabled(ctx);
+    }
+    live_browser_available(ctx)
+}
+
+fn personal_web_handoff_state(ctx: &ProbeCtx<'_>) -> State {
+    let web_read = personal_web_read_state(ctx);
+    if web_read != State::Available {
+        return web_read;
+    }
+    let has_handoff = ctx
+        .db()
+        .and_then(|db| db.has_verified_web_handoff_site().ok())
+        .unwrap_or(false);
+    if !has_handoff {
+        return disabled(ctx);
+    }
+    State::Available
+}
 
 pub(super) const ROWS: &[Row] = &[
     Row {
@@ -31,16 +59,21 @@ pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::PersonalWebRead,
         routes: &[route(Verb::Post, "/api/personal-connections/web")],
-        state: |ctx| {
-            let has_site = ctx
-                .db()
-                .and_then(|db| db.has_verified_public_web_read_site().ok())
-                .unwrap_or(false);
-            if !has_site {
-                return disabled(ctx);
-            }
-            live_browser_available(ctx)
-        },
+        state: personal_web_read_state,
+    },
+    Row {
+        capability: Capability::PersonalWebHandoff,
+        routes: &[
+            route(Verb::Post, "/api/personal-connections/handoff/start"),
+            route(Verb::Post, "/api/personal-connections/handoff/claim"),
+            route(Verb::Post, "/api/personal-connections/handoff/input"),
+            route(Verb::Post, "/api/personal-connections/handoff/complete"),
+            route(Verb::Post, "/api/personal-connections/handoff/cancel"),
+            route(Verb::Post, "/api/personal-connections/handoff/read"),
+            route(Verb::Post, "/api/personal-connections/handoff/end-task"),
+            route(Verb::Post, "/api/personal-connections/handoff/logout"),
+        ],
+        state: personal_web_handoff_state,
     },
     Row {
         capability: Capability::PersonalDeviceQuery,
