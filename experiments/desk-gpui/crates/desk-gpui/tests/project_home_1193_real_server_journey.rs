@@ -1119,3 +1119,75 @@ fn real_server_bypassed_owner_transitions_keep_drafts_with_their_owner() {
         .collect();
     assert_eq!(live.len(), 2, "{live:?}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_server_mac_new_bot_form_preserves_sixteen_avatars_on_reopen() {
+    use desk_gpui::scenarios::mac_settings_profiles::{check_reopened_avatar, new_bot_request};
+
+    let server = spawn_real_server();
+    let config = DeskConfig::new(server.url.clone(), server.token.clone()).expect("desk config");
+    let client = DeskClient::new(config.clone()).expect("desk client");
+    let mut ids = Vec::new();
+    for index in 0..16 {
+        let request = new_bot_request(index);
+        let seed = format!("preset:{index}");
+        assert_eq!(request.avatar_seed.as_ref(), Some(&seed));
+        let created = client
+            .create_bot(&request)
+            .await
+            .expect("submit new bot form");
+        assert_eq!(created.avatar_seed.as_ref(), Some(&seed));
+        assert!(!ids.contains(&created.bot_id));
+        ids.push(created.bot_id);
+    }
+    let reopened = DeskClient::new(config)
+        .expect("reopen bot list")
+        .list_bots()
+        .await
+        .expect("list bots");
+    for (index, id) in ids.iter().enumerate() {
+        let bot = reopened
+            .iter()
+            .find(|item| &item.bot_id == id)
+            .expect("created bot");
+        assert_eq!(bot.avatar_seed, Some(format!("preset:{index}")));
+        check_reopened_avatar(bot, index);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_server_mac_settings_reopen_preserves_general_preferences_and_navigation() {
+    use desk_gpui::scenarios::mac_settings_profiles::check_settings_navigation;
+
+    let server = spawn_real_server();
+    let config = DeskConfig::new(server.url.clone(), server.token.clone()).expect("desk config");
+    let client = DeskClient::new(config.clone()).expect("desk client");
+    let initial = client
+        .get_settings_document()
+        .await
+        .expect("open general settings");
+    check_settings_navigation();
+    let expected = if initial.response_style.preset == "friendly" {
+        "none"
+    } else {
+        "friendly"
+    };
+    let changed = client
+        .patch_settings_document(&serde_json::json!({
+            "responseStyle": {"preset":expected}
+        }))
+        .await
+        .expect("change response style");
+    assert_eq!(changed.response_style.preset, expected);
+    let reopened = DeskClient::new(config).expect("return to settings");
+    let persisted = reopened
+        .get_settings_document()
+        .await
+        .expect("reopen general settings");
+    assert_eq!(persisted.response_style.preset, expected);
+    assert_ne!(
+        persisted.response_style.preset,
+        initial.response_style.preset
+    );
+    check_settings_navigation();
+}
