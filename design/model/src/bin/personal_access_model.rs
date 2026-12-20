@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn lock_ends_observation_and_blocks_late_frames() {
+    fn lock_ends_observation_and_blocks_new_observation() {
         for event in [Revoke, SwitchAccount] {
             let watching = transition(State::default(), Observe, Guard::All);
             assert!(watching.observed);
