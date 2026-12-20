@@ -334,6 +334,8 @@ test.describe("HealthStudio real server E2E", () => {
       const { seq } = await resumeRead(initial.release);
       await expect(waiting).toHaveCount(0);
       await expect(skillInput).toBeVisible();
+      const reproTab = page.getByTestId("health-studio-tab-repro");
+      await expect(reproTab).toHaveText("온콜 자동 재현");
       const inputNode = await skillInput.elementHandle();
       await skillInput.fill("ops-audit");
       const live = await socket.promise;
@@ -345,7 +347,18 @@ test.describe("HealthStudio real server E2E", () => {
         await expect(skillInput).toHaveValue("ops-audit");
         await skillInput.fill("ops-audit-draft");
         await expect(skillInput).toHaveValue("ops-audit-draft");
+        const plan = await page.request.post(`${server.url}/api/oncall/repro-plan`, {
+          headers: { authorization: `Bearer ${server.token}` },
+          data: {
+            title: "갱신 중 입력 보존",
+            incidentSummary: "운영 점검 화면을 갱신할 때 편집 내용이 유지되는지 점검합니다.",
+            affectedRoute: "/health-studio",
+          },
+        });
+        expect(plan.status()).toBe(201);
+        await expect(reproTab).toHaveText("온콜 자동 재현");
         await resumeRead(refresh.release);
+        await expect(reproTab).toHaveText("온콜 자동 재현 (1)");
         await expect(waiting).toHaveCount(0);
         await expect(skillInput).toHaveValue("ops-audit-draft");
         expect(await skillInput.evaluate((node, original) => node === original, inputNode)).toBe(
