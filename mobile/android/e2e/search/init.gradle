@@ -1,0 +1,11 @@
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.pluginManager.withPlugin('com.android.application') {
+            project.android.sourceSets.test.java.srcDir(project.rootProject.file('e2e/search'))
+            project.tasks.withType(Test).configureEach {
+                outputs.upToDateWhen { false }
+                outputs.doNotCacheIf("Requires a live server") { true }
+            }
+        }
+    }
+}
