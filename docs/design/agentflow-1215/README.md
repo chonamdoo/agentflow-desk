@@ -37,6 +37,7 @@ node docs/design/agentflow-1215/generate-tokens.mjs
 - `node docs/design/agentflow-1215/check-wireframe-theme.mjs`로 화면 유형별 테마 전환과 로고를 확인합니다.
 - [홈 D안](../../../design/ui/agentflow/index.html?device=Mac&theme=light#d-start)을 직접 열 수 있습니다. `?embed&device=Web&theme=dark&screen=d-start`는 갤러리 바깥에 넣는 미리보기 주소입니다. `node docs/design/agentflow-1215/check-final-composer.mjs`로 입력창과 좁은 화면의 사용량 메뉴를 확인합니다.
 - `node docs/design/agentflow-1215/check-subscription-navigation.mjs`로 서비스별 구독과 좁은 사이드바의 더보기, 리포트 연결, 휴대폰 메뉴를 닫은 뒤 초안 복구를 확인합니다.
+- `node docs/design/agentflow-1215/check-skill-evaluation.mjs`로 권한 · 프로젝트의 스킬 자동 평가 시안을 확인합니다. 구독 호출 없이 프로젝트별 설정, 한도, 실측 계획 승인과 취소, 예시 결과, 복원을 확인합니다. `AF_PREVIEW_OUTPUT`에 기존 폴더를 지정하면 네 화면의 밝은 테마와 어두운 테마를 캡처합니다.
 
 ### 갤러리 전체 화면 검사
 

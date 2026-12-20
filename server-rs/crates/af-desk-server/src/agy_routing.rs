@@ -985,6 +985,22 @@ pub(crate) fn validate_action_proposal_with_mode(
         },
     };
 
+    let option_values = serde_json::to_value(&options)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .ok_or_else(|| "failed to encode action proposal options".to_string())?;
+    let evidence_value = evidence
+        .as_deref()
+        .and_then(|ev| serde_json::to_value(ev).ok());
+    af_protocol::a2ui_templates::compile_room_action_proposal_a2ui_express(
+        "room-action-proposal",
+        &reason,
+        prompt.as_deref(),
+        &option_values,
+        evidence_value.as_ref(),
+    )
+    .map_err(|err| format!("action proposal failed A2UI Express validation: {err}"))?;
+
     Ok(ActionProposalSpec {
         reason,
         prompt,

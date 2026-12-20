@@ -859,6 +859,16 @@ impl ServerState {
                 && let Some(sched_db) = &db
             {
                 executed_startup_steps.push(StartupStep::SpawnRoutineScheduler);
+                if config.host_mode == HostMode::Normal && config.legacy_upstream.is_none() {
+                    crate::skill_evaluation::spawn(
+                        Arc::clone(sched_db),
+                        dir.clone(),
+                        Arc::clone(&model_discovery),
+                        Arc::clone(&power_gate),
+                        host_state.mode_handle(),
+                        shutdown_tx.subscribe(),
+                    );
+                }
                 crate::schedule::spawn_routine_scheduler(
                     Arc::clone(sched_db),
                     Arc::clone(&batch3_state),
