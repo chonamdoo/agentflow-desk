@@ -115,7 +115,7 @@
         "path": "/api/sessions/$VAR_SID/git/status",
         "expectStatus": 200,
         "expectJson": { "/clean": false },
-        "expectArrayAny": { "/files": { "path": "notes/" } }
+        "expectArrayAny": { "/files": { "path": "notes/todo.md" } }
       }
     },
     {

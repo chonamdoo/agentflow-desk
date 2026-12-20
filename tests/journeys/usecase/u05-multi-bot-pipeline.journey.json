@@ -141,16 +141,15 @@
       "id": "u5-seed-pipeline-message",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "autoRun=false로 파이프라인 시작 메시지를 적재한다",
+      "intent": "advance에 초기 지시를 기록해 u5-writer 대기 상태(TURN_ACTIVE)를 만든다",
       "api": {
         "method": "POST",
-        "path": "/api/bots/rooms/u5-pipe-room/messages",
+        "path": "/api/bots/rooms/u5-pipe-room/advance",
         "expectStatus": 200,
         "body": {
-          "content": "U5_PIPELINE_SEED launch checklist",
-          "autoRun": false
+          "content": "U5_PIPELINE_SEED launch checklist"
         },
-        "expectJson": { "/state": "TURN_ACTIVE" }
+        "expectJson": { "/state": "TURN_ACTIVE", "/turnOwner": "u5-writer" }
       }
     },
     {

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "J08-multi-account",
-  "title": "다중 계정 Option B B1-B6 (백업 순서, 429 사전 선택·1클릭 전환·핸드오프, 자동 전환+알림+해제, 전 계정 소진 정지, 봇 failover_on_limit, 설정 무변조)",
+  "title": "다중 계정 계약 (#1982/#1983): 자동 전환 차단·설정 무력화, 429 한도 알림, 자동 전환/프롬프트 이전 거부(409), 명시 수동 전환·계속 실행, 봇 자동 전환 차단, 설정 무변조",
   "category": "feature",
   "ciBucket": "ci2",
   "tiers": ["T0_fake"],
@@ -53,7 +53,7 @@
       "id": "j8-create-acc-c2",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "Claude 백업 계정 acc-c2를 등록한다",
+      "intent": "Claude 수동 전환 대상 계정 acc-c2를 등록한다",
       "api": {
         "method": "POST",
         "path": "/api/provider-accounts",
@@ -72,7 +72,7 @@
       "id": "j8-create-acc-c3",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "Claude 2차 백업 계정 acc-c3를 등록한다",
+      "intent": "Claude 추가 계정 acc-c3를 등록한다",
       "api": {
         "method": "POST",
         "path": "/api/provider-accounts",
@@ -107,10 +107,10 @@
       }
     },
     {
-      "id": "j8-b1-configure-backup-order",
+      "id": "j8-b1-neutralize-account-failover",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B1: 프로바이더별 백업 계정 순서를 설정하고 자동 전환은 꺼 둔다",
+      "intent": "B1 (#1982/#1983): 구형 accountFailover 설정 쓰기가 실효 false·빈 backupAccountIds로 무력화됨을 검증한다",
       "api": {
         "method": "PATCH",
         "path": "/api/settings",
@@ -118,14 +118,14 @@
         "body": {
           "providers": {
             "accountFailover": {
-              "claude": { "autoSwitchOnLimit": false, "backupAccountIds": ["acc-c2", "acc-c3"] },
+              "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["acc-c2", "acc-c3"] },
               "codex": { "autoSwitchOnLimit": false, "backupAccountIds": [] }
             }
           }
         },
         "expectJson": {
           "/providers/accountFailover/claude/autoSwitchOnLimit": false,
-          "/providers/accountFailover/claude/backupAccountIds": ["acc-c2", "acc-c3"],
+          "/providers/accountFailover/claude/backupAccountIds": [],
           "/providers/accountFailover/codex/backupAccountIds": []
         }
       }
@@ -134,7 +134,7 @@
       "id": "j8-b2-create-session",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "acc-c1로 세션을 시작하고 최근 턴 맥락을 심는다",
+      "intent": "acc-c1로 세션을 시작하고 첫 턴을 완료한다",
       "api": {
         "method": "POST",
         "path": "/api/sessions",
@@ -162,7 +162,7 @@
       "id": "j8-b2-trigger-429-notice",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B2: 한도 도달 시 자동 전환 없이 백업 계정(acc-c2) 사전 선택 알림이 발생함을 검증한다",
+      "intent": "B2 (#1983): 한도 도달 시 자동 전환·자동 백업 추천 없이 provider.limit_reached 알림만 발생함을 검증한다",
       "api": {
         "method": "POST",
         "path": "/api/sessions/$VAR_SID_B2/messages",
@@ -179,30 +179,86 @@
           "payloadEq": {
             "accountId": "acc-c1",
             "allBackupsLimited": false,
-            "recommendedBackupAccountId": "acc-c2",
-            "recommendedBackupAccountLabel": "claude-2"
+            "recommendedBackupAccountId": null
           }
         }
-      ]
+      ],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 2,
+          "provider": "claude",
+          "accountEnvKeyPrefix": "data/profiles/acc-c1"
+        }
+      }
     },
     {
-      "id": "j8-b2-1click-switch-and-handoff",
+      "id": "j8-b2-reject-auto-switch-flag",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B2: 1클릭 전환으로 acc-c2로 전환하고 다음에 묻지 않기를 켜며 최근 턴 맥락이 핸드오프됨을 확인한다",
+      "intent": "B2 (#1983): switch-account에서 autoSwitchOnLimit=true 요청이 409 account_auto_switch_forbidden으로 거부됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_B2/switch-account",
+        "expectStatus": 409,
+        "body": {
+          "accountId": "acc-c2",
+          "autoSwitchOnLimit": true
+        },
+        "expectJson": {
+          "/error/code": "account_auto_switch_forbidden"
+        }
+      }
+    },
+    {
+      "id": "j8-b2-reject-retry-prompt-transfer",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B2 (#1983): switch-account에서 retryPrompt 교차 계정 전달이 409 account_switch_retry_transfer_forbidden으로 거부됨을 검증한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_B2/switch-account",
+        "expectStatus": 409,
+        "body": {
+          "accountId": "acc-c2",
+          "retryPrompt": "J8_MANUAL_CONTINUE"
+        },
+        "expectJson": {
+          "/error/code": "account_switch_retry_transfer_forbidden"
+        }
+      }
+    },
+    {
+      "id": "j8-b2-manual-switch-account",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B2 (#1983): 명시적 수동 계정 전환(acc-c1 → acc-c2)은 자동 실행 없이 200 OK와 autoSwitchOnLimit=false를 반환한다",
       "api": {
         "method": "POST",
         "path": "/api/sessions/$VAR_SID_B2/switch-account",
         "expectStatus": 200,
         "body": {
-          "accountId": "acc-c2",
-          "autoSwitchOnLimit": true,
-          "retryPrompt": "J8_MANUAL_CONTINUE"
+          "accountId": "acc-c2"
         },
         "expectJson": {
           "/switchedFromAccountId": "acc-c1",
           "/accountId": "acc-c2",
-          "/autoSwitchOnLimit": true
+          "/autoSwitchOnLimit": false,
+          "/turn": null
+        }
+      }
+    },
+    {
+      "id": "j8-b2-manual-continue-on-c2",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B2 (#1983): 수동 전환 후 새 사용자 메시지는 acc-c2에서 resume 토큰 없이 실행되어 완료된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/sessions/$VAR_SID_B2/messages",
+        "expectStatus": 200,
+        "waitTerminal": "session",
+        "body": {
+          "text": "J8_MANUAL_CONTINUE"
         }
       },
       "wsAssert": [
@@ -219,103 +275,15 @@
           "provider": "claude",
           "accountEnvKeyPrefix": "data/profiles/acc-c2",
           "resumeTokenPresent": false,
-          "promptContains": ["J8_HANDOFF_SECRET_42", "J8_MANUAL_CONTINUE"]
+          "promptContains": ["J8_MANUAL_CONTINUE"]
         }
       }
     },
     {
-      "id": "j8-b3-auto-failover-session",
+      "id": "j8-b3-auto-failover-blocked-session",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B3: 다음에 묻지 않기 활성 상태에서 한도 도달 시 acc-c2로 자동 전환되고 provider.failover 알림이 전파됨을 검증한다",
-      "api": {
-        "method": "POST",
-        "path": "/api/sessions",
-        "expectStatus": 201,
-        "waitTerminal": "session",
-        "body": {
-          "projectId": "$VAR_PROJ_ID",
-          "role": "agent",
-          "provider": "claude",
-          "accountId": "acc-c1",
-          "text": "J8_HIT_LIMIT auto failover",
-          "cwd": "$REPO_MAIN"
-        }
-      },
-      "save": { "sid_b3": "/sessionId" },
-      "wsAssert": [
-        {
-          "client": "clientB",
-          "eventType": "provider.failover",
-          "withinMs": 3000,
-          "payloadEq": {
-            "scope": "session",
-            "reason": "usage_limit_reached",
-            "title": "사용 한도로 백업 계정으로 자동 전환했습니다"
-          }
-        }
-      ],
-      "fakeAssert": {
-        "recording": {
-          "invocationOrder": 5,
-          "provider": "claude",
-          "accountEnvKeyPrefix": "data/profiles/acc-c2"
-        }
-      }
-    },
-    {
-      "id": "j8-b3-reset-auto-switch",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "B3: 자동 전환 설정을 다시 해제(false)할 수 있음을 검증한다",
-      "api": {
-        "method": "PATCH",
-        "path": "/api/settings",
-        "expectStatus": 200,
-        "body": {
-          "providers": {
-            "accountFailover": { "claude": { "autoSwitchOnLimit": false } }
-          }
-        },
-        "expectJson": { "/providers/accountFailover/claude/autoSwitchOnLimit": false }
-      }
-    },
-    {
-      "id": "j8-b4-enable-all-limit-script",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "B4 준비: acc-c1/acc-c2/acc-c3 전 계정 한도 도달 스크립트를 설정한다",
-      "fakeControl": {
-        "updateScript": [
-          { "provider": "claude", "accountContains": "acc-c1", "action": "fail_429_rate_limit" },
-          { "provider": "claude", "accountContains": "acc-c2", "action": "fail_429_rate_limit" },
-          { "provider": "claude", "accountContains": "acc-c3", "action": "fail_429_rate_limit" }
-        ]
-      }
-    },
-    {
-      "id": "j8-b4-re-enable-auto-switch",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "B4: 전 계정 한도 테스트를 위해 자동 전환을 켠다",
-      "api": {
-        "method": "PATCH",
-        "path": "/api/settings",
-        "expectStatus": 200,
-        "body": {
-          "providers": {
-            "accountFailover": {
-              "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["acc-c2", "acc-c3"] }
-            }
-          }
-        }
-      }
-    },
-    {
-      "id": "j8-b4-all-exhausted-clean-stop",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "B4: 모든 백업 계정이 한도에 도달하면 루프 없이 1회씩만 시도하고 정지함을 검증한다",
+      "intent": "B3 (#1983): 한도 도달 세션은 자동 전환 없이 acc-c1에서 실패하고 백업 계정을 호출하지 않는다",
       "api": {
         "method": "POST",
         "path": "/api/sessions",
@@ -327,27 +295,51 @@
           "role": "agent",
           "provider": "claude",
           "accountId": "acc-c1",
-          "text": "J8_EXHAUST_ALL",
+          "text": "J8_HIT_LIMIT auto failover blocked",
           "cwd": "$REPO_MAIN"
         }
       },
+      "save": { "sid_b3": "/sessionId" },
       "wsAssert": [
         {
           "client": "clientB",
           "eventType": "provider.limit_reached",
           "withinMs": 3000,
           "payloadEq": {
-            "allBackupsLimited": true,
-            "attemptedAccountIds": ["acc-c1", "acc-c2", "acc-c3"]
+            "accountId": "acc-c1",
+            "allBackupsLimited": false,
+            "recommendedBackupAccountId": null
           }
         }
-      ]
+      ],
+      "fakeAssert": {
+        "recording": {
+          "invocationOrder": 4,
+          "provider": "claude",
+          "accountEnvKeyPrefix": "data/profiles/acc-c1"
+        }
+      }
+    },
+    {
+      "id": "j8-b3-verify-session-stayed-on-c1",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "B3 (#1983): 한도 실패 세션이 acc-c1을 유지하고 usage_limit_reached 오류를 기록했음을 확인한다",
+      "api": {
+        "method": "GET",
+        "path": "/api/sessions/$VAR_SID_B3",
+        "expectStatus": 200,
+        "expectJson": {
+          "/session/accountId": "acc-c1",
+          "/turns/0/error/code": "usage_limit_reached"
+        }
+      }
     },
     {
       "id": "j8-b5-restore-backup-ok",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B5 준비: acc-c1만 429이고 백업 acc-c2는 정상 응답하도록 설정한다",
+      "intent": "B5 준비: acc-c1만 429이고 다른 계정은 정상 응답하도록 설정한다",
       "fakeControl": {
         "updateScript": [
           { "provider": "claude", "accountContains": "acc-c1", "action": "fail_429_rate_limit" }
@@ -355,10 +347,10 @@
       }
     },
     {
-      "id": "j8-b5-create-bot-opt-out",
+      "id": "j8-b5-disable-cross-providers",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B5 준비: 교차 프로바이더 폴백을 비활성화해 동일 프로바이더 계정 전환만 검증한다",
+      "intent": "B5 준비: 교차 프로바이더를 비활성화해 동일 프로바이더 계정 자동 전환 차단만 검증한다",
       "api": {
         "method": "PATCH",
         "path": "/api/settings",
@@ -370,7 +362,7 @@
       "id": "j8-b5-create-bot-opt-out-bot",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B5: failoverOnLimit=false 봇은 자동 전환하지 않음을 검증하기 위해 봇을 생성한다",
+      "intent": "B5: failoverOnLimit=false 봇을 생성한다",
       "api": {
         "method": "POST",
         "path": "/api/bots",
@@ -400,7 +392,7 @@
       },
       "fakeAssert": {
         "recording": {
-          "invocationOrder": 9,
+          "invocationOrder": 5,
           "provider": "claude",
           "accountEnvKeyPrefix": "data/profiles/acc-c1"
         }
@@ -410,7 +402,7 @@
       "id": "j8-b5-create-acc-c4",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B5: 한도 미기록 상태의 깨끗한 백업 계정 acc-c4를 등록한다",
+      "intent": "B5: 깨끗한 추가 계정 acc-c4를 등록한다",
       "api": {
         "method": "POST",
         "path": "/api/provider-accounts",
@@ -426,10 +418,10 @@
       }
     },
     {
-      "id": "j8-b5-set-clean-backup-order",
+      "id": "j8-b5-patch-failover-stays-neutralized",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B5: 백업 순서를 acc-c4로 갱신한다",
+      "intent": "B5 (#1983): acc-c4를 백업으로 넣어도 accountFailover 설정은 무력화 상태를 유지한다",
       "api": {
         "method": "PATCH",
         "path": "/api/settings",
@@ -440,6 +432,10 @@
               "claude": { "autoSwitchOnLimit": true, "backupAccountIds": ["acc-c4"] }
             }
           }
+        },
+        "expectJson": {
+          "/providers/accountFailover/claude/autoSwitchOnLimit": false,
+          "/providers/accountFailover/claude/backupAccountIds": []
         }
       }
     },
@@ -447,7 +443,7 @@
       "id": "j8-b5-create-bot-opt-in",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B5: failoverOnLimit=true 옵트인 봇을 생성한다",
+      "intent": "B5: 구형 failoverOnLimit=true 플래그가 설정된 봇을 생성한다",
       "api": {
         "method": "POST",
         "path": "/api/bots",
@@ -463,30 +459,23 @@
       }
     },
     {
-      "id": "j8-b5-bot-opt-in-succeeds",
+      "id": "j8-b5-bot-opt-in-blocked",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "B5: failoverOnLimit=true 봇은 acc-c4로 자동 전환해 성공하고 provider.failover를 발행한다",
+      "intent": "B5 (#1983): failoverOnLimit=true 봇도 자동 전환이 전면 금지되어 acc-c4를 호출하지 않고 acc-c1에서 실패한다",
       "api": {
         "method": "POST",
         "path": "/api/bots/j8-bot-on/messages",
         "expectStatus": 201,
         "waitTerminal": "bot",
+        "expectTerminalStatus": "failed",
         "body": { "content": "J8_BOT_OPT_IN" }
       },
-      "wsAssert": [
-        {
-          "client": "clientB",
-          "eventType": "provider.failover",
-          "withinMs": 3000,
-          "payloadEq": { "scope": "bot", "reason": "usage_limit_reached" }
-        }
-      ],
       "fakeAssert": {
         "recording": {
-          "invocationOrder": 10,
+          "invocationOrder": 6,
           "provider": "claude",
-          "accountEnvKeyPrefix": "data/profiles/acc-c4"
+          "accountEnvKeyPrefix": "data/profiles/acc-c1"
         }
       }
     },

@@ -104,6 +104,10 @@
               }
             }
           }
+        },
+        "expectJson": {
+          "/providers/accountFailover/claude/autoSwitchOnLimit": false,
+          "/providers/accountFailover/claude/backupAccountIds": []
         }
       }
     },
@@ -165,13 +169,13 @@
       "id": "r11-primary-retained",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "실패한 세션은 처음 계정을 유지한다.",
+      "intent": "자동 전환 차단(#1983)으로 한도 실패(usage_limit_reached)가 유지되고 세션은 처음 계정을 지킨다.",
       "api": {
         "method": "GET",
         "path": "/api/sessions/$VAR_SID",
         "expectStatus": 200,
         "expectJson": {
-          "/turns/0/error/code": "account_unavailable",
+          "/turns/0/error/code": "usage_limit_reached",
           "/session/accountId": "acc-c1"
         }
       }
