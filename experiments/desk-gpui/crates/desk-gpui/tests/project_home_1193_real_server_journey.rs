@@ -180,6 +180,57 @@ fn spawn_real_server_with_provider_stub(provider_stub: bool) -> TempServer {
     server
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn real_server_mac_only_the_selected_unlabelled_connector_is_removed() {
+    let server = spawn_real_server();
+    let config = DeskConfig::new(server.url.clone(), server.token.clone()).expect("desk config");
+    let client = DeskClient::new(config).expect("desk client");
+
+    let kind = desk_protocol::ExternalConnectorKind::Gmail;
+    let ids = ["mac-connection-a", "mac-connection-b"];
+    for id in ids {
+        let created = client
+            .upsert_unified_connector(&desk_protocol::UpsertConnectorRequest {
+                id: id.to_owned(),
+                kind,
+                label: "수신함".into(),
+                transport_mode: kind.default_transport(),
+                account_label: None,
+                allowlist: None,
+                secrets: None,
+            })
+            .await
+            .expect("create isolated connector");
+        assert_eq!(created.id, id);
+    }
+    let before = client
+        .list_unified_connectors()
+        .await
+        .expect("list connected accounts");
+    let matching: Vec<_> = before
+        .connectors
+        .iter()
+        .filter(|item| ids.contains(&item.id.as_str()))
+        .collect();
+    assert_eq!(matching.len(), 2);
+    assert_eq!(matching[0].label, matching[1].label);
+    assert!(matching.iter().all(|item| {
+        item.account_label
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+    }));
+    client
+        .delete_unified_connector(ids[1])
+        .await
+        .expect("unlink selected account");
+    let after = client
+        .list_unified_connectors()
+        .await
+        .expect("reopen connections");
+    assert!(after.connectors.iter().any(|item| item.id == ids[0]));
+    assert!(!after.connectors.iter().any(|item| item.id == ids[1]));
+}
+
 fn sample_attachment(name: &str) -> ComposerAttachment {
     ComposerAttachment {
         path: PathBuf::from(format!("/tmp/{name}")),

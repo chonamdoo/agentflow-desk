@@ -69,6 +69,8 @@ pub struct ConnectionsPaneCallbacks {
 }
 
 pub struct ConnectionsPane {
+    unlink_target: Option<ExternalConnectorStatus>,
+    unlink_focus: crate::ui_components::decision::DecisionFocus,
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
     pub active_tab: ConnectionsTab,
@@ -106,6 +108,19 @@ pub fn connector_kind_group(kind: ExternalConnectorKind) -> ConnectorSectionGrou
         | ExternalConnectorKind::Threads
         | ExternalConnectorKind::Linkedin => ConnectorSectionGroup::EmailSocial,
     }
+}
+
+fn account_caption<'a>(
+    label: Option<&str>,
+    kind: ExternalConnectorKind,
+    id: &str,
+    ids: impl Iterator<Item = &'a str>,
+) -> String {
+    if let Some(name) = label.map(str::trim).filter(|text| !text.is_empty()) {
+        return name.to_owned();
+    }
+    let number = ids.filter(|candidate| *candidate < id).count() + 1;
+    format!("{} · 연결 {number}", connector_kind_label(kind))
 }
 
 pub fn connector_kind_label(kind: ExternalConnectorKind) -> &'static str {
@@ -175,6 +190,8 @@ impl ConnectionsPane {
         let personal_view = cx.new(PersonalConnectionsView::new);
         Self {
             focus_handle: cx.focus_handle(),
+            unlink_target: None,
+            unlink_focus: crate::ui_components::decision::DecisionFocus::new(cx, 1),
             theme_mode: ThemeMode::Dark,
             active_tab: ConnectionsTab::Connectors,
             ops_view,
@@ -311,22 +328,72 @@ impl ConnectionsPane {
         )
     }
 
+    fn identifier(&self, item: &ExternalConnectorStatus) -> String {
+        account_caption(
+            item.account_label.as_deref(),
+            item.kind,
+            &item.id,
+            self.connectors.iter().map(|c| c.id.as_str()),
+        )
+    }
+
+    fn can_unlink(&self, target: &ExternalConnectorStatus) -> bool {
+        self.active_tab == ConnectionsTab::Connectors
+            && !self.busy
+            && !self.loading
+            && !is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active)
+            && !target.id.trim().is_empty()
+            && self
+                .connectors
+                .iter()
+                .filter(|item| item.id == target.id)
+                .map(|item| {
+                    (
+                        &item.kind,
+                        &item.credential_fingerprint,
+                        &item.account_label,
+                        &item.label,
+                    )
+                })
+                .eq(std::iter::once((
+                    &target.kind,
+                    &target.credential_fingerprint,
+                    &target.account_label,
+                    &target.label,
+                )))
+    }
+
+    fn finish_unlink(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.unlink_target.take() else {
+            return;
+        };
+        if self.unlink_focus.is_focused(window) {
+            self.focus_handle.focus(window);
+            if confirm && self.can_unlink(&target) {
+                (self.callbacks.on_delete_connector)(target.id);
+            }
+        }
+        cx.notify();
+    }
+
     fn render_connector_card(
         &self,
         ix: usize,
         item: &ExternalConnectorStatus,
         gate_blocked: bool,
+        cx: &mut Context<Self>,
         palette: &'static ThemePalette,
     ) -> gpui::Div {
         let (state_label, state_tone) = connector_state_badge(item.state);
         let controls_enabled = !gate_blocked && !self.busy;
+        let can_unlink = self.can_unlink(item);
         let on_test = self.callbacks.on_test_connector.clone();
         let on_sync = self.callbacks.on_sync_connector.clone();
-        let on_delete = self.callbacks.on_delete_connector.clone();
+        let target = item.clone();
         let on_reconfigure = self.callbacks.on_open_wizard.clone();
         let id_test = item.id.clone();
         let id_sync = item.id.clone();
-        let id_delete = item.id.clone();
+
         let kind = item.kind;
         let can_sync = matches!(
             item.kind,
@@ -335,9 +402,7 @@ impl ConnectionsPane {
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
         let mut meta_parts = vec![transport_mode_label(item.transport_mode).to_string()];
-        if let Some(acct) = item.account_label.as_deref().filter(|s| !s.is_empty()) {
-            meta_parts.push(acct.to_string());
-        }
+        meta_parts.push(self.identifier(item));
         if let Some(fp) = item
             .credential_fingerprint
             .as_deref()
@@ -436,11 +501,18 @@ impl ConnectionsPane {
                                     .text_size(px(type_scale::legacy::T11_5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(danger_fg)
-                                    .when(controls_enabled, |d| {
-                                        d.cursor_pointer()
-                                            .on_click(move |_, _, _| on_delete(id_delete.clone()))
+                                    .when(can_unlink, |d| {
+                                        d.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                if this.can_unlink(&target) {
+                                                    this.unlink_target = Some(target.clone());
+                                                    this.unlink_focus.root.focus(window);
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
                                     })
-                                    .when(!controls_enabled, |d| d.opacity(opacity::MUTED))
+                                    .when(!can_unlink, |d| d.opacity(opacity::MUTED))
                                     .child("해제"),
                             ),
                     ),
@@ -471,6 +543,7 @@ impl ConnectionsPane {
         items: &[&ExternalConnectorStatus],
         default_kind: ExternalConnectorKind,
         gate_blocked: bool,
+        cx: &mut Context<Self>,
         palette: &'static ThemePalette,
     ) -> gpui::Div {
         let on_add = self.callbacks.on_open_wizard.clone();
@@ -537,7 +610,7 @@ impl ConnectionsPane {
         } else {
             for (ix, item) in items.iter().enumerate() {
                 section =
-                    section.child(self.render_connector_card(ix, item, gate_blocked, palette));
+                    section.child(self.render_connector_card(ix, item, gate_blocked, cx, palette));
             }
         }
         section
@@ -573,7 +646,7 @@ fn render_action_pill(
 }
 
 impl Render for ConnectionsPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.ops_view.read(cx).theme_mode != self.theme_mode {
             let mode = self.theme_mode;
             self.ops_view.update(cx, |ops, cx| {
@@ -846,6 +919,7 @@ impl Render for ConnectionsPane {
                 &messenger_items,
                 ExternalConnectorKind::Slack,
                 gate_blocked,
+                cx,
                 palette,
             ))
             .child(self.render_section(
@@ -854,6 +928,7 @@ impl Render for ConnectionsPane {
                 &email_social_items,
                 ExternalConnectorKind::Gmail,
                 gate_blocked,
+                cx,
                 palette,
             ));
 
@@ -997,7 +1072,7 @@ impl Render for ConnectionsPane {
             self.probe_children("connections-body-root", body_col),
         );
 
-        div()
+        let mut root = div()
             .id("connections-pane-root")
             .track_focus(&self.focus_handle)
             .flex_1()
@@ -1008,7 +1083,65 @@ impl Render for ConnectionsPane {
             .flex_col()
             .overflow_hidden()
             .bg(rgb(palette.bg))
-            .child(scroll)
+            .child(scroll);
+        if let Some(item) = &self.unlink_target {
+            if self.can_unlink(item) && self.unlink_focus.is_focused(window) {
+                let note =
+                    "이 연결을 사용하는 봇은 해당 도구를 쓸 수 없습니다. 다른 연결은 유지됩니다.";
+                let back = crate::ui_components::render_secondary_button(
+                    "unlink-back",
+                    "관리로 돌아가기",
+                    palette,
+                )
+                .track_focus(&self.unlink_focus.extra[0])
+                .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                        this.finish_unlink(false, window, cx);
+                    }
+                }))
+                .on_click(cx.listener(|this, _, window, cx| this.finish_unlink(false, window, cx)));
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S3U))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(item.label.clone()),
+                    )
+                    .child(self.identifier(item))
+                    .child(
+                        div()
+                            .bg(rgb(palette.s2))
+                            .p(px(space::legacy::PX15))
+                            .rounded(px(radius::MD))
+                            .child(note),
+                    )
+                    .child(back);
+                root = root.child(
+                    crate::ui_components::decision::Decision {
+                        title: "연결을 해제할까요?",
+                        submit: "연결 해제",
+                        enabled: true,
+                    }
+                    .render(
+                        content,
+                        &self.unlink_focus,
+                        palette,
+                        Self::finish_unlink,
+                        window,
+                        cx,
+                    ),
+                );
+            } else {
+                self.finish_unlink(false, window, cx);
+            }
+        }
+        root
     }
 }
 
@@ -1041,6 +1174,24 @@ mod tests {
         assert_eq!(
             connector_kind_group(ExternalConnectorKind::X),
             ConnectorSectionGroup::EmailSocial
+        );
+    }
+
+    #[test]
+    fn missing_accounts_are_distinct_without_showing_internal_ids() {
+        let kind = ExternalConnectorKind::Gmail;
+        let ids = ["hidden-a", "hidden-b"];
+        let first = account_caption(None, kind, ids[0], ids.into_iter());
+        let second = account_caption(Some("  "), kind, ids[1], ids.into_iter());
+        assert_ne!(first, second);
+        assert!(!first.contains("hidden") && !second.contains("hidden"));
+        assert_eq!(
+            first,
+            account_caption(Some(""), kind, ids[0], ids.into_iter().rev())
+        );
+        assert_eq!(
+            account_caption(Some("  개인  "), kind, ids[1], ids.into_iter()),
+            "개인"
         );
     }
 
