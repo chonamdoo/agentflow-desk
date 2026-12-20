@@ -457,6 +457,7 @@ fun ProjectSessionScreen(
                 onStop = if (canSendRole && !state.isInterrupting) onInterrupt else null,
                 onOpenPlus = { showAttachmentSheet = true },
                 modelTargetId = state.sessionId,
+                voiceContext = listOf(session?.projectId, scope),
                 currentModel = session?.model,
                 selectedModel = state.selectedModel,
                 showModelPicker = true,

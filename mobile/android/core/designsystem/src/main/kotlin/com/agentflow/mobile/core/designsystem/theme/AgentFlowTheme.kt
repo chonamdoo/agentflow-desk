@@ -244,6 +244,31 @@ object AgentFlowMotion {
 }
 
 @Immutable
+data class VoiceComposerColors(
+    val fg: Color,
+    val sub: Color,
+    val chip: Color,
+    val panel: Color,
+    val line: Color,
+)
+
+private val lightVoiceComposer = VoiceComposerColors(
+    fg = Color(0xFF17243E),
+    sub = Color(0xFF586880),
+    chip = Color(0xFFEDF1F7),
+    panel = Color.White,
+    line = Color(0xFFCCD6E6),
+)
+
+private val darkVoiceComposer = VoiceComposerColors(
+    fg = Color(0xFFF2F5FB),
+    sub = Color(0xFFADBAD1),
+    chip = Color(0xFF343B4A),
+    panel = Color(0xFF242B37),
+    line = Color(0xFF455167),
+)
+
+@Immutable
 data class AgentFlowColors(
     val isDark: Boolean,
     val bg: Color,
@@ -293,6 +318,9 @@ data class AgentFlowColors(
     val userBubble: Color = s2,
     val userBubbleInk: Color = fg,
 ) {
+    val voiceComposer: VoiceComposerColors
+        get() = if (isDark) darkVoiceComposer else lightVoiceComposer
+
     fun mobileShell(): AgentFlowColors = copy(
         s2 = Color(if (isDark) BuildConfig.SHELL_S2_DARK else BuildConfig.SHELL_S2_LIGHT),
         fg = Color(if (isDark) BuildConfig.SHELL_FG_DARK else BuildConfig.SHELL_FG_LIGHT),
