@@ -21451,8 +21451,18 @@ impl Render for DeskApp {
             self.pending_starter_focus_handle.focus(window);
         }
         self.pending_starter_modal_focus = false;
+        let thread_visible = self.center_mode == CenterMode::Home
+            || (self.center_mode == CenterMode::Project
+                && self.project_tab == ProjectTab::Chat
+                && !self
+                    .project_overview
+                    .as_ref()
+                    .is_some_and(|(id, _)| Some(id) == self.active_project_id.as_ref()));
         self.thread_pane.update(cx, |pane, _| {
             pane.send_held_by_modal = starter_modal_open;
+            if !thread_visible || starter_modal_open {
+                pane.cancel_dictation();
+            }
         });
         if self.pending_bot_focus && !starter_modal_open {
             self.pending_bot_focus = false;

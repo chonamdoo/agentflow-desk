@@ -88,11 +88,17 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <string>사용자가 다운로드 폴더의 파일을 첨부하거나 내보내기 파일을 저장할 때만 접근합니다. Only accesses Downloads when you attach files or save exported files.</string>
   <key>NSDocumentsFolderUsageDescription</key>
   <string>사용자가 문서 폴더의 프로젝트나 파일을 직접 선택할 때만 접근합니다. Only accesses Documents when you explicitly choose a project or file.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>받아쓰기를 누를 때만 마이크로 음성을 입력합니다. Only records when you start dictation.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>이 Mac에서 녹음한 음성을 초안으로 바꿉니다. Transcribes your dictation on this Mac.</string>
   <key>NSAppleEventsUsageDescription</key>
   <string>사용자가 터미널 실행 또는 앱 연동을 직접 요청할 때만 사용합니다. Only used when you explicitly request Terminal or app integration.</string>
 </dict>
 </plist>
 PLIST
+
+MACOSX_DEPLOYMENT_TARGET=14.0 xcrun swiftc -swift-version 5 -O "$ROOT_DIR/scripts/Dictation.swift" -o "$RESOURCES_DIR/bin/af-dictation"
 
 DRIZZLE_DIR="$REPO_ROOT/server-rs/crates/af-desk-db/migrations"
 if [ ! -d "$DRIZZLE_DIR" ] && [ -n "$PRIMARY_REPO_ROOT" ] && [ -d "$PRIMARY_REPO_ROOT/server-rs/crates/af-desk-db/migrations" ]; then

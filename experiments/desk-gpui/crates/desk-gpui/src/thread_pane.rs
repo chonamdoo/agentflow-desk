@@ -1,5 +1,7 @@
 #[path = "chat_send.rs"]
 pub mod chat_send;
+#[path = "dictation.rs"]
+mod dictation;
 #[path = "send_recovery.rs"]
 mod send_recovery;
 #[path = "slash_commands.rs"]
@@ -1903,6 +1905,7 @@ pub struct ThreadPane {
     pending_jump_anchor: Option<SearchJumpAnchor>,
     expanded_file_records: HashSet<String>,
     pub composer: ComposerBuffer,
+    dictation: Option<dictation::Session>,
     pub pending_attachments: Vec<ComposerAttachment>,
     pub loading: bool,
     pub error_message: Option<String>,
@@ -2098,6 +2101,7 @@ impl ThreadPane {
             pending_jump_anchor: None,
             expanded_file_records: HashSet::new(),
             composer: ComposerBuffer::new(),
+            dictation: None,
             pending_attachments: Vec::new(),
             loading: false,
             error_message: None,
@@ -3083,6 +3087,9 @@ impl ThreadPane {
     }
 
     pub(crate) fn set_draft_scope_locked(&mut self, locked: bool) {
+        if locked {
+            self.dictation = None;
+        }
         let was_locked = self.draft_scope_locked;
         self.draft_scope_locked = locked;
         if was_locked && !locked {
@@ -3110,6 +3117,7 @@ impl ThreadPane {
     }
 
     pub fn suspend_send(&mut self) {
+        self.dictation = None;
         self.outbox.sync_recall(None, false, false);
         self.send_ready = false;
         self.displayed_session_id = None;
@@ -3129,6 +3137,7 @@ impl ThreadPane {
         }
         self.send_ready = true;
         if self.outbox.generation != generation {
+            self.dictation = None;
             self.outbox.sync_recall(None, false, false);
         }
         self.outbox.generation = generation;
@@ -3156,6 +3165,7 @@ impl ThreadPane {
         if next == self.outbox.active {
             return;
         }
+        self.dictation = None;
         self.outbox.recall = None;
         self.composer_drag.end_drag();
         self.expanded_send_files = None;
@@ -3870,11 +3880,13 @@ impl ThreadPane {
     }
 
     pub fn detach_send_origin(&mut self) {
+        self.dictation = None;
         self.outbox.recall = None;
         self.outbox.active = None;
     }
 
     pub fn discard_active_draft(&mut self) {
+        self.dictation = None;
         self.outbox.recall = None;
         self.composer_drag.end_drag();
         self.composer.clear();
@@ -4353,6 +4365,7 @@ impl ThreadPane {
     }
 
     pub fn begin_session_load(&mut self, sid: &str) {
+        self.dictation = None;
         self.composer_tools_open = false;
         self.new_task_draft = false;
         self.new_task_project_name = None;
@@ -4905,6 +4918,7 @@ impl ThreadPane {
     }
 
     pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dictation = None;
         self.context_menu = None;
         self.model_picker.close();
         self.search_open = true;
@@ -5044,6 +5058,9 @@ impl ThreadPane {
     }
 
     pub(crate) fn trigger_send(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.is_some() {
+            return;
+        }
         self.composer_tools_open = false;
         if self.draft_scope_locked || self.send_held_by_modal || self.is_session_archived() {
             return;
@@ -5987,8 +6004,8 @@ impl gpui::Element for ComposerInputHook {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         self.pane.update(cx, |pane, cx| {
-            let old = crate::composer::ComposerLayout::from_input(pane.composer_bounds);
-            let next = crate::composer::ComposerLayout::from_input(Some(bounds));
+            let old = dictation::thread_layout(pane.composer_bounds);
+            let next = dictation::thread_layout(Some(bounds));
             if old.full != next.full || old.inline_tools != next.inline_tools {
                 pane.composer_tools_open = false;
             }
@@ -7825,7 +7842,7 @@ impl Render for ThreadPane {
 
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
-        let layout = crate::composer::ComposerLayout::from_input(self.composer_bounds);
+        let layout = dictation::thread_layout(self.composer_bounds);
         let pane_for_attach = cx.entity().clone();
         let pane_for_remove = cx.entity().clone();
         let mut composer_card = render_composer_card(palette, composer_focused)
@@ -8004,8 +8021,10 @@ impl Render for ThreadPane {
                         scroll_y: self.composer_scroll_y,
                     }),
             )
-            .children(tray)
-            .child(
+            .children(tray.filter(|_| self.dictation.is_none()))
+            .child(if let Some(session) = &self.dictation {
+                self.dictation_toolbar(session, layout, palette, cx)
+            } else {
                 layout
                     .toolbar()
                     .when_some(self.layout_probe.clone(), |el, probe| {
@@ -8084,38 +8103,46 @@ impl Render for ThreadPane {
                                                 },
                                             ),
                                     )
-                                    .when_some(self.active_account_label.clone(), |bar, acct_label| {
-                                        let can_switch = self.can_switch_account_new_session;
-                                        let on_new = self.on_open_new_session.clone();
-                                        let badge_text = if can_switch {
-                                            format!("계정: {acct_label} · 전환")
-                                        } else {
-                                            format!("계정: {acct_label}")
-                                        };
-                                        bar.child(
-                                            div()
-                                                .id("thread-active-account-badge")
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .px(px(space::S2U))
-                                                .py(px(space::S0_5U))
-                                                .rounded(px(radius::SM))
-                                                .bg(rgb(palette.s2))
-                                                .border_1()
-                                                .border_color(rgba(palette.line))
-                                                .text_size(px(type_scale::XS2))
-                                                .text_color(rgb(palette.text_secondary))
-                                                .when(can_switch, |btn| {
-                                                    btn.cursor_pointer().on_click(move |_, _, _| {
-                                                        on_new();
+                                    .when_some(
+                                        self.active_account_label.clone(),
+                                        |bar, acct_label| {
+                                            let can_switch = self.can_switch_account_new_session;
+                                            let on_new = self.on_open_new_session.clone();
+                                            let badge_text = if can_switch {
+                                                format!("계정: {acct_label} · 전환")
+                                            } else {
+                                                format!("계정: {acct_label}")
+                                            };
+                                            bar.child(
+                                                div()
+                                                    .id("thread-active-account-badge")
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .px(px(space::S2U))
+                                                    .py(px(space::S0_5U))
+                                                    .rounded(px(radius::SM))
+                                                    .bg(rgb(palette.s2))
+                                                    .border_1()
+                                                    .border_color(rgba(palette.line))
+                                                    .text_size(px(type_scale::XS2))
+                                                    .text_color(rgb(palette.text_secondary))
+                                                    .when(can_switch, |btn| {
+                                                        btn.cursor_pointer().on_click(
+                                                            move |_, _, _| {
+                                                                on_new();
+                                                            },
+                                                        )
                                                     })
-                                                })
-                                                .child(badge_text),
-                                        )
-                                    })
+                                                    .child(badge_text),
+                                            )
+                                        },
+                                    )
                                 },
                             )
                             .children(usage)
+                            .when(!lookup && self.can_dictate(), |bar| {
+                                bar.child(self.microphone(layout, palette, cx))
+                            })
                             .child(
                                 if should_render_thread_composer_stop(
                                     lookup,
@@ -8154,8 +8181,8 @@ impl Render for ThreadPane {
                                         ))
                                 },
                             ),
-                    ),
-            );
+                    )
+            });
 
         if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
             let mut approvals_col = div()

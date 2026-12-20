@@ -157,6 +157,19 @@ if [ "$(uname -s)" = "Darwin" ]; then
   cc -o "$TMP_ROOT/stub-bin" "$TMP_ROOT/stub.c"
   codesign --remove-signature "$TMP_ROOT/stub-bin"
 
+  VOICE_APP="$TMP_ROOT/Dictation.app"
+  build_synthetic_bundle "$VOICE_APP" "$TMP_ROOT/stub-bin"
+  VOICE_BIN="$VOICE_APP/Contents/Resources/bin/af-dictation"
+  cp "$TMP_ROOT/stub-bin" "$VOICE_BIN"
+  run_capture env SIGN_REQUIRE_DEVELOPER_ID=0 CODESIGN_IDENTITY=- sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$VOICE_APP"
+  assert_eq "$RUN_STATUS" "0" "signing succeeds with dictation"
+  assert_contains "$RUN_OUT" "PASS: verified 5 Mach-O binaries" "verifies dictation helper too"
+  VOICE_ENT="$(codesign -d --entitlements - --xml "$VOICE_BIN" 2>/dev/null)"
+  assert_contains "$VOICE_ENT" "com.apple.security.device.audio-input" "dictation requests microphone"
+  assert_not_contains "$VOICE_ENT" "com.apple.security.automation.apple-events" "dictation cannot automate other apps"
+  PARENT_ENT="$(codesign -d --entitlements - --xml "$VOICE_APP" 2>/dev/null)"
+  assert_not_contains "$PARENT_ENT" "com.apple.security.device.audio-input" "parent has no microphone entitlement"
+
   TEST_APP="$TMP_ROOT/AgentFlow.app"
   build_synthetic_bundle "$TEST_APP" "$TMP_ROOT/stub-bin"
 

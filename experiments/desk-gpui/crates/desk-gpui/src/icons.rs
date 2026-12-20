@@ -17,6 +17,7 @@ pub enum IconName {
     Folder,
     Settings,
     ArrowUp,
+    Mic,
     Sessions,
     Bots,
     BotCharacter,
@@ -56,11 +57,12 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 40] = [
+    pub const ALL: [IconName; 41] = [
         IconName::Home,
         IconName::Folder,
         IconName::Settings,
         IconName::ArrowUp,
+        IconName::Mic,
         IconName::Sessions,
         IconName::Bots,
         IconName::BotCharacter,
@@ -115,6 +117,7 @@ impl IconName {
             IconName::Folder => "icons/folder.svg",
             IconName::Settings => "icons/settings.svg",
             IconName::ArrowUp => "icons/arrow-up.svg",
+            IconName::Mic => "icons/mic.svg",
             IconName::Sessions => "icons/sessions.svg",
             IconName::Bots => "icons/bots.svg",
             IconName::BotCharacter => "icons/bot-character.svg",
@@ -160,6 +163,7 @@ impl IconName {
             IconName::Folder => include_bytes!("../../../assets/icons/folder.svg"),
             IconName::Settings => include_bytes!("../../../assets/icons/settings.svg"),
             IconName::ArrowUp => include_bytes!("../../../assets/icons/arrow-up.svg"),
+            IconName::Mic => include_bytes!("../../../assets/icons/mic.svg"),
             IconName::Sessions => include_bytes!("../../../assets/icons/sessions.svg"),
             IconName::Bots => include_bytes!("../../../assets/icons/bots.svg"),
             IconName::BotCharacter => include_bytes!("../../../assets/icons/bot-character.svg"),

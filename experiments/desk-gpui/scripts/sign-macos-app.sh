@@ -123,7 +123,11 @@ if [ -d "$RESOURCES_DIR/bin" ]; then
   while IFS= read -r bundled_bin; do
     if [ -f "$bundled_bin" ] && [ ! -L "$bundled_bin" ]; then
       CODESIGN_REQUIRE_ENTITLEMENTS=0
-      codesign_target "$bundled_bin" || exit 1
+      if [ "$bundled_bin" = "$RESOURCES_DIR/bin/af-dictation" ]; then
+        codesign_target "$bundled_bin" "$ROOT_DIR/signing/AgentFlowDictation.entitlements" dictation || exit 1
+      else
+        codesign_target "$bundled_bin" || exit 1
+      fi
     fi
   done < "$TMP_LIST"
 fi

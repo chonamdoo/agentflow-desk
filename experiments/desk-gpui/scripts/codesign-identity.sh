@@ -426,6 +426,10 @@ is_approved_s31_entitlement_key() {
       esac
       return 1
       ;;
+    dictation)
+      [ "$ent_key" = "com.apple.security.device.audio-input" ]
+      return
+      ;;
     helper|binary)
       return 1
       ;;
