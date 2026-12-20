@@ -952,6 +952,7 @@ public struct BotLiveRunView: View {
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let state = viewModel.sessionState
+        let activities = viewModel.visibleActivities(hostId: hostId, botId: botId, conversationId: activeConversationId)
         let isPaused = botSummary?.state == .paused
         let canSend = canCompose && !sending && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
         let header = Self.headerState(
@@ -1132,7 +1133,7 @@ public struct BotLiveRunView: View {
                     )
                 }
 
-                ForEach(state.activities, id: \.exactId) { activity in
+                ForEach(activities, id: \.exactId) { activity in
                     if let block = GenUiActivityMapper.block(from: activity, agentName: botName) {
                         let submissionKey = hostId.map {
                             GenUiSubmission.storageKey(hostId: $0, botId: botId, blockId: block.id)
@@ -1341,8 +1342,12 @@ public struct BotLiveRunView: View {
             )
             #endif
         }
+        .task(id: viewModel.cardQuery) {
+            await viewModel.refreshSavedCards()
+        }
         .refreshable {
             onRefreshMessages?()
+            await viewModel.refreshSavedCards()
             if dashboardMemoryClient != nil {
                 await loadDashboardAndMemory()
             }

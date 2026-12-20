@@ -210,6 +210,51 @@ public final class BotLiveStreamViewModel {
     private let recoveryPolicy: AgUiReconnectPolicy
     private var cardSource: CardSource?
     private var recoveryTask: Task<Void, Never>?
+    private var savedCards: [AgUiActivityItem] = []
+    private var savedConversation: String?
+    private var savedCardsUnavailable = true
+    @ObservationIgnored private var cardRead = 0
+
+    struct CardQuery: Equatable {
+        let thread: GenUiThread
+        let conversation: String?
+        let revision: Int
+    }
+
+    var cardQuery: CardQuery? {
+        guard sessionState.connectionStatus == .connected, let cardSource else { return nil }
+        return CardQuery(
+            thread: cardSource.thread, conversation: sessionState.activeConversationId, revision: sessionState.botChatRevision
+        )
+    }
+
+    func refreshSavedCards() async {
+        guard let source = cardSource, let query = cardQuery else { return }
+        cardRead += 1
+        let request = cardRead
+        do {
+            let list = try await cardClient.fetchGenUiCards(host: source.host, botId: source.thread.botId)
+            guard !Task.isCancelled, cardRead == request, query == cardQuery, cardSource?.matches(source) == true else { return }
+            savedCards = list.activities(for: query.thread.botId, conversationId: query.conversation)
+            savedConversation = query.conversation
+            savedCardsUnavailable = false
+        } catch {
+            guard !Task.isCancelled, cardRead == request, query == cardQuery else { return }
+            savedCardsUnavailable = true
+            switch error {
+            case DomainError.networkFailure, DomainError.transportFailure: break
+            default: savedCards = []
+            }
+        }
+    }
+
+    func visibleActivities(hostId: String?, botId: String, conversationId: String?) -> [AgUiActivityItem] {
+        let current = sessionState.activities
+        guard let source = cardSource, source.thread.hostId == hostId, source.thread.botId == botId,
+              savedConversation == conversationId, sessionState.activeConversationId == conversationId else { return current }
+        let known = Set(current.map(\.exactId))
+        return current + savedCards.filter { !known.contains($0.exactId) }
+    }
 
     private struct CardSource {
         let host: RemoteHostProfile
@@ -296,6 +341,10 @@ public final class BotLiveStreamViewModel {
 
     public func isSubmissionHeld(_ activity: AgUiActivityItem, onHost hostId: String? = nil) -> Bool {
         guard let cardSource, hostId == nil || hostId == cardSource.thread.hostId else { return true }
+        if !sessionState.activities.contains(where: { $0.exactId == activity.exactId }) {
+            guard !savedCardsUnavailable, cardQuery != nil, savedConversation == sessionState.activeConversationId,
+                  savedCards.contains(activity) else { return true }
+        }
         return cardAuthority.isHeld(activity, in: cardSource.thread)
     }
 
@@ -351,6 +400,9 @@ public final class BotLiveStreamViewModel {
     }
 
     public func disconnect() {
+        cardRead += 1
+        savedCards = []
+        savedCardsUnavailable = true
         streamTask?.cancel()
         streamTask = nil
         progressStreamTask?.cancel()

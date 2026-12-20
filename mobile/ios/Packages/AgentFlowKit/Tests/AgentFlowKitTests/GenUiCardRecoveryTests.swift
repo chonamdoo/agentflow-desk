@@ -956,6 +956,55 @@ final class GenUiCardRecoveryTests: XCTestCase {
     }
 
     @MainActor
+    func testSavedCardsLoadByHostBotAndConversationWithoutReplacingLiveOrReplaying() async throws {
+        let (view, _, cards) = try await makeLiveView()
+        defer { view.disconnect(); cards.finish() }
+        let first = Task { await view.refreshSavedCards() }
+        try await waitUntil { cards.requestCount == 1 }
+        let second = Task { await view.refreshSavedCards() }
+        try await waitUntil { cards.requestCount == 2 }
+        cards.answerOldest(.success(try list(content("stale"))))
+        await first.value
+        func visible(_ conversation: String? = nil, host: String? = nil, bot: String = "bot-a") -> [AgUiActivityItem] {
+            view.visibleActivities(hostId: host ?? thread.hostId, botId: bot, conversationId: conversation)
+        }
+        XCTAssertEqual(visible().count, 2)
+        cards.answerOldest(.success(try list(
+            content("stored"), content("gen_1", title: "stale"), content("sent", status: "submitted"),
+            content("other", extra: #","conversationId":"abc""#), content("closed", status: "cancelled")
+        )))
+        await second.value
+        XCTAssertEqual(visible().map(\.id), ["genui:gen_1", "genui:gen_2", "genui:stored", "genui:sent"])
+        XCTAssertEqual(visible().prefix(2).map(\.content), view.sessionState.activities.map(\.content))
+        XCTAssertTrue(view.isSubmissionHeld(try XCTUnwrap(visible().last)))
+        XCTAssertFalse(view.isSubmissionHeld(visible()[2]))
+        let failed = Task { await view.refreshSavedCards() }
+        try await waitUntil { cards.requestCount == 3 }
+        cards.answerOldest(.failure(DomainError.networkFailure("offline")))
+        await failed.value
+        XCTAssertEqual(visible().count, 4)
+        XCTAssertTrue(view.isSubmissionHeld(visible()[2]))
+        XCTAssertEqual(visible("xyz").count, 2)
+        XCTAssertEqual(visible(host: "other").count, 2)
+        XCTAssertEqual(visible(bot: "bot-b").count, 2)
+        view.updateActiveConversationId("abc")
+        XCTAssertEqual(visible("abc").count, 2)
+        let reload = Task { await view.refreshSavedCards() }
+        try await waitUntil { cards.requestCount == 4 }
+        cards.answerOldest(.success(try list(
+            content("stored"), content("other", extra: #","conversationId":"abc""#)
+        )))
+        await reload.value
+        XCTAssertEqual(visible("abc").map(\.id), ["genui:gen_1", "genui:gen_2", "genui:other"])
+        let last = Task { await view.refreshSavedCards() }
+        try await waitUntil { cards.requestCount == 5 }
+        view.disconnect()
+        cards.answerOldest(.success(try list(content("late"))))
+        await last.value
+        XCTAssertEqual(visible().count, 2)
+    }
+
+    @MainActor
     func testTheLiveViewReleasesOnlyOpenCardsItAlreadyShows() async throws {
         let (view, stream, cards) = try await makeLiveView()
         let before = view.sessionState.activities
