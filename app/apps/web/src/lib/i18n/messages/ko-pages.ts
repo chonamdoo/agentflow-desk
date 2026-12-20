@@ -513,6 +513,9 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "addProject.addError": "프로젝트를 추가하지 못했습니다",
   "remoteDisconnect.actionsDisabled":
     "원격 SSH 연결이 복구될 때까지 상태를 바꾸는 작업이 비활성화됩니다.",
+  "thread.notFound": "세션을 찾을 수 없습니다.",
+  "thread.lookupFailed": "세션을 불러오지 못했습니다.",
+  "thread.searchHint": "보관된 세션도 대화 기록에서 검색할 수 있습니다.",
   "thread.stop": "답변 멈추기",
   "thread.turnStopped": "답변을 멈췄습니다",
   "thread.archivedSuffix": " · 보관됨",
