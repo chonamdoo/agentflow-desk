@@ -134,6 +134,8 @@ use std::sync::{
 
 struct Login {
     kind: String,
+    write_scope: bool,
+    target_connection: Option<Link>,
     instance: Option<String>,
     cancelled: Arc<AtomicBool>,
     owner: Owner,
@@ -251,6 +253,10 @@ struct Start {
     client_secret: Option<String>,
     #[serde(default)]
     remember_secrets: bool,
+    #[serde(default)]
+    write_scope: bool,
+    #[serde(default)]
+    connection_id: Option<String>,
 }
 
 async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Value> {
@@ -258,7 +264,26 @@ async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Val
     if !input.personal {
         return Err(Error::Invalid);
     }
-    let scope = required_scope(&input.kind)?;
+    let scopes = required_scopes(&input.kind, input.write_scope)?;
+    let target_connection = match input.connection_id.as_deref() {
+        Some(conn_id) => {
+            if !input.write_scope
+                || input.kind != "google_calendar"
+                || !crate::personal_connections::identifier(conn_id)
+            {
+                return Err(Error::Invalid);
+            }
+            let link = ctx
+                .db
+                .oauth_link(&owner, cid, conn_id)
+                .map_err(|_| Error::Missing)?;
+            if link.kind != "google_calendar" {
+                return Err(Error::Invalid);
+            }
+            Some(link)
+        }
+        None => None,
+    };
     let instance = ctx
         .db
         .google_source(&owner, cid, &input.kind)
@@ -291,12 +316,13 @@ async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Val
         .map_err(|_| Error::Temporary)?
         .to_string();
     let redirect = format!("http://{host}/oauth/callback");
+    let scope_param = scopes.join(" ");
     let mut url = Url::parse(auth).map_err(|_| Error::Invalid)?;
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", &client)
         .append_pair("redirect_uri", &redirect)
-        .append_pair("scope", &format!("openid {scope}"))
+        .append_pair("scope", &scope_param)
         .append_pair("include_granted_scopes", "false")
         .append_pair("state", &nonce)
         .append_pair("access_type", "offline")
@@ -317,7 +343,7 @@ async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Val
     if map.len() >= 64 {
         return Err(Error::Temporary);
     }
-    let response = json!({"state":nonce,"session":session.as_str(),"redirectUri":redirect,"authorizeUrl":url.as_str(),"expiresAt":now_millis()+600000,"scopes":["openid",scope],"mode":"loopback"});
+    let response = json!({"state":nonce,"session":session.as_str(),"redirectUri":redirect,"authorizeUrl":url.as_str(),"expiresAt":now_millis()+600000,"scopes":scopes,"mode":"loopback"});
     let (tx, callback) = oneshot::channel();
     let state = nonce.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -339,6 +365,8 @@ async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Val
         nonce,
         Login {
             kind: input.kind,
+            write_scope: input.write_scope,
+            target_connection,
             instance,
             cancelled,
             owner,
@@ -517,25 +545,44 @@ fn legacy_kind() -> String {
     "gmail".into()
 }
 
-fn required_scope(kind: &str) -> ResultOf<&'static str> {
-    match kind {
-        "gmail" => Ok(READ),
-        "google_calendar" => Ok(calendar::SCOPE),
+fn required_scopes(kind: &str, write_scope: bool) -> ResultOf<&'static [&'static str]> {
+    match (kind, write_scope) {
+        ("gmail", false) => Ok(&["openid", READ]),
+        ("google_calendar", false) => Ok(&["openid", calendar::SCOPE]),
+        ("google_calendar", true) => Ok(&["openid", calendar::SCOPE, calendar::WRITE_SCOPE]),
         _ => Err(Error::Invalid),
     }
 }
 
-fn valid_scopes(grant: &Grant) -> bool {
-    let Ok(scope) = required_scope(&grant.kind) else {
-        return false;
-    };
-    ["openid", scope]
-        .iter()
-        .all(|required| grant.scopes.iter().any(|v| v == required))
-        && (grant.kind != "google_calendar" || grant.scopes.len() == 2)
+fn valid_exact_scopes(scopes: &[String], expected: &[&str]) -> bool {
+    scopes.len() == expected.len()
+        && expected
+            .iter()
+            .all(|required| scopes.iter().any(|v| v == required))
 }
 
-async fn update(ctx: &Batch3Context<'_>, mut grant: Grant, data: Value) -> ResultOf<Grant> {
+fn valid_scopes(grant: &Grant) -> bool {
+    match grant.kind.as_str() {
+        "gmail" => ["openid", READ]
+            .iter()
+            .all(|required| grant.scopes.iter().any(|v| v == required)),
+        "google_calendar" => {
+            valid_exact_scopes(&grant.scopes, &["openid", calendar::SCOPE])
+                || valid_exact_scopes(
+                    &grant.scopes,
+                    &["openid", calendar::SCOPE, calendar::WRITE_SCOPE],
+                )
+        }
+        _ => false,
+    }
+}
+
+async fn update(
+    ctx: &Batch3Context<'_>,
+    mut grant: Grant,
+    data: Value,
+    write_scope: bool,
+) -> ResultOf<Grant> {
     if !data["token_type"]
         .as_str()
         .is_some_and(|v| v.eq_ignore_ascii_case("bearer"))
@@ -561,7 +608,13 @@ async fn update(ctx: &Batch3Context<'_>, mut grant: Grant, data: Value) -> Resul
             .map(str::to_owned)
             .collect();
     }
-    if !valid_scopes(&grant) {
+    let expected = required_scopes(&grant.kind, write_scope)?;
+    let scopes_ok = if grant.kind == "google_calendar" {
+        valid_exact_scopes(&grant.scopes, expected)
+    } else {
+        valid_scopes(&grant)
+    };
+    if !scopes_ok {
         return Err(Error::Scope);
     }
     let url = endpoint(ctx, "https://openidconnect.googleapis.com/v1/userinfo");
@@ -696,6 +749,70 @@ pub(crate) fn google_access(
     Ok((Zeroizing::new(grant.access.clone()), observed))
 }
 
+pub(crate) fn google_calendar_write_access(
+    ctx: &Batch3Context<'_>,
+    connection_id: &str,
+    expected_account: Option<&str>,
+) -> Result<Zeroizing<String>, (StatusCode, &'static str, String)> {
+    let vault = ctx.state.vault().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "protected_storage_unavailable",
+            "Protected storage unavailable".to_string(),
+        )
+    })?;
+    let raw = vault
+        .get_secret(&format!("personal.{connection_id}"))
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                "reauth_required",
+                "Personal calendar credentials are missing".to_string(),
+            )
+        })?;
+    let grant: Grant = serde_json::from_str(&raw).map_err(|_| {
+        (
+            StatusCode::CONFLICT,
+            "reauth_required",
+            "Personal calendar credentials are unreadable".to_string(),
+        )
+    })?;
+    if grant.kind != "google_calendar" {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "Calendar write OAuth scope is required".to_string(),
+        ));
+    }
+    if let Some(acct) = expected_account
+        && grant.subject != acct
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "permission_changed",
+            "Personal calendar account does not match approved action".to_string(),
+        ));
+    }
+    if !valid_exact_scopes(
+        &grant.scopes,
+        &["openid", calendar::SCOPE, calendar::WRITE_SCOPE],
+    ) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "Explicit calendar write OAuth scope is required".to_string(),
+        ));
+    }
+    if grant.expires <= now_millis() || grant.access.trim().is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            "reauth_required",
+            "Personal calendar OAuth token expired".to_string(),
+        ));
+    }
+    Ok(Zeroizing::new(grant.access.clone()))
+}
+
 async fn complete(
     ctx: &Batch3Context<'_>,
     owner: &Owner,
@@ -725,7 +842,11 @@ async fn complete(
         ctx,
         Grant {
             kind: login.kind.clone(),
-            subject: String::new(),
+            subject: login
+                .target_connection
+                .as_ref()
+                .map(|link| link.subject.clone())
+                .unwrap_or_default(),
             client: login.client.clone(),
             secret: secret.map(str::to_owned),
             access: String::new(),
@@ -735,10 +856,25 @@ async fn complete(
             remember: login.remember,
         },
         response,
+        login.write_scope,
     )
     .await?;
     if login.expires <= Instant::now() {
         return Err(Error::Expired);
+    }
+    if let Some(ref link) = login.target_connection {
+        let result = ctx
+            .db
+            .upgrade_google_oauth_connection(link, &grant.subject, || {
+                grant.save(vault, &link.id).map_err(|_| DbError::Poisoned)?;
+                ctx.state.personal_oauth.retire(&link.id);
+                Ok(())
+            });
+        return match result {
+            Ok(()) => Ok(Some(grant.public(&link.id))),
+            Err(DbError::Conflict { .. }) => Err(Error::Changed),
+            Err(_) => Err(Error::Storage),
+        };
     }
     let mut saved = None;
     let result = ctx.db.link_google_service(
@@ -868,7 +1004,9 @@ async fn refresh_once(
         }
         result => result?,
     };
-    let grant = match update(ctx, grant, response).await {
+    let had_write =
+        grant.kind == "google_calendar" && grant.scopes.iter().any(|s| s == calendar::WRITE_SCOPE);
+    let grant = match update(ctx, grant, response, had_write).await {
         Err(error @ (Error::Scope | Error::Expired)) => {
             ctx.db
                 .suspend_personal_oauth(link)

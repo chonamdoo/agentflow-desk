@@ -80,7 +80,7 @@ pub(super) async fn handle(ctx: &Batch3Context<'_>, path: &str) -> Response<Full
         let configured = rt::env_oauth_client_pair("gmail").0.is_some();
         let services = json!([
             {"kind":"gmail","configured":configured,"scopes":["openid",rt::GMAIL_READ_SCOPE],"operations":["mail.list","mail.read"]},
-            {"kind":"google_calendar","configured":configured,"scopes":["openid",crate::personal_connections::calendar::SCOPE],"operations":["calendar.availability"]}
+            {"kind":"google_calendar","configured":configured,"scopes":["openid",crate::personal_connections::calendar::SCOPE],"writeScopes":["openid",crate::personal_connections::calendar::SCOPE,crate::personal_connections::calendar::WRITE_SCOPE],"operations":["calendar.availability"],"writeOperations":["calendar.create"]}
         ]);
         run_db(ctx.db, move |db| {
             db.personal_management(

@@ -833,3 +833,57 @@ async fn g10_outbound_send_execute_blocks_revoked_binding_and_estop() {
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn personal_calendar_write_consent_and_management_e2e() {
+    let h = Harness::start("g10-cal-write").await;
+    let p = h.port();
+
+    let (st, mgmt) = req_json(p, "GET", "/api/personal-connections/management", None).await;
+    assert_eq!(st, StatusCode::OK, "{mgmt}");
+    let gcal = mgmt["services"]
+        .as_array()
+        .expect("services array")
+        .iter()
+        .find(|s| s["kind"] == "google_calendar")
+        .expect("google_calendar service");
+    assert_eq!(gcal["operations"], json!(["calendar.availability"]));
+    assert_eq!(gcal["writeOperations"], json!(["calendar.create"]));
+    let write_scopes = gcal["writeScopes"].as_array().expect("writeScopes");
+    assert!(write_scopes.contains(&json!("https://www.googleapis.com/auth/calendar.events")));
+
+    let (st, flow) = req_json(
+        p,
+        "POST",
+        "/api/connectors/gcal-e2e-write/oauth/start",
+        Some(json!({
+            "personal": true,
+            "kind": "google_calendar",
+            "clientId": "e2e-cal-client",
+            "writeScope": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{flow}");
+    assert!(
+        flow["scopes"]
+            .as_array()
+            .expect("scopes")
+            .contains(&json!("https://www.googleapis.com/auth/calendar.events"))
+    );
+
+    let (st, _) = req_json(
+        p,
+        "POST",
+        "/api/connectors/gcal-e2e-write/oauth/cancel",
+        Some(json!({
+            "personal": true,
+            "state": flow["state"],
+            "session": flow["session"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    h.shutdown().await;
+}
