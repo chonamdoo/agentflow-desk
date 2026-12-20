@@ -877,6 +877,8 @@ public struct RootView: View {
                 initialPage: route == .workflowSettings ? .flow : route == .connectionSettings ? .connectors : nil
             )
                 .onAppear { stores.bots.send(.loadConnectors) }
+        case .personalDevice:
+            SettingsPersonalDeviceGate(connection: stores.connection)
         case .appUpdates:
             AppUpdateView(
                 store: stores.appUpdates,

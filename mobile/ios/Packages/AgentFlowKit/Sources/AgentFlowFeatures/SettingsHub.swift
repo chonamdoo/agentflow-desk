@@ -10,6 +10,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
     case accounts = "모델과 계정"
     case codeReview = "코드 리뷰"
     case approvedMemory = "승인한 기억"
+    case personalDevice = "개인 비서 기기·외부 작업"
     case images = "이미지 생성"
     case permissions = "권한과 프로젝트"
     case bots = "봇 관리"
@@ -31,7 +32,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
     var group: Group {
         switch self {
         case .general, .notifications, .shortcuts: .personal
-        case .accounts, .codeReview, .approvedMemory, .images, .permissions, .bots, .connectors, .flow: .workspace
+        case .accounts, .codeReview, .approvedMemory, .personalDevice, .images, .permissions, .bots, .connectors, .flow: .workspace
         case .usage, .device, .diagnostics, .about: .system
         }
     }
@@ -44,6 +45,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         case .accounts: "역할별 기본 모델 · 구독 · 대체 계정"
         case .codeReview: "병렬 리뷰 · 리뷰어 슬롯 · 정족수 · 대체 순서"
         case .approvedMemory: "다음 대화 지속 기억 · 원문 확인 · 철회 · 감사 기록"
+        case .personalDevice: "기기 일정·연락처 최소 공유 · 외부 작업 승인 · 웹 인계"
         case .images: "이미지 생성 엔진 · 일일 한도"
         case .permissions: "모바일 권한 · 프로젝트 기본값 · 확인 기준"
         case .bots: "봇 목록 · 이름과 색상 · 캐릭터"
@@ -355,7 +357,7 @@ struct PreferenceControls: View {
             .buttonStyle(TactileCardButtonStyle())
             .accessibilityIdentifier("settings-device-app-updates")
             Text("앱 업데이트는 이 기기에 설치한 배포 경로(\(installed.channel.displayName))에서 확인하세요.").font(.footnote)
-        case .flow, .diagnostics, .usage, .connectors, .about, .codeReview, .approvedMemory:
+        case .flow, .diagnostics, .usage, .connectors, .about, .codeReview, .approvedMemory, .personalDevice:
             EmptyView()
         }
     }

@@ -1,0 +1,770 @@
+import AgentFlowData
+import AgentFlowDomain
+import Foundation
+import Observation
+
+public struct PersonalConsentPreview: Identifiable, Sendable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
+    public let request: PersonalDevicePendingRequest
+    public let payload: PersonalDeviceResponsePayload
+    public let token: PersonalResponseToken
+    public let windowDescription: String?
+    public let sharedFieldLabels: [String]
+    public let busyIntervalCount: Int?
+
+    public var id: String { request.requestId }
+
+    public init(
+        request: PersonalDevicePendingRequest,
+        payload: PersonalDeviceResponsePayload,
+        token: PersonalResponseToken,
+        windowDescription: String?,
+        sharedFieldLabels: [String],
+        busyIntervalCount: Int?
+    ) {
+        self.request = request
+        self.payload = payload
+        self.token = token
+        self.windowDescription = windowDescription
+        self.sharedFieldLabels = sharedFieldLabels
+        self.busyIntervalCount = busyIntervalCount
+    }
+
+    public var description: String { "PersonalConsentPreview(requestId:\(request.requestId),kind:\(request.queryKind.rawValue))" }
+    public var debugDescription: String { "PersonalConsentPreview(requestId:\(request.requestId),kind:\(request.queryKind.rawValue))" }
+}
+
+public struct PersonalDeviceHeaderSlice: Sendable, Equatable {
+    public let scope: MobileScope?
+    public let isStandardVerified: Bool
+    public let isReadOnly: Bool
+    public let isLoading: Bool
+    public let isPresenceOnline: Bool
+    public let deviceId: String?
+    public let calendarAuth: PersonalCalendarAuthorizationState
+    public let capabilities: PersonalCapabilitiesSnapshot
+
+    public init(
+        scope: MobileScope?,
+        isStandardVerified: Bool,
+        isReadOnly: Bool,
+        isLoading: Bool,
+        isPresenceOnline: Bool,
+        deviceId: String?,
+        calendarAuth: PersonalCalendarAuthorizationState,
+        capabilities: PersonalCapabilitiesSnapshot
+    ) {
+        self.scope = scope
+        self.isStandardVerified = isStandardVerified
+        self.isReadOnly = isReadOnly
+        self.isLoading = isLoading
+        self.isPresenceOnline = isPresenceOnline
+        self.deviceId = deviceId
+        self.calendarAuth = calendarAuth
+        self.capabilities = capabilities
+    }
+}
+
+public struct PersonalDeviceConnectionsSlice: Sendable, Equatable {
+    public let connections: [PersonalConnectionAccessSummary]
+
+    public init(connections: [PersonalConnectionAccessSummary]) {
+        self.connections = connections
+    }
+}
+
+public struct PersonalDeviceQueriesSlice: Sendable, Equatable {
+    public let canShareData: Bool
+    public let calendarAuth: PersonalCalendarAuthorizationState
+    public let calendars: [PersonalCalendarDescriptor]
+    public let selectedCalendarIds: Set<String>
+    public let pendingQueries: [PersonalDevicePendingRequest]
+    public let isSubmitting: Bool
+
+    public init(
+        canShareData: Bool,
+        calendarAuth: PersonalCalendarAuthorizationState,
+        calendars: [PersonalCalendarDescriptor],
+        selectedCalendarIds: Set<String>,
+        pendingQueries: [PersonalDevicePendingRequest],
+        isSubmitting: Bool
+    ) {
+        self.canShareData = canShareData
+        self.calendarAuth = calendarAuth
+        self.calendars = calendars
+        self.selectedCalendarIds = selectedCalendarIds
+        self.pendingQueries = pendingQueries
+        self.isSubmitting = isSubmitting
+    }
+}
+
+public struct PersonalActionsSlice: Sendable, Equatable {
+    public let canApprove: Bool
+    public let actions: [PersonalActionRecord]
+    public let busyActionId: String?
+
+    public init(
+        canApprove: Bool,
+        actions: [PersonalActionRecord],
+        busyActionId: String?
+    ) {
+        self.canApprove = canApprove
+        self.actions = actions
+        self.busyActionId = busyActionId
+    }
+}
+
+public struct PersonalWebHandoffSlice: Sendable, Equatable {
+    public let status: PersonalWebHandoffStatus
+    public let isRefreshing: Bool
+
+    public init(status: PersonalWebHandoffStatus, isRefreshing: Bool) {
+        self.status = status
+        self.isRefreshing = isRefreshing
+    }
+}
+
+@MainActor
+@Observable
+public final class PersonalDeviceStore {
+    public private(set) var boundary: PersonalDeviceBoundaryKey
+    public private(set) var gate = PersonalResponseGate()
+    public private(set) var capabilities: PersonalCapabilitiesSnapshot = .unverified
+    public private(set) var connections: [PersonalConnectionAccessSummary] = []
+    public private(set) var pendingQueries: [PersonalDevicePendingRequest] = []
+    public private(set) var actions: [PersonalActionRecord] = []
+    public private(set) var webHandoffStatus: PersonalWebHandoffStatus = .ownerHostGuidance(capability: .unverified)
+    public private(set) var calendarAuth: PersonalCalendarAuthorizationState
+    public private(set) var availableCalendars: [PersonalCalendarDescriptor] = []
+    public private(set) var selectedCalendarIds: Set<String> = []
+    public private(set) var isPresenceOnline = false
+    public private(set) var deviceId: String?
+    public private(set) var isLoading = false
+    public private(set) var isSubmittingQuery = false
+    public private(set) var isRefreshingHandoff = false
+    public private(set) var busyActionId: String?
+    public private(set) var activeConsentPreview: PersonalConsentPreview?
+    public private(set) var activeContactPickerRequest: PersonalDevicePendingRequest?
+    public private(set) var statusBanner: String?
+    public private(set) var errorBanner: String?
+    public private(set) var isSceneActive = true
+    public private(set) var trackedWebSessionId: String?
+
+    @ObservationIgnored private let client: any PersonalDeviceClientProtocol
+    @ObservationIgnored private let calendarProvider: any PersonalCalendarBusyProviding
+    @ObservationIgnored private let biometrics: any BiometricAuthenticator
+    @ObservationIgnored private let now: @Sendable () -> Date
+    @ObservationIgnored private var activeCancels: [UUID: @Sendable () -> Void] = [:]
+
+    public init(
+        boundary: PersonalDeviceBoundaryKey,
+        client: any PersonalDeviceClientProtocol,
+        calendarProvider: any PersonalCalendarBusyProviding = EventKitCalendarBusyProvider(),
+        biometrics: any BiometricAuthenticator = LocalBiometricAuthenticator(),
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.boundary = boundary
+        self.client = client
+        self.calendarProvider = calendarProvider
+        self.biometrics = biometrics
+        self.now = now
+        let initialAuth = calendarProvider.authorizationState()
+        self.calendarAuth = initialAuth
+        if initialAuth.canReadBusyIntervals {
+            let calendars = calendarProvider.availableCalendars()
+            self.availableCalendars = calendars
+            self.selectedCalendarIds = Set(calendars.map(\.id))
+        }
+    }
+
+    public var canPerformMutations: Bool {
+        boundary.isStandardVerified && isSceneActive
+    }
+
+    public var headerSlice: PersonalDeviceHeaderSlice {
+        PersonalDeviceHeaderSlice(
+            scope: boundary.scope,
+            isStandardVerified: boundary.isStandardVerified,
+            isReadOnly: boundary.isReadOnly,
+            isLoading: isLoading,
+            isPresenceOnline: isPresenceOnline,
+            deviceId: deviceId,
+            calendarAuth: calendarAuth,
+            capabilities: capabilities
+        )
+    }
+
+    public var connectionsSlice: PersonalDeviceConnectionsSlice {
+        PersonalDeviceConnectionsSlice(connections: connections)
+    }
+
+    public var queriesSlice: PersonalDeviceQueriesSlice {
+        PersonalDeviceQueriesSlice(
+            canShareData: canPerformMutations,
+            calendarAuth: calendarAuth,
+            calendars: availableCalendars,
+            selectedCalendarIds: selectedCalendarIds,
+            pendingQueries: pendingQueries,
+            isSubmitting: isSubmittingQuery
+        )
+    }
+
+    public var actionsSlice: PersonalActionsSlice {
+        PersonalActionsSlice(
+            canApprove: canPerformMutations,
+            actions: actions,
+            busyActionId: busyActionId
+        )
+    }
+
+    public var webHandoffSlice: PersonalWebHandoffSlice {
+        PersonalWebHandoffSlice(
+            status: webHandoffStatus,
+            isRefreshing: isRefreshingHandoff
+        )
+    }
+
+    public func observeConnection(_ state: ConnectionState) {
+        let next = PersonalDeviceBoundaryKey(state)
+        guard next != boundary else { return }
+        boundary = next
+        let reason: PersonalDiscardReason = (next.profileId == nil || next.requiresRepair)
+            ? .deviceDisconnected
+            : .hostSwitched
+        invalidateAndDiscard(reason: reason, clearLoadedState: true)
+    }
+
+    public func observeScenePhase(isActive: Bool) {
+        guard isActive != isSceneActive else { return }
+        isSceneActive = isActive
+        if !isActive {
+            invalidateAndDiscard(reason: .sceneBackgrounded, clearLoadedState: false)
+        } else {
+            refreshCalendarAuthorization()
+        }
+    }
+
+    public func handlePermissionRevoked() {
+        refreshCalendarAuthorization()
+        invalidateAndDiscard(reason: .permissionRevoked, clearLoadedState: false)
+        errorBanner = "권한이 철회되어 진행 중인 요청과 응답을 즉시 폐기했습니다."
+    }
+
+    public func refreshCalendarAuthorization() {
+        let latest = calendarProvider.authorizationState()
+        let hadRead = calendarAuth.canReadBusyIntervals
+        calendarAuth = latest
+        if latest.canReadBusyIntervals {
+            let calendars = calendarProvider.availableCalendars()
+            availableCalendars = calendars
+            let validIds = Set(calendars.map(\.id))
+            if selectedCalendarIds.isEmpty {
+                selectedCalendarIds = validIds
+            } else {
+                selectedCalendarIds = selectedCalendarIds.intersection(validIds)
+            }
+        } else {
+            availableCalendars = []
+            selectedCalendarIds = []
+            if hadRead {
+                invalidateAndDiscard(reason: .permissionRevoked, clearLoadedState: false)
+                errorBanner = "캘린더 권한이 철회되어 대기 중인 공유 미리보기를 폐기했습니다."
+            }
+        }
+    }
+
+    public func requestCalendarAccess() async {
+        let updated = await calendarProvider.requestAccess()
+        calendarAuth = updated
+        if updated.canReadBusyIntervals {
+            let calendars = calendarProvider.availableCalendars()
+            availableCalendars = calendars
+            selectedCalendarIds = Set(calendars.map(\.id))
+            statusBanner = "캘린더 접근 상태를 확인했습니다: \(updated.localizedLabelKo)"
+        } else {
+            availableCalendars = []
+            selectedCalendarIds = []
+            errorBanner = updated.guidanceKo
+        }
+    }
+
+    public func toggleCalendarSelection(_ calendarId: String) {
+        if selectedCalendarIds.contains(calendarId) {
+            selectedCalendarIds.remove(calendarId)
+        } else {
+            selectedCalendarIds.insert(calendarId)
+        }
+    }
+
+    public func refreshOverview(webSessionId: String? = nil) async {
+        if let webSessionId {
+            trackedWebSessionId = webSessionId
+        }
+        guard boundary.profileId != nil, !boundary.requiresRepair else {
+            invalidateAndDiscard(reason: .deviceDisconnected, clearLoadedState: true)
+            return
+        }
+        let token = gate.begin()
+        isLoading = true
+        errorBanner = nil
+        let sessionToCheck = trackedWebSessionId
+        do {
+            let payload = try await runTracked { [client] in
+                try await client.fetchOverview(webSessionId: sessionToCheck)
+            }
+            guard gate.isCurrent(token) else { return }
+            let currentTime = now()
+            capabilities = payload.capabilities
+            connections = payload.connections
+            pendingQueries = payload.pendingQueries.filter { !$0.isExpired(at: currentTime) }
+            actions = payload.actions
+            webHandoffStatus = payload.webHandoffStatus
+            deviceId = payload.deviceId
+            isLoading = false
+        } catch {
+            guard gate.isCurrent(token) else { return }
+            isLoading = false
+            handleNetworkError(error)
+        }
+    }
+
+    public func setPresenceOnline(_ online: Bool, ttlSecs: UInt64 = 60) async {
+        guard canPerformMutations else {
+            gate.invalidate(reason: .scopeBlocked)
+            errorBanner = "보기 전용 또는 권한 미확인 기기에서는 기기 조회 상태를 변경할 수 없습니다."
+            return
+        }
+        let token = gate.begin()
+        errorBanner = nil
+        let supported: [PersonalQueryKind] = calendarAuth.canReadBusyIntervals
+            ? [.calendarBusy, .contactSelected]
+            : [.contactSelected]
+        do {
+            let state = try await runTracked { [client] in
+                try await client.updatePresence(
+                    online: online,
+                    supportedKinds: supported,
+                    ttlSecs: ttlSecs
+                )
+            }
+            guard gate.isCurrent(token) else { return }
+            deviceId = state.deviceId
+            isPresenceOnline = state.online
+            statusBanner = state.online ? "이 기기에서 조회 요청을 받을 수 있습니다." : "기기 조회 수신을 중지했습니다."
+        } catch {
+            guard gate.isCurrent(token) else { return }
+            handleNetworkError(error)
+        }
+    }
+
+    public func prepareCalendarConsent(for request: PersonalDevicePendingRequest) {
+        guard canPerformMutations else {
+            gate.invalidate(reason: .scopeBlocked)
+            errorBanner = "보기 전용 또는 권한 미확인 기기에서는 일정을 공유할 수 없습니다."
+            return
+        }
+        guard !request.isExpired(at: now()) else {
+            discardExpiredRequest(request.requestId)
+            return
+        }
+        guard case .calendarBusy(let scope) = request.scope else {
+            errorBanner = "일정 조회 요청 형식이 올바르지 않습니다."
+            return
+        }
+        refreshCalendarAuthorization()
+        guard calendarAuth.canReadBusyIntervals else {
+            errorBanner = calendarAuth.guidanceKo
+            return
+        }
+        guard !selectedCalendarIds.isEmpty else {
+            errorBanner = "조회할 캘린더를 하나 이상 선택하세요."
+            return
+        }
+        do {
+            let intervals = try calendarProvider.fetchBusyIntervals(
+                calendarIds: selectedCalendarIds,
+                scope: scope
+            )
+            let token = gate.begin()
+            activeConsentPreview = PersonalConsentPreview(
+                request: request,
+                payload: .calendarBusy(intervals),
+                token: token,
+                windowDescription: "\(scope.startISO) ~ \(scope.endISO) (\(scope.timeZone))",
+                sharedFieldLabels: ["일정 유무 시간 구간만 (제목·메모·장소 제외)"],
+                busyIntervalCount: intervals.count
+            )
+            errorBanner = nil
+        } catch {
+            errorBanner = (error as? DomainError)?.userFacingMessageKo ?? "일정 바쁨 시간대를 읽지 못했습니다."
+        }
+    }
+
+    public func beginContactSelection(for request: PersonalDevicePendingRequest) {
+        guard canPerformMutations else {
+            gate.invalidate(reason: .scopeBlocked)
+            errorBanner = "보기 전용 또는 권한 미확인 기기에서는 연락처를 공유할 수 없습니다."
+            return
+        }
+        guard !request.isExpired(at: now()) else {
+            discardExpiredRequest(request.requestId)
+            return
+        }
+        guard case .contactSelected = request.scope else {
+            errorBanner = "연락처 조회 요청 형식이 올바르지 않습니다."
+            return
+        }
+        activeContactPickerRequest = request
+        errorBanner = nil
+    }
+
+    public func completeContactSelection(
+        for request: PersonalDevicePendingRequest,
+        outcome: PersonalContactPickerOutcome
+    ) {
+        activeContactPickerRequest = nil
+        guard canPerformMutations else {
+            gate.invalidate(reason: .scopeBlocked)
+            errorBanner = "보기 전용 또는 권한 미확인 기기에서는 연락처를 공유할 수 없습니다."
+            return
+        }
+        guard !request.isExpired(at: now()) else {
+            discardExpiredRequest(request.requestId)
+            return
+        }
+        switch outcome {
+        case .selected(let payload):
+            let labels = payload.sortedFieldKeys.map(\.localizedLabelKo)
+            let token = gate.begin()
+            activeConsentPreview = PersonalConsentPreview(
+                request: request,
+                payload: .contactSelected(payload),
+                token: token,
+                windowDescription: nil,
+                sharedFieldLabels: labels,
+                busyIntervalCount: nil
+            )
+            errorBanner = nil
+        case .cancelled:
+            statusBanner = "연락처 선택을 취소했습니다. 공유된 항목은 0건입니다."
+        case .noMatchingFields:
+            errorBanner = "선택한 연락처에 요청된 필드가 없습니다. 공유된 항목은 0건입니다."
+        case .restricted:
+            errorBanner = "기기 정책으로 연락처 선택이 제한되어 있습니다."
+        case .denied:
+            errorBanner = "연락처 접근이 거부되었습니다."
+        case .unavailable:
+            errorBanner = "이 기기에서는 시스템 연락처 선택기를 열 수 없습니다."
+        }
+    }
+
+    public func cancelConsentPreview() {
+        activeConsentPreview = nil
+    }
+
+    public func confirmConsentAndSend() async {
+        guard let preview = activeConsentPreview else { return }
+        guard canPerformMutations else {
+            activeConsentPreview = nil
+            gate.invalidate(reason: .scopeBlocked)
+            errorBanner = "보기 전용 또는 권한 미확인 기기에서는 자료를 공유할 수 없습니다."
+            return
+        }
+        guard gate.isCurrent(preview.token) else {
+            activeConsentPreview = nil
+            return
+        }
+        guard !preview.request.isExpired(at: now()) else {
+            activeConsentPreview = nil
+            discardExpiredRequest(preview.request.requestId)
+            return
+        }
+        if preview.request.queryKind == .calendarBusy {
+            let currentAuth = calendarProvider.authorizationState()
+            calendarAuth = currentAuth
+            guard currentAuth.canReadBusyIntervals else {
+                invalidateAndDiscard(reason: .permissionRevoked, clearLoadedState: false)
+                errorBanner = "공유 직전 캘린더 권한이 철회되어 응답을 폐기했습니다."
+                return
+            }
+        }
+        isSubmittingQuery = true
+        errorBanner = nil
+        do {
+            let outcome = try await runTracked { [client] in
+                try await client.respondToQuery(
+                    request: preview.request,
+                    decision: .accepted,
+                    payload: preview.payload
+                )
+            }
+            guard gate.isCurrent(preview.token) else { return }
+            isSubmittingQuery = false
+            activeConsentPreview = nil
+            pendingQueries.removeAll { $0.requestId == preview.request.requestId }
+            statusBanner = outcome.recorded
+                ? "승인한 최소 범위만 전달했습니다."
+                : "요청 응답 상태를 확인하세요."
+        } catch {
+            guard gate.isCurrent(preview.token) else { return }
+            isSubmittingQuery = false
+            activeConsentPreview = nil
+            handleQuerySubmissionError(error, requestId: preview.request.requestId)
+        }
+    }
+
+    public func denyPendingQuery(_ request: PersonalDevicePendingRequest) async {
+        guard canPerformMutations else {
+            gate.invalidate(reason: .scopeBlocked)
+            errorBanner = "보기 전용 또는 권한 미확인 기기에서는 요청을 처리할 수 없습니다."
+            return
+        }
+        guard !request.isExpired(at: now()) else {
+            discardExpiredRequest(request.requestId)
+            return
+        }
+        let token = gate.begin()
+        isSubmittingQuery = true
+        errorBanner = nil
+        do {
+            _ = try await runTracked { [client] in
+                try await client.respondToQuery(
+                    request: request,
+                    decision: .denied,
+                    payload: nil
+                )
+            }
+            guard gate.isCurrent(token) else { return }
+            isSubmittingQuery = false
+            if activeConsentPreview?.request.requestId == request.requestId {
+                activeConsentPreview = nil
+            }
+            pendingQueries.removeAll { $0.requestId == request.requestId }
+            statusBanner = "기기 자료 조회 요청을 거절했습니다."
+        } catch {
+            guard gate.isCurrent(token) else { return }
+            isSubmittingQuery = false
+            handleQuerySubmissionError(error, requestId: request.requestId)
+        }
+    }
+
+    public func confirmActionApproval(_ action: PersonalActionRecord) async {
+        guard canPerformMutations else {
+            gate.invalidate(reason: .scopeBlocked)
+            errorBanner = "보기 전용 또는 권한 미확인 기기에서는 외부 작업을 승인할 수 없습니다."
+            return
+        }
+        guard action.state.isActionable else {
+            errorBanner = "이미 처리된 작업입니다: \(action.state.localizedLabelKo)"
+            return
+        }
+        guard !action.isExpired(at: now()) else {
+            errorBanner = "승인 요청이 만료되었습니다."
+            return
+        }
+        let token = gate.begin()
+        busyActionId = action.actionId
+        errorBanner = nil
+
+        let reason = "\(action.actionKind?.localizedLabelKo ?? action.rawActionKind) 외부 작업 승인 확인"
+        let bioResult = await biometrics.authenticate(reason: reason)
+        guard gate.isCurrent(token) else { return }
+        if case .failure(let bioError) = bioResult {
+            busyActionId = nil
+            errorBanner = bioError.userFacingMessageKo
+            return
+        }
+
+        do {
+            let latest = try await runTracked { [client] in
+                try await client.fetchPersonalAction(actionId: action.actionId)
+            }
+            guard gate.isCurrent(token) else { return }
+            replaceAction(latest)
+            guard latest.state.isActionable else {
+                busyActionId = nil
+                statusBanner = "다른 기기에서 이미 처리되었습니다: \(latest.state.localizedLabelKo)"
+                return
+            }
+            guard action.matchesApprovalBinding(latest) else {
+                busyActionId = nil
+                errorBanner = "승인 직전 계정 또는 작업 내용이 변경되어 승인을 중단했습니다. 내용을 다시 확인하세요."
+                return
+            }
+            let approved = try await runTracked { [client] in
+                try await client.approvePersonalAction(latest)
+            }
+            guard gate.isCurrent(token) else { return }
+            replaceAction(approved)
+            busyActionId = nil
+            statusBanner = "외부 작업을 승인했습니다: \(approved.state.localizedLabelKo)"
+        } catch {
+            guard gate.isCurrent(token) else { return }
+            busyActionId = nil
+            handleNetworkError(error)
+        }
+    }
+
+    public func rejectAction(_ action: PersonalActionRecord, reason: String? = nil) async {
+        guard canPerformMutations else {
+            gate.invalidate(reason: .scopeBlocked)
+            errorBanner = "보기 전용 또는 권한 미확인 기기에서는 외부 작업을 거절할 수 없습니다."
+            return
+        }
+        guard action.state.isActionable else {
+            errorBanner = "이미 처리된 작업입니다: \(action.state.localizedLabelKo)"
+            return
+        }
+        let token = gate.begin()
+        busyActionId = action.actionId
+        errorBanner = nil
+        do {
+            let latest = try await runTracked { [client] in
+                try await client.fetchPersonalAction(actionId: action.actionId)
+            }
+            guard gate.isCurrent(token) else { return }
+            replaceAction(latest)
+            guard latest.state.isActionable else {
+                busyActionId = nil
+                statusBanner = "다른 기기에서 이미 처리되었습니다: \(latest.state.localizedLabelKo)"
+                return
+            }
+            let rejected = try await runTracked { [client] in
+                try await client.rejectPersonalAction(actionId: latest.actionId, reason: reason)
+            }
+            guard gate.isCurrent(token) else { return }
+            replaceAction(rejected)
+            busyActionId = nil
+            statusBanner = "외부 작업을 거절했습니다."
+        } catch {
+            guard gate.isCurrent(token) else { return }
+            busyActionId = nil
+            handleNetworkError(error)
+        }
+    }
+
+    public func refreshWebHandoffStatus(sessionId: String? = nil) async {
+        if let sessionId {
+            trackedWebSessionId = sessionId
+        }
+        guard boundary.profileId != nil, !boundary.requiresRepair else {
+            webHandoffStatus = .ownerHostGuidance(capability: .unverified)
+            return
+        }
+        let token = gate.begin()
+        isRefreshingHandoff = true
+        let targetSessionId = trackedWebSessionId
+        let currentCapability = capabilities.webHandoff
+        do {
+            let latest = try await runTracked { [client] in
+                try await client.fetchWebHandoffStatus(
+                    sessionId: targetSessionId,
+                    capability: currentCapability
+                )
+            }
+            guard gate.isCurrent(token) else { return }
+            webHandoffStatus = latest
+            isRefreshingHandoff = false
+        } catch {
+            guard gate.isCurrent(token) else { return }
+            isRefreshingHandoff = false
+            webHandoffStatus = .ownerHostGuidance(
+                capability: capabilities.webHandoff,
+                webSessionId: trackedWebSessionId
+            )
+        }
+    }
+
+    private func invalidateAndDiscard(reason: PersonalDiscardReason, clearLoadedState: Bool) {
+        gate.invalidate(reason: reason)
+        for cancel in activeCancels.values {
+            cancel()
+        }
+        activeCancels.removeAll()
+        activeConsentPreview = nil
+        activeContactPickerRequest = nil
+        isLoading = false
+        isSubmittingQuery = false
+        isRefreshingHandoff = false
+        busyActionId = nil
+        if clearLoadedState {
+            capabilities = .unverified
+            connections = []
+            pendingQueries = []
+            actions = []
+            deviceId = nil
+            isPresenceOnline = false
+            webHandoffStatus = .ownerHostGuidance(capability: .unverified)
+            statusBanner = nil
+            errorBanner = nil
+        }
+    }
+
+    private func discardExpiredRequest(_ requestId: String) {
+        gate.invalidate(reason: .timedOut)
+        pendingQueries.removeAll { $0.requestId == requestId }
+        if activeConsentPreview?.request.requestId == requestId {
+            activeConsentPreview = nil
+        }
+        errorBanner = "요청 시간이 만료되어 응답을 폐기했습니다."
+    }
+
+    private func replaceAction(_ updated: PersonalActionRecord) {
+        if let idx = actions.firstIndex(where: { $0.actionId == updated.actionId }) {
+            actions[idx] = updated
+        } else {
+            actions.insert(updated, at: 0)
+        }
+    }
+
+    private func handleQuerySubmissionError(_ error: Error, requestId: String) {
+        if let domain = error as? DomainError {
+            switch domain {
+            case .serverRefused(let code, _):
+                if code == "permission_changed" || code == "readonly_device_forbidden" || code == "device_id_mismatch" {
+                    invalidateAndDiscard(reason: .permissionRevoked, clearLoadedState: false)
+                    pendingQueries.removeAll { $0.requestId == requestId }
+                    errorBanner = "권한이 변경되거나 철회되어 응답을 폐기했습니다."
+                    return
+                }
+                if code == "request_expired" || code == "request_not_found" {
+                    discardExpiredRequest(requestId)
+                    return
+                }
+            case .unauthorized:
+                invalidateAndDiscard(reason: .permissionRevoked, clearLoadedState: true)
+                errorBanner = "기기 인증이 만료되어 진행 중인 응답을 폐기했습니다."
+                return
+            default:
+                break
+            }
+        }
+        handleNetworkError(error)
+    }
+
+    private func handleNetworkError(_ error: Error) {
+        if let domain = error as? DomainError {
+            if case .unauthorized = domain {
+                invalidateAndDiscard(reason: .permissionRevoked, clearLoadedState: true)
+            }
+            errorBanner = domain.userFacingMessageKo
+            return
+        }
+        errorBanner = "서버와 통신하지 못했습니다. 연결 상태를 확인하세요."
+    }
+
+    private func runTracked<T: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let id = UUID()
+        let task = Task<T, Error> {
+            try await operation()
+        }
+        activeCancels[id] = { task.cancel() }
+        return try await withTaskCancellationHandler {
+            defer { activeCancels[id] = nil }
+            return try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+}
