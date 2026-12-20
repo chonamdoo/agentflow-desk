@@ -3767,11 +3767,6 @@
       padding-block: var(--s0_5u);
     }
 
-    [data-testid="project-chat-view"] .message-dock {
-      padding-top: 0;
-      padding-bottom: 0;
-    }
-
     [data-testid="project-chat-view"] .candidate-menu {
       margin-bottom: var(--s0_5u);
       padding-top: 0;
@@ -4100,6 +4095,13 @@
     [data-testid="project-chat-view"] .message-dock {
       padding-top: var(--s1u);
       padding-bottom: max(var(--s1u), env(safe-area-inset-bottom));
+    }
+  }
+
+  @variant short-phone {
+    [data-testid="project-chat-view"] .message-dock {
+      padding-top: 0;
+      padding-bottom: 0;
     }
   }
 }
