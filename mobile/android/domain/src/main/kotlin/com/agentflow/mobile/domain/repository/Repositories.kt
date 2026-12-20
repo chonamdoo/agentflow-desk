@@ -45,6 +45,7 @@ import com.agentflow.mobile.core.model.HostResumeResult
 import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.ProjectSessionDetail
+import com.agentflow.mobile.core.model.SubagentStopResult
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
@@ -325,6 +326,12 @@ interface ProjectSessionRepository {
     }
     suspend fun interruptSession(sessionId: String): Result<String> =
         Result.failure(UnsupportedOperationException("중단 기능을 지원하지 않습니다"))
+    suspend fun stopSubagent(
+        sessionId: String,
+        itemId: String,
+        controlId: String,
+    ): Result<SubagentStopResult> =
+        Result.failure(UnsupportedOperationException("하위 에이전트 개별 중지를 지원하지 않습니다"))
 }
 
 interface NotificationReadStore {
@@ -413,6 +420,7 @@ interface SessionRecoveryRepository {
 interface DeskRealtimeRepository {
     fun observeEvents(): Flow<DeskRealtimeEvent>
     fun observePersonalEvents(): Flow<DeskRealtimeEvent> = observeEvents()
+    fun observeSessionEvents(): Flow<DeskRealtimeEvent> = observeEvents()
 }
 
 interface RoomRepository {

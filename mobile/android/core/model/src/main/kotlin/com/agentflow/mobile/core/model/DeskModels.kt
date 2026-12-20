@@ -1031,6 +1031,7 @@ data class ProjectSessionDetail(
     val session: ProjectSessionSummary,
     val messages: ImmutableList<ProjectSessionMessage> = persistentListOf(),
     val hasResolvedCardState: Boolean = false,
+    val subagents: ImmutableList<SubagentItem> = persistentListOf(),
 )
 
 @Immutable
