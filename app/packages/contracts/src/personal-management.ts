@@ -3,6 +3,7 @@ import { z } from "zod";
 const service = z.enum(["gmail", "google_calendar"]);
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,96}$/);
 const operation = z.enum(["mail.list", "mail.read", "calendar.availability"]);
+const writeOperation = z.enum(["calendar.create", "mail.send", "channel.send"]);
 const version = z.number().int().positive();
 const grant = z.strictObject({
   botId: id,
@@ -41,7 +42,9 @@ export const PersonalManagementSchema = z.strictObject({
     z.strictObject({
       kind: service,
       scopes: z.array(z.string()),
+      writeScopes: z.array(z.string()).optional(),
       operations: z.array(operation),
+      writeOperations: z.array(writeOperation).optional(),
       configured: z.boolean(),
     }),
   ),

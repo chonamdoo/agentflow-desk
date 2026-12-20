@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -109,6 +109,41 @@ fn base64url_encode(input: &[u8]) -> String {
     out
 }
 
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some(u32::from(c - b'A')),
+            b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
+            b'-' | b'+' => Some(62),
+            b'_' | b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if chunk.len() > 2 {
+            let c = val(chunk[2])?;
+            out.push((((b & 0x0f) << 4) | (c >> 2)) as u8);
+            if chunk.len() > 3 {
+                let d = val(chunk[3])?;
+                out.push((((c & 0x03) << 6) | d) as u8);
+            }
+        }
+    }
+    Some(out)
+}
+
 fn assert_zero_secret_canaries(context: &str, text: &str) {
     for canary in ALL_SECRET_CANARIES {
         assert!(
@@ -129,28 +164,79 @@ fn assert_zero_secret_canaries_bytes(context: &str, raw: &[u8]) {
     }
 }
 
-fn scan_sqlite_files_for_canaries(data_dir: &Path, extra_files: &[&Path]) {
-    let db_files = [
-        data_dir.join("agentflow.db"),
-        data_dir.join("agentflow.db-wal"),
-        data_dir.join("agentflow.db-shm"),
-    ];
-    for path in db_files
-        .iter()
-        .map(PathBuf::as_path)
-        .chain(extra_files.iter().copied())
-    {
-        if let Ok(bytes) = fs::read(path) {
-            assert_zero_secret_canaries_bytes(&path.display().to_string(), &bytes);
+fn collect_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) {
+    let entries = fs::read_dir(dir).expect("read_dir for canary scan");
+    for entry in entries {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_files_recursive(&path, out);
+        } else if path.is_file() {
+            out.push(path);
         }
     }
 }
 
+fn scan_data_dir_and_backups_for_canaries(data_dir: &Path, extra_files: &[&Path]) {
+    let main_db = data_dir.join("agentflow.db");
+    assert!(
+        main_db.is_file(),
+        "expected agentflow.db to exist at {}",
+        main_db.display()
+    );
+    let mut files = Vec::new();
+    collect_files_recursive(data_dir, &mut files);
+    assert!(
+        !files.is_empty(),
+        "expected non-empty file set in data_dir {}",
+        data_dir.display()
+    );
+    for extra in extra_files {
+        assert!(
+            extra.is_file(),
+            "expected extra scan file to exist at {}",
+            extra.display()
+        );
+        files.push((*extra).to_path_buf());
+    }
+    let mut scanned = 0usize;
+    for path in files {
+        let bytes = fs::read(&path).expect("read file for canary scan");
+        assert_zero_secret_canaries_bytes(&path.display().to_string(), &bytes);
+        scanned += 1;
+    }
+    assert!(scanned >= 1, "canary scan must inspect at least one file");
+
+    let conn = Connection::open(&main_db).expect("open db for audit/message scan");
+    let mut audit_stmt = conn
+        .prepare("SELECT COALESCE(event_kind, ''), COALESCE(target_ref, ''), COALESCE(outcome_code, ''), COALESCE(external_ref, '') FROM personal_action_audit")
+        .expect("prepare audit scan");
+    let audit_rows = audit_stmt
+        .query_map([], |r| {
+            Ok(format!(
+                "{} {} {} {}",
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?
+            ))
+        })
+        .expect("query audit scan");
+    for row in audit_rows {
+        let text = row.expect("audit row");
+        assert_zero_secret_canaries("personal_action_audit", &text);
+        assert!(
+            !text.contains(CANARY_PRIVATE_SNIPPET),
+            "private snippet leaked in personal_action_audit"
+        );
+    }
+}
+
 struct ServerHarness {
-    server: RunningServer,
+    server: Option<RunningServer>,
     root: PathBuf,
     data_dir: PathBuf,
     vault: Arc<ServerVault>,
+    cleanup_on_drop: bool,
 }
 
 impl ServerHarness {
@@ -199,32 +285,50 @@ impl ServerHarness {
         let _ = vault.load_persisted();
         server.replace_test_vault(Arc::clone(&vault));
         Self {
-            server,
+            server: Some(server),
             root,
             data_dir,
             vault,
+            cleanup_on_drop: true,
         }
     }
 
+    fn server(&self) -> &RunningServer {
+        self.server.as_ref().expect("running server")
+    }
+
     fn port(&self) -> u16 {
-        self.server.local_addr.port()
+        self.server().local_addr.port()
     }
 
     fn db(&self) -> DeskDb {
         DeskDb::open(&self.data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db")
     }
 
-    async fn stop_keep_disk(self) -> (PathBuf, Arc<ServerVault>) {
-        let root = self.root;
-        let vault = self.vault;
-        self.server.shutdown().await;
+    async fn stop_keep_disk(mut self) -> (PathBuf, Arc<ServerVault>) {
+        self.cleanup_on_drop = false;
+        let root = self.root.clone();
+        let vault = Arc::clone(&self.vault);
+        if let Some(s) = self.server.take() {
+            s.shutdown().await;
+        }
         (root, vault)
     }
 
-    async fn shutdown(self) {
-        let root = self.root;
-        self.server.shutdown().await;
-        let _ = fs::remove_dir_all(root);
+    async fn shutdown(mut self) {
+        self.cleanup_on_drop = false;
+        if let Some(s) = self.server.take() {
+            s.shutdown().await;
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Drop for ServerHarness {
+    fn drop(&mut self) {
+        if self.cleanup_on_drop {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }
 
@@ -399,6 +503,7 @@ enum ProviderWriteMode {
 struct CapturedMailSend {
     id: String,
     effect_id: String,
+    raw_mime: String,
 }
 
 #[derive(Clone)]
@@ -440,6 +545,9 @@ struct UnifiedSyntheticProvider {
     pause_reads: Arc<AtomicBool>,
     read_entered: Arc<Notify>,
     read_resume: Arc<Notify>,
+    pause_writes: Arc<AtomicBool>,
+    write_entered: Arc<Notify>,
+    write_resume: Arc<Notify>,
     records: Arc<Mutex<ProviderRecords>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
@@ -461,6 +569,9 @@ impl UnifiedSyntheticProvider {
         let pause_reads = Arc::new(AtomicBool::new(false));
         let read_entered = Arc::new(Notify::new());
         let read_resume = Arc::new(Notify::new());
+        let pause_writes = Arc::new(AtomicBool::new(false));
+        let write_entered = Arc::new(Notify::new());
+        let write_resume = Arc::new(Notify::new());
         let records = Arc::new(Mutex::new(ProviderRecords::default()));
         let (tx, mut rx) = oneshot::channel::<()>();
 
@@ -475,6 +586,9 @@ impl UnifiedSyntheticProvider {
         let pause_bg = Arc::clone(&pause_reads);
         let entered_bg = Arc::clone(&read_entered);
         let resume_bg = Arc::clone(&read_resume);
+        let pause_w_bg = Arc::clone(&pause_writes);
+        let entered_w_bg = Arc::clone(&write_entered);
+        let resume_w_bg = Arc::clone(&write_resume);
         let records_bg = Arc::clone(&records);
 
         tokio::spawn(async move {
@@ -494,6 +608,9 @@ impl UnifiedSyntheticProvider {
                         let pause_c = Arc::clone(&pause_bg);
                         let entered_c = Arc::clone(&entered_bg);
                         let resume_c = Arc::clone(&resume_bg);
+                        let pause_w_c = Arc::clone(&pause_w_bg);
+                        let entered_w_c = Arc::clone(&entered_w_bg);
+                        let resume_w_c = Arc::clone(&resume_w_bg);
                         let records_c = Arc::clone(&records_bg);
 
                         tokio::spawn(async move {
@@ -510,6 +627,9 @@ impl UnifiedSyntheticProvider {
                                 let pause_r = Arc::clone(&pause_c);
                                 let entered_r = Arc::clone(&entered_c);
                                 let resume_r = Arc::clone(&resume_c);
+                                let pause_w_r = Arc::clone(&pause_w_c);
+                                let entered_w_r = Arc::clone(&entered_w_c);
+                                let resume_w_r = Arc::clone(&resume_w_c);
                                 let records_r = Arc::clone(&records_c);
                                 async move {
                                     let (parts, body) = req.into_parts();
@@ -792,12 +912,22 @@ impl UnifiedSyntheticProvider {
                                     }
 
                                     if method == "POST" && path == "/gmail/v1/users/me/messages/send" {
+                                        let parsed: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+                                        let raw_b64 = parsed.get("raw").and_then(Value::as_str).unwrap_or("");
+                                        let raw_mime = base64url_decode(raw_b64)
+                                            .and_then(|b| String::from_utf8(b).ok())
+                                            .unwrap_or_default();
                                         let seq = gmail_w.fetch_add(1, Ordering::SeqCst) + 1;
                                         let id = format!("gmail_sent_pa20_{seq}");
                                         records_r.lock().unwrap().gmail_sends.push(CapturedMailSend {
                                             id: id.clone(),
                                             effect_id: effect_hdr,
+                                            raw_mime,
                                         });
+                                        if pause_w_r.load(Ordering::SeqCst) {
+                                            entered_w_r.notify_one();
+                                            resume_w_r.notified().await;
+                                        }
                                         if matches!(*mode_r.lock().unwrap(), ProviderWriteMode::DropAfterWrite) {
                                             return Ok(Response::builder()
                                                 .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -947,6 +1077,9 @@ impl UnifiedSyntheticProvider {
             pause_reads,
             read_entered,
             read_resume,
+            pause_writes,
+            write_entered,
+            write_resume,
             records,
             shutdown_tx: Some(tx),
         }
@@ -1156,9 +1289,9 @@ impl Drop for SyntheticImapServer {
 }
 
 const SYNTHETIC_IMAP_SCRIPT: &str = r#"
-import json, socket, ssl, sys, threading
+import json, os, socket, ssl, sys, threading
 
-port, cert_file, key_file, control_path, log_path = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+port_file, cert_file, key_file, control_path, log_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 lock = threading.Lock()
 
 def load_state():
@@ -1320,18 +1453,19 @@ def handle_client(raw_conn):
 
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", port))
+srv.bind(("127.0.0.1", 0))
 srv.listen(16)
+bound_port = srv.getsockname()[1]
+tmp_port_file = port_file + ".tmp"
+with open(tmp_port_file, "w", encoding="utf-8") as f:
+    f.write(str(bound_port))
+os.replace(tmp_port_file, port_file)
 while True:
     c, _ = srv.accept()
     threading.Thread(target=handle_client, args=(c,), daemon=True).start()
 "#;
 
 fn spawn_synthetic_imap(dir: &Path) -> SyntheticImapServer {
-    let port = {
-        let l = StdTcpListener::bind("127.0.0.1:0").expect("imap free port");
-        l.local_addr().expect("imap local addr").port()
-    };
     let cert_path = dir.join("imap-pa20.crt");
     let key_path = dir.join("imap-pa20.key");
     let status = Command::new("openssl")
@@ -1358,9 +1492,10 @@ fn spawn_synthetic_imap(dir: &Path) -> SyntheticImapServer {
         .expect("openssl");
     assert!(status.success(), "openssl cert generation failed");
 
-    let script_path = dir.join(format!("imap-pa20-{port}.py"));
-    let control_path = dir.join(format!("imap-ctrl-{port}.json"));
-    let log_path = dir.join(format!("imap-log-{port}.jsonl"));
+    let script_path = dir.join("imap-pa20.py");
+    let port_path = dir.join("imap-pa20.port");
+    let control_path = dir.join("imap-ctrl.json");
+    let log_path = dir.join("imap-log.jsonl");
     let raw_mail = "From: team@example.test\r\nSubject: PA20 IMAP Digest\r\nDate: Sun, 20 Dec 2026 09:00:00 +0900\r\nMessage-ID: <imap-pa20-1@example.test>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nIMAP agenda summary ready.";
     let initial_state = json!({
         "user": IMAP_USER,
@@ -1387,7 +1522,7 @@ fn spawn_synthetic_imap(dir: &Path) -> SyntheticImapServer {
 
     let mut child = Command::new("python3")
         .arg(&script_path)
-        .arg(port.to_string())
+        .arg(&port_path)
         .arg(&cert_path)
         .arg(&key_path)
         .arg(&control_path)
@@ -1397,18 +1532,20 @@ fn spawn_synthetic_imap(dir: &Path) -> SyntheticImapServer {
         .spawn()
         .expect("spawn synthetic imap");
 
-    let mut ready = false;
-    for _ in 0..50 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            ready = true;
+    let mut bound_port = None;
+    for _ in 0..80 {
+        if let Ok(raw) = fs::read_to_string(&port_path)
+            && let Ok(p) = raw.trim().parse::<u16>()
+        {
+            bound_port = Some(p);
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     }
-    if !ready {
+    let Some(port) = bound_port else {
         let _ = child.kill();
-        panic!("synthetic IMAP server did not start on port {port}");
-    }
+        panic!("synthetic IMAP server did not publish bound port");
+    };
 
     SyntheticImapServer {
         child,
@@ -1503,12 +1640,12 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     let provider = UnifiedSyntheticProvider::start().await;
     let portal = SyntheticPortalFixture::start().await;
     let h = ServerHarness::start("full-journey").await;
-    provider.attach(&h.server);
-    h.server.allow_test_bot_fixture_port(portal.port);
+    provider.attach(h.server());
+    h.server().allow_test_bot_fixture_port(portal.port);
     let imap_srv = spawn_synthetic_imap(&h.root);
-    h.server
+    h.server()
         .set_connector_egress_override(format!("{IMAP_HOST}:993"), imap_srv.addr);
-    h.server
+    h.server()
         .set_imap_test_ca_file(format!("{IMAP_HOST}:993"), imap_srv.ca_cert.clone());
 
     let (st, snap0) = owner_req(h.port(), "GET", "/api/snapshot", None).await;
@@ -1737,6 +1874,98 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
+    let (st, perm_cal) = owner_req(
+        h.port(),
+        "PUT",
+        "/api/personal-connections/chat-permission",
+        Some(json!({
+            "botId": bot_id,
+            "connectorId": cal_conn_id,
+            "conversationId": conv_id,
+            "operation": "calendar.availability",
+            "allow": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "grant cal: {perm_cal}");
+
+    let (st, snap_active) = owner_req(h.port(), "GET", "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap_active["capabilities"]["items"]["personal_assist.connector_read"]["state"],
+        "available"
+    );
+
+    let cal_read_payload = json!({
+        "conversationId": conv_id,
+        "content": "Find one free hour today",
+        "personalRead": {
+            "connectorId": cal_conn_id,
+            "operation": "calendar.availability",
+            "requestId": "pa20-free-slot-1",
+            "args": {
+                "calendars": ["primary"],
+                "timeZone": "Asia/Seoul",
+                "start": "2026-12-20T13:00:00+09:00",
+                "end": "2026-12-20T18:00:00+09:00",
+                "minMinutes": 60
+            }
+        }
+    });
+    let (st, free_slots) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/bots/{bot_id}/messages"),
+        Some(cal_read_payload.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "calendar availability: {free_slots}");
+    assert_eq!(free_slots["result"]["status"], "ok");
+    assert_eq!(
+        free_slots["result"]["items"],
+        json!([
+            { "start": "2026-12-20T14:00:00+09:00", "end": "2026-12-20T16:00:00+09:00" },
+            { "start": "2026-12-20T17:00:00+09:00", "end": "2026-12-20T18:00:00+09:00" }
+        ])
+    );
+    assert_eq!(provider.calendar_reads(), 1);
+    assert_eq!(provider.total_writes(), 0);
+
+    let (st, _) = owner_req(
+        h.port(),
+        "PUT",
+        "/api/personal-connections/chat-permission",
+        Some(json!({
+            "botId": bot_id,
+            "connectorId": cal_conn_id,
+            "conversationId": conv_id,
+            "operation": "calendar.availability",
+            "allow": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, snap_mid_disabled) = owner_req(h.port(), "GET", "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap_mid_disabled["capabilities"]["items"]["personal_assist.connector_read"]["state"],
+        "unavailable"
+    );
+    let (st, mid_disabled_resp) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/bots/{bot_id}/messages"),
+        Some(cal_read_payload),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "mid-journey disable must return 503: {mid_disabled_resp}"
+    );
+    assert_eq!(mid_disabled_resp["error"]["code"], "capability_unavailable");
+    assert_eq!(provider.calendar_reads(), 1);
+
     for (conn_id, op) in [
         (cal_conn_id.as_str(), "calendar.availability"),
         (gmail_ro_id.as_str(), "mail.list"),
@@ -1760,40 +1989,6 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
         .await;
         assert_eq!(st, StatusCode::OK, "grant chat {op}: {perm}");
     }
-
-    let (st, free_slots) = owner_req(
-        h.port(),
-        "POST",
-        &format!("/api/bots/{bot_id}/messages"),
-        Some(json!({
-            "conversationId": conv_id,
-            "content": "Find one free hour today",
-            "personalRead": {
-                "connectorId": cal_conn_id,
-                "operation": "calendar.availability",
-                "requestId": "pa20-free-slot-1",
-                "args": {
-                    "calendars": ["primary"],
-                    "timeZone": "Asia/Seoul",
-                    "start": "2026-12-20T13:00:00+09:00",
-                    "end": "2026-12-20T18:00:00+09:00",
-                    "minMinutes": 60
-                }
-            }
-        })),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "calendar availability: {free_slots}");
-    assert_eq!(free_slots["result"]["status"], "ok");
-    let slots = free_slots["result"]["items"]
-        .as_array()
-        .expect("free slots items array");
-    assert!(
-        !slots.is_empty(),
-        "expected at least 1 free 1h slot: {free_slots}"
-    );
-    assert_eq!(provider.calendar_reads(), 1);
-    assert_eq!(provider.total_writes(), 0);
 
     let (st, unauth_read) = owner_req(
         h.port(),
@@ -1944,6 +2139,10 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "slack read: {slack_sum}");
+    assert!(
+        slack_sum.to_string().contains("PA20 Slack update"),
+        "expected Slack message text in summary: {slack_sum}"
+    );
     assert_eq!(provider.slack_reads(), 1);
     assert_eq!(provider.total_writes(), 0);
 
@@ -2029,6 +2228,7 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     assert_eq!(wf_run1["outcome"]["filteredCount"], 1);
     assert_eq!(wf_run1["outcome"]["untrusted"], true);
 
+    let reads_after_wf1 = provider.gmail_reads();
     let (st, wf_dup) = owner_req(
         h.port(),
         "POST",
@@ -2038,6 +2238,7 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(wf_dup["error"]["code"], "workflow_run_exists");
+    assert_eq!(provider.gmail_reads(), reads_after_wf1);
 
     let (st, wf_run2) = owner_req(
         h.port(),
@@ -2048,6 +2249,9 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "workflow reuse run 2: {wf_run2}");
     assert_eq!(wf_run2["workflowRun"]["status"], "SUCCEEDED");
+    assert_eq!(wf_run2["outcome"]["readCount"], 2);
+    assert_eq!(wf_run2["outcome"]["filteredCount"], 1);
+    assert_eq!(provider.gmail_reads(), reads_after_wf1 + 3);
     let wf_steps = db.list_workflow_steps("run-pa20-wf-1").expect("wf steps");
     assert!(!wf_steps.to_string().contains(CANARY_PRIVATE_SNIPPET));
     assert_zero_secret_canaries("workflow steps", &wf_steps.to_string());
@@ -2264,9 +2468,9 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     assert_eq!(st, StatusCode::OK, "handoff end-task: {ended_web}");
     assert_eq!(ended_web["discarded"], true);
 
-    let dev_a = pair_mobile(&h.server, "mobile:standard", "Phone-Alpha").await;
-    let dev_b = pair_mobile(&h.server, "mobile:standard", "Phone-Beta").await;
-    let dev_ro = pair_mobile(&h.server, "mobile:readonly", "Tablet-ReadOnly").await;
+    let dev_a = pair_mobile(h.server(), "mobile:standard", "Phone-Alpha").await;
+    let dev_b = pair_mobile(h.server(), "mobile:standard", "Phone-Beta").await;
+    let dev_ro = pair_mobile(h.server(), "mobile:readonly", "Tablet-ReadOnly").await;
     for dev in [&dev_a, &dev_b] {
         let (st, _) = send_http(
             h.port(),
@@ -2617,6 +2821,28 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     assert_eq!(st, StatusCode::OK, "cal exec: {cal_exec}");
     assert_eq!(cal_exec["action"]["state"], "succeeded");
     assert_eq!(provider.calendar_writes(), 1);
+    {
+        let recs = provider.records.lock().unwrap();
+        let created_ev = recs
+            .calendar_events
+            .last()
+            .expect("captured calendar event");
+        assert_eq!(created_ev.summary, "Confirmed 1h Project Sync");
+        assert!(
+            created_ev.start["dateTime"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("2026-12-20T14:30:00")),
+            "edited start mismatch: {}",
+            created_ev.start
+        );
+        assert!(
+            created_ev.end["dateTime"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("2026-12-20T15:30:00")),
+            "edited end mismatch: {}",
+            created_ev.end
+        );
+    }
     let (st, cal_audit) = owner_req(
         h.port(),
         "GET",
@@ -2625,7 +2851,24 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(cal_audit["audit"].as_array().is_some_and(|a| a.len() >= 4));
+    let audit_kinds: Vec<&str> = cal_audit["audit"]
+        .as_array()
+        .expect("audit array")
+        .iter()
+        .filter_map(|e| e["eventKind"].as_str())
+        .collect();
+    assert_eq!(
+        audit_kinds,
+        vec![
+            "proposed",
+            "edited",
+            "approval_requested",
+            "approved",
+            "claimed",
+            "dispatch_attempted",
+            "succeeded"
+        ]
+    );
 
     let (st, draft_created) = owner_req(
         h.port(),
@@ -2727,6 +2970,17 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
         "drop after write: {mail_uncertain}"
     );
     assert_eq!(provider.gmail_writes(), 1);
+    {
+        let recs = provider.records.lock().unwrap();
+        let sent_mail = recs.gmail_sends.last().expect("captured gmail send");
+        assert!(sent_mail.raw_mime.contains("To: alice@example.test"));
+        assert!(
+            sent_mail
+                .raw_mime
+                .contains("Confirmed 14:30-15:30 slot for our sync.")
+        );
+        assert!(!sent_mail.raw_mime.contains("Initial reply text"));
+    }
 
     let (st, mail_status) = owner_req(
         h.port(),
@@ -2764,7 +3018,7 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     assert_eq!(reconciled["action"]["state"], "succeeded");
     assert_eq!(reconciled["action"]["externalRef"], "gmail_sent_pa20_1");
     assert_eq!(provider.gmail_writes(), 1);
-    assert!(provider.reconcile_lookups() >= 1);
+    assert_eq!(provider.reconcile_lookups(), 1);
 
     let (st, slack_draft) = owner_req(
         h.port(),
@@ -2830,6 +3084,48 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
     assert_eq!(st, StatusCode::OK, "slack exec: {slack_exec}");
     assert_eq!(slack_exec["action"]["state"], "succeeded");
     assert_eq!(provider.slack_writes(), 1);
+    {
+        let recs = provider.records.lock().unwrap();
+        let sent_slack = recs.slack_sends.last().expect("captured slack send");
+        assert_eq!(sent_slack.channel, "C_PA20");
+        assert_eq!(sent_slack.text, "Calendar slot booked for 14:30.");
+    }
+
+    let (st, pending_before_rev_prop) = owner_req(
+        h.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": cal_conn_id,
+            "botId": bot_id,
+            "conversationId": conv_id,
+            "actionKind": "calendar.create",
+            "deviceScope": "local_only",
+            "payload": {
+                "calendarId": "primary",
+                "title": "Voided By Revoke",
+                "start": "2026-12-20T17:00:00+09:00",
+                "end": "2026-12-20T18:00:00+09:00",
+                "timeZone": "Asia/Seoul",
+                "sendInvites": false
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pending_before_rev_prop}");
+    let voided_cal_id = pending_before_rev_prop["action"]["actionId"]
+        .as_str()
+        .expect("voided cal id")
+        .to_string();
+    let (st, voided_cal_pending) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{voided_cal_id}/request-approval"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{voided_cal_pending}");
+    let voided_cal_proof = bound_proof(&voided_cal_pending["action"]);
 
     let (st, rev_preview) = owner_req(
         h.port(),
@@ -2870,43 +3166,168 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
         assert_eq!(st, StatusCode::OK, "revoke {conn_id}: {rev}");
     }
 
-    let reads_before = provider.gmail_reads();
-    let (st, post_revoke_read) = owner_req(
+    let (st, snap_after_revoke) = owner_req(h.port(), "GET", "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        snap_after_revoke["capabilities"]["items"]["personal_assist.connector_read"]["state"],
+        "unavailable"
+    );
+    assert_eq!(
+        snap_after_revoke["capabilities"]["items"]["personal_assist.action"]["state"],
+        "unavailable"
+    );
+
+    let (st, exec_voided_after_revoke) = owner_req(
         h.port(),
         "POST",
-        &format!("/api/bots/{bot_id}/messages"),
-        Some(json!({
-            "conversationId": conv_id,
-            "content": "Post-revoke Gmail read",
-            "personalRead": {
-                "connectorId": gmail_ro_id,
-                "operation": "mail.list",
-                "requestId": "pa20-post-revoke-1",
-                "args": {
-                    "mailbox": "INBOX",
-                    "start": "2025-01-01T00:00:00+09:00",
-                    "end": "2025-01-02T00:00:00+09:00",
-                    "timeZone": "Asia/Seoul",
-                    "limit": 5,
-                    "search": "sync"
-                }
-            }
-        })),
+        &format!("/api/personal-connections/actions/{voided_cal_id}/execute"),
+        Some(voided_cal_proof),
     )
     .await;
-    assert!(
-        matches!(
-            st,
-            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE
-        ),
-        "post-revoke read must be rejected: {st} {post_revoke_read}"
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "revoked action execute must fail closed: {exec_voided_after_revoke}"
     );
-    assert_eq!(provider.gmail_reads(), reads_before);
+    assert_eq!(
+        exec_voided_after_revoke["error"]["code"],
+        "capability_unavailable"
+    );
+
+    let gmail_reads_before = provider.gmail_reads();
+    let cal_reads_before = provider.calendar_reads();
+    let slack_reads_before = provider.slack_reads();
+    for (req_id, cid, op, args) in [
+        (
+            "pa20-post-rev-gmail",
+            gmail_ro_id.as_str(),
+            "mail.list",
+            json!({
+                "mailbox": "INBOX",
+                "start": "2025-01-01T00:00:00+09:00",
+                "end": "2025-01-02T00:00:00+09:00",
+                "timeZone": "Asia/Seoul",
+                "limit": 5,
+                "search": "sync"
+            }),
+        ),
+        (
+            "pa20-post-rev-cal",
+            cal_conn_id.as_str(),
+            "calendar.availability",
+            json!({
+                "calendars": ["primary"],
+                "timeZone": "Asia/Seoul",
+                "start": "2026-12-20T13:00:00+09:00",
+                "end": "2026-12-20T18:00:00+09:00",
+                "minMinutes": 60
+            }),
+        ),
+        (
+            "pa20-post-rev-slack",
+            slack_conn_id.as_str(),
+            "channel.history",
+            json!({
+                "workspaceId": "T_PA20",
+                "channelId": "C_PA20",
+                "start": "2025-01-01T00:00:00Z",
+                "end": "2025-01-02T00:00:00Z",
+                "limit": 5,
+                "cursor": null,
+                "threadTs": null
+            }),
+        ),
+        (
+            "pa20-post-rev-imap",
+            imap_conn_id.as_str(),
+            "mail.list",
+            json!({
+                "start": "2026-12-01T00:00:00+09:00",
+                "end": "2026-12-31T00:00:00+09:00",
+                "timeZone": "Asia/Seoul",
+                "mailbox": "INBOX",
+                "limit": 5,
+                "search": "",
+                "cursor": null
+            }),
+        ),
+    ] {
+        let (st, resp) = owner_req(
+            h.port(),
+            "POST",
+            &format!("/api/bots/{bot_id}/messages"),
+            Some(json!({
+                "conversationId": conv_id,
+                "content": "Post-revoke read",
+                "personalRead": {
+                    "connectorId": cid,
+                    "operation": op,
+                    "requestId": req_id,
+                    "args": args
+                }
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "post-revoke {req_id} must fail closed 503: {resp}"
+        );
+        assert_eq!(resp["error"]["code"], "capability_unavailable");
+    }
+
+    for (cid, kind, payload) in [
+        (
+            gmail_send_id.as_str(),
+            "mail.send",
+            json!({
+                "to": ["alice@example.test"],
+                "cc": [],
+                "subject": "Blocked",
+                "body": "Blocked"
+            }),
+        ),
+        (
+            slack_conn_id.as_str(),
+            "channel.send",
+            json!({
+                "workspaceId": "T_PA20",
+                "botId": "B_PA20",
+                "channelId": "C_PA20",
+                "text": "Blocked"
+            }),
+        ),
+    ] {
+        let (st, resp) = owner_req(
+            h.port(),
+            "POST",
+            "/api/personal-connections/actions/propose",
+            Some(json!({
+                "connectionId": cid,
+                "botId": bot_id,
+                "conversationId": conv_id,
+                "actionKind": kind,
+                "deviceScope": "local_only",
+                "payload": payload
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "post-revoke propose {kind} must fail closed 503: {resp}"
+        );
+        assert_eq!(resp["error"]["code"], "capability_unavailable");
+    }
+
+    assert_eq!(provider.gmail_reads(), gmail_reads_before);
+    assert_eq!(provider.calendar_reads(), cal_reads_before);
+    assert_eq!(provider.slack_reads(), slack_reads_before);
     assert_eq!(provider.total_writes(), 3);
-    assert!(!provider.records.lock().unwrap().revocations.is_empty());
+    assert_eq!(provider.records.lock().unwrap().revocations.len(), 1);
 
     drop(db);
-    scan_sqlite_files_for_canaries(&h.data_dir, &[]);
+    scan_data_dir_and_backups_for_canaries(&h.data_dir, &[]);
     h.shutdown().await;
 }
 
@@ -2914,7 +3335,7 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
 async fn security_invariants_permission_version_content_hash_and_single_consumption() {
     let provider = UnifiedSyntheticProvider::start().await;
     let h = ServerHarness::start("invariants").await;
-    provider.attach(&h.server);
+    provider.attach(h.server());
 
     let db = h.db();
     let (owner, _) = db
@@ -3034,41 +3455,37 @@ async fn security_invariants_permission_version_content_hash_and_single_consumpt
         }
     };
 
-    let act_pv_approve = propose_and_request("PV Approve Check", "local_only").await;
-    let pv_approve_id = act_pv_approve["actionId"].as_str().expect("id");
-    let v1 = act_pv_approve["permissionVersion"].as_i64().expect("v1");
-    set_perm(false).await;
+    let act_pv_live_approve = propose_and_request("PV Live Approve Check", "local_only").await;
+    let pv_live_approve_id = act_pv_live_approve["actionId"].as_str().expect("id");
+    let v1 = act_pv_live_approve["permissionVersion"]
+        .as_i64()
+        .expect("v1");
     set_perm(true).await;
-    let (st, stale_pv_approve) = owner_req(
+    let (st, live_pv_approve) = owner_req(
         h.port(),
         "POST",
-        &format!("/api/personal-connections/actions/{pv_approve_id}/approve"),
-        Some(bound_proof(&act_pv_approve)),
+        &format!("/api/personal-connections/actions/{pv_live_approve_id}/approve"),
+        Some(bound_proof(&act_pv_live_approve)),
     )
     .await;
     assert_eq!(
         st,
         StatusCode::CONFLICT,
-        "stale permissionVersion must block approve: {stale_pv_approve}"
+        "live permissionVersion bump without revoke must block approve: {live_pv_approve}"
     );
-    assert!(
-        matches!(
-            stale_pv_approve["error"]["code"].as_str(),
-            Some("permission_changed" | "approval_not_pending")
-        ),
-        "unexpected error on stale permissionVersion approve: {stale_pv_approve}"
-    );
+    assert_eq!(live_pv_approve["error"]["code"], "permission_changed");
 
-    let act_pv_exec = propose_and_request("PV Exec Check", "local_only").await;
-    let pv_exec_id = act_pv_exec["actionId"].as_str().expect("id");
-    let v2 = act_pv_exec["permissionVersion"].as_i64().expect("v2");
+    let act_pv_live_exec = propose_and_request("PV Live Exec Check", "local_only").await;
+    let pv_live_exec_id = act_pv_live_exec["actionId"].as_str().expect("id");
+    let v2 = act_pv_live_exec["permissionVersion"].as_i64().expect("v2");
     assert!(v2 > v1, "expected permissionVersion bump: v1={v1}, v2={v2}");
-    let mut wrong_pv = bound_proof(&act_pv_exec);
+
+    let mut wrong_pv = bound_proof(&act_pv_live_exec);
     wrong_pv["permissionVersion"] = json!(v1);
     let (st, wrong_pv_resp) = owner_req(
         h.port(),
         "POST",
-        &format!("/api/personal-connections/actions/{pv_exec_id}/approve"),
+        &format!("/api/personal-connections/actions/{pv_live_exec_id}/approve"),
         Some(wrong_pv),
     )
     .await;
@@ -3078,38 +3495,89 @@ async fn security_invariants_permission_version_content_hash_and_single_consumpt
     let (st, _) = owner_req(
         h.port(),
         "POST",
-        &format!("/api/personal-connections/actions/{pv_exec_id}/approve"),
-        Some(bound_proof(&act_pv_exec)),
+        &format!("/api/personal-connections/actions/{pv_live_exec_id}/approve"),
+        Some(bound_proof(&act_pv_live_exec)),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let mut wrong_pv_exec = bound_proof(&act_pv_exec);
+    let mut wrong_pv_exec = bound_proof(&act_pv_live_exec);
     wrong_pv_exec["permissionVersion"] = json!(v1);
     let (st, wrong_pv_exec_resp) = owner_req(
         h.port(),
         "POST",
-        &format!("/api/personal-connections/actions/{pv_exec_id}/execute"),
+        &format!("/api/personal-connections/actions/{pv_live_exec_id}/execute"),
         Some(wrong_pv_exec),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{wrong_pv_exec_resp}");
     assert_eq!(wrong_pv_exec_resp["error"]["code"], "permission_changed");
 
-    set_perm(false).await;
     set_perm(true).await;
-    let (st, stale_exec) = owner_req(
+    let (st, live_pv_exec) = owner_req(
         h.port(),
         "POST",
-        &format!("/api/personal-connections/actions/{pv_exec_id}/execute"),
-        Some(bound_proof(&act_pv_exec)),
+        &format!("/api/personal-connections/actions/{pv_live_exec_id}/execute"),
+        Some(bound_proof(&act_pv_live_exec)),
     )
     .await;
     assert_eq!(
         st,
         StatusCode::CONFLICT,
-        "post-revoke permissionVersion must block execute: {stale_exec}"
+        "live permissionVersion bump after approve must block execute: {live_pv_exec}"
     );
+    assert_eq!(live_pv_exec["error"]["code"], "permission_changed");
     assert_eq!(provider.gmail_writes(), 0);
+
+    let act_edit_rebind = propose_and_request("Edit Invalidates Proof", "local_only").await;
+    let edit_rebind_id = act_edit_rebind["actionId"].as_str().expect("id");
+    let old_proof = bound_proof(&act_edit_rebind);
+    let (st, edited_after_req) = owner_req(
+        h.port(),
+        "PUT",
+        &format!("/api/personal-connections/actions/{edit_rebind_id}"),
+        Some(json!({
+            "payload": {
+                "to": ["alice@example.test"],
+                "cc": [],
+                "subject": "Edit Invalidates Proof",
+                "body": "Edited body text after request"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "edit after request: {edited_after_req}");
+    let (st, old_proof_re_req) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{edit_rebind_id}/request-approval"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "re-request approval: {old_proof_re_req}"
+    );
+    assert_ne!(
+        old_proof_re_req["action"]["canonicalPayloadSha256"],
+        act_edit_rebind["canonicalPayloadSha256"]
+    );
+    let (st, old_proof_denied) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{edit_rebind_id}/approve"),
+        Some(old_proof),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "stale pre-edit proof must fail: {old_proof_denied}"
+    );
+    assert_eq!(
+        old_proof_denied["error"]["code"],
+        "approval_binding_mismatch"
+    );
 
     let act_hash = propose_and_request("Hash Binding Check", "local_only").await;
     let hash_id = act_hash["actionId"].as_str().expect("id").to_string();
@@ -3172,7 +3640,7 @@ async fn security_invariants_permission_version_content_hash_and_single_consumpt
     assert_eq!(stored_tamper_err["error"]["code"], "payload_hash_mismatch");
     assert_eq!(provider.gmail_writes(), 0);
 
-    let mobile = pair_mobile(&h.server, "mobile:standard", "Phone-Concurrent").await;
+    let mobile = pair_mobile(h.server(), "mobile:standard", "Phone-Concurrent").await;
     let act_consume = propose_and_request("Single Consumption Check", "owner_devices").await;
     let consume_id = act_consume["actionId"].as_str().expect("id").to_string();
     let proof_consume = bound_proof(&act_consume);
@@ -3202,38 +3670,56 @@ async fn security_invariants_permission_version_content_hash_and_single_consumpt
         "expected exactly 1 approval conflict: ({st1} {b1}, {st2} {b2})"
     );
 
+    provider.pause_writes.store(true, Ordering::SeqCst);
     let exec_path = format!("/api/personal-connections/actions/{consume_id}/execute");
-    let exec_1 = owner_req(port, "POST", &exec_path, Some(proof_consume.clone()));
-    let exec_2 = send_http(
-        port,
-        "POST",
-        &exec_path,
-        Some(&mobile.token),
-        Some(proof_consume.clone()),
-    );
-    let ((es1, eb1), (es2, eb2)) = tokio::join!(exec_1, exec_2);
-    let exec_oks = [es1, es2].iter().filter(|s| **s == StatusCode::OK).count();
-    let exec_conflicts = [es1, es2]
-        .iter()
-        .filter(|s| **s == StatusCode::CONFLICT)
-        .count();
-    assert_eq!(
-        exec_oks, 1,
-        "expected exactly 1 execute ok: ({es1} {eb1}, {es2} {eb2})"
-    );
-    assert_eq!(
-        exec_conflicts, 1,
-        "expected exactly 1 execute conflict: ({es1} {eb1}, {es2} {eb2})"
-    );
-    assert_eq!(provider.gmail_writes(), 1);
+    let exec_path_bg = exec_path.clone();
+    let proof_bg = proof_consume.clone();
+    let exec_first =
+        tokio::spawn(async move { owner_req(port, "POST", &exec_path_bg, Some(proof_bg)).await });
+    tokio::time::timeout(Duration::from_secs(5), provider.write_entered.notified())
+        .await
+        .expect("first execute did not enter provider");
 
-    let (st, replay_err) = owner_req(
+    let (st_claimed, claimed_view) = owner_req(
         port,
-        "POST",
-        &format!("/api/personal-connections/actions/{consume_id}/execute"),
-        Some(proof_consume),
+        "GET",
+        &format!("/api/personal-connections/actions/{consume_id}"),
+        None,
     )
     .await;
+    assert_eq!(st_claimed, StatusCode::OK, "{claimed_view}");
+    assert_eq!(claimed_view["action"]["state"], "claimed");
+
+    let exec_path_mob = exec_path.clone();
+    let proof_mob = proof_consume.clone();
+    let mob_tok = mobile.token.clone();
+    let exec_second = tokio::spawn(async move {
+        send_http(
+            port,
+            "POST",
+            &exec_path_mob,
+            Some(&mob_tok),
+            Some(proof_mob),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    provider.pause_writes.store(false, Ordering::SeqCst);
+    provider.write_resume.notify_one();
+    let (es1, eb1) = exec_first.await.expect("first execute join");
+    let (es2, eb2) = exec_second.await.expect("second execute join");
+    assert_eq!(es1, StatusCode::OK, "first execute failed: {eb1}");
+    assert_eq!(eb1["action"]["state"], "succeeded");
+    assert_eq!(
+        es2,
+        StatusCode::CONFLICT,
+        "in-flight duplicate execute must fail: {eb2}"
+    );
+    assert_eq!(eb2["error"]["code"], "action_already_executed");
+    assert_eq!(provider.gmail_writes(), 1);
+
+    let (st, replay_err) = owner_req(port, "POST", &exec_path, Some(proof_consume)).await;
     assert_eq!(st, StatusCode::CONFLICT, "replay must fail: {replay_err}");
     assert_eq!(replay_err["error"]["code"], "action_already_executed");
     assert_eq!(provider.gmail_writes(), 1);
@@ -3266,15 +3752,15 @@ async fn security_invariants_permission_version_content_hash_and_single_consumpt
     assert_eq!(provider.gmail_writes(), 1);
 
     drop(db);
-    scan_sqlite_files_for_canaries(&h.data_dir, &[]);
+    scan_data_dir_and_backups_for_canaries(&h.data_dir, &[]);
     h.shutdown().await;
 }
 
 #[tokio::test]
-async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_isolation() {
+async fn fault_injection_midflight_revocation_shutdown_restore_and_scope_isolation() {
     let provider = UnifiedSyntheticProvider::start().await;
     let h = ServerHarness::start("faults-restore").await;
-    provider.attach(&h.server);
+    provider.attach(h.server());
 
     let db = h.db();
     let (owner, binding) = db
@@ -3320,6 +3806,33 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
         .expect("revoke conn id")
         .to_string();
 
+    let fault_send_conn_id = "pconn-pa20-fault-send".to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO personal_oauth_sources (connector, kind, owner, binding, instance) \
+             VALUES ('gmail-pa20-fault-oauth', 'gmail', ?1, ?2, 'inst-pa20-fault')",
+            params![&owner, &binding],
+        )?;
+        conn.execute(
+            "INSERT INTO personal_connections (id, owner, binding, connector, account, version, status) \
+             VALUES (?1, ?2, ?3, 'gmail-pa20-fault-oauth', 'fault@example.test', 1, 'active')",
+            params![&fault_send_conn_id, &owner, &binding],
+        )?;
+        Ok(())
+    })
+    .expect("seed oauth fault send gmail");
+    h.vault
+        .set_secret(
+            &format!("personal.{fault_send_conn_id}"),
+            &json!({
+                "accessToken": CANARY_GMAIL_SEND_TOKEN,
+                "scopes": ["openid", GMAIL_READ_SCOPE, GMAIL_SEND_SCOPE]
+            })
+            .to_string(),
+            PersistenceMode::MemoryOnly,
+        )
+        .expect("fault send secret");
+
     let (st, unauth_tok) = send_http(
         h.port(),
         "GET",
@@ -3332,7 +3845,7 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
         matches!(st, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
         "foreign token must be denied: {st} {unauth_tok}"
     );
-    let dev_ro = pair_mobile(&h.server, "mobile:readonly", "Readonly-Other").await;
+    let dev_ro = pair_mobile(h.server(), "mobile:readonly", "Readonly-Other").await;
     let (st, ro_mgmt) = send_http(
         h.port(),
         "GET",
@@ -3431,6 +3944,21 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
         "mid-flight revoked read must not succeed: {mf_st} {mf_body}"
     );
 
+    let (st, _) = owner_req(
+        h.port(),
+        "PUT",
+        "/api/personal-connections/action-permission",
+        Some(json!({
+            "connectionId": fault_send_conn_id,
+            "botId": bot_id,
+            "conversationId": conv_id,
+            "actionKind": "mail.send",
+            "allow": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
     let (st, claim) = owner_req(
         h.port(),
         "POST",
@@ -3480,7 +4008,7 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
         assert_eq!(st, StatusCode::OK, "schedule {job_id}: {sched}");
     }
 
-    h.server
+    h.server()
         .set_test_host_boundary_overrides(HostBoundaryOverrides {
             network_unreachable: true,
             free_space_bytes_override: None,
@@ -3500,7 +4028,7 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
     .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{net_down}");
     assert_eq!(net_down["error"]["code"], "network_unreachable");
-    h.server
+    h.server()
         .set_test_host_boundary_overrides(HostBoundaryOverrides::default());
 
     db.create_personal_web_session(&NewPersonalWebSession {
@@ -3518,43 +4046,93 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
         expires_at_ms: Some(9_999_999_999_999),
     })
     .expect("seed web session");
-    for (aid, state, ch) in [
-        ("act-pa20-unused", "pending_approval", 'd'),
-        ("act-pa20-inflight", "claimed", 'e'),
-    ] {
-        let sha = std::iter::repeat_n(ch, 64).collect::<String>();
-        db.with_write_tx(|tx| {
-            tx.execute(
-                "INSERT INTO personal_action_approvals(
-                    action_id, approval_id, owner, binding, device_scope, bot_id, conversation_id,
-                    connection_id, connector_id, service_kind, account_id, action_kind, state,
-                    canonical_payload_sha256, effect_fingerprint, effect_id, permission_version,
-                    policy_epoch, binding_generation, estop_epoch, expires_at, confirm_repeat,
-                    target_ref, reconcile_scope, payload_json, created_at, updated_at
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, 'local_only', ?5, ?6,
-                    ?7, 'src-pa20', 'gmail', 'acct-1', 'mail.send', ?8,
-                    ?9, ?9, ?10, 1,
-                    1, 1, 0, 9999999999999, 0,
-                    'target-pa20', 'scope-pa20', '{\"to\":[\"a@example.test\"]}', 1000, 1000
-                 )",
-                params![
-                    aid,
-                    format!("appr-{aid}"),
-                    owner,
-                    binding,
-                    bot_id,
-                    conv_id,
-                    keep_conn_id,
-                    state,
-                    sha,
-                    format!("eff-{aid}")
-                ],
-            )?;
-            Ok(())
-        })
-        .expect("seed action");
-    }
+
+    let (st, unused_prop) = owner_req(
+        h.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": fault_send_conn_id,
+            "botId": bot_id,
+            "conversationId": conv_id,
+            "actionKind": "mail.send",
+            "deviceScope": "local_only",
+            "payload": {
+                "to": ["unused@example.test"],
+                "cc": [],
+                "subject": "Unused Pre-Backup Action",
+                "body": "Will be voided by restore"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{unused_prop}");
+    let unused_aid = unused_prop["action"]["actionId"]
+        .as_str()
+        .expect("unused aid")
+        .to_string();
+    let (st, _) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{unused_aid}/request-approval"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, inflight_prop) = owner_req(
+        h.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": fault_send_conn_id,
+            "botId": bot_id,
+            "conversationId": conv_id,
+            "actionKind": "mail.send",
+            "deviceScope": "local_only",
+            "payload": {
+                "to": ["inflight@example.test"],
+                "cc": [],
+                "subject": "In-Flight Shutdown And Restore",
+                "body": "Sent before shutdown"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{inflight_prop}");
+    let inflight_aid = inflight_prop["action"]["actionId"]
+        .as_str()
+        .expect("inflight aid")
+        .to_string();
+    let (st, inflight_pending) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{inflight_aid}/request-approval"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{inflight_pending}");
+    let inflight_proof = bound_proof(&inflight_pending["action"]);
+    let (st, _) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{inflight_aid}/approve"),
+        Some(inflight_proof.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    provider.pause_writes.store(true, Ordering::SeqCst);
+    let inflight_exec_path = format!("/api/personal-connections/actions/{inflight_aid}/execute");
+    let inflight_exec_proof = inflight_proof.clone();
+    let inflight_task = tokio::spawn(async move {
+        let _ = owner_req(port, "POST", &inflight_exec_path, Some(inflight_exec_proof)).await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), provider.write_entered.notified())
+        .await
+        .expect("in-flight action did not reach provider");
+    assert_eq!(provider.gmail_writes(), 1);
+
     let web_blob_dir = h.data_dir.join("personal-web-sessions");
     fs::create_dir_all(&web_blob_dir).expect("mkdir web blob dir");
     fs::write(
@@ -3569,7 +4147,7 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
         conn.execute("VACUUM INTO ?1", [backup_path.to_str().expect("utf8 path")])
             .expect("vacuum backup");
     }
-    scan_sqlite_files_for_canaries(&h.data_dir, &[backup_path.as_path()]);
+    scan_data_dir_and_backups_for_canaries(&h.data_dir, &[backup_path.as_path()]);
 
     let (st, _) = owner_req(
         h.port(),
@@ -3582,7 +4160,10 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
 
     drop(db);
     let data_dir_path = h.data_dir.clone();
-    let (root, _old_vault) = h.stop_keep_disk().await;
+    let (root, saved_vault) = h.stop_keep_disk().await;
+    inflight_task.abort();
+    provider.pause_writes.store(false, Ordering::SeqCst);
+    provider.write_resume.notify_one();
 
     let mut restore_opts =
         OfflineBackupRestoreOptions::new(data_dir_path.clone(), backup_path.clone());
@@ -3602,13 +4183,8 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
     assert!(restored.sqlite_sanitization.revoked_personal_connections >= 1);
     assert!(!data_dir_path.join("personal-web-sessions").exists());
 
-    let fresh_vault = Arc::new(ServerVault::with_backends(
-        Some(data_dir_path.clone()),
-        Arc::new(InMemoryKeyStore::new()),
-        Arc::new(MapEnvLookup::empty()),
-    ));
-    let h2 = ServerHarness::start_with_root(root, fresh_vault).await;
-    provider.attach(&h2.server);
+    let h2 = ServerHarness::start_with_root(root, saved_vault).await;
+    provider.attach(h2.server());
 
     let (st, status2) = owner_req(
         h2.port(),
@@ -3620,6 +4196,47 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
     assert_eq!(st, StatusCode::OK, "{status2}");
     assert_eq!(status2["lease"]["restorePaused"], true);
     assert_eq!(status2["reconcile"]["uncertainEffects"], 1);
+
+    let (st, unused_after_restore) = owner_req(
+        h2.port(),
+        "GET",
+        &format!("/api/personal-connections/actions/{unused_aid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{unused_after_restore}");
+    assert_eq!(unused_after_restore["action"]["state"], "revoked");
+    assert_eq!(
+        unused_after_restore["action"]["outcomeCode"],
+        "restore_voided"
+    );
+
+    let (st, inflight_after_restore) = owner_req(
+        h2.port(),
+        "GET",
+        &format!("/api/personal-connections/actions/{inflight_aid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{inflight_after_restore}");
+    assert_eq!(
+        inflight_after_restore["action"]["state"],
+        "outcome_uncertain"
+    );
+
+    let (st, blocked_reexec) = owner_req(
+        h2.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{inflight_aid}/execute"),
+        Some(inflight_proof),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{blocked_reexec}");
+    assert_eq!(
+        blocked_reexec["error"]["code"],
+        "outcome_uncertain_reconcile_required"
+    );
+    assert_eq!(provider.gmail_writes(), 1);
 
     let slot_after = utc_slot(-10);
     let (st, paused_err) = owner_req(
@@ -3652,8 +4269,23 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(need_reconcile["error"]["code"], "reconcile_required");
 
+    let (st, reconciled_after_restore) = owner_req(
+        h2.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{inflight_aid}/reconcile"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "real API reconcile after restore failed: {reconciled_after_restore}"
+    );
+    assert_eq!(reconciled_after_restore["action"]["state"], "succeeded");
+    assert_eq!(provider.gmail_writes(), 1);
+
     {
-        let conn = Connection::open(h2.data_dir.join("agentflow.db")).expect("reconcile db");
+        let conn = Connection::open(h2.data_dir.join("agentflow.db")).expect("inspect db");
         let revoked_status: String = conn
             .query_row(
                 "SELECT status FROM personal_connections WHERE id = ?1",
@@ -3662,11 +4294,6 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
             )
             .expect("revoked conn status");
         assert_eq!(revoked_status, "removed");
-        conn.execute(
-            "UPDATE personal_action_approvals SET state = 'failed_confirmed' WHERE action_id = 'act-pa20-inflight'",
-            [],
-        )
-        .expect("mark reconciled");
     }
 
     let (st, rev_job_err) = owner_req(
@@ -3732,6 +4359,6 @@ async fn fault_injection_midflight_revocation_restart_restore_and_cross_user_iso
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(unsel_err["error"]["code"], "job_restore_paused");
 
-    scan_sqlite_files_for_canaries(&h2.data_dir, &[backup_path.as_path()]);
+    scan_data_dir_and_backups_for_canaries(&h2.data_dir, &[backup_path.as_path()]);
     h2.shutdown().await;
 }
