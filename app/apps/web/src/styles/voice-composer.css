@@ -149,6 +149,11 @@
   border-color: transparent;
   box-shadow: none;
 }
+@media (hover: hover) {
+  .voice-composer button:is([data-voice-send], [data-composer-submit]):enabled:hover {
+    background: color-mix(in srgb, var(--voice-fg) 90%, transparent);
+  }
+}
 .voice-composer [data-voice-task] {
   font-size: var(--t-voice-caption);
   font-weight: 600;

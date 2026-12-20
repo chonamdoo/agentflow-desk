@@ -122,7 +122,7 @@ export function DictationToolbar({
             disabled={!send}
             aria-label={t("composer.voice.send")}
             onClick={send}
-            className="inline-flex size-11 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+            className="inline-flex size-11 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground disabled:opacity-50"
           >
             <svg aria-hidden="true" viewBox="0 0 24 24">
               <path d="M5 11l7-7 7 7M12 4v16" />

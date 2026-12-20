@@ -6,6 +6,7 @@ import {
   MAX_TOTAL_ATTACHMENT_BYTES,
 } from "@codeden/contracts";
 import { FileArchive, FileText, Film, Music, X } from "lucide-react";
+import { useId } from "react";
 import type { ComposerAttachment } from "@/stores/composer";
 
 let n = 0;
@@ -278,6 +279,7 @@ export function AttachmentStrip({
   items: ComposerAttachment[];
   onRemove: (id: string) => void;
 }) {
+  const previewGroup = useId();
   if (items.length === 0) return null;
   if (namedChips) {
     return (
@@ -294,7 +296,7 @@ export function AttachmentStrip({
           return (
             <div key={a.id} className="composer-file">
               {a.type === "image" ? (
-                <details>
+                <details name={previewGroup}>
                   <summary>{file}</summary>
                   <img src={a.previewUrl} alt={a.name} />
                 </details>
