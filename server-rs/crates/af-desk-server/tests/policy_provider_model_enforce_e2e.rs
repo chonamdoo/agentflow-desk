@@ -800,24 +800,38 @@ async fn m8_session_backup_account_failover_enforces_allowlist_without_polluting
     let sid_listed = sess_listed["sessionId"].as_str().expect("sid").to_string();
     let settled_listed = fx.wait_session_terminal(&sid_listed).await;
     assert_eq!(
-        settled_listed["turns"][0]["status"], "completed",
+        settled_listed["turns"][0]["status"], "failed",
         "{settled_listed}"
     );
+    let stored_before = fx.db().get_session(&sid_listed).expect("get session");
+    assert_eq!(
+        stored_before.account_id.as_deref(),
+        Some("acc-m8-primary"),
+        "subscription auto-failover must remain unconditionally blocked"
+    );
+    let invs_before = fx.invocation_lines();
+    assert!(
+        !invs_before
+            .iter()
+            .any(|l| l.contains("acc-m8-backup-listed"))
+            && !invs_before
+                .iter()
+                .any(|l| l.contains("acc-m8-backup-unlisted")),
+        "{invs_before:?}"
+    );
+    let (sw_st, sw_body) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid_listed}/switch-account"),
+            Some(json!({ "accountId": "acc-m8-backup-listed" })),
+        )
+        .await;
+    assert_eq!(sw_st, StatusCode::OK, "{sw_body}");
     let stored_listed = fx.db().get_session(&sid_listed).expect("get session");
     assert_eq!(
         stored_listed.account_id.as_deref(),
         Some("acc-m8-backup-listed"),
-        "listed backup account must become active session account"
-    );
-    let invs_listed = fx.invocation_lines();
-    assert!(
-        invs_listed
-            .iter()
-            .any(|l| l.contains("acc-m8-backup-listed"))
-            && !invs_listed
-                .iter()
-                .any(|l| l.contains("acc-m8-backup-unlisted")),
-        "{invs_listed:?}"
+        "explicit manual switch to listed backup account must succeed"
     );
 
     fx.shutdown().await;
@@ -1550,15 +1564,8 @@ async fn mc_owner_only_allowlist_auto_enroll_on_provider_enable_and_account_defa
             &mobile_token,
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{non_owner_patch_acc}");
-    let (st, owner_same_model) = fx
-        .req(
-            Method::PATCH,
-            "/api/provider-accounts/acc-mc-patch",
-            Some(json!({ "defaultModel": "claude-mobile-unlisted-1" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{owner_same_model}");
+    assert_eq!(st, StatusCode::FORBIDDEN, "{non_owner_patch_acc}");
+    assert_eq!(non_owner_patch_acc["error"]["code"], "forbidden");
     let (st, non_owner_model_deny) = fx
         .req(
             Method::POST,
@@ -1575,7 +1582,7 @@ async fn mc_owner_only_allowlist_auto_enroll_on_provider_enable_and_account_defa
     assert_eq!(
         st,
         StatusCode::CONFLICT,
-        "non-owner PATCH defaultModel must not enroll allowlist: {non_owner_model_deny}"
+        "mobile PATCH defaultModel is denied and must not enroll allowlist: {non_owner_model_deny}"
     );
     assert_eq!(non_owner_model_deny["error"]["code"], "model_not_allowed");
 
@@ -1993,7 +2000,7 @@ async fn direct_api_accounts_are_owner_only_and_owner_writes_use_the_key_file() 
     ] {
         let (st, denied) = fx.req_with_token(method.clone(), &uri, body, &mobile).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{method} {denied}");
-        assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+        assert_eq!(denied["error"]["code"], "forbidden", "{denied}");
     }
     assert_eq!(
         fs::read(&secrets_path).expect("read secrets"),
@@ -2162,7 +2169,7 @@ async fn reorder_with_direct_api_account_is_owner_only() {
         )
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    assert_eq!(denied["error"]["code"], "forbidden", "{denied}");
     let order_after: Vec<_> = db
         .list_provider_accounts()
         .expect("list")
@@ -2170,7 +2177,7 @@ async fn reorder_with_direct_api_account_is_owner_only() {
         .map(|a| (a["id"].clone(), a["priority"].clone()))
         .collect();
     assert_eq!(order_after, order_before);
-    let (st, allowed) = fx
+    let (st, denied_plain) = fx
         .req_with_token(
             Method::POST,
             "/api/provider-accounts/reorder",
@@ -2178,7 +2185,8 @@ async fn reorder_with_direct_api_account_is_owner_only() {
             &mobile,
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{allowed}");
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied_plain}");
+    assert_eq!(denied_plain["error"]["code"], "forbidden", "{denied_plain}");
     let (st, owner) = fx
         .req(
             Method::POST,
@@ -2218,7 +2226,7 @@ async fn reorder_with_archived_direct_api_account_is_owner_only() {
         )
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    assert_eq!(denied["error"]["code"], "forbidden", "{denied}");
     assert_eq!(
         db.get_provider_account(&id).expect("account")["priority"],
         priority_before
@@ -2248,7 +2256,7 @@ async fn login_command_for_direct_api_account_is_closed_without_profile_dir() {
         .req_with_token(Method::POST, &uri, Some(json!({})), &mobile)
         .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
-    assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    assert_eq!(denied["error"]["code"], "forbidden", "{denied}");
     let (st, closed) = fx.req(Method::POST, &uri, Some(json!({}))).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
     fx.shutdown().await;

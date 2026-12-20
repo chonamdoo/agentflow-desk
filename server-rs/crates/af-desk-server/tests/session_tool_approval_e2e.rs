@@ -1580,19 +1580,25 @@ sys.stdout.flush()
     assert_eq!(st, StatusCode::CREATED, "{created}");
     let sid = created["sessionId"].as_str().unwrap().to_string();
 
-    fx.send_message(&sid, "run supervised failover").await;
-    let backup_card = fx.wait_pending_approval(&sid, "Edit").await;
+    fx.send_message(&sid, "run supervised limit").await;
+    let detail_t1 = wait_turns_terminal(&fx, &sid, 1).await;
+    assert_eq!(detail_t1["turns"][0]["status"], "failed", "{detail_t1}");
+    assert_eq!(detail_t1["session"]["accountId"], "acc-c1");
     assert!(
         !projection_path.exists(),
-        "attempt 1 must have removed projection.db before backup account ran"
+        "attempt 1 must have removed projection.db"
     );
-    assert_eq!(backup_card["projectId"], "public-fo-preserved");
-    assert!(backup_card["executionCwd"].is_string());
 
-    approve_card_as_owner(&fx, &sid, &backup_card).await;
-    let detail_t1 = wait_turns_terminal(&fx, &sid, 1).await;
-    assert_eq!(detail_t1["turns"][0]["status"], "completed", "{detail_t1}");
-    assert_eq!(detail_t1["session"]["accountId"], "acc-c2");
+    let (sw_st, sw_body) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/switch-account"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "accountId": "acc-c2" })),
+    )
+    .await;
+    assert_eq!(sw_st, StatusCode::OK, "{sw_body}");
 
     fx.send_message(&sid, "second turn without registry").await;
     let next_turn_card = fx.wait_pending_approval(&sid, "Edit").await;
@@ -1603,6 +1609,7 @@ sys.stdout.flush()
     approve_card_as_owner(&fx, &sid, &next_turn_card).await;
     let detail_t2 = wait_turns_terminal(&fx, &sid, 2).await;
     assert_eq!(detail_t2["turns"][1]["status"], "completed", "{detail_t2}");
+    assert_eq!(detail_t2["session"]["accountId"], "acc-c2");
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);
@@ -1725,17 +1732,20 @@ sys.stdout.flush()
     drop(lock_conn);
     fs::write(&release_file, "go").expect("release attempt 1");
 
-    let backup_card = fx.wait_pending_approval(&sid, "Edit").await;
-    assert!(
-        backup_card.get("projectId").is_none(),
-        "turn-start fail-closed None must not flip mid-turn after lock clears: {backup_card}"
-    );
-    assert!(backup_card["executionCwd"].is_string());
-
-    approve_card_as_owner(&fx, &sid, &backup_card).await;
     let detail_t1 = wait_turns_terminal(&fx, &sid, 1).await;
-    assert_eq!(detail_t1["turns"][0]["status"], "completed", "{detail_t1}");
-    assert_eq!(detail_t1["session"]["accountId"], "acc-c2");
+    assert_eq!(detail_t1["turns"][0]["status"], "failed", "{detail_t1}");
+    assert_eq!(detail_t1["session"]["accountId"], "acc-c1");
+
+    let (sw_st, sw_body) = send_json(
+        fx.port,
+        "POST",
+        &format!("/api/sessions/{sid}/switch-account"),
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "accountId": "acc-c2" })),
+    )
+    .await;
+    assert_eq!(sw_st, StatusCode::OK, "{sw_body}");
 
     fx.send_message(&sid, "next turn after projection unlocked")
         .await;
@@ -1744,6 +1754,7 @@ sys.stdout.flush()
     approve_card_as_owner(&fx, &sid, &next_card).await;
     let detail_t2 = wait_turns_terminal(&fx, &sid, 2).await;
     assert_eq!(detail_t2["turns"][1]["status"], "completed", "{detail_t2}");
+    assert_eq!(detail_t2["session"]["accountId"], "acc-c2");
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);
