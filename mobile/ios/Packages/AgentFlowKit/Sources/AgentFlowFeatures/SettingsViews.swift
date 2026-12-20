@@ -327,7 +327,7 @@ public struct SettingsView: View {
                     SettingsDeviceListGate(connection: connection)
                     SettingsDisconnectGate(connection: connection)
                 }
-                if let accountFailover, page == nil || page == .accounts {
+                if let accountFailover, page == nil {
                     SettingsAccountFailoverGate(connection: connection, accountFailover: accountFailover)
                 }
                 if page == .codeReview {
