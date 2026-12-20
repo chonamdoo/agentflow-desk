@@ -4,6 +4,31 @@ import Foundation
 import XCTest
 
 final class ScheduleCalendarWindowTests: XCTestCase {
+    func testEmptyActionOnlySuggestsCreationWhenTheButtonIsUsable() {
+        let scopes: [MobileScope?] = [nil, .readonly, .standard]
+        let modes: [HostMode?] = [nil, .normal, .bootHold, .quarantine, .adopting]
+        for scope in scopes {
+            for mode in modes {
+                for halted in [true, false] {
+                    let allowed = MobileBotActionGate.canManageBotRoutines(
+                        scope: scope,
+                        estopActive: halted,
+                        hostMode: mode
+                    )
+                    for hasBots in [true, false] {
+                        let action = ScheduleEmptyAction(canManage: allowed, hasBots: hasBots)
+                        let create = scope == .standard && !halted && mode != .quarantine && mode != .adopting && hasBots
+                        XCTAssertEqual(action.canCreate, create)
+                        XCTAssertEqual(action.title, create ? "새 스케줄 만들기" : "새로고침")
+                        XCTAssertEqual(action.detail.contains("입력창"), create)
+                        XCTAssertEqual(action.detail.contains("+ 추가"), create)
+                        XCTAssertEqual(action.detail.contains("새로고침"), !create)
+                    }
+                }
+            }
+        }
+    }
+
     private var seoul: Calendar {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(identifier: "Asia/Seoul")!

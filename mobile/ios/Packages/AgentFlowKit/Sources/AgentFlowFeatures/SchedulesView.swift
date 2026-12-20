@@ -9,6 +9,24 @@ private let iosFeatureCompareDeepDrillPrompt =
     "3. AgentFlow에 반영해야 할 구체적 개선 제안 TOP 3 (도입 이유 · 예상 변경 파일/모듈 · 구현 단계 · 검증 기준)\n" +
     "4. 주의할 회귀·보안·운영 교훈"
 
+struct ScheduleEmptyAction {
+    let canCreate: Bool
+
+    init(canManage: Bool, hasBots: Bool) {
+        canCreate = canManage && hasBots
+    }
+
+    var detail: String {
+        canCreate
+            ? "위 입력창에 자연어로 입력하거나 '+ 추가'를 눌러 봇 스케줄을 만들어 보세요."
+            : "새로고침을 눌러 최신 스케줄을 확인하세요."
+    }
+
+    var title: String {
+        canCreate ? "새 스케줄 만들기" : "새로고침"
+    }
+}
+
 public struct SchedulesView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let botRepo: any BotRepository
@@ -83,6 +101,7 @@ public struct SchedulesView: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let emptyAction = ScheduleEmptyAction(canManage: canManage, hasBots: !bots.isEmpty)
         let activeCount = snapshot.routines.filter { !$0.isPaused }.count
         ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -94,7 +113,7 @@ public struct SchedulesView: View {
                     if snapshot.calendarOccurrences == nil, !snapshot.routines.isEmpty {
                         ScheduleTimeHelpButton(isExpanded: $showsTimeBasis)
                     }
-                    if canManage, !bots.isEmpty {
+                    if emptyAction.canCreate {
                         Button("+ 추가") { showCreateSheet = true }
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg)
@@ -157,10 +176,10 @@ public struct SchedulesView: View {
                 if snapshot.routines.isEmpty && !isLoading {
                     EmptyStateCard(
                         title: "등록된 스케줄이 없습니다",
-                        detail: "위 입력창에 자연어로 입력하거나 '+ 추가'를 눌러 봇 스케줄을 만들어 보세요.",
-                        actionTitle: canManage && !bots.isEmpty ? "새 스케줄 만들기" : "새로고침",
+                        detail: emptyAction.detail,
+                        actionTitle: emptyAction.title,
                         action: {
-                            if canManage && !bots.isEmpty {
+                            if emptyAction.canCreate {
                                 showCreateSheet = true
                             } else {
                                 Task { await reload() }
