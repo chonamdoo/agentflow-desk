@@ -1491,3 +1491,124 @@ async fn mcp_redacts_secrets_and_reads_desk_snapshot_and_lists_for_host_token() 
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_background_clicks_share_the_http_and_mcp_boundary() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let root = unique_temp_dir("background");
+    let helper = root.join("button.py");
+    fs::write(&helper, r#"#!/usr/bin/env python3
+import json, pathlib, socket, sys, time
+root = pathlib.Path(__file__).parent
+def arg(name):
+    return sys.argv[sys.argv.index(name) + 1]
+if '--status' in sys.argv:
+    print(json.dumps(dict(accessibility=True, screenRecording=True, sessionLocked=False, platform='macos')))
+    sys.exit(0)
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    listener.bind(arg('--agent'))
+    listener.listen()
+    conn, _ = listener.accept()
+    with conn, conn.makefile('r') as lines:
+        def send(value):
+            conn.sendall((json.dumps(value) + '\n').encode())
+        assert json.loads(lines.readline())['auth'] == pathlib.Path(arg('--token-file')).read_text().strip()
+        send(dict(ok=True, ready=True))
+        for line in lines:
+            msg = json.loads(line)
+            assert msg['method'] in ('click', 'press_key')
+            with (root / 'presses').open('a') as trace:
+                print(msg['params'].get('backgroundButton') or msg['params']['key'], file=trace)
+            end = time.monotonic() + 3
+            while not (root / 'release').exists() and time.monotonic() < end:
+                time.sleep(.01)
+            send(dict(id=msg['id'], ok=True, result=dict(method='ax_background', performed=True, verified=msg['method'] == 'press_key')))
+"#).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    let server = spawn_server(test_config(&root), None).await.unwrap();
+    server.computer_use().set_dry_run_os_commands(true);
+    server.computer_use().set_test_helper(Some(helper));
+    server
+        .computer_use()
+        .set_rpc_timeout(Duration::from_secs(7));
+    let port = server.port();
+    let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
+    let bot = db
+        .create_bot(&json!({"name":"Click test","kind":"specialist","autonomyLevel":3}))
+        .unwrap();
+    let id = bot["botId"].as_str().unwrap();
+    let bundle = "com.example.button";
+    db.upsert_bot_capability(id, "computer.app", &json!({"bundleIds":[bundle]}))
+        .unwrap();
+    let url = format!("/api/bots/{id}/computer/action");
+    let params = json!({"bundleId":bundle,"windowId":17,"backgroundButton":"유지"});
+    let body = Bytes::from(json!({"method":"click","params":params}).to_string());
+    let first_body = body.clone();
+    let first_url = url.clone();
+    let first = tokio::spawn(async move {
+        send_raw(
+            port,
+            Method::POST,
+            &first_url,
+            None,
+            None,
+            Some(TEST_TOKEN),
+            first_body,
+        )
+        .await
+        .json()
+    });
+    let trace = root.join("presses");
+    for _ in 0..300 {
+        if trace.exists() || first.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if !trace.exists() {
+        panic!("helper not reached: {:?}", first.await);
+    }
+    let mut args = params;
+    args["botId"] = json!(id);
+    let mcp = json!({
+        "id": 1, "jsonrpc": "2.0", "method": "tools/call",
+        "params": {"name": "computer_click", "arguments": args}
+    });
+    let post = |body| send_raw(port, Method::POST, &url, None, None, Some(TEST_TOKEN), body);
+    let duplicate = post_json(port, Some(TEST_TOKEN), &mcp).await.json();
+    let http_duplicate = post(body.clone()).await.json();
+    fs::write(root.join("release"), "").unwrap();
+    let first = first.await.unwrap();
+    let presses = fs::read_to_string(&trace).unwrap();
+    let repeat = post(body).await.json();
+    let after = fs::read_to_string(&trace).unwrap();
+    let key = Bytes::from(
+        json!({"method":"press_key","params":{"bundleId":bundle,"key":"a"}}).to_string(),
+    );
+    let (key1, key2) = tokio::join!(post(key.clone()), post(key));
+    let keys = fs::read_to_string(&trace).unwrap();
+    server.shutdown().await;
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+    eprintln!(
+        "first={first} duplicate={duplicate} presses={presses:?} repeat={repeat} after={after:?}"
+    );
+    assert_eq!(first["status"], "unverified");
+    assert_eq!(presses, "유지\n");
+    assert_eq!(duplicate["result"]["isError"], true);
+    assert_eq!(duplicate["result"]["structuredContent"]["status"], "denied");
+    assert_eq!(
+        duplicate["result"]["structuredContent"]["reason"],
+        "background_click_in_progress"
+    );
+    assert_eq!(repeat["status"], "unverified");
+    assert_eq!(after, "유지\n유지\n");
+    assert_eq!(http_duplicate["status"], "denied");
+    assert_eq!(http_duplicate["reason"], "background_click_in_progress");
+    assert_eq!(key1.json()["status"], "executed");
+    assert_eq!(key2.json()["status"], "executed");
+    assert_eq!(keys, "유지\n유지\na\na\n");
+}
