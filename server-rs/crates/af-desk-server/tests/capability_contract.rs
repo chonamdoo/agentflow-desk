@@ -94,6 +94,7 @@ const EXPECTED_IDS: &[&str] = &[
     "bots.memory_restore_review",
     "personal_assist.connector_read",
     "personal_assist.reply_style",
+    "providers.multi_account_login",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[
