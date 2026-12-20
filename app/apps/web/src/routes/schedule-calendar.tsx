@@ -9,22 +9,27 @@ import { useI18n } from "@/lib/i18n";
 
 type Mode = "day" | "week" | "month";
 
+function deviceDay(instant: Date) {
+  return new Date(Date.UTC(instant.getFullYear(), instant.getMonth(), instant.getDate(), 12));
+}
 function day(d: Date, offset = 0) {
-  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + offset, 12);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + offset, 12));
 }
 
 export function moveCalendar(date: Date, mode: Mode, direction: number) {
   if (mode !== "month") return day(date, direction * (mode === "week" ? 7 : 1));
-  const start = new Date(date.getFullYear(), date.getMonth() + direction, 1, 12);
-  const end = new Date(start.getFullYear(), start.getMonth() + 1, 0, 12);
-  return day(start, Math.min(date.getDate(), end.getDate()) - 1);
+  const start = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + direction, 1, 12));
+  const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0, 12));
+  return day(start, Math.min(date.getUTCDate(), end.getUTCDate()) - 1);
 }
 
 export function calendarDays(date: Date, mode: Mode) {
   if (mode === "day") return [day(date)];
-  const first = mode === "week" ? day(date) : day(date, 1 - date.getDate());
-  const pad = (first.getDay() + 6) % 7;
-  const daysInMonth = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+  const first = mode === "week" ? day(date) : day(date, 1 - date.getUTCDate());
+  const pad = (first.getUTCDay() + 6) % 7;
+  const daysInMonth = new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0),
+  ).getUTCDate();
   const length = mode === "week" ? 7 : Math.ceil((daysInMonth + pad) / 7) * 7;
   return Array.from({ length }, (_, i) => day(first, i - pad));
 }
@@ -43,17 +48,20 @@ export function ScheduleCalendar({
   const [mode, setMode] = useState<Mode>("week");
   const [selected, setSelected] = useState<Date | null>(null);
   const now = useNow();
-  const today = day(new Date(now));
+  const today = deviceDay(new Date(now));
   const anchor = selected ?? today;
   const days = calendarDays(anchor, mode);
   const dateFormat = new Intl.DateTimeFormat(lang, {
+    timeZone: "UTC",
     year:
-      mode === "week" && days[0]?.getFullYear() === days[6]?.getFullYear() ? undefined : "numeric",
+      mode === "week" && days[0]?.getUTCFullYear() === days[6]?.getUTCFullYear()
+        ? undefined
+        : "numeric",
     month: "long",
     day: mode === "month" ? undefined : "numeric",
     weekday: mode === "day" ? "short" : undefined,
   });
-  const weekday = new Intl.DateTimeFormat(lang, { weekday: "short" });
+  const weekday = new Intl.DateTimeFormat(lang, { timeZone: "UTC", weekday: "short" });
   const time = new Intl.DateTimeFormat(lang, {
     hour: "2-digit",
     minute: "2-digit",
@@ -70,15 +78,20 @@ export function ScheduleCalendar({
   };
   const grouped = new Map<number, ScheduledRun[]>();
   for (const run of runs) {
-    const key = day(new Date(run.at)).getTime();
+    const key = deviceDay(new Date(run.at)).getTime();
     const group = grouped.get(key) ?? [];
     group.push(run);
     grouped.set(key, group);
   }
 
-  const date = new Intl.DateTimeFormat(lang, { month: "long", day: "numeric", weekday: "short" });
+  const date = new Intl.DateTimeFormat(lang, {
+    timeZone: "UTC",
+    month: "long",
+    day: "numeric",
+    weekday: "short",
+  });
   const entries = grouped.get(anchor.getTime()) ?? [];
-  const later = runs.filter((run) => day(new Date(run.at)).getTime() > anchor.getTime());
+  const later = runs.filter((run) => deviceDay(new Date(run.at)).getTime() > anchor.getTime());
   const zone = time.resolvedOptions().timeZone;
   function list(items: readonly ScheduledRun[], preview: boolean) {
     if (!items.length)
@@ -114,7 +127,7 @@ export function ScheduleCalendar({
                 <div className="mt-[var(--s1u)] text-xs text-muted-foreground">
                   {preview && (
                     <time dateTime={run.at}>
-                      {date.format(at)} · {time.format(at)} ·{" "}
+                      {date.format(deviceDay(at))} · {time.format(at)} ·{" "}
                     </time>
                   )}
                   {project?.name ??
@@ -213,15 +226,16 @@ export function ScheduleCalendar({
         {mode !== "day" && (
           <div className="grid grid-cols-7 items-center rounded-[var(--r-lg)] border bg-card py-[var(--s2u)] text-center text-sm">
             {days.slice(0, 7).map((d) => (
-              <span key={d.getDay()} className="py-[var(--s1u)] text-xs text-muted-foreground">
+              <span key={d.getUTCDay()} className="py-[var(--s1u)] text-xs text-muted-foreground">
                 {weekday.format(d)}
               </span>
             ))}
             {days.map((d) => {
               const key = d.getTime();
-              if (mode === "month" && d.getMonth() !== anchor.getMonth()) return <span key={key} />;
+              if (mode === "month" && d.getUTCMonth() !== anchor.getUTCMonth())
+                return <span key={key} />;
               const busy = grouped.has(key);
-              const full = d.toLocaleDateString(lang, { dateStyle: "full" });
+              const full = d.toLocaleDateString(lang, { timeZone: "UTC", dateStyle: "full" });
               return (
                 <button
                   key={key}
@@ -233,7 +247,7 @@ export function ScheduleCalendar({
                   onClick={() => setSelected(d)}
                 >
                   <span className="grid size-8 place-items-center rounded-full group-aria-pressed:bg-primary group-aria-pressed:font-semibold group-aria-pressed:text-primary-foreground">
-                    {d.getDate()}
+                    {d.getUTCDate()}
                   </span>
                   {busy && (
                     <span

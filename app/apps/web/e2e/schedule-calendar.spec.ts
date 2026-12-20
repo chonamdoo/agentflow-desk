@@ -149,11 +149,11 @@ test("scheduled runs use server occurrences across calendar views", async ({ pag
 });
 
 for (const [zone, local, calendarDate] of [
-  ["Asia/Seoul", "00:30", "2027. 1. 1."],
-  ["America/Los_Angeles", "07:30", "2026. 12. 31."],
-  ["Asia/Kathmandu", "21:15", "2026. 12. 31."],
-  ["Australia/Adelaide", "02:00", "2027. 1. 1."],
-  ["Pacific/Kiritimati", "05:30", "2027. 1. 1."],
+  ["Asia/Seoul", "00:30", "2027년 1월 1일 금요일 일정 있음"],
+  ["America/Los_Angeles", "07:30", "2026년 12월 31일 목요일 일정 있음"],
+  ["Asia/Kathmandu", "21:15", "2026년 12월 31일 목요일 일정 있음"],
+  ["Australia/Adelaide", "02:00", "2027년 1월 1일 금요일 일정 있음"],
+  ["Pacific/Kiritimati", "05:30", "2027년 1월 1일 금요일 일정 있음"],
 ] as const) {
   test.describe(zone, () => {
     test.use({ timezoneId: zone, hasTouch: true });
@@ -195,19 +195,78 @@ for (const [zone, local, calendarDate] of [
         await expect(calendar.getByText("Local midnight", { exact: true })).toBeVisible();
         const event = calendar.locator('time[datetime="2026-12-31T15:30:00Z"]');
         await expect(event).toHaveText(local);
-        const date = await event.evaluate((el) =>
-          new Date(el.getAttribute("datetime") ?? "").toLocaleDateString("ko-KR"),
-        );
-        expect(date).toBe(calendarDate);
+        const selected = calendar.locator('button[aria-current="date"][aria-pressed="true"]');
+        await expect(selected).toHaveAttribute("aria-label", calendarDate);
         const hint = calendar.getByTestId("info-hint");
         await hint.tap();
         await expect(page.getByRole("tooltip")).toContainText("이 기기의 시간");
         await hint.tap();
         await expect(page.getByRole("tooltip")).toHaveCount(0);
-        console.log({ zone, local, date });
+        console.log({ zone, local, calendarDate });
       } finally {
         await server.stop();
       }
     });
   });
 }
+
+test.describe("device zone changes without a reload", () => {
+  test.use({ timezoneId: undefined });
+  test("keeps the selected date and regroups runs, including a skipped local date", async ({
+    page,
+  }) => {
+    const server = await startE2eServer({ useAfStub: true, pinPath: true });
+    try {
+      const headers = { authorization: `Bearer ${server.token}` };
+      expect(
+        (await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} })).ok(),
+      ).toBe(true);
+      expect(
+        (
+          await page.request.patch(`${server.url}/api/settings`, {
+            headers,
+            data: { appearance: { language: "ko" } },
+          })
+        ).ok(),
+      ).toBe(true);
+      const cdp = await page.context().newCDPSession(page);
+      const setZone = (timezoneId: string) =>
+        cdp.send("Emulation.setTimezoneOverride", { timezoneId });
+      await setZone("Asia/Seoul");
+      await page.clock.setFixedTime(new Date("2011-12-29T07:00:00Z"));
+      await page.route("**/api/automations/upcoming?*", (r) =>
+        r.fulfill({
+          json: [
+            {
+              automationId: "calendar-check",
+              projectId: null,
+              name: "기기 시간 점검",
+              workKey: "automation:calendar-test",
+              at: "2011-12-30T11:00:00Z",
+              skipped: false,
+            },
+          ],
+        }),
+      );
+      await page.goto(server.launchUrl);
+      await page.goto(`${server.url}/schedules`);
+      const calendar = page.getByTestId("schedule-calendar");
+      const select = (n: number) =>
+        calendar.getByRole("button", { name: new RegExp(`12월 ${n}일`) });
+      await select(30).click();
+      await expect(calendar.locator("time")).toHaveText("20:00");
+      await setZone("Asia/Shanghai");
+      await calendar.getByRole("button", { name: "월간", exact: true }).click();
+      await expect(select(30)).toHaveAttribute("aria-pressed", "true");
+      await expect(calendar.locator("time")).toHaveText("19:00");
+      await setZone("Pacific/Apia");
+      await calendar.getByRole("button", { name: "주간", exact: true }).click();
+      await expect(select(30)).toHaveAttribute("aria-pressed", "true");
+      await expect(calendar.locator("time")).toHaveCount(0);
+      await select(31).click();
+      await expect(calendar.locator("time")).toHaveText("01:00");
+    } finally {
+      await server.stop();
+    }
+  });
+});
