@@ -1,8 +1,21 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page, type TestInfo, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
 test.use({ locale: "ko-KR", timezoneId: "Asia/Seoul", reducedMotion: "reduce" });
 test("scheduled runs use server occurrences across calendar views", async ({ page }, info) => {
+  await inspectViews(page, info, false);
+});
+
+test.describe("mobile calendar", () => {
+  test.use({ hasTouch: true, viewport: { width: 360, height: 740 } });
+  test("scheduled runs support tapping day, week and month", async ({ page }, info) => {
+    await inspectViews(page, info, true);
+  });
+});
+
+async function inspectViews(page: Page, info: TestInfo, touch: boolean) {
+  expect(await page.evaluate(() => navigator.maxTouchPoints > 0)).toBe(touch);
+
   const server = await startE2eServer({ useAfStub: true, pinPath: true });
   try {
     const request = async (method: string, path: string, data?: object) => {
@@ -71,10 +84,12 @@ test("scheduled runs use server occurrences across calendar views", async ({ pag
       await request("PATCH", "settings", { appearance: { language: "ko", theme } });
       for (const [width, height] of [
         [1280, 800],
+        [320, 740],
         [360, 740],
         [390, 844],
         [1440, 900],
       ] as const) {
+        if (width < 768 !== touch) continue;
         await page.setViewportSize({ width, height });
         await page.reload();
         await expect(page.locator("html")).toHaveClass(
@@ -85,7 +100,33 @@ test("scheduled runs use server occurrences across calendar views", async ({ pag
           ["일간", "day"],
           ["월간", "month"],
         ] as const) {
-          await click(label);
+          const picker = calendar.getByRole("group", { name: "일정 보기" });
+          const view = picker.getByRole("button", { name: label, exact: true });
+          if (width < 768) await view.tap();
+          else await click(label);
+          await expect(view).toHaveAttribute("aria-pressed", "true");
+          if (width < 768) {
+            const layout = await picker.evaluate((group) => {
+              const boxes = [...group.querySelectorAll("button")].map((button) =>
+                button.getBoundingClientRect(),
+              );
+              return {
+                panel: getComputedStyle(group).backgroundColor,
+                heights: boxes.map((r) => r.height),
+                widths: boxes.map((r) => r.width),
+                gaps: boxes.slice(1).map((r, i) => r.left - (boxes[i]?.right ?? 0)),
+              };
+            });
+            expect(layout.panel).toBe("rgba(0, 0, 0, 0)");
+            expect(layout.gaps).toEqual([8, 8]);
+            expect(Math.min(...layout.heights)).toBeGreaterThanOrEqual(44);
+            expect(Math.max(...layout.widths) - Math.min(...layout.widths)).toBeLessThan(0.02);
+            await info.attach(`views-${width}-${theme}-${mode}`, {
+              body: JSON.stringify(layout),
+              contentType: "application/json",
+            });
+          }
+
           await expect(calendar.getByText("주간 요약", { exact: true })).toBeVisible();
           await expect(calendar.getByText(name, { exact: true })).toHaveCount(0);
           const agenda = await calendar.boundingBox();
@@ -103,6 +144,15 @@ test("scheduled runs use server occurrences across calendar views", async ({ pag
             animations: "disabled",
           });
         }
+        const week = calendar.getByRole("button", { name: "주간", exact: true });
+        await week.focus();
+        await page.keyboard.press("Enter");
+        await expect(week).toHaveAttribute("aria-pressed", "true");
+        await page.keyboard.press("Tab");
+        const month = calendar.getByRole("button", { name: "월간", exact: true });
+        await expect(month).toBeFocused();
+        await page.keyboard.press("Space");
+        await expect(month).toHaveAttribute("aria-pressed", "true");
         const hint = calendar.getByTestId("info-hint");
         const tip = page.getByRole("tooltip");
         await expect(tip).toHaveCount(0);
@@ -146,7 +196,7 @@ test("scheduled runs use server occurrences across calendar views", async ({ pag
   } finally {
     await server.stop();
   }
-});
+}
 
 for (const [zone, local, calendarDate] of [
   ["Asia/Seoul", "00:30", "2027년 1월 1일 금요일 일정 있음"],
