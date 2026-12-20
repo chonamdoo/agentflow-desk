@@ -16,11 +16,17 @@ import {
   StyleSessionEnded,
 } from "@/lib/api/personal-reply-style";
 import { useI18n } from "@/lib/i18n";
-import { usePersonalAssistScope, usePersonalView } from "./personal-assist-scope";
+import { onPersonalAssistAccessLost } from "@/lib/personal-assist-authority";
+import {
+  usePersonalAssistAccessRecheck,
+  usePersonalAssistScope,
+  usePersonalView,
+} from "./personal-assist-scope";
 import { PersonalDraftEntry } from "./personal-draft-entry";
 import { SettingRow } from "./settings-ui";
 
 export function PersonalReplyStyleSettings() {
+  usePersonalAssistAccessRecheck();
   const scope = usePersonalAssistScope();
   return scope ? <PersonalReplySettings key={scope} /> : null;
 }
@@ -98,6 +104,17 @@ function PersonalStyleEditor({
   useLayoutEffect(() => {
     const controller = new AbortController();
     lifetime.current = controller.signal;
+    const unsubscribeAccessLost = onPersonalAssistAccessLost(() => {
+      session.current = null;
+      controller.abort();
+      setStyle(null);
+      setDraft("");
+      setConfirm(false);
+      setRejected(false);
+      setFailure(null);
+      setPending(false);
+      setOwner(null);
+    });
     void openPersonalStyle(controller.signal)
       .then((current) => {
         if (!controller.signal.aborted) {
@@ -115,6 +132,7 @@ function PersonalStyleEditor({
         setPending(false);
       });
     return () => {
+      unsubscribeAccessLost();
       session.current = null;
       controller.abort();
     };
@@ -130,22 +148,24 @@ function PersonalStyleEditor({
     setConfirm(false);
     try {
       const next = await current.change(change);
+      if (signal?.aborted) return;
       setStyle(next);
       if (change.kind !== "remove") setDraft("");
       session.current = current;
     } catch (error) {
+      if (signal?.aborted) return;
       if (error instanceof StyleChangeRejected) {
         session.current = current;
         setRejected(true);
       } else {
-        if (!signal?.aborted && isPersonalAccessLost(error)) setOwner(null);
+        if (isPersonalAccessLost(error)) setOwner(null);
         if (!(error instanceof StyleSessionEnded))
           setFailure(change.kind === "revoke" ? "revokeFailed" : "unconfirmed");
         setStyle(null);
         setDraft("");
       }
     } finally {
-      setPending(false);
+      if (!signal?.aborted) setPending(false);
     }
   }
 

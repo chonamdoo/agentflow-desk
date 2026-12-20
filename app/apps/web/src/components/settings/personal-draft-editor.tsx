@@ -8,6 +8,10 @@ import {
   type PersonalDraftSession,
 } from "@/lib/api/personal-draft-style";
 import { useI18n } from "@/lib/i18n";
+import {
+  getPersonalAssistAuthorityState,
+  subscribePersonalAssistAuthority,
+} from "@/lib/personal-assist-authority";
 import type { DraftNotice } from "@/lib/personal-draft-state";
 import { usePersonalAssistScope } from "./personal-assist-scope";
 
@@ -28,10 +32,17 @@ export function PersonalDraftEditor({
 function OwnedDraft({ draft, owner, shown }: PersonalDraftEditorProps & { shown: boolean }) {
   const { t } = useI18n();
   const scope = usePersonalAssistScope();
+  const authorityEpoch = useSyncExternalStore(
+    subscribePersonalAssistAuthority,
+    () => getPersonalAssistAuthorityState().epoch,
+    () => getPersonalAssistAuthorityState().epoch,
+  );
   const [source, setSource] = useState<PersonalDraftEditorProps | null>({ draft, owner });
+  const [mountedEpoch] = useState(authorityEpoch);
   const [opened, setOpened] = useState(scope);
   const [attempt, setAttempt] = useState(0);
-  if (opened === null && scope !== null) setOpened(scope);
+  if (authorityEpoch !== mountedEpoch && source) setSource(null);
+  if (opened === null && scope !== null && authorityEpoch === mountedEpoch) setOpened(scope);
   if (opened !== null && scope !== opened && source) setSource(null);
   if (!source) return shown ? <p role="status">{t("settings.personalDraft.ended")}</p> : null;
   if (opened === null) return null;

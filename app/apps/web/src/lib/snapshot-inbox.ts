@@ -2,6 +2,11 @@ import type { InboxItem, Snapshot, UiServerMessage } from "@codeden/contracts";
 import { type QueryClient, queryOptions } from "@tanstack/react-query";
 import type { CodeDenClient } from "./api/client";
 import { isAfInboxItem } from "./inbox";
+import {
+  getPersonalAssistAuthorityState,
+  isPersonalAssistEpochCurrent,
+  withoutPersonalReplyStyleCapability,
+} from "./personal-assist-authority";
 
 export const snapshotKey = ["snapshot"] as const;
 
@@ -134,9 +139,13 @@ export function snapshotQueryOptions(client: CodeDenClient, queryClient: QueryCl
     queryFn: async ({ signal }) => {
       signal?.throwIfAborted();
       const read = snapshotReadGuard(queryClient);
+      const authorityEpoch = getPersonalAssistAuthorityState().epoch;
       const snap = await client.getSnapshot();
+      const guarded = isPersonalAssistEpochCurrent(authorityEpoch)
+        ? snap
+        : withoutPersonalReplyStyleCapability(snap);
       const prev = queryClient.getQueryData<Snapshot>(snapshotKey);
-      return mergeGuardedSnapshot(prev, snap, queryClient, read);
+      return mergeGuardedSnapshot(prev, guarded, queryClient, read);
     },
   });
 }

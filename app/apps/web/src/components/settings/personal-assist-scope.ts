@@ -1,6 +1,11 @@
-import { useState, useSyncExternalStore } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { useClientDisconnected } from "@/lib/offline-guard";
+import { isClientDisconnected, useClientDisconnected } from "@/lib/offline-guard";
+import {
+  getPersonalAssistAuthorityState,
+  requestPersonalAssistAccessRecheck,
+  subscribePersonalAssistAuthority,
+} from "@/lib/personal-assist-authority";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { useConnectionStore } from "@/stores/connection";
 
@@ -38,12 +43,58 @@ export function usePersonalStyleScope() {
 
 export function usePersonalAssistScope() {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const authority = useSyncExternalStore(
+    subscribePersonalAssistAuthority,
+    getPersonalAssistAuthorityState,
+    getPersonalAssistAuthorityState,
+  );
   const connected = useConnectionStore((s) => s.auth === "ok" && !s.checkingDrafts);
   const instance = useConnectionStore((s) => s.hostInstanceId);
   const scope = useConnectionStore((s) => s.draftScope);
   const account = useConnectionStore((s) => s.accountScope);
   const offline = useClientDisconnected();
-  if (!connected || offline || !isCapabilityAvailable(capabilities, "personal_assist.reply_style"))
+  if (
+    !connected ||
+    offline ||
+    authority.gate !== "open" ||
+    !isCapabilityAvailable(capabilities, "personal_assist.reply_style")
+  )
     return null;
-  return JSON.stringify([instance, scope, account]);
+  return JSON.stringify([instance, scope, account, authority.epoch]);
+}
+
+export function usePersonalAssistAccessRecheck() {
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const capabilitiesRef = useRef(capabilities);
+  capabilitiesRef.current = capabilities;
+  const [store] = useState(() => ({
+    read: () => null,
+    subscribe: () => {
+      let active = true;
+      const tryRecheck = () => {
+        if (!active || document.hidden) return;
+        const current = useConnectionStore.getState();
+        if (
+          current.auth !== "ok" ||
+          current.checkingDrafts ||
+          current.socket === "closed" ||
+          isClientDisconnected() ||
+          !isCapabilityAvailable(capabilitiesRef.current, "personal_assist.reply_style")
+        ) {
+          return;
+        }
+        requestPersonalAssistAccessRecheck();
+      };
+      queueMicrotask(tryRecheck);
+      const onVisibility = () => {
+        if (!document.hidden) tryRecheck();
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+      return () => {
+        active = false;
+        document.removeEventListener("visibilitychange", onVisibility);
+      };
+    },
+  }));
+  useSyncExternalStore(store.subscribe, store.read, store.read);
 }

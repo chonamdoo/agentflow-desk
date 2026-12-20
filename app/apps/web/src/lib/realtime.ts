@@ -11,6 +11,7 @@ import {
   EventEnvelope as EventEnvelopeSchema,
   GITHUB_EVENT_TYPES,
   isAgentEnvelope,
+  PersonalAssistNoticeEnvelope as PersonalAssistNoticeEnvelopeSchema,
   type RawEventEnvelope,
   type Snapshot,
 } from "@codeden/contracts";
@@ -40,9 +41,20 @@ import { ApiRequestError } from "./api/http";
 import { providerAccountsKey } from "./api/provider-accounts-api";
 import { syncSessionQueries } from "./archived-sessions";
 import { invalidateAutomations } from "./automations";
+import { isCapabilityAvailable } from "./capabilities";
 import { applyRoomCardRealtimeEvent, decisionKeys } from "./decision-queries";
 import { invalidateFactory } from "./factory";
 import { startHostHeartbeat } from "./host-connection";
+import {
+  beginPersonalAssistCapabilityRevalidation,
+  blockPersonalAssistCapability,
+  failPersonalAssistCapabilityRefetch,
+  getPersonalAssistAuthorityState,
+  isPersonalAssistEpochCurrent,
+  registerPersonalAssistCapabilityRefetcher,
+  settlePersonalAssistCapabilityRefetch,
+  withoutPersonalReplyStyleCapability,
+} from "./personal-assist-authority";
 import {
   advanceSnapshotEpoch,
   applyLiveInbox,
@@ -275,15 +287,83 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   let previousSocketState: string = "connecting";
   let hasOpenedOnce = false;
+  const refreshPersonalAssistCapability = (refetchEpoch: number) => {
+    if (stopped || restartInProgress) return;
+    const authEpoch = getComposerDraftAuthEpoch();
+    const read = snapshotReadGuard(queryClient);
+    void client
+      .getSnapshot()
+      .then((snap) => {
+        if (
+          stopped ||
+          restartInProgress ||
+          authEpoch !== getComposerDraftAuthEpoch() ||
+          conn().auth === "unauthorized" ||
+          !isPersonalAssistEpochCurrent(refetchEpoch)
+        ) {
+          return;
+        }
+        recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
+        queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
+          const merged = mergeGuardedSnapshot(current, snap, queryClient, read);
+          return merged.capabilities === snap.capabilities
+            ? merged
+            : { ...merged, capabilities: snap.capabilities };
+        });
+        settlePersonalAssistCapabilityRefetch(
+          refetchEpoch,
+          isCapabilityAvailable(snap.capabilities, "personal_assist.reply_style"),
+        );
+      })
+      .catch((error) => {
+        if (stopped || authEpoch !== getComposerDraftAuthEpoch()) return;
+        if (error instanceof ApiRequestError && error.status === 401) {
+          conn().setAuth("unauthorized");
+        }
+        failPersonalAssistCapabilityRefetch(refetchEpoch);
+      });
+  };
+  const unregisterPersonalAssistRefetcher = registerPersonalAssistCapabilityRefetcher(
+    (refetchEpoch) => {
+      refreshPersonalAssistCapability(refetchEpoch);
+    },
+  );
+  const offPersonalConnection = useConnectionStore.subscribe((next, prev) => {
+    if (stopped) return;
+    if (prev.auth === "ok" && next.auth !== "ok") {
+      blockPersonalAssistCapability();
+      return;
+    }
+    if (!prev.disconnected && next.disconnected) {
+      blockPersonalAssistCapability();
+      return;
+    }
+    if (prev.accountScope !== next.accountScope) {
+      const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
+      refreshPersonalAssistCapability(refetchEpoch);
+      return;
+    }
+    if (prev.disconnected && !next.disconnected && next.auth === "ok" && !restartInProgress) {
+      const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
+      refreshPersonalAssistCapability(refetchEpoch);
+    }
+  });
   conn().setSocket("connecting");
   const offState = client.onConnectionChange((state) => {
+    const disconnectedFromLive =
+      hasOpenedOnce && previousSocketState === "open" && state !== "open";
     const reconnected = hasOpenedOnce && previousSocketState !== "open" && state === "open";
     if (state === "open") hasOpenedOnce = true;
     previousSocketState = state;
     conn().setSocket(state);
+    if (disconnectedFromLive && !stopped) {
+      blockPersonalAssistCapability();
+    }
     if (reconnected && !stopped) {
       resetBotChatProgressStore();
       void verifyDrafts();
+      const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
+      refreshPersonalAssistCapability(refetchEpoch);
       invalidateOtherQueries();
     } else if (state === "open" && !stopped) {
       refreshActiveSwarmBatches(queryClient);
@@ -296,6 +376,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   });
 
   const apply = (raw: RawEventEnvelope) => {
+    const personalAssistNotice = PersonalAssistNoticeEnvelopeSchema.safeParse(raw);
+    if (personalAssistNotice.success) {
+      const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
+      refreshPersonalAssistCapability(refetchEpoch);
+      return;
+    }
     const roomCardUpdate = applyRoomCardRealtimeEvent(queryClient, raw);
     if (roomCardUpdate.handled) {
       if (roomCardUpdate.seq !== undefined && roomCardUpdate.seq > conn().seq) {
@@ -404,20 +490,24 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const load = async () => {
     const requestedGeneration = generation;
     const read = snapshotReadGuard(queryClient);
+    const authorityEpoch = getPersonalAssistAuthorityState().epoch;
     const snap = await client.getSnapshot();
     recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
     if (stopped || requestedGeneration !== generation || restartInProgress) {
       return { snap, stale: false };
     }
+    const guardedSnap = isPersonalAssistEpochCurrent(authorityEpoch)
+      ? snap
+      : withoutPersonalReplyStyleCapability(snap);
     let stale = false;
     const cached = queryClient.setQueryData<Snapshot>(snapshotKey, (current) => {
       stale =
         !!current &&
-        (current.seq > snap.seq ||
-          (current.seq === snap.seq && current.generatedAt > snap.generatedAt));
-      return mergeGuardedSnapshot(current, snap, queryClient, read);
+        (current.seq > guardedSnap.seq ||
+          (current.seq === guardedSnap.seq && current.generatedAt > guardedSnap.generatedAt));
+      return mergeGuardedSnapshot(current, guardedSnap, queryClient, read);
     });
-    return { snap: cached ?? snap, stale };
+    return { snap: cached ?? guardedSnap, stale };
   };
 
   const loadInitial = async () => {
@@ -431,21 +521,39 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   const recoverRestart = async () => {
     const epoch = getComposerDraftAuthEpoch();
     const read = snapshotReadGuard(queryClient);
+    const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
     try {
       const snap = await client.getSnapshot();
       recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
       if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
         return;
+      const guardedSnap = isPersonalAssistEpochCurrent(refetchEpoch)
+        ? snap
+        : withoutPersonalReplyStyleCapability(snap);
       const next = mergeGuardedSnapshot(
         queryClient.getQueryData<Snapshot>(snapshotKey),
-        snap,
+        guardedSnap,
         queryClient,
         read,
         true,
       );
       advanceSnapshotEpoch(queryClient);
       queryClient.setQueryData(snapshotKey, next);
+      if (isPersonalAssistEpochCurrent(refetchEpoch)) {
+        settlePersonalAssistCapabilityRefetch(
+          refetchEpoch,
+          isCapabilityAvailable(next.capabilities, "personal_assist.reply_style"),
+        );
+      }
       restartInProgress = false;
+      if (
+        !isPersonalAssistEpochCurrent(refetchEpoch) &&
+        !conn().disconnected &&
+        conn().socket !== "closed"
+      ) {
+        const latestEpoch = beginPersonalAssistCapabilityRevalidation();
+        refreshPersonalAssistCapability(latestEpoch);
+      }
       void verifyDrafts();
       retryDelay = 500;
       conn().setSeq(next.seq);
@@ -458,6 +566,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         conn().setAuth("unauthorized");
         return;
       }
+      failPersonalAssistCapabilityRefetch(refetchEpoch);
       retryTimer = setTimeout(() => void recoverRestart(), retryDelay);
       retryDelay = Math.min(retryDelay * 2, 10_000);
     }
@@ -549,11 +658,21 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           dispatchBotEvent(msg.event);
           break;
         case "events":
-          if (!restartInProgress) for (const e of msg.events) apply(e);
+          for (const e of msg.events) {
+            if (
+              e.type === "personal_assist.capability_changed" ||
+              e.type === "personal_assist.access_revoked"
+            ) {
+              apply(e);
+              continue;
+            }
+            if (!restartInProgress) apply(e);
+          }
           break;
         case "resync":
           resetBotChatProgressStore();
           if (msg.reason === "server_restarted") {
+            blockPersonalAssistCapability();
             if (!restartInProgress) {
               restartInProgress = true;
               if (identity) suspendDrafts();
@@ -603,6 +722,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     stopped = true;
     identityRequest?.abort();
     offIdentity();
+    offPersonalConnection();
+    unregisterPersonalAssistRefetcher();
     clearTimeout(snapshotRetry);
     clearTimeout(retryTimer);
     resetProjectionRetry();
