@@ -149,6 +149,7 @@ function sessionRecordQuery(client: CodeDenClient, sessionId: string, enabled: b
 export function useSessionLookup(sessionId: string | undefined): {
   session: Session | undefined;
   loading: boolean;
+  lookupFailed: boolean;
 } {
   const client = useClient();
   const { data: snapshot } = useSnapshot();
@@ -158,6 +159,7 @@ export function useSessionLookup(sessionId: string | undefined): {
   return {
     session: listed ?? (fetch ? (record.data ?? undefined) : undefined),
     loading: Boolean(sessionId) && (!snapshot || (fetch && record.isLoading)),
+    lookupFailed: fetch && record.isError,
   };
 }
 

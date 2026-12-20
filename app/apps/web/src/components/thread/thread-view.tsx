@@ -1,6 +1,6 @@
 import type { FollowupSuggestion, ItemOf, MaterialRef, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
@@ -152,7 +152,8 @@ export function ThreadView({
 }) {
   const navigate = useNavigate();
   // An older archived session isn't in the snapshot: it is fetched by id.
-  const { session, loading } = useSessionLookup(sessionId);
+  const { session, loading, lookupFailed } = useSessionLookup(sessionId);
+  const { t } = useI18n();
   // The latest turns, reaching back to the item it opens at; earlier ones load on scroll.
   const { transcript, focusedTranscript, isLoading, error } = useTranscript(sessionId, {
     item: focusItemId,
@@ -233,8 +234,19 @@ export function ThreadView({
       );
     }
     return (
-      <EmptyState icon={<Sparkles />} title="Session not found" className="flex-1">
-        It may have been archived.
+      <EmptyState
+        icon={<Sparkles />}
+        title={t(lookupFailed ? "thread.lookupFailed" : "thread.notFound")}
+        className="flex-1"
+        action={
+          <Button asChild size="lg">
+            <Link to="/search" search={{}} replace>
+              {t("search.title")}
+            </Link>
+          </Button>
+        }
+      >
+        {t("thread.searchHint")}
       </EmptyState>
     );
   }

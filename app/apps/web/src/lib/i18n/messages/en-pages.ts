@@ -515,6 +515,9 @@ export const enPages = {
   "addProject.addError": "Couldn't add the project",
   "remoteDisconnect.actionsDisabled":
     "State-changing actions are disabled until the remote SSH connection is restored.",
+  "thread.notFound": "Session not found",
+  "thread.lookupFailed": "Could not load this session.",
+  "thread.searchHint": "You can search your transcripts, including archived sessions.",
   "thread.stop": "Stop",
   "thread.turnStopped": "Turn stopped",
   "thread.archivedSuffix": " · Archived",
