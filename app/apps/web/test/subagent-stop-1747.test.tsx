@@ -744,15 +744,21 @@ describe("subagent individual stop (#1747)", () => {
       expect(fetchHeaders).toEqual([null, "wsc_11111111111111111111111111111111"]);
     });
 
+    clearConnectionId.mockClear();
     useTranscriptsStore
       .getState()
       .load(makeSnapshot(session, [makeSubagent({ controlId: "ctrl-1" })], 10));
     useConnectionStore.setState({ hostInstanceId: "host-a" });
+    const countBeforeHostChange = fetchHeaders.length;
     useConnectionStore.setState({ hostInstanceId: "host-b" });
-    expect(clearConnectionId).toHaveBeenCalled();
+    expect(clearConnectionId).not.toHaveBeenCalled();
     expect(
       useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item,
     ).not.toHaveProperty("controlId");
+    await waitFor(() => {
+      expect(fetchHeaders.length).toBeGreaterThan(countBeforeHostChange);
+    });
+    expect(fetchHeaders.at(-1)).toBe("wsc_11111111111111111111111111111111");
 
     clearConnectionId.mockClear();
     useTranscriptsStore
@@ -785,6 +791,7 @@ describe("subagent individual stop (#1747)", () => {
         (call[0] as { queryKey: unknown[] }).queryKey[0] === "session",
     );
     expect(sessionOnlyInvalidations).toHaveLength(0);
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
     await waitFor(() => {
       expect(fetchHeaders.at(-1)).toBe("wsc_22222222222222222222222222222222");
     });

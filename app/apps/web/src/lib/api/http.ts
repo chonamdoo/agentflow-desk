@@ -128,8 +128,6 @@ const VISIBLE_ASCII_RE = /^[\x21-\x7e]+$/;
 const AUTH_LOSS_FORBIDDEN_CODES = new Set([
   "readonly_forbidden",
   "forbidden_origin",
-  "session_revoked",
-  "access_revoked",
   "token_revoked",
 ]);
 

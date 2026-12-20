@@ -346,10 +346,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       (!prev.disconnected && next.disconnected) ||
       (!prev.viewOnly && next.viewOnly) ||
       prev.accountScope !== next.accountScope ||
-      hostInstanceChanged ||
       prev.connectionPeriod !== next.connectionPeriod
     ) {
       clearLiveControls();
+    } else if (hostInstanceChanged) {
+      useTranscriptsStore.getState().clearSubagentControls();
     }
     if (prev.auth === "ok" && next.auth !== "ok") {
       blockPersonalAssistCapability();
