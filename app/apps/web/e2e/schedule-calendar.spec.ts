@@ -1,8 +1,21 @@
-import { expect, test } from "@playwright/test";
+import { expect, type Page, type TestInfo, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-test.use({ hasTouch: true, locale: "ko-KR", timezoneId: "Asia/Seoul", reducedMotion: "reduce" });
+test.use({ locale: "ko-KR", timezoneId: "Asia/Seoul", reducedMotion: "reduce" });
 test("scheduled runs use server occurrences across calendar views", async ({ page }, info) => {
+  await inspectViews(page, info, false);
+});
+
+test.describe("mobile calendar", () => {
+  test.use({ hasTouch: true, viewport: { width: 360, height: 740 } });
+  test("scheduled runs support tapping day, week and month", async ({ page }, info) => {
+    await inspectViews(page, info, true);
+  });
+});
+
+async function inspectViews(page: Page, info: TestInfo, touch: boolean) {
+  expect(await page.evaluate(() => navigator.maxTouchPoints > 0)).toBe(touch);
+
   const server = await startE2eServer({ useAfStub: true, pinPath: true });
   try {
     const request = async (method: string, path: string, data?: object) => {
@@ -76,6 +89,7 @@ test("scheduled runs use server occurrences across calendar views", async ({ pag
         [390, 844],
         [1440, 900],
       ] as const) {
+        if (width < 768 !== touch) continue;
         await page.setViewportSize({ width, height });
         await page.reload();
         await expect(page.locator("html")).toHaveClass(
@@ -182,7 +196,7 @@ test("scheduled runs use server occurrences across calendar views", async ({ pag
   } finally {
     await server.stop();
   }
-});
+}
 
 for (const [zone, local, calendarDate] of [
   ["Asia/Seoul", "00:30", "2027년 1월 1일 금요일 일정 있음"],
