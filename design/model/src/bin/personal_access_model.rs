@@ -1,5 +1,7 @@
 #[path = "personal_access_model/lifecycle.rs"]
 mod lifecycle;
+#[path = "personal_access_model/oauth.rs"]
+mod oauth;
 
 use Event::*;
 use af_design_model::{Outcome, Step, StepKind, explore, trace};
@@ -208,6 +210,7 @@ fn check(guard: Guard, expected: Option<&str>) -> bool {
 
 fn verify() -> bool {
     let mut ok = lifecycle::verify();
+    ok &= oauth::verify();
     ok &= check(Guard::All, None);
     for (guard, expected) in [
         (Guard::Save, "stale_save"),

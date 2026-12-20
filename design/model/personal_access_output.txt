@@ -7,6 +7,25 @@ Lifecycle DeleteReplacement states=54 transitions=112 violations=1
   wrong_connection Revoke -> Reconnect -> CleanupOk
 Lifecycle ConnectionLocal states=54 transitions=124 violations=1
   duplicate_approval Dispatch -> Revoke -> Reconnect -> AskAgain
+OAuth None states=27 transitions=45 violations=0
+OAuth NoReceiver states=2 transitions=2 violations=1
+  lost_callback Return
+OAuth WrongState states=27 transitions=46 violations=1
+  wrong_state Forged
+OAuth Replay states=27 transitions=46 violations=1
+  consumed_twice Return -> Return
+OAuth WrongSession states=27 transitions=46 violations=1
+  wrong_session Return -> Stranger
+OAuth NoExpiry states=26 transitions=45 violations=1
+  expired Expire
+OAuth LateRefresh states=27 transitions=45 violations=1
+  revived Return -> Complete -> Refresh -> Local -> Reply
+OAuth LocalCallsRemote states=18 transitions=40 violations=1
+  local_only Return -> Complete -> Local
+OAuth NoPreview states=27 transitions=49 violations=1
+  unconfirmed_impact Return -> Complete -> Confirm
+OAuth StaleImpact states=27 transitions=47 violations=1
+  unconfirmed_impact Return -> Complete -> Preview -> AddSibling -> Confirm
 All states=322 transitions=968 violations=0
 Save states=322 transitions=968 violations=1
   stale_save BeginRead -> Revoke -> Regrant -> Reply
