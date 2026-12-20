@@ -431,6 +431,7 @@ pub async fn handle(
                     || p.contains_key("defaultModels")
                     || p.contains_key("blackboxModels")
                     || p.contains_key("httpEndpointHosts")
+                    || p.contains_key("cliAutoUpdate")
             }
             Some(_) => true,
         };
@@ -462,11 +463,12 @@ pub async fn handle(
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let personal_state = std::sync::Arc::clone(ctx.state);
+        let data_dir_for_write = data_dir.clone();
         let res = run_db(ctx.db, move |db| {
             crate::personal_access::change_owner_settings(
                 db,
                 &personal_state,
-                &data_dir,
+                &data_dir_for_write,
                 &body,
                 is_owner,
             )
@@ -474,6 +476,9 @@ pub async fn handle(
         .await;
         return Some(match res {
             Ok(settings) => {
+                ctx.state
+                    .provider_update
+                    .sync_auto_update_consent_from_settings(&data_dir, &settings, "owner");
                 json_response_opts(StatusCode::OK, &settings, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => db_error_response(err, &b1),

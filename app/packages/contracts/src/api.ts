@@ -615,6 +615,22 @@ export type SendMessageResponse = z.infer<typeof SendMessageResponse>;
 export const CompactSessionResponse = z.object({ status: z.literal("compacting") });
 export type CompactSessionResponse = z.infer<typeof CompactSessionResponse>;
 
+export const StopSubagentRequest = z
+  .object({
+    itemId: Id,
+    controlId: z.string().min(1),
+  })
+  .strict();
+export type StopSubagentRequest = z.infer<typeof StopSubagentRequest>;
+
+export const StopSubagentStatus = z.enum(["requested", "unknown"]);
+export type StopSubagentStatus = z.infer<typeof StopSubagentStatus>;
+
+export const StopSubagentResponse = z.object({
+  status: StopSubagentStatus,
+});
+export type StopSubagentResponse = z.infer<typeof StopSubagentResponse>;
+
 /** `POST /api/sessions/:id/steer`. */
 export const SteerRequest = z.object({ input: UserInput });
 export type SteerRequest = z.infer<typeof SteerRequest>;

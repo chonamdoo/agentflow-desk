@@ -318,9 +318,32 @@ data class SessionItemDto(
 )
 
 @Serializable
+data class SessionThreadDto(
+    val id: String = "",
+    val sessionId: String = "",
+    val parentThreadId: String? = null,
+    val parentItemId: String? = null,
+    val title: String? = null,
+    val agentType: String? = null,
+    val createdAt: String? = null,
+)
+
+@Serializable
 data class SessionDetailResponseDto(
     val session: SessionDto? = null,
     val items: List<SessionItemDto> = emptyList(),
+    val threads: List<SessionThreadDto> = emptyList(),
+)
+
+@Serializable
+data class StopSubagentRequestDto(
+    val itemId: String,
+    val controlId: String,
+)
+
+@Serializable
+data class StopSubagentResponseDto(
+    val status: String = "",
 )
 
 @Serializable

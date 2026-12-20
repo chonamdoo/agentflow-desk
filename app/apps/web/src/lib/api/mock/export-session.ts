@@ -37,12 +37,20 @@ export function mockExportSession(snap: SessionSnapshot): SessionTranscriptExpor
     completedAt: turn.completedAt,
     items: snap.items
       .filter((entry) => entry.turnId === turn.id && entry.item.kind !== "reasoning")
-      .map((entry) => ({
-        threadId: entry.threadId,
-        turnId: entry.turnId,
-        kind: entry.item.kind,
-        item: JSON.parse(redactAndCount(JSON.stringify(entry.item)).text) as unknown,
-      })),
+      .map((entry) => {
+        const sanitized =
+          entry.item.kind === "subagent"
+            ? (({ controllable: _controllable, controlId: _controlId, ...rest }) => rest)(
+                entry.item,
+              )
+            : entry.item;
+        return {
+          threadId: entry.threadId,
+          turnId: entry.turnId,
+          kind: entry.item.kind,
+          item: JSON.parse(redactAndCount(JSON.stringify(sanitized)).text) as unknown,
+        };
+      }),
   }));
   return {
     fileName: `${slug}-${date}.md`,

@@ -137,6 +137,25 @@ export const AccountQuotaSnapshot = z.object({
 });
 export type AccountQuotaSnapshot = z.infer<typeof AccountQuotaSnapshot>;
 
+export const AccountVerificationState = z.enum([
+  "verified",
+  "unverified",
+  "needs_login",
+  "unsupported",
+]);
+export type AccountVerificationState = z.infer<typeof AccountVerificationState>;
+
+export const AccountIsolationStatus = z.enum([
+  "isolated_verified",
+  "host_shared",
+  "unsupported",
+  "unverified",
+]);
+export type AccountIsolationStatus = z.infer<typeof AccountIsolationStatus>;
+
+export const AccountIdentitySource = z.enum(["cli_status", "acp_session", "none"]);
+export type AccountIdentitySource = z.infer<typeof AccountIdentitySource>;
+
 export const ProviderAccountStatus = z.object({
   accountId: ProviderAccountId,
   authState: AccountAuthState,
@@ -156,8 +175,23 @@ export const ProviderAccountStatus = z.object({
   lastCheckedAt: Timestamp.nullable(),
   hostCompatibility: HostCompatibility,
   errorMessage: z.string().nullable().optional(),
+  verificationState: AccountVerificationState.optional(),
+  isolationStatus: AccountIsolationStatus.optional(),
+  identitySource: AccountIdentitySource.optional(),
+  identitySubject: z.string().nullable().optional(),
+  identityOrg: z.string().nullable().optional(),
+  authGeneration: z.number().int().optional(),
+  failureClass: z.string().nullable().optional(),
 });
 export type ProviderAccountStatus = z.infer<typeof ProviderAccountStatus>;
+
+export const ProviderAccountLogoutResponse = z.object({
+  ok: z.literal(true),
+  accountId: ProviderAccountId,
+  authGeneration: z.number().int(),
+  verificationState: AccountVerificationState,
+});
+export type ProviderAccountLogoutResponse = z.infer<typeof ProviderAccountLogoutResponse>;
 
 export const ProviderAccountWithStatus = z.object({
   account: ProviderAccount,

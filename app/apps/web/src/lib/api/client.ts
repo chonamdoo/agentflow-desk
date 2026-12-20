@@ -89,6 +89,8 @@ import type {
   StartSessionResponse,
   StartSideChatRequest,
   StartSideChatResponse,
+  StopSubagentRequest,
+  StopSubagentResponse,
   ToolOutputResponse,
   TranscriptSearchResponse,
   TranscriptSearchRole,
@@ -255,6 +257,7 @@ export interface CodeDenClient extends AfCompositionsApi {
     opts?: { materialRef?: MaterialRef },
   ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
+  stopSubagent(sessionId: string, body: StopSubagentRequest): Promise<StopSubagentResponse>;
   /**
    * "Compact now": the provider compacts the conversation as a turn of its own
    * (`ProviderCapabilities.compact`). Rejects with 409 while a turn runs or messages wait.
