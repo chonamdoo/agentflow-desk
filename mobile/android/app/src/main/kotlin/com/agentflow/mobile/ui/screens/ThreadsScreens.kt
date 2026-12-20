@@ -619,7 +619,47 @@ fun BotThreadScreen(
         null
     }
 
+    val searchReady = bot != null && bot.botId == live.bot?.botId
+    var search by remember(bot?.botId, live.conversationId, searchReady) { mutableStateOf<String?>(null) }
+    val query = search?.trim()
+    val shown = remember(timelineRows, query) {
+        if (query.isNullOrEmpty()) timelineRows else timelineRows.filter { row ->
+            when (row) {
+                is BotThreadTimelineRow.Chat -> row.message.content.contains(query, ignoreCase = true)
+                is BotThreadTimelineRow.StreamMessage -> row.content.contains(query, ignoreCase = true)
+                is BotThreadTimelineRow.ToolCall -> false
+            }
+        }.toImmutableList()
+    }
     Column(modifier = modifier.fillMaxSize().background(tokens.bg).imePadding()) {
+        val value = search
+        if (value == null) {
+            BackHeader(
+                onBack = onBack,
+                label = "봇",
+                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u),
+                trailing = {
+                    if (searchReady) {
+                        IconButton(onClick = { search = "" }) {
+                            Icon(DsIcons.Search, contentDescription = "대화 검색", tint = tokens.fg2)
+                        }
+                    }
+                },
+            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(start = AgentFlowSpacing.s3u),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
+                SearchInput("대화에서 찾기", value, { search = it }, Modifier.weight(1f))
+                val count = shown.count { it !is BotThreadTimelineRow.ToolCall }
+                Text("${count}건", color = tokens.fg2, style = MaterialTheme.typography.labelMedium)
+                IconButton(onClick = { search = null }) {
+                    Icon(DsIcons.Close, contentDescription = "대화 검색 닫기", tint = tokens.fg2)
+                }
+            }
+        }
         BotThreadMessageList(
             bot = bot,
             connectionStatus = stream.connectionStatus,
@@ -631,7 +671,7 @@ fun BotThreadScreen(
             },
             historyError = live.historyError,
             isLoadingHistory = live.isLoadingHistory,
-            timelineRows = timelineRows,
+            timelineRows = shown,
             submittedBlocks = submittedBlocks,
             framedBlocks = framedBlocks,
             hasAllowedBlocks = allowed.isNotEmpty(),
@@ -689,7 +729,6 @@ fun BotThreadScreen(
             resumableSessions = resumableSessions,
             resumingSessionIds = resumingSessionIds,
             onResumeSession = onResumeSession,
-            onBack = onBack,
             modifier = Modifier.weight(1f),
         )
         if (
@@ -839,7 +878,6 @@ private fun BotThreadMessageList(
     resumableSessions: ImmutableList<ResumableSession> = persistentListOf(),
     resumingSessionIds: ImmutableSet<String> = persistentSetOf(),
     onResumeSession: (String) -> Unit = {},
-    onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -853,7 +891,6 @@ private fun BotThreadMessageList(
         modifier = modifier.then(if (bot == null) Modifier.navigationBarsPadding() else Modifier),
         bottomPadding = if (bot == null) AgentFlowSpacing.s8u else AgentFlowSpacing.s6u,
     ) {
-        item(key = "back", contentType = "back") { BackHeader(onBack = onBack, label = "봇") }
         if (bot == null) {
             item(key = "missing-bot", contentType = "notice") {
                 NoticeBox("이 봇은 더 이상 목록에 없습니다", "")
