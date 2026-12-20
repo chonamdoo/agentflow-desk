@@ -1,4 +1,6 @@
 export const enShell = {
+  "initialConnection.title": "Connecting to the server",
+  "initialConnection.elapsed": "{seconds}s elapsed · Waiting",
   "nav.home": "Home",
   "nav.orchestrator": "Home",
   "nav.think": "Think / Ideas",
