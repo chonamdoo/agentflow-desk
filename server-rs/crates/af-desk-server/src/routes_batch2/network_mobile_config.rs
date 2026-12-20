@@ -233,6 +233,15 @@ pub async fn handle(
                 .with_remote_access_lock(|| ssh_attach.revoke_all_sessions());
         }
         let _ = run_db(ctx.db, |db| db.revoke_all_qa_nodes()).await;
+        if let Err(err) = run_db(ctx.db, |db| db.revoke_all_personal_device_permissions()).await {
+            return Some(json_error_opts(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "storage_write_failed",
+                &format!("Failed to revoke personal device permissions: {err}"),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "ok": true }),
@@ -4366,6 +4375,20 @@ async fn revoke_single_device(did: &str, ctx: &Batch2Context<'_>) -> Response<Fu
         ctx.state
             .with_remote_access_lock(|| manager.revoke_session(did))
     });
+    let sid_personal = did.to_string();
+    if let Err(err) = run_db(ctx.db, move |db| {
+        db.revoke_personal_device_permissions(&sid_personal)
+    })
+    .await
+    {
+        return json_error_opts(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_write_failed",
+            &format!("Failed to revoke personal device permissions: {err}"),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let revoked = mobile_revoked || attach_revoked;
     json_response_opts(
         StatusCode::OK,

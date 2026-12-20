@@ -1329,6 +1329,11 @@ pub async fn try_handle_batch3_with_headers(
     if *method == Method::POST && decoded_path == crate::personal_connections::WEB_READ {
         return Some(crate::features::browser_live::public_read::handle_public_web_read(ctx).await);
     }
+    if let Some(resp) =
+        crate::personal_connections::device::try_handle(method, decoded_path, ctx).await
+    {
+        return Some(resp);
+    }
     if let Some(id) = crate::personal_connections::revoke_id(method, decoded_path) {
         return Some(crate::personal_connections::revoke(id, ctx).await);
     }

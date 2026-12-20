@@ -1134,6 +1134,9 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     if scope == "mobile:readonly" && matches_path_prefix(path, "/api/recall/memories") {
         return true;
     }
+    if scope == "mobile:readonly" && matches_path_prefix(path, "/api/personal-connections") {
+        return true;
+    }
     if scope == "mobile:readonly" {
         let readonly_action = is_read
             || (*method == Method::POST && path == "/api/policy/evaluate")

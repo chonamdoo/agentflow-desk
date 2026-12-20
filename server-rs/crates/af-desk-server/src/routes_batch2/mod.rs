@@ -178,6 +178,7 @@ pub struct Batch2State {
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
     pub(crate) personal: crate::personal_access::PersonalAccess,
+    pub(crate) personal_device_queries: crate::personal_connections::device::DeviceQueryService,
     remote_access_lock: Mutex<()>,
     pub(crate) secrets_lock: Mutex<()>,
     pub(crate) direct_api_lock: Arc<tokio::sync::Mutex<()>>,
@@ -848,6 +849,20 @@ impl Batch2State {
         sessions.keys().cloned().collect()
     }
 
+    pub fn live_standard_mobile_device_ids(&self) -> std::collections::HashSet<String> {
+        let now = Instant::now();
+        let Ok(mut sessions) = self.mobile_sessions.lock() else {
+            return std::collections::HashSet::new();
+        };
+        sessions.retain(|_, s| s.expires_at > now);
+        sessions
+            .iter()
+            .filter_map(|(id, record)| {
+                (record.scope == SCOPE_MOBILE_STANDARD).then_some(id.clone())
+            })
+            .collect()
+    }
+
     pub fn revoke_device(&self, device_id: &str) -> bool {
         self.revoke_device_with_persist(device_id, || Ok::<(), std::convert::Infallible>(()))
             .unwrap_or(false)
@@ -863,6 +878,7 @@ impl Batch2State {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         persist()?;
+        self.personal_device_queries.revoke_device(device_id);
         let Ok(mut sessions) = self.mobile_sessions.lock() else {
             return Ok(false);
         };
@@ -882,6 +898,7 @@ impl Batch2State {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         persist()?;
+        self.personal_device_queries.revoke_all();
         if let Ok(mut sessions) = self.mobile_sessions.lock() {
             sessions.clear();
         }
@@ -910,7 +927,10 @@ impl Batch2State {
             Some(true) if !was_allowed => {
                 session.personal = Some((account.to_owned(), Uuid::new_v4()))
             }
-            Some(false) => session.personal = None,
+            Some(false) => {
+                session.personal = None;
+                self.personal_device_queries.revoke_device(id);
+            }
             _ => {}
         }
         Some((

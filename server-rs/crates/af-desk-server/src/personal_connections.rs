@@ -21,6 +21,7 @@ use crate::{
 
 pub(crate) mod calendar;
 pub(crate) mod chat;
+pub(crate) mod device;
 pub mod gmail;
 pub mod imap;
 pub(crate) mod slack;
@@ -54,6 +55,7 @@ pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
         && (raw != path
             || !((*method == Method::POST && matches!(path, READ | slack::LINK | WEB_READ))
                 || (*method == Method::PUT && matches!(path, WORKFLOW_PERMISSION | chat::GRANT))
+                || device::matches(method, path)
                 || crate::routes_batch3::personal_management::matches(method, path)
                 || revoke_id(method, path).is_some()))
 }

@@ -106,6 +106,7 @@ pub struct ProbeCtx<'a> {
     personal_reply_style: Option<State>,
     personal_connector_read: Option<PersonalConnectorProbe<'a>>,
     db: Option<&'a af_desk_db::DeskDb>,
+    personal_device_query: Option<State>,
     cli_auto_update: Option<State>,
 }
 
@@ -121,6 +122,7 @@ impl<'a> ProbeCtx<'a> {
             personal_reply_style: None,
             personal_connector_read: None,
             db: None,
+            personal_device_query: None,
             cli_auto_update: None,
         }
     }
@@ -170,6 +172,18 @@ impl<'a> ProbeCtx<'a> {
 
     pub(crate) fn db(&self) -> Option<&'a af_desk_db::DeskDb> {
         self.db
+    }
+
+    pub(crate) fn with_personal_device_query(self, state: State) -> Self {
+        Self {
+            personal_device_query: Some(state),
+            ..self
+        }
+    }
+
+    pub(crate) fn personal_device_query_state(&self) -> State {
+        self.personal_device_query
+            .unwrap_or(State::Unavailable(Reason::Disabled))
     }
 
     pub(crate) fn with_personal_reply_style(self, state: State) -> Self {

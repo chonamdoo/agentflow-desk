@@ -3415,7 +3415,8 @@ async fn handle_http_request(
 
     let ignore_get_head_body_limit = matches!(parts.method, Method::GET | Method::HEAD)
         && !is_ws_upgrade
-        && auth_parts.decoded_path != crate::personal_connections::MANAGEMENT;
+        && auth_parts.decoded_path != crate::personal_connections::MANAGEMENT
+        && auth_parts.decoded_path != crate::personal_connections::device::PENDING;
     if !ignore_get_head_body_limit {
         let cl_over = parse_content_length_header(&parts.headers)
             .is_some_and(|cl| cl > max_body_bytes)
@@ -3865,6 +3866,17 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
                 .db
                 .as_deref()
                 .zip(state.batch3_state.personal_workflow_server.as_ref()),
+        )
+        .with_personal_device_query(
+            if state.db.as_deref().is_some_and(|db| {
+                let live = state.batch2_state.live_standard_mobile_device_ids();
+                db.personal_device_query_available_for_devices(&live)
+                    .unwrap_or(false)
+            }) {
+                crate::capability::State::Available
+            } else {
+                crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            },
         )
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
