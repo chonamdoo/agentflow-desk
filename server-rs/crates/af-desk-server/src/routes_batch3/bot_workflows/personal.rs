@@ -146,7 +146,7 @@ pub(in crate::routes_batch3) async fn permission(ctx: &Batch3Context<'_>) -> Rep
             Ok(def) => def,
             Err(e) => return db_error_response(e, &ctx.as_batch1()),
         };
-        if !Plan::parse(&def).is_some_and(|plan| plan.id == p.connector_id) {
+        if Plan::parse(&def).is_none_or(|plan| plan.id != p.connector_id) {
             return unsupported(ctx);
         }
         device(&def)

@@ -333,3 +333,25 @@ async fn stored_legacy_definitions_and_other_scopes_do_not_inherit_approval() {
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn remote_execution_host_cannot_receive_local_permission() {
+    let root = temp_root("workflow-host");
+    let (s, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let provider = gmail::provider(&s).await;
+    let id = setup(&s, "workflow", false).await;
+    let db = s.state().db.clone().unwrap();
+    db.upsert_exec_host(
+        &json!({"hostId":"remote-workflow","kind":"ssh","label":"Remote","address":"192.0.2.1"}),
+    )
+    .unwrap();
+    db.update_bot("bot-mail", &json!({"execHostId":"remote-workflow"}))
+        .unwrap();
+    let denied = send(&s, Method::PUT, GRANT, permission(&id, true)).await;
+    assert_eq!(denied.1["error"]["code"], "host_unavailable", "{denied:?}");
+    assert_eq!(capability(&s).await, "unavailable");
+    assert!(provider.calls.lock().unwrap().is_empty());
+    drop(db);
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}

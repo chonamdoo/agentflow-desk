@@ -55,6 +55,7 @@ pub(crate) fn check_attempt(
     who: &ReadPrincipal,
 ) -> Result<(), DbError> {
     current(tx, &a.boot)?;
+    crate::read_bots::ensure_bot_exec_host_local_ready_on_conn(tx, &who.bot)?;
     let valid: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM workflow_runs r
          JOIN personal_workflow_attempts a ON a.run_id=r.workflow_run_id
@@ -104,7 +105,10 @@ impl DeskDb {
              JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
              JOIN workflow_definitions d ON d.bot_id=p.bot AND d.workflow_id=p.context_id AND d.enabled=1
              JOIN bots b ON b.bot_id=p.bot AND b.state='active' AND b.policy_epoch=p.policy_epoch AND b.binding_generation=p.binding_generation
-             WHERE p.context_kind='workflow' AND p.operation='mail.list'
+             LEFT JOIN bot_exec_hosts h ON h.host_id=COALESCE(NULLIF(trim(b.exec_host_id),''),'local')
+             WHERE ((h.kind='local' AND h.state='ready') OR
+                (h.host_id IS NULL AND COALESCE(NULLIF(trim(b.exec_host_id),''),'local')='local'))
+             AND p.context_kind='workflow' AND p.operation='mail.list'
              AND p.device=printf('local:%d:%s',d.version,d.definition_sha256)
              AND NOT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=c.id))",
                 [],
@@ -129,6 +133,7 @@ impl DeskDb {
         };
         self.with_write_tx(|tx| {
             current(tx, &server.0)?;
+            crate::read_bots::ensure_bot_exec_host_local_ready_on_conn(tx,&who.bot)?;
             let p = read_permit(tx, id, &who, "mail.list", None)?;
             let def = get_def_json(tx, &who.bot, &wf)?;
             if device(&def) != who.device || def["enabled"] != true || def["definition"]["steps"][0]["connectorId"] != id {

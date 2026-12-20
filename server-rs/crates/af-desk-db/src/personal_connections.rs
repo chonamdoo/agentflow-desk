@@ -197,6 +197,9 @@ impl DeskDb {
                 return Err(missing());
             }
             if kind=="workflow" && who.device.starts_with("local:") {
+                if allow {
+                    crate::read_bots::ensure_bot_exec_host_local_ready_on_conn(tx,&who.bot)?;
+                }
                 if allow && !tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM workflow_definitions d
                      JOIN personal_connections c ON c.id=?1
