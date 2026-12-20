@@ -297,12 +297,24 @@ ln -s /usr/bin/false "$BROKEN_NODE/node"
 ln -s /usr/bin/false "$BROKEN_ALL/python3"
 BAD_NODE="$BROKEN_NODE:$NO_NODE"
 NO_PARSER="$BROKEN_ALL:$BAD_NODE"
+cat > "$TMP_DIR/broken-input.cjs" <<'JS'
+const fs = require("fs")
+const read = fs.readFileSync
+fs.readFileSync = (fd, ...args) => {
+  if (fd === 0) throw new Error("input unavailable")
+  return read(fd, ...args)
+}
+JS
+READ_FAIL="--require=\"$TMP_DIR/broken-input.cjs\""
+expect_hook "Node read failure first" 2 "$FIRST_STOP" NODE_OPTIONS="$READ_FAIL" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+expect_hook "Node read failure repeated" 1 "$NEXT_STOP" NODE_OPTIONS="$READ_FAIL" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
 expect_hook "broken Node first stop" 2 "$FIRST_STOP" PATH="$BAD_NODE" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
 expect_hook "broken Node repeated stop" 1 "$NEXT_STOP" PATH="$BAD_NODE" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
 expect_hook "no parser first stop" 1 "$FIRST_STOP" PATH="$NO_PARSER" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
 expect_hook "no parser repeated stop" 1 "$NEXT_STOP" PATH="$NO_PARSER" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
 expect_hook "no parser strict" 2 "$NEXT_STOP" PATH="$NO_PARSER" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" --strict
 mv "$HOOK_FILE" "$TMP_DIR/stop-hook"
+expect_hook "no hook and Node read failure" 1 "$NEXT_STOP" NODE_OPTIONS="$READ_FAIL" AF_DESK_DEV_HOOKS=1 CLAUDE_PROJECT_DIR="$REPO_TMP" sh -c "$HOOK_CMD"
 expect_hook "no hook and no parser" 1 "$NEXT_STOP" PATH="$NO_PARSER" AF_DESK_DEV_HOOKS=1 CLAUDE_PROJECT_DIR="$REPO_TMP" sh -c "$HOOK_CMD"
 for search in "$PATH" "$NO_NODE" "$BAD_NODE"; do
   expect_hook "missing hook invalid JSON" 2 '{"stop_hook_active":true' PATH="$search" AF_DESK_DEV_HOOKS=1 CLAUDE_PROJECT_DIR="$REPO_TMP" sh -c "$HOOK_CMD"

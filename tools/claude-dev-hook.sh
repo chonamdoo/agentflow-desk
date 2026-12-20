@@ -111,7 +111,8 @@ if STOP_INPUT=$(/bin/cat); then
   if command -v node >/dev/null 2>&1; then
     printf "%s" "$STOP_INPUT" | node -e "
 let data;
-try { data = JSON.parse(require(\"node:fs\").readFileSync(0,\"utf8\")); } catch {}
+const raw = require(\"fs\").readFileSync(0,\"utf8\");
+try { data = JSON.parse(raw); } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
 process.exitCode = data?.stop_hook_active === true ? 10 : 11;
 " 2>/dev/null || REPEATED=$?
   fi
@@ -119,8 +120,9 @@ process.exitCode = data?.stop_hook_active === true ? 10 : 11;
     REPEATED=0
     printf "%s" "$STOP_INPUT" | PATH="$PATH:/usr/bin:/bin" python3 -I -S -c "
 import json,sys
+raw = sys.stdin.buffer.read()
 try:
-    event = json.load(sys.stdin)
+    event = json.loads(raw)
 except ValueError:
     event = None
 sys.exit(10 if isinstance(event,dict) and event.get(\"stop_hook_active\") is True else 11)
