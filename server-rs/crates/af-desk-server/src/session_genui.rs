@@ -381,6 +381,36 @@ pub(crate) fn has_unredacted_secret_object_key(value: &Value) -> bool {
     }
 }
 
+fn strip_forbidden_trust_and_secret_keys(value: &mut Value) -> bool {
+    let mut removed = false;
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                removed |= strip_forbidden_trust_and_secret_keys(item);
+            }
+        }
+        Value::Object(map) => {
+            let bad_keys: Vec<String> = map
+                .keys()
+                .filter(|k| {
+                    af_protocol::a2ui_express::is_forbidden_trust_field_key(k)
+                        || redact_clean_text(k).as_str() != k.as_str()
+                })
+                .cloned()
+                .collect();
+            for key in bad_keys {
+                map.remove(&key);
+                removed = true;
+            }
+            for val in map.values_mut() {
+                removed |= strip_forbidden_trust_and_secret_keys(val);
+            }
+        }
+        _ => {}
+    }
+    removed
+}
+
 fn hoist_root_kind(block: &mut Value, kind: DecisionKind) {
     let Some(root) = block.as_object_mut() else {
         return;
@@ -854,17 +884,24 @@ pub fn build_session_genui_blocks(
                 }
             }
             DecisionKind::Form => {
-                if seen_form_surfaces == 0 && surviving_form_surfaces == 0 {
-                    if has_conflicting_non_empty_body_containers(&block)
-                        || has_forbidden_trust_field_key_in_value(&block)
-                        || has_unredacted_secret_object_key(&block)
-                    {
+                if surviving_form_surfaces == 0 {
+                    if has_conflicting_non_empty_body_containers(&block) {
                         continue;
                     }
+                    let had_forbidden_meta = if seen_form_surfaces == 0 {
+                        if has_forbidden_trust_field_key_in_value(&block)
+                            || has_unredacted_secret_object_key(&block)
+                        {
+                            continue;
+                        }
+                        false
+                    } else {
+                        strip_forbidden_trust_and_secret_keys(&mut block)
+                    };
                     let Ok(maybe_surface) = form_a2ui_surface(&block) else {
                         continue;
                     };
-                    if let Some(surface) = maybe_surface {
+                    if !had_forbidden_meta && let Some(surface) = maybe_surface {
                         entry.insert("a2ui".to_string(), surface);
                     }
                 }
@@ -2461,6 +2498,30 @@ root = Card(Column([
             "```"
         );
         assert!(build(conflicting_form).is_empty());
+
+        let decoy_conflicting_form = concat!(
+            "```a2ui\n",
+            "{\"kind\":\"form\",\"title\":\"충돌 폼\",\"components\":\"x\",\"fields\":[{\"id\":\"a\",\"label\":\"정상\"}],\"content\":{\"fields\":[{\"id\":\"b\",\"label\":\"다름\"}]}}\n",
+            "```"
+        );
+        assert!(build(decoy_conflicting_form).is_empty());
+
+        let decoy_secret_form = concat!(
+            "```a2ui\n",
+            "{\"kind\":\"form\",\"title\":\"비밀 입력\",\"components\":\"x\",\"fields\":[{\"id\":\"pw\",\"label\":\"비밀번호\"}]}\n",
+            "```"
+        );
+        assert!(build(decoy_secret_form).is_empty());
+
+        let decoy_clean_form = concat!(
+            "```a2ui\n",
+            "{\"kind\":\"form\",\"title\":\"배포 입력\",\"components\":\"x\",\"fields\":[{\"id\":\"env\",\"label\":\"환경\"}]}\n",
+            "```"
+        );
+        let decoy_clean_blocks = build(decoy_clean_form);
+        assert_eq!(decoy_clean_blocks.len(), 1);
+        assert_eq!(decoy_clean_blocks[0]["a2ui"]["catalogId"], A2UI_CATALOG_ID);
+        assert!(decoy_clean_blocks[0]["block"].get("components").is_none());
 
         let checkbox_only_form = concat!(
             "```a2ui\n",
