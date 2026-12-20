@@ -2,7 +2,7 @@ use super::{ReadError, identifier};
 use crate::routes_batch3::{Batch3Context, connectors_runtime as rt, personal_oauth};
 use af_desk_db::{
     DbError,
-    personal_connections::{ReadPermit, ReadPrincipal},
+    personal_connections::{ReadContext, ReadPermit, ReadPrincipal},
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use serde::Deserialize;
@@ -575,7 +575,9 @@ pub async fn execute<T>(
         .map_err(|e| match e {
             DbError::NotFound { .. } => ReadError::NotFound,
             DbError::Forbidden { .. } => ReadError::Denied,
-            DbError::Conflict { .. } => ReadError::Changed,
+            DbError::Conflict { .. } if matches!(who.context, ReadContext::Chat(_)) => {
+                ReadError::Changed
+            }
             _ => ReadError::Unavailable,
         })?;
     if permit.kind != "gmail" {

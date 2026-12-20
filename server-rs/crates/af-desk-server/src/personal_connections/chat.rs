@@ -281,6 +281,8 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
     let count = result["items"].as_array().map_or(0, Vec::len);
     let summary = if result["status"] == "partial" {
         format!("메일 {count}건을 확인했습니다. 일부 메일은 가져오지 못했습니다.")
+    } else if !result["nextCursor"].is_null() {
+        format!("메일 {count}건을 확인했습니다. 다음 페이지가 있습니다.")
     } else if detail {
         "다시 확인한 메일 한 건을 열었습니다.".to_owned()
     } else {
@@ -297,6 +299,13 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
     .await
     {
         Ok(response) => response,
-        Err(_) => failure(ctx, ReadError::Changed),
+        Err(
+            DbError::Conflict { .. }
+            | DbError::Forbidden { .. }
+            | DbError::ForbiddenForBot { .. }
+            | DbError::NotFound { .. }
+            | DbError::Gone { .. },
+        ) => failure(ctx, ReadError::Changed),
+        Err(_) => failure(ctx, ReadError::Unavailable),
     }
 }

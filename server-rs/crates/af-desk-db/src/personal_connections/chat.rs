@@ -142,6 +142,16 @@ impl DeskDb {
     }
 
     pub fn interrupt_personal_chat(&self, server: &WorkflowServer) -> Result<(), DbError> {
+        let active = self.with_conn(|tx| {
+            Ok(tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM personal_chat_active WHERE singleton=1)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })?;
+        if !active {
+            return Ok(());
+        }
         self.with_write_tx(|tx| {
             current(tx, &server.0)?;
             tx.execute("DELETE FROM personal_chat_active WHERE singleton=1", [])?;

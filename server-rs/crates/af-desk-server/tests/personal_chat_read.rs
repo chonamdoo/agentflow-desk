@@ -388,3 +388,103 @@ async fn same_account_and_filter_fetch_identical_mail_in_workflow_and_private_ch
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn late_detail_is_discarded_on_ordinary_turn_archive_revoke_or_stop() {
+    use std::sync::atomic::Ordering;
+    for action in ["ordinary", "archive", "disconnect", "stop", "switched"] {
+        let root = temp_root("chat-interrupt");
+        let (s, provider, id) = setup(&root).await;
+        let db = s.state().db.clone().unwrap();
+        if action == "archive" {
+            db.upsert_bot_chat_turn(
+                "bot-mail",
+                &json!({"content":"Hello","conversationId":CONV,"clientMessageId":"archive-seed"}),
+            )
+            .unwrap();
+        }
+        for op in ["mail.list", "mail.read"] {
+            permission(&s, &id, op, true).await;
+        }
+        let mut detail = query(&id, "late", "workflow");
+        detail["personalRead"]["operation"] = json!("mail.read");
+        detail["personalRead"]["args"] = json!({"search":detail["personalRead"]["args"],"target":{"sender":"alpha@example.test","subject":"Selected","receivedAt":"2024-12-31T15:00:00Z"}});
+        let before_open = matches!(action, "ordinary" | "switched");
+        provider.pause_metadata.store(before_open, Ordering::SeqCst);
+        provider.pause_details.store(!before_open, Ordering::SeqCst);
+        let change = async {
+            provider.entered.notified().await;
+            match action {
+                "ordinary" => {
+                    db.create_bot(&json!({"botId":"another","slug":"another","displayName":"Another","agentHarness":"codex","subagentConfig":{"mode":"off"}})).unwrap();
+                    let (code, answer) = send(
+                        &s,
+                        Method::POST,
+                        "/api/bots/another/messages",
+                        json!({"content":"Hello","clientMessageId":"ordinary"}),
+                    )
+                    .await;
+                    assert!(code.is_success(), "{code} {answer}");
+                    assert!(answer.get("result").is_none());
+                }
+                "switched" => {
+                    let mut next = query(&id, "late", "empty");
+                    next["conversationId"] = json!("conv-different");
+                    assert_eq!(
+                        send(&s, Method::POST, CHAT, next).await.0,
+                        StatusCode::FORBIDDEN
+                    );
+                }
+                "disconnect" => assert!(
+                    db.revoke_personal_connection(&db.oauth_owner(false).unwrap().account, &id)
+                        .unwrap()
+                ),
+                "stop" => {
+                    db.set_estop_with_expired_approvals(true).unwrap();
+                    db.set_estop_with_expired_approvals(false).unwrap();
+                }
+                _ => db.enqueue_bot_conversation_purge("bot-mail", CONV).unwrap(),
+            }
+            provider.resume.notify_one();
+        };
+        let read = send(&s, Method::POST, CHAT, detail);
+        let ((status, answer), ()) =
+            tokio::time::timeout(std::time::Duration::from_secs(12), async {
+                tokio::join!(read, change)
+            })
+            .await
+            .expect(action);
+        assert_eq!(status, StatusCode::CONFLICT, "{action}");
+        assert_eq!(answer["error"]["code"], "permission_changed");
+        assert!(answer.get("result").is_none());
+        assert_eq!(
+            provider
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call.1.contains("format=full"))
+                .count(),
+            usize::from(!before_open)
+        );
+        if action == "ordinary" {
+            tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                loop {
+                    let log =
+                        json!(db.list_bot_chat_messages("another", None).unwrap()).to_string();
+                    if log.contains("conformance ok") {
+                        assert!(!log.contains("Selected") && !log.contains("alpha@example.test"));
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(root.join("cli-called").exists(), action == "ordinary");
+        drop(db);
+        s.shutdown().await;
+        fs::remove_dir_all(root).unwrap();
+    }
+}

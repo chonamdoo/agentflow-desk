@@ -9,6 +9,8 @@ pub struct Service {
     pub calls: Mutex<Vec<(String, String, String)>>,
     pub entered: Notify,
     pub resume: Notify,
+    pub pause_details: std::sync::atomic::AtomicBool,
+    pub pause_metadata: std::sync::atomic::AtomicBool,
     pub fail_page: std::sync::atomic::AtomicBool,
 }
 
@@ -99,6 +101,17 @@ pub async fn provider(server: &RunningServer) -> Arc<Service> {
                                         status = 503;
                                         json!({"error":"PRIVATE_ERROR"})
                                     } else {
+                                        if (format == "metadata"
+                                            && id == "rejected"
+                                            && s.pause_metadata
+                                                .load(std::sync::atomic::Ordering::SeqCst))
+                                            || (format == "full"
+                                                && s.pause_details
+                                                    .load(std::sync::atomic::Ordering::SeqCst))
+                                        {
+                                            s.entered.notify_one();
+                                            s.resume.notified().await;
+                                        }
                                         let stamp = if id == "m3" {
                                             "1735743600000"
                                         } else {
