@@ -313,7 +313,8 @@ async fn relogin_loop_false_positive_matrix_and_real_expiry_control_group() {
     write_exec(
         &fx.sub("bin").join("claude"),
         &format!(
-            "#!/bin/sh\nset -eu\nid=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\nprintf '%s\\n' \"$id\" >> \"{}\"\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  printf '{{\"loggedIn\":true,\"email\":\"%s@example.com\"}}\\n' \"$id\"\n  exit 0\nfi\nif [ \"$id\" = \"acc-c2\" ]; then\n  printf '{{\"type\":\"result\",\"result\":\"acc-c2-ok\",\"session_id\":\"s-c2\"}}\\n'\n  exit 0\nfi\nmode=\"\"\nif [ -f \"{}\" ]; then mode=$(cat \"{}\"); fi\ncase \"$mode\" in\n  perm403) echo \"HTTP 403 Forbidden permission_error: workspace write denied\" >&2; exit 1 ;;\n  model_restricted) echo \"HTTP 403 organization does not have access to model claude-opus\" >&2; exit 1 ;;\n  ambig401) echo \"HTTP 401 Unauthorized\" >&2; exit 1 ;;\n  network) echo \"HTTP 503 temporarily unavailable ECONNRESET\" >&2; exit 1 ;;\n  keychain) echo \"SecKeychainCopyMatching user interaction is not allowed\" >&2; exit 1 ;;\n  org_mismatch) echo \"organization mismatch for requested account\" >&2; exit 1 ;;\n  usage_fail) echo \"usage api failed while refreshing quota\" >&2; exit 1 ;;\n  real_expiry) echo \"HTTP 401 token_expired: Please log in again\" >&2; exit 1 ;;\n  *) printf '{{\"type\":\"result\",\"result\":\"acc-c1-ok\",\"session_id\":\"s-c1\"}}\\n' ;;\nesac\n",
+            "#!/bin/sh\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nid=$(basename \"$cfg\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf '%s\\n' \"$id\" >> \"{}\"\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"%s@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$id\" \"$cfg\"\n  exit 0\nfi\nprintf '%s\\n' \"$id\" >> \"{}\"\nif [ \"$id\" = \"acc-c2\" ]; then\n  printf '{{\"type\":\"result\",\"result\":\"acc-c2-ok\",\"session_id\":\"s-c2\"}}\\n'\n  exit 0\nfi\nmode=\"\"\nif [ -f \"{}\" ]; then mode=$(cat \"{}\"); fi\ncase \"$mode\" in\n  perm403) echo \"HTTP 403 Forbidden permission_error: workspace write denied\" >&2; exit 1 ;;\n  model_restricted) echo \"HTTP 403 organization does not have access to model claude-opus\" >&2; exit 1 ;;\n  ambig401) echo \"HTTP 401 Unauthorized\" >&2; exit 1 ;;\n  network) echo \"HTTP 503 temporarily unavailable ECONNRESET\" >&2; exit 1 ;;\n  keychain) echo \"SecKeychainCopyMatching user interaction is not allowed\" >&2; exit 1 ;;\n  org_mismatch) echo \"organization mismatch for requested account\" >&2; exit 1 ;;\n  usage_fail) echo \"usage api failed while refreshing quota\" >&2; exit 1 ;;\n  real_expiry) echo \"HTTP 401 token_expired: Please log in again\" >&2; exit 1 ;;\n  *) printf '{{\"type\":\"result\",\"result\":\"acc-c1-ok\",\"session_id\":\"s-c1\"}}\\n' ;;\nesac\n",
+            calls_log.display(),
             calls_log.display(),
             mode_file.display(),
             mode_file.display()
@@ -392,7 +393,7 @@ async fn auth_probe_coalescing_alias_management_and_zero_model_calls() {
     write_exec(
         &fx.sub("bin").join("claude"),
         &format!(
-            "#!/bin/sh\nset -eu\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  printf 'status\\n' >> \"{}\"\n  sleep 0.25\n  printf '{{\"loggedIn\":true,\"email\":\"user1@example.com\"}}\\n'\n  exit 0\nfi\nprintf 'MODEL_CALL:%s\\n' \"$*\" >> \"{}\"\nexit 99\n",
+            "#!/bin/sh\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf 'status\\n' >> \"{}\"\n  sleep 0.25\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"user1@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$cfg\"\n  exit 0\nfi\nprintf 'MODEL_CALL:%s\\n' \"$*\" >> \"{}\"\nexit 99\n",
             status_log.display(),
             model_log.display()
         ),
@@ -543,9 +544,35 @@ async fn impact_seven_items_busy_disconnect_block_and_three_way_separation() {
     );
     assert_eq!(
         impact_before["capabilities"]["individualLogoutSupported"],
-        false
+        true
     );
     assert_eq!(impact_before["capabilities"]["disconnectSupported"], true);
+
+    fx.create_account("acc-agy-imp", "agy", "Agy Imp").await;
+    let (agy_imp_st, agy_imp_body) = fx
+        .api(
+            Method::GET,
+            "/api/provider-accounts/acc-agy-imp/impact",
+            None,
+        )
+        .await;
+    assert_eq!(agy_imp_st, StatusCode::OK, "{agy_imp_body}");
+    assert_eq!(
+        agy_imp_body["capabilities"]["individualLogoutSupported"],
+        false
+    );
+    let (agy_logout_st, agy_logout_body) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-agy-imp/logout",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(agy_logout_st, StatusCode::CONFLICT, "{agy_logout_body}");
+    assert_eq!(
+        agy_logout_body["error"]["code"],
+        "account_logout_unsupported"
+    );
 
     let (st, _) = fx
         .api(
@@ -657,7 +684,7 @@ async fn multi_account_login_gate_concurrent_guard_and_new_session_switch() {
     write_exec(
         &fx.sub("bin").join("claude"),
         &format!(
-            "#!/bin/sh\nset -eu\nid=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  printf '{{\"loggedIn\":true,\"email\":\"%s@example.com\"}}\\n' \"$id\"\n  exit 0\nfi\nif [ \"$id\" = \"acc-m1\" ]; then\n  touch \"{}\"\n  i=0\n  while [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nfi\nprintf '{{\"type\":\"result\",\"result\":\"ok-%s\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n",
+            "#!/bin/sh\nset -eu\ncfg=\"${{CLAUDE_CONFIG_DIR:-default}}\"\nid=$(basename \"$cfg\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  case \"$cfg\" in\n    *canary*) printf '{{\"loggedIn\":false}}\\n'; exit 0 ;;\n  esac\n  printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"apiProvider\":\"firstParty\",\"email\":\"%s@example.com\",\"configDirectory\":\"%s\"}}\\n' \"$id\" \"$cfg\"\n  exit 0\nfi\nif [ \"$id\" = \"acc-m1\" ]; then\n  touch \"{}\"\n  i=0\n  while [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nfi\nprintf '{{\"type\":\"result\",\"result\":\"ok-%s\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n",
             started_flag.display(),
             release_flag.display()
         ),

@@ -13,8 +13,8 @@ use crate::model_discovery::{
     read_json_line_matching, read_stderr_string, terminate_child,
 };
 use crate::providers::drivers::{
-    frame_prompt, is_safe_effort_token, json_f64, json_i64, json_object_has_error_signal,
-    non_empty_trimmed, parse_json_values_fwd,
+    frame_prompt, is_safe_effort_token, isolated_bin_dir_from_env, json_f64, json_i64,
+    json_object_has_error_signal, non_empty_trimmed, parse_json_values_fwd,
 };
 use crate::providers::{
     AccountEnvSpec, AccountRuntimeEnv, ApiKeyEnv, BotRouting, Capabilities, ClaudeControlStdioSpec,
@@ -31,8 +31,7 @@ use crate::session_runner::{
 };
 use crate::setup_status::{
     LOGIN_EXPIRY_WARNING_DAYS, SetupCheck, SetupProbeEnv, base_provider_check, elapsed_ms,
-    expires_within, fix_cmd, format_run_detail, locate_provider_binary, parse_claude_auth,
-    parse_version, run_cli_command,
+    expires_within, fix_cmd, locate_provider_binary, parse_version, run_cli_command,
 };
 
 pub const CLAUDE_SESSION_ISOLATION_ARGS: &[&str] = &[
@@ -89,6 +88,7 @@ mod auto_mode_fallback {
         "not logged in",
         "please login",
         "please log in",
+        "claude auth login",
         "claude login",
         "log in",
         "sign in",
@@ -1076,8 +1076,8 @@ impl ProviderAdapter for ClaudeAdapter {
                 command: "npm install -g @anthropic-ai/claude-code",
                 docs_url: None,
             },
-            login_command: "claude login",
-            login_args: &["login"],
+            login_command: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_COMMAND,
+            login_args: super::claude_auth::CLAUDE_OFFICIAL_LOGIN_ARGS,
             login_verification: LoginVerification::CliStatusCommand,
             legacy_account_aliases: &[],
         },
@@ -1102,12 +1102,7 @@ impl ProviderAdapter for ClaudeAdapter {
         }),
         account_env: AccountEnvSpec {
             profile_dir: ProfileDirEnv::ClaudeConfigDir,
-            subscription_env_removals: &[
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_AUTH_TOKEN",
-                "CLAUDE_CODE_OAUTH_TOKEN",
-            ],
+            subscription_env_removals: super::claude_auth::CLAUDE_SUBSCRIPTION_BLOCKED_ENV_VARS,
             isolated_only_subscription_removals: &["CLAUDE_CODE_OAUTH_TOKEN"],
             api_key: ApiKeyEnv {
                 api_key_var: "ANTHROPIC_API_KEY",
@@ -1725,6 +1720,24 @@ impl ClaudeAdapter {
         });
 
         let mut env = request.account_env.env.clone();
+        let mut env_remove = request.account_env.env_remove.clone();
+        let inherited_cfg = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        let effective_config_dir =
+            crate::providers::claude_isolation::resolve_effective_claude_config_dir_with(
+                request.account_env,
+                inherited_cfg.as_deref(),
+                isolated_bin_dir_from_env().is_some(),
+            )?;
+        super::claude_auth::enforce_claude_subscription_spawn_boundary(
+            &mut env,
+            &mut env_remove,
+            effective_config_dir.as_deref(),
+            effective_cwd,
+        )
+        .map_err(|message| ProviderError::IsolationRejected {
+            code: "account_identity_unverified",
+            message,
+        })?;
         if let Some((key, value)) = Self::DESCRIPTOR.cli_update.disable_auto_update_env {
             env.insert(key.to_string(), value.to_string());
         }
@@ -1732,7 +1745,7 @@ impl ClaudeAdapter {
             spawn: ProcessSpec {
                 args,
                 env,
-                env_remove: request.account_env.env_remove.clone(),
+                env_remove,
             },
             dialect: StreamDialect::ClaudeStreamJson,
             startup_timeout: Self::DESCRIPTOR.turn.startup_timeout,
@@ -1791,27 +1804,34 @@ impl SetupProbe for ClaudeAdapter {
                 "{} 로그인 상태 확인 시간이 초과되었습니다",
                 desc.setup.label
             );
-            check.detail = Some(format_run_detail("claude auth status", &auth_run));
+            check.detail = Some(super::claude_auth::redact_claude_status_error(&auth_run));
             check.fix = Some(login);
             check.duration_ms = elapsed_ms(started);
             return check;
         }
 
-        let Some(auth) = parse_claude_auth(&auth_run.stdout) else {
+        let Some(auth) = super::claude_auth::parse_claude_auth_status(&auth_run.stdout) else {
             check.state = "warning".to_string();
             check.message = format!("{} 로그인 상태를 확인할 수 없습니다", desc.setup.label);
-            check.detail = Some(format_run_detail("claude auth status", &auth_run));
+            check.detail = Some(super::claude_auth::redact_claude_status_error(&auth_run));
             check.fix = Some(login);
             check.duration_ms = elapsed_ms(started);
             return check;
         };
 
         check.logged_in = Some(auth.logged_in);
-        check.auth_method = auth.auth_method;
-        check.account = auth.account;
+        check.auth_method = auth.auth_method.clone();
+        check.account = auth.email.clone();
         check.login_expires_at = auth.login_expires_at.clone();
 
-        if !auth.logged_in {
+        if super::claude_auth::check_claude_status_billing_boundary(&auth).is_err() {
+            check.state = "warning".to_string();
+            check.message = format!(
+                "{} 구독 로그인 대신 API 키 또는 다른 인증 경로가 감지되었습니다",
+                desc.setup.label
+            );
+            check.fix = Some(login);
+        } else if !auth.logged_in {
             check.state = "missing".to_string();
             check.message = format!("{} 로그인이 필요합니다", desc.setup.label);
             check.fix = Some(login);
@@ -2485,15 +2505,17 @@ async fn discover_claude_models(
             .await
             .map_err(|_| "Subscription status timed out".to_string())?
             .map_err(|error| error.to_string())?;
-        let auth: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
-        if !output.status.success()
-            || auth["loggedIn"] != true
-            || auth["authMethod"] != "claude.ai"
-            || !matches!(
-                auth["subscriptionType"].as_str(),
-                Some("pro" | "max" | "team" | "enterprise")
-            )
-        {
+        let stdout_text = String::from_utf8_lossy(&output.stdout);
+        let parsed = super::claude_auth::parse_claude_auth_status(&stdout_text);
+        let valid_subscription = parsed.as_ref().is_some_and(|status| {
+            status.logged_in
+                && super::claude_auth::check_claude_status_billing_boundary(status).is_ok()
+                && matches!(
+                    status.subscription_type.as_deref(),
+                    Some("pro" | "max" | "team" | "enterprise")
+                )
+        });
+        if !output.status.success() || !valid_subscription {
             return Err("No active Claude subscription login".to_string());
         }
     }

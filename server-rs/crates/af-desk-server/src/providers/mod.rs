@@ -5,6 +5,7 @@ pub mod agy_model_discovery;
 pub mod agy_sandbox_profile;
 pub mod agy_usage_probe;
 pub mod claude;
+pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
 pub mod contract;
@@ -68,6 +69,11 @@ macro_rules! supported_providers {
                 match self {
                     $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::MULTI_ACCOUNT_CAPABILITIES),+
                 }
+            }
+
+            pub const fn supports_individual_logout(self) -> bool {
+                matches!(self, SupportedProvider::Claude)
+                    || self.multi_account_capabilities().individual_logout
             }
 
             pub fn min_usage_fetch_interval_secs(self) -> u64 {

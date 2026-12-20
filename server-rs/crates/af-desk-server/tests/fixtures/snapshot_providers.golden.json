@@ -18,7 +18,7 @@
       "enabled": true,
       "setupLabel": "Claude Code",
       "setupSubtitle": "Anthropic 구독 CLI",
-      "loginCommand": "claude login",
+      "loginCommand": "claude auth login",
       "loginDeferredToSession": false,
       "manualRefreshOnly": false,
       "modelRefresh": "background",
