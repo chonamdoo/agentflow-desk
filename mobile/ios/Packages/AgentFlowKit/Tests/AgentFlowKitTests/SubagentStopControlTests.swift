@@ -670,6 +670,8 @@ final class SubagentStopControlTests: XCTestCase {
 
         private let lock = NSLock()
         private var steps: [Step]
+        private var cancelled = false
+        private var cancelWaiter: CheckedContinuation<Void, Never>?
 
         init(steps: [Step]) {
             self.steps = steps
@@ -679,7 +681,12 @@ final class SubagentStopControlTests: XCTestCase {
 
         func receive() async throws -> URLSessionWebSocketTask.Message {
             while true {
-                let next = lock.withLock { steps.isEmpty ? nil : steps.removeFirst() }
+                let (next, isCancelled) = lock.withLock {
+                    (steps.isEmpty ? nil : steps.removeFirst(), cancelled)
+                }
+                if isCancelled {
+                    throw URLError(.cancelled)
+                }
                 switch next {
                 case .receive(let text):
                     return .string(text)
@@ -689,14 +696,32 @@ final class SubagentStopControlTests: XCTestCase {
                 case .fail(let code):
                     throw URLError(code)
                 case .suspendUntilCancelled, nil:
-                    try await Task.sleep(for: .seconds(3600))
-                    throw CancellationError()
+                    await withCheckedContinuation { continuation in
+                        let alreadyCancelled = lock.withLock { () -> Bool in
+                            if cancelled { return true }
+                            cancelWaiter = continuation
+                            return false
+                        }
+                        if alreadyCancelled {
+                            continuation.resume()
+                        }
+                    }
+                    throw URLError(.cancelled)
                 }
             }
         }
 
         func send(_ message: URLSessionWebSocketTask.Message) async throws {}
-        func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {}
+
+        func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+            let waiter = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                cancelled = true
+                let w = cancelWaiter
+                cancelWaiter = nil
+                return w
+            }
+            waiter?.resume()
+        }
     }
 
     private final class ConnectionIdTestTokenStore: SecureTokenStore, @unchecked Sendable {
@@ -842,6 +867,12 @@ final class SubagentStopControlTests: XCTestCase {
         storeA.clear(owner: owner2)
         XCTAssertEqual(storeA.connectionId(for: hostA), "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 
+        storeA.set("wsc_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", baseURL: hostA, owner: owner2)
+        XCTAssertEqual(storeA.connectionId(for: hostA), "wsc_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+        storeA.clear(owner: owner2)
+        XCTAssertEqual(storeA.connectionId(for: hostA), "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+
         storeA.clear(owner: owner1)
         XCTAssertNil(storeA.connectionId(for: hostA))
     }
@@ -865,9 +896,17 @@ final class SubagentStopControlTests: XCTestCase {
                 let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil))
                 return (response, Data(#"{"error":{"code":"unauthorized","message":"expired"}}"#.utf8))
             }
-            if path.hasSuffix("/auth-403") {
+            if path.hasSuffix("/sessions/sess-403") {
                 let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil))
                 return (response, Data(#"{"error":{"code":"forbidden","message":"denied"}}"#.utf8))
+            }
+            if path.hasSuffix("/projects/other-403") {
+                let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil))
+                return (response, Data(#"{"error":{"code":"forbidden","message":"project scope"}}"#.utf8))
+            }
+            if path.hasSuffix("/readonly-403") {
+                let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil))
+                return (response, Data(#"{"error":{"code":"readonly_forbidden","message":"readonly"}}"#.utf8))
             }
             let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
             return (response, Data(#"{"session":{"id":"sess-1","status":"running"},"items":[]}"#.utf8))
@@ -909,6 +948,20 @@ final class SubagentStopControlTests: XCTestCase {
         XCTAssertNil(captured[6].request.value(forHTTPHeaderField: "X-AF-Connection-Id"))
 
         do {
+            let _: EmptyJsonResponse = try await apiClient.get(baseURL: otherHost, path: "/api/auth-401", bearerToken: "cds_tok")
+            XCTFail("Expected other-host 401")
+        } catch DomainError.unauthorized {}
+        XCTAssertEqual(connectionIdStore.connectionId(for: baseURL), connId)
+
+        do {
+            let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/projects/other-403", bearerToken: "cds_tok")
+            XCTFail("Expected unrelated 403")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "forbidden")
+        }
+        XCTAssertEqual(connectionIdStore.connectionId(for: baseURL), connId)
+
+        do {
             let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/auth-401", bearerToken: "cds_tok")
             XCTFail("Expected 401")
         } catch DomainError.unauthorized {}
@@ -917,10 +970,19 @@ final class SubagentStopControlTests: XCTestCase {
         connectionIdStore.set(connId, baseURL: baseURL, owner: owner)
         XCTAssertEqual(connectionIdStore.currentConnectionId, connId)
         do {
-            let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/auth-403", bearerToken: "cds_tok")
-            XCTFail("Expected 403")
+            let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/sessions/sess-403", bearerToken: "cds_tok")
+            XCTFail("Expected session 403")
         } catch DomainError.serverRefused(let code, _) {
             XCTAssertEqual(code, "forbidden")
+        }
+        XCTAssertNil(connectionIdStore.currentConnectionId)
+
+        connectionIdStore.set(connId, baseURL: baseURL, owner: owner)
+        do {
+            let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/readonly-403", bearerToken: "cds_tok")
+            XCTFail("Expected readonly 403")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "readonly_forbidden")
         }
         XCTAssertNil(connectionIdStore.currentConnectionId)
     }
@@ -1125,5 +1187,65 @@ final class SubagentStopControlTests: XCTestCase {
         XCTAssertNil(captured[0].request.value(forHTTPHeaderField: "X-AF-Connection-Id"))
         XCTAssertEqual(captured[1].request.value(forHTTPHeaderField: "X-AF-Connection-Id"), "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         XCTAssertEqual(store.state.observedSubagents.first?.effectiveControlId, "grant-for-wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    }
+
+    func testExternalInvalidationCancelsLiveSocketAndReconnectsWithFreshConnectionId() async throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://desk-inval.tail.ts.net"))
+        let connectionIdStore = RealtimeConnectionIdStore()
+        let tokenStore = ConnectionIdTestTokenStore()
+        let profileStore = RemoteProfileStore(
+            tokenStore: tokenStore,
+            apiClient: AgentFlowAPIClient(connectionIdStore: connectionIdStore)
+        )
+        let profile = RemoteHostProfile(id: "inval-host", label: "Desk", baseURL: baseURL, scope: .standard)
+        try await profileStore.saveProfile(profile, bearerToken: "cds_inval")
+        _ = try await profileStore.selectProfile(id: profile.id)
+
+        let socket1 = ConnectionIdTestSocket(steps: [
+            .receive(#"{"type":"hello","protocolVersion":1,"seq":1,"connectionId":"wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#),
+            .suspendUntilCancelled
+        ])
+        let socket2 = ConnectionIdTestSocket(steps: [
+            .receive(#"{"type":"hello","protocolVersion":1,"seq":2,"connectionId":"wsc_cccccccccccccccccccccccccccccccc"}"#),
+            .suspendUntilCancelled
+        ])
+
+        final class InvalSocketQueue: @unchecked Sendable {
+            private let lock = NSLock()
+            private var sockets: [ConnectionIdTestSocket]
+            init(_ sockets: [ConnectionIdTestSocket]) { self.sockets = sockets }
+            func next() -> ConnectionIdTestSocket {
+                lock.withLock {
+                    if !sockets.isEmpty { return sockets.removeFirst() }
+                    return ConnectionIdTestSocket(steps: [.suspendUntilCancelled])
+                }
+            }
+        }
+
+        let queue = InvalSocketQueue([socket1, socket2])
+        let client = LiveDeskRoomRealtimeClient(
+            profileStore: profileStore,
+            webSocketFactory: { _ in queue.next() },
+            retrySleep: { _ in },
+            connectionIdStore: connectionIdStore
+        )
+
+        var seen: [(event: DeskSessionEvent, connId: String?)] = []
+        for await event in client.streamSessionEvents(sessionId: "sess-inval") {
+            seen.append((event, connectionIdStore.connectionId(for: baseURL)))
+            if seen.count == 1 {
+                connectionIdStore.clear(for: baseURL)
+            } else if seen.count == 3 {
+                break
+            }
+        }
+
+        XCTAssertEqual(seen.count, 3)
+        XCTAssertEqual(seen[0].event, .resync(sessionId: "sess-inval"))
+        XCTAssertEqual(seen[0].connId, "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        XCTAssertEqual(seen[1].event, .disconnected(sessionId: "sess-inval"))
+        XCTAssertNil(seen[1].connId)
+        XCTAssertEqual(seen[2].event, .resync(sessionId: "sess-inval"))
+        XCTAssertEqual(seen[2].connId, "wsc_cccccccccccccccccccccccccccccccc")
     }
 }

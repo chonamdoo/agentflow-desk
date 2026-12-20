@@ -822,7 +822,10 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                                         nextConnectionId = connectionIdStore.set(
                                             hello.connectionId,
                                             baseURL: profile.baseURL,
-                                            owner: streamOwner
+                                            owner: streamOwner,
+                                            onInvalidate: {
+                                                socket.cancel(with: .goingAway, reason: nil)
+                                            }
                                         )
                                     } else {
                                         nextConnectionId = hello.connectionId

@@ -313,7 +313,7 @@ public final class AppStores {
                 clearRealtimeConnectionId()
                 connection.send(.sessionUnauthorized)
             } else if case DomainError.serverRefused(let code, _) = error,
-                      code == "forbidden" || code == "mobile_readonly" || code == "http_403" {
+                      code == "mobile_readonly" || code == "readonly_forbidden" || code == "forbidden_origin" || code == "token_revoked" {
                 clearRealtimeConnectionId()
             }
         }
