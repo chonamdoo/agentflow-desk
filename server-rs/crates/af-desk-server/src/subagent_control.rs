@@ -17,12 +17,27 @@ use crate::approved_recall::RecallProjectScope;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 
+pub(crate) const CONNECTION_ID_HEADER: &str = "x-af-connection-id";
+
 tokio::task_local! {
-    pub(crate) static REQUEST_HTTP_CONN_ID: Option<Uuid>;
+    pub(crate) static REQUEST_CONNECTION_ID: Option<String>;
 }
 
-pub(crate) fn current_request_http_conn_id() -> Option<Uuid> {
-    REQUEST_HTTP_CONN_ID.try_with(|id| *id).ok().flatten()
+pub(crate) fn current_request_connection_id() -> Option<String> {
+    REQUEST_CONNECTION_ID.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) fn extract_connection_id_header(headers: &http::HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(CONNECTION_ID_HEADER).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?;
+    if raw.is_empty() || raw.trim() != raw {
+        return None;
+    }
+    Some(raw.to_string())
 }
 
 pub(crate) const STOP_TASK_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -145,13 +160,10 @@ impl PrincipalKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) enum BoundChannel {
-    Http {
-        conn_id: Uuid,
-        disconnect_epoch: u64,
-    },
-    Ws(u64),
+#[derive(Clone)]
+struct ActiveWsConn {
+    principal: PrincipalKey,
+    connection_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,14 +183,9 @@ pub(crate) struct SubagentTargetBinding {
 pub(crate) struct IssuedControlGrant {
     pub(crate) control_id: String,
     pub(crate) principal: PrincipalKey,
-    pub(crate) channel: BoundChannel,
+    pub(crate) ws_id: u64,
+    pub(crate) connection_id: String,
     pub(crate) binding: SubagentTargetBinding,
-}
-
-#[derive(Clone)]
-struct WinningControlGrant {
-    grant: IssuedControlGrant,
-    caller_conn_id: Uuid,
 }
 
 #[derive(Clone)]
@@ -214,7 +221,7 @@ pub(crate) enum ReserveStopOutcome {
 pub(crate) struct ReserveStopInput<'a> {
     pub(crate) db: &'a DeskDb,
     pub(crate) principal: &'a PrincipalKey,
-    pub(crate) caller_conn_id: Option<Uuid>,
+    pub(crate) caller_connection_id: Option<&'a str>,
     pub(crate) control_id: &'a str,
     pub(crate) binding: &'a SubagentTargetBinding,
 }
@@ -224,7 +231,7 @@ pub(crate) struct WinningGrantCheck<'a> {
     pub(crate) item_id: &'a str,
     pub(crate) control_id: &'a str,
     pub(crate) principal: &'a PrincipalKey,
-    pub(crate) caller_conn_id: Option<Uuid>,
+    pub(crate) caller_connection_id: Option<&'a str>,
     pub(crate) expected: &'a SubagentTargetBinding,
     pub(crate) expected_sha256: &'a str,
 }
@@ -235,40 +242,56 @@ pub(crate) fn control_id_sha256(control_id: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn generate_opaque_control_id() -> String {
+fn generate_opaque_token(prefix: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut raw = [0u8; 16];
     if getrandom::fill(&mut raw).is_ok() {
-        let mut out = String::with_capacity(36);
-        out.push_str("ctl_");
+        let mut out = String::with_capacity(prefix.len() + 32);
+        out.push_str(prefix);
         for byte in raw {
             out.push(HEX[(byte >> 4) as usize] as char);
             out.push(HEX[(byte & 0x0f) as usize] as char);
         }
         return out;
     }
-    format!("ctl_{}", Uuid::new_v4().simple())
+    format!("{prefix}{}", Uuid::new_v4().simple())
 }
 
 #[derive(Default)]
 struct CoordinatorInner {
-    active_http_conns: HashSet<Uuid>,
-    active_ws_conns: HashMap<u64, PrincipalKey>,
-    principal_disconnect_epochs: HashMap<PrincipalKey, u64>,
+    active_ws_conns: HashMap<u64, ActiveWsConn>,
+    ws_by_connection_id: HashMap<String, u64>,
     turn_version_supported: HashMap<(String, String), bool>,
     turn_version_order: VecDeque<(String, String)>,
     live_handles: HashMap<(String, String), LiveSubagentHandle>,
     issued_grants: HashMap<String, IssuedControlGrant>,
     issued_grant_order: VecDeque<String>,
-    grant_by_target_channel: HashMap<(String, String, u64, PrincipalKey, BoundChannel), String>,
+    grant_by_target_ws: HashMap<(String, String, u64, PrincipalKey, u64), String>,
+    grants_by_ws: HashMap<u64, HashSet<String>>,
     ever_issued_targets: HashSet<(String, String)>,
     ever_issued_order: VecDeque<(String, String)>,
     child_locks: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
-    winning_grants: HashMap<(String, String), WinningControlGrant>,
+    winning_grants: HashMap<(String, String), IssuedControlGrant>,
     in_flight_outcomes: HashMap<(String, String), watch::Receiver<Option<SubagentStopState>>>,
 }
 
 impl CoordinatorInner {
+    fn remove_grant_indexes(&mut self, control_id: &str, grant: IssuedControlGrant) {
+        self.grant_by_target_ws.remove(&(
+            grant.binding.session_id,
+            grant.binding.item_id,
+            grant.binding.execution_gen,
+            grant.principal,
+            grant.ws_id,
+        ));
+        if let Some(ws_grants) = self.grants_by_ws.get_mut(&grant.ws_id) {
+            ws_grants.remove(control_id);
+            if ws_grants.is_empty() {
+                self.grants_by_ws.remove(&grant.ws_id);
+            }
+        }
+    }
+
     fn revoke_grants_for_target(&mut self, session_id: &str, item_id: &str) {
         let stale_ids: HashSet<String> = self
             .issued_grants
@@ -283,13 +306,7 @@ impl CoordinatorInner {
         }
         for cid in &stale_ids {
             if let Some(grant) = self.issued_grants.remove(cid) {
-                self.grant_by_target_channel.remove(&(
-                    grant.binding.session_id,
-                    grant.binding.item_id,
-                    grant.binding.execution_gen,
-                    grant.principal,
-                    grant.channel,
-                ));
+                self.remove_grant_indexes(cid, grant);
             }
         }
         self.issued_grant_order
@@ -302,13 +319,7 @@ impl CoordinatorInner {
                 break;
             };
             if let Some(grant) = self.issued_grants.remove(&oldest) {
-                self.grant_by_target_channel.remove(&(
-                    grant.binding.session_id,
-                    grant.binding.item_id,
-                    grant.binding.execution_gen,
-                    grant.principal,
-                    grant.channel,
-                ));
+                self.remove_grant_indexes(&oldest, grant);
             }
         }
     }
@@ -338,25 +349,19 @@ impl Default for SubagentControlCoordinator {
     }
 }
 
-pub(crate) struct HttpSubagentConnectionGuard {
-    coordinator: Arc<SubagentControlCoordinator>,
-    conn_id: Uuid,
-}
-
-impl Drop for HttpSubagentConnectionGuard {
-    fn drop(&mut self) {
-        self.coordinator.unregister_http_connection(self.conn_id);
-    }
-}
-
 pub(crate) struct WsSubagentRegistration {
     coordinator: Arc<SubagentControlCoordinator>,
     ws_id: u64,
+    connection_id: String,
 }
 
 impl WsSubagentRegistration {
     pub(crate) fn ws_id(&self) -> u64 {
         self.ws_id
+    }
+
+    pub(crate) fn connection_id(&self) -> &str {
+        &self.connection_id
     }
 }
 
@@ -389,13 +394,17 @@ impl WsSubagentControl {
             access_check,
         }
     }
+
+    pub(crate) fn connection_id(&self) -> &str {
+        self.registration.connection_id()
+    }
 }
 
 #[derive(Clone)]
 pub struct HttpSubagentControl {
     pub(crate) coordinator: Arc<SubagentControlCoordinator>,
     pub(crate) principal: Option<PrincipalKey>,
-    pub(crate) conn_id: Uuid,
+    pub(crate) connection_id: String,
     pub(crate) writable: bool,
     pub(crate) scope: RecallProjectScope,
 }
@@ -404,14 +413,14 @@ impl HttpSubagentControl {
     pub(crate) fn new(
         coordinator: Arc<SubagentControlCoordinator>,
         principal: Option<PrincipalKey>,
-        conn_id: Uuid,
+        connection_id: String,
         writable: bool,
         scope: RecallProjectScope,
     ) -> Self {
         Self {
             coordinator,
             principal,
-            conn_id,
+            connection_id,
             writable,
             scope,
         }
@@ -438,68 +447,27 @@ impl SubagentControlCoordinator {
         STOP_TASK_RESPONSE_TIMEOUT
     }
 
-    pub(crate) fn register_http_connection(
-        self: &Arc<Self>,
-        conn_id: Uuid,
-    ) -> HttpSubagentConnectionGuard {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.active_http_conns.insert(conn_id);
-        HttpSubagentConnectionGuard {
-            coordinator: Arc::clone(self),
-            conn_id,
-        }
-    }
-
-    fn unregister_http_connection(&self, conn_id: Uuid) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.active_http_conns.remove(&conn_id) {
-            return;
-        }
-        let stale_ids: HashSet<String> = guard
-            .issued_grants
-            .iter()
-            .filter(|(_, grant)| {
-                matches!(
-                    &grant.channel,
-                    BoundChannel::Http { conn_id: bound_id, .. } if *bound_id == conn_id
-                )
-            })
-            .map(|(cid, _)| cid.clone())
-            .collect();
-        if !stale_ids.is_empty() {
-            for cid in &stale_ids {
-                if let Some(grant) = guard.issued_grants.remove(cid) {
-                    guard.grant_by_target_channel.remove(&(
-                        grant.binding.session_id,
-                        grant.binding.item_id,
-                        grant.binding.execution_gen,
-                        grant.principal,
-                        grant.channel,
-                    ));
-                }
-            }
-            guard
-                .issued_grant_order
-                .retain(|cid| !stale_ids.contains(cid));
-        }
-    }
-
     pub(crate) fn register_ws(self: &Arc<Self>, principal: PrincipalKey) -> WsSubagentRegistration {
         let ws_id = self.next_ws_id.fetch_add(1, Ordering::Relaxed);
+        let connection_id = generate_opaque_token("wsc_");
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.active_ws_conns.insert(ws_id, principal);
+        guard.active_ws_conns.insert(
+            ws_id,
+            ActiveWsConn {
+                principal,
+                connection_id: connection_id.clone(),
+            },
+        );
+        guard
+            .ws_by_connection_id
+            .insert(connection_id.clone(), ws_id);
         WsSubagentRegistration {
             coordinator: Arc::clone(self),
             ws_id,
+            connection_id,
         }
     }
 
@@ -508,86 +476,52 @@ impl SubagentControlCoordinator {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(principal) = guard.active_ws_conns.remove(&ws_id) {
-            let epoch = guard
-                .principal_disconnect_epochs
-                .entry(principal.clone())
-                .or_insert(0);
-            *epoch = epoch.saturating_add(1);
-            let next_epoch = *epoch;
-            let stale_ids: HashSet<String> = guard
-                .issued_grants
-                .iter()
-                .filter_map(|(cid, grant)| {
-                    let disconnected = match &grant.channel {
-                        BoundChannel::Ws(id) => *id == ws_id,
-                        BoundChannel::Http {
-                            disconnect_epoch, ..
-                        } => grant.principal == principal && *disconnect_epoch < next_epoch,
-                    };
-                    disconnected.then(|| cid.clone())
-                })
-                .collect();
-            if !stale_ids.is_empty() {
-                for cid in &stale_ids {
-                    if let Some(grant) = guard.issued_grants.remove(cid) {
-                        guard.grant_by_target_channel.remove(&(
-                            grant.binding.session_id,
-                            grant.binding.item_id,
-                            grant.binding.execution_gen,
-                            grant.principal,
-                            grant.channel,
-                        ));
-                    }
-                }
-                guard
-                    .issued_grant_order
-                    .retain(|cid| !stale_ids.contains(cid));
-            }
-        }
-    }
-
-    fn is_channel_alive_locked(
-        inner: &CoordinatorInner,
-        principal: &PrincipalKey,
-        channel: &BoundChannel,
-    ) -> bool {
-        match channel {
-            BoundChannel::Ws(ws_id) => inner.active_ws_conns.get(ws_id) == Some(principal),
-            BoundChannel::Http {
-                conn_id,
-                disconnect_epoch,
-            } => {
-                inner.active_http_conns.contains(conn_id)
-                    && inner
-                        .principal_disconnect_epochs
-                        .get(principal)
-                        .copied()
-                        .unwrap_or(0)
-                        == *disconnect_epoch
-            }
-        }
-    }
-
-    fn channel_matches_caller_locked(
-        inner: &CoordinatorInner,
-        principal: &PrincipalKey,
-        channel: &BoundChannel,
-        caller_conn_id: Option<Uuid>,
-    ) -> bool {
-        let Some(caller_conn_id) = caller_conn_id else {
-            return false;
+        let Some(removed) = guard.active_ws_conns.remove(&ws_id) else {
+            return;
         };
-        if !inner.active_http_conns.contains(&caller_conn_id) {
-            return false;
+        guard.ws_by_connection_id.remove(&removed.connection_id);
+        let Some(stale_ids) = guard.grants_by_ws.remove(&ws_id) else {
+            return;
+        };
+        if stale_ids.is_empty() {
+            return;
         }
-        if !Self::is_channel_alive_locked(inner, principal, channel) {
-            return false;
+        for cid in &stale_ids {
+            if let Some(grant) = guard.issued_grants.remove(cid) {
+                guard.grant_by_target_ws.remove(&(
+                    grant.binding.session_id,
+                    grant.binding.item_id,
+                    grant.binding.execution_gen,
+                    grant.principal,
+                    grant.ws_id,
+                ));
+            }
         }
-        match channel {
-            BoundChannel::Http { conn_id, .. } => *conn_id == caller_conn_id,
-            BoundChannel::Ws(_) => true,
-        }
+        guard
+            .issued_grant_order
+            .retain(|cid| !stale_ids.contains(cid));
+    }
+
+    fn resolve_live_ws_for_connection_locked(
+        inner: &CoordinatorInner,
+        principal: &PrincipalKey,
+        connection_id: Option<&str>,
+    ) -> Option<u64> {
+        let connection_id = connection_id?;
+        let &ws_id = inner.ws_by_connection_id.get(connection_id)?;
+        let active = inner.active_ws_conns.get(&ws_id)?;
+        (active.principal == *principal && active.connection_id == connection_id).then_some(ws_id)
+    }
+
+    fn is_ws_alive_locked(
+        inner: &CoordinatorInner,
+        principal: &PrincipalKey,
+        ws_id: u64,
+        connection_id: &str,
+    ) -> bool {
+        inner.active_ws_conns.get(&ws_id).is_some_and(|active| {
+            active.principal == *principal && active.connection_id == connection_id
+        })
     }
 
     pub(crate) fn record_turn_version_support(
@@ -714,9 +648,7 @@ impl SubagentControlCoordinator {
             .map(|(k, _)| k.clone())
             .collect();
         for (key, winner) in &guard.winning_grants {
-            if winner.grant.binding.session_id == session_id
-                && winner.grant.binding.turn_id == turn_id
-            {
+            if winner.binding.session_id == session_id && winner.binding.turn_id == turn_id {
                 finished_keys.insert(key.clone());
             }
         }
@@ -757,7 +689,7 @@ impl SubagentControlCoordinator {
     pub(crate) fn issue_control_id_if_eligible(
         &self,
         principal: &PrincipalKey,
-        channel: BoundChannel,
+        ws_id: u64,
         binding: &SubagentTargetBinding,
         already_stopped: bool,
     ) -> Option<String> {
@@ -778,9 +710,12 @@ impl SubagentControlCoordinator {
         {
             return None;
         }
-        if !Self::is_channel_alive_locked(&guard, principal, &channel) {
-            return None;
-        }
+        let connection_id = guard
+            .active_ws_conns
+            .get(&ws_id)
+            .filter(|active| active.principal == *principal)?
+            .connection_id
+            .clone();
         let target_key = (binding.session_id.clone(), binding.item_id.clone());
         if guard.winning_grants.contains_key(&target_key)
             || guard.in_flight_outcomes.contains_key(&target_key)
@@ -795,16 +730,17 @@ impl SubagentControlCoordinator {
         {
             return None;
         }
-        let channel_key = (
+        let ws_key = (
             binding.session_id.clone(),
             binding.item_id.clone(),
             binding.execution_gen,
             principal.clone(),
-            channel.clone(),
+            ws_id,
         );
-        if let Some(existing_id) = guard.grant_by_target_channel.get(&channel_key)
+        if let Some(existing_id) = guard.grant_by_target_ws.get(&ws_key)
             && let Some(existing_grant) = guard.issued_grants.get(existing_id)
             && existing_grant.binding == *binding
+            && existing_grant.connection_id == connection_id
         {
             return Some(existing_id.clone());
         }
@@ -819,20 +755,24 @@ impl SubagentControlCoordinator {
             guard.ever_issued_order.push_back(target_key.clone());
             guard.ever_issued_targets.insert(target_key);
         }
-        let control_id = generate_opaque_control_id();
+        let control_id = generate_opaque_token("ctl_");
         guard.issued_grants.insert(
             control_id.clone(),
             IssuedControlGrant {
                 control_id: control_id.clone(),
                 principal: principal.clone(),
-                channel,
+                ws_id,
+                connection_id,
                 binding: binding.clone(),
             },
         );
         guard.issued_grant_order.push_back(control_id.clone());
+        guard.grant_by_target_ws.insert(ws_key, control_id.clone());
         guard
-            .grant_by_target_channel
-            .insert(channel_key, control_id.clone());
+            .grants_by_ws
+            .entry(ws_id)
+            .or_default()
+            .insert(control_id.clone());
         Some(control_id)
     }
 
@@ -847,18 +787,22 @@ impl SubagentControlCoordinator {
         else {
             return false;
         };
-        let Some(caller_conn_id) = check.caller_conn_id else {
+        let Some(caller_ws_id) = Self::resolve_live_ws_for_connection_locked(
+            &guard,
+            check.principal,
+            check.caller_connection_id,
+        ) else {
             return false;
         };
-        winner.grant.control_id == check.control_id
-            && winner.grant.principal == *check.principal
-            && winner.grant.binding == *check.expected
-            && winner.caller_conn_id == caller_conn_id
-            && Self::channel_matches_caller_locked(
+        winner.control_id == check.control_id
+            && winner.principal == *check.principal
+            && winner.binding == *check.expected
+            && winner.ws_id == caller_ws_id
+            && Self::is_ws_alive_locked(
                 &guard,
                 check.principal,
-                &winner.grant.channel,
-                Some(caller_conn_id),
+                winner.ws_id,
+                &winner.connection_id,
             )
             && control_id_sha256(check.control_id) == check.expected_sha256
     }
@@ -900,20 +844,18 @@ impl SubagentControlCoordinator {
                 ReserveStopOutcome::NotControllable
             };
         };
+        let caller_ws_id = Self::resolve_live_ws_for_connection_locked(
+            &guard,
+            input.principal,
+            input.caller_connection_id,
+        );
         if grant.principal != *input.principal
             || grant.binding != *input.binding
-            || !Self::channel_matches_caller_locked(
-                &guard,
-                input.principal,
-                &grant.channel,
-                input.caller_conn_id,
-            )
+            || caller_ws_id != Some(grant.ws_id)
+            || !Self::is_ws_alive_locked(&guard, input.principal, grant.ws_id, &grant.connection_id)
         {
             return ReserveStopOutcome::Stale;
         }
-        let Some(caller_conn_id) = input.caller_conn_id else {
-            return ReserveStopOutcome::Stale;
-        };
         let Some(handle) = guard.live_handles.get(&target_key).cloned() else {
             return ReserveStopOutcome::NotControllable;
         };
@@ -955,13 +897,7 @@ impl SubagentControlCoordinator {
         }
 
         let (outcome_tx, outcome_rx) = watch::channel(None);
-        guard.winning_grants.insert(
-            target_key.clone(),
-            WinningControlGrant {
-                grant,
-                caller_conn_id,
-            },
-        );
+        guard.winning_grants.insert(target_key.clone(), grant);
         guard
             .in_flight_outcomes
             .insert(target_key, outcome_rx.clone());
@@ -1019,20 +955,19 @@ impl SubagentControlCoordinator {
         let Ok(stopped_gens) = db.list_subagent_stop_generations_for_session(&session.id) else {
             return false;
         };
-        let epoch = {
+        let ws_id = {
             let guard = self
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard
-                .principal_disconnect_epochs
-                .get(principal)
-                .copied()
-                .unwrap_or(0)
+            Self::resolve_live_ws_for_connection_locked(
+                &guard,
+                principal,
+                Some(caller.connection_id.as_str()),
+            )
         };
-        let channel = BoundChannel::Http {
-            conn_id: caller.conn_id,
-            disconnect_epoch: epoch,
+        let Some(ws_id) = ws_id else {
+            return false;
         };
         let mut attached_any = false;
         for record in items.iter_mut() {
@@ -1082,12 +1017,9 @@ impl SubagentControlCoordinator {
             };
             let already_stopped =
                 stopped_gens.contains(&(item_id, gen_meta.turn_id, gen_meta.task_id));
-            if let Some(control_id) = self.issue_control_id_if_eligible(
-                principal,
-                channel.clone(),
-                &binding,
-                already_stopped,
-            ) {
+            if let Some(control_id) =
+                self.issue_control_id_if_eligible(principal, ws_id, &binding, already_stopped)
+            {
                 obj.insert("controllable".to_string(), Value::Bool(true));
                 obj.insert("controlId".to_string(), Value::String(control_id));
                 attached_any = true;
@@ -1116,7 +1048,7 @@ impl SubagentControlCoordinator {
         let Some(scope) = (ws_ctrl.access_check)() else {
             return;
         };
-        let channel = BoundChannel::Ws(ws_ctrl.registration.ws_id());
+        let ws_id = ws_ctrl.registration.ws_id();
         let mut session_cache: HashMap<String, Option<SessionRecord>> = HashMap::new();
         for ev in events.iter_mut() {
             if !matches!(
@@ -1220,7 +1152,7 @@ impl SubagentControlCoordinator {
             };
             if let Some(control_id) = ws_ctrl.coordinator.issue_control_id_if_eligible(
                 &ws_ctrl.principal,
-                channel.clone(),
+                ws_id,
                 &binding,
                 false,
             ) {
@@ -1434,6 +1366,36 @@ mod tests {
     }
 
     #[test]
+    fn extract_connection_id_header_fails_closed_on_missing_duplicate_or_padded_values() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(extract_connection_id_header(&headers), None);
+
+        headers.insert(CONNECTION_ID_HEADER, http::HeaderValue::from_static(""));
+        assert_eq!(extract_connection_id_header(&headers), None);
+
+        headers.insert(
+            CONNECTION_ID_HEADER,
+            http::HeaderValue::from_static(" wsc_abc "),
+        );
+        assert_eq!(extract_connection_id_header(&headers), None);
+
+        headers.insert(
+            CONNECTION_ID_HEADER,
+            http::HeaderValue::from_static("wsc_0123456789abcdef0123456789abcdef"),
+        );
+        assert_eq!(
+            extract_connection_id_header(&headers).as_deref(),
+            Some("wsc_0123456789abcdef0123456789abcdef")
+        );
+
+        headers.append(
+            CONNECTION_ID_HEADER,
+            http::HeaderValue::from_static("wsc_fedcba9876543210fedcba9876543210"),
+        );
+        assert_eq!(extract_connection_id_header(&headers), None);
+    }
+
+    #[test]
     fn coordinator_scopes_local_connections_and_revokes_previous_generation_grants() {
         let coord = Arc::new(SubagentControlCoordinator::default());
         let (tx, _rx) = claude_control_channel();
@@ -1451,51 +1413,21 @@ mod tests {
             .expect("meta1");
         let binding1 = sample_binding("item-a", &meta1.task_id, meta1.execution_gen);
 
-        let conn_app = Uuid::new_v4();
-        let conn_web = Uuid::new_v4();
-        let _conn_app_guard = coord.register_http_connection(conn_app);
-        let _conn_web_guard = coord.register_http_connection(conn_web);
-        let cid_app = coord
-            .issue_control_id_if_eligible(
-                &PrincipalKey::Local,
-                BoundChannel::Http {
-                    conn_id: conn_app,
-                    disconnect_epoch: 0,
-                },
-                &binding1,
-                false,
-            )
-            .expect("app controlId");
-        let cid_web = coord
-            .issue_control_id_if_eligible(
-                &PrincipalKey::Local,
-                BoundChannel::Http {
-                    conn_id: conn_web,
-                    disconnect_epoch: 0,
-                },
-                &binding1,
-                false,
-            )
-            .expect("web controlId");
-        assert_ne!(cid_app, cid_web);
-
         let ws1 = coord.register_ws(PrincipalKey::Local);
         let ws2 = coord.register_ws(PrincipalKey::Local);
+        assert!(ws1.connection_id().starts_with("wsc_"));
+        assert_ne!(ws1.connection_id(), ws2.connection_id());
+
         let cid_ws1 = coord
-            .issue_control_id_if_eligible(
-                &PrincipalKey::Local,
-                BoundChannel::Ws(ws1.ws_id()),
-                &binding1,
-                false,
-            )
+            .issue_control_id_if_eligible(&PrincipalKey::Local, ws1.ws_id(), &binding1, false)
             .expect("ws1 controlId");
+        let cid_ws1_again = coord
+            .issue_control_id_if_eligible(&PrincipalKey::Local, ws1.ws_id(), &binding1, false)
+            .expect("ws1 stable controlId");
+        assert_eq!(cid_ws1, cid_ws1_again);
+
         let cid_ws2 = coord
-            .issue_control_id_if_eligible(
-                &PrincipalKey::Local,
-                BoundChannel::Ws(ws2.ws_id()),
-                &binding1,
-                false,
-            )
+            .issue_control_id_if_eligible(&PrincipalKey::Local, ws2.ws_id(), &binding1, false)
             .expect("ws2 controlId");
         assert_ne!(cid_ws1, cid_ws2);
 
@@ -1504,9 +1436,9 @@ mod tests {
         {
             let inner = coord.inner.lock().unwrap();
             assert!(!inner.issued_grants.contains_key(&cid_ws1));
-            assert!(!inner.issued_grants.contains_key(&cid_app));
-            assert!(!inner.issued_grants.contains_key(&cid_web));
             assert!(inner.issued_grants.contains_key(&cid_ws2));
+            assert!(!inner.grants_by_ws.contains_key(&1));
+            assert!(inner.grants_by_ws.contains_key(&ws2.ws_id()));
             assert_eq!(inner.issued_grant_order.len(), 1);
             assert_eq!(inner.issued_grant_order.front(), Some(&cid_ws2));
         }
@@ -1517,18 +1449,13 @@ mod tests {
             let inner = coord.inner.lock().unwrap();
             assert!(!inner.issued_grants.contains_key(&cid_ws2));
             assert!(inner.issued_grant_order.is_empty());
+            assert!(inner.grants_by_ws.is_empty());
+            assert!(inner.ws_by_connection_id.is_empty());
         }
 
+        let ws3 = coord.register_ws(PrincipalKey::Local);
         let cid_gen1_fresh = coord
-            .issue_control_id_if_eligible(
-                &PrincipalKey::Local,
-                BoundChannel::Http {
-                    conn_id: conn_app,
-                    disconnect_epoch: 2,
-                },
-                &binding1,
-                false,
-            )
+            .issue_control_id_if_eligible(&PrincipalKey::Local, ws3.ws_id(), &binding1, false)
             .expect("fresh gen1 controlId");
 
         assert!(
@@ -1552,6 +1479,7 @@ mod tests {
             let inner = coord.inner.lock().unwrap();
             assert!(!inner.issued_grants.contains_key(&cid_gen1_fresh));
             assert!(inner.issued_grant_order.is_empty());
+            assert!(inner.grants_by_ws.is_empty());
         }
 
         coord.finish_turn("sess-1", "turn-1");
@@ -1562,6 +1490,7 @@ mod tests {
             assert!(inner.issued_grants.is_empty());
             assert!(inner.issued_grant_order.is_empty());
         }
+        drop(ws3);
     }
 
     fn seed_active_subagent_on_db(db: &DeskDb, session_id: &str, item_id: &str, child_id: &str) {
@@ -1606,61 +1535,54 @@ mod tests {
     }
 
     #[test]
-    fn connection_binding_enforced_on_reserve_duplicate_and_http_teardown() {
+    fn ws_connection_binding_enforced_across_local_mobile_attach_duplicates_and_teardown() {
         let db =
             DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
-        seed_active_subagent_on_db(&db, "sess-1", "item-a", "child-item-a");
-        seed_active_subagent_on_db(&db, "sess-1", "item-b", "child-item-b");
-        seed_active_subagent_on_db(&db, "sess-1", "item-ws", "child-item-ws");
+        seed_active_subagent_on_db(&db, "sess-1", "item-local", "child-item-local");
+        seed_active_subagent_on_db(&db, "sess-1", "item-mob", "child-item-mob");
+        seed_active_subagent_on_db(&db, "sess-1", "item-att", "child-item-att");
 
         let coord = Arc::new(SubagentControlCoordinator::default());
         let (tx, _rx) = claude_control_channel();
         tx.stdin_alive.store(true, Ordering::Release);
         coord.record_turn_version_support("sess-1", "turn-1", true);
 
-        assert!(
-            coord.register_local_agent_handle(sample_binding("item-a", "task-a", 0), tx.clone())
-        );
-        assert!(
-            coord.register_local_agent_handle(sample_binding("item-b", "task-b", 0), tx.clone())
-        );
-        assert!(coord.register_local_agent_handle(sample_binding("item-ws", "task-ws", 0), tx));
-
-        let meta_a = coord.current_generation_meta("sess-1", "item-a").unwrap();
-        let binding_a = sample_binding("item-a", &meta_a.task_id, meta_a.execution_gen);
-        let meta_b = coord.current_generation_meta("sess-1", "item-b").unwrap();
-        let binding_b = sample_binding("item-b", &meta_b.task_id, meta_b.execution_gen);
-        let meta_ws = coord.current_generation_meta("sess-1", "item-ws").unwrap();
-        let binding_ws = sample_binding("item-ws", &meta_ws.task_id, meta_ws.execution_gen);
-
-        let unregistered_conn = Uuid::new_v4();
+        assert!(coord.register_local_agent_handle(
+            sample_binding("item-local", "task-local", 0),
+            tx.clone()
+        ));
         assert!(
             coord
-                .issue_control_id_if_eligible(
-                    &PrincipalKey::Local,
-                    BoundChannel::Http {
-                        conn_id: unregistered_conn,
-                        disconnect_epoch: 0,
-                    },
-                    &binding_a,
-                    false,
-                )
+                .register_local_agent_handle(sample_binding("item-mob", "task-mob", 0), tx.clone())
+        );
+        assert!(coord.register_local_agent_handle(sample_binding("item-att", "task-att", 0), tx));
+
+        let meta_local = coord
+            .current_generation_meta("sess-1", "item-local")
+            .unwrap();
+        let binding_local =
+            sample_binding("item-local", &meta_local.task_id, meta_local.execution_gen);
+        let meta_mob = coord.current_generation_meta("sess-1", "item-mob").unwrap();
+        let binding_mob = sample_binding("item-mob", &meta_mob.task_id, meta_mob.execution_gen);
+        let meta_att = coord.current_generation_meta("sess-1", "item-att").unwrap();
+        let binding_att = sample_binding("item-att", &meta_att.task_id, meta_att.execution_gen);
+
+        assert!(
+            coord
+                .issue_control_id_if_eligible(&PrincipalKey::Local, 9999, &binding_local, false)
                 .is_none()
         );
 
-        let conn_local_a = Uuid::new_v4();
-        let conn_local_b = Uuid::new_v4();
-        let guard_local_a = coord.register_http_connection(conn_local_a);
-        let guard_local_b = coord.register_http_connection(conn_local_b);
+        let local_ws_a = coord.register_ws(PrincipalKey::Local);
+        let local_ws_b = coord.register_ws(PrincipalKey::Local);
+        let local_conn_a = local_ws_a.connection_id().to_string();
+        let local_conn_b = local_ws_b.connection_id().to_string();
 
         let cid_local_a = coord
             .issue_control_id_if_eligible(
                 &PrincipalKey::Local,
-                BoundChannel::Http {
-                    conn_id: conn_local_a,
-                    disconnect_epoch: 0,
-                },
-                &binding_a,
+                local_ws_a.ws_id(),
+                &binding_local,
                 false,
             )
             .expect("local A grant");
@@ -1669,9 +1591,9 @@ mod tests {
             coord.reserve_and_persist_stop(ReserveStopInput {
                 db: &db,
                 principal: &PrincipalKey::Local,
-                caller_conn_id: Some(conn_local_b),
+                caller_connection_id: Some(&local_conn_b),
                 control_id: &cid_local_a,
-                binding: &binding_a,
+                binding: &binding_local,
             }),
             ReserveStopOutcome::Stale
         ));
@@ -1679,43 +1601,44 @@ mod tests {
             coord.reserve_and_persist_stop(ReserveStopInput {
                 db: &db,
                 principal: &PrincipalKey::Local,
-                caller_conn_id: None,
+                caller_connection_id: None,
                 control_id: &cid_local_a,
-                binding: &binding_a,
+                binding: &binding_local,
             }),
             ReserveStopOutcome::Stale
         ));
 
         let mobile_principal = PrincipalKey::Mobile("mob-session-1".to_string());
-        let conn_mob_a = Uuid::new_v4();
-        let conn_mob_b = Uuid::new_v4();
-        let guard_mob_a = coord.register_http_connection(conn_mob_a);
-        let guard_mob_b = coord.register_http_connection(conn_mob_b);
-
+        let mob_ws_a = coord.register_ws(mobile_principal.clone());
+        let mob_ws_b = coord.register_ws(mobile_principal.clone());
+        let mob_conn_a = mob_ws_a.connection_id().to_string();
+        let mob_conn_b = mob_ws_b.connection_id().to_string();
         let cid_mob_a = coord
-            .issue_control_id_if_eligible(
-                &mobile_principal,
-                BoundChannel::Http {
-                    conn_id: conn_mob_a,
-                    disconnect_epoch: 0,
-                },
-                &binding_b,
-                false,
-            )
+            .issue_control_id_if_eligible(&mobile_principal, mob_ws_a.ws_id(), &binding_mob, false)
             .expect("mobile A grant");
 
         assert!(matches!(
             coord.reserve_and_persist_stop(ReserveStopInput {
                 db: &db,
                 principal: &mobile_principal,
-                caller_conn_id: Some(conn_mob_b),
+                caller_connection_id: Some(&mob_conn_b),
                 control_id: &cid_mob_a,
-                binding: &binding_b,
+                binding: &binding_mob,
+            }),
+            ReserveStopOutcome::Stale
+        ));
+        assert!(matches!(
+            coord.reserve_and_persist_stop(ReserveStopInput {
+                db: &db,
+                principal: &PrincipalKey::Local,
+                caller_connection_id: Some(&mob_conn_a),
+                control_id: &cid_mob_a,
+                binding: &binding_mob,
             }),
             ReserveStopOutcome::Stale
         ));
 
-        drop(guard_mob_a);
+        drop(mob_ws_a);
         assert!(
             !coord
                 .inner
@@ -1724,26 +1647,13 @@ mod tests {
                 .issued_grants
                 .contains_key(&cid_mob_a)
         );
-
-        let conn_mob_a2 = Uuid::new_v4();
-        let _guard_mob_a2 = coord.register_http_connection(conn_mob_a2);
         assert!(matches!(
             coord.reserve_and_persist_stop(ReserveStopInput {
                 db: &db,
                 principal: &mobile_principal,
-                caller_conn_id: Some(conn_mob_a2),
+                caller_connection_id: Some(&mob_conn_a),
                 control_id: &cid_mob_a,
-                binding: &binding_b,
-            }),
-            ReserveStopOutcome::Stale
-        ));
-        assert!(matches!(
-            coord.reserve_and_persist_stop(ReserveStopInput {
-                db: &db,
-                principal: &mobile_principal,
-                caller_conn_id: Some(conn_mob_a),
-                control_id: &cid_mob_a,
-                binding: &binding_b,
+                binding: &binding_mob,
             }),
             ReserveStopOutcome::Stale
         ));
@@ -1752,131 +1662,124 @@ mod tests {
             coord.reserve_and_persist_stop(ReserveStopInput {
                 db: &db,
                 principal: &PrincipalKey::Local,
-                caller_conn_id: Some(conn_local_a),
+                caller_connection_id: Some(&local_conn_a),
                 control_id: &cid_local_a,
-                binding: &binding_a,
+                binding: &binding_local,
             }),
             ReserveStopOutcome::Reserved(_)
         ));
         let hash_local_a = control_id_sha256(&cid_local_a);
         assert!(coord.matches_winning_grant(WinningGrantCheck {
             session_id: "sess-1",
-            item_id: "item-a",
+            item_id: "item-local",
             control_id: &cid_local_a,
             principal: &PrincipalKey::Local,
-            caller_conn_id: Some(conn_local_a),
-            expected: &binding_a,
+            caller_connection_id: Some(&local_conn_a),
+            expected: &binding_local,
             expected_sha256: &hash_local_a,
         }));
         assert!(!coord.matches_winning_grant(WinningGrantCheck {
             session_id: "sess-1",
-            item_id: "item-a",
+            item_id: "item-local",
             control_id: &cid_local_a,
             principal: &PrincipalKey::Local,
-            caller_conn_id: Some(conn_local_b),
-            expected: &binding_a,
+            caller_connection_id: Some(&local_conn_b),
+            expected: &binding_local,
             expected_sha256: &hash_local_a,
         }));
         assert!(!coord.matches_winning_grant(WinningGrantCheck {
             session_id: "sess-1",
-            item_id: "item-a",
+            item_id: "item-local",
             control_id: &cid_local_a,
             principal: &PrincipalKey::Local,
-            caller_conn_id: None,
-            expected: &binding_a,
+            caller_connection_id: None,
+            expected: &binding_local,
             expected_sha256: &hash_local_a,
         }));
 
-        drop(guard_local_a);
+        drop(local_ws_a);
         assert!(!coord.matches_winning_grant(WinningGrantCheck {
             session_id: "sess-1",
-            item_id: "item-a",
+            item_id: "item-local",
             control_id: &cid_local_a,
             principal: &PrincipalKey::Local,
-            caller_conn_id: Some(conn_local_a),
-            expected: &binding_a,
-            expected_sha256: &hash_local_a,
-        }));
-        assert!(!coord.matches_winning_grant(WinningGrantCheck {
-            session_id: "sess-1",
-            item_id: "item-a",
-            control_id: &cid_local_a,
-            principal: &PrincipalKey::Local,
-            caller_conn_id: Some(conn_local_b),
-            expected: &binding_a,
+            caller_connection_id: Some(&local_conn_a),
+            expected: &binding_local,
             expected_sha256: &hash_local_a,
         }));
         assert!(
             coord
                 .issue_control_id_if_eligible(
                     &PrincipalKey::Local,
-                    BoundChannel::Http {
-                        conn_id: conn_local_b,
-                        disconnect_epoch: 0,
-                    },
-                    &binding_a,
+                    local_ws_b.ws_id(),
+                    &binding_local,
                     false,
                 )
                 .is_none()
         );
 
-        let ws = coord.register_ws(PrincipalKey::Local);
-        let cid_ws = coord
-            .issue_control_id_if_eligible(
-                &PrincipalKey::Local,
-                BoundChannel::Ws(ws.ws_id()),
-                &binding_ws,
-                false,
-            )
-            .expect("ws grant");
-        let conn_ws_http_a = Uuid::new_v4();
-        let conn_ws_http_b = Uuid::new_v4();
-        let guard_ws_http_a = coord.register_http_connection(conn_ws_http_a);
-        let _guard_ws_http_b = coord.register_http_connection(conn_ws_http_b);
+        let attach_principal = PrincipalKey::Attach("attach-1".to_string());
+        let att_ws_a = coord.register_ws(attach_principal.clone());
+        let att_ws_b = coord.register_ws(attach_principal.clone());
+        let att_conn_a = att_ws_a.connection_id().to_string();
+        let att_conn_b = att_ws_b.connection_id().to_string();
+        let cid_att_a = coord
+            .issue_control_id_if_eligible(&attach_principal, att_ws_a.ws_id(), &binding_att, false)
+            .expect("attach A grant");
 
         assert!(matches!(
             coord.reserve_and_persist_stop(ReserveStopInput {
                 db: &db,
-                principal: &PrincipalKey::Local,
-                caller_conn_id: Some(conn_ws_http_a),
-                control_id: &cid_ws,
-                binding: &binding_ws,
+                principal: &attach_principal,
+                caller_connection_id: Some(&att_conn_b),
+                control_id: &cid_att_a,
+                binding: &binding_att,
+            }),
+            ReserveStopOutcome::Stale
+        ));
+        assert!(matches!(
+            coord.reserve_and_persist_stop(ReserveStopInput {
+                db: &db,
+                principal: &attach_principal,
+                caller_connection_id: Some(&att_conn_a),
+                control_id: &cid_att_a,
+                binding: &binding_att,
             }),
             ReserveStopOutcome::Reserved(_)
         ));
-        let hash_ws = control_id_sha256(&cid_ws);
+        let hash_att_a = control_id_sha256(&cid_att_a);
         assert!(coord.matches_winning_grant(WinningGrantCheck {
             session_id: "sess-1",
-            item_id: "item-ws",
-            control_id: &cid_ws,
-            principal: &PrincipalKey::Local,
-            caller_conn_id: Some(conn_ws_http_a),
-            expected: &binding_ws,
-            expected_sha256: &hash_ws,
+            item_id: "item-att",
+            control_id: &cid_att_a,
+            principal: &attach_principal,
+            caller_connection_id: Some(&att_conn_a),
+            expected: &binding_att,
+            expected_sha256: &hash_att_a,
         }));
         assert!(!coord.matches_winning_grant(WinningGrantCheck {
             session_id: "sess-1",
-            item_id: "item-ws",
-            control_id: &cid_ws,
-            principal: &PrincipalKey::Local,
-            caller_conn_id: Some(conn_ws_http_b),
-            expected: &binding_ws,
-            expected_sha256: &hash_ws,
+            item_id: "item-att",
+            control_id: &cid_att_a,
+            principal: &attach_principal,
+            caller_connection_id: Some(&att_conn_b),
+            expected: &binding_att,
+            expected_sha256: &hash_att_a,
         }));
 
-        drop(guard_ws_http_a);
+        drop(att_ws_a);
         assert!(!coord.matches_winning_grant(WinningGrantCheck {
             session_id: "sess-1",
-            item_id: "item-ws",
-            control_id: &cid_ws,
-            principal: &PrincipalKey::Local,
-            caller_conn_id: Some(conn_ws_http_a),
-            expected: &binding_ws,
-            expected_sha256: &hash_ws,
+            item_id: "item-att",
+            control_id: &cid_att_a,
+            principal: &attach_principal,
+            caller_connection_id: Some(&att_conn_a),
+            expected: &binding_att,
+            expected_sha256: &hash_att_a,
         }));
 
-        drop(ws);
-        drop(guard_local_b);
-        drop(guard_mob_b);
+        drop(att_ws_b);
+        drop(mob_ws_b);
+        drop(local_ws_b);
     }
 }

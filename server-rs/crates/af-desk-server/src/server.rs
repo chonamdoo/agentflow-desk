@@ -2872,10 +2872,6 @@ pub async fn handle_connection_with_mode<S: AsyncRead + AsyncWrite + Unpin + Sen
 
     let service_state = Arc::clone(&state);
     let personal_connection = crate::personal_access::PersonalConnection(uuid::Uuid::new_v4());
-    let http_subagent_conn = state
-        .batch3_state
-        .subagent_control
-        .register_http_connection(personal_connection.0);
     let service = hyper::service::service_fn(move |mut req: Request<Incoming>| {
         req.extensions_mut().insert(personal_connection);
         let req_id = req_seq.fetch_add(1, Ordering::Relaxed);
@@ -2948,7 +2944,6 @@ pub async fn handle_connection_with_mode<S: AsyncRead + AsyncWrite + Unpin + Sen
             }
         }
     }
-    drop(http_subagent_conn);
 
     if let Some(fut) = active_lifecycle.take() {
         fut.await;
@@ -4154,11 +4149,9 @@ async fn dispatch_authenticated(
             bearer_token(&parts),
             |token| state.batch2_state.verify_cds_token(token),
         );
-        let http_conn_id = parts
-            .extensions
-            .get::<crate::personal_access::PersonalConnection>()
-            .map(|c| c.0);
-        let batch1_subagent_control = http_conn_id.and_then(|conn_id| {
+        let ws_connection_id =
+            crate::subagent_control::extract_connection_id_header(&parts.headers);
+        let batch1_subagent_control = ws_connection_id.as_deref().and_then(|connection_id| {
             build_http_subagent_control(
                 state,
                 &ingress_mode,
@@ -4166,7 +4159,7 @@ async fn dispatch_authenticated(
                 bearer_token(&parts),
                 attach_session.as_ref(),
                 &batch1_recall_scope,
-                conn_id,
+                connection_id.to_string(),
             )
         });
         let batch1_ctx = Batch1Context {
@@ -4285,9 +4278,9 @@ async fn dispatch_authenticated(
             Some(&parts.headers),
             &batch3_ctx,
         );
-        if let Some(resp) = crate::subagent_control::REQUEST_HTTP_CONN_ID
+        if let Some(resp) = crate::subagent_control::REQUEST_CONNECTION_ID
             .scope(
-                http_conn_id,
+                ws_connection_id,
                 crate::personal_access::REQUEST_GRANT.scope(request_grant, dispatch),
             )
             .await
@@ -4371,7 +4364,7 @@ fn build_http_subagent_control(
     bearer: Option<&str>,
     attach_session: Option<&crate::auth::VerifiedAttachSession>,
     recall_scope: &crate::approved_recall::RecallScope,
-    conn_id: uuid::Uuid,
+    connection_id: String,
 ) -> Option<crate::subagent_control::HttpSubagentControl> {
     let Ok(scope) = recall_scope.as_ref() else {
         return None;
@@ -4416,7 +4409,7 @@ fn build_http_subagent_control(
     Some(crate::subagent_control::HttpSubagentControl::new(
         Arc::clone(&state.batch3_state.subagent_control),
         principal,
-        conn_id,
+        connection_id,
         true,
         scope.clone(),
     ))

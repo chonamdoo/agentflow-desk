@@ -206,7 +206,7 @@ struct CallerCredentials {
     ingress_mode: IngressMode,
     actor: String,
     bearer_token: Option<String>,
-    caller_conn_id: Option<uuid::Uuid>,
+    caller_connection_id: Option<String>,
     csp_host: Option<String>,
     skip_csp: bool,
 }
@@ -421,7 +421,7 @@ async fn execute_stop_critical_section(
                     item_id: &inspected.binding.item_id,
                     control_id: &inspected.control_id,
                     principal: &principal,
-                    caller_conn_id: atomic_creds.caller_conn_id,
+                    caller_connection_id: atomic_creds.caller_connection_id.as_deref(),
                     expected: &inspected.binding,
                     expected_sha256: &record.control_id_sha256,
                 }) {
@@ -451,7 +451,7 @@ async fn execute_stop_critical_section(
             match atomic_coord.reserve_and_persist_stop(ReserveStopInput {
                 db: &atomic_db,
                 principal: &principal,
-                caller_conn_id: atomic_creds.caller_conn_id,
+                caller_connection_id: atomic_creds.caller_connection_id.as_deref(),
                 control_id: &inspected.control_id,
                 binding: &inspected.binding,
             }) {
@@ -613,7 +613,7 @@ pub(crate) async fn handle(parent: &str, ctx: &Batch3Context<'_>) -> Response<Fu
         ingress_mode: ctx.ingress_mode.clone(),
         actor: ctx.actor.to_string(),
         bearer_token: ctx.bearer_token.map(ToString::to_string),
-        caller_conn_id: crate::subagent_control::current_request_http_conn_id(),
+        caller_connection_id: crate::subagent_control::current_request_connection_id(),
         csp_host: ctx.csp_host.map(ToString::to_string),
         skip_csp: ctx.skip_csp,
     };
