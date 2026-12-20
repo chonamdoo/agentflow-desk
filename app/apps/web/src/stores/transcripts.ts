@@ -7,6 +7,7 @@ import {
   type TranscriptState,
   transcriptFromSnapshot,
 } from "@/lib/transcript/reducer";
+import { type SubagentStopPhase, stripSubagentControl } from "@/lib/transcript/subagent-control";
 
 /** A root-thread turn that just finished (read-aloud, notifications). */
 export interface TurnFinished {
@@ -92,8 +93,45 @@ function retainBoundedSessions(
   return { byId: nextById, lruOrder: order, evictedCount };
 }
 
+function pruneSubagentStopStatus(
+  byId: Readonly<Record<string, TranscriptState>>,
+  prev: Readonly<Record<string, Record<string, SubagentStopPhase>>>,
+): Record<string, Record<string, SubagentStopPhase>> {
+  let changed = false;
+  const next: Record<string, Record<string, SubagentStopPhase>> = {};
+  for (const [sessionId, byItem] of Object.entries(prev)) {
+    const transcript = byId[sessionId];
+    if (!transcript) {
+      changed = true;
+      continue;
+    }
+    let sessionChanged = false;
+    const nextItems: Record<string, SubagentStopPhase> = {};
+    for (const [itemId, phase] of Object.entries(byItem)) {
+      const entry = transcript.items[itemId];
+      if (entry?.item.kind !== "subagent" || entry.item.status !== "in_progress") {
+        sessionChanged = true;
+        continue;
+      }
+      nextItems[itemId] = phase;
+    }
+    if (Object.keys(nextItems).length === 0) {
+      changed = true;
+      continue;
+    }
+    if (sessionChanged) {
+      changed = true;
+      next[sessionId] = nextItems;
+    } else {
+      next[sessionId] = byItem;
+    }
+  }
+  return changed ? next : (prev as Record<string, Record<string, SubagentStopPhase>>);
+}
+
 interface TranscriptsState {
   byId: Record<string, TranscriptState>;
+  subagentStopStatus: Record<string, Record<string, SubagentStopPhase>>;
   lruOrder: string[];
   activeSessionId: string | null;
   pinnedIds: Record<string, true>;
@@ -106,10 +144,22 @@ interface TranscriptsState {
   load: (snap: SessionSnapshot, opts?: { replace?: boolean }) => void;
   apply: (sessionId: string, event: AgentEvent, seq: number, ts: string) => void;
   applyTranscript: (msg: TranscriptMessage) => void;
+  clearSubagentControls: () => void;
+  invalidateSubagentControl: (
+    sessionId: string,
+    itemId: string,
+    expectedControlId?: string,
+  ) => void;
+  setSubagentStopStatus: (
+    sessionId: string,
+    itemId: string,
+    phase: SubagentStopPhase | null,
+  ) => void;
 }
 
 export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
   byId: {},
+  subagentStopStatus: {},
   lruOrder: [],
   activeSessionId: null,
   pinnedIds: {},
@@ -128,6 +178,7 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
       );
       return {
         ...next,
+        subagentStopStatus: pruneSubagentStopStatus(next.byId, s.subagentStopStatus),
         activeSessionId: sessionId,
       };
     }),
@@ -154,6 +205,7 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
       );
       return {
         ...next,
+        subagentStopStatus: pruneSubagentStopStatus(next.byId, s.subagentStopStatus),
         pinnedIds: nextPinned,
       };
     }),
@@ -171,6 +223,7 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
       );
       return {
         ...next,
+        subagentStopStatus: pruneSubagentStopStatus(next.byId, s.subagentStopStatus),
         maxSessions: nextMax,
       };
     }),
@@ -188,7 +241,7 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
       }
       const nextEntry = !existing || opts?.replace ? loaded : mergeTranscripts(existing, loaded);
       const rawById = { ...s.byId, [id]: nextEntry };
-      return retainBoundedSessions(
+      const retained = retainBoundedSessions(
         rawById,
         s.lruOrder,
         id,
@@ -197,6 +250,10 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
         s.maxSessions,
         s.evictedCount,
       );
+      return {
+        ...retained,
+        subagentStopStatus: pruneSubagentStopStatus(retained.byId, s.subagentStopStatus),
+      };
     }),
   apply: (sessionId, event, seq, ts) => {
     const existing = get().byId[sessionId];
@@ -204,7 +261,7 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
     const next = applyAgentEvent(existing, event, { seq, ts });
     set((s) => {
       const rawById = { ...s.byId, [sessionId]: next };
-      return retainBoundedSessions(
+      const retained = retainBoundedSessions(
         rawById,
         s.lruOrder,
         sessionId,
@@ -213,6 +270,10 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
         s.maxSessions,
         s.evictedCount,
       );
+      return {
+        ...retained,
+        subagentStopStatus: pruneSubagentStopStatus(retained.byId, s.subagentStopStatus),
+      };
     });
     for (const f of finishedTurns(existing, next)) for (const l of turnListeners) l(f);
   },
@@ -222,7 +283,7 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
     const next = applyTranscriptMessage(existing, msg);
     set((s) => {
       const rawById = { ...s.byId, [msg.sessionId]: next };
-      return retainBoundedSessions(
+      const retained = retainBoundedSessions(
         rawById,
         s.lruOrder,
         msg.sessionId,
@@ -231,7 +292,86 @@ export const useTranscriptsStore = create<TranscriptsState>()((set, get) => ({
         s.maxSessions,
         s.evictedCount,
       );
+      return {
+        ...retained,
+        subagentStopStatus: pruneSubagentStopStatus(retained.byId, s.subagentStopStatus),
+      };
     });
     for (const f of finishedTurns(existing, next)) for (const l of turnListeners) l(f);
   },
+  clearSubagentControls: () =>
+    set((s) => {
+      let byIdChanged = false;
+      const nextById: Record<string, TranscriptState> = {};
+      for (const [sessionId, transcript] of Object.entries(s.byId)) {
+        let itemsChanged = false;
+        const nextItems = { ...transcript.items };
+        for (const [itemId, entry] of Object.entries(transcript.items)) {
+          const stripped = stripSubagentControl(entry.item);
+          if (stripped !== entry.item) {
+            itemsChanged = true;
+            nextItems[itemId] = { ...entry, item: stripped };
+          }
+        }
+        if (itemsChanged) {
+          byIdChanged = true;
+          nextById[sessionId] = { ...transcript, items: nextItems };
+        } else {
+          nextById[sessionId] = transcript;
+        }
+      }
+      const hadStopStatus = Object.keys(s.subagentStopStatus).length > 0;
+      if (!byIdChanged && !hadStopStatus) return s;
+      return {
+        ...(byIdChanged ? { byId: nextById } : {}),
+        ...(hadStopStatus ? { subagentStopStatus: {} } : {}),
+      };
+    }),
+  invalidateSubagentControl: (sessionId, itemId, expectedControlId) =>
+    set((s) => {
+      const transcript = s.byId[sessionId];
+      const entry = transcript?.items[itemId];
+      if (!transcript || !entry || entry.item.kind !== "subagent") return s;
+      if (expectedControlId !== undefined && entry.item.controlId !== expectedControlId) return s;
+      const stripped = stripSubagentControl(entry.item);
+      if (stripped === entry.item) return s;
+      return {
+        byId: {
+          ...s.byId,
+          [sessionId]: {
+            ...transcript,
+            items: {
+              ...transcript.items,
+              [itemId]: { ...entry, item: stripped },
+            },
+          },
+        },
+      };
+    }),
+  setSubagentStopStatus: (sessionId, itemId, phase) =>
+    set((s) => {
+      const currentSession = s.subagentStopStatus[sessionId];
+      if (phase === null) {
+        if (!currentSession || !Object.hasOwn(currentSession, itemId)) return s;
+        const nextSession = { ...currentSession };
+        delete nextSession[itemId];
+        const nextAll = { ...s.subagentStopStatus };
+        if (Object.keys(nextSession).length === 0) {
+          delete nextAll[sessionId];
+        } else {
+          nextAll[sessionId] = nextSession;
+        }
+        return { subagentStopStatus: nextAll };
+      }
+      if (currentSession?.[itemId] === phase) return s;
+      return {
+        subagentStopStatus: {
+          ...s.subagentStopStatus,
+          [sessionId]: {
+            ...currentSession,
+            [itemId]: phase,
+          },
+        },
+      };
+    }),
 }));

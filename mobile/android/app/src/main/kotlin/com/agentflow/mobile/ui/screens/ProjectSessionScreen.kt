@@ -39,6 +39,7 @@ import com.agentflow.mobile.core.designsystem.components.BackHeader
 import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CopyTextButton
 import com.agentflow.mobile.core.designsystem.components.GenUiFrame
+import com.agentflow.mobile.core.designsystem.components.rememberGenUiFormValues
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.MarkdownText
@@ -69,6 +70,7 @@ import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
+import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 
@@ -131,6 +133,7 @@ fun ProjectSessionScreen(
     workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(),
     starterActions: ProjectSessionStarterActions = ProjectSessionStarterActions(),
     recallActions: ProjectSessionRecallActions = ProjectSessionRecallActions(),
+    subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(),
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -212,6 +215,18 @@ fun ProjectSessionScreen(
                         lockReason = lockReason,
                         isArchived = session?.isArchived == true,
                         actions = workItemsActions,
+                    )
+                }
+            }
+            if (state.subagents.items.isNotEmpty()) {
+                item(key = "project-subagents-section") {
+                    ProjectSubagentsSection(
+                        state = state.subagents,
+                        canWrite = canSendRole && session?.isArchived != true,
+                        isOffline = effectiveOffline,
+                        authExpired = authExpired,
+                        isArchived = session?.isArchived == true,
+                        actions = subagentActions,
                     )
                 }
             }
@@ -573,9 +588,28 @@ internal fun SessionMessageRow(message: ProjectSessionMessage, onChoiceSubmit: (
 @Composable
 internal fun SessionChoiceBlock(block: GenUiGateResult, onSubmit: ((String) -> Unit)?) {
     val allowed = block as? GenUiGateResult.Allowed
+    if (allowed != null && allowed.kind == GenUiAllowedKind.FORM && allowed.payload.sessionInput) {
+        val fields = allowed.payload.fields
+        val values = rememberGenUiFormValues(allowed.id, fields)
+        val active = onSubmit != null && allowed.isOpen
+        GenUiFrame(result = allowed, formValues = values, formEnabled = active)
+        PrimaryActionButton(
+            label = allowed.submitLabel ?: "보내기",
+            onClick = {
+                if (active) onSubmit?.invoke(buildString {
+                    append(allowed.title)
+                    for (field in fields) append("\n${field.label}: ${values[field.id].orEmpty().trim()}")
+                })
+            },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = active && fields.any { !values[it.id].isNullOrBlank() } &&
+                fields.none { it.required && values[it.id].isNullOrBlank() },
+        )
+        return
+    }
     val selectable = allowed != null && allowed.kind == GenUiAllowedKind.SELECT_LIST
     var selectedId by remember(allowed?.id) { mutableStateOf<String?>(null) }
-    val isFinished = allowed != null && (allowed.isSubmitted || allowed.isTerminal)
+    val isFinished = allowed != null && !allowed.isOpen
     val enabled = selectable && onSubmit != null && !isFinished
     val selected = allowed?.payload?.options?.firstOrNull { it.id == selectedId }
     GenUiFrame(
@@ -586,7 +620,7 @@ internal fun SessionChoiceBlock(block: GenUiGateResult, onSubmit: ((String) -> U
     )
     if (selectable) {
         PrimaryActionButton(
-            label = "선택",
+            label = allowed?.submitLabel ?: "선택",
             onClick = { selected?.let { onSubmit?.invoke(it.displayName) } },
             modifier = Modifier.fillMaxWidth(),
             enabled = enabled && selected != null,

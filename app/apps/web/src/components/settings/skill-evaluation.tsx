@@ -78,6 +78,12 @@ function metricText(value: Run["results"][number]["before"], pairs: number) {
   return `${value.passed}/${pairs} 정답 · ${tokens} · ${(value.elapsedMs / 1000).toLocaleString("ko-KR")}초`;
 }
 
+const mcpStatus = {
+  read: "본문 조회 성공",
+  listed: "목차만 제공",
+  failed: "본문 조회 실패",
+};
+
 function Results({ run }: { run: Run }) {
   const unmeasured = run.results.filter((result) => result.decision === "unmeasured");
   const fold = unmeasured.length > 3;
@@ -89,36 +95,47 @@ function Results({ run }: { run: Run }) {
       <p className="ink3">
         {new Date(run.at).toLocaleString("ko-KR")} · {reason[run.reason]}
       </p>
-      {visible.map(({ provider, model, decision, pairs, rounds, before, after, reducedTasks }) => (
-        <div
-          key={JSON.stringify([provider, model])}
-          className="space-y-[var(--s1u)] rounded-[var(--r-md)] bg-s2 p-[var(--s3u)] [overflow-wrap:anywhere]"
-        >
-          <div className="flex flex-wrap justify-between gap-[var(--s1u)]">
-            <strong>
-              {services[provider]} {model}
-            </strong>
-            <span>{decisions[decision]}</span>
-          </div>
-          {reducedTasks.length > 0 && (
-            <p>
-              축소 검토 대상 ·{" "}
-              {reducedTasks
-                .map((task) => (task === "simple" ? "단순 과제" : "복합 과제"))
-                .join(", ")}
-            </p>
-          )}
-          {pairs > 0 && (
-            <>
+      {visible.map(
+        ({ provider, model, decision, pairs, rounds, before, after, reducedTasks, mcp }) => (
+          <div
+            key={JSON.stringify([provider, model, mcp])}
+            className="space-y-[var(--s1u)] rounded-[var(--r-md)] bg-s2 p-[var(--s3u)] [overflow-wrap:anywhere]"
+          >
+            <div className="flex flex-wrap justify-between gap-[var(--s1u)]">
+              <strong>
+                {services[provider]} {model}
+              </strong>
+              <span>{decisions[decision]}</span>
+            </div>
+            {mcp && (
               <p className="ink3">
-                비교 {pairs}쌍 · 평가 {rounds}회
+                MCP · {mcp.skillId} · {mcp.skillHash} · {mcpStatus[mcp.status]}
+                <br />
+                선택 스킬을 함께 제공해 코딩 원칙의 축소 판단에서 제외했습니다.
               </p>
-              <p>스킬 미적용 · {metricText(before, pairs)}</p>
-              <p>스킬 적용 · {metricText(after, pairs)}</p>
-            </>
-          )}
-        </div>
-      ))}
+            )}
+            {reducedTasks.length > 0 && (
+              <p>
+                축소 검토 대상 ·{" "}
+                {reducedTasks
+                  .map((task) => (task === "simple" ? "단순 과제" : "복합 과제"))
+                  .join(", ")}
+              </p>
+            )}
+            {pairs > 0 && (
+              <>
+                <p className="ink3">
+                  비교 {pairs}쌍 · 평가 {rounds}회
+                </p>
+                <p>스킬 미적용 · {metricText(before, pairs)}</p>
+                <p>
+                  {mcp ? "필수 원칙과 선택 목차 제공" : "스킬 적용"} · {metricText(after, pairs)}
+                </p>
+              </>
+            )}
+          </div>
+        ),
+      )}
       {fold && (
         <details>
           <summary className="cursor-pointer">미측정 모델 {unmeasured.length}개</summary>
