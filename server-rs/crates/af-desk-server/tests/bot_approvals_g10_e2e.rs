@@ -833,3 +833,138 @@ async fn g10_outbound_send_execute_blocks_revoked_binding_and_estop() {
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn g10_personal_connector_send_converges_to_pa13_and_rejects_attachments() {
+    let h = Harness::start("g10-pa15-converge").await;
+    let p = h.port();
+    let mock = MockUpstream::start().await;
+    h.server
+        .set_connector_egress_override("slack-g10p.test:80", mock.addr);
+
+    let (st, bot_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "slug": "g10-pa15-bot",
+            "displayName": "G10 PA15 Bot",
+            "kind": "specialist",
+            "role": "ops",
+            "autonomyLevel": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_resp}");
+    let bot_id = bot_resp["bot"]["botId"]
+        .as_str()
+        .or_else(|| bot_resp["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let (st, conn_resp) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-g10p",
+            "kind": "slack",
+            "label": "Slack G10 PA15",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-g10p.test/api" },
+            "secrets": { "botToken": "synthetic-g10p-token" },
+            "persistenceMode": "memory_only"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{conn_resp}");
+
+    let (st, att_err) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-g10p/send-request",
+        Some(json!({
+            "botId": bot_id,
+            "runId": "run-g10p-att",
+            "preview": {
+                "connectorId": "slack-g10p",
+                "kind": "slack",
+                "accountLabel": "Slack G10 PA15",
+                "recipientsOrTarget": ["C_ALERTS"],
+                "bodyPreview": "Attachment not supported",
+                "attachmentCount": 1
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{att_err}");
+    assert_eq!(att_err["error"]["code"], "attachments_unsupported");
+
+    let db = h.db();
+    let (owner, _) = db
+        .personal_install_owner(true)
+        .expect("provision owner")
+        .expect("owner tuple");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE external_connectors SET state = 'connected' WHERE id = 'slack-g10p'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("mark connector connected");
+    let _personal_conn_id = db
+        .link_verified_personal_account(&owner, "slack-g10p", "T_G10P")
+        .expect("link personal slack");
+
+    let (st, conv_req) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-g10p/send-request",
+        Some(json!({
+            "botId": bot_id,
+            "runId": "run-g10p-personal",
+            "preview": {
+                "connectorId": "slack-g10p",
+                "kind": "slack",
+                "accountLabel": "Slack G10 PA15",
+                "recipientsOrTarget": ["C_ALERTS"],
+                "bodyPreview": "Must use PA13"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conv_req}");
+    assert_eq!(
+        conv_req["error"]["code"],
+        "personal_action_approval_required"
+    );
+
+    let (st, conv_exec) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-g10p/send-execute",
+        Some(json!({
+            "approvalId": "pa_appr_fake_g10p",
+            "botId": bot_id,
+            "runId": "run-g10p-personal",
+            "policyEpoch": 1,
+            "preview": {
+                "connectorId": "slack-g10p",
+                "kind": "slack",
+                "accountLabel": "Slack G10 PA15",
+                "recipientsOrTarget": ["C_ALERTS"],
+                "bodyPreview": "Must use PA13"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conv_exec}");
+    assert_eq!(
+        conv_exec["error"]["code"],
+        "personal_action_approval_required"
+    );
+    assert_eq!(mock.count(), 0);
+
+    h.shutdown().await;
+}

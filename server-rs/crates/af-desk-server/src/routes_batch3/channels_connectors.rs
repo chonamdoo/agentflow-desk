@@ -1514,6 +1514,18 @@ async fn handle_connectors(
                     if let Err(resp) = require_connector_gate_open(ctx).await {
                         return Some(resp);
                     }
+                    let cid_personal = cid.clone();
+                    match run_db(ctx.db, move |db| db.is_personal_connector(&cid_personal)).await {
+                        Ok(true) => {
+                            return Some(ctx.err(
+                                StatusCode::CONFLICT,
+                                "personal_action_approval_required",
+                                "Personal connectors must use the unified /api/personal-connections/actions approval path",
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(err) => return Some(db_error_response(err, &b1)),
+                    }
                     if let Ok(parsed) = serde_json::from_slice::<Value>(ctx.body) {
                         let has_approval = parsed
                             .get("approvalId")

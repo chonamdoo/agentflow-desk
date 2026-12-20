@@ -92,9 +92,13 @@ pub struct MailSendPayload {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChannelSendPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     pub channel_id: String,
     #[serde(default)]
     pub thread_ts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
     pub text: String,
 }
 
@@ -198,6 +202,7 @@ pub struct EditPersonalActionInput {
     pub owner: String,
     pub actor: PersonalActionActor,
     pub action_id: String,
+    pub connection_id: Option<String>,
     pub raw_payload: Value,
     pub device_scope: Option<String>,
     pub ttl_ms: Option<i64>,
@@ -460,10 +465,16 @@ fn normalize_text_body(
         ));
     }
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    if normalized.trim().is_empty() || normalized.len() > max_bytes {
+    if normalized.trim().is_empty() {
         return Err(invalid_input(
             "invalid_action_payload",
-            format!("{field} must be non-empty and within size limit"),
+            format!("{field} must be non-empty"),
+        ));
+    }
+    if normalized.len() > max_bytes {
+        return Err(invalid_input(
+            "payload_too_large",
+            format!("{field} exceeds maximum allowed size of {max_bytes} bytes"),
         ));
     }
     Ok(normalized)
@@ -565,10 +576,75 @@ pub fn device_scope_allows(scope: &str, actor: &PersonalActionActor) -> bool {
     }
 }
 
+fn reject_unsupported_reply_fields(
+    action_kind: PersonalActionKind,
+    raw: &mut Value,
+) -> Result<(), DbError> {
+    let Some(obj) = raw.as_object_mut() else {
+        return Ok(());
+    };
+    for key in ["attachments", "files", "attachmentIds"] {
+        if let Some(v) = obj.get(key)
+            && !v.is_null()
+        {
+            return Err(invalid_input(
+                "attachments_unsupported",
+                "Attachments are not supported for personal replies",
+            ));
+        }
+    }
+    match action_kind {
+        PersonalActionKind::MailSend => {
+            for key in ["replyAll", "reply_all"] {
+                if let Some(v) = obj.get(key)
+                    && !v.is_null()
+                {
+                    if v.as_bool() == Some(false) {
+                        obj.remove(key);
+                    } else {
+                        return Err(invalid_input(
+                            "reply_all_not_allowed",
+                            "Automatic Reply-All is not allowed; specify explicit recipients",
+                        ));
+                    }
+                }
+            }
+            if let Some(v) = obj.get("bcc")
+                && !v.is_null()
+                && v.as_array().is_none_or(|a| !a.is_empty())
+            {
+                return Err(invalid_input(
+                    "bcc_not_supported",
+                    "BCC recipients are not supported for personal replies",
+                ));
+            }
+        }
+        PersonalActionKind::ChannelSend => {
+            for key in ["replyBroadcast", "reply_broadcast"] {
+                if let Some(v) = obj.get(key)
+                    && !v.is_null()
+                {
+                    if v.as_bool() == Some(false) {
+                        obj.remove(key);
+                    } else {
+                        return Err(invalid_input(
+                            "reply_broadcast_forbidden",
+                            "Broadcasting thread replies to the full channel is forbidden",
+                        ));
+                    }
+                }
+            }
+        }
+        PersonalActionKind::CalendarCreate => {}
+    }
+    Ok(())
+}
+
 pub fn normalize_action_payload(
     action_kind: PersonalActionKind,
-    raw: Value,
+    mut raw: Value,
 ) -> Result<NormalizedActionPayload, DbError> {
+    reject_unsupported_reply_fields(action_kind, &mut raw)?;
     match action_kind {
         PersonalActionKind::MailSend => {
             let parsed: MailSendPayload = serde_json::from_value(raw).map_err(|_| {
@@ -580,10 +656,16 @@ pub fn normalize_action_payload(
             let to = normalize_email_list(&parsed.to, 1, 20, "to")?;
             let cc = normalize_email_list(&parsed.cc, 0, 20, "cc")?;
             let subject = parsed.subject.trim().to_string();
-            if subject.is_empty() || subject.len() > 500 || has_control_or_crlf(&subject) {
+            if subject.is_empty() || has_control_or_crlf(&subject) {
                 return Err(invalid_input(
                     "invalid_action_payload",
                     "subject must be non-empty without control characters",
+                ));
+            }
+            if subject.len() > 500 {
+                return Err(invalid_input(
+                    "payload_too_large",
+                    "subject exceeds maximum allowed length of 500 bytes",
                 ));
             }
             let body = normalize_text_body(&parsed.body, 32_768, "body")?;
@@ -638,6 +720,18 @@ pub fn normalize_action_payload(
                     "channel.send payload contains invalid or unknown fields",
                 )
             })?;
+            let workspace_id = parsed
+                .workspace_id
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            if let Some(ref ws) = workspace_id
+                && !is_safe_opaque_ref(ws, 128)
+            {
+                return Err(invalid_input(
+                    "invalid_action_payload",
+                    "workspaceId is invalid",
+                ));
+            }
             let channel_id = parsed.channel_id.trim().to_string();
             if !is_safe_opaque_ref(&channel_id, 128) {
                 return Err(invalid_input(
@@ -657,14 +751,25 @@ pub fn normalize_action_payload(
                     "threadTs is invalid",
                 ));
             }
+            let bot_id = parsed
+                .bot_id
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            if let Some(ref bid) = bot_id
+                && !is_safe_opaque_ref(bid, 128)
+            {
+                return Err(invalid_input("invalid_action_payload", "botId is invalid"));
+            }
             let text = normalize_text_body(&parsed.text, 16_384, "text")?;
             let reconcile_scope = match thread_ts {
                 Some(ref ts) => format!("{channel_id}\t{ts}"),
                 None => channel_id.clone(),
             };
             let normalized = ChannelSendPayload {
+                workspace_id,
                 channel_id: channel_id.clone(),
                 thread_ts,
+                bot_id,
                 text,
             };
             let canonical_value = canonicalize_json(&serde_json::to_value(&normalized)?);
@@ -818,6 +923,8 @@ struct LiveActionPermission {
     binding_generation: i64,
     estop_epoch: i64,
     binding: String,
+    allowlist_json: Option<String>,
+    config_json_nonsecret: Option<String>,
 }
 
 struct AuditInsert<'a> {
@@ -908,11 +1015,23 @@ fn check_live_action_permission(
     if !conn_exists {
         return Err(missing());
     }
+    let suspended: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id = ?1)",
+        params![connection_id],
+        |r| r.get(0),
+    )?;
+    if suspended {
+        return Err(DbError::Conflict {
+            code: "account_suspended",
+            message: "Personal account is suspended; outbound actions are blocked".into(),
+        });
+    }
     chat::check_conversation(tx, bot_id, conversation_id)?;
     let row = tx
         .query_row(
             "SELECT c.connector, (s.instance IS NOT NULL), COALESCE(e.kind, s.kind), \
-                    c.account, c.version, b.policy_epoch, b.binding_generation \
+                    c.account, c.version, b.policy_epoch, b.binding_generation, \
+                    e.allowlist_json, e.config_json_nonsecret \
              FROM personal_connections c \
              JOIN personal_action_permissions p ON p.connection_id = c.id \
              LEFT JOIN external_connectors e ON e.id = c.connector AND e.state = 'connected' \
@@ -944,6 +1063,8 @@ fn check_live_action_permission(
                     binding_generation: r.get(6)?,
                     estop_epoch: stop_epoch,
                     binding: binding.clone(),
+                    allowlist_json: r.get(7)?,
+                    config_json_nonsecret: r.get(8)?,
                 })
             },
         )
@@ -959,6 +1080,91 @@ fn check_live_action_permission(
         });
     }
     Ok(row)
+}
+
+pub(super) fn validate_slack_target_binding(
+    account_id: &str,
+    allowlist_json: Option<&str>,
+    config_json_nonsecret: Option<&str>,
+    payload: &ChannelSendPayload,
+    require_explicit_workspace_and_bot: bool,
+) -> Result<(), DbError> {
+    if let Some(ref ws) = payload.workspace_id {
+        if ws != account_id {
+            return Err(DbError::Conflict {
+                code: "workspace_mismatch",
+                message: "workspaceId does not match the bound Slack workspace".into(),
+            });
+        }
+    } else if require_explicit_workspace_and_bot {
+        return Err(invalid_input(
+            "invalid_action_payload",
+            "workspaceId is required for Slack reply drafts",
+        ));
+    }
+    if let Some(raw_allow) = allowlist_json
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw_allow)
+        && let Some(arr) = parsed.get("allowlistedChannels").and_then(Value::as_array)
+    {
+        let allowed: Vec<&str> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !allowed.is_empty() && !allowed.iter().any(|c| *c == payload.channel_id) {
+            return Err(DbError::Forbidden {
+                code: "channel_not_allowlisted",
+                message: "channelId is not in the Slack connector allowlist".into(),
+            });
+        }
+    }
+    let configured_bot_id = config_json_nonsecret
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|val| {
+            val.get("slackBotId")
+                .or_else(|| val.get("botUserId"))
+                .or_else(|| val.get("botId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    if let Some(ref bid) = payload.bot_id {
+        if let Some(ref expected) = configured_bot_id
+            && bid != expected
+        {
+            return Err(DbError::Conflict {
+                code: "slack_bot_mismatch",
+                message: "botId does not match the bound Slack bot".into(),
+            });
+        }
+    } else if require_explicit_workspace_and_bot {
+        return Err(invalid_input(
+            "invalid_action_payload",
+            "botId is required for Slack reply drafts",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_provider_target_binding(
+    live: &LiveActionPermission,
+    action_kind: PersonalActionKind,
+    canonical_payload: &Value,
+) -> Result<(), DbError> {
+    if action_kind == PersonalActionKind::ChannelSend {
+        let parsed: ChannelSendPayload = serde_json::from_value(canonical_payload.clone())
+            .map_err(|_| invalid_input("invalid_action_payload", "Invalid channel.send payload"))?;
+        validate_slack_target_binding(
+            &live.account_id,
+            live.allowlist_json.as_deref(),
+            live.config_json_nonsecret.as_deref(),
+            &parsed,
+            false,
+        )?;
+    }
+    Ok(())
 }
 
 fn check_effect_dedup_on_tx(
@@ -1718,6 +1924,11 @@ impl DeskDb {
                 &input.conversation_id,
                 input.action_kind,
             )?;
+            validate_provider_target_binding(
+                &live,
+                input.action_kind,
+                &normalized.canonical_value,
+            )?;
             let effect_fingerprint = compute_effect_fingerprint(
                 &input.owner,
                 &live.service_kind,
@@ -1825,15 +2036,24 @@ impl DeskDb {
                 Some(ref raw_scope) => validate_device_scope(raw_scope)?,
                 None => rec.device_scope.clone(),
             };
+            let next_connection_id = input
+                .connection_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&rec.connection_id)
+                .to_string();
+            let account_switched = next_connection_id != rec.connection_id;
             let normalized = normalize_action_payload(action_kind, input.raw_payload)?;
             let live = check_live_action_permission(
                 tx,
                 &input.owner,
-                &rec.connection_id,
+                &next_connection_id,
                 &rec.bot_id,
                 &rec.conversation_id,
                 action_kind,
             )?;
+            validate_provider_target_binding(&live, action_kind, &normalized.canonical_value)?;
             let effect_fingerprint = compute_effect_fingerprint(
                 &input.owner,
                 &live.service_kind,
@@ -1862,7 +2082,7 @@ impl DeskDb {
                 device_scope: &device_scope,
                 bot_id: &rec.bot_id,
                 conversation_id: &rec.conversation_id,
-                connection_id: &rec.connection_id,
+                connection_id: &next_connection_id,
                 account_id: &live.account_id,
                 action_kind,
                 permission_version: live.permission_version,
@@ -1881,15 +2101,19 @@ impl DeskDb {
             tx.execute(
                 "UPDATE personal_action_approvals \
                  SET state = 'proposed', approval_id = NULL, device_scope = ?2, \
-                     canonical_payload_sha256 = ?3, effect_fingerprint = ?4, effect_id = ?5, \
-                     permission_version = ?6, policy_epoch = ?7, binding_generation = ?8, \
-                     estop_epoch = ?9, expires_at = ?10, confirm_repeat = ?11, target_ref = ?12, \
-                     reconcile_scope = ?13, payload_json = ?14, approved_at = NULL, \
-                     approved_by = NULL, approved_device = NULL, updated_at = ?15 \
+                     connection_id = ?3, connector_id = ?4, account_id = ?5, \
+                     canonical_payload_sha256 = ?6, effect_fingerprint = ?7, effect_id = ?8, \
+                     permission_version = ?9, policy_epoch = ?10, binding_generation = ?11, \
+                     estop_epoch = ?12, expires_at = ?13, confirm_repeat = ?14, target_ref = ?15, \
+                     reconcile_scope = ?16, payload_json = ?17, approved_at = NULL, \
+                     approved_by = NULL, approved_device = NULL, updated_at = ?18 \
                  WHERE action_id = ?1 AND state IN ('proposed', 'pending_approval')",
                 params![
                     rec.action_id,
                     device_scope,
+                    next_connection_id,
+                    live.connector_id,
+                    live.account_id,
                     canonical_payload_sha256,
                     effect_fingerprint,
                     new_effect_id,
@@ -1905,6 +2129,11 @@ impl DeskDb {
                     now,
                 ],
             )?;
+            let outcome_code = if account_switched {
+                "approval_invalidated_by_account_switch"
+            } else {
+                "approval_invalidated_by_edit"
+            };
             append_audit_on_tx(
                 tx,
                 &AuditInsert {
@@ -1914,10 +2143,10 @@ impl DeskDb {
                     actor: &input.actor.actor,
                     device_id: &input.actor.device_id,
                     action_kind: action_kind.as_str(),
-                    connection_id: &rec.connection_id,
+                    connection_id: &next_connection_id,
                     target_ref: &normalized.target_ref,
                     outcome: "proposed",
-                    outcome_code: "approval_invalidated_by_edit",
+                    outcome_code,
                     external_ref: None,
                     permission_version: live.permission_version,
                     now,
@@ -2159,6 +2388,11 @@ impl DeskDb {
                 &rec.conversation_id,
                 action_kind,
             )?;
+            if let Some(ref raw_payload) = rec.payload_json
+                && let Ok(parsed_payload) = serde_json::from_str::<Value>(raw_payload)
+            {
+                validate_provider_target_binding(&live, action_kind, &parsed_payload)?;
+            }
             if live.permission_version != rec.permission_version
                 || live.policy_epoch != rec.policy_epoch
                 || live.binding_generation != rec.binding_generation
@@ -2476,6 +2710,7 @@ impl DeskDb {
                 &rec.conversation_id,
                 action_kind,
             )?;
+            validate_provider_target_binding(&live, action_kind, &payload_val)?;
             if live.permission_version != rec.permission_version
                 || live.policy_epoch != rec.policy_epoch
                 || live.binding_generation != rec.binding_generation
@@ -2608,6 +2843,17 @@ impl DeskDb {
                         DbError::Conflict {
                             code: "permission_changed",
                             message: "Permission changed between claim and external dispatch"
+                                .into(),
+                        },
+                    )),
+                    Err(DbError::Conflict {
+                        code: "account_suspended",
+                        ..
+                    }) => Some((
+                        "account_suspended",
+                        DbError::Conflict {
+                            code: "account_suspended",
+                            message: "Personal account was suspended before external dispatch"
                                 .into(),
                         },
                     )),
@@ -2980,4 +3226,195 @@ impl DeskDb {
             Ok(rows)
         })
     }
+}
+
+pub(super) fn void_personal_action_on_tx(
+    tx: &Connection,
+    owner: &str,
+    actor: &PersonalActionActor,
+    action_id: &str,
+    next_state: &str,
+    outcome_code: &str,
+    now: i64,
+) -> Result<(), DbError> {
+    let Ok(rec) = load_action_row(tx, owner, action_id) else {
+        return Ok(());
+    };
+    if !matches!(rec.state.as_str(), "proposed" | "pending_approval") {
+        return Ok(());
+    }
+    if let Some(ref appr_id) = rec.approval_id {
+        let bot_status = if next_state == "rejected" {
+            "denied"
+        } else {
+            "void"
+        };
+        tx.execute(
+            "UPDATE bot_approvals SET status = ?2 \
+             WHERE approval_id = ?1 AND status IN ('pending', 'approved')",
+            params![appr_id, bot_status],
+        )?;
+    }
+    let completed_at = if next_state == "rejected" {
+        Some(now)
+    } else {
+        None
+    };
+    tx.execute(
+        "UPDATE personal_action_approvals \
+         SET state = ?2, outcome_code = ?3, payload_json = NULL, \
+             completed_at = COALESCE(?4, completed_at), updated_at = ?5 \
+         WHERE action_id = ?1 AND state IN ('proposed', 'pending_approval')",
+        params![rec.action_id, next_state, outcome_code, completed_at, now],
+    )?;
+    append_audit_on_tx(
+        tx,
+        &AuditInsert {
+            action_id: &rec.action_id,
+            effect_id: &rec.effect_id,
+            event_kind: next_state,
+            actor: &actor.actor,
+            device_id: &actor.device_id,
+            action_kind: &rec.action_kind,
+            connection_id: &rec.connection_id,
+            target_ref: &rec.target_ref,
+            outcome: next_state,
+            outcome_code,
+            external_ref: None,
+            permission_version: rec.permission_version,
+            now,
+        },
+    )?;
+    Ok(())
+}
+
+pub(super) fn propose_and_request_approval_on_tx(
+    tx: &Connection,
+    input: ProposePersonalActionInput,
+) -> Result<PersonalActionSummary, DbError> {
+    let device_scope = validate_device_scope(&input.device_scope)?;
+    let normalized = normalize_action_payload(input.action_kind, input.raw_payload)?;
+    let ttl = input
+        .ttl_ms
+        .unwrap_or(DEFAULT_ACTION_TTL_MS)
+        .clamp(MIN_ACTION_TTL_MS, MAX_ACTION_TTL_MS);
+    let now = now_millis();
+    let expires_at = now + ttl;
+    let action_id = format!("pa_act_{}", new_uuid());
+    let approval_id = format!("pa_appr_{}", new_uuid());
+    let effect_id = format!("pa_eff_{}", new_uuid());
+
+    let live = check_live_action_permission(
+        tx,
+        &input.owner,
+        &input.connection_id,
+        &input.bot_id,
+        &input.conversation_id,
+        input.action_kind,
+    )?;
+    validate_provider_target_binding(&live, input.action_kind, &normalized.canonical_value)?;
+    let effect_fingerprint = compute_effect_fingerprint(
+        &input.owner,
+        &live.service_kind,
+        &live.account_id,
+        input.action_kind,
+        &normalized.canonical_value,
+    )?;
+    check_effect_dedup_on_tx(
+        tx,
+        &input.owner,
+        &live.service_kind,
+        &live.account_id,
+        &effect_fingerprint,
+        None,
+        input.confirm_repeat,
+    )?;
+    let canonical_payload_sha256 = compute_canonical_payload_sha256(&BindingHashInput {
+        owner: &input.owner,
+        device_scope: &device_scope,
+        bot_id: &input.bot_id,
+        conversation_id: &input.conversation_id,
+        connection_id: &input.connection_id,
+        account_id: &live.account_id,
+        action_kind: input.action_kind,
+        permission_version: live.permission_version,
+        expires_at,
+        effect_id: &effect_id,
+        payload: &normalized.canonical_value,
+    })?;
+
+    tx.execute(
+        "INSERT INTO bot_approvals \
+         (approval_id, bot_id, run_id, action_id, action_class, reversible, tainted, \
+          payload_sha256, policy_epoch, status, created_at, expires_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6, ?7, 'pending', ?8, ?9)",
+        params![
+            approval_id,
+            input.bot_id,
+            input.conversation_id,
+            action_id,
+            input.action_kind.bot_action_class(),
+            canonical_payload_sha256,
+            live.policy_epoch.max(1),
+            now,
+            expires_at,
+        ],
+    )?;
+    tx.execute(
+        "INSERT INTO personal_action_approvals \
+         (action_id, approval_id, owner, binding, device_scope, bot_id, conversation_id, \
+          connection_id, connector_id, service_kind, account_id, action_kind, state, \
+          canonical_payload_sha256, effect_fingerprint, effect_id, permission_version, \
+          policy_epoch, binding_generation, estop_epoch, expires_at, confirm_repeat, \
+          target_ref, reconcile_scope, payload_json, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'pending_approval', \
+                 ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?25)",
+        params![
+            action_id,
+            approval_id,
+            input.owner,
+            live.binding,
+            device_scope,
+            input.bot_id,
+            input.conversation_id,
+            input.connection_id,
+            live.connector_id,
+            live.service_kind,
+            live.account_id,
+            input.action_kind.as_str(),
+            canonical_payload_sha256,
+            effect_fingerprint,
+            effect_id,
+            live.permission_version,
+            live.policy_epoch,
+            live.binding_generation,
+            live.estop_epoch,
+            expires_at,
+            i64::from(input.confirm_repeat),
+            normalized.target_ref,
+            normalized.reconcile_scope,
+            normalized.canonical_json,
+            now,
+        ],
+    )?;
+    append_audit_on_tx(
+        tx,
+        &AuditInsert {
+            action_id: &action_id,
+            effect_id: &effect_id,
+            event_kind: "approval_requested",
+            actor: &input.actor.actor,
+            device_id: &input.actor.device_id,
+            action_kind: input.action_kind.as_str(),
+            connection_id: &input.connection_id,
+            target_ref: &normalized.target_ref,
+            outcome: "pending_approval",
+            outcome_code: "draft_send_requested",
+            external_ref: None,
+            permission_version: live.permission_version,
+            now,
+        },
+    )?;
+    let row = load_action_row(tx, &input.owner, &action_id)?;
+    Ok(row.to_summary(true))
 }
