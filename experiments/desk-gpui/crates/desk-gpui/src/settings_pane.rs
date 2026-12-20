@@ -6221,21 +6221,10 @@ impl SettingsPane {
                     "settings-header",
                     render_row_between().child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S2U))
-                            .child(icon_svg(
-                                IconName::Settings,
-                                15.0,
-                                Hsla::from(rgb(palette.fg2)),
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::BODY))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child("환경 및 상세 설정"),
-                            ),
+                            .text_size(px(type_scale::BODY))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child("환경 및 상세 설정"),
                     ),
                 ),
             )
