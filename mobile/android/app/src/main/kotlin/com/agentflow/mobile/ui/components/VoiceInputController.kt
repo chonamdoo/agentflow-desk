@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -86,6 +87,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -763,26 +765,26 @@ internal fun RowScope.VoiceToolbar(
     onFinish: (Boolean) -> Unit,
     onStop: (() -> Unit)?,
 ) {
-    val tokens = AgentFlowTokens.colors
+    val tokens = AgentFlowTokens.colors.voiceComposer
     val control = Modifier
         .size(44.dp)
         .clip(CircleShape)
-    val outline = control.border(AgentFlowBorder.hairline, tokens.line2, CircleShape)
+    val outline = control.border(AgentFlowBorder.hairline, tokens.line, CircleShape)
     Box(
         modifier = outline
             .testTag("composer-voice-cancel")
             .clickable(role = Role.Button, onClick = onCancel),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(DsIcons.Close, contentDescription = "받아쓰기 취소", tint = tokens.fg)
+        Icon(DsIcons.Close, contentDescription = "받아쓰기 취소", modifier = Modifier.size(AgentFlowLegacySpacing.dp21), tint = tokens.fg)
     }
     if (finishing) {
         Text(
             text = "글자로 바꾸는 중…",
             modifier = Modifier.weight(1f).testTag("composer-voice-finishing"),
-            style = MaterialTheme.typography.labelLarge,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Normal, lineHeight = AgentFlowLegacyTypeScale.lh22),
             textAlign = TextAlign.Center,
-            color = tokens.fg2,
+            color = tokens.sub,
         )
     } else {
         val transition = rememberInfiniteTransition(label = "voice-wave")
@@ -792,23 +794,27 @@ internal fun RowScope.VoiceToolbar(
             animationSpec = infiniteRepeatable(animation = tween(1500), repeatMode = RepeatMode.Restart),
             label = "voice-wave-phase",
         )
-        Canvas(
+        Box(
             modifier = Modifier
                 .weight(1f)
-                .heightIn(min = 24.dp)
+                .padding(horizontal = AgentFlowSpacing.s3u)
+                .heightIn(min = 34.dp)
+                .testTag("composer-voice-wave")
                 .semantics { contentDescription = "음성 받아쓰기 중" },
         ) {
-            val step = 5.dp.toPx()
-            repeat((size.width / step).toInt()) { i ->
-                val half = (1.5f + 10f * abs(sin(i * 0.45f + phase) * cos(i * 0.17f))).dp.toPx()
-                val x = i * step + 1.dp.toPx()
-                drawLine(
-                    color = tokens.fg3,
-                    start = Offset(x, center.y - half),
-                    end = Offset(x, center.y + half),
-                    strokeWidth = 2.dp.toPx(),
-                    cap = StrokeCap.Round,
-                )
+            Canvas(Modifier.matchParentSize()) {
+                val step = 5.5.dp.toPx()
+                repeat((size.width / step).toInt()) { i ->
+                    val half = (0.5f + 10f * abs(sin(i * 0.45f + phase) * cos(i * 0.17f))).dp.toPx()
+                    val x = i * step + 1.25.dp.toPx()
+                    drawLine(
+                        color = tokens.sub.copy(alpha = 0.82f * (minOf(x, size.width - x) / (size.width * 0.06f)).coerceIn(0f, 1f)),
+                        start = Offset(x, center.y - half),
+                        end = Offset(x, center.y + half),
+                        strokeWidth = 2.5.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                }
             }
         }
         Box(
@@ -818,32 +824,34 @@ internal fun RowScope.VoiceToolbar(
                 .clickable(role = Role.Button) { onFinish(false) },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(DsIcons.Stop, contentDescription = null, tint = tokens.fg)
+            Icon(DsIcons.Stop, contentDescription = null, modifier = Modifier.size(AgentFlowLegacySpacing.dp21), tint = tokens.fg)
         }
     }
     if (running) {
         Box(
             modifier = Modifier
+                .padding(start = AgentFlowSpacing.s0_5u)
+                .widthIn(min = 62.dp)
                 .heightIn(min = 44.dp)
                 .clip(CircleShape)
-                .border(AgentFlowBorder.hairline, tokens.line2, CircleShape)
+                .border(AgentFlowBorder.hairline, tokens.line, CircleShape)
                 .testTag("composer-voice-task-stop")
                 .semantics { contentDescription = "에이전트 작업 중지" }
                 .clickable(enabled = !stopping && onStop != null, role = Role.Button) { onStop?.invoke() }
-                .padding(horizontal = AgentFlowSpacing.s2u),
+                .padding(horizontal = AgentFlowSpacing.s1_5u),
             contentAlignment = Alignment.Center,
         ) {
-            Text("작업 중지", style = MaterialTheme.typography.labelLarge, color = tokens.fg)
+            Text("작업 중지", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), color = tokens.fg)
         }
     } else if (!finishing) {
         Box(
             modifier = control
                 .testTag("composer-voice-send")
-                .background(tokens.action)
+                .background(tokens.fg)
                 .clickable(role = Role.Button) { onFinish(true) },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(DsIcons.ArrowUp, contentDescription = "받아쓴 내용과 초안 보내기", tint = tokens.actionInk)
+            Icon(DsIcons.ArrowUp, contentDescription = "받아쓴 내용과 초안 보내기", modifier = Modifier.size(AgentFlowLegacySpacing.dp21), tint = tokens.panel)
         }
     }
 }

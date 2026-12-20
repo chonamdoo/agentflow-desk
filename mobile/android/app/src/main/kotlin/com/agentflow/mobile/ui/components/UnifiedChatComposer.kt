@@ -10,6 +10,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -27,9 +28,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -73,11 +73,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComposerMetrics
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
@@ -162,7 +164,9 @@ internal fun UnifiedChatComposer(
         activeVoice.setLocked(!enabled || isSending)
         if (isRunning || isStopping) activeVoice.discardSend()
     }
-    val cardShape = RoundedCornerShape(AgentFlowComponentSize.composerRadius)
+    val hasFiles = attachments.isNotEmpty()
+    val voiceMode = activeVoice.state.isListening || activeVoice.pendingSend != null
+    val cardShape = RoundedCornerShape(if (hasFiles) AgentFlowRadius.xxl else AgentFlowComponentSize.composerRadius)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
     val actionFocused by interactionSource.collectIsFocusedAsState()
@@ -263,7 +267,13 @@ internal fun UnifiedChatComposer(
         onStop?.invoke()
     }
 
-    val horizontalInset = AgentFlowComposerMetrics.horizontalInset(LocalConfiguration.current.screenWidthDp)
+    val voiceColors = tokens.voiceComposer
+    val horizontalInset = if (hasFiles) {
+        AgentFlowSpacing.s2_5u
+    } else {
+        AgentFlowComposerMetrics.horizontalInset(LocalConfiguration.current.screenWidthDp)
+    }
+    val sideInset = if (hasFiles) AgentFlowSpacing.s2_5u else AgentFlowComposerMetrics.controlInset
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -294,7 +304,7 @@ internal fun UnifiedChatComposer(
                     stateDescription = if (isInputFocused) "focused" else "unfocused"
                 }
                 .clip(cardShape)
-                .background(tokens.mobileSurface, cardShape)
+                .background(if (hasFiles) voiceColors.panel else tokens.mobileSurface, cardShape)
                 .then(
                     if (isInputFocused) {
                         Modifier.border(
@@ -303,7 +313,7 @@ internal fun UnifiedChatComposer(
                             shape = cardShape,
                         )
                     } else {
-                        Modifier.border(AgentFlowBorder.hairline, tokens.line2, cardShape)
+                        Modifier.border(AgentFlowBorder.hairline, if (hasFiles) voiceColors.line else tokens.line2, cardShape)
                     },
                 ),
         ) {
@@ -333,21 +343,27 @@ internal fun UnifiedChatComposer(
                     recallContextSlot()
                 }
             }
-            if (attachments.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
+            if (hasFiles) {
+                BoxWithConstraints(
+                    Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = AgentFlowLegacySpacing.dp13)
+                        .padding(top = AgentFlowSpacing.s3u),
                 ) {
-                    attachments.forEach { attachment ->
-                        ComposerAttachmentChip(
-                            attachment = attachment,
-                            onRemove = onRemoveAttachment?.let { remove -> { if (enabled) remove(attachment.id) } },
-                            enabled = enabled,
-                        )
+                    val chipWidth = maxWidth * 0.47f
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        attachments.forEach { attachment ->
+                            ComposerAttachmentChip(
+                                attachment = attachment,
+                                maxWidth = chipWidth,
+                                onRemove = onRemoveAttachment?.let { remove -> { if (enabled) remove(attachment.id) } },
+                                enabled = enabled,
+                            )
+                        }
                     }
                 }
             }
@@ -356,9 +372,9 @@ internal fun UnifiedChatComposer(
                     .fillMaxWidth()
                     .testTag("composer-ask-row")
                     .padding(
-                        start = AgentFlowComposerMetrics.controlInset,
-                        end = AgentFlowComposerMetrics.controlInset,
-                        top = AgentFlowComposerMetrics.topInset,
+                        start = sideInset,
+                        end = sideInset,
+                        top = if (hasFiles) AgentFlowSpacing.s2_5u else AgentFlowComposerMetrics.topInset,
                         bottom = AgentFlowComposerMetrics.controlInset,
                     ),
             ) {
@@ -366,20 +382,22 @@ internal fun UnifiedChatComposer(
                 val minInputHeight = AgentFlowSpacing.s6u * fontScale
                 val maxInputHeight = minInputHeight * 4
 
-                Column {
+                val draftStyle = if (hasFiles) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge
+                val fileDraftHeight = AgentFlowSpacing.s9u + AgentFlowSpacing.s1u
+                Column(verticalArrangement = Arrangement.spacedBy(if (hasFiles) AgentFlowComposerMetrics.controlInset else 0.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .padding(horizontal = AgentFlowSpacing.s2u)
-                                .heightIn(min = AgentFlowComponentSize.controlMd)
+                                .padding(horizontal = if (hasFiles) AgentFlowSpacing.s1_5u else AgentFlowSpacing.s2u)
+                                .heightIn(min = if (hasFiles) fileDraftHeight else AgentFlowComponentSize.controlMd)
                                 .testTag("composer-input-viewport"),
-                            contentAlignment = Alignment.CenterStart,
+                            contentAlignment = if (hasFiles) Alignment.TopStart else Alignment.CenterStart,
                         ) {
                             if (value.isEmpty()) {
                                 Text(
                                     text = placeholder,
-                                    style = MaterialTheme.typography.bodyLarge.copy(
+                                    style = draftStyle.copy(
                                         lineHeight = AgentFlowLegacyTypeScale.lh24,
                                         lineHeightStyle = LineHeightStyle(
                                             alignment = LineHeightStyle.Alignment.Center,
@@ -417,13 +435,17 @@ internal fun UnifiedChatComposer(
                                     .onFocusChanged { isInputFocused = it.isFocused }
                                     .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
                                 enabled = enabled,
-                                textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                textStyle = draftStyle.copy(
                                     lineHeight = AgentFlowLegacyTypeScale.lh24,
                                     lineHeightStyle = LineHeightStyle(
                                         alignment = LineHeightStyle.Alignment.Center,
                                         trim = LineHeightStyle.Trim.None,
                                     ),
-                                    color = if (enabled) tokens.fg else tokens.fg4,
+                                    color = when {
+                                        !enabled -> tokens.fg4
+                                        hasFiles -> voiceColors.fg
+                                        else -> tokens.fg
+                                    },
                                 ),
                                 cursorBrush = SolidColor(tokens.ring),
                                 maxLines = 4,
@@ -433,11 +455,14 @@ internal fun UnifiedChatComposer(
                         }
                     }
                     Row(
-                        modifier = Modifier.fillMaxWidth().testTag("composer-context-row"),
-                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = AgentFlowComponentSize.controlMd)
+                            .testTag("composer-context-row"),
+                        horizontalArrangement = Arrangement.spacedBy(if (voiceMode) AgentFlowSpacing.s1u else AgentFlowSpacing.s2u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) toolbar@{
-                        if (activeVoice.state.isListening || activeVoice.pendingSend != null) {
+                        if (voiceMode) {
                             VoiceToolbar(
                                 finishing = activeVoice.finishing || activeVoice.pendingSend != null,
                                 running = isRunning || isStopping,
@@ -645,45 +670,49 @@ private fun ComposerPlusIcon(onClick: () -> Unit) {
 @Composable
 private fun ComposerAttachmentChip(
     attachment: ChatAttachmentDraft,
+    maxWidth: Dp,
     onRemove: (() -> Unit)?,
     enabled: Boolean,
 ) {
     val tokens = AgentFlowTokens.colors
+    val colors = tokens.voiceComposer
     val shape = RoundedCornerShape(AgentFlowRadius.md)
     Row(
         modifier = Modifier
+            .widthIn(max = maxWidth)
+            .testTag("composer-attachment-${attachment.id}")
+            .heightIn(min = AgentFlowLegacySpacing.dp44)
             .clip(shape)
-            .background(tokens.s3, shape)
-            .border(AgentFlowBorder.hairline, tokens.line, shape)
-            .padding(
-                start = AgentFlowSpacing.s2_5u,
-                end = if (onRemove != null) 0.dp else AgentFlowSpacing.s2_5u,
-                top = if (onRemove != null) 0.dp else AgentFlowSpacing.s1_5u,
-                bottom = if (onRemove != null) 0.dp else AgentFlowSpacing.s1_5u,
-            ),
-        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+            .background(colors.chip, shape)
+            .padding(start = AgentFlowSpacing.s2u, end = if (onRemove == null) AgentFlowSpacing.s2u else 0.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
-            imageVector = if (attachment.isImage) Icons.Rounded.Image else Icons.Rounded.AttachFile,
+            imageVector = Icons.AutoMirrored.Outlined.InsertDriveFile,
             contentDescription = null,
-            tint = tokens.fg2,
-            modifier = Modifier.size(14.dp),
+            tint = colors.fg,
+            modifier = Modifier.size(AgentFlowSpacing.s4u),
         )
         Text(
             text = attachment.name,
-            style = MaterialTheme.typography.labelMedium,
-            color = tokens.fg,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontSize = AgentFlowLegacyTypeScale.size12_5,
+                letterSpacing = MaterialTheme.typography.labelSmall.letterSpacing,
+                lineHeight = MaterialTheme.typography.labelLarge.lineHeight,
+                lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.None),
+            ),
+            color = colors.fg,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 160.dp),
+            modifier = Modifier.weight(1f, fill = false),
         )
         if (onRemove != null) {
             val removeInteraction = remember { MutableInteractionSource() }
             val removeFocused by removeInteraction.collectIsFocusedAsState()
             Box(
                 modifier = Modifier
-                    .size(AgentFlowSpacing.s8u)
+                    .size(width = 40.dp, height = 44.dp)
                     .clip(CircleShape)
                     .then(
                         if (removeFocused) {
@@ -705,7 +734,7 @@ private fun ComposerAttachmentChip(
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = "첨부 삭제",
-                    tint = if (enabled) tokens.fg3 else tokens.fg4,
+                    tint = if (enabled) colors.sub else tokens.fg4,
                     modifier = Modifier.size(AgentFlowSpacing.s4u),
                 )
             }
