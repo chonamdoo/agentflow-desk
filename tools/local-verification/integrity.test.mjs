@@ -463,6 +463,22 @@ test('one approved change retains separate signed results for every verified run
   check('__proto__')
 })
 
+test('preflight failures keep the previous signed results until the status is pending',t=>{
+  const {exec,verify,check,proof,history,home}=runReceipts(t)
+  verify('a')
+  const before=[history,proof('a')].map(file=>readFileSync(file))
+  const gh=join(home,'gh')
+  const script=readFileSync(gh,'utf8')
+  for (const pattern of ['*/branches/main','*/statuses/*']) {
+    writeFileSync(gh,script.replace('case "$*" in','case "$*" in\n'+pattern+') exit 1 ;;'))
+    const result=exec(['7','a'])
+    writeFileSync(gh,script)
+    assert.equal(result.status,1)
+    assert.deepEqual([history,proof('a')].map(file=>readFileSync(file)),before)
+    check('a')
+  }
+})
+
 test('a failed regression blocks earlier results and a later pass does not revive them',t=>{
   const {exec,verify,check,proof}=runReceipts(t)
   verify('a')

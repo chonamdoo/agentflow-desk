@@ -483,15 +483,15 @@ async function execute(cfg, {action,provider,number,task}, shadowing) {
     record = readHistory(stateFile,policy.key,number)
     const previous = record.attempts.at(-1)
     const passed = previous?.outcome==='passed' ? {...previous} : null
+    const base = status(cfg,number,head)
+    const report = (state, reason) => post(cfg.repo,head,state,'PR #'+number+' '+reason)
+    report('pending','Independent reviews and regression checks')
+    pending=true
     if (passed && passed.head===head) {
       revokeReceipts(previous)
       persist()
     }
     rmSync(file,{force:true})
-    const base = status(cfg,number,head)
-    const report = (state, reason) => post(cfg.repo,head,state,'PR #'+number+' '+reason)
-    report('pending','Independent reviews and regression checks')
-    pending=true
     checkCheckout(head)
     git('fetch','--quiet','--no-tags','--no-recurse-submodules','origin',base)
     const mergeBase = git('merge-base',base,head)
