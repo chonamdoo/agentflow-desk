@@ -124,7 +124,8 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
     let fake_af = PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp"));
     assert!(probe_af_supports_skill_mcp(&fake_af));
 
-    let (db, session) = open_test_db_with_session(&data_dir, &ws, "claude");
+    let (db, mut session) = open_test_db_with_session(&data_dir, &ws, "claude");
+    session.start_meta = Some(json!({"pinnedSkills": [MANDATORY_CODING_PRINCIPLES_SKILL_ID]}));
     let perm = ResolvedPermission::from_parts(
         ToolProfile::WriteWorker,
         TurnPermissionPolicy::Supervised,
@@ -393,7 +394,7 @@ async fn fail_closed_fallback_produces_byte_identical_full_injection_on_b_off_no
             .contains(AUTO_SKILLS_SECTION_HEADER)
     );
     assert!(
-        baseline_staged
+        !baseline_staged
             .effective_prompt
             .contains("coding-and-review-principles@sha256:")
     );
@@ -1159,127 +1160,94 @@ async fn deterministic_20_turn_token_byte_comparison_across_providers() {
     );
 
     for provider in ["claude", "codex", "agy"] {
-        let prov_dir_full = data_dir.join(format!("{provider}-full"));
-        let prov_dir_staged = data_dir.join(format!("{provider}-staged"));
-        let prov_dir_mcp = data_dir.join(format!("{provider}-mcp"));
-        fs::create_dir_all(&prov_dir_full).expect("full dir");
-        fs::create_dir_all(&prov_dir_staged).expect("staged dir");
-        fs::create_dir_all(&prov_dir_mcp).expect("mcp dir");
-
-        let (db_full, mut sess_full) = open_test_db_with_session(&prov_dir_full, &ws, provider);
-        let (db_staged, mut sess_staged) =
-            open_test_db_with_session(&prov_dir_staged, &ws, provider);
-        let (db_mcp, mut sess_mcp) = open_test_db_with_session(&prov_dir_mcp, &ws, provider);
-
-        let mut total_bytes_full = 0usize;
-        let mut total_bytes_staged = 0usize;
-        let mut total_bytes_mcp = 0usize;
-
-        for turn in 1..=20 {
-            let prompt = match turn {
-                1 => "Implement a Rust parser with tdd and security-audit checks",
-                7 | 14 => {
-                    "/compact summarize state and continue implementing Rust parser with tdd and security-audit"
+        let measure = async |label: &str,
+                             permission: ResolvedPermission,
+                             af_b_off: bool,
+                             pinned: bool| {
+            let dir = data_dir.join(format!("{provider}-{label}"));
+            fs::create_dir_all(&dir).expect("measurement dir");
+            let (db, mut session) = open_test_db_with_session(&dir, &ws, provider);
+            if pinned {
+                session.start_meta =
+                    Some(json!({"pinnedSkills": [MANDATORY_CODING_PRINCIPLES_SKILL_ID]}));
+            }
+            let mut bytes = 0usize;
+            let mut receipts = Vec::new();
+            for turn in 1..=20 {
+                let prompt = match turn {
+                    1 => "Implement a Rust parser with tdd and security-audit checks",
+                    7 | 14 => {
+                        "/compact summarize state and continue implementing Rust parser with tdd and security-audit"
+                    }
+                    11 => {
+                        "Add database-design schema and security-audit checks to the Rust parser with tdd"
+                    }
+                    _ => {
+                        "Continue refining the Rust parser implementation with tdd and security-audit"
+                    }
+                };
+                if turn > 1 {
+                    session.resume_token = Some(format!("resume-{provider}"));
                 }
-                11 => {
-                    "Add database-design schema and security-audit checks to the Rust parser with tdd"
+                let prepared = prepare_session_turn_context_with_skill_mcp_options(
+                    &db,
+                    &dir,
+                    &session,
+                    &ws.display().to_string(),
+                    prompt,
+                    SkillMcpSessionOptions {
+                        permission,
+                        af_bin_override: Some(fake_af.clone()),
+                        afdesk_b_off: false,
+                        af_b_off,
+                    },
+                )
+                .await;
+                assert_eq!(
+                    prepared.skill_mcp.is_some(),
+                    !af_b_off,
+                    "{provider} {label} turn {turn}"
+                );
+                let principles = prepared
+                    .loaded_receipt
+                    .iter()
+                    .find(|r| r.slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID);
+                assert_eq!(
+                    principles.map(|r| r.source.as_str()),
+                    pinned.then_some("owner_pin"),
+                    "{provider} {label} turn {turn}"
+                );
+                bytes += prepared.effective_prompt.len()
+                    + prepared.instructions.as_deref().map_or(0, str::len);
+                if prepared.persist_loaded_receipt {
+                    af_desk_server::agent_instructions::persist_session_skill_receipts(
+                        &dir,
+                        &session.id,
+                        &prepared.loaded_receipt,
+                    )
+                    .expect("persist receipt");
                 }
-                _ => "Continue refining the Rust parser implementation with tdd and security-audit",
-            };
-            if turn > 1 {
-                sess_full.resume_token = Some(format!("resume-{provider}"));
-                sess_staged.resume_token = Some(format!("resume-{provider}"));
-                sess_mcp.resume_token = Some(format!("resume-{provider}"));
+                receipts.push(prepared.loaded_receipt);
             }
-            let full = prepare_session_turn_context_with_skill_mcp_options(
-                &db_full,
-                &prov_dir_full,
-                &sess_full,
-                &ws.display().to_string(),
-                prompt,
-                SkillMcpSessionOptions {
-                    permission: inline_perm,
-                    af_bin_override: Some(fake_af.clone()),
-                    afdesk_b_off: false,
-                    af_b_off: true,
-                },
-            )
-            .await;
-            let staged = prepare_session_turn_context_with_skill_mcp_options(
-                &db_staged,
-                &prov_dir_staged,
-                &sess_staged,
-                &ws.display().to_string(),
-                prompt,
-                SkillMcpSessionOptions {
-                    permission: perm,
-                    af_bin_override: Some(fake_af.clone()),
-                    afdesk_b_off: false,
-                    af_b_off: true,
-                },
-            )
-            .await;
-            let mcp = prepare_session_turn_context_with_skill_mcp_options(
-                &db_mcp,
-                &prov_dir_mcp,
-                &sess_mcp,
-                &ws.display().to_string(),
-                prompt,
-                SkillMcpSessionOptions {
-                    permission: perm,
-                    af_bin_override: Some(fake_af.clone()),
-                    afdesk_b_off: false,
-                    af_b_off: false,
-                },
-            )
-            .await;
-
-            assert!(mcp.skill_mcp.is_some());
-            assert_eq!(mcp.loaded_receipt, staged.loaded_receipt);
-
-            let full_turn_bytes =
-                full.effective_prompt.len() + full.instructions.as_deref().map_or(0, str::len);
-            let staged_turn_bytes =
-                staged.effective_prompt.len() + staged.instructions.as_deref().map_or(0, str::len);
-            let mcp_turn_bytes =
-                mcp.effective_prompt.len() + mcp.instructions.as_deref().map_or(0, str::len);
-            total_bytes_full += full_turn_bytes;
-            total_bytes_staged += staged_turn_bytes;
-            total_bytes_mcp += mcp_turn_bytes;
-
-            if full.persist_loaded_receipt {
-                af_desk_server::agent_instructions::persist_session_skill_receipts(
-                    &prov_dir_full,
-                    &sess_full.id,
-                    &full.loaded_receipt,
-                )
-                .expect("persist full receipt");
-            }
-            if staged.persist_loaded_receipt {
-                af_desk_server::agent_instructions::persist_session_skill_receipts(
-                    &prov_dir_staged,
-                    &sess_staged.id,
-                    &staged.loaded_receipt,
-                )
-                .expect("persist staged receipt");
-            }
-            if mcp.persist_loaded_receipt {
-                af_desk_server::agent_instructions::persist_session_skill_receipts(
-                    &prov_dir_mcp,
-                    &sess_mcp.id,
-                    &mcp.loaded_receipt,
-                )
-                .expect("persist mcp receipt");
-            }
-        }
+            (bytes, receipts)
+        };
+        let (total_bytes_full, _) = measure("full", inline_perm, true, true).await;
+        let (total_bytes_staged, staged_receipts) = measure("staged", perm, true, true).await;
+        let (total_bytes_mcp, mcp_receipts) = measure("mcp", perm, false, true).await;
+        let (total_bytes_default, _) = measure("default", perm, false, false).await;
+        assert_eq!(mcp_receipts, staged_receipts);
 
         let saved_bytes = total_bytes_full.saturating_sub(total_bytes_mcp);
         let pct = (saved_bytes as f64 / total_bytes_full as f64) * 100.0;
         println!(
-            "20TURN_METRICS provider={provider} full_bytes={total_bytes_full} staged_bytes={total_bytes_staged} mcp_bytes={total_bytes_mcp} saved_bytes={saved_bytes} saved_pct={pct:.2}% full_est_tokens={} staged_est_tokens={} mcp_est_tokens={}",
+            "20TURN_METRICS provider={provider} default_mcp_bytes={total_bytes_default} full_bytes={total_bytes_full} staged_bytes={total_bytes_staged} mcp_bytes={total_bytes_mcp} saved_bytes={saved_bytes} saved_pct={pct:.2}% full_est_tokens={} staged_est_tokens={} mcp_est_tokens={}",
             total_bytes_full / 4,
             total_bytes_staged / 4,
             total_bytes_mcp / 4
+        );
+        assert!(
+            total_bytes_default < total_bytes_mcp,
+            "provider={provider} default MCP ({total_bytes_default}) vs pinned MCP ({total_bytes_mcp})"
         );
         assert!(
             total_bytes_staged <= total_bytes_mcp && total_bytes_mcp < total_bytes_full,
@@ -1547,7 +1515,7 @@ async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_di
     let ref_inst = ref_cap["instructions"].as_str().expect("ref inst");
     assert!(ref_cap["mcpServers"].get(SKILL_MCP_SERVER_NAME).is_none());
     assert!(ref_prompt.contains(AUTO_SKILLS_SECTION_HEADER));
-    assert!(ref_prompt.contains("coding-and-review-principles@sha256:"));
+    assert!(!ref_prompt.contains("coding-and-review-principles@sha256:"));
     assert!(ref_prompt.contains("tdd@sha256:"));
     assert!(!ref_prompt.contains("<<<skill-mcp "));
     assert!(ref_inst.contains("CLASS_A_SHARED_SENTINEL_V1"));
@@ -1560,7 +1528,7 @@ async fn real_server_env_split_af_b_off_full_fallback_vs_afdesk_b_off_class_b_di
         "pin-aware af must attach af_skills MCP server"
     );
     assert!(pin_prompt.contains("<<<skill-mcp tdd "));
-    assert!(pin_prompt.contains("coding-and-review-principles@sha256:"));
+    assert!(!pin_prompt.contains("coding-and-review-principles@sha256:"));
     assert!(*pin_receipt);
 
     let (af_off_cap, af_off_receipt) = &captures["pin_af_af_b_off"];

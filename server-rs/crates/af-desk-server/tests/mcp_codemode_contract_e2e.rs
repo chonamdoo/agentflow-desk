@@ -1218,8 +1218,8 @@ async fn provider_sessions_fetch_lazy_skill_and_omit_class_b_when_disabled() {
                     "{provider} lazy index"
                 );
                 assert!(
-                    payload.contains("coding-and-review-principles@sha256:"),
-                    "{provider} mandatory skill"
+                    !payload.contains("coding-and-review-principles"),
+                    "{provider} unexpected implicit principles"
                 );
                 assert_eq!(
                     record["fetchedDigest"], digest,

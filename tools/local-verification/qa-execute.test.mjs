@@ -50,6 +50,24 @@ function setup(t) {
 }
 const probeFolders=evidence=>readdirSync(evidence).filter(name=>/^qa-(?:focused|pair|property|mutation|model)-/.test(name))
 
+test('a receipt change requires the documented check command and all five local probes',t=>{
+  const {cwd,commit,run}=setup(t)
+  const guide='docs/qa/factory-readiness.md'
+  const text=readFileSync(join(source,guide),'utf8')
+  const broken=commit(guide,text.replace('git af-verify check "$PR_NUMBER" "$RUN_ID"','git af-verify check "$PR_NUMBER"'))
+  const invalid=run(broken)
+  assert.deepEqual([invalid.status,invalid.error],[2,'missing_receipt_example'])
+  for (const file of ['verify.mjs','integrity.test.mjs']) {
+    const path='tools/local-verification/'+file
+    appendFileSync(join(cwd,path),'\n')
+  }
+  const {status,result}=run(commit(guide,text))
+  assert.equal(status,0,JSON.stringify(result?.reasons))
+  assert.deepEqual(result.coverage,[{target:'receipts',checks:all}])
+  assert.deepEqual([result.metrics.started,result.metrics.passed,result.metrics.modelCalls],[5,5,0])
+  assert.equal(result.authoritative,false)
+})
+
 test('a small document change starts no probe and still binds the checkout',t=>{
   const {evidence,commit,run}=setup(t)
   const {status,result}=run(commit('README.md','second\n'))
@@ -57,6 +75,23 @@ test('a small document change starts no probe and still binds the checkout',t=>{
   assert.deepEqual([result.state,result.authoritative,result.selected,result.metrics.started,result.metrics.executed],['not_needed',false,[],0,0])
   assert.equal(result.requiredChecks.status,'not_executed_here')
   assert.deepEqual(probeFolders(evidence),[])
+})
+
+test('selection and coverage share their reads but replay checks the range independently',t=>{
+  const {home,commit,run}=setup(t)
+  const trace=join(home,'calls')
+  const real=execFileSync('/usr/bin/which',['git'],{encoding:'utf8'}).trim()
+  writeFileSync(join(home,'git'),'#!/bin/sh\nprintf "%s\\n" "$*" >> "$QA_TRACE"\nexec "$QA_GIT" "$@"\n',{mode:0o755})
+  for (const [path,expected,lists] of [['README.md','not_needed',0],['app/src/lease-store.mjs','held',2]]) {
+    writeFileSync(trace,'')
+    const {result}=run(commit(path,'changed\n'),{},{PATH:home+':'+process.env.PATH,QA_GIT:real,QA_TRACE:trace})
+    assert.equal(result.state,expected)
+    const calls=readFileSync(trace,'utf8').trim().split('\n')
+    assert.equal(calls.filter(line=>line.includes(' --find-renames=')).length,2)
+    assert.equal(calls.filter(line=>line.includes(' --no-renames ')).length,1)
+    assert.equal(calls.filter(line=>line.includes(' cat-file blob ') && line.endsWith(':tools/local-verification/fixture-sensitive-paths.txt')).length,lists)
+    assert.deepEqual([result.metrics.modelCalls,result.metrics.tokens],[0,null])
+  }
 })
 
 test('a covered risky change runs each selected check once and stores bound evidence',t=>{

@@ -75,7 +75,7 @@ async function readEvidence(item, { project, env, repository }) {
   const expected = { action: 'complete', ready: true, number: Number(item.pr), provider: item.provider, task: item.task, project }
   const bound = Object.entries(expected).every(([key, value]) => result?.[key] === value) &&
     commit.test(result.head) && result.regressions > 0 && typeof result.repo === 'string'
-  return bound ? { state: 'accepted', head: result.head, repo: result.repo } : blocked('evidence_mismatch')
+  return bound ? { state: 'accepted', head: result.head, base: result.base, repo: result.repo } : blocked('evidence_mismatch')
 }
 
 async function trustedLedger(path, env, repository) {

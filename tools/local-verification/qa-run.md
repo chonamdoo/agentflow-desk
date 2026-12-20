@@ -107,3 +107,16 @@ node tools/local-verification/qa-execute.mjs run --base BASE_SHA --head HEAD_SHA
 - 시간이 초과되면 `signal`만 중단 상태로 바꾼다. 핸들러가 자신이 시작한 작업을 멈춰야 한다.
 - Git이 무시하는 파일의 변경은 감지하지 못한다. `.gitignore`와 `~/.config/git/ignore`가 해당한다. `~/.gitconfig`의 `core.excludesFile`은 읽지 않으므로 그 규칙으로만 무시하던 파일은 `dirty_checkout`이 된다.
 - 다른 프로세스끼리는 실행을 공유하지 않는다.
+
+## 로컬 관리 작업
+
+감독자는 검토한 작업 폴더의 최상위에서 아래 명령을 실행한다. 설치한 검증기가 쓰는 프로젝트 ID와 실제 PR 번호, 실행 ID를 넣는다. `AF_BIN`은 원장을 조회할 수 있는 실행 파일의 절대 경로다. 근거를 저장할 폴더는 작업 폴더 밖에 미리 만든다.
+
+```sh
+node tools/local-verification/managed-run.mjs run --project "$project" "claude:$pr:$run" --evidence "$folder" -- -p "$prompt"
+node tools/local-verification/managed-run.mjs finish --project "$project" "claude:$pr:$run" --evidence "$folder"
+```
+
+`run`은 설치 상태를 확인하고 지정한 공급자에 검증 정보를 전달한다. `codex`와 `agy`도 해당 CLI의 인수를 `--` 뒤에 넣어 실행할 수 있다. 공급자 출력은 표준 오류로 보낸다. 감독자는 표준 출력의 JSON과 종료 코드를 함께 읽는다.
+
+서명한 검증 결과와 같은 커밋의 원장 완료를 확인한 뒤 추가 QA를 실행한다. 마지막으로 대상과 완료 상태를 다시 확인한다. 종료 코드 0과 `complete: true`가 함께 있어야 완료다. 보류되면 원인을 처리하고 `finish`로 다시 확인한다. 이 명령은 모델을 호출하지 않는다. 일반 대화에는 적용하지 않는다.

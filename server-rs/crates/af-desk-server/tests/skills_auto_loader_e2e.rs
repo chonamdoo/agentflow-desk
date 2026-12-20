@@ -424,15 +424,11 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
     let slugs: Vec<&str> = pinned_receipts.iter().map(|r| r.slug.as_str()).collect();
     let unique: BTreeSet<&str> = slugs.iter().copied().collect();
     assert_eq!(slugs.len(), unique.len(), "no duplicate skills: {slugs:?}");
-    assert_eq!(
-        pinned_receipts[0].slug,
-        MANDATORY_CODING_PRINCIPLES_SKILL_ID
-    );
-    assert_eq!(pinned_receipts[0].source, "host_pre_turn_injection");
-    assert_eq!(pinned_receipts[1].slug, "android-clean-architecture");
+    assert!(!slugs.contains(&MANDATORY_CODING_PRINCIPLES_SKILL_ID));
+    assert_eq!(pinned_receipts[0].slug, "android-clean-architecture");
+    assert_eq!(pinned_receipts[0].source, "owner_pin");
+    assert_eq!(pinned_receipts[1].slug, "security-audit");
     assert_eq!(pinned_receipts[1].source, "owner_pin");
-    assert_eq!(pinned_receipts[2].slug, "security-audit");
-    assert_eq!(pinned_receipts[2].source, "owner_pin");
     assert!(
         pinned_receipts
             .iter()
@@ -493,19 +489,12 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
             Some("Quick edit"),
         )
         .await;
-    assert_eq!(
-        opt_out_coding_receipts
-            .iter()
-            .map(|r| r.slug.as_str())
-            .collect::<Vec<_>>(),
-        vec![MANDATORY_CODING_PRINCIPLES_SKILL_ID],
-        "Coding turn with autoSkills=false must still inject only mandatory slot-0 principles"
-    );
+    assert!(opt_out_coding_receipts.is_empty());
     assert!(
-        opt_out_coding_inst
+        !opt_out_coding_inst
             .as_deref()
             .unwrap_or_default()
-            .contains("coding-and-review-principles@sha256:")
+            .contains(AUTO_SKILLS_SECTION_HEADER)
     );
 
     let (opt_out_general_sess, _) = db
@@ -713,6 +702,7 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
     );
 
     let tight_policy = AutoSkillsPolicy {
+        pinned_skill_ids: vec!["android-clean-architecture".to_owned()],
         byte_budget: 1400,
         ..AutoSkillsPolicy::default()
     };
@@ -1180,8 +1170,7 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
 }
 
 #[tokio::test]
-async fn coding_and_review_turns_always_inject_bundled_principles_while_general_turns_and_starter_stay_clean()
- {
+async fn principles_require_explicit_selection_and_project_rules_survive_auto_load_settings() {
     assert_eq!(DEFAULT_AGENTFLOW_INSTRUCTIONS_MD, "");
     assert!(DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("## 기본 응답 말투 (쉬운 설명 · 간결체)"));
     assert!(DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("ASD-STE100"));
@@ -1191,7 +1180,9 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
     assert!(!DEFAULT_RESPONSE_STYLE_PROMPT_MD.contains("Single Responsibility Principle (SRP)"));
 
     for provider in ALL_PROVIDERS {
-        let env = TempEnv::new(&format!("mandatory-principles-{provider}"));
+        let env = TempEnv::new(&format!("explicit-principles-{provider}"));
+        let rule = "When delivery returns ok=false or throws, leave the message pending.";
+        env.write_workspace(".agent-flow/INSTRUCTIONS.md", rule);
         let db = env.open_empty_db();
         let (proj, _) = db
             .create_project(&json!({
@@ -1232,11 +1223,14 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
             coding_inst_text
         };
         assert!(
-            coding_receipts[0].slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            coding_receipts.len() == 1
+                && coding_receipts[0].slug == "code-generation-discipline"
                 && coding_receipts[0].pinned_ref.contains("@sha256:"),
             "provider={provider} coding receipts={coding_receipts:?}"
         );
-        assert!(coding_skills_text.contains("coding-and-review-principles@sha256:"));
+        assert!(coding_inst_text.contains(rule));
+        assert!(!coding_skills_text.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID));
+        assert!(coding_skills_text.contains("code-generation-discipline@sha256:"));
         assert!(coding_skills_text.contains(READONLY_STAGED_SKILLS_DIR_NAME));
         assert!(coding_skills_text.contains("SKILL.md"));
         assert!(!coding_skills_text.contains("[truncated to prompt budget]"));
@@ -1244,7 +1238,7 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
             .staged_skills_dir
             .as_ref()
             .expect("staged_skills_dir must be populated");
-        let staged_mandatory = fs::read_to_string(
+        let staged_coding = fs::read_to_string(
             staged_root
                 .join(format!(
                     "{}@{}",
@@ -1252,8 +1246,8 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
                 ))
                 .join("SKILL.md"),
         )
-        .expect("read staged mandatory SKILL.md");
-        assert!(staged_mandatory.contains("Single Responsibility Principle (SRP)"));
+        .expect("read staged coding SKILL.md");
+        assert!(staged_coding.contains(&coding_receipts[0].slug));
         assert!(coding_inst_text.contains(RESPONSE_STYLE_SECTION_HEADER));
         assert!(coding_inst_text.contains("기본 응답 말투 (쉬운 설명 · 간결체)"));
 
@@ -1289,12 +1283,35 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
             review_inst_text
         };
         assert!(
-            review_receipts[0].slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID
+            review_receipts.len() == 1
+                && review_receipts[0].slug == "code-review"
                 && review_receipts[0].pinned_ref.contains("@sha256:"),
             "provider={provider} review receipts={review_receipts:?}"
         );
         assert!(review_skills_text.contains("Task kind: code_review"));
-        assert!(review_skills_text.contains("coding-and-review-principles@sha256:"));
+        assert!(review_inst_text.contains(rule));
+        assert!(!review_skills_text.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID));
+        assert!(review_skills_text.contains("code-review@sha256:"));
+        let explicit = prepare_session_turn_context(
+            &db,
+            &env.data_dir,
+            &coding_sess,
+            &coding_sess.cwd,
+            "/skill:coding-and-review-principles Implement helper",
+        )
+        .await;
+        assert_eq!(explicit.loaded_receipt.len(), 1);
+        assert_eq!(
+            explicit.loaded_receipt[0].slug,
+            MANDATORY_CODING_PRINCIPLES_SKILL_ID
+        );
+        assert_eq!(explicit.loaded_receipt[0].source, "owner_pin");
+        let delivered = format!(
+            "{} {}",
+            explicit.instructions.as_deref().unwrap_or_default(),
+            explicit.effective_prompt
+        );
+        assert!(delivered.contains("Single Responsibility Principle (SRP)"));
 
         let (general_sess, _) = db
             .create_session(
@@ -1360,7 +1377,9 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         assert_eq!(general_pinned_receipts[0].source, "owner_pin");
     }
 
-    let env = TempEnv::new("mandatory-overrides-disable-settings");
+    let env = TempEnv::new("disabled-auto-load");
+    let rule = "Validate the signature before reporting a missing event ID.";
+    env.write_workspace(".agent-flow/INSTRUCTIONS.md", rule);
     env.init_kotlin_android_repo();
     let db = env.open_empty_db();
     db.patch_settings_json(&env.data_dir, &json!({ "skills": { "autoLoad": false } }))
@@ -1419,7 +1438,7 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
                 af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect(label);
-        let (_, receipts) = resolve_session_turn_instructions_with_receipts(
+        let (instructions, receipts) = resolve_session_turn_instructions_with_receipts(
             &db,
             &env.data_dir,
             &sess,
@@ -1428,9 +1447,21 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         )
         .await;
         assert!(
-            !receipts.is_empty() && receipts[0].slug == MANDATORY_CODING_PRINCIPLES_SKILL_ID,
-            "case={label} must inject mandatory principles at slot 0, got {receipts:?}"
+            instructions.as_deref().unwrap_or_default().contains(rule),
+            "{label}"
         );
+        let expected = start_meta["pinnedSkills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            receipts.iter().map(|r| r.slug.as_str()).collect::<Vec<_>>(),
+            expected,
+            "{label}"
+        );
+        assert!(receipts.iter().all(|r| r.source == "owner_pin"));
     }
 
     let (general_off_sess, _) = db
@@ -1696,8 +1727,8 @@ async fn monorepo_subdir_cwd_scans_only_subdir_stacks_while_keeping_root_project
             "provider={provider} server-rs cwd must not load Android/Kotlin/Compose skills: {slugs:?}"
         );
         assert!(
-            slugs.contains(&MANDATORY_CODING_PRINCIPLES_SKILL_ID),
-            "provider={provider} missing mandatory principles: {slugs:?}"
+            !slugs.contains(&MANDATORY_CODING_PRINCIPLES_SKILL_ID),
+            "provider={provider} unexpected implicit principles: {slugs:?}"
         );
         assert!(
             slugs
@@ -1845,7 +1876,8 @@ fi
             "projectId": pid,
             "provider": "claude",
             "role": "worker",
-            "cwd": env.workspace.display().to_string(),
+            "startMeta": {"pinnedSkills": [MANDATORY_CODING_PRINCIPLES_SKILL_ID]},
+                "cwd": env.workspace.display().to_string(),
         })),
     )
     .await;
@@ -1868,7 +1900,7 @@ fi
     );
     assert!(
         prompt1.contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
-        "T1 mandatory skill missing: {prompt1}"
+        "T1 pinned skill missing: {prompt1}"
     );
     assert!(
         !prompt1.contains(AUTO_SKILLS_REMINDER_HEADER),
@@ -2022,6 +2054,7 @@ async fn pre_upgrade_receipt_without_channel_triggers_one_time_full_skill_reinje
                 "projectId": proj.id,
                 "provider": "claude",
                 "role": "worker",
+                "startMeta": {"pinnedSkills": [MANDATORY_CODING_PRINCIPLES_SKILL_ID]},
                 "cwd": env.workspace.display().to_string(),
             }),
             af_desk_db::UsageInitiatorKind::Unknown,
@@ -2076,7 +2109,7 @@ async fn pre_upgrade_receipt_without_channel_triggers_one_time_full_skill_reinje
         first_after_upgrade
             .effective_prompt
             .contains(MANDATORY_CODING_PRINCIPLES_SKILL_ID),
-        "first resumed Claude turn after upgrade missing mandatory principles"
+        "first resumed Claude turn after upgrade missing pinned principles"
     );
     assert!(
         !first_after_upgrade
@@ -2436,8 +2469,7 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
 }
 
 #[tokio::test]
-async fn coding_and_review_principles_applies_to_manifestless_languages_but_skips_pure_db_design_and_projectless_sessions()
- {
+async fn manifestless_languages_and_db_design_select_task_skills_without_implicit_principles() {
     let env = TempEnv::new("lang-agnostic-and-db-scope");
     let db = env.open_empty_db();
 
@@ -2479,13 +2511,16 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
         "Add graceful shutdown to main.go",
     )
     .await;
-    assert_eq!(
-        go_coding.loaded_receipt[0].slug,
-        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    assert!(!go_coding.loaded_receipt.is_empty());
+    assert!(
+        go_coding
+            .loaded_receipt
+            .iter()
+            .all(|r| r.slug != MANDATORY_CODING_PRINCIPLES_SKILL_ID)
     );
     let go_inst = go_coding.instructions.as_deref().expect("go instructions");
     assert!(go_inst.contains(RESPONSE_STYLE_SECTION_HEADER));
-    assert!(go_inst.contains("coding-and-review-principles@sha256:"));
+    assert!(go_inst.contains("code-generation-discipline@sha256:"));
     assert!(go_inst.contains(READONLY_STAGED_SKILLS_DIR_NAME));
     let go_staged_dir = go_coding
         .staged_skills_dir
@@ -2500,8 +2535,7 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
             .join("SKILL.md"),
     )
     .expect("read go staged SKILL.md");
-    assert!(go_staged_md.contains("10 Core Checks"));
-    assert!(go_staged_md.contains("Single Responsibility Principle (SRP)"));
+    assert!(go_staged_md.contains(&go_coding.loaded_receipt[0].slug));
 
     let (review_sess, _) = db
         .create_session(
@@ -2522,9 +2556,12 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
         "Review helper.cpp changes",
     )
     .await;
-    assert_eq!(
-        cpp_review.loaded_receipt[0].slug,
-        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    assert!(!cpp_review.loaded_receipt.is_empty());
+    assert!(
+        cpp_review
+            .loaded_receipt
+            .iter()
+            .all(|r| r.slug != MANDATORY_CODING_PRINCIPLES_SKILL_ID)
     );
 
     for db_prompt in [
@@ -2574,16 +2611,19 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
         "DB 스키마 설계하고 Go 마이그레이션 코드 구현해줘",
     )
     .await;
-    assert_eq!(
-        db_plus_code.loaded_receipt[0].slug,
-        MANDATORY_CODING_PRINCIPLES_SKILL_ID
+    assert!(!db_plus_code.loaded_receipt.is_empty());
+    assert!(
+        db_plus_code
+            .loaded_receipt
+            .iter()
+            .all(|r| r.slug != MANDATORY_CODING_PRINCIPLES_SKILL_ID)
     );
     assert!(
         db_plus_code
             .loaded_receipt
             .iter()
             .any(|r| r.slug == "database-design"),
-        "combined DB+code turn must auto-load both coding-and-review-principles and database-design"
+        "combined DB+code turn must auto-load database-design"
     );
 
     let (adhoc_sess, _) = db
@@ -2811,8 +2851,8 @@ async fn real_server_afdesk_b_off_gates_pre_turn_skill_dump_on_rust_repo() {
                 "label={label} expected pre-turn skill dump"
             );
             assert!(
-                captured.contains("coding-and-review-principles@sha256:"),
-                "label={label} expected coding-and-review-principles pin"
+                !captured.contains("coding-and-review-principles@sha256:"),
+                "label={label} unexpected implicit principles pin"
             );
             assert!(
                 captured.contains(READONLY_STAGED_SKILLS_DIR_NAME),

@@ -58,6 +58,7 @@ const risk = [
 ]
 
 const policy = [
+  ['managed hook settings',change('.claude/settings.json'),all],
   ['root instructions',change('AGENTS.md'),all],
   ['nested instructions',change('app/AGENTS.md'),all],
   ['review rules',change('REVIEW.md'),all],
@@ -99,6 +100,10 @@ const sensitive = [
 ]
 
 const unsettled = [
+  ['local hook override',change('.claude/settings.local.json'),/^unclassified-path:/],
+  ['wrong settings case',change('.Claude/settings.json'),/^unclassified-path:/],
+  ['nested hook settings',change('other/.claude/settings.json'),/^unclassified-path:/],
+  ['lookalike settings path',change('xclaude/settingsXjson'),/^unclassified-path:/],
   ['new top folder',change('plugins/a.ts'),/^unclassified-path:/],
   ['unknown file type',change('server-rs/a.wasm'),/^unclassified-path:/],
   ['link',change('docs/a.md',{newMode:'120000'}),/^linked-content:/],

@@ -56,6 +56,15 @@ scope: agentflow-desk (server-rs/crates/af-desk-server, agent_instructions, sess
 
 ## 5. 개정 기록
 
+### 2026-12-20 · [#2088](https://github.com/chonamdoo/agentflow-desk/issues/2088) Desk 세션의 일반 원칙 선택
+
+- 비교 실험에서는 일반 원칙 8개와 점검 10개를 추가해도 채점 결과가 같았다. 같은 점수를 받은 구현도 실패 반환값을 다르게 처리했다. 이 결과만으로 모든 작업에서 원칙의 효과를 판단할 수 없다.
+- Desk는 사용자가 `/skill:coding-and-review-principles` 또는 세션 고정 목록으로 지정할 때 이 스킬을 선택한다. 자동 선택 개수와 용량을 계산하기 전에 후보에서 제외한다. 사용자가 지정한 순서를 지킨다. 자동 로드를 꺼도 프로젝트 지침과 직접 지정한 스킬은 유지한다. `AFDESK_B_OFF=1`은 기존처럼 스킬 전달 전체를 끈다.
+- 프로젝트의 `.agent-flow/INSTRUCTIONS.md`에는 실패를 알리는 방식, 실패 시 금지할 상태 변경, 여러 오류가 겹칠 때의 검사 순서를 명시한다. 해당 동작은 프로젝트 시험으로 확인한다. 프로젝트별 실패 규칙을 공통 프롬프트에 복사하지 않는다.
+- 이 선택 정책은 Desk 세션의 Class B 보완이다. 명령줄 검증기와 스킬 원본은 그대로 유지한다. 공용 선택기가 직접 지정한 스킬과 자동 후보를 구분할 수 있게 되면 SK-2와 SK-5를 확인한 뒤 Desk의 별도 후보 처리를 제거한다.
+
+### 이전 기록
+
 - **2026-12-11 ([#669](https://github.com/chonamdoo/agentflow-desk/issues/669) Q5)**: 첫 단락과 §4의 "Ed25519 서명 검증"을 "계획, 미구현"으로 고쳤다.
   - `reviewed_releases()`(`server-rs/crates/af-skill-bundle/src/registry.rs:181-194`)는 내장 락을 파싱하고 `verify_release_files`(`server-rs/crates/af-skill-bundle/src/lock.rs:312-318`)로 SHA-256 digest만 확인한다. `skills/skills.lock.json`에 `signature` 필드는 0건이다.
   - Ed25519 서명 코드는 중앙 스킬 스토어(`server-rs/crates/af-skill-bundle/src/store/signing.rs:1-12`, `server-rs/crates/af-skills-mcp/src/admin.rs:6`)에만 있고, 스테이징 경로에는 연결되지 않았다. 문서는 지우지 않았다(#669 결정 3).
