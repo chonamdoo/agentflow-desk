@@ -71,6 +71,9 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
     override fun observePersonalEvents(): Flow<DeskRealtimeEvent> =
         observeStream(includeDisconnects = true).buffer(Channel.UNLIMITED)
 
+    override fun observeSessionEvents(): Flow<DeskRealtimeEvent> =
+        observeStream(includeDisconnects = true).buffer(Channel.UNLIMITED)
+
     private fun observeStream(includeDisconnects: Boolean): Flow<DeskRealtimeEvent> =
         combine(hostRepository.activeProfile, sessionExpiry.epochs) { profile, _ ->
             profile?.let {

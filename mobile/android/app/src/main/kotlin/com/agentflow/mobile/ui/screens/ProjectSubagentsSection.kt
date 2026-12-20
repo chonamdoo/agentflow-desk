@@ -1,0 +1,229 @@
+package com.agentflow.mobile.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.components.DangerActionButton
+import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.MonoTag
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.core.model.SubagentControlPolicy
+import com.agentflow.mobile.core.model.SubagentItem
+import com.agentflow.mobile.core.model.SubagentStatus
+import com.agentflow.mobile.domain.subagent.SubagentItemNotice
+import com.agentflow.mobile.domain.subagent.SubagentUiState
+import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
+
+@Composable
+internal fun ProjectSubagentsSection(
+    state: SubagentUiState,
+    canWrite: Boolean,
+    isOffline: Boolean,
+    authExpired: Boolean,
+    isArchived: Boolean,
+    actions: ProjectSessionSubagentActions,
+    modifier: Modifier = Modifier,
+) {
+    if (state.items.isEmpty()) return
+    val tokens = AgentFlowTokens.colors
+    val runningCount = state.items.count { it.status == SubagentStatus.IN_PROGRESS }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("project_subagents_section"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "하위 에이전트 (${state.items.size})",
+                style = MaterialTheme.typography.titleSmall,
+                color = tokens.fg,
+            )
+            if (runningCount > 0) {
+                StatusPill(
+                    text = "실행 중 $runningCount",
+                    tone = StatusTone.RUNNING,
+                )
+            }
+        }
+        state.items.forEach { item ->
+            val isStopping = item.itemId in state.stoppingItemIds
+            val isStopRequested = item.itemId in state.stopRequestedItemIds
+            val isStopUnknown = item.itemId in state.stopUnknownItemIds
+            val showStopButton = SubagentControlPolicy.canShowStopControl(
+                item = item,
+                canWrite = canWrite,
+                isOffline = isOffline,
+                authExpired = authExpired,
+                isArchived = isArchived,
+                isStopping = isStopping,
+                isStopRequested = isStopRequested,
+                isStopUnknown = isStopUnknown,
+            )
+            SubagentItemCard(
+                item = item,
+                showStopButton = showStopButton,
+                isStopping = isStopping,
+                isStopRequested = isStopRequested,
+                isStopUnknown = isStopUnknown,
+                notice = state.noticesByItemId[item.itemId],
+                onStop = { actions.onStopSubagent(item.itemId) },
+                onDismissNotice = { actions.onDismissNotice(item.itemId) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SubagentItemCard(
+    item: SubagentItem,
+    showStopButton: Boolean,
+    isStopping: Boolean,
+    isStopRequested: Boolean,
+    isStopUnknown: Boolean,
+    notice: SubagentItemNotice?,
+    onStop: () -> Unit,
+    onDismissNotice: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("subagent_card_${item.itemId}"),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = tokens.fg,
+                    modifier = Modifier.weight(1f),
+                )
+                StatusPill(
+                    text = item.status.labelKo,
+                    tone = item.status.statusTone,
+                    modifier = Modifier.testTag("subagent_status_${item.itemId}"),
+                )
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                item.agentType?.let { MonoTag(it) }
+                if (item.status == SubagentStatus.IN_PROGRESS && !showStopButton && !isStopping && !isStopRequested && !isStopUnknown) {
+                    StatusPill(
+                        text = "관찰 전용",
+                        tone = StatusTone.IDLE,
+                        modifier = Modifier.testTag("subagent_observe_only_${item.itemId}"),
+                    )
+                }
+                if (isStopRequested) {
+                    StatusPill(
+                        text = "중지 요청됨",
+                        tone = StatusTone.NEEDS,
+                        modifier = Modifier.testTag("subagent_stop_requested_${item.itemId}"),
+                    )
+                }
+                if (isStopUnknown) {
+                    StatusPill(
+                        text = "중지 결과 미확인",
+                        tone = StatusTone.FAILED,
+                        modifier = Modifier.testTag("subagent_stop_unknown_${item.itemId}"),
+                    )
+                }
+            }
+
+            item.summary?.let { summaryText ->
+                Text(
+                    text = summaryText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg2,
+                )
+            }
+
+            item.stats?.let { stats ->
+                val parts = buildList {
+                    stats.toolUses?.let { add("도구 ${it}회") }
+                    stats.totalTokens?.let { add("${it} tok") }
+                    stats.durationMs?.let { ms ->
+                        if (ms >= 1_000L) add("${ms / 1_000L}초") else add("${ms}ms")
+                    }
+                }
+                if (parts.isNotEmpty()) {
+                    Text(
+                        text = parts.joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.fg3,
+                    )
+                }
+            }
+
+            if (isStopping) {
+                Row(
+                    modifier = Modifier.testTag("subagent_stopping_${item.itemId}"),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = tokens.failed,
+                    )
+                    Text(
+                        text = "중지 요청 중…",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = tokens.fg2,
+                    )
+                }
+            } else if (showStopButton) {
+                DangerActionButton(
+                    label = "중지",
+                    onClick = onStop,
+                    modifier = Modifier.testTag("subagent_stop_btn_${item.itemId}"),
+                )
+            }
+
+            notice?.let { itemNotice ->
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
+                    NoticeBox(
+                        title = if (itemNotice.isError) "하위 에이전트 중지 안내" else "중지 요청 접수",
+                        body = itemNotice.message,
+                        tone = if (itemNotice.isError) NoticeTone.DANGER else NoticeTone.INFO,
+                        modifier = Modifier.testTag("subagent_notice_${item.itemId}"),
+                    )
+                    SecondaryActionButton(
+                        label = "안내 닫기",
+                        onClick = onDismissNotice,
+                        modifier = Modifier.testTag("subagent_notice_dismiss_${item.itemId}"),
+                    )
+                }
+            }
+        }
+    }
+}

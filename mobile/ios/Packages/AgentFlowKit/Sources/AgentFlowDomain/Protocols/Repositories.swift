@@ -599,6 +599,8 @@ public enum DeskSessionEvent: Sendable, Equatable {
     case progress(sessionId: String, turnId: String? = nil, label: String?)
     case terminal(sessionId: String, turnId: String? = nil)
     case resync(sessionId: String)
+    case subagentUpdated(sessionId: String, subagent: SessionObservedSubagent)
+    case disconnected(sessionId: String)
 }
 
 public protocol RoomRealtimeClient: Sendable {
@@ -707,6 +709,11 @@ public protocol ProjectRepository: Sendable {
         clientMessageId: String?
     ) async throws -> String
     func interruptSession(sessionId: String) async throws -> String
+    func stopSubagent(
+        sessionId: String,
+        itemId: String,
+        controlId: String
+    ) async throws -> SubagentStopStatus
 }
 
 public extension ProjectRepository {
@@ -809,6 +816,17 @@ public extension ProjectRepository {
 
     func interruptSession(sessionId: String) async throws -> String {
         "interrupted"
+    }
+
+    func stopSubagent(
+        sessionId: String,
+        itemId: String,
+        controlId: String
+    ) async throws -> SubagentStopStatus {
+        throw DomainError.serverRefused(
+            code: "subagent_not_controllable",
+            message: "이 하위 에이전트는 개별 멈춤을 지원하지 않습니다."
+        )
     }
 
     func sendHomeProjectRequest(_ input: HomeProjectRequestInput) async throws -> HomeProjectRequestResult {

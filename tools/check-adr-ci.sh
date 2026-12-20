@@ -199,6 +199,7 @@ SERVER_TEST_TARGETS=(
   "personal_assist_e2e"
   "personal_assist_release_e2e"
   "bot_delete_resend_e2e"
+  "codex_multi_login_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
