@@ -20,6 +20,11 @@ fi
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+deny_stop() {
+  printf '%s\n' 'Verification blocked. See diagnostics.'
+  exit 2
+}
+
 STRICT_MODE=0
 
 while [ "$#" -gt 0 ]; do
@@ -27,9 +32,9 @@ while [ "$#" -gt 0 ]; do
     --repo-root)
       if [ "$#" -lt 2 ] || [ -z "$2" ]; then
         echo "claude-dev-hook: --repo-root requires a path" >&2
-        exit 2
+        deny_stop
       fi
-      REPO_ROOT=$(CDPATH= cd -- "$2" && pwd) || exit 2
+      REPO_ROOT=$(CDPATH= cd -- "$2" && pwd) || deny_stop
       shift 2
       ;;
     --strict)
@@ -42,7 +47,7 @@ while [ "$#" -gt 0 ]; do
       ;;
     *)
       echo "claude-dev-hook: unknown argument: $1" >&2
-      exit 2
+      deny_stop
       ;;
   esac
 done
@@ -99,7 +104,7 @@ if [ "$BLOCKED" -eq 0 ]; then
   exit 0
 fi
 if [ "$STRICT_MODE" -eq 1 ] || [ -t 0 ]; then
-  exit 2
+  deny_stop
 fi
 REPEATED=0
 node -e '
@@ -109,6 +114,6 @@ process.exitCode = input?.stop_hook_active === true ? 10 : 11;
 ' || REPEATED=$?
 case "$REPEATED" in
   10) release_without_completion "still failing after one blocked stop" ;;
-  11) exit 2 ;;
+  11) deny_stop ;;
   *) release_without_completion "cannot tell whether this stop was already blocked" ;;
 esac

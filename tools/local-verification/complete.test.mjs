@@ -179,6 +179,19 @@ esac
     { AF_VERIFY_PR: undefined, AF_VERIFY_TASK: undefined, AF_VERIFY_PROJECT: undefined, CI: undefined })
   assert.equal(install.status, 0, install.stderr)
 
+  const check = ['--preflight', 'claude']
+  const preflight = complete(check, { CI: undefined })
+  assert.equal(preflight.status, 0, preflight.stderr)
+  assert.deepEqual(JSON.parse(preflight.stdout), { action: 'preflight', installed: true, provider: 'claude' })
+  git('config', '--local', 'alias.af-verify', `!'/old/node' '${join(store('desk'), 'verify.mjs')}'`)
+  refuse(/Node path mismatch/, check)
+  alias(join(store('desk'), 'verify.mjs'))
+  refuse(/not the verifier installed/, check, { AF_VERIFY_PROJECT: 'other' })
+  const probe = join(store('desk'), 'qa-shadow.mjs')
+  const source = readFileSync(probe)
+  writeFileSync(probe, '')
+  refuse(/integrity_mismatch/, check)
+  writeFileSync(probe, source)
   const key = readFileSync(join(store('desk'), 'signing.pem'))
   const envelope = seal({
     repo: 'example/project', branch: 'main', base: head, pr: 7, issued: Math.floor(Date.now() / 1000), round: 1,

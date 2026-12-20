@@ -1,10 +1,17 @@
-import { isSideChatSession, type Project, type Session, type Snapshot } from "@codeden/contracts";
+import {
+  type AfRun,
+  isSideChatSession,
+  type Project,
+  type Session,
+  type Snapshot,
+} from "@codeden/contracts";
 import type { DraggableAttributes, DraggableSyntheticListeners } from "@dnd-kit/core";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ChevronDown, ChevronRight, Folder, GripVertical, Plus, Trash2 } from "lucide-react";
 import { type CSSProperties, useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
+import { resolveAuthoritativeCardState } from "@/components/af/af-run-truth";
 import { StatusDot } from "@/components/common/status-dot";
 import {
   AlertDialog,
@@ -110,6 +117,7 @@ function parseTimestampMs(iso: string): number {
 function buildChildTasks(
   projectId: string,
   agents: readonly Session[],
+  runs: ReadonlyMap<string, AfRun>,
   afCards: ReadonlyArray<{
     key: string;
     origin?: string | null;
@@ -123,6 +131,15 @@ function buildChildTasks(
 
   for (const session of agents) {
     if (session.af_run) attachedRuns.add(session.af_run);
+    const linked =
+      session.af_run && session.status === "completed"
+        ? cardTaskMeta(
+            resolveAuthoritativeCardState(
+              { card_state: "DONE", run: session.af_run },
+              runs.get(session.af_run),
+            ).displayState,
+          )
+        : null;
     const title = session.title?.trim() || session.purpose;
     items.push({
       kind: "session",
@@ -132,8 +149,8 @@ function buildChildTasks(
       role: session.role,
       title,
       tooltip: session.progress?.text ?? title,
-      tone: sessionTaskTone(session.status),
-      priority: SESSION_STATUS_PRIORITY[session.status],
+      tone: linked?.tone ?? sessionTaskTone(session.status),
+      priority: linked?.priority ?? SESSION_STATUS_PRIORITY[session.status],
       updatedAtMs: parseTimestampMs(session.updatedAt),
       href: `/sessions/${session.id}`,
       session,
@@ -543,14 +560,22 @@ export function ProjectGroup({
     [],
   );
 
-  const afCards = afProject?.cards ?? [];
+  const runs = new Map<string, AfRun>();
+  for (const run of afProject?.runs ?? []) {
+    if (!run.project || run.project === project.id) runs.set(run.run, run);
+  }
+  const afCards = (afProject?.cards ?? []).map((card) => ({
+    ...card,
+    card_state: resolveAuthoritativeCardState(card, card.run ? runs.get(card.run) : undefined)
+      .displayState,
+  }));
   const entries = useProjectMenu(project, position, () => setArchiving(true), {
     fixedOrder: !drag,
   });
   const agents = sessions.filter(
     (s) => s.role === "agent" && !s.archivedAt && !isSideChatSession(s),
   );
-  const childTasks = buildChildTasks(project.id, agents, afCards);
+  const childTasks = buildChildTasks(project.id, agents, runs, afCards);
   const hasChildTasks = childTasks.length > 0;
   const waitingSessions = agents.filter((s) => s.status === "waiting").length;
   const needsCardCount = afCards.filter((c) => c.card_state === "NEEDS_YOU").length;

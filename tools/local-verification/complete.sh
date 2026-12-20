@@ -12,7 +12,12 @@ fail() {
   exit 1
 }
 
-[ "$#" -eq 1 ] || fail "usage: complete.sh <claude|codex|agy>"
+MODE=complete
+if [ "${1:-}" = "--preflight" ]; then
+  MODE=preflight
+  shift
+fi
+[ "$#" -eq 1 ] || fail "usage: complete.sh [--preflight] <claude|codex|agy>"
 PROVIDER=$1
 PR=${AF_VERIFY_PR:-}
 TASK=${AF_VERIFY_TASK:-}
@@ -42,13 +47,13 @@ case "$HEAD_SHA" in
 esac
 [ "${#HEAD_SHA}" -eq 40 ] || fail "invalid checked-out commit"
 
-exec node - "$PROVIDER" "$PR" "$TASK" "$PROJECT" "$HEAD_SHA" <<'EOF'
+exec node - "$PROVIDER" "$PR" "$TASK" "$PROJECT" "$HEAD_SHA" "$MODE" <<'EOF'
 const { spawnSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const { homedir } = require('node:os')
 const { join } = require('node:path')
 
-const [provider, pr, task, project, head] = process.argv.slice(2)
+const [provider, pr, task, project, head, mode] = process.argv.slice(2)
 const target = `PR #${pr} task ${task} provider ${provider} project ${project} at ${head}`
 const expected = { number: Number(pr), head, provider, task, project, action: 'complete', ready: true }
 const run = (bin, args) => spawnSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
@@ -61,8 +66,41 @@ const reject = reason => {
 const store = createHash('sha256').update(project).digest('hex')
 const verifier = join(homedir(), '.local', 'state', 'agent-flow', 'afdesk', store, 'verify.mjs')
 const alias = run('git', ['config', '--get-all', 'alias.af-verify'])
-if (alias.stdout !== `!'${process.execPath}' '${verifier}'\n`)
-  reject(`no accepted evidence for ${target}: alias.af-verify is not the verifier installed for this project and Node`)
+if (alias.status !== 0 || alias.stdout !== `!'${process.execPath}' '${verifier}'\n`)
+  reject(`no accepted evidence for ${target}: alias.af-verify is not the verifier installed for this project and Node. Check project and Node path mismatch (current: ${process.execPath}).`)
+if (mode === 'preflight') {
+  const { lstatSync, readFileSync, realpathSync } = require('node:fs')
+  const { verify } = require('node:crypto')
+  const { dirname } = require('node:path')
+  const root = dirname(verifier)
+  const trust = join(homedir(), '.agentflow-desk', 'verified-projects', store)
+  const read = path => JSON.parse(readFileSync(path, 'utf8'))
+  try {
+    const config = read(join(root, 'config.json'))
+    const policy = read(join(trust, 'policy.json'))
+    const common = run('git', ['rev-parse', '--git-common-dir'])
+    const origin = run('git', ['remote', 'get-url', 'origin'])
+    if (config.project !== project || common.status !== 0 || realpathSync(common.stdout.trim()) !== config.common ||
+        origin.status !== 0 || config.repo !== policy.repo || config.branch !== policy.branch ||
+        !['https://github.com/', 'git@github.com:', 'ssh://git@github.com/'].some(prefix =>
+          origin.stdout.trim().replace(/\.git$/, '') === prefix + policy.repo)) reject('project_mismatch')
+    const { payload, signature } = read(join(trust, 'integrity.json'))
+    const key = { key: Buffer.from(policy.key, 'base64'), format: 'der', type: 'spki' }
+    if (!verify('sha256', Buffer.from(payload), key, Buffer.from(signature, 'base64'))) reject('invalid_integrity_signature')
+    const pins = JSON.parse(payload)
+    const matches = (files, name) => {
+      const path = join(root, name)
+      return lstatSync(path).isFile() && files?.[name] === createHash('sha256').update(readFileSync(path)).digest('hex')
+    }
+    if (pins.project !== project ||
+        !['verify.mjs', 'metrics.mjs', 'isolation.mjs', 'af-desk-tools'].every(name => matches(pins.files, name)) ||
+        !['qa-scope.mjs', 'qa-shadow.mjs'].every(name => matches(pins.shadow, name))) reject('integrity_mismatch')
+  } catch {
+    reject('missing or invalid installation. Reinstall from a reviewed main checkout.')
+  }
+  console.log(JSON.stringify({ action: mode, installed: true, provider }))
+  process.exit(0)
+}
 const proof = run(process.execPath, [verifier, 'complete', provider, pr, task])
 if (proof.status !== 0) reject(`no accepted evidence for ${target}`)
 const result = parse(proof.stdout)

@@ -207,7 +207,7 @@ cp "$TMP_DIR/settings.orig.json" "$REPO_TMP/.claude/settings.json"
 
 cat > "$REPO_TMP/tools/lint-diff.sh" <<'EOF'
 #!/bin/sh
-echo "stub lint fail" >&2
+echo "stub lint fail: No such file or directory" >&2
 exit 1
 EOF
 chmod +x "$REPO_TMP/tools/lint-diff.sh"
@@ -249,7 +249,12 @@ expect_hook() {
   input="$3"
   shift 3
   actual=0
-  HOOK_OUT=$(printf '%s' "$input" | env "$@" 2>&1) || actual=$?
+  printf '%s' "$input" | env "$@" >"$TMP_DIR/stdout" 2>"$TMP_DIR/stderr" || actual=$?
+  HOOK_OUT=$(cat "$TMP_DIR/stdout" "$TMP_DIR/stderr")
+  if [ "$expected" -eq 2 ] && { ! grep -q '[^[:space:]]' "$TMP_DIR/stdout" || ! grep -q '[^[:space:]]' "$TMP_DIR/stderr"; }; then
+    echo "FAIL: $label: blocking requires both output and diagnostics: $HOOK_OUT" >&2
+    exit 1
+  fi
   if [ "$actual" -ne "$expected" ]; then
     echo "FAIL: $label: expected exit $expected, got $actual: $HOOK_OUT" >&2
     exit 1
@@ -260,6 +265,10 @@ HOOK_FILE="$REPO_TMP/tools/claude-dev-hook.sh"
 FIRST_STOP='{"hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"\"stop_hook_active\": true","nested":{"stop_hook_active": true}}'
 NEXT_STOP='{"hook_event_name":"Stop","stop_hook_active": true}'
 expect_hook "lint failure on first stop" 2 "$FIRST_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
+grep -q 'No such file' "$TMP_DIR/stderr"
+expect_hook "invalid root" 2 "$FIRST_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" --repo-root "$TMP_DIR/missing"
+expect_hook "missing root" 2 "$FIRST_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" --repo-root
+expect_hook "bad option" 2 "$FIRST_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE" --bad
 expect_hook "lint failure after a blocked stop" 1 "$NEXT_STOP" AF_DESK_DEV_HOOKS=1 sh "$HOOK_FILE"
 case "$HOOK_OUT" in
   *"without completion"*"hand it to the supervisor"* ) ;;

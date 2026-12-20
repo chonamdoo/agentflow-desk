@@ -359,9 +359,11 @@ describe("ProjectGroup sidebar narrow layout", () => {
     fireEvent.click(toggle);
     const restored = screen.getByTestId(`sidebar-project-tasks-${project.id}`);
     expect(restored.scrollTop).toBe(64);
-    expect(within(restored).getByRole("link", { name: /작업 항목 7/ }).getAttribute("href")).toBe(
-      "/sessions/sess-ov-7",
-    );
+    expect(
+      within(restored)
+        .getByRole("link", { name: /작업 항목 7/ })
+        .getAttribute("href"),
+    ).toBe("/sessions/sess-ov-7");
     expect(container.textContent ?? "").not.toMatch(FORBIDDEN_ADR0005_RE);
   });
 
@@ -744,6 +746,107 @@ describe("ProjectGroup sidebar narrow layout", () => {
     await waitFor(() => {
       expect(screen.queryByTestId(`delete-task-dialog-${pmSession.id}`)).toBeNull();
     });
+  });
+
+  it.for([
+    { name: "unverified READY_TO_MERGE", state: "READY_TO_MERGE", desired: "live", hasRun: true },
+    { name: "unverified MERGED", state: "MERGED", desired: "live", hasRun: true },
+    { name: "unverified DONE", state: "DONE", desired: "live", hasRun: true },
+    { name: "omitted desired", state: "READY_TO_MERGE", desired: undefined, hasRun: true },
+    { name: "missing run record", state: "READY_TO_MERGE", desired: undefined, hasRun: false },
+    { name: "aborted run", state: "READY_TO_MERGE", desired: "aborted", hasRun: true },
+    { name: "failed run", state: "FAILED", desired: "live", hasRun: true },
+    { name: "confirmed run.done", state: "READY_TO_MERGE", desired: "done", hasRun: true },
+    {
+      name: "completed session without proof",
+      state: "DONE",
+      desired: "live",
+      hasRun: true,
+      linked: true,
+    },
+    {
+      name: "completed session with proof",
+      state: "READY_TO_MERGE",
+      desired: "done",
+      hasRun: true,
+      linked: true,
+    },
+    {
+      name: "another run is done",
+      state: "READY_TO_MERGE",
+      desired: "live",
+      hasRun: true,
+      stale: true,
+    },
+  ])("shows sidebar completion only with run.done: $name", async (input, { task }) => {
+    const { state, desired, hasRun } = input;
+    const linked = "linked" in input && input.linked;
+    const baseClient = createMockClient();
+    const baseSnap = await baseClient.getSnapshot();
+    const project: Project = {
+      ...(baseSnap.projects[0] as Project),
+      id: "proj-run-truth",
+      name: "Run Truth",
+      slug: "run-truth",
+      archivedAt: null,
+      pinned: false,
+    };
+    const cards = [
+      { key: "card:truth", run: "run-truth", title: "완료 근거 확인", card_state: state },
+    ];
+    const runs = hasRun
+      ? [{ run: "run-truth", project: project.id, desired, card_state: state }]
+      : [];
+    if ("stale" in input && input.stale)
+      runs.push({ run: "previous", project: project.id, desired: "done", card_state: "DONE" });
+    const sessions = linked
+      ? [
+          makeAgentSession(baseSnap.sessions[0] as Session, {
+            id: "session:truth",
+            projectId: project.id,
+            title: "완료 확인",
+            status: "completed",
+            af_run: "run-truth",
+          }),
+        ]
+      : [];
+    const snapshot: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions,
+      inbox: [],
+      af: {
+        hold: null,
+        projects: [{ id: project.id, path: project.path, cards, runs }],
+        cards,
+        runs,
+      },
+    };
+
+    renderWithClient(
+      <ProjectGroup project={project} sessions={sessions} position={{ index: 0, count: 1 }} />,
+      { ...baseClient, getSnapshot: async () => snapshot },
+      { withRouter: true },
+    );
+
+    if (linked) await screen.findByTestId("sidebar-project-status");
+    const row = await screen.findByTestId(
+      linked ? "sidebar-project-task-session:truth" : "sidebar-project-task-card:truth",
+    );
+    const tone = row.querySelector('[data-slot="status-dot"]')?.getAttribute("data-tone");
+    const projectStatus = screen
+      .queryByTestId("sidebar-project-status")
+      ?.getAttribute("data-status");
+
+    Object.assign(task.meta, { tone, projectStatus });
+    if (desired === "done") {
+      expect(tone).toBe("done");
+      expect(projectStatus).toBe("ready");
+      return;
+    }
+    expect(tone).toBeTruthy();
+    expect(tone).not.toBe("done");
+    expect(projectStatus).not.toBe("ready");
   });
 
   it("auto-ensures missing PMs once per active project when runner is connected in Sidebar", async () => {

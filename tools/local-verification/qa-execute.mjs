@@ -1,0 +1,428 @@
+import { execFile, execFileSync, spawnSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { copyFileSync, cpSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
+import { runQa } from './qa-run.mjs'
+import { fixtureList, gitChanges, planQa } from './qa-scope.mjs'
+import { existingChecks, select } from './qa-shadow.mjs'
+
+const here = realpathSync(fileURLToPath(import.meta.url))
+const digest = value => createHash('sha256').update(value).digest('hex')
+const check = (ok, message) => { if (!ok) throw new Error(message) }
+const commit = /^[0-9a-f]{40}$/
+const taskId = /^[A-Za-z0-9_.:][A-Za-z0-9_.:-]{0,199}$/
+const flags = ['--base','--head','--evidence','--provider','--task']
+const every = ['focused','pair','property','mutation','model']
+const executor = path => /^tools\/(?:local-verification|skill-eval-loop)\//.test(path) || path==='skills/skills.lock.json'
+const elapsed = started => Math.round(performance.now()-started)
+
+const git = (cwd, ...args) => execFileSync('git',['--no-replace-objects','--no-optional-locks',...args],{cwd,encoding:'utf8',
+  timeout:90000,maxBuffer:8*1024*1024,stdio:['ignore','pipe','pipe'],
+  env:{...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+    GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1',GIT_NO_LAZY_FETCH:'1',LC_ALL:'C'}})
+
+const scopeFile = 'tools/local-verification/qa-scope.mjs'
+const scopeTest = 'tools/local-verification/qa-scope.test.mjs'
+const change = (path, extra={}) => ({path,status:'M',oldMode:'100644',newMode:'100644',...extra})
+const samples = {
+  doc:change('docs/guide.md'),copy:change('app/apps/web/src/index.css'),guard:change('app/tests/sample.json'),
+  policy:change('AGENTS.md'),link:change('docs/link.md',{oldMode:'120000',newMode:'120000'})
+}
+const kinds = Object.keys(samples)
+const sequences = depth => depth===0 ? [[]] : sequences(depth-1).flatMap(head => [head,...(head.length===depth-1 ? kinds.map(kind => [...head,kind]) : [])])
+const changesOf = names => names.map(name => samples[name])
+let loads = 0
+const load = file => import(`${pathToFileURL(file).href}?load=${++loads}`)
+
+function selectionFailures({planQa:plan}) {
+  const checks = {hold:0,union:0,order:0,kept:0}, failures = []
+  const expect = (rule, kind, ok) => { checks[rule]++; if (!ok) failures.push({rule,kind}) }
+  for (const names of sequences(3).filter(names => names.length)) {
+    const changes = changesOf(names), result = plan({changes}), alone = changes.map(item => plan({changes:[item]}).extra)
+    expect('hold','unblocked',result.blocked===names.includes('link'))
+    expect('union','lost_check',JSON.stringify(result.extra)===JSON.stringify(every.filter(id => alone.some(extra => extra.includes(id)))))
+    expect('order','order_dependent',JSON.stringify(plan({changes:[...changes].reverse()}))===JSON.stringify(result))
+    const kept = plan({changes,required:['lint','pair']})
+    expect('kept','required_dropped',JSON.stringify(kept.required)==='["lint","pair"]' && !kept.extra.includes('pair'))
+  }
+  return {checks,failures}
+}
+
+function exploreSelection({planQa:plan}, {cumulative}) {
+  const checks = {hold:0,retained:0,recovery:0}, failures = [], all = sequences(3)
+  const planned = names => plan({changes:changesOf(cumulative ? names : names.slice(-1))})
+  for (const names of all.filter(names => names.length)) {
+    const result = planned(names)
+    const expect = (rule, kind, ok) => { checks[rule]++; if (!ok) failures.push({rule,kind,trace:names}) }
+    if (names.includes('link')) {
+      expect('hold','hold_forgotten',result.blocked)
+      const repaired = names.filter(name => name!=='link')
+      if (repaired.length) expect('recovery','hold_stuck',!planned(repaired).blocked)
+    }
+    if (names.length>1) expect('retained','check_forgotten',planned(names.slice(0,-1)).extra.every(id => result.extra.includes(id)))
+  }
+  return {states:all.length,bounds:{depth:3,kinds:kinds.length},complete:true,checks,failures}
+}
+
+function runTests(root, scratch, files, signal) {
+  return new Promise((resolve, reject) => {
+    const env = {PATH:process.env.PATH,HOME:scratch,TMPDIR:scratch,LC_ALL:'C'}
+    execFile(process.execPath,['--test','--test-reporter=tap',...files],{cwd:root,env,signal,encoding:'utf8',maxBuffer:32*1024*1024},(error, stdout) => {
+      if (error && typeof error.code!=='number') return reject(new Error('tests_interrupted'))
+      const count = Object.fromEntries([...stdout.matchAll(/^# (tests|pass|fail|cancelled|skipped|todo) (\d+)$/gm)].map(([,name,value]) => [name,Number(value)]))
+      const {tests,pass,fail,cancelled,skipped,todo} = count
+      if (!(tests>0) || tests!==pass+fail || cancelled!==0 || skipped!==0 || todo!==0 || Boolean(error)!==(fail>0))
+        return reject(new Error('tests_not_fully_executed'))
+      resolve({checks:{tests},failures:fail ? [{rule:'tests',kind:'test_failed'}] : []})
+    })
+  })
+}
+
+const hook = 'tools/claude-dev-hook.sh'
+const smoke = 'tools/test-claude-dev-hook-smoke.sh'
+const completion = 'tools/local-verification/complete.sh'
+const adapterTest = 'tools/local-verification/complete.test.mjs'
+const sidebar = 'app/apps/web/src/components/shell/sidebar/project-group.tsx'
+const sidebarTest = 'app/apps/web/test/sidebar-project-group-layout.test.tsx'
+const executionTest = 'tools/local-verification/qa-execute.test.mjs'
+const commandFiles = ['tools/local-verification/qa-execute.mjs',executionTest,'tools/local-verification/qa-run.md']
+
+function completionProbes({root,scratch,changes}) {
+  const source = join(root,hook)
+  const env = {PATH:process.env.PATH,HOME:scratch,TMPDIR:scratch,LC_ALL:'C'}
+  const stop = (path,required,repeat=false) => {
+    const {status,stdout,stderr} = spawnSync('/bin/sh',[path],{cwd:root,env:{...env,AF_VERIFY_REQUIRED:required},
+      input:JSON.stringify({stop_hook_active:repeat}),encoding:'utf8',timeout:10000})
+    check(Number.isInteger(status),'hook_interrupted')
+    return {status,output:Boolean(stdout.trim()),diagnostic:Boolean(stderr.trim())}
+  }
+  const required = path => {
+    const failures = []
+    for (const flag of ['1','true','']) {
+      const out = stop(path,flag)
+      if (out.status!==2 || !out.output || !out.diagnostic) failures.push({rule:'block',kind:'missing_block'})
+    }
+    return {checks:{block:3},failures}
+  }
+  return {
+    focused:{rules:['smoke'],timeoutMs:120000,run:async signal => {
+      const {stdout} = await promisify(execFile)('/bin/sh',[smoke],{cwd:root,env,signal,encoding:'utf8',maxBuffer:8000000})
+      check(stdout.includes('g7-hook-smoke PASS'),'hook_not_executed')
+      return {checks:{smoke:1},failures:[]}
+    }},
+    pair:{rule:'managed',subjects:{stop:flag => stop(source,flag)},
+      positive:{input:'0',expected:{status:0,output:false,diagnostic:false}},
+      negative:{input:'1',expected:{status:2,output:true,diagnostic:true}}},
+    property:{rules:['block'],run:() => required(source)},
+    mutation:{intended:[{rule:'block',kind:'missing_block'}],source,
+      create:from => {
+        const path = join(mkdtempSync(join(scratch,'hook-')),'tools')
+        mkdirSync(join(path,'local-verification'),{recursive:true})
+        copyFileSync(join(root,completion),join(path,'local-verification/complete.sh'))
+        copyFileSync(from,join(path,'stop.sh'))
+        return join(path,'stop.sh')
+      },
+      digest:file => digest(readFileSync(file)),
+      mutate:file => writeFileSync(file,readFileSync(file,'utf8').replace('  exit 2','  exit 0')),
+      restore:file => copyFileSync(source,file),run:required,
+      dispose:file => rmSync(join(file,'../..'),{recursive:true,force:true})},
+    model:{normal:{acceptRelease:false},defect:{acceptRelease:true},
+      intended:[{rule:'safe',kind:'false_completion'}],rules:{safety:['safe'],recovery:['release']},
+      run:({acceptRelease}) => {
+        const first = stop(source,'1'), next = stop(source,'1',true)
+        const trace = [first.status,next.status]
+        const failures = []
+        if (first.status!==2 || next.status===0 || (acceptRelease && next.status===1))
+          failures.push({rule:'safe',kind:'false_completion',trace})
+        if (next.status!==1 || !next.diagnostic) failures.push({rule:'release',kind:'stuck',trace})
+        return {checks:{safe:1,release:1},states:3,bounds:{retries:1},complete:true,failures}
+      }}
+  }
+}
+
+function contractProbes({root,scratch}, {file,test,observe,valid,invalid,corrupt,kind}) {
+  const source = join(root,file)
+  const audit = async path => {
+    const failures = []
+    for (const [value,expected] of [[valid,true],...[...invalid].map(value => [value,false])])
+      if ((await observe(path,value))!==expected) failures.push({rule:kind,kind:'wrong_decision'})
+    return {checks:{[kind]:1+invalid.length},failures}
+  }
+  let folder
+  return {
+    focused:{rules:['tests'],timeoutMs:120000,run:signal => runTests(root,scratch,[test],signal)},
+    pair:{rule:kind,subjects:{[kind]:async value => ({accepted:await observe(source,value)})},
+      positive:{input:valid,expected:{accepted:true}},negative:{input:invalid[0],expected:{accepted:false}}},
+    property:{rules:[kind],run:()=>audit(source)},
+    mutation:{source,intended:[{rule:kind,kind:'wrong_decision'}],
+      create:from=>{
+        folder=mkdtempSync(join(scratch,'contract-'))
+        const copy=join(folder,file)
+        mkdirSync(dirname(copy),{recursive:true})
+        if (file===commandFiles[0]) {
+          for (const name of ['tools/local-verification','tools/skill-eval-loop/qa-behavior.mjs',
+            'tools/skill-eval-loop/qa-behavior-replay.mjs','skills/skills.lock.json'])
+            cpSync(join(root,name),join(folder,name),{recursive:true})
+        } else copyFileSync(from,copy)
+        return copy
+      },
+      digest:path=>digest(readFileSync(path)),mutate:path=>writeFileSync(path,corrupt(readFileSync(path,'utf8'))),
+      restore:path=>copyFileSync(source,path),run:audit,dispose:()=>rmSync(folder,{recursive:true,force:true})},
+    model:{normal:{reuse:false},defect:{reuse:true},intended:[{rule:'reject',kind:'stale'}],
+      rules:{safety:['reject'],recovery:['recover']},run:async ({reuse})=>{
+        const failures=[]
+        const trace=[]
+        let previous=false
+        for (const [value,expected] of [[valid,true],[invalid[0],false],[valid,true]]) {
+          const current=await observe(source,value)
+          trace.push(current)
+          if ((current || (reuse && previous))!==expected)
+            failures.push({rule:expected?'recover':'reject',kind:expected?'stuck':'stale',trace:[...trace]})
+          previous=current
+        }
+        return {states:3,bounds:{requests:3},complete:true,checks:{reject:1,recover:2},failures}
+      }}
+  }
+}
+
+function adapterProbes(context) {
+  const {root,scratch}=context
+  const env={HOME:scratch,PATH:process.env.PATH,AF_VERIFY_PROJECT:'desk',AF_VERIFY_TASK:'probe'}
+  const cwd=mkdtempSync(join(scratch,'adapter-'))
+  git(cwd,'init','-q')
+  git(cwd,'-c','user.name=Test','-c','user.email=test@example.invalid','-c','core.hooksPath=/dev/null',
+    'commit','--allow-empty','-qm','fixture')
+  return contractProbes(context,{file:completion,test:adapterTest,kind:'pr_validation',valid:'7',invalid:['0','7a','01',''],
+    corrupt:text=>text.replace('fail "AF_VERIFY_PR must be a positive decimal"',':'),
+    observe:(path,value)=>{
+      const result=spawnSync('/bin/sh',[path,'--preflight','claude'],{cwd,encoding:'utf8',timeout:10000,
+        env:{...env,AF_VERIFY_PR:value}})
+      check(result.status===1 && !result.stdout,'unexpected_preflight')
+      if (result.stderr.includes('AF_VERIFY_PR must be a positive decimal')) return false
+      check(result.stderr.includes('alias.af-verify is not the verifier installed'),'unexpected_rejection')
+      return true
+    }})
+}
+
+function commandProbes(context) {
+  const example=readFileSync(join(context.root,commandFiles[2]),'utf8').split('\n')
+    .find(line=>line.startsWith('node '+commandFiles[0]+' '))
+  check(example,'missing_example')
+  const args=example.split(' ').slice(2).map(word=>({BASE_SHA:context.base,HEAD_SHA:context.head})[word] ?? word)
+  const slot=args.indexOf('--provider')+1
+  check(slot>0 && args[slot]==='claude','invalid_example')
+  return contractProbes(context,{file:commandFiles[0],test:executionTest,kind:'provider_validation',
+    valid:'codex',invalid:['invalid','','Claude','--provider'],
+    corrupt:text=>text.replace(/^  check\(\['claude','codex','agy'\]\.includes\(values\.provider\)/m,"  check(true"),
+    observe:async (path,value)=>{
+      const parse=path===here ? parseRequest : (await load(path)).parseRequest
+      try { return parse(args.with(slot,value)).provider===value }
+      catch (error) { if (error.message==='invalid_provider') return false; throw error }
+    }})
+}
+
+function sidebarProbes({root,scratch}) {
+  const source=join(root,sidebar)
+  const app=join(root,'app')
+  const yes='confirmed run.done', no='unverified READY_TO_MERGE'
+  const run=async (folder,signal)=>{
+    const report=join(scratch,randomUUID()+'.json')
+    const options={cwd:join(folder,'apps/web'),env:{HOME:scratch,TMPDIR:scratch,PATH:process.env.PATH},signal,
+      timeout:90000,encoding:'utf8',maxBuffer:8000000}
+    try {
+      await promisify(execFile)(join(app,'node_modules/.bin/vitest'),
+        ['run',sidebarTest.slice(13),'--reporter=json','--outputFile',report],options)
+    } catch (error) { if (error.code!==1) throw error }
+    const data=JSON.parse(readFileSync(report,'utf8'))
+    const rows=data.testResults.flatMap(file=>file.assertionResults)
+    check(rows.length===data.numTotalTests && rows.length>0 && rows.every(row=>['passed','failed'].includes(row.status)),
+      'sidebar_not_executed')
+    const failed=rows.filter(row=>row.status==='failed')
+    check(data.success===(failed.length===0),'sidebar_inconsistent')
+    return {rows,failed}
+  }
+  let rendered, folder
+  const assertion=(rows,name)=>{
+    const found=rows.filter(row=>row.title.endsWith(': '+name))
+    check(found.length===1,'missing_sidebar_case')
+    return found[0].status==='passed'
+  }
+  return {
+    focused:{rules:['sidebar'],timeoutMs:120000,run:async signal=>{
+      rendered=await run(app,signal)
+      return {checks:{sidebar:rendered.rows.length},failures:rendered.failed.map(()=>({rule:'sidebar',kind:'render'}))}
+    }},
+    pair:{rule:'completion',subjects:{sidebar:name=>{
+      check(assertion(rendered.rows,name),'wrong_sidebar_state')
+      const {tone,projectStatus}=rendered.rows.find(row=>row.title.endsWith(': '+name)).meta
+      check(tone && projectStatus,'missing_sidebar_observation')
+      return {tone,projectStatus}
+    }},positive:{input:yes,expected:{tone:'done',projectStatus:'ready'}},negative:{input:no,expected:{tone:'running',projectStatus:'working'}}},
+    mutation:{source,intended:[{rule:'sidebar',kind:'false_done'}],
+      create:()=>{
+        const isolated=mkdtempSync(join(scratch,'web-'))
+        folder=join(isolated,'app')
+        for (const token of ['preview.json','web-shell.json'])
+          cpSync(join(root,'design/tokens',token),join(isolated,'design/tokens',token))
+        for (const path of ['apps/web/src','apps/web/test','apps/web/vitest.config.ts','apps/web/tsconfig.json',
+          'apps/web/package.json','tsconfig.base.json','package.json'])
+          cpSync(join(app,path),join(folder,path),{recursive:true})
+        for (const path of ['node_modules','apps/web/node_modules'])
+          symlinkSync(join(app,path),join(folder,path),'dir')
+        return join(folder,sidebar.slice(4))
+      },
+      digest:path=>digest(readFileSync(path)),
+      mutate:path=>writeFileSync(path,readFileSync(path,'utf8').replace('runs.set(run.run, run)','runs.set(run.run, { ...run, desired: "done" })')),
+      restore:path=>copyFileSync(source,path),
+      run:async (path,signal)=>{
+        const {rows,failed}=await run(folder,signal)
+        check(assertion(rows,yes),'broken_positive_control')
+        if (failed.length) check(!assertion(rows,no) && failed.every(row=>row.title.includes('only with run.done:')),'unexpected_failure')
+        return {checks:{sidebar:rows.length},failures:failed.length?[{rule:'sidebar',kind:'false_done'}]:[]}
+      },dispose:()=>rmSync(dirname(folder),{recursive:true,force:true})}
+  }
+}
+
+const catalog = [{
+  id:'stop',files:[hook,smoke],checks:every,probes:completionProbes
+},{
+  id:'adapter',files:[completion,adapterTest],checks:every,probes:adapterProbes
+},{
+  id:'sidebar',files:[sidebar,sidebarTest],checks:['focused','pair','mutation'],probes:sidebarProbes
+},{
+  id:'execution',files:commandFiles,checks:every,probes:commandProbes
+},{
+  id:'qa-selection',files:[scopeFile,scopeTest],checks:every,
+  probes:({root,scratch,base,head,changes}) => {
+    const source = join(root,scopeFile)
+    return {
+      focused:{rules:['tests'],timeoutMs:120_000,run:signal => runTests(root,scratch,[scopeTest],signal)},
+      pair:{rule:'selection',subjects:{planQa:async input => {
+        const {extra,blocked} = (await load(source)).planQa(input)
+        return {extra,blocked}
+      }},positive:{input:{changes:[samples.doc]},expected:{extra:[],blocked:false}},
+        negative:{input:{changes:[samples.policy]},expected:{extra:every,blocked:false}}},
+      property:{rules:['hold','union','order','kept','range'],run:async () => {
+        const module = await load(source), {checks,failures} = selectionFailures(module)
+        const same = JSON.stringify(module.gitChanges(base,head,root))===JSON.stringify(changes)
+        return {checks:{...checks,range:1},failures:same ? failures : [...failures,{rule:'range',kind:'changes_differ'}]}
+      }},
+      mutation:{intended:[{rule:'hold',kind:'unblocked'}],source,
+        create:from => {
+          const copy = join(mkdtempSync(join(scratch,'copy-')),'qa-scope.mjs')
+          copyFileSync(from,copy)
+          return copy
+        },
+        digest:file => digest(readFileSync(file)),
+        mutate:copy => writeFileSync(copy,readFileSync(copy,'utf8').replace('{ blocked = true;','{ blocked = false;')),
+        restore:copy => copyFileSync(source,copy),
+        run:async copy => selectionFailures(await load(copy)),
+        dispose:copy => rmSync(join(copy,'..'),{recursive:true,force:true})},
+      model:{normal:{cumulative:true},defect:{cumulative:false},
+        intended:[{rule:'hold',kind:'hold_forgotten'},{rule:'retained',kind:'check_forgotten'}],
+        rules:{safety:['hold','retained'],recovery:['recovery']},run:async model => exploreSelection(await load(source),model)}
+    }
+  }
+}]
+
+function coverage(changes, fixtures) {
+  const requested = new Map(), uncovered = new Set()
+  for (const item of changes) {
+    const extra = planQa({changes:[item],fixtures}).extra
+    for (const path of new Set([item.oldPath ?? item.path,item.path])) {
+      for (const id of extra) {
+        const target = catalog.find(entry=>entry.files.includes(path) && entry.checks.includes(id))
+        if (!target) { uncovered.add(`uncovered:${id}:${path}`); continue }
+        if (!requested.has(target)) requested.set(target,new Set())
+        requested.get(target).add(id)
+      }
+    }
+  }
+  const targets = [...requested].map(([target,ids])=>({...target,ids:[...ids]}))
+  return {targets,uncovered:[...uncovered].sort()}
+}
+
+function handlersFor(targets, ids, context) {
+  const built = targets.map(target => ({...target,handlers:target.probes(context)}))
+  const files = [...new Set([commandFiles[0],...targets.flatMap(target => target.files)])]
+  const tools = {node:process.version,...Object.fromEntries(files.map(file => [file,digest(readFileSync(join(context.root,file)))]))}
+  return Object.fromEntries(ids.map(id => {
+    const owners=built.filter(target=>target.ids.includes(id))
+    check(owners.length && owners.every(target=>target.handlers[id]),'missing_handler')
+    return [id,{command:`qa-execute ${id} ${owners.map(target=>target.id).join(',')}`,tools,
+      probes:owners.map(target=>target.handlers[id])}]
+  }))
+}
+
+export function parseRequest([action, ...rest]) {
+  check(action==='run' && rest.length===flags.length*2,'invalid_arguments')
+  const values = {}
+  for (let i=0;i<rest.length;i+=2) {
+    check(flags.includes(rest[i]) && !Object.hasOwn(values,rest[i].slice(2)),'invalid_arguments')
+    values[rest[i].slice(2)] = rest[i+1]
+  }
+  check(commit.test(values.base) && commit.test(values.head),'invalid_commit')
+  check(['claude','codex','agy'].includes(values.provider),'invalid_provider')
+  check(taskId.test(values.task),'invalid_task')
+  check(values.evidence.startsWith('/'),'invalid_evidence_folder')
+  return values
+}
+
+function bind({base,head,evidence}, cwd) {
+  let root, folder
+  try { root = realpathSync(git(realpathSync(cwd),'rev-parse','--show-toplevel').trim()) } catch { throw new Error('repository_unavailable') }
+  check(here===join(root,'tools/local-verification/qa-execute.mjs'),'foreign_checkout')
+  try { folder = realpathSync(evidence) } catch { throw new Error('missing_evidence_folder') }
+  check(!(folder+'/').startsWith(root+'/'),'evidence_inside_checkout')
+  try { git(root,'merge-base','--is-ancestor',base,head) } catch { throw new Error('base_not_ancestor') }
+  return {root,folder}
+}
+
+export async function executeQa(request, cwd) {
+  const started = performance.now(), {base,head,provider,task} = request
+  const {root,folder} = bind(request,cwd)
+  const changes = gitChanges(base,head,root), record = select({base,head},root), {extra,blocked} = record.selection
+  const touched = git(root,'diff-tree','-r','--name-only','--no-renames','--ignore-submodules=none','-z',base,head,'--').split('\0').filter(Boolean)
+  const known = new Set(changes.flatMap(({path,oldPath}) => [path,oldPath]))
+  const {targets,uncovered} = coverage(changes,fixtureList(base,root))
+  const holds = [...uncovered,touched.every(path => known.has(path)) ? null : 'changes_mismatch',
+    touched.some(executor) && extra.length!==every.length ? 'selector_weakened' : null].filter(Boolean)
+  if (targets.some(target=>target.ids.some(id=>!extra.includes(id)))) holds.push('selection_mismatch')
+  const selectionMs = elapsed(started), scratch = mkdtempSync(join(folder,'work-'))
+  let report
+  try {
+    const handlers = holds.length || blocked || !extra.length ? {} : handlersFor(targets,extra,{root,scratch,base,head,changes})
+    report = await runQa({record,cwd:root,handlers,evidence:folder,session:{provider,runId:task,live:false}})
+  } finally {
+    rmSync(scratch,{recursive:true,force:true})
+  }
+  const idle = !extra.length && !blocked && !holds.length && report.reasons.length===1 && report.reasons[0]==='no_required_checks'
+  const state = idle ? 'not_needed' : report.verdict==='green' && !holds.length ? 'passed' : 'held'
+  const result = {
+    scope:'additional-local-checks',authoritative:false,state,reasons:idle ? [] : [...new Set([...holds,...report.reasons])],
+    task:{provider,id:task},base,head,record:record.id,selected:extra,targets:targets.map(({id}) => id),
+    coverage:targets.map(({id,ids})=>({target:id,checks:ids})),
+    requiredChecks:{status:'not_executed_here',ids:existingChecks},
+    metrics:{changes:changes.length,selected:extra.length,started:report.counts.started,shared:report.counts.shared,
+      passed:report.counts.passed,failed:report.counts.failed,blocked:report.counts.blocked,missing:report.counts.missing,
+      executed:report.checks.reduce((sum,item) => sum+item.executed,0),selectionMs,
+      probeMs:report.checks.reduce((sum,item) => sum+(item.runMs ?? 0),0),totalMs:elapsed(started),modelCalls:0,tokens:null},
+    report:report.evidence
+  }
+  const body = JSON.stringify(result)+'\n', path = join(folder,`qa-execute-${randomUUID()}.json`)
+  writeFileSync(path,body,{flag:'wx',mode:0o600,flush:true})
+  return {...result,reasons:result.reasons.slice(0,10),reasonCount:result.reasons.length,evidence:{path,sha256:digest(body)}}
+}
+
+if (process.argv[1] && pathToFileURL(realpathSync(process.argv[1])).href===import.meta.url) {
+  try {
+    const result = await executeQa(parseRequest(process.argv.slice(2)),process.cwd())
+    console.log(JSON.stringify(result))
+    process.exitCode = result.state==='held' ? 1 : 0
+  } catch (error) {
+    console.error(/^[a-z_]+$/.test(error.message) ? error.message : 'qa_execute_failed')
+    process.exitCode = 2
+  }
+}
