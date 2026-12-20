@@ -39,6 +39,7 @@ import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -462,5 +463,53 @@ class ProjectSessionSubagentViewModelAndUiTest {
 
         vm.resetConnection()
         assertTrue(vm.state.value.subagents.items.isEmpty())
+    }
+
+    @Test
+    fun viewModelDisconnectDuringInFlightLoadStillCompletesLoadingWithStrippedControlIds() = runTest(testDispatcher) {
+        val pendingLoad = CompletableDeferred<Result<ProjectSessionDetail>>()
+        val staleChild = SubagentItem(
+            itemId = "sub-1",
+            sessionId = "sess-1",
+            childThreadId = "c1",
+            title = "자식 1",
+            status = SubagentStatus.IN_PROGRESS,
+            controllable = true,
+            controlId = "ctrl-stale-from-before-drop",
+        )
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> = pendingLoad.await()
+            override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
+                Result.success("queued")
+        }
+        val rt = FakeRealtimeRepo()
+        val vm = ProjectSessionViewModel(
+            repository = repo,
+            realtimeRepository = rt,
+            hostRepository = FakeHostRepo(MobileScope.MOBILE_STANDARD.wire),
+        )
+
+        vm.openSession("sess-1", "proj")
+        runCurrent()
+        assertTrue(vm.state.value.isLoading)
+
+        rt.events.emit(DeskRealtimeEvent.Disconnected("ws_failure", 1_000L))
+        runCurrent()
+
+        pendingLoad.complete(
+            Result.success(
+                ProjectSessionDetail(
+                    session = ProjectSessionSummary(sessionId = "sess-1", projectId = "proj-1", title = "부모", status = "running"),
+                    subagents = persistentListOf(staleChild),
+                ),
+            ),
+        )
+        runCurrent()
+
+        assertEquals(false, vm.state.value.isLoading)
+        assertEquals(1, vm.state.value.subagents.items.size)
+        assertNull(vm.state.value.subagents.items.single().controlId)
+        assertEquals(false, vm.state.value.subagents.items.single().controllable)
+        vm.closeSession("sess-1")
     }
 }
