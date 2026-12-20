@@ -5,6 +5,7 @@ import com.agentflow.mobile.core.model.BotToolActivity
 import com.agentflow.mobile.core.model.DeskRealtimeEvent
 import com.agentflow.mobile.core.model.RoomMessage
 import com.agentflow.mobile.core.model.RoomProgressState
+import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.network.dto.BotToolEventListSerializer
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
@@ -141,11 +142,60 @@ object DeskRealtimeEventParser {
                 )
             }
 
+            "agent.item.started", "agent.item.updated" -> {
+                val itemObj = payload["item"] as? JsonObject
+                val kind = itemObj?.optionalString("kind")?.lowercase().orEmpty()
+                val sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty()
+                if (itemObj == null || sessionId.isEmpty() || kind != "subagent") {
+                    null
+                } else {
+                    val parentThreadId = payload.optionalString("threadId").orEmpty()
+                    val parsed = SubagentJsonParser.parseSubagentItem(
+                        obj = itemObj,
+                        sessionId = sessionId,
+                        parentThreadId = parentThreadId,
+                        position = payload.optionalInt("position") ?: 0,
+                        createdAtEpochMs = timestampMs,
+                        updatedAtEpochMs = timestampMs,
+                        allowControlId = true,
+                    )
+                    parsed?.let {
+                        DeskRealtimeEvent.SubagentItemUpdated(
+                            sessionId = sessionId,
+                            eventType = type,
+                            item = it,
+                            timestampEpochMs = timestampMs,
+                        )
+                    }
+                }
+            }
+
             "agent.item.completed" -> {
                 val itemObj = payload["item"] as? JsonObject
                 val kind = itemObj?.optionalString("kind")?.lowercase().orEmpty()
                 val sessionId = payload.optionalString("sessionId") ?: envelopeSessionId.orEmpty()
-                if (sessionId.isEmpty() || kind !in setOf("assistant_message", "agent_message", "user_message", "error")) {
+                if (sessionId.isEmpty()) {
+                    null
+                } else if (itemObj != null && kind == "subagent") {
+                    val parentThreadId = payload.optionalString("threadId").orEmpty()
+                    val parsed = SubagentJsonParser.parseSubagentItem(
+                        obj = itemObj,
+                        sessionId = sessionId,
+                        parentThreadId = parentThreadId,
+                        position = payload.optionalInt("position") ?: 0,
+                        createdAtEpochMs = timestampMs,
+                        updatedAtEpochMs = timestampMs,
+                        allowControlId = false,
+                    )
+                    parsed?.let {
+                        DeskRealtimeEvent.SubagentItemUpdated(
+                            sessionId = sessionId,
+                            eventType = type,
+                            item = it,
+                            timestampEpochMs = timestampMs,
+                        )
+                    }
+                } else if (kind !in setOf("assistant_message", "agent_message", "user_message", "error")) {
                     null
                 } else {
                     DeskRealtimeEvent.SessionUpdated(

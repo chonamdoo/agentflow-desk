@@ -50,6 +50,9 @@ import com.agentflow.mobile.core.model.PrimaryUiLabels
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.SubagentControlPolicy
+import com.agentflow.mobile.core.model.SubagentItem
+import com.agentflow.mobile.core.model.SubagentJsonParser
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.QaArtifact
 import com.agentflow.mobile.core.model.QaAttempt
@@ -1024,8 +1027,7 @@ object DeskMappers {
     fun mapSessionDetail(dto: SessionDetailResponseDto, fallbackSessionId: String): ProjectSessionDetail {
         val sessionDto = dto.session ?: SessionDto(id = fallbackSessionId)
         val session = mapProjectSession(sessionDto)
-        val seenIds = mutableSetOf<String>()
-        val messages = dto.items
+        val sortedItems = dto.items
             .sortedWith(
                 compareBy<SessionItemDto>(
                     { it.position },
@@ -1033,6 +1035,8 @@ object DeskMappers {
                     { it.turnId },
                 ),
             )
+        val seenIds = mutableSetOf<String>()
+        val messages = sortedItems
             .mapIndexedNotNull { index, item ->
                 mapSessionItem(item)?.let { mapped ->
                     val uniqueId = if (seenIds.add(mapped.messageId)) {
@@ -1044,9 +1048,37 @@ object DeskMappers {
                 }
             }
             .toImmutableList()
+        val threadsById = dto.threads
+            .filter { it.id.isNotBlank() && (it.sessionId.isBlank() || it.sessionId == session.sessionId) }
+            .associateBy { it.id }
+        val subagentsById = linkedMapOf<String, SubagentItem>()
+        for (entry in sortedItems) {
+            if (entry.sessionId.isNotBlank() && entry.sessionId != session.sessionId) continue
+            val obj = entry.item as? JsonObject ?: continue
+            val childThreadId = obj["childThreadId"].primitiveContentOrNull()?.trim().orEmpty()
+            val threadMeta = threadsById[childThreadId]
+            val createdMs = parseInstantMs(entry.createdAt) ?: parseInstantMs(entry.updatedAt) ?: 0L
+            val updatedMs = parseInstantMs(entry.updatedAt) ?: createdMs
+            val parsed = SubagentJsonParser.parseSubagentItem(
+                obj = obj,
+                sessionId = session.sessionId,
+                parentThreadId = entry.threadId.ifBlank { threadMeta?.parentThreadId.orEmpty() },
+                position = entry.position,
+                createdAtEpochMs = createdMs,
+                updatedAtEpochMs = updatedMs,
+                threadTitle = threadMeta?.title,
+                threadAgentType = threadMeta?.agentType,
+                allowControlId = true,
+            ) ?: continue
+            subagentsById[parsed.itemId] = parsed
+        }
+        val validatedSubagents = SubagentControlPolicy
+            .validateControls(session.sessionId, subagentsById.values.toList())
+            .toImmutableList()
         return ProjectSessionDetail(
             session = session,
             messages = messages,
+            subagents = validatedSubagents,
         )
     }
 
