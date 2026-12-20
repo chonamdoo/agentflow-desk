@@ -94,16 +94,38 @@ for (const theme of ["light", "dark"] as const) {
         .toBe(theme === "dark");
       for (const width of [1280, 360]) {
         await page.setViewportSize({ width, height: 800 });
+        await expect(page.locator('[data-e810-shell="true"]')).toHaveAttribute(
+          "data-shell-chrome",
+          width === 1280 ? "desktop-footer" : "route-footer",
+        );
         await expect(add).toBeVisible();
         await expect(submit).toBeVisible();
         await expect(add).toHaveCSS("width", width === 1280 ? "36px" : "40px");
         const label = form.locator(".message-tools span[title]");
         const meter = form.locator('[data-composer-picker="context"]');
         await expect(meter).toBeVisible();
-        const boxes = await Promise.all([add, label, meter, submit].map((el) => el.boundingBox()));
+        await expect(label).toBeVisible();
+        const boxes = await form.evaluate(async (node) => {
+          const transitions = node
+            .getAnimations({ subtree: true })
+            .filter((animation) => animation instanceof CSSTransition);
+          await Promise.allSettled(transitions.map((animation) => animation.finished));
+          return [
+            '[data-testid="bot-attach-btn"]',
+            ".message-tools span[title]",
+            '[data-composer-picker="context"]',
+            '[data-testid="bot-run-submit-btn"]',
+          ].map((selector) => {
+            const controls = node.querySelectorAll(selector);
+            if (controls.length !== 1) throw new Error(`Expected one control: ${selector}`);
+            const rect = controls[0]?.getBoundingClientRect();
+            if (!rect || rect.width <= 0 || rect.height <= 0)
+              throw new Error(`Hidden control: ${selector}`);
+            return { x: rect.x, width: rect.width };
+          });
+        });
         let right = 0;
         for (const box of boxes) {
-          if (!box) throw new Error("Missing composer control");
           expect(box.x).toBeGreaterThanOrEqual(right - 0.5);
           right = box.x + box.width;
           expect(right).toBeLessThanOrEqual(width);
