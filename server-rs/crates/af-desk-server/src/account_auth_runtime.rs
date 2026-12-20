@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -485,9 +484,55 @@ pub enum AuthCommitOutcome {
     RejectedOrgMismatch { expected: String, observed: String },
 }
 
+const MAX_RETRY_WAIT_SECS: u64 = 86_400;
+
+fn safe_add_secs(base: DateTime<Utc>, secs: u64) -> DateTime<Utc> {
+    let clamped = secs.min(MAX_RETRY_WAIT_SECS) as i64;
+    base.checked_add_signed(TimeDelta::seconds(clamped))
+        .unwrap_or(base)
+}
+
 struct InFlightAuthCheck {
     notify: Arc<Notify>,
-    result: Mutex<Option<AuthCheckResult>>,
+    result: Mutex<Option<AuthCommitOutcome>>,
+}
+
+struct AuthCheckInFlightGuard<'a> {
+    in_flight: &'a Mutex<HashMap<AuthCheckKey, Arc<InFlightAuthCheck>>>,
+    key: AuthCheckKey,
+    slot: Arc<InFlightAuthCheck>,
+}
+
+impl Drop for AuthCheckInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.in_flight.lock()
+            && map
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+        {
+            map.remove(&self.key);
+        }
+        self.slot.notify.notify_waiters();
+    }
+}
+
+struct UsageFetchInFlightGuard<'a> {
+    in_flight: &'a Mutex<HashMap<UsageCacheKey, Arc<InFlightUsageFetch>>>,
+    key: UsageCacheKey,
+    slot: Arc<InFlightUsageFetch>,
+}
+
+impl Drop for UsageFetchInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.in_flight.lock()
+            && map
+                .get(&self.key)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.slot))
+        {
+            map.remove(&self.key);
+        }
+        self.slot.notify.notify_waiters();
+    }
 }
 
 struct AccountAuthTracker {
@@ -710,7 +755,7 @@ impl AuthCheckCoordinator {
                 let retry_after = result.retry_after_secs.unwrap_or(0);
                 let delay = base_delay.max(provider_floor_secs).max(retry_after);
                 entry.backoff_attempt = entry.backoff_attempt.saturating_add(1);
-                entry.next_retry_at = Some(self.clock.now() + TimeDelta::seconds(delay as i64));
+                entry.next_retry_at = Some(safe_add_secs(self.clock.now(), delay));
             } else {
                 entry.next_retry_at = None;
             }
@@ -758,8 +803,7 @@ impl AuthCheckCoordinator {
             let notified = slot.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let already = slot.result.lock().ok().and_then(|g| g.clone());
-            let res = match already {
+            let outcome = match slot.result.lock().ok().and_then(|g| g.clone()) {
                 Some(r) => r,
                 None => {
                     notified.await;
@@ -767,39 +811,45 @@ impl AuthCheckCoordinator {
                         .lock()
                         .ok()
                         .and_then(|g| g.clone())
-                        .unwrap_or(AuthCheckResult {
-                            account_id: key.account_id.clone(),
-                            auth_generation: key.auth_generation,
-                            verification_state: AccountVerificationState::Unverified,
-                            isolation_status: AccountIsolationStatus::Unverified,
-                            identity_source: AccountIdentitySource::None,
-                            identity_subject: None,
-                            identity_org: None,
-                            failure_class: Some(AccountFailureClass::AuthCheckDelayed),
-                            error_message: Some("Concurrent auth check cancelled".to_string()),
-                            retry_after_secs: None,
+                        .unwrap_or_else(|| {
+                            AuthCommitOutcome::Committed(AuthCheckResult {
+                                account_id: key.account_id.clone(),
+                                auth_generation: key.auth_generation,
+                                verification_state: AccountVerificationState::Unverified,
+                                isolation_status: AccountIsolationStatus::Unverified,
+                                identity_source: AccountIdentitySource::None,
+                                identity_subject: None,
+                                identity_org: None,
+                                failure_class: Some(AccountFailureClass::AuthCheckDelayed),
+                                error_message: Some("Concurrent auth check cancelled".to_string()),
+                                retry_after_secs: None,
+                            })
                         })
                 }
             };
-            return if res.auth_generation < self.current_generation(&key.account_id) {
-                AuthCommitOutcome::RejectedStaleGeneration {
-                    expected: self.current_generation(&key.account_id),
-                    observed: res.auth_generation,
+            let current_gen = self.current_generation(&key.account_id);
+            return match outcome {
+                AuthCommitOutcome::Committed(ref res) if res.auth_generation < current_gen => {
+                    AuthCommitOutcome::RejectedStaleGeneration {
+                        expected: current_gen,
+                        observed: res.auth_generation,
+                    }
                 }
-            } else {
-                AuthCommitOutcome::Committed(res)
+                other => other,
             };
         }
 
+        let _guard = AuthCheckInFlightGuard {
+            in_flight: &self.in_flight,
+            key: key.clone(),
+            slot: Arc::clone(&slot),
+        };
         let res = run().await;
+        let outcome = self.commit_result(&key.account_id, res, provider_floor_secs);
         if let Ok(mut guard) = slot.result.lock() {
-            *guard = Some(res.clone());
+            *guard = Some(outcome.clone());
         }
-        if let Ok(mut map) = self.in_flight.lock() {
-            map.remove(&key);
-        }
-        slot.notify.notify_waiters();
-        self.commit_result(&key.account_id, res, provider_floor_secs)
+        outcome
     }
 }
 
@@ -927,10 +977,10 @@ impl UsageQueryCache {
         if let Ok(guard) = self.entries.lock()
             && let Some(entry) = guard.get(&key)
         {
-            let reset_elapsed = entry.resets_at.is_some_and(|r| now >= r);
-            if !reset_elapsed && now < entry.next_fetch_allowed_at {
+            if now < entry.next_fetch_allowed_at {
                 return entry.snapshot.clone();
             }
+            let reset_elapsed = entry.resets_at.is_some_and(|r| now >= r);
             if !manual_refresh && entry.terminal_no_auto_retry && !reset_elapsed {
                 return entry.snapshot.clone();
             }
@@ -966,6 +1016,11 @@ impl UsageQueryCache {
                 .unwrap_or_else(|| UsagePolicySnapshot::unavailable("fetch_failed", min_interval));
         }
 
+        let _guard = UsageFetchInFlightGuard {
+            in_flight: &self.in_flight,
+            key: key.clone(),
+            slot: Arc::clone(&slot),
+        };
         let outcome = fetcher().await;
         let finished_at = self.clock.now();
         let prev_fetched_at = self
@@ -978,7 +1033,7 @@ impl UsageQueryCache {
             .retry_after_secs
             .unwrap_or(min_interval)
             .max(min_interval);
-        let next_allowed = finished_at + TimeDelta::seconds(wait_secs as i64);
+        let next_allowed = safe_add_secs(finished_at, wait_secs);
         let resets_dt = outcome
             .resets_at
             .as_deref()
@@ -1037,10 +1092,6 @@ impl UsageQueryCache {
         if let Ok(mut guard) = slot.result.lock() {
             *guard = Some(snapshot.clone());
         }
-        if let Ok(mut map) = self.in_flight.lock() {
-            map.remove(&key);
-        }
-        slot.notify.notify_waiters();
         snapshot
     }
 }
@@ -1048,22 +1099,32 @@ impl UsageQueryCache {
 pub fn parse_retry_after_seconds(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
     if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(secs);
+        return Some(secs.min(MAX_RETRY_WAIT_SECS));
     }
     if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
         let delta = dt.with_timezone(&Utc).signed_duration_since(Utc::now());
-        return Some(delta.num_seconds().max(0) as u64);
+        return Some((delta.num_seconds().max(0) as u64).min(MAX_RETRY_WAIT_SECS));
+    }
+    for prefix in ["retry-after:", "retry_after:", "retry after "] {
+        if let Some(pos) = trimmed.to_ascii_lowercase().find(prefix) {
+            let tail = &trimmed[pos + prefix.len()..];
+            let digits: String = tail
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(secs) = digits.parse::<u64>() {
+                return Some(secs.min(MAX_RETRY_WAIT_SECS));
+            }
+        }
     }
     None
-}
-
-pub fn is_valid_duration_floor(secs: u64) -> Duration {
-    Duration::from_secs(secs.max(DEFAULT_USAGE_MIN_INTERVAL_SECS))
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     use super::*;
 
@@ -1367,5 +1428,165 @@ mod tests {
             })
             .await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_leader_wakes_followers_and_follower_sees_org_mismatch_rejection() {
+        let start = DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let clock = Arc::new(ManualRuntimeClock::new(start));
+        let coord = Arc::new(AuthCheckCoordinator::with_clock(clock.clone()));
+        let key = AuthCheckKey {
+            host_id: "h1".to_string(),
+            owner_id: "o1".to_string(),
+            provider: "claude".to_string(),
+            account_id: "acc-cancel".to_string(),
+            profile_dir: "profiles/acc-cancel".to_string(),
+            auth_generation: 1,
+        };
+
+        let leader_started = Arc::new(Notify::new());
+        let c1 = Arc::clone(&coord);
+        let k1 = key.clone();
+        let ls = Arc::clone(&leader_started);
+        let leader = tokio::spawn(async move {
+            c1.coalesce_check(k1, 0, || async move {
+                ls.notify_one();
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                AuthCheckResult {
+                    account_id: "acc-cancel".to_string(),
+                    auth_generation: 1,
+                    verification_state: AccountVerificationState::Verified,
+                    isolation_status: AccountIsolationStatus::IsolatedVerified,
+                    identity_source: AccountIdentitySource::CliStatus,
+                    identity_subject: None,
+                    identity_org: None,
+                    failure_class: None,
+                    error_message: None,
+                    retry_after_secs: None,
+                }
+            })
+            .await
+        });
+        leader_started.notified().await;
+
+        let c2 = Arc::clone(&coord);
+        let k2 = key.clone();
+        let follower = tokio::spawn(async move {
+            c2.coalesce_check(k2, 0, || async move {
+                panic!("follower must not run leader closure while leader is active");
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        leader.abort();
+        let follower_res = tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower must wake when leader is cancelled")
+            .expect("join");
+        assert!(matches!(
+            follower_res,
+            AuthCommitOutcome::Committed(ref r)
+                if r.verification_state == AccountVerificationState::Unverified
+        ));
+
+        coord.pin_expected_identity(
+            "acc-org",
+            Some("u1@example.com".to_string()),
+            Some("org-good".to_string()),
+        );
+        let org_key = AuthCheckKey {
+            host_id: "h1".to_string(),
+            owner_id: "o1".to_string(),
+            provider: "claude".to_string(),
+            account_id: "acc-org".to_string(),
+            profile_dir: "profiles/acc-org".to_string(),
+            auth_generation: 1,
+        };
+        let ca = Arc::clone(&coord);
+        let ka = org_key.clone();
+        let cb = Arc::clone(&coord);
+        let kb = org_key;
+        let (out_a, out_b) = tokio::join!(
+            ca.coalesce_check(ka, 0, || async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                AuthCheckResult {
+                    account_id: "acc-org".to_string(),
+                    auth_generation: 1,
+                    verification_state: AccountVerificationState::Verified,
+                    isolation_status: AccountIsolationStatus::IsolatedVerified,
+                    identity_source: AccountIdentitySource::CliStatus,
+                    identity_subject: Some("u1@example.com".to_string()),
+                    identity_org: Some("org-bad".to_string()),
+                    failure_class: None,
+                    error_message: None,
+                    retry_after_secs: None,
+                }
+            }),
+            cb.coalesce_check(kb, 0, || async {
+                AuthCheckResult {
+                    account_id: "acc-org".to_string(),
+                    auth_generation: 1,
+                    verification_state: AccountVerificationState::Verified,
+                    isolation_status: AccountIsolationStatus::IsolatedVerified,
+                    identity_source: AccountIdentitySource::CliStatus,
+                    identity_subject: Some("u1@example.com".to_string()),
+                    identity_org: Some("org-bad".to_string()),
+                    failure_class: None,
+                    error_message: None,
+                    retry_after_secs: None,
+                }
+            })
+        );
+        assert!(matches!(
+            out_a,
+            AuthCommitOutcome::RejectedOrgMismatch { .. }
+        ));
+        assert!(matches!(
+            out_b,
+            AuthCommitOutcome::RejectedOrgMismatch { .. }
+        ));
+
+        let cache = UsageQueryCache::with_clock(clock.clone());
+        let ukey = UsageCacheKey {
+            host_id: "h1".to_string(),
+            provider: "claude".to_string(),
+            account_id: "acc-past-reset".to_string(),
+            auth_generation: 1,
+            window_scope: "default".to_string(),
+        };
+        let fetch_count = Arc::new(AtomicUsize::new(0));
+        let fc1 = Arc::clone(&fetch_count);
+        let _ = cache
+            .get_or_fetch(ukey.clone(), 60, false, || async move {
+                fc1.fetch_add(1, Ordering::SeqCst);
+                UsageFetchOutcome {
+                    data_source: "official_cli".to_string(),
+                    resets_at: Some("2020-01-01T00:00:00Z".to_string()),
+                    unavailable_reason: None,
+                    retry_after_secs: Some(u64::MAX),
+                    succeeded: true,
+                }
+            })
+            .await;
+        let fc2 = Arc::clone(&fetch_count);
+        let _ = cache
+            .get_or_fetch(ukey, 60, true, || async move {
+                fc2.fetch_add(1, Ordering::SeqCst);
+                UsageFetchOutcome {
+                    data_source: "official_cli".to_string(),
+                    resets_at: None,
+                    unavailable_reason: None,
+                    retry_after_secs: None,
+                    succeeded: true,
+                }
+            })
+            .await;
+        assert_eq!(
+            fetch_count.load(Ordering::SeqCst),
+            1,
+            "past resets_at must never bypass min-interval or Retry-After floor"
+        );
     }
 }

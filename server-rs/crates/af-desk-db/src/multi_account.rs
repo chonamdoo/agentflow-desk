@@ -321,6 +321,49 @@ fn value_mentions_account_id(val: &Value, account_id: &str) -> bool {
     }
 }
 
+fn bound_bots_for_account_on_conn(
+    conn: &Connection,
+    account_id: &str,
+) -> Result<Vec<(String, String)>, DbError> {
+    if !table_exists_on_conn(conn, "bots")? || !table_exists_on_conn(conn, "provider_bindings")? {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if table_exists_on_conn(conn, "bot_route_steps")? {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT b.bot_id, b.display_name
+             FROM bots b
+             LEFT JOIN provider_bindings pb ON pb.binding_id = b.binding_id
+             LEFT JOIN bot_route_steps brs ON brs.bot_id = b.bot_id
+             LEFT JOIN provider_bindings rpb ON rpb.binding_id = brs.binding_id
+             WHERE b.state != 'archived'
+               AND (pb.account_id = ?1 OR rpb.account_id = ?1)
+             ORDER BY b.bot_id ASC",
+        )?;
+        let rows = stmt.query_map([account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT b.bot_id, b.display_name
+             FROM bots b
+             JOIN provider_bindings pb ON pb.binding_id = b.binding_id
+             WHERE b.state != 'archived' AND pb.account_id = ?1
+             ORDER BY b.bot_id ASC",
+        )?;
+        let rows = stmt.query_map([account_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
 impl DeskDb {
     pub fn bump_provider_account_auth_generation(&self, id: &str) -> Result<i64, DbError> {
         let aid = id.to_string();
@@ -442,89 +485,55 @@ impl DeskDb {
                 }
             }
 
-            let mut bound_bot_ids = Vec::new();
-            if table_exists_on_conn(conn, "bots")? {
-                let bot_stmt = conn.prepare(
-                    "SELECT bot_id, display_name, provider_account_id, routines_json FROM bots WHERE state != 'archived'",
-                );
-                if let Ok(mut stmt) = bot_stmt
-                    && let Ok(rows) = stmt.query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                        ))
-                    })
-                {
-                    for row in rows.flatten() {
-                        let (bot_id, bot_name, bot_acc, routines_json) = row;
-                        if bot_acc.as_deref() == Some(aid.as_str()) {
-                            bound_bot_ids.push(bot_id.clone());
-                            if let Some(raw_routines) = routines_json
-                                && let Ok(Value::Array(arr)) =
-                                    serde_json::from_str::<Value>(&raw_routines)
-                            {
-                                for routine in arr {
-                                    let r_id = routine
-                                        .get("id")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or(&bot_id)
-                                        .to_string();
-                                    let r_name = routine
-                                        .get("name")
-                                        .or_else(|| routine.get("title"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or(&bot_name)
-                                        .to_string();
-                                    let schedule = routine
-                                        .get("cron")
-                                        .or_else(|| routine.get("schedule"))
-                                        .and_then(Value::as_str)
-                                        .map(ToString::to_string);
-                                    affected_scheduled_jobs.push(AccountImpactScheduledJob {
-                                        id: r_id.clone(),
-                                        name: r_name.clone(),
-                                        bot_id: Some(bot_id.clone()),
-                                        schedule,
-                                    });
-                                    affected_automations.push(AccountImpactAutomation {
-                                        id: r_id,
-                                        kind: "routine".to_string(),
-                                        name: r_name,
-                                    });
-                                }
-                            }
-                        }
+            let bound_bots = bound_bots_for_account_on_conn(conn, &aid)?;
+            let bound_bot_ids: Vec<String> =
+                bound_bots.iter().map(|(bot_id, _)| bot_id.clone()).collect();
+            if table_exists_on_conn(conn, "trigger_routine_state")? {
+                let mut stmt = conn.prepare(
+                    "SELECT routine_id FROM trigger_routine_state WHERE bot_id = ?1 ORDER BY routine_id ASC",
+                )?;
+                for (bot_id, bot_name) in &bound_bots {
+                    let rows = stmt.query_map([bot_id], |r| r.get::<_, String>(0))?;
+                    for row_res in rows {
+                        let routine_id = row_res?;
+                        let label = format!("{bot_name}: {routine_id}");
+                        affected_scheduled_jobs.push(AccountImpactScheduledJob {
+                            id: routine_id.clone(),
+                            name: label.clone(),
+                            bot_id: Some(bot_id.clone()),
+                            schedule: None,
+                        });
+                        affected_automations.push(AccountImpactAutomation {
+                            id: routine_id,
+                            kind: "routine".to_string(),
+                            name: label,
+                        });
                     }
                 }
             }
 
             if table_exists_on_conn(conn, "workflow_definitions")? {
-                let wf_stmt = conn.prepare(
+                let mut stmt = conn.prepare(
                     "SELECT workflow_id, name, definition_json FROM workflow_definitions",
-                );
-                if let Ok(mut stmt) = wf_stmt
-                    && let Ok(rows) = stmt.query_map([], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    })
-                {
-                    for row in rows.flatten() {
-                        let (wf_id, name, def_json) = row;
-                        let mentions_bot = bound_bot_ids
-                            .iter()
-                            .any(|bid| def_json.contains(bid.as_str()));
-                        if json_mentions_account_id(&def_json, &aid) || mentions_bot {
-                            affected_automations.push(AccountImpactAutomation {
-                                id: wf_id,
-                                kind: "workflow".to_string(),
-                                name,
-                            });
-                        }
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row_res in rows {
+                    let (wf_id, name, def_json) = row_res?;
+                    let mentions_bot = bound_bot_ids
+                        .iter()
+                        .any(|bid| def_json.contains(bid.as_str()));
+                    if json_mentions_account_id(&def_json, &aid) || mentions_bot {
+                        affected_automations.push(AccountImpactAutomation {
+                            id: wf_id,
+                            kind: "workflow".to_string(),
+                            name,
+                        });
                     }
                 }
             }
@@ -536,8 +545,7 @@ impl DeskDb {
                      WHERE s.account_id = ?1 AND t.status IN ('running', 'queued')",
                     [&aid],
                     |r| r.get(0),
-                )
-                .unwrap_or(0)
+                )?
             } else {
                 0
             };
@@ -545,13 +553,11 @@ impl DeskDb {
             let mut bot_running_turns: i64 = 0;
             if table_exists_on_conn(conn, "bot_runs")? {
                 for bot_id in &bound_bot_ids {
-                    let count: i64 = conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND state IN ('RUNNING', 'QUEUED', 'WAITING_APPROVAL')",
-                            [bot_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND state IN ('RUNNING', 'QUEUED', 'WAITING_APPROVAL')",
+                        [bot_id],
+                        |r| r.get(0),
+                    )?;
                     bot_running_turns += count;
                 }
             }
@@ -564,8 +570,7 @@ impl DeskDb {
                          WHERE s.account_id = ?1 AND a.status = 'pending'",
                         [&aid],
                         |r| r.get(0),
-                    )
-                    .unwrap_or(0)
+                    )?
                 } else {
                     0
                 };
@@ -573,32 +578,27 @@ impl DeskDb {
             let mut bot_pending_approvals: i64 = 0;
             if table_exists_on_conn(conn, "bot_approvals")? {
                 for bot_id in &bound_bot_ids {
-                    let count: i64 = conn
-                        .query_row(
-                            "SELECT COUNT(*) FROM bot_approvals WHERE bot_id = ?1 AND status = 'pending'",
-                            [bot_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM bot_approvals WHERE bot_id = ?1 AND status = 'pending'",
+                        [bot_id],
+                        |r| r.get(0),
+                    )?;
                     bot_pending_approvals += count;
                 }
             }
 
-            let session_count: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sessions WHERE account_id = ?1",
-                    [&aid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
+            let session_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE account_id = ?1",
+                [&aid],
+                |r| r.get(0),
+            )?;
 
             let usage_ledger_count: i64 = if table_exists_on_conn(conn, "usage_ledger")? {
                 conn.query_row(
                     "SELECT COUNT(*) FROM usage_ledger WHERE account_id = ?1",
                     [&aid],
                     |r| r.get(0),
-                )
-                .unwrap_or(0)
+                )?
             } else {
                 0
             };
@@ -608,8 +608,7 @@ impl DeskDb {
                     "SELECT COUNT(*) FROM rate_limit_windows WHERE account_id = ?1",
                     [&aid],
                     |r| r.get(0),
-                )
-                .unwrap_or(0)
+                )?
             } else {
                 0
             };
@@ -636,6 +635,80 @@ impl DeskDb {
                 },
             })
         })
+    }
+
+    pub fn assert_provider_account_idle_on_tx(
+        tx: &rusqlite::Connection,
+        account_id: &str,
+    ) -> Result<(), DbError> {
+        if table_exists_on_conn(tx, "turns")? {
+            let running: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM turns t
+                 JOIN sessions s ON s.id = t.session_id
+                 WHERE s.account_id = ?1 AND t.status IN ('running', 'queued')",
+                [account_id],
+                |r| r.get(0),
+            )?;
+            if running > 0 {
+                return Err(DbError::Conflict {
+                    code: "account_switch_blocked",
+                    message: "turn_running".to_string(),
+                });
+            }
+        }
+        if table_exists_on_conn(tx, "session_tool_approvals")? {
+            let pending: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM session_tool_approvals a
+                 JOIN sessions s ON s.id = a.session_id
+                 WHERE s.account_id = ?1 AND a.status = 'pending'",
+                [account_id],
+                |r| r.get(0),
+            )?;
+            if pending > 0 {
+                return Err(DbError::Conflict {
+                    code: "account_switch_blocked",
+                    message: "approval_pending".to_string(),
+                });
+            }
+        }
+        let bound_bots = bound_bots_for_account_on_conn(tx, account_id)?;
+        if !bound_bots.is_empty() {
+            if table_exists_on_conn(tx, "bot_runs")? {
+                for (bot_id, _) in &bound_bots {
+                    let count: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM bot_runs WHERE bot_id = ?1 AND state IN ('RUNNING', 'QUEUED', 'WAITING_APPROVAL')",
+                        [bot_id],
+                        |r| r.get(0),
+                    )?;
+                    if count > 0 {
+                        return Err(DbError::Conflict {
+                            code: "account_switch_blocked",
+                            message: "turn_running".to_string(),
+                        });
+                    }
+                }
+            }
+            if table_exists_on_conn(tx, "bot_approvals")? {
+                for (bot_id, _) in &bound_bots {
+                    let count: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM bot_approvals WHERE bot_id = ?1 AND status = 'pending'",
+                        [bot_id],
+                        |r| r.get(0),
+                    )?;
+                    if count > 0 {
+                        return Err(DbError::Conflict {
+                            code: "account_switch_blocked",
+                            message: "approval_pending".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delete_provider_account_if_idle(&self, account_id: &str) -> Result<(), DbError> {
+        self.delete_provider_account_inner(account_id, false, true)
     }
 
     pub fn has_pending_session_tool_approval(&self, session_id: &str) -> Result<bool, DbError> {

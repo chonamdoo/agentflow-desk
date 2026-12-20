@@ -1109,11 +1109,36 @@ impl DeskDb {
                     [&provider_kind],
                     |r| r.get(0),
                 )?;
-                let default_display_number: i64 = tx.query_row(
-                    "SELECT COALESCE(MAX(default_display_number), 0) + 1 FROM provider_accounts WHERE provider_kind = ?1",
-                    [&provider_kind],
+                let lower_kind = provider_kind.trim().to_ascii_lowercase();
+                let norm_kind = crate::settings::normalize_provider_id(&lower_kind).to_string();
+                let existing_max: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(default_display_number), 0) FROM provider_accounts WHERE LOWER(TRIM(provider_kind)) = ?1 OR provider_kind = ?2",
+                    params![&norm_kind, &provider_kind],
                     |r| r.get(0),
                 )?;
+                let counter_next: i64 = if crate::write_sessions::table_exists_on_conn(
+                    tx,
+                    "provider_display_counters",
+                )? {
+                    let stored: Option<i64> = tx
+                        .query_row(
+                            "SELECT next_number FROM provider_display_counters WHERE provider_kind = ?1",
+                            [&norm_kind],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    let allocated = stored.unwrap_or(1).max(existing_max + 1);
+                    tx.execute(
+                        "INSERT INTO provider_display_counters (provider_kind, next_number)
+                         VALUES (?1, ?2)
+                         ON CONFLICT(provider_kind) DO UPDATE SET next_number = excluded.next_number",
+                        params![&norm_kind, allocated + 1],
+                    )?;
+                    allocated
+                } else {
+                    existing_max + 1
+                };
+                let default_display_number = counter_next;
                 let display_alias = match raw_display_alias.as_deref() {
                     Some(raw) => crate::multi_account::validate_display_alias_on_conn(
                         tx,
@@ -1432,14 +1457,19 @@ impl DeskDb {
     }
 
     pub fn delete_provider_account(&self, id: &str) -> Result<(), DbError> {
-        self.delete_provider_account_inner(id, false)
+        self.delete_provider_account_inner(id, false, false)
     }
 
     pub fn delete_provider_account_revoking_key(&self, id: &str) -> Result<(), DbError> {
-        self.delete_provider_account_inner(id, true)
+        self.delete_provider_account_inner(id, true, false)
     }
 
-    fn delete_provider_account_inner(&self, id: &str, revoke_key: bool) -> Result<(), DbError> {
+    pub(crate) fn delete_provider_account_inner(
+        &self,
+        id: &str,
+        revoke_key: bool,
+        require_idle: bool,
+    ) -> Result<(), DbError> {
         let existing = self.get_provider_account(id)?;
         let provider_kind = existing
             .get("providerKind")
@@ -1454,6 +1484,9 @@ impl DeskDb {
         let aid = id.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if require_idle {
+                    Self::assert_provider_account_idle_on_tx(tx, &aid)?;
+                }
                 let direct_api =
                     crate::read_bots::provider_account_is_direct_api_on_conn(tx, &aid)?;
                 if direct_api {

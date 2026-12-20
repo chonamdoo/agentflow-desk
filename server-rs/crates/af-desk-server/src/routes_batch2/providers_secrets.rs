@@ -411,20 +411,63 @@ pub async fn handle(
                                 .get("authGeneration")
                                 .and_then(Value::as_i64)
                                 .unwrap_or(1);
-                            let mut snapshot = match outcome {
-                                Ok(Some(true)) => AccountProbeSnapshot::ready(Some("ok")),
-                                _ => {
-                                    probe_subscription_cli_account(
-                                        provider,
-                                        acc,
-                                        ctx.data_dir,
-                                        env_ref,
+                            ctx.state.auth_checks.sync_generation(&id, acc_gen);
+                            pin_persisted_identity_if_present(ctx, &id);
+                            if ctx.state.auth_checks.can_auto_recheck_now(&id) {
+                                let profile_dir_str = acc
+                                    .get("profileDir")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("host_default")
+                                    .to_string();
+                                let key = crate::account_auth_runtime::AuthCheckKey {
+                                    host_id: ctx.data_dir.display().to_string(),
+                                    owner_id: ctx.actor.to_string(),
+                                    provider: provider.id().to_string(),
+                                    account_id: id.clone(),
+                                    profile_dir: profile_dir_str,
+                                    auth_generation: acc_gen,
+                                };
+                                let quota_ok = matches!(outcome, Ok(Some(true)));
+                                let snap_cell: std::sync::Arc<
+                                    std::sync::Mutex<Option<AccountProbeSnapshot>>,
+                                > = std::sync::Arc::new(std::sync::Mutex::new(None));
+                                let snap_cell_run = std::sync::Arc::clone(&snap_cell);
+                                let commit_out = ctx
+                                    .state
+                                    .auth_checks
+                                    .coalesce_check(
+                                        key,
+                                        provider.min_usage_fetch_interval_secs(),
+                                        || async {
+                                            let mut snap = probe_subscription_cli_account(
+                                                provider,
+                                                acc,
+                                                ctx.data_dir,
+                                                env_ref,
+                                            )
+                                            .await;
+                                            if quota_ok && snap.quota_status.is_none() {
+                                                snap.quota_status = Some("ok".to_string());
+                                            }
+                                            snap.auth_generation = Some(acc_gen);
+                                            let res =
+                                                snapshot_to_auth_check_result(&id, acc_gen, &snap);
+                                            if let Ok(mut g) = snap_cell_run.lock() {
+                                                *g = Some(snap);
+                                            }
+                                            res
+                                        },
                                     )
-                                    .await
-                                }
-                            };
-                            snapshot.auth_generation = Some(acc_gen);
-                            persist_probe_entry(ctx.data_dir, &id, &snapshot);
+                                    .await;
+                                persist_checked_probe_outcome(
+                                    ctx,
+                                    &id,
+                                    acc_gen,
+                                    commit_out,
+                                    snap_cell.lock().ok().and_then(|mut g| g.take()),
+                                )
+                                .await;
+                            }
                         }
                         batch_quota_probe_result(&id, outcome)
                     });
@@ -468,22 +511,82 @@ pub async fn handle(
                         }
                     }
                     let acc_id_owned = acc_id.to_owned();
+                    let acc_gen = acc
+                        .get("authGeneration")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(1);
+                    let prov_str = acc
+                        .get("providerKind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let prof_str = acc
+                        .get("profileDir")
+                        .and_then(Value::as_str)
+                        .unwrap_or("host_default")
+                        .to_string();
+                    let floor = resolved
+                        .map(|p| p.min_usage_fetch_interval_secs())
+                        .unwrap_or(crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS);
                     let secrets_ref = &secrets;
                     let env_ref = &probe_env;
                     other_pending.push(async move {
-                        let (snapshot, _) =
-                            probe_non_quota_account(acc, ctx.data_dir, secrets_ref, env_ref).await;
-                        (acc_id_owned, snapshot)
+                        ctx.state
+                            .auth_checks
+                            .sync_generation(&acc_id_owned, acc_gen);
+                        pin_persisted_identity_if_present(ctx, &acc_id_owned);
+                        if !ctx.state.auth_checks.can_auto_recheck_now(&acc_id_owned) {
+                            return;
+                        }
+                        let key = crate::account_auth_runtime::AuthCheckKey {
+                            host_id: ctx.data_dir.display().to_string(),
+                            owner_id: ctx.actor.to_string(),
+                            provider: prov_str,
+                            account_id: acc_id_owned.clone(),
+                            profile_dir: prof_str,
+                            auth_generation: acc_gen,
+                        };
+                        let snap_cell: std::sync::Arc<
+                            std::sync::Mutex<Option<AccountProbeSnapshot>>,
+                        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+                        let snap_cell_run = std::sync::Arc::clone(&snap_cell);
+                        let commit_out = ctx
+                            .state
+                            .auth_checks
+                            .coalesce_check(key, floor, || async {
+                                let (mut snapshot, _) = probe_non_quota_account(
+                                    acc,
+                                    ctx.data_dir,
+                                    secrets_ref,
+                                    env_ref,
+                                )
+                                .await;
+                                snapshot.auth_generation = Some(acc_gen);
+                                let res = snapshot_to_auth_check_result(
+                                    &acc_id_owned,
+                                    acc_gen,
+                                    &snapshot,
+                                );
+                                if let Ok(mut g) = snap_cell_run.lock() {
+                                    *g = Some(snapshot);
+                                }
+                                res
+                            })
+                            .await;
+                        persist_checked_probe_outcome(
+                            ctx,
+                            &acc_id_owned,
+                            acc_gen,
+                            commit_out,
+                            snap_cell.lock().ok().and_then(|mut g| g.take()),
+                        )
+                        .await;
                     });
-                    if other_pending.len() == 4
-                        && let Some((acc_id_owned, snapshot)) = other_pending.next().await
-                    {
-                        persist_probe_entry(ctx.data_dir, &acc_id_owned, &snapshot);
+                    if other_pending.len() == 4 {
+                        let _ = other_pending.next().await;
                     }
                 }
-                while let Some((acc_id_owned, snapshot)) = other_pending.next().await {
-                    persist_probe_entry(ctx.data_dir, &acc_id_owned, &snapshot);
-                }
+                while other_pending.next().await.is_some() {}
                 drop(other_pending);
 
                 let status_ctx = load_account_status_context_with_secrets(ctx, secrets).await;
@@ -670,10 +773,8 @@ pub async fn handle(
                             .is_some_and(|p| p.multi_account_capabilities().individual_logout);
                         let mut impact =
                             db.get_provider_account_impact(&lookup_id, individual_logout)?;
-                        impact.blocking_work.running_turns = impact
-                            .blocking_work
-                            .running_turns
-                            .saturating_add(active_in_memory);
+                        impact.blocking_work.running_turns =
+                            impact.blocking_work.running_turns.max(active_in_memory);
                         Ok(impact)
                     })
                     .await;
@@ -694,6 +795,8 @@ pub async fn handle(
                             ctx.skip_csp,
                         ));
                     }
+                    let op_lock = ctx.state.account_op_lock(&id);
+                    let _op_guard = op_lock.lock().await;
                     let lookup_id = id.clone();
                     let existing =
                         match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
@@ -713,9 +816,10 @@ pub async fn handle(
                             .unwrap_or("unknown")
                             .to_string();
                         let audit_id = id.clone();
+                        let audit_actor = ctx.actor.to_string();
                         let _ = run_db(ctx.db, move |db| {
                             let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
-                                actor_kind: "owner",
+                                actor_kind: &audit_actor,
                                 device_id: None,
                                 provider: &prov_str,
                                 account_id: Some(&audit_id),
@@ -761,7 +865,7 @@ pub async fn handle(
                         Ok(v) => v,
                         Err(err) => return Some(db_error_response(err, &b1)),
                     };
-                    if impact.blocking_work.running_turns + active_in_memory > 0 {
+                    if impact.blocking_work.running_turns.max(active_in_memory) > 0 {
                         return Some(json_response_opts(
                             StatusCode::CONFLICT,
                             &json!({
@@ -824,12 +928,13 @@ pub async fn handle(
                     }
                     let logout_id = id.clone();
                     let prov_id = provider.id().to_string();
+                    let audit_actor = ctx.actor.to_string();
                     let next_gen = match run_db(ctx.db, move |db| {
                         let next_generation =
                             db.bump_provider_account_auth_generation(&logout_id)?;
                         let _ = db.clear_account_from_project_defaults(&logout_id)?;
                         let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
-                            actor_kind: "owner",
+                            actor_kind: &audit_actor,
                             device_id: None,
                             provider: &prov_id,
                             account_id: Some(&logout_id),
@@ -870,6 +975,8 @@ pub async fn handle(
                 }
                 (&Method::DELETE, None) => {
                     let serial = direct_api::acquire(ctx).await;
+                    let op_lock = ctx.state.account_op_lock(&id);
+                    let _op_guard = op_lock.lock().await;
                     let lookup_id = id.clone();
                     let existing =
                         match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
@@ -904,15 +1011,7 @@ pub async fn handle(
                                 .count() as u64
                         })
                         .unwrap_or(0);
-                    let impact = match run_db(ctx.db, move |db| {
-                        db.get_provider_account_impact(&check_id, false)
-                    })
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(err) => return Some(db_error_response(err, &b1)),
-                    };
-                    if impact.blocking_work.running_turns + active_in_memory > 0 {
+                    if active_in_memory > 0 {
                         return Some(json_response_opts(
                             StatusCode::CONFLICT,
                             &json!({
@@ -920,20 +1019,6 @@ pub async fn handle(
                                     "code": "account_switch_blocked",
                                     "message": "Cannot disconnect account while turns are running",
                                     "blockReason": "turn_running",
-                                }
-                            }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
-                    }
-                    if impact.blocking_work.pending_approvals > 0 {
-                        return Some(json_response_opts(
-                            StatusCode::CONFLICT,
-                            &json!({
-                                "error": {
-                                    "code": "account_switch_blocked",
-                                    "message": "Cannot disconnect account while approvals are pending",
-                                    "blockReason": "approval_pending",
                                 }
                             }),
                             ctx.csp_host,
@@ -951,11 +1036,12 @@ pub async fn handle(
                         .and_then(Value::as_str)
                         .unwrap_or("unknown")
                         .to_string();
+                    let audit_actor = ctx.actor.to_string();
                     let res = run_db(ctx.db, move |db| {
                         let existing = db.get_provider_account(&id)?;
-                        db.delete_provider_account(&id)?;
+                        db.delete_provider_account_if_idle(&id)?;
                         let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
-                            actor_kind: "owner",
+                            actor_kind: &audit_actor,
                             device_id: None,
                             provider: &prov_kind,
                             account_id: Some(&id),
@@ -987,6 +1073,28 @@ pub async fn handle(
                     })
                     .await;
                     return Some(match res {
+                        Err(DbError::Conflict {
+                            code: "account_switch_blocked",
+                            message,
+                        }) => {
+                            let block_reason = if message == "approval_pending" {
+                                "approval_pending"
+                            } else {
+                                "turn_running"
+                            };
+                            json_response_opts(
+                                StatusCode::CONFLICT,
+                                &json!({
+                                    "error": {
+                                        "code": "account_switch_blocked",
+                                        "message": "Cannot disconnect account while work is active",
+                                        "blockReason": block_reason,
+                                    }
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            )
+                        }
                         Ok(Some(secret_key)) => {
                             if remove_secret_entry(ctx, &secret_key).is_err() {
                                 return Some(json_error_opts(
@@ -1091,10 +1199,30 @@ pub async fn handle(
                                 .to_string();
                             if !acc_id.is_empty() {
                                 ctx.state.auth_checks.sync_generation(&acc_id, acc_gen);
+                                pin_persisted_identity_if_present(ctx, &acc_id);
                                 if manual_refresh {
+                                    ctx.state.auth_checks.set_offline(&acc_id, false);
                                     ctx.state
                                         .auth_checks
                                         .reset_backoff_for_manual_recheck(&acc_id);
+                                } else if !ctx.state.auth_checks.can_auto_recheck_now(&acc_id) {
+                                    let status_ctx = load_account_status_context(ctx).await;
+                                    let mut wrapped =
+                                        wrap_provider_account_with_status(acc, &status_ctx);
+                                    let cached_ok = wrapped
+                                        .pointer("/status/verificationState")
+                                        .and_then(Value::as_str)
+                                        == Some("verified");
+                                    if let Some(obj) = wrapped.as_object_mut() {
+                                        obj.insert("ok".to_string(), Value::Bool(cached_ok));
+                                        obj.insert("throttled".to_string(), Value::Bool(true));
+                                    }
+                                    return Some(json_response_opts(
+                                        StatusCode::OK,
+                                        &wrapped,
+                                        ctx.csp_host,
+                                        ctx.skip_csp,
+                                    ));
                                 }
                             }
                             let resolved = acc
@@ -1230,64 +1358,18 @@ pub async fn handle(
                                     auth_check_result
                                 })
                                 .await;
-                            let mut final_ok = false;
-                            let latest_gen = if !acc_id.is_empty() {
-                                let gid = acc_id.clone();
-                                run_db(ctx.db, move |db| db.get_provider_account(&gid))
-                                    .await
+                            let final_ok = persist_checked_probe_outcome(
+                                ctx,
+                                &acc_id,
+                                acc_gen,
+                                outcome,
+                                probe_result_cell
+                                    .lock()
                                     .ok()
-                                    .and_then(|latest| {
-                                        latest.get("authGeneration").and_then(Value::as_i64)
-                                    })
-                                    .unwrap_or(acc_gen)
-                            } else {
-                                acc_gen
-                            };
-                            match outcome {
-                                crate::account_auth_runtime::AuthCommitOutcome::Committed(res)
-                                    if latest_gen == acc_gen =>
-                                {
-                                    let backoff = ctx.state.auth_checks.backoff_state(&acc_id);
-                                    let (mut snap, ok) = probe_result_cell
-                                        .lock()
-                                        .ok()
-                                        .and_then(|mut g| g.take())
-                                        .unwrap_or_else(|| {
-                                            let s = auth_check_result_to_snapshot(&res);
-                                            let ok = s.probe_ok();
-                                            (s, ok)
-                                        });
-                                    snap.auth_generation = Some(acc_gen);
-                                    snap.recheck_attempt = backoff.as_ref().map(|b| b.attempt);
-                                    snap.next_retry_at =
-                                        backoff.and_then(|b| b.next_retry_at);
-                                    final_ok = ok;
-                                    if !acc_id.is_empty() {
-                                        persist_probe_entry(ctx.data_dir, &acc_id, &snap);
-                                    }
-                                }
-                                crate::account_auth_runtime::AuthCommitOutcome::RejectedOrgMismatch {
-                                    expected,
-                                    observed,
-                                }
-                                | crate::account_auth_runtime::AuthCommitOutcome::RejectedAccountMismatch {
-                                    expected,
-                                    observed,
-                                } if latest_gen == acc_gen => {
-                                    let mut mismatch_snap = AccountProbeSnapshot::error(format!(
-                                        "Account or organization mismatch (expected {expected}, observed {observed})"
-                                    ));
-                                    mismatch_snap.auth_generation = Some(acc_gen);
-                                    mismatch_snap.verification_state =
-                                        Some("unverified".to_string());
-                                    mismatch_snap.failure_class =
-                                        Some("account_org_mismatch".to_string());
-                                    if !acc_id.is_empty() {
-                                        persist_probe_entry(ctx.data_dir, &acc_id, &mismatch_snap);
-                                    }
-                                }
-                                _ => {}
-                            }
+                                    .and_then(|mut g| g.take())
+                                    .map(|(s, _)| s),
+                            )
+                            .await;
                             let status_ctx =
                                 load_account_status_context_with_secrets(ctx, secrets).await;
                             let mut wrapped = wrap_provider_account_with_status(acc, &status_ctx);
@@ -2898,6 +2980,8 @@ async fn probe_subscription_cli_account(
             identity_source: Some(outcome.identity_source.as_str().to_string()),
             identity_subject: outcome.identity_subject,
             identity_org: outcome.identity_org,
+            bound_subject: None,
+            bound_org: None,
             auth_generation: Some(auth_generation),
             failure_class: outcome.failure_class.map(|c| c.as_str().to_string()),
             recheck_attempt: None,
@@ -3917,7 +4001,113 @@ fn snapshot_to_auth_check_result(
         identity_org: snap.identity_org.clone(),
         failure_class,
         error_message: snap.error_message.clone(),
-        retry_after_secs: None,
+        retry_after_secs: snap
+            .error_message
+            .as_deref()
+            .and_then(crate::account_auth_runtime::parse_retry_after_seconds),
+    }
+}
+
+fn pin_persisted_identity_if_present(ctx: &Batch2Context<'_>, account_id: &str) {
+    if account_id.is_empty() {
+        return;
+    }
+    let probes = read_probes_map(ctx.data_dir);
+    if let Some(prev) = probes.get(account_id) {
+        let sub = prev.bound_subject.clone().or_else(|| {
+            (prev.effective_verification_state() == "verified")
+                .then(|| {
+                    prev.identity_subject
+                        .clone()
+                        .or_else(|| prev.account_email.clone())
+                })
+                .flatten()
+        });
+        let org = prev.bound_org.clone().or_else(|| {
+            (prev.effective_verification_state() == "verified")
+                .then(|| prev.identity_org.clone())
+                .flatten()
+        });
+        if sub.is_some() || org.is_some() {
+            ctx.state
+                .auth_checks
+                .pin_expected_identity(account_id, sub, org);
+        }
+    }
+}
+
+async fn persist_checked_probe_outcome(
+    ctx: &Batch2Context<'_>,
+    account_id: &str,
+    acc_gen: i64,
+    outcome: crate::account_auth_runtime::AuthCommitOutcome,
+    local_snapshot: Option<AccountProbeSnapshot>,
+) -> bool {
+    if account_id.is_empty() {
+        return matches!(
+            outcome,
+            crate::account_auth_runtime::AuthCommitOutcome::Committed(ref r)
+                if r.verification_state
+                    == crate::account_auth_runtime::AccountVerificationState::Verified
+        );
+    }
+    let gid = account_id.to_string();
+    let latest_account = run_db(ctx.db, move |db| db.get_provider_account(&gid))
+        .await
+        .ok();
+    let Some(latest_gen) = latest_account
+        .as_ref()
+        .and_then(|latest| latest.get("authGeneration").and_then(Value::as_i64))
+    else {
+        return false;
+    };
+    if latest_gen != acc_gen {
+        return false;
+    }
+    let prev = read_probes_map(ctx.data_dir).remove(account_id);
+    let prev_bound_sub = prev.as_ref().and_then(|p| p.bound_subject.clone());
+    let prev_bound_org = prev.as_ref().and_then(|p| p.bound_org.clone());
+    match outcome {
+        crate::account_auth_runtime::AuthCommitOutcome::Committed(res) => {
+            let backoff = ctx.state.auth_checks.backoff_state(account_id);
+            let mut snap = local_snapshot.unwrap_or_else(|| auth_check_result_to_snapshot(&res));
+            snap.auth_generation = Some(acc_gen);
+            snap.recheck_attempt = backoff.as_ref().map(|b| b.attempt);
+            snap.next_retry_at = backoff.and_then(|b| b.next_retry_at);
+            if snap.effective_verification_state() == "verified" {
+                snap.bound_subject = prev_bound_sub
+                    .or_else(|| snap.identity_subject.clone())
+                    .or_else(|| snap.account_email.clone());
+                snap.bound_org = prev_bound_org.or_else(|| snap.identity_org.clone());
+                ctx.state.auth_checks.set_offline(account_id, false);
+            } else {
+                snap.bound_subject = prev_bound_sub;
+                snap.bound_org = prev_bound_org;
+            }
+            let ok = snap.probe_ok();
+            persist_probe_entry(ctx.data_dir, account_id, &snap);
+            ok
+        }
+        crate::account_auth_runtime::AuthCommitOutcome::RejectedOrgMismatch {
+            expected,
+            observed,
+        }
+        | crate::account_auth_runtime::AuthCommitOutcome::RejectedAccountMismatch {
+            expected,
+            observed,
+        } => {
+            let mut mismatch_snap = AccountProbeSnapshot::error(format!(
+                "Account or organization mismatch (expected {expected}, observed {observed})"
+            ));
+            mismatch_snap.auth_generation = Some(acc_gen);
+            mismatch_snap.verification_state = Some("unverified".to_string());
+            mismatch_snap.failure_class = Some("account_org_mismatch".to_string());
+            mismatch_snap.bound_subject = prev_bound_sub;
+            mismatch_snap.bound_org = prev_bound_org;
+            persist_probe_entry(ctx.data_dir, account_id, &mismatch_snap);
+            false
+        }
+        crate::account_auth_runtime::AuthCommitOutcome::RejectedStaleGeneration { .. } => false,
     }
 }
 
@@ -3942,6 +4132,8 @@ fn auth_check_result_to_snapshot(
         identity_source: Some(res.identity_source.as_str().to_string()),
         identity_subject: res.identity_subject.clone(),
         identity_org: res.identity_org.clone(),
+        bound_subject: None,
+        bound_org: None,
         auth_generation: Some(res.auth_generation),
         failure_class: res.failure_class.map(|c| c.as_str().to_string()),
         recheck_attempt: None,
@@ -4039,8 +4231,9 @@ async fn probe_account_quota(
                     session_id: None,
                 })
                 .collect();
+            let apply_account_id = account_id.clone();
             let applied = run_db(ctx.db, move |db| {
-                db.apply_codex_quota_probe(&account_id, generation, &started, windows)
+                db.apply_codex_quota_probe(&apply_account_id, generation, &started, windows)
             })
             .await;
             match applied {
@@ -4048,6 +4241,24 @@ async fn probe_account_quota(
                     if let Ok(mut guard) = applied_cell_run.lock() {
                         *guard = Some(Ok(Some(ok && fresh)));
                     }
+                    let cached_probe = read_probes_map(ctx.data_dir).remove(&account_id);
+                    let unavailable_reason = if ok && fresh {
+                        None
+                    } else if cached_probe
+                        .as_ref()
+                        .is_some_and(|p| p.effective_verification_state() == "needs_login")
+                    {
+                        Some("auth_failed".to_string())
+                    } else if provider.descriptor().quota_refresh == QuotaRefreshPolicy::ManualOnly
+                    {
+                        Some("manual_only".to_string())
+                    } else {
+                        Some("fetch_failed".to_string())
+                    };
+                    let retry_after_secs = cached_probe
+                        .as_ref()
+                        .and_then(|p| p.error_message.as_deref())
+                        .and_then(crate::account_auth_runtime::parse_retry_after_seconds);
                     crate::account_auth_runtime::UsageFetchOutcome {
                         data_source: if ok && fresh {
                             "official_cli".to_string()
@@ -4055,12 +4266,8 @@ async fn probe_account_quota(
                             "unavailable".to_string()
                         },
                         resets_at: first_reset,
-                        unavailable_reason: if ok && fresh {
-                            None
-                        } else {
-                            Some("fetch_failed".to_string())
-                        },
-                        retry_after_secs: None,
+                        unavailable_reason,
+                        retry_after_secs,
                         succeeded: ok && fresh,
                     }
                 }

@@ -41,3 +41,11 @@ CREATE TABLE IF NOT EXISTS session_account_versions (
     session_id TEXT PRIMARY KEY NOT NULL,
     version INTEGER NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS provider_display_counters (
+    provider_kind TEXT PRIMARY KEY NOT NULL,
+    next_number INTEGER NOT NULL DEFAULT 1
+);
+INSERT OR REPLACE INTO provider_display_counters (provider_kind, next_number)
+SELECT LOWER(TRIM(provider_kind)), COALESCE(MAX(default_display_number), 0) + 1
+FROM provider_accounts
+GROUP BY LOWER(TRIM(provider_kind));

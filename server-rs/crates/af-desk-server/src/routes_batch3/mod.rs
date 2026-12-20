@@ -209,6 +209,31 @@ impl Batch3State {
             .unwrap_or(false)
     }
 
+    pub fn try_reserve_active_account_turn(
+        &self,
+        provider: &str,
+        session_id: &str,
+        account_id: &str,
+        allow_concurrent_different_accounts: bool,
+    ) -> bool {
+        let lower = provider.trim().to_ascii_lowercase();
+        let norm = af_desk_db::normalize_provider_id(&lower);
+        let mut guard = self
+            .active_account_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sessions = guard.entry(norm.to_string()).or_default();
+        if !allow_concurrent_different_accounts
+            && sessions
+                .iter()
+                .any(|(sid, aid)| sid != session_id && aid != account_id)
+        {
+            return false;
+        }
+        sessions.insert(session_id.to_string(), account_id.to_string());
+        true
+    }
+
     pub fn register_active_account_turn(&self, provider: &str, session_id: &str, account_id: &str) {
         let lower = provider.trim().to_ascii_lowercase();
         let norm = af_desk_db::normalize_provider_id(&lower);

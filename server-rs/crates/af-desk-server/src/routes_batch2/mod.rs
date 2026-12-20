@@ -172,6 +172,7 @@ pub struct Batch2State {
     pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
     pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
     pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
+    account_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
@@ -200,6 +201,18 @@ fn default_direct_api_keystore() -> Arc<dyn af_vault::keystore::MasterKeyStore> 
 }
 
 impl Batch2State {
+    pub(crate) fn account_op_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .account_op_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     pub(crate) fn direct_api_keystore(&self) -> Arc<dyn af_vault::keystore::MasterKeyStore> {
         let mut slot = self
             .direct_api_keystore

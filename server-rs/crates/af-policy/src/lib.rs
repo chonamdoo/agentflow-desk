@@ -416,7 +416,6 @@ pub fn resolve_model(input: &ModelResolutionInput) -> Result<ResolvedModel, Poli
         }
         return Err(PolicyDenyReason::ModelNotAllowed);
     }
-    let _ = (input.backup_switch_enabled, &input.backup_accounts);
     Err(PolicyDenyReason::AccountUnavailable)
 }
 

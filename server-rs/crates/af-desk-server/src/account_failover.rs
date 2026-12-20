@@ -679,6 +679,7 @@ pub struct ManualSwitchInput {
     pub provider_update_in_progress: bool,
     pub target_verification_state: Option<String>,
     pub target_isolation_unsupported: bool,
+    pub initiator_kind: af_desk_db::UsageInitiatorKind,
 }
 
 pub struct ManualSwitchOutcome {
@@ -1048,11 +1049,9 @@ pub fn apply_manual_session_switch_on_db(
             }
             _ => {}
         }
-        let (new_session, _) = db.create_session(
-            &Value::Object(create_body),
-            af_desk_db::UsageInitiatorKind::Owner,
-        )?;
-        let _ = db.bump_session_account_version(session_id);
+        let (new_session, _) =
+            db.create_session(&Value::Object(create_body), input.initiator_kind)?;
+        db.bump_session_account_version(session_id)?;
         Ok(ManualSwitchOutcome {
             session: new_session,
             switched_from_account_id: current.account_id,
@@ -1072,7 +1071,7 @@ pub fn apply_manual_session_switch_on_db(
             patch.insert("effort".to_string(), e);
         }
         let (session, _) = db.update_session(session_id, &Value::Object(patch))?;
-        let _ = db.bump_session_account_version(session_id);
+        db.bump_session_account_version(session_id)?;
         Ok(ManualSwitchOutcome {
             session,
             switched_from_account_id: current.account_id,
@@ -1747,6 +1746,7 @@ mod tests {
             provider_update_in_progress: false,
             target_verification_state: Some("verified".to_string()),
             target_isolation_unsupported: false,
+            initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
         };
         assert!(matches!(
             apply_manual_session_switch_on_db(
@@ -1781,6 +1781,7 @@ mod tests {
                     provider_update_in_progress: false,
                     target_verification_state: Some("verified".to_string()),
                     target_isolation_unsupported: false,
+                    initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
                 },
             ),
             Err(ManualSwitchError::Db(DbError::Conflict {
@@ -1806,6 +1807,7 @@ mod tests {
                     provider_update_in_progress: false,
                     target_verification_state: Some("verified".to_string()),
                     target_isolation_unsupported: false,
+                    initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
                 },
             ),
             Err(ManualSwitchError::Db(DbError::Conflict {
@@ -1831,6 +1833,7 @@ mod tests {
                     provider_update_in_progress: false,
                     target_verification_state: Some("verified".to_string()),
                     target_isolation_unsupported: false,
+                    initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
                 },
             ),
             Err(ManualSwitchError::Db(DbError::Conflict {
@@ -1855,6 +1858,7 @@ mod tests {
                 provider_update_in_progress: false,
                 target_verification_state: Some("verified".to_string()),
                 target_isolation_unsupported: false,
+                initiator_kind: af_desk_db::UsageInitiatorKind::Owner,
             },
         )
         .expect("explicit manual switch");

@@ -32,6 +32,10 @@ pub(crate) struct AccountProbeSnapshot {
     #[serde(default)]
     pub(crate) identity_org: Option<String>,
     #[serde(default)]
+    pub(crate) bound_subject: Option<String>,
+    #[serde(default)]
+    pub(crate) bound_org: Option<String>,
+    #[serde(default)]
     pub(crate) auth_generation: Option<i64>,
     #[serde(default)]
     pub(crate) failure_class: Option<String>,
@@ -55,6 +59,8 @@ impl AccountProbeSnapshot {
             identity_source: None,
             identity_subject: None,
             identity_org: None,
+            bound_subject: None,
+            bound_org: None,
             auth_generation: None,
             failure_class: None,
             recheck_attempt: None,
@@ -75,6 +81,8 @@ impl AccountProbeSnapshot {
             identity_source: None,
             identity_subject: None,
             identity_org: None,
+            bound_subject: None,
+            bound_org: None,
             auth_generation: None,
             failure_class: None,
             recheck_attempt: None,
@@ -99,6 +107,8 @@ impl AccountProbeSnapshot {
             identity_source: None,
             identity_subject: None,
             identity_org: None,
+            bound_subject: None,
+            bound_org: None,
             auth_generation: None,
             failure_class: Some("cli_auth_expired".to_string()),
             recheck_attempt: None,
@@ -119,8 +129,10 @@ impl AccountProbeSnapshot {
             identity_source: None,
             identity_subject: None,
             identity_org: None,
+            bound_subject: None,
+            bound_org: None,
             auth_generation: None,
-            failure_class: Some("auth_check_delayed".to_string()),
+            failure_class: None,
             recheck_attempt: None,
             next_retry_at: None,
         }
