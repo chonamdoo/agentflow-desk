@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use thiserror::Error;
-pub use zeroize::Zeroizing;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+pub use zeroize::{Zeroize, Zeroizing};
+use zeroize::ZeroizeOnDrop;
 
 pub mod aead;
 mod encoding;

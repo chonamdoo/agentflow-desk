@@ -57,7 +57,7 @@ async fn spawn_test_server(
         token: TOKEN.to_string(),
         allowed_origins: Vec::new(),
         legacy_upstream: None,
-        shadow_log: None,
+        shadow_log: Some(root.join("shadow.jsonl")),
         lock_home,
         data_dir: Some(data_dir.clone()),
         web_dir: None,
@@ -248,6 +248,8 @@ async fn provider(server: &RunningServer) -> Arc<Provider> {
                                         status = 400;
                                         json!({"error":"invalid_grant"})
                                     } else if refreshing && code == "outage" {
+                                        tokio::time::sleep(std::time::Duration::from_millis(120))
+                                            .await;
                                         status = 503;
                                         json!({"error":"MOCK_ACCESS_OUTAGE"})
                                     } else {
@@ -367,11 +369,16 @@ async fn refresh_and_remote_revoke_require_the_original_account_and_current_impa
     assert_eq!(result["localDeleted"], true);
     assert_eq!(result["remote"], "accepted");
     assert_eq!(
-        post(&srv, "a", "revoke", confirm).await.0,
+        post(&srv, "a", "revoke", confirm.clone()).await.0,
         StatusCode::CONFLICT
     );
     assert_eq!(stats.revokes.load(Ordering::SeqCst), 1);
     assert_eq!(stats.exchanges.load(Ordering::SeqCst), 3);
+    let log = fs::read_to_string(root.join("shadow.jsonl")).unwrap();
+    assert!(log.contains("/oauth/complete"));
+    assert!(!log.contains("MOCK_"));
+    assert!(!log.contains(TOKEN));
+    assert!(!log.contains(confirm["previewId"].as_str().unwrap()));
     for (id, present) in [(a, false), (b, true), (sibling, true)] {
         let key = format!("personal.{}", id["connectionId"].as_str().unwrap());
         assert_eq!(vault.get_secret(&key).is_some(), present);
@@ -421,11 +428,28 @@ async fn permission_errors_outage_and_unknown_remote_status_are_distinct() {
     assert_eq!(data["error"]["code"], "insufficient_scope");
     for case in ["absent", "outage", "revoked"] {
         let target = link(&srv, case, case, false).await;
-        let response = post(&srv, case, "refresh", target).await;
+        let response = if case == "outage" {
+            let before = stats.refreshes.load(Ordering::SeqCst);
+            let (one, two) = tokio::join!(
+                post(&srv, case, "refresh", target.clone()),
+                post(&srv, case, "refresh", target.clone())
+            );
+            assert_eq!(one, two);
+            assert_eq!(stats.refreshes.load(Ordering::SeqCst) - before, 1);
+            one
+        } else {
+            post(&srv, case, "refresh", target.clone()).await
+        };
         match case {
             "absent" => assert_eq!(response.1["error"]["code"], "refresh_missing"),
             "outage" => assert_eq!(response.1["error"]["code"], "source_unavailable"),
-            _ => assert_eq!(response.1["error"]["code"], "grant_revoked"),
+            _ => {
+                assert_eq!(response.1["error"]["code"], "grant_revoked");
+                assert_eq!(
+                    post(&srv, case, "refresh", target).await.0,
+                    StatusCode::NOT_FOUND
+                );
+            }
         }
         assert!(!response.1.to_string().contains("MOCK_"));
     }
@@ -531,6 +555,46 @@ async fn only_matching_cancellation_closes_the_listener_and_preview_expires() {
         StatusCode::OK
     );
     assert_eq!(stats.revokes.load(Ordering::SeqCst), 0);
+    srv.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_connectors_stay_separate_and_stop_epoch_invalidates_a_pending_return() {
+    let root = temp_root("oauth-isolation");
+    let (srv, _, dir) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let stats = provider(&srv).await;
+    let db = af_desk_db::DeskDb::open(&dir.join("agentflow.db"), None).unwrap();
+    db.upsert_connector_with_vault_meta(
+        &json!({"id":"existing","kind":"gmail","state":"connected"}),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let old = post(
+        &srv,
+        "existing",
+        "start",
+        json!({"kind":"gmail","personal":true,"clientId":"test-client"}),
+    )
+    .await;
+    assert_eq!(old.0, StatusCode::CONFLICT);
+    let flow = start(&srv, "new", false).await;
+    assert_eq!(
+        callback(&flow, flow["state"].as_str().unwrap(), "before-stop").await,
+        StatusCode::OK
+    );
+    db.set_estop_with_expired_approvals(true).unwrap();
+    db.set_estop_with_expired_approvals(false).unwrap();
+    assert!(
+        post(&srv, "new", "complete", completion(&flow))
+            .await
+            .0
+            .is_client_error()
+    );
+    assert_eq!(stats.exchanges.load(Ordering::SeqCst), 0);
+    drop(db);
     srv.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }

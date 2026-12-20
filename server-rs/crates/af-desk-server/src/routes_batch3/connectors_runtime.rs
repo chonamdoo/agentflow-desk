@@ -1186,19 +1186,22 @@ fn base64url_no_pad(input: &[u8]) -> String {
     out
 }
 
+pub(super) const GMAIL_READ_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+pub(super) const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
 pub(super) fn oauth_provider_defaults(
     kind: &str,
     include_send_scope: bool,
 ) -> Option<(&'static str, &'static str, Vec<String>)> {
     match kind {
         "gmail" => {
-            let mut scopes = vec!["https://www.googleapis.com/auth/gmail.readonly".to_string()];
+            let mut scopes = vec![GMAIL_READ_SCOPE.to_string()];
             if include_send_scope {
                 scopes.push("https://www.googleapis.com/auth/gmail.send".to_string());
             }
             Some((
                 "https://accounts.google.com/o/oauth2/v2/auth",
-                "https://oauth2.googleapis.com/token",
+                GOOGLE_TOKEN_URL,
                 scopes,
             ))
         }

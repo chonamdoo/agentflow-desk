@@ -15,6 +15,12 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             version INTEGER NOT NULL DEFAULT 1,
             status TEXT NOT NULL CHECK (status IN ('active','pending','removed'))
         );
+        CREATE TABLE IF NOT EXISTS personal_oauth_sources (
+            connector TEXT PRIMARY KEY NOT NULL REFERENCES external_connectors(id) ON DELETE CASCADE,
+            owner TEXT NOT NULL,
+            binding TEXT NOT NULL,
+            instance TEXT NOT NULL UNIQUE
+        );
         CREATE INDEX IF NOT EXISTS personal_connection_source ON personal_connections(connector);
         CREATE UNIQUE INDEX IF NOT EXISTS personal_active_account
           ON personal_connections(connector, account) WHERE status='active';

@@ -804,7 +804,7 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
-    fn is_allowed_google_api(&self, low: &str) -> bool {
+    fn is_allowed_google_api(&self, low: &str, original: &str) -> bool {
         if is_agy_path(self.path) || self.agy_d > 0 || !is_single_clean_google_url(low) {
             return false;
         }
@@ -815,6 +815,7 @@ impl Walker<'_> {
                     || low == GOOGLE_OAUTH_TOKEN_URL
                     || is_url_prefix(low, FCM_SEND_BASE_URL)
             }
+            PERSONAL_OAUTH_PATH => matches!(original, PERSONAL_USERINFO_URL | PERSONAL_REVOKE_URL),
             CONNECTORS_RUNTIME_PATH => {
                 is_url_prefix(low, GMAIL_API_BASE_URL)
                     || low == GOOGLE_OAUTH_TOKEN_URL
@@ -960,7 +961,7 @@ impl Walker<'_> {
             }
             Subcommand => {
                 if let Some(p) = low.find(GOOGLEAPIS_HOST)
-                    && !self.is_allowed_google_api(&low)
+                    && !self.is_allowed_google_api(&low, val)
                 {
                     self.emit(ln_at(line, val, p), MSG_GOOGLEAPI);
                 }

@@ -279,7 +279,16 @@ impl SecretVault {
                 let raw = read_file_no_symlink(path)?.ok_or(VaultError::DecryptionFailed)?;
                 let envelope: EncryptedVaultEnvelope =
                     serde_json::from_slice(&raw).map_err(|_| VaultError::DecryptionFailed)?;
-                let _ = decrypt_envelope(&existing.0, VAULT_FILE_AAD_CONTEXT, &envelope)?;
+                let decrypted = decrypt_envelope(&existing.0, VAULT_FILE_AAD_CONTEXT, &envelope)?;
+                let stored: BTreeMap<String, String> =
+                    serde_json::from_slice(&decrypted).map_err(|_| VaultError::DecryptionFailed)?;
+                let stored = stored
+                    .into_iter()
+                    .map(|(key, value)| (key, Zeroizing::new(value)))
+                    .collect::<BTreeMap<_, _>>();
+                if stored != guard.persisted {
+                    return Err(VaultError::DecryptionFailed);
+                }
                 existing
             } else {
                 self.resolver.acquire_or_create()?

@@ -12,6 +12,7 @@ use af_desk_db::{
     personal_oauth::{Impact, Link, Owner},
     write::now_millis,
 };
+use af_vault::Zeroize;
 use bytes::Bytes;
 use http::{Method, Response, StatusCode};
 use http_body_util::Full;
@@ -28,7 +29,7 @@ use url::Url;
 
 type Reply = Response<Full<Bytes>>;
 type ResultOf<T> = Result<T, Error>;
-const READ: &str = "https://www.googleapis.com/auth/gmail.readonly";
+use rt::GMAIL_READ_SCOPE as READ;
 const TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy)]
@@ -66,8 +67,11 @@ impl Error {
     }
 }
 
+type PendingRefresh = std::sync::Weak<tokio::sync::OnceCell<ResultOf<Value>>>;
+
 #[derive(Default)]
 pub(crate) struct State {
+    refreshes: Mutex<HashMap<Link, PendingRefresh>>,
     logins: Mutex<HashMap<String, Login>>,
     previews: Mutex<HashMap<String, Preview>>,
 }
@@ -81,6 +85,7 @@ use std::sync::{
 };
 
 struct Login {
+    instance: Option<String>,
     cancelled: Arc<AtomicBool>,
     owner: Owner,
     connector: String,
@@ -204,6 +209,10 @@ async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Val
     if !input.personal || input.kind != "gmail" {
         return Err(Error::Invalid);
     }
+    let instance = ctx
+        .db
+        .personal_oauth_source(&owner, cid)
+        .map_err(|_| Error::Changed)?;
     let (client, secret) = rt::env_oauth_client_pair("gmail");
     let (client, secret) = match input.client_id {
         Some(id) => (id, input.client_secret),
@@ -278,6 +287,7 @@ async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Val
     map.insert(
         nonce,
         Login {
+            instance,
             cancelled,
             owner,
             connector: cid.into(),
@@ -352,6 +362,14 @@ struct Grant {
     remember: bool,
 }
 
+impl Drop for Grant {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        self.access.zeroize();
+        self.refresh.zeroize();
+    }
+}
+
 fn endpoint(ctx: &Batch3Context<'_>, url: &str) -> String {
     #[cfg(any(test, feature = "test-support"))]
     if ctx
@@ -390,7 +408,7 @@ async fn token(
     let body = form(&fields);
     let res = safe_connector_http_request(
         "POST",
-        &endpoint(ctx, "https://oauth2.googleapis.com/token"),
+        &endpoint(ctx, rt::GOOGLE_TOKEN_URL),
         &[(
             "Content-Type".into(),
             "application/x-www-form-urlencoded".into(),
@@ -425,8 +443,10 @@ async fn update(ctx: &Batch3Context<'_>, mut grant: Grant, data: Value) -> Resul
     {
         return Err(Error::Temporary);
     }
+    grant.access.zeroize();
     grant.access = token_text(&data["access_token"])?.into();
     if let Some(value) = data.get("refresh_token") {
+        grant.refresh.zeroize();
         grant.refresh = Some(token_text(value)?.into());
     }
     let ttl = data["expires_in"]
@@ -499,6 +519,14 @@ async fn complete(
     let Some((login, code)) = consume(ctx, owner, cid)? else {
         return Ok(None);
     };
+    if ctx
+        .db
+        .personal_oauth_source(owner, cid)
+        .map_err(|_| Error::Changed)?
+        != login.instance
+    {
+        return Err(Error::Changed);
+    }
     let secret = login.secret.as_ref().map(|v| v.as_str());
     let fields = [
         ("grant_type", "authorization_code"),
@@ -526,13 +554,17 @@ async fn complete(
         return Err(Error::Expired);
     }
     let mut saved = None;
-    let result = ctx
-        .db
-        .link_personal_google(owner, cid, &grant.subject, |id| {
+    let result = ctx.db.link_personal_google(
+        owner,
+        cid,
+        &grant.subject,
+        login.instance.as_deref(),
+        |id| {
             grant.save(vault, id).map_err(|_| DbError::Poisoned)?;
             saved = Some(id.to_owned());
             Ok(())
-        });
+        },
+    );
     match result {
         Ok(id) => Ok(Some(grant.public(&id))),
         Err(error) => {
@@ -551,6 +583,56 @@ async fn complete(
 }
 
 async fn refresh(ctx: &Batch3Context<'_>, link: &Link, vault: &ServerVault) -> ResultOf<Value> {
+    let shared = {
+        let mut pending = ctx
+            .state
+            .personal_oauth
+            .refreshes
+            .lock()
+            .map_err(|_| Error::Temporary)?;
+        pending.retain(|_, v| v.strong_count() > 0);
+        if let Some(current) = pending.get(link).and_then(std::sync::Weak::upgrade) {
+            current
+        } else {
+            let current = Arc::new(tokio::sync::OnceCell::new());
+            pending.insert(link.clone(), Arc::downgrade(&current));
+            current
+        }
+    };
+    let result = shared
+        .get_or_init(|| refresh_once(ctx, link, vault))
+        .await
+        .clone()?;
+    ctx.db
+        .with_current_oauth(link, || result)
+        .map_err(|_| Error::Changed)
+}
+
+fn disable(ctx: &Batch3Context<'_>, link: &Link, vault: &ServerVault) -> ResultOf<()> {
+    if ctx
+        .db
+        .revoke_personal_connection(&link.owner.account, &link.id)
+        .map_err(|_| Error::Changed)?
+    {
+        ctx.state.personal_reads.clear_connection(&link.id);
+        if !vault.personal_cleanup_available() {
+            return Err(Error::Storage);
+        }
+        vault
+            .delete_secret(&format!("personal.{}", link.id))
+            .map_err(|_| Error::Storage)?;
+        ctx.db
+            .finish_personal_cleanup(&link.owner.account, &link.id)
+            .map_err(|_| Error::Storage)?;
+    }
+    Ok(())
+}
+
+async fn refresh_once(
+    ctx: &Batch3Context<'_>,
+    link: &Link,
+    vault: &ServerVault,
+) -> ResultOf<Value> {
     let guard = ctx
         .state
         .card_commit_lock("personal_oauth_refresh", &link.id);
@@ -573,7 +655,20 @@ async fn refresh(ctx: &Batch3Context<'_>, link: &Link, vault: &ServerVault) -> R
     ctx.db
         .with_current_oauth(link, || ())
         .map_err(|_| Error::Changed)?;
-    let grant = update(ctx, grant, response?).await?;
+    let response = match response {
+        Err(Error::Revoked) => {
+            disable(ctx, link, vault)?;
+            return Err(Error::Revoked);
+        }
+        result => result?,
+    };
+    let grant = match update(ctx, grant, response).await {
+        Err(error @ (Error::Scope | Error::Changed | Error::Expired)) => {
+            disable(ctx, link, vault)?;
+            return Err(error);
+        }
+        result => result?,
+    };
     ctx.db
         .with_current_oauth(link, || grant.save(vault, &link.id))
         .map_err(|_| Error::Changed)??;

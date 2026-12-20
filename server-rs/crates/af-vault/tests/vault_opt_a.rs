@@ -448,3 +448,40 @@ fn failed_disk_delete_stays_retryable_without_restoring_memory() {
     assert!(!vault.delete_secret(key).unwrap());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn protected_replacement_never_overwrites_an_unloaded_envelope() {
+    let dir = temp_dir("unloaded");
+    let keys = Arc::new(InMemoryKeyStore::new());
+    let open = || {
+        SecretVault::new_with_backends(
+            Some(dir.clone()),
+            keys.clone(),
+            Arc::new(MapEnvLookup::empty()),
+        )
+    };
+    let first = open();
+    first
+        .set_secret(
+            "connector.first",
+            "synthetic-existing",
+            PersistenceMode::Remember,
+        )
+        .unwrap();
+    let second = open();
+    assert!(
+        second
+            .replace_protected("personal.second", "synthetic-new", true)
+            .is_err()
+    );
+    assert!(second.get_secret("personal.second").is_none());
+    second.load_persisted().unwrap();
+    second
+        .replace_protected("personal.second", "synthetic-new", true)
+        .unwrap();
+    let after = open();
+    assert_eq!(after.load_persisted().unwrap().loaded_count, 2);
+    assert!(after.get_secret("connector.first").is_some());
+    assert!(after.get_secret("personal.second").is_some());
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -18,6 +18,7 @@ const ACC: &str = "server-rs/crates/af-desk-server/src/agy_account.rs";
 const PROBE: &str = "server-rs/crates/af-desk-server/src/providers/agy_usage_probe.rs";
 const SMALLS: &str = "server-rs/crates/af-desk-server/src/routes_batch2/smalls.rs";
 const MOBILE: &str = "server-rs/crates/af-desk-server/src/routes_batch3/mobile_parity.rs";
+const PERSONAL_OAUTH: &str = "server-rs/crates/af-desk-server/src/routes_batch3/personal_oauth.rs";
 const CONNECTORS: &str = "server-rs/crates/af-desk-server/src/routes_batch3/connectors_runtime.rs";
 const DIRECT_API: &str = "server-rs/crates/af-desk-db/src/direct_api_binding.rs";
 const AGY_ROUTING: &str = "server-rs/crates/af-desk-server/src/agy_routing.rs";
@@ -334,6 +335,14 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
         ("endpoint-oauth-in-rogue-file", R, r#"pub fn url() -> &'static str { "https://oauth2.googleapis.com/token" }"#, 1, "Google API endpoint"),
         ("endpoint-gemini-in-agy-provider", AGY, r#"pub fn url() -> &'static str { "https://generativelanguage.googleapis.com/v1beta" }"#, 1, "Google API endpoint"),
         ("endpoint-fcm-in-agy-account", ACC, r#"pub fn url() -> &'static str { "https://fcm.googleapis.com/v1/projects/p/messages:send" }"#, 1, "Google API endpoint"),
+        ("personal-userinfo-in-agy", AGY, r#"const URL:&str="https://openidconnect.googleapis.com/v1/userinfo";"#, 1, "Google API endpoint"),
+        ("personal-revoke-in-agy", AGY_ROUTING, r#"const URL:&str="https://oauth2.googleapis.com/revoke";"#, 1, "Google API endpoint"),
+        ("personal-revoke-in-agy-function", PERSONAL_OAUTH, r#"fn probe_agy(){let _="https://oauth2.googleapis.com/revoke";}"#, 1, "Google API endpoint"),
+        ("personal-revoke-in-connector", CONNECTORS, r#"const URL:&str="https://oauth2.googleapis.com/revoke";"#, 1, "Google API endpoint"),
+        ("personal-wrong-path", PERSONAL_OAUTH, r#"const URL:&str="https://openidconnect.googleapis.com/v1/userinfo/extra";"#, 1, "Google API endpoint"),
+        ("personal-wrong-case", PERSONAL_OAUTH, r#"const URL:&str="https://openidconnect.googleapis.com/v1/userInfo";"#, 1, "Google API endpoint"),
+        ("personal-query", PERSONAL_OAUTH, r#"const URL:&str="https://oauth2.googleapis.com/revoke?x=y";"#, 1, "Google API endpoint"),
+        ("personal-foreign-host", PERSONAL_OAUTH, r#"const URL:&str="https://oauth2.googleapis.com.invalid/revoke";"#, 1, "Google API endpoint"),
         ("endpoint-gmail-in-agy-routing", AGY_ROUTING, r#"pub fn url() -> &'static str { "https://gmail.googleapis.com" }"#, 1, "Google API endpoint"),
         ("endpoint-gemini-in-agy-fn-inside-smalls", SMALLS, r#"pub fn call_agy_gemini() -> &'static str { "https://generativelanguage.googleapis.com/v1beta" }"#, 1, "Google API endpoint"),
         ("endpoint-gmail-in-camel-agy-fn-inside-connectors", CONNECTORS, r#"pub fn syncAgyGmail() -> &'static str { "https://gmail.googleapis.com" }"#, 1, "Google API endpoint"),
@@ -417,6 +426,10 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
             (
                 MOBILE,
                 "const FCM_SCOPE: &str = \"https://www.googleapis.com/auth/firebase.messaging\";\nconst FCM_TOKEN_URL: &str = \"https://oauth2.googleapis.com/token\";\npub fn send_fcm(project_id: &str) -> String {\n    format!(\"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send\")\n}\n",
+            ),
+            (
+                PERSONAL_OAUTH,
+                r#"const IDENTITY:&str="https://openidconnect.googleapis.com/v1/userinfo"; const REVOKE:&str="https://oauth2.googleapis.com/revoke";"#,
             ),
             (
                 CONNECTORS,
