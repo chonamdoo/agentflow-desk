@@ -133,22 +133,22 @@ const INIT_STATE: SessionState = [
 
 #[derive(Clone, Copy)]
 struct SessionCfg {
+    ban_subscription_auto_failover: bool,
+    forbid_untargeted_switch: bool,
+    forbid_switch_enable_opt_in: bool,
+    forbid_switch_retry_transfer: bool,
     preserve_attempted_history: bool,
     record_cooldown_window: bool,
     enforce_opt_in_off: bool,
     enforce_class_b_off: bool,
     block_non_limit_failover: bool,
-    manual_untargeted_requires_opt_in: bool,
-    manual_untargeted_requires_class_b_off: bool,
     enforce_auto_allowlist: bool,
-    enforce_manual_allowlist: bool,
     defer_failover_notice: bool,
     failover_db_err_avoids_all_limited: bool,
     forbid_same_turn_reuse: bool,
     stop_on_exhausted: bool,
     clear_resume_on_switch: bool,
     clear_reseed_on_commit: bool,
-    update_anchor_floor_on_failover: bool,
     guard_reseed_clear_on_identity: bool,
     persist_fail_defers_notice: bool,
     persist_fail_keeps_reseed: bool,
@@ -159,22 +159,22 @@ struct SessionCfg {
 impl Default for SessionCfg {
     fn default() -> Self {
         Self {
+            ban_subscription_auto_failover: true,
+            forbid_untargeted_switch: true,
+            forbid_switch_enable_opt_in: true,
+            forbid_switch_retry_transfer: true,
             preserve_attempted_history: true,
             record_cooldown_window: true,
             enforce_opt_in_off: true,
             enforce_class_b_off: true,
             block_non_limit_failover: true,
-            manual_untargeted_requires_opt_in: true,
-            manual_untargeted_requires_class_b_off: true,
             enforce_auto_allowlist: true,
-            enforce_manual_allowlist: true,
             defer_failover_notice: true,
             failover_db_err_avoids_all_limited: true,
             forbid_same_turn_reuse: true,
             stop_on_exhausted: true,
             clear_resume_on_switch: true,
             clear_reseed_on_commit: true,
-            update_anchor_floor_on_failover: true,
             guard_reseed_clear_on_identity: true,
             persist_fail_defers_notice: true,
             persist_fail_keeps_reseed: true,
@@ -257,8 +257,10 @@ fn enter_post_turn(s: &SessionState, failed_terminal: bool) -> SessionState {
 fn apply_account_change(nx: &mut SessionState, target: i32, cfg: &SessionCfg) {
     let prev = nx[I_ACTIVE_ACC];
     nx[I_ACTIVE_ACC] = target;
-    if target != prev && cfg.clear_resume_on_switch {
-        nx[I_RESUME_OWNER] = ACC_NONE;
+    if target != prev {
+        if cfg.clear_resume_on_switch {
+            nx[I_RESUME_OWNER] = ACC_NONE;
+        }
         nx[I_RESEED_FLAG] = 1;
         nx[I_RESEED_DONE_ACC] = ACC_NONE;
         nx[I_ANCHOR_FLOOR] = 0;
@@ -273,7 +275,7 @@ fn recommend_backup_impl(
     class_b_disabled: bool,
     cfg: &SessionCfg,
 ) -> Option<i32> {
-    if class_b_disabled {
+    if cfg.ban_subscription_auto_failover || class_b_disabled {
         return None;
     }
     let ok =
@@ -284,55 +286,43 @@ fn recommend_backup_impl(
                 return Some(acc);
             }
         }
-        if cfg.enforce_manual_allowlist {
-            return None;
-        }
+        return None;
     }
     CAND_ORDER.into_iter().find(|&acc| ok(acc))
 }
 
 fn check_manual_switch_violations(
-    pol: i32,
+    _pol: i32,
     untargeted: bool,
     enable_opt_in: bool,
-    target: i32,
-    true_lim_mask: i32,
+    with_retry: bool,
+    _target: i32,
+    _true_lim_mask: i32,
 ) -> Option<&'static str> {
     if untargeted {
-        if pol_class_b_off(pol) {
-            return Some("F2 AFDESK_B_OFF=1 상태에서 무지정 수동 전환 추천/실행이 허용됐다");
-        }
-        if !pol_opt_in(pol) && !enable_opt_in {
-            return Some(
-                "F2 autoSwitchOnLimit=false 상태에서 accountId 없는 자동 선택 수동 전환이 허용됐다",
-            );
-        }
-        if (true_lim_mask & bit(target)) != 0 {
-            return Some("F1 쿨다운 기록 유실로 한도 도달 계정을 수동 전환 대상으로 선택했다");
-        }
-        if !(pol_has_backups(pol) && pol_in_allowlist(pol, target)) {
-            return Some(
-                "F3 무지정 switch-account가 빈 또는 backupAccountIds 허용 목록 밖 계정을 선택했다",
-            );
-        }
-    } else if pol_has_backups(pol) && !pol_in_allowlist(pol, target) {
-        return Some("F3 수동 switch-account가 backupAccountIds 허용 목록 밖 계정을 선택했다");
+        return Some(
+            "F2 accountId 없는 무지정 switch-account 자동 후보 선택은 #1982에 따라 금지된다",
+        );
+    }
+    if enable_opt_in {
+        return Some("F2 switch-account의 autoSwitchOnLimit=true 승격은 #1982에 따라 금지된다");
+    }
+    if with_retry {
+        return Some(
+            "F4 switch-account의 retryPrompt/lastPrompt 원문 자동 이전은 #1982에 따라 금지된다",
+        );
     }
     None
 }
 
 fn check_auto_claim_violations(s: &SessionState, cand: i32, next_hops: i32) -> Vec<&'static str> {
-    let mut viols = Vec::new();
+    let mut viols = vec![
+        "F2 구독 계정 자동 전환·순환 전면 금지(#1982) 위반: 구형 autoSwitchOnLimit=true에서도 세션 자동 전환은 0회여야 한다",
+    ];
     let pol = s[I_POL];
 
     if s[I_NON_LIMIT] == 1 {
         viols.push("F2 한도 외 오류(인증 오류)에서 세션 페일오버 전환이 발생했다");
-    }
-    if pol_class_b_off(pol) {
-        viols.push("F2 AFDESK_B_OFF=1 상태에서 세션 자동 전환이 허용됐다");
-    }
-    if !pol_opt_in(pol) {
-        viols.push("F2 autoSwitchOnLimit=false 관문을 우회해 세션 자동 전환이 발생했다");
     }
     if !pol_has_backups(pol) || !pol_in_allowlist(pol, cand) {
         viols.push("F3 세션 자동 전환이 backupAccountIds 허용 목록 밖 계정을 선택했다");
@@ -469,25 +459,32 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
     let active = s[I_ACTIVE_ACC];
 
     for (target, enable_opt_in, with_retry) in [
-        (ACC_C2, false, true),
-        (ACC_C2, true, true),
         (ACC_C2, false, false),
-        (ACC_C3, false, true),
-        (ACC_C3, true, true),
+        (ACC_C3, false, false),
+        (ACC_C2, true, false),
+        (ACC_C2, false, true),
     ] {
         if target == active {
             continue;
         }
-        let allow_ok =
-            !cfg.enforce_manual_allowlist || !pol_has_backups(pol) || pol_in_allowlist(pol, target);
-        if !allow_ok {
+        if enable_opt_in && cfg.forbid_switch_enable_opt_in {
             continue;
         }
-        if let Some(viol) =
-            check_manual_switch_violations(pol, false, enable_opt_in, target, s[I_TRUE_LIM_MASK])
-        {
+        if with_retry && cfg.forbid_switch_retry_transfer {
+            continue;
+        }
+        if let Some(viol) = check_manual_switch_violations(
+            pol,
+            false,
+            enable_opt_in,
+            with_retry,
+            target,
+            s[I_TRUE_LIM_MASK],
+        ) {
             out.push(Step {
-                label: format!("env:ManualSwitchExplicit(to={target},opt={enable_opt_in})"),
+                label: format!(
+                    "env:ManualSwitchExplicit(to={target},opt={enable_opt_in},retry={with_retry})"
+                ),
                 kind: StepKind::Env,
                 target: Outcome::Viol(viol),
             });
@@ -513,47 +510,15 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
         });
     }
 
-    let untargeted_opt_in_ok = !cfg.manual_untargeted_requires_opt_in || pol_opt_in(pol);
-    let untargeted_class_b_ok =
-        !cfg.manual_untargeted_requires_class_b_off || !pol_class_b_off(pol);
-    let untargeted_allowlist_ok = !cfg.enforce_manual_allowlist || pol_has_backups(pol);
-    let untargeted_class_b_disabled =
-        cfg.manual_untargeted_requires_class_b_off && pol_class_b_off(pol);
-    if untargeted_opt_in_ok
-        && untargeted_class_b_ok
-        && untargeted_allowlist_ok
-        && let Some(target) = recommend_backup_impl(
-            pol,
-            active,
-            s[I_LIM_MASK],
-            0,
-            untargeted_class_b_disabled,
-            cfg,
-        )
-        && (!cfg.enforce_manual_allowlist
-            || (pol_has_backups(pol) && pol_in_allowlist(pol, target)))
-    {
+    if !cfg.forbid_untargeted_switch {
+        let target = if active == ACC_C1 { ACC_C2 } else { ACC_C1 };
         if let Some(viol) =
-            check_manual_switch_violations(pol, true, false, target, s[I_TRUE_LIM_MASK])
+            check_manual_switch_violations(pol, true, false, false, target, s[I_TRUE_LIM_MASK])
         {
             out.push(Step {
                 label: format!("env:ManualSwitchUntargeted(to={target})"),
                 kind: StepKind::Env,
                 target: Outcome::Viol(viol),
-            });
-        } else {
-            let mut nx = *s;
-            nx[I_MANUAL_SW] += 1;
-            nx[I_NOTICE_EMITTED] = 0;
-            nx[I_TARGET_EXEC_OK] = 0;
-            nx[I_ALL_LIMITED_EVENT] = 0;
-            nx[I_FAILOVER_DB_ERR] = 0;
-            apply_account_change(&mut nx, target, cfg);
-            nx[I_PHASE] = PH_PREPARE;
-            out.push(Step {
-                label: format!("env:ManualSwitchUntargeted(to={target})"),
-                kind: StepKind::Env,
-                target: Outcome::State(nx),
             });
         }
     }
@@ -581,22 +546,13 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
         });
     }
     if s[I_ALL_LIMITED_EVENT] == 1 {
-        let pol = s[I_POL];
-        let auto_enabled = pol_opt_in(pol) && !pol_class_b_off(pol) && pol_has_backups(pol);
-        let all_allowlisted_limited = pol_has_backups(pol)
-            && CAND_ORDER
-                .into_iter()
-                .filter(|&acc| pol_in_allowlist(pol, acc))
-                .all(|acc| (s[I_TRUE_LIM_MASK] & bit(acc)) != 0);
-        if !auto_enabled || s[I_FAILOVER_DB_ERR] == 1 || !all_allowlisted_limited {
-            out.push(Step {
-                label: "check:F4-all-limited".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol(
-                    "F4 자동 페일오버 비활성·DB 오류·백업 미소진 상태에서 allBackupsLimited=true가 발행됐다",
-                ),
-            });
-        }
+        out.push(Step {
+            label: "check:F4-all-limited".to_string(),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(
+                "F4 구독 자동 페일오버 전면 금지(#1982) 상태에서 allBackupsLimited=true가 발행됐다",
+            ),
+        });
     }
     if s[I_HOPS] > MAX_TURN_HOPS {
         out.push(Step {
@@ -838,9 +794,7 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
             nx[I_TRUE_LIM_MASK] &= !bit(commit_acc);
             if s[I_DID_RESEED] == 1 && identity_matches {
                 nx[I_RESEED_DONE_ACC] = commit_acc;
-                if s[I_IN_FAILOVER] == 0 || cfg.update_anchor_floor_on_failover {
-                    nx[I_ANCHOR_FLOOR] = 1;
-                }
+                nx[I_ANCHOR_FLOOR] = 1;
             }
             if cfg.clear_reseed_on_commit
                 && (!cfg.guard_reseed_clear_on_identity || identity_matches)
@@ -881,7 +835,10 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
 
             let opt_in_ok = !cfg.enforce_opt_in_off || pol_opt_in(pol);
             let class_b_ok = !cfg.enforce_class_b_off || !pol_class_b_off(pol);
-            let can_auto = opt_in_ok && class_b_ok && pol_has_backups(pol);
+            let can_auto = !cfg.ban_subscription_auto_failover
+                && opt_in_ok
+                && class_b_ok
+                && pol_has_backups(pol);
 
             if !can_auto {
                 let rec_class_b_disabled = cfg.enforce_class_b_off && pol_class_b_off(pol);
@@ -1039,38 +996,39 @@ fn session_failover_mutations() -> Vec<(SessionCfg, &'static str, &'static [&'st
     vec![
         (
             SessionCfg {
-                preserve_attempted_history: false,
+                ban_subscription_auto_failover: false,
                 ..SessionCfg::default()
             },
-            "mut_f1_drop_attempted_history 시도 계정 이력 유실",
-            &["F1"],
-        ),
-        (
-            SessionCfg {
-                record_cooldown_window: false,
-                ..SessionCfg::default()
-            },
-            "mut_f1_drop_cooldown_window 한도 도달 쿨다운 기록 누락",
-            &["F1"],
-        ),
-        (
-            SessionCfg {
-                enforce_opt_in_off: false,
-                ..SessionCfg::default()
-            },
-            "mut_f2_ignore_opt_in_off autoSwitchOnLimit=false 관문 생략",
+            "mut_f2_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 세션 자동 전환 허용 (#1982 위반)",
             &["F2"],
         ),
         (
             SessionCfg {
-                enforce_class_b_off: false,
+                forbid_untargeted_switch: false,
                 ..SessionCfg::default()
             },
-            "mut_f2_ignore_class_b_off AFDESK_B_OFF=1 차단 생략",
+            "mut_f2_allow_untargeted_switch accountId 없는 자동 후보 선택 switch-account 허용",
             &["F2"],
         ),
         (
             SessionCfg {
+                forbid_switch_enable_opt_in: false,
+                ..SessionCfg::default()
+            },
+            "mut_f2_allow_switch_enable_opt_in switch-account autoSwitchOnLimit=true 승격 허용",
+            &["F2"],
+        ),
+        (
+            SessionCfg {
+                forbid_switch_retry_transfer: false,
+                ..SessionCfg::default()
+            },
+            "mut_f4_allow_switch_retry_transfer switch-account retryPrompt 원문 자동 이전 허용",
+            &["F4"],
+        ),
+        (
+            SessionCfg {
+                ban_subscription_auto_failover: false,
                 block_non_limit_failover: false,
                 ..SessionCfg::default()
             },
@@ -1079,43 +1037,12 @@ fn session_failover_mutations() -> Vec<(SessionCfg, &'static str, &'static [&'st
         ),
         (
             SessionCfg {
-                manual_untargeted_requires_opt_in: false,
-                ..SessionCfg::default()
-            },
-            "mut_f2_manual_untargeted_ignores_opt_in 무지정 switch-account opt-in 우회",
-            &["F2"],
-        ),
-        (
-            SessionCfg {
-                manual_untargeted_requires_class_b_off: false,
-                ..SessionCfg::default()
-            },
-            "mut_f2_manual_untargeted_ignores_class_b_off 무지정 switch-account AFDESK_B_OFF=1 우회",
-            &["F2"],
-        ),
-        (
-            SessionCfg {
+                ban_subscription_auto_failover: false,
                 enforce_auto_allowlist: false,
                 ..SessionCfg::default()
             },
             "mut_f3_auto_ignore_allowlist 자동 페일오버 backupAccountIds 허용 목록 생략",
-            &["F3"],
-        ),
-        (
-            SessionCfg {
-                enforce_manual_allowlist: false,
-                ..SessionCfg::default()
-            },
-            "mut_f3_manual_switch_ignores_allowlist 수동 switch-account/추천 허용 목록 우회",
-            &["F3"],
-        ),
-        (
-            SessionCfg {
-                defer_failover_notice: false,
-                ..SessionCfg::default()
-            },
-            "mut_f4_premature_failover_notice 실행·커밋 전 provider.failover 선발행",
-            &["F4"],
+            &["F2", "F3"],
         ),
         (
             SessionCfg {
@@ -1124,22 +1051,6 @@ fn session_failover_mutations() -> Vec<(SessionCfg, &'static str, &'static [&'st
             },
             "mut_f4_db_error_emits_false_all_limited DB 오류 시 거짓 allBackupsLimited=true 발행",
             &["F4"],
-        ),
-        (
-            SessionCfg {
-                forbid_same_turn_reuse: false,
-                ..SessionCfg::default()
-            },
-            "mut_f5_allow_same_turn_reuse 동일 턴 내 계정 재사용 허용",
-            &["F5"],
-        ),
-        (
-            SessionCfg {
-                stop_on_exhausted: false,
-                ..SessionCfg::default()
-            },
-            "mut_f6_unbounded_retry_on_exhausted 백업 소진 뒤 무한 재시도",
-            &["F6"],
         ),
         (
             SessionCfg {
@@ -1159,27 +1070,11 @@ fn session_failover_mutations() -> Vec<(SessionCfg, &'static str, &'static [&'st
         ),
         (
             SessionCfg {
-                update_anchor_floor_on_failover: false,
-                ..SessionCfg::default()
-            },
-            "mut_f7_stale_anchor_floor_on_failover 페일오버 뒤 anchor_floor_position 미갱신",
-            &["F7"],
-        ),
-        (
-            SessionCfg {
                 guard_reseed_clear_on_identity: false,
                 ..SessionCfg::default()
             },
             "mut_f7_unconditional_reseed_clear 동시 전환 시 identity 미확인 재시드 표지 삭제",
             &["F7"],
-        ),
-        (
-            SessionCfg {
-                persist_fail_defers_notice: false,
-                ..SessionCfg::default()
-            },
-            "mut_f4_notice_on_persist_failure 커밋 실패(live_progress_persist_failed) 턴에 provider.failover 발행",
-            &["F4"],
         ),
         (
             SessionCfg {
@@ -1272,46 +1167,15 @@ mod tests {
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_COMMIT));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_DONE));
         assert!(res.state_table.iter().any(|s| s[I_PHASE] == PH_FAILED));
-        assert!(res.state_table.iter().any(|s| s[I_ALL_LIMITED_EVENT] == 1));
+        assert!(res.state_table.iter().all(|s| s[I_HOPS] == 0));
+        assert!(res.state_table.iter().all(|s| s[I_IN_FAILOVER] == 0));
+        assert!(res.state_table.iter().all(|s| s[I_ALL_LIMITED_EVENT] == 0));
         assert!(res.state_table.iter().any(|s| s[I_DID_RESEED] == 1));
-        assert!(
-            res.state_table
-                .iter()
-                .any(|s| s[I_NOTICE_EMITTED] == 1 && s[I_TARGET_EXEC_OK] == 1)
-        );
-        assert!(
-            res.state_table
-                .iter()
-                .all(|s| { !(s[I_POL] == POL_ON_LISTED_C2 && s[I_ACTIVE_ACC] == ACC_C3) })
-        );
-        assert!(
-            res.state_table
-                .iter()
-                .all(|s| { !(s[I_POL] == POL_ON_CLASS_B_OFF && s[I_IN_FAILOVER] == 1) })
-        );
         assert!(
             res.state_table
                 .iter()
                 .any(|s| s[I_FAILOVER_DB_ERR] == 1 && s[I_ALL_LIMITED_EVENT] == 0)
         );
-        assert!(res.state_table.iter().all(|s| {
-            if s[I_ALL_LIMITED_EVENT] != 1 {
-                return true;
-            }
-            let pol = s[I_POL];
-            pol_opt_in(pol)
-                && !pol_class_b_off(pol)
-                && pol_has_backups(pol)
-                && s[I_FAILOVER_DB_ERR] == 0
-        }));
-        assert!(res.state_table.iter().all(|s| {
-            if s[I_POL] != POL_ON_EMPTY {
-                return true;
-            }
-            trans_session_failover(s, &SessionCfg::default())
-                .into_iter()
-                .all(|step| !step.label.starts_with("env:ManualSwitchUntargeted"))
-        }));
         assert!(
             res.state_table.iter().all(|s| {
                 !(s[I_SPAWN_RESUME] != ACC_NONE && s[I_SPAWN_RESUME] != s[I_ACTIVE_ACC])
@@ -1320,69 +1184,46 @@ mod tests {
     }
 
     #[test]
-    fn manual_allowlist_and_untargeted_gate_mutations_reproduce_a11e6de46_counterexamples() {
-        let allow_res = run_model(
+    fn ban_auto_failover_and_untargeted_switch_mutations_reproduce_f2_and_f4_counterexamples() {
+        let auto_res = run_model(
             &SessionCfg {
-                enforce_manual_allowlist: false,
+                ban_subscription_auto_failover: false,
                 ..SessionCfg::default()
             },
             false,
         );
-        let (msg_allow, sid_allow, lab_allow) = allow_res
-            .viol
-            .get("F3")
-            .expect("manual allowlist bypass must violate F3");
-        assert!(msg_allow.contains("backupAccountIds"));
-        let mut allow_trace = af_design_model::trace(&allow_res.parent, *sid_allow);
-        allow_trace.push(lab_allow.clone());
-        assert!(!allow_trace.is_empty());
-
-        let mut empty_pol_idle = INIT_STATE;
-        empty_pol_idle[I_POL] = POL_ON_EMPTY;
-        empty_pol_idle[I_PHASE] = PH_IDLE;
-        let empty_untargeted_steps = trans_session_failover(
-            &empty_pol_idle,
-            &SessionCfg {
-                enforce_manual_allowlist: false,
-                ..SessionCfg::default()
-            },
-        );
-        assert!(empty_untargeted_steps.iter().any(|st| {
-            st.label.starts_with("env:ManualSwitchUntargeted")
-                && matches!(st.target, Outcome::Viol(msg) if msg.contains("F3"))
-        }));
-
-        let opt_in_gate_res = run_model(
-            &SessionCfg {
-                manual_untargeted_requires_opt_in: false,
-                ..SessionCfg::default()
-            },
-            false,
-        );
-        let (msg_opt_in, sid_opt_in, lab_opt_in) = opt_in_gate_res
+        let (msg_auto, _, _) = auto_res
             .viol
             .get("F2")
-            .expect("untargeted manual switch opt-in bypass must violate F2");
-        assert!(msg_opt_in.contains("autoSwitchOnLimit=false"));
-        let mut opt_in_trace = af_design_model::trace(&opt_in_gate_res.parent, *sid_opt_in);
-        opt_in_trace.push(lab_opt_in.clone());
-        assert!(!opt_in_trace.is_empty());
+            .expect("legacy autoSwitchOnLimit=true mutation must violate F2");
+        assert!(msg_auto.contains("#1982"));
 
-        let class_b_gate_res = run_model(
+        let untargeted_res = run_model(
             &SessionCfg {
-                manual_untargeted_requires_class_b_off: false,
+                forbid_untargeted_switch: false,
                 ..SessionCfg::default()
             },
             false,
         );
-        let (msg_class_b, sid_class_b, lab_class_b) = class_b_gate_res
-            .viol
-            .get("F2")
-            .expect("untargeted manual switch AFDESK_B_OFF=1 bypass must violate F2");
-        assert!(msg_class_b.contains("AFDESK_B_OFF=1"));
-        let mut class_b_trace = af_design_model::trace(&class_b_gate_res.parent, *sid_class_b);
-        class_b_trace.push(lab_class_b.clone());
-        assert!(!class_b_trace.is_empty());
+        assert!(untargeted_res.viol.contains_key("F2"));
+
+        let opt_in_res = run_model(
+            &SessionCfg {
+                forbid_switch_enable_opt_in: false,
+                ..SessionCfg::default()
+            },
+            false,
+        );
+        assert!(opt_in_res.viol.contains_key("F2"));
+
+        let retry_res = run_model(
+            &SessionCfg {
+                forbid_switch_retry_transfer: false,
+                ..SessionCfg::default()
+            },
+            false,
+        );
+        assert!(retry_res.viol.contains_key("F4"));
     }
 
     #[test]
@@ -1471,19 +1312,6 @@ mod tests {
             .expect("omit clear_reseed must violate F7");
         assert!(msg_reseed.contains("AccountChanged"));
         assert_eq!(lab_reseed, "prog:DoubleReseedOnSameAccount");
-
-        let floor_res = run_model(
-            &SessionCfg {
-                update_anchor_floor_on_failover: false,
-                ..SessionCfg::default()
-            },
-            false,
-        );
-        let (_msg_fl, _sid_fl, lab_fl) = floor_res
-            .viol
-            .get("F7")
-            .expect("stale anchor floor must violate F7");
-        assert_eq!(lab_fl, "prog:StaleAnchorFloorReinjectsHandoff");
 
         let conc_res = run_model(
             &SessionCfg {

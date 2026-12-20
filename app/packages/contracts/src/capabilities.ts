@@ -75,6 +75,7 @@ export const CapabilityId = z.enum([
   "providers.google_generate_content",
   "bots.memory_restore_review",
   "personal_assist.reply_style",
+  "providers.multi_account_login",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 

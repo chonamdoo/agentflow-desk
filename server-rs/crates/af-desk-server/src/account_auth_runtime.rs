@@ -1,0 +1,1371 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
+pub const DEFAULT_USAGE_MIN_INTERVAL_SECS: u64 = 60;
+pub const AGY_USAGE_MIN_INTERVAL_SECS: u64 = 300;
+pub const AUTH_RECHECK_BACKOFF_SECS: [u64; 3] = [2, 10, 30];
+
+pub trait RuntimeClock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+#[derive(Debug, Default)]
+pub struct SystemRuntimeClock;
+
+impl RuntimeClock for SystemRuntimeClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ManualRuntimeClock {
+    current: Arc<Mutex<DateTime<Utc>>>,
+}
+
+impl ManualRuntimeClock {
+    pub fn new(start: DateTime<Utc>) -> Self {
+        Self {
+            current: Arc::new(Mutex::new(start)),
+        }
+    }
+
+    pub fn advance_secs(&self, secs: i64) {
+        if let Ok(mut guard) = self.current.lock() {
+            *guard += TimeDelta::seconds(secs);
+        }
+    }
+
+    pub fn set(&self, at: DateTime<Utc>) {
+        if let Ok(mut guard) = self.current.lock() {
+            *guard = at;
+        }
+    }
+}
+
+impl RuntimeClock for ManualRuntimeClock {
+    fn now(&self) -> DateTime<Utc> {
+        self.current
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_else(|_| Utc::now())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountVerificationState {
+    Verified,
+    Unverified,
+    NeedsLogin,
+    Unsupported,
+}
+
+impl AccountVerificationState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Verified => "verified",
+            Self::Unverified => "unverified",
+            Self::NeedsLogin => "needs_login",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "verified" => Some(Self::Verified),
+            "unverified" => Some(Self::Unverified),
+            "needs_login" => Some(Self::NeedsLogin),
+            "unsupported" => Some(Self::Unsupported),
+            _ => None,
+        }
+    }
+
+    pub fn from_legacy_auth_state(auth_state: &str) -> Self {
+        match auth_state.trim() {
+            "ready" | "expiring" => Self::Verified,
+            "needs_login" | "not_connected" | "missing_key" => Self::NeedsLogin,
+            "unsupported" => Self::Unsupported,
+            _ => Self::Unverified,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountIsolationStatus {
+    IsolatedVerified,
+    HostShared,
+    Unsupported,
+    Unverified,
+}
+
+impl AccountIsolationStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IsolatedVerified => "isolated_verified",
+            Self::HostShared => "host_shared",
+            Self::Unsupported => "unsupported",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountIdentitySource {
+    CliStatus,
+    AcpSession,
+    None,
+}
+
+impl AccountIdentitySource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CliStatus => "cli_status",
+            Self::AcpSession => "acp_session",
+            Self::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountFailureClass {
+    HostDisconnect,
+    BrowserAuthFailed,
+    MobileUnpaired,
+    CliAuthExpired,
+    AuthCheckDelayed,
+    NetworkError,
+    OsKeychainLocked,
+    AccountOrgMismatch,
+    ModelRestricted,
+    WorkspacePermissionDenied,
+    SubscriptionLimitExhausted,
+    UsageApiFailed,
+}
+
+impl AccountFailureClass {
+    pub const ALL: [Self; 12] = [
+        Self::HostDisconnect,
+        Self::BrowserAuthFailed,
+        Self::MobileUnpaired,
+        Self::CliAuthExpired,
+        Self::AuthCheckDelayed,
+        Self::NetworkError,
+        Self::OsKeychainLocked,
+        Self::AccountOrgMismatch,
+        Self::ModelRestricted,
+        Self::WorkspacePermissionDenied,
+        Self::SubscriptionLimitExhausted,
+        Self::UsageApiFailed,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostDisconnect => "host_disconnect",
+            Self::BrowserAuthFailed => "browser_auth_failed",
+            Self::MobileUnpaired => "mobile_unpaired",
+            Self::CliAuthExpired => "cli_auth_expired",
+            Self::AuthCheckDelayed => "auth_check_delayed",
+            Self::NetworkError => "network_error",
+            Self::OsKeychainLocked => "os_keychain_locked",
+            Self::AccountOrgMismatch => "account_org_mismatch",
+            Self::ModelRestricted => "model_restricted",
+            Self::WorkspacePermissionDenied => "workspace_permission_denied",
+            Self::SubscriptionLimitExhausted => "subscription_limit_exhausted",
+            Self::UsageApiFailed => "usage_api_failed",
+        }
+    }
+
+    pub const fn requires_relogin(self) -> bool {
+        matches!(self, Self::CliAuthExpired)
+    }
+
+    pub const fn is_transient_recheckable(self) -> bool {
+        matches!(self, Self::AuthCheckDelayed | Self::NetworkError)
+    }
+
+    pub const fn preserves_login(self) -> bool {
+        !matches!(self, Self::CliAuthExpired)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassifiedCliFailure {
+    pub code: &'static str,
+    pub failure_class: AccountFailureClass,
+    pub message_prefix: &'static str,
+}
+
+fn contains_any_ci(haystack: &str, needles: &[&str]) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    needles.iter().any(|n| lower.contains(n))
+}
+
+pub fn classify_cli_failure(
+    status_code: Option<u16>,
+    tags: &[String],
+    raw_hint: Option<&str>,
+    human_reason: Option<&str>,
+    is_api_key_mode: bool,
+) -> Option<ClassifiedCliFailure> {
+    let combined = format!(
+        "{} {}",
+        raw_hint.unwrap_or_default(),
+        human_reason.unwrap_or_default()
+    );
+    let tag_has = |needle: &str| {
+        tags.iter()
+            .any(|t| t.eq_ignore_ascii_case(needle) || t.to_ascii_lowercase().contains(needle))
+    };
+
+    if tag_has("os_keychain_locked")
+        || tag_has("keychain_locked")
+        || contains_any_ci(
+            &combined,
+            &[
+                "errsecinteractionnotallowed",
+                "user interaction is not allowed",
+                "seckeychain",
+                "keychain is locked",
+                "keychain locked",
+                "keyring is locked",
+                "keyring locked",
+                "secret service is locked",
+                "unable to unlock keychain",
+            ],
+        )
+    {
+        return Some(ClassifiedCliFailure {
+            code: "os_keychain_locked",
+            failure_class: AccountFailureClass::OsKeychainLocked,
+            message_prefix: "OS 키체인이 잠겨 있어 인증 정보를 확인할 수 없습니다",
+        });
+    }
+
+    if tag_has("account_org_mismatch")
+        || tag_has("org_mismatch")
+        || tag_has("account_mismatch")
+        || contains_any_ci(
+            &combined,
+            &[
+                "organization mismatch",
+                "org mismatch",
+                "account mismatch",
+                "wrong organization",
+                "different organization",
+                "wrong account",
+            ],
+        )
+    {
+        return Some(ClassifiedCliFailure {
+            code: "account_org_mismatch",
+            failure_class: AccountFailureClass::AccountOrgMismatch,
+            message_prefix: "로그인된 계정 또는 조직이 이 대화에 고정된 계정과 다릅니다",
+        });
+    }
+
+    if tag_has("usage_api_failed")
+        || tag_has("usage_fetch_failed")
+        || contains_any_ci(
+            &combined,
+            &[
+                "usage api failed",
+                "usage endpoint failed",
+                "failed to fetch usage",
+                "quota api unavailable",
+            ],
+        )
+    {
+        return Some(ClassifiedCliFailure {
+            code: "usage_api_failed",
+            failure_class: AccountFailureClass::UsageApiFailed,
+            message_prefix: "사용량 조회에 일시적으로 실패했습니다(로그인은 유지됩니다)",
+        });
+    }
+
+    let model_restricted = tag_has("model_restricted")
+        || tag_has("model_not_allowed")
+        || contains_any_ci(
+            &combined,
+            &[
+                "does not have access to model",
+                "not have access to the model",
+                "no access to model",
+                "model is restricted",
+                "model access denied",
+                "model not available on your plan",
+                "not entitled to model",
+                "unsupported for your plan",
+                "organization does not have access to",
+            ],
+        );
+    if model_restricted {
+        return Some(ClassifiedCliFailure {
+            code: "model_restricted",
+            failure_class: AccountFailureClass::ModelRestricted,
+            message_prefix: "선택한 모델은 현재 계정 권한 또는 플랜에서 사용할 수 없습니다",
+        });
+    }
+
+    let explicit_auth_expiry = tags.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "token_expired"
+                | "login_required"
+                | "auth_expired"
+                | "refresh_token_revoked"
+                | "invalid_grant"
+                | "unauthenticated"
+                | "session_expired"
+        ) || (is_api_key_mode && t == "invalid_api_key")
+    }) || contains_any_ci(
+        &combined,
+        &[
+            "not logged in",
+            "please log in",
+            "please login",
+            "login required",
+            "authentication expired",
+            "auth expired",
+            "token expired",
+            "token has expired",
+            "oauth token has expired",
+            "refresh token expired",
+            "refresh token revoked",
+            "invalid_grant",
+            "re-authenticate",
+            "reauthenticate",
+            "not authenticated",
+            "session has expired",
+            "credentials expired",
+            "cli login required",
+        ],
+    ) || (is_api_key_mode
+        && contains_any_ci(
+            &combined,
+            &[
+                "invalid api key",
+                "invalid_api_key",
+                "incorrect api key",
+                "api key revoked",
+            ],
+        ));
+
+    if explicit_auth_expiry {
+        return Some(ClassifiedCliFailure {
+            code: "auth_required",
+            failure_class: AccountFailureClass::CliAuthExpired,
+            message_prefix: "인증이 만료되었거나 로그인이 필요합니다",
+        });
+    }
+
+    let workspace_permission_denied = status_code == Some(403)
+        || tags.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "permission_error"
+                    | "permission_denied"
+                    | "insufficient_permissions"
+                    | "forbidden"
+                    | "workspace_permission_denied"
+                    | "access_denied"
+            )
+        })
+        || contains_any_ci(
+            &combined,
+            &[
+                "permission_error",
+                "permission denied",
+                "insufficient permissions",
+                "insufficient scope",
+                "forbidden",
+                "access denied",
+                "workspace permission",
+                "not permitted to access",
+            ],
+        );
+
+    if workspace_permission_denied {
+        return Some(ClassifiedCliFailure {
+            code: "workspace_permission_denied",
+            failure_class: AccountFailureClass::WorkspacePermissionDenied,
+            message_prefix: "작업 또는 워크스페이스 권한이 거부되었습니다(로그인은 유지됩니다)",
+        });
+    }
+
+    let network_or_delay = matches!(status_code, Some(408 | 502 | 503 | 504))
+        || tag_has("network_error")
+        || tag_has("auth_check_delayed")
+        || tag_has("timeout")
+        || contains_any_ci(
+            &combined,
+            &[
+                "timed out",
+                "timeout",
+                "econnreset",
+                "econnrefused",
+                "enotfound",
+                "network error",
+                "connection reset",
+                "connection refused",
+                "temporarily unavailable",
+                "dns lookup failed",
+            ],
+        );
+    if network_or_delay {
+        return Some(ClassifiedCliFailure {
+            code: "network_error",
+            failure_class: AccountFailureClass::NetworkError,
+            message_prefix: "일시적인 네트워크 또는 응답 지연으로 작업을 완료하지 못했습니다",
+        });
+    }
+
+    if status_code == Some(401)
+        || tags
+            .iter()
+            .any(|t| t == "unauthorized" || t == "authentication_error")
+        || contains_any_ci(&combined, &["http 401", "status 401", "401 unauthorized"])
+    {
+        return Some(ClassifiedCliFailure {
+            code: "auth_check_delayed",
+            failure_class: AccountFailureClass::AuthCheckDelayed,
+            message_prefix: "인증 상태를 확인하는 중 불분명한 401 응답이 발생했습니다(공식 상태를 다시 확인하세요)",
+        });
+    }
+
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AuthCheckKey {
+    pub host_id: String,
+    pub owner_id: String,
+    pub provider: String,
+    pub account_id: String,
+    pub profile_dir: String,
+    pub auth_generation: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecheckBackoffState {
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub next_retry_at: Option<String>,
+    pub manual_recheck_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthCheckResult {
+    pub account_id: String,
+    pub auth_generation: i64,
+    pub verification_state: AccountVerificationState,
+    pub isolation_status: AccountIsolationStatus,
+    pub identity_source: AccountIdentitySource,
+    pub identity_subject: Option<String>,
+    pub identity_org: Option<String>,
+    pub failure_class: Option<AccountFailureClass>,
+    pub error_message: Option<String>,
+    pub retry_after_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthCommitOutcome {
+    Committed(AuthCheckResult),
+    RejectedStaleGeneration { expected: i64, observed: i64 },
+    RejectedAccountMismatch { expected: String, observed: String },
+    RejectedOrgMismatch { expected: String, observed: String },
+}
+
+struct InFlightAuthCheck {
+    notify: Arc<Notify>,
+    result: Mutex<Option<AuthCheckResult>>,
+}
+
+struct AccountAuthTracker {
+    current_generation: i64,
+    pinned_subject: Option<String>,
+    pinned_org: Option<String>,
+    last_committed: Option<AuthCheckResult>,
+    backoff_attempt: u32,
+    next_retry_at: Option<DateTime<Utc>>,
+    offline: bool,
+}
+
+impl Default for AccountAuthTracker {
+    fn default() -> Self {
+        Self {
+            current_generation: 1,
+            pinned_subject: None,
+            pinned_org: None,
+            last_committed: None,
+            backoff_attempt: 0,
+            next_retry_at: None,
+            offline: false,
+        }
+    }
+}
+
+pub struct AuthCheckCoordinator {
+    clock: Arc<dyn RuntimeClock>,
+    in_flight: Mutex<HashMap<AuthCheckKey, Arc<InFlightAuthCheck>>>,
+    trackers: Mutex<HashMap<String, AccountAuthTracker>>,
+}
+
+impl Default for AuthCheckCoordinator {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(SystemRuntimeClock))
+    }
+}
+
+impl AuthCheckCoordinator {
+    pub fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
+        Self {
+            clock,
+            in_flight: Mutex::new(HashMap::new()),
+            trackers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn current_generation(&self, account_id: &str) -> i64 {
+        self.trackers
+            .lock()
+            .ok()
+            .and_then(|g| g.get(account_id).map(|t| t.current_generation))
+            .unwrap_or(1)
+    }
+
+    pub fn sync_generation(&self, account_id: &str, generation: i64) {
+        if let Ok(mut guard) = self.trackers.lock() {
+            let entry = guard.entry(account_id.to_string()).or_default();
+            if generation > entry.current_generation {
+                entry.current_generation = generation;
+                entry.backoff_attempt = 0;
+                entry.next_retry_at = None;
+            }
+        }
+    }
+
+    pub fn invalidate_account(&self, account_id: &str, next_generation: i64) {
+        if let Ok(mut guard) = self.trackers.lock() {
+            let entry = guard.entry(account_id.to_string()).or_default();
+            entry.current_generation = entry
+                .current_generation
+                .saturating_add(1)
+                .max(next_generation);
+            entry.backoff_attempt = 0;
+            entry.next_retry_at = None;
+            entry.last_committed = None;
+        }
+        if let Ok(mut map) = self.in_flight.lock() {
+            map.retain(|k, _| k.account_id != account_id);
+        }
+    }
+
+    pub fn pin_expected_identity(
+        &self,
+        account_id: &str,
+        subject: Option<String>,
+        org: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.trackers.lock() {
+            let entry = guard.entry(account_id.to_string()).or_default();
+            entry.pinned_subject = subject;
+            entry.pinned_org = org;
+        }
+    }
+
+    pub fn set_offline(&self, account_id: &str, offline: bool) {
+        if let Ok(mut guard) = self.trackers.lock() {
+            let entry = guard.entry(account_id.to_string()).or_default();
+            entry.offline = offline;
+            if offline {
+                entry.next_retry_at = None;
+            }
+        }
+    }
+
+    pub fn reset_backoff_for_manual_recheck(&self, account_id: &str) {
+        if let Ok(mut guard) = self.trackers.lock() {
+            let entry = guard.entry(account_id.to_string()).or_default();
+            entry.backoff_attempt = 0;
+            entry.next_retry_at = None;
+        }
+    }
+
+    pub fn backoff_state(&self, account_id: &str) -> Option<RecheckBackoffState> {
+        let guard = self.trackers.lock().ok()?;
+        let tracker = guard.get(account_id)?;
+        if tracker.backoff_attempt == 0 && tracker.next_retry_at.is_none() {
+            return None;
+        }
+        let max_attempts = AUTH_RECHECK_BACKOFF_SECS.len() as u32;
+        Some(RecheckBackoffState {
+            attempt: tracker.backoff_attempt,
+            max_attempts,
+            next_retry_at: tracker.next_retry_at.map(|t| t.to_rfc3339()),
+            manual_recheck_required: tracker.backoff_attempt >= max_attempts || tracker.offline,
+        })
+    }
+
+    pub fn can_auto_recheck_now(&self, account_id: &str) -> bool {
+        let Ok(guard) = self.trackers.lock() else {
+            return false;
+        };
+        let Some(tracker) = guard.get(account_id) else {
+            return true;
+        };
+        if tracker.offline {
+            return false;
+        }
+        if tracker.backoff_attempt as usize >= AUTH_RECHECK_BACKOFF_SECS.len() {
+            return false;
+        }
+        match tracker.next_retry_at {
+            Some(at) => self.clock.now() >= at,
+            None => true,
+        }
+    }
+
+    pub fn last_committed(&self, account_id: &str) -> Option<AuthCheckResult> {
+        self.trackers
+            .lock()
+            .ok()
+            .and_then(|g| g.get(account_id).and_then(|t| t.last_committed.clone()))
+    }
+
+    pub fn commit_result(
+        &self,
+        expected_account_id: &str,
+        result: AuthCheckResult,
+        provider_floor_secs: u64,
+    ) -> AuthCommitOutcome {
+        if result.account_id != expected_account_id {
+            return AuthCommitOutcome::RejectedAccountMismatch {
+                expected: expected_account_id.to_string(),
+                observed: result.account_id,
+            };
+        }
+        let Ok(mut guard) = self.trackers.lock() else {
+            return AuthCommitOutcome::Committed(result);
+        };
+        let entry = guard.entry(expected_account_id.to_string()).or_default();
+        if result.auth_generation < entry.current_generation {
+            return AuthCommitOutcome::RejectedStaleGeneration {
+                expected: entry.current_generation,
+                observed: result.auth_generation,
+            };
+        }
+        if let (Some(pinned_org), Some(obs_org)) =
+            (entry.pinned_org.as_deref(), result.identity_org.as_deref())
+            && !pinned_org.is_empty()
+            && !obs_org.is_empty()
+            && !pinned_org.eq_ignore_ascii_case(obs_org)
+        {
+            let mut downgraded = result.clone();
+            downgraded.verification_state = AccountVerificationState::Unverified;
+            downgraded.failure_class = Some(AccountFailureClass::AccountOrgMismatch);
+            entry.last_committed = Some(downgraded);
+            entry.backoff_attempt = 0;
+            entry.next_retry_at = None;
+            return AuthCommitOutcome::RejectedOrgMismatch {
+                expected: pinned_org.to_string(),
+                observed: obs_org.to_string(),
+            };
+        }
+        if let (Some(pinned_sub), Some(obs_sub)) = (
+            entry.pinned_subject.as_deref(),
+            result.identity_subject.as_deref(),
+        ) && !pinned_sub.is_empty()
+            && !obs_sub.is_empty()
+            && !pinned_sub.eq_ignore_ascii_case(obs_sub)
+        {
+            let mut downgraded = result.clone();
+            downgraded.verification_state = AccountVerificationState::Unverified;
+            downgraded.failure_class = Some(AccountFailureClass::AccountOrgMismatch);
+            entry.last_committed = Some(downgraded);
+            entry.backoff_attempt = 0;
+            entry.next_retry_at = None;
+            return AuthCommitOutcome::RejectedAccountMismatch {
+                expected: pinned_sub.to_string(),
+                observed: obs_sub.to_string(),
+            };
+        }
+        entry.current_generation = result.auth_generation;
+        let is_transient = result
+            .failure_class
+            .is_some_and(AccountFailureClass::is_transient_recheckable);
+        if is_transient && !entry.offline {
+            let idx = entry.backoff_attempt as usize;
+            if idx < AUTH_RECHECK_BACKOFF_SECS.len() {
+                let base_delay = AUTH_RECHECK_BACKOFF_SECS[idx];
+                let retry_after = result.retry_after_secs.unwrap_or(0);
+                let delay = base_delay.max(provider_floor_secs).max(retry_after);
+                entry.backoff_attempt = entry.backoff_attempt.saturating_add(1);
+                entry.next_retry_at = Some(self.clock.now() + TimeDelta::seconds(delay as i64));
+            } else {
+                entry.next_retry_at = None;
+            }
+        } else {
+            entry.backoff_attempt = 0;
+            entry.next_retry_at = None;
+            if result.verification_state == AccountVerificationState::Verified {
+                if entry.pinned_subject.is_none() {
+                    entry.pinned_subject = result.identity_subject.clone();
+                }
+                if entry.pinned_org.is_none() {
+                    entry.pinned_org = result.identity_org.clone();
+                }
+            }
+        }
+        entry.last_committed = Some(result.clone());
+        AuthCommitOutcome::Committed(result)
+    }
+
+    pub async fn coalesce_check<F, Fut>(
+        &self,
+        key: AuthCheckKey,
+        provider_floor_secs: u64,
+        run: F,
+    ) -> AuthCommitOutcome
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = AuthCheckResult>,
+    {
+        let (slot, is_leader) = {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(InFlightAuthCheck {
+                    notify: Arc::new(Notify::new()),
+                    result: Mutex::new(None),
+                });
+                map.insert(key.clone(), Arc::clone(&created));
+                (created, true)
+            }
+        };
+
+        if !is_leader {
+            let notified = slot.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let already = slot.result.lock().ok().and_then(|g| g.clone());
+            let res = match already {
+                Some(r) => r,
+                None => {
+                    notified.await;
+                    slot.result
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .unwrap_or(AuthCheckResult {
+                            account_id: key.account_id.clone(),
+                            auth_generation: key.auth_generation,
+                            verification_state: AccountVerificationState::Unverified,
+                            isolation_status: AccountIsolationStatus::Unverified,
+                            identity_source: AccountIdentitySource::None,
+                            identity_subject: None,
+                            identity_org: None,
+                            failure_class: Some(AccountFailureClass::AuthCheckDelayed),
+                            error_message: Some("Concurrent auth check cancelled".to_string()),
+                            retry_after_secs: None,
+                        })
+                }
+            };
+            return if res.auth_generation < self.current_generation(&key.account_id) {
+                AuthCommitOutcome::RejectedStaleGeneration {
+                    expected: self.current_generation(&key.account_id),
+                    observed: res.auth_generation,
+                }
+            } else {
+                AuthCommitOutcome::Committed(res)
+            };
+        }
+
+        let res = run().await;
+        if let Ok(mut guard) = slot.result.lock() {
+            *guard = Some(res.clone());
+        }
+        if let Ok(mut map) = self.in_flight.lock() {
+            map.remove(&key);
+        }
+        slot.notify.notify_waiters();
+        self.commit_result(&key.account_id, res, provider_floor_secs)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UsageCacheKey {
+    pub host_id: String,
+    pub provider: String,
+    pub account_id: String,
+    pub auth_generation: i64,
+    pub window_scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsagePolicySnapshot {
+    pub data_source: String,
+    pub fetched_at: Option<String>,
+    pub next_fetch_allowed_at: Option<String>,
+    pub resets_at: Option<String>,
+    pub validity: String,
+    pub unavailable_reason: Option<String>,
+    pub min_interval_seconds: u64,
+}
+
+impl UsagePolicySnapshot {
+    pub fn unavailable(reason: &str, min_interval_seconds: u64) -> Self {
+        Self {
+            data_source: "unavailable".to_string(),
+            fetched_at: None,
+            next_fetch_allowed_at: None,
+            resets_at: None,
+            validity: "unavailable".to_string(),
+            unavailable_reason: Some(reason.to_string()),
+            min_interval_seconds,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UsageFetchOutcome {
+    pub data_source: String,
+    pub resets_at: Option<String>,
+    pub unavailable_reason: Option<String>,
+    pub retry_after_secs: Option<u64>,
+    pub succeeded: bool,
+}
+
+#[derive(Debug, Clone)]
+struct UsageCacheEntry {
+    snapshot: UsagePolicySnapshot,
+    next_fetch_allowed_at: DateTime<Utc>,
+    resets_at: Option<DateTime<Utc>>,
+    terminal_no_auto_retry: bool,
+}
+
+struct InFlightUsageFetch {
+    notify: Arc<Notify>,
+    result: Mutex<Option<UsagePolicySnapshot>>,
+}
+
+pub struct UsageQueryCache {
+    clock: Arc<dyn RuntimeClock>,
+    entries: Mutex<HashMap<UsageCacheKey, UsageCacheEntry>>,
+    in_flight: Mutex<HashMap<UsageCacheKey, Arc<InFlightUsageFetch>>>,
+}
+
+impl Default for UsageQueryCache {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(SystemRuntimeClock))
+    }
+}
+
+impl UsageQueryCache {
+    pub fn with_clock(clock: Arc<dyn RuntimeClock>) -> Self {
+        Self {
+            clock,
+            entries: Mutex::new(HashMap::new()),
+            in_flight: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn min_interval_secs_for_provider(provider: &str, provider_floor_secs: u64) -> u64 {
+        let base = crate::providers::SupportedProvider::from_id(provider)
+            .map(|p| p.min_usage_fetch_interval_secs())
+            .unwrap_or(DEFAULT_USAGE_MIN_INTERVAL_SECS);
+        base.max(provider_floor_secs)
+    }
+
+    pub fn invalidate_account(&self, account_id: &str) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.retain(|k, _| k.account_id != account_id);
+        }
+        if let Ok(mut guard) = self.in_flight.lock() {
+            guard.retain(|k, _| k.account_id != account_id);
+        }
+    }
+
+    pub fn peek(&self, key: &UsageCacheKey) -> Option<UsagePolicySnapshot> {
+        let now = self.clock.now();
+        let guard = self.entries.lock().ok()?;
+        let entry = guard.get(key)?;
+        let mut snap = entry.snapshot.clone();
+        if entry.resets_at.is_some_and(|r| now >= r) && snap.validity == "fresh" {
+            snap.validity = "expired".to_string();
+        } else if now >= entry.next_fetch_allowed_at && snap.validity == "fresh" {
+            snap.validity = "stale".to_string();
+        }
+        Some(snap)
+    }
+
+    pub async fn get_or_fetch<F, Fut>(
+        &self,
+        key: UsageCacheKey,
+        provider_floor_secs: u64,
+        manual_refresh: bool,
+        fetcher: F,
+    ) -> UsagePolicySnapshot
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = UsageFetchOutcome>,
+    {
+        let min_interval = Self::min_interval_secs_for_provider(&key.provider, provider_floor_secs);
+        let now = self.clock.now();
+
+        if let Ok(guard) = self.entries.lock()
+            && let Some(entry) = guard.get(&key)
+        {
+            let reset_elapsed = entry.resets_at.is_some_and(|r| now >= r);
+            if !reset_elapsed && now < entry.next_fetch_allowed_at {
+                return entry.snapshot.clone();
+            }
+            if !manual_refresh && entry.terminal_no_auto_retry && !reset_elapsed {
+                return entry.snapshot.clone();
+            }
+        }
+
+        let (slot, is_leader) = {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(InFlightUsageFetch {
+                    notify: Arc::new(Notify::new()),
+                    result: Mutex::new(None),
+                });
+                map.insert(key.clone(), Arc::clone(&created));
+                (created, true)
+            }
+        };
+
+        if !is_leader {
+            let notified = slot.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(done) = slot.result.lock().ok().and_then(|g| g.clone()) {
+                return done;
+            }
+            notified.await;
+            return slot
+                .result
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| UsagePolicySnapshot::unavailable("fetch_failed", min_interval));
+        }
+
+        let outcome = fetcher().await;
+        let finished_at = self.clock.now();
+        let prev_fetched_at = self
+            .entries
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&key).and_then(|e| e.snapshot.fetched_at.clone()));
+
+        let wait_secs = outcome
+            .retry_after_secs
+            .unwrap_or(min_interval)
+            .max(min_interval);
+        let next_allowed = finished_at + TimeDelta::seconds(wait_secs as i64);
+        let resets_dt = outcome
+            .resets_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+
+        let terminal_no_auto_retry = matches!(
+            outcome.unavailable_reason.as_deref(),
+            Some("auth_failed" | "manual_only" | "not_supported")
+        );
+
+        let snapshot = if outcome.succeeded {
+            UsagePolicySnapshot {
+                data_source: outcome.data_source,
+                fetched_at: Some(finished_at.to_rfc3339()),
+                next_fetch_allowed_at: Some(next_allowed.to_rfc3339()),
+                resets_at: outcome.resets_at.clone(),
+                validity: "fresh".to_string(),
+                unavailable_reason: None,
+                min_interval_seconds: min_interval,
+            }
+        } else {
+            let validity = if prev_fetched_at.is_some() {
+                "stale".to_string()
+            } else {
+                "unavailable".to_string()
+            };
+            UsagePolicySnapshot {
+                data_source: if prev_fetched_at.is_some() {
+                    outcome.data_source
+                } else {
+                    "unavailable".to_string()
+                },
+                fetched_at: prev_fetched_at,
+                next_fetch_allowed_at: Some(next_allowed.to_rfc3339()),
+                resets_at: outcome.resets_at.clone(),
+                validity,
+                unavailable_reason: outcome
+                    .unavailable_reason
+                    .or_else(|| Some("fetch_failed".to_string())),
+                min_interval_seconds: min_interval,
+            }
+        };
+
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.insert(
+                key.clone(),
+                UsageCacheEntry {
+                    snapshot: snapshot.clone(),
+                    next_fetch_allowed_at: next_allowed,
+                    resets_at: resets_dt,
+                    terminal_no_auto_retry,
+                },
+            );
+        }
+        if let Ok(mut guard) = slot.result.lock() {
+            *guard = Some(snapshot.clone());
+        }
+        if let Ok(mut map) = self.in_flight.lock() {
+            map.remove(&key);
+        }
+        slot.notify.notify_waiters();
+        snapshot
+    }
+}
+
+pub fn parse_retry_after_seconds(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs);
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc2822(trimmed) {
+        let delta = dt.with_timezone(&Utc).signed_duration_since(Utc::now());
+        return Some(delta.num_seconds().max(0) as u64);
+    }
+    None
+}
+
+pub fn is_valid_duration_floor(secs: u64) -> Duration {
+    Duration::from_secs(secs.max(DEFAULT_USAGE_MIN_INTERVAL_SECS))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn classifies_403_and_permission_error_without_false_auth_required() {
+        let perm = classify_cli_failure(
+            Some(403),
+            &["permission_error".to_string()],
+            Some("permission_error: insufficient workspace scope"),
+            None,
+            false,
+        )
+        .expect("classified");
+        assert_eq!(perm.code, "workspace_permission_denied");
+        assert_eq!(
+            perm.failure_class,
+            AccountFailureClass::WorkspacePermissionDenied
+        );
+        assert!(!perm.failure_class.requires_relogin());
+
+        let model = classify_cli_failure(
+            Some(403),
+            &[],
+            Some("Your organization does not have access to model o3-pro"),
+            None,
+            false,
+        )
+        .expect("classified");
+        assert_eq!(model.code, "model_restricted");
+        assert_eq!(model.failure_class, AccountFailureClass::ModelRestricted);
+        assert!(!model.failure_class.requires_relogin());
+
+        let keychain = classify_cli_failure(
+            None,
+            &[],
+            Some("Keychain is locked (errSecInteractionNotAllowed)"),
+            None,
+            false,
+        )
+        .expect("classified");
+        assert_eq!(keychain.code, "os_keychain_locked");
+        assert_eq!(
+            keychain.failure_class,
+            AccountFailureClass::OsKeychainLocked
+        );
+
+        let ambiguous_401 = classify_cli_failure(
+            Some(401),
+            &["unauthorized".to_string()],
+            Some("HTTP 401 gateway blip"),
+            None,
+            false,
+        )
+        .expect("classified");
+        assert_eq!(ambiguous_401.code, "auth_check_delayed");
+        assert_eq!(
+            ambiguous_401.failure_class,
+            AccountFailureClass::AuthCheckDelayed
+        );
+        assert!(!ambiguous_401.failure_class.requires_relogin());
+
+        let expired = classify_cli_failure(
+            Some(401),
+            &["token_expired".to_string()],
+            Some("OAuth token has expired, please log in"),
+            None,
+            false,
+        )
+        .expect("classified");
+        assert_eq!(expired.code, "auth_required");
+        assert_eq!(expired.failure_class, AccountFailureClass::CliAuthExpired);
+        assert!(expired.failure_class.requires_relogin());
+    }
+
+    #[tokio::test]
+    async fn four_concurrent_clients_coalesce_auth_check_and_respect_backoff_and_generation() {
+        let start = DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let clock = Arc::new(ManualRuntimeClock::new(start));
+        let coord = Arc::new(AuthCheckCoordinator::with_clock(clock.clone()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key = AuthCheckKey {
+            host_id: "host-1".to_string(),
+            owner_id: "owner-1".to_string(),
+            provider: "codex".to_string(),
+            account_id: "acc-1".to_string(),
+            profile_dir: "profiles/acc-1".to_string(),
+            auth_generation: 1,
+        };
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&coord);
+            let k = key.clone();
+            let counter = Arc::clone(&calls);
+            handles.push(tokio::spawn(async move {
+                c.coalesce_check(k, 0, || async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    AuthCheckResult {
+                        account_id: "acc-1".to_string(),
+                        auth_generation: 1,
+                        verification_state: AccountVerificationState::Unverified,
+                        isolation_status: AccountIsolationStatus::IsolatedVerified,
+                        identity_source: AccountIdentitySource::CliStatus,
+                        identity_subject: None,
+                        identity_org: None,
+                        failure_class: Some(AccountFailureClass::NetworkError),
+                        error_message: Some("timeout".to_string()),
+                        retry_after_secs: None,
+                    }
+                })
+                .await
+            }));
+        }
+        for h in handles {
+            let _ = h.await.expect("join");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let b1 = coord.backoff_state("acc-1").expect("backoff 1");
+        assert_eq!(b1.attempt, 1);
+        assert!(!b1.manual_recheck_required);
+        assert!(!coord.can_auto_recheck_now("acc-1"));
+        clock.advance_secs(2);
+        assert!(coord.can_auto_recheck_now("acc-1"));
+
+        for expected_delay in [10_i64, 30_i64] {
+            let _ = coord.commit_result(
+                "acc-1",
+                AuthCheckResult {
+                    account_id: "acc-1".to_string(),
+                    auth_generation: 1,
+                    verification_state: AccountVerificationState::Unverified,
+                    isolation_status: AccountIsolationStatus::IsolatedVerified,
+                    identity_source: AccountIdentitySource::CliStatus,
+                    identity_subject: None,
+                    identity_org: None,
+                    failure_class: Some(AccountFailureClass::NetworkError),
+                    error_message: Some("timeout".to_string()),
+                    retry_after_secs: None,
+                },
+                0,
+            );
+            assert!(!coord.can_auto_recheck_now("acc-1"));
+            clock.advance_secs(expected_delay);
+        }
+        let b3 = coord.backoff_state("acc-1").expect("backoff 3");
+        assert_eq!(b3.attempt, 3);
+        assert!(b3.manual_recheck_required);
+        assert!(!coord.can_auto_recheck_now("acc-1"));
+
+        coord.invalidate_account("acc-1", 2);
+        let stale = coord.commit_result(
+            "acc-1",
+            AuthCheckResult {
+                account_id: "acc-1".to_string(),
+                auth_generation: 1,
+                verification_state: AccountVerificationState::NeedsLogin,
+                isolation_status: AccountIsolationStatus::IsolatedVerified,
+                identity_source: AccountIdentitySource::CliStatus,
+                identity_subject: None,
+                identity_org: None,
+                failure_class: Some(AccountFailureClass::CliAuthExpired),
+                error_message: Some("late stale failure".to_string()),
+                retry_after_secs: None,
+            },
+            0,
+        );
+        assert!(matches!(
+            stale,
+            AuthCommitOutcome::RejectedStaleGeneration {
+                expected: 2,
+                observed: 1
+            }
+        ));
+
+        let wrong_account = coord.commit_result(
+            "acc-1",
+            AuthCheckResult {
+                account_id: "acc-2".to_string(),
+                auth_generation: 2,
+                verification_state: AccountVerificationState::Verified,
+                isolation_status: AccountIsolationStatus::IsolatedVerified,
+                identity_source: AccountIdentitySource::CliStatus,
+                identity_subject: Some("user2@example.com".to_string()),
+                identity_org: Some("org-2".to_string()),
+                failure_class: None,
+                error_message: None,
+                retry_after_secs: None,
+            },
+            0,
+        );
+        assert!(matches!(
+            wrong_account,
+            AuthCommitOutcome::RejectedAccountMismatch { .. }
+        ));
+
+        coord.pin_expected_identity(
+            "acc-1",
+            Some("user1@example.com".to_string()),
+            Some("org-1".to_string()),
+        );
+        let wrong_org = coord.commit_result(
+            "acc-1",
+            AuthCheckResult {
+                account_id: "acc-1".to_string(),
+                auth_generation: 2,
+                verification_state: AccountVerificationState::Verified,
+                isolation_status: AccountIsolationStatus::IsolatedVerified,
+                identity_source: AccountIdentitySource::CliStatus,
+                identity_subject: Some("user1@example.com".to_string()),
+                identity_org: Some("org-wrong".to_string()),
+                failure_class: None,
+                error_message: None,
+                retry_after_secs: None,
+            },
+            0,
+        );
+        assert!(matches!(
+            wrong_org,
+            AuthCommitOutcome::RejectedOrgMismatch { .. }
+        ));
+        assert_eq!(
+            coord
+                .last_committed("acc-1")
+                .expect("downgraded state")
+                .verification_state,
+            AccountVerificationState::Unverified
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_cache_coalesces_four_clients_and_enforces_60s_and_300s_agy_floors() {
+        let start = DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let clock = Arc::new(ManualRuntimeClock::new(start));
+        let cache = Arc::new(UsageQueryCache::with_clock(clock.clone()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let key = UsageCacheKey {
+            host_id: "host-1".to_string(),
+            provider: "agy".to_string(),
+            account_id: "acc-agy-1".to_string(),
+            auth_generation: 1,
+            window_scope: "default".to_string(),
+        };
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&cache);
+            let k = key.clone();
+            let counter = Arc::clone(&calls);
+            handles.push(tokio::spawn(async move {
+                c.get_or_fetch(k, 300, false, || async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    UsageFetchOutcome {
+                        data_source: "official_cli".to_string(),
+                        resets_at: Some("2026-12-20T05:00:00Z".to_string()),
+                        unavailable_reason: None,
+                        retry_after_secs: None,
+                        succeeded: true,
+                    }
+                })
+                .await
+            }));
+        }
+        for h in handles {
+            let snap = h.await.expect("join");
+            assert_eq!(snap.min_interval_seconds, 300);
+            assert_eq!(snap.validity, "fresh");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        clock.advance_secs(299);
+        let cached = cache
+            .get_or_fetch(key.clone(), 300, true, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                UsageFetchOutcome {
+                    data_source: "official_cli".to_string(),
+                    resets_at: None,
+                    unavailable_reason: None,
+                    retry_after_secs: None,
+                    succeeded: true,
+                }
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cached.validity, "fresh");
+
+        clock.advance_secs(2);
+        let _ = cache
+            .get_or_fetch(key, 300, true, || async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                UsageFetchOutcome {
+                    data_source: "official_cli".to_string(),
+                    resets_at: None,
+                    unavailable_reason: Some("rate_limited".to_string()),
+                    retry_after_secs: Some(600),
+                    succeeded: false,
+                }
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}

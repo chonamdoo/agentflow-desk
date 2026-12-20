@@ -507,6 +507,11 @@ impl DeskDb {
                         params![val.as_str(), now, pid],
                     )?;
                 }
+                if let Some(val) = patch_clone.get("defaultAccounts") {
+                    crate::multi_account::update_project_default_accounts_on_tx(
+                        tx, &pid, val, &now,
+                    )?;
+                }
                 if let Some(val) = patch_clone.get("autonomy") {
                     let normalized = if val.is_null() {
                         None
@@ -917,7 +922,8 @@ impl DeskDb {
             let mut stmt = conn.prepare(
                 "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
                         vault_secret_ref, endpoint_url, enabled, priority, default_model,
-                        default_effort, created_at, updated_at, archived_at
+                        default_effort, created_at, updated_at, archived_at,
+                        default_display_number, display_alias, auth_generation
                  FROM provider_accounts
                  WHERE archived_at IS NULL
                  ORDER BY priority ASC, created_at ASC",
@@ -996,12 +1002,22 @@ impl DeskDb {
                 message: "providerKind is required".to_string(),
             })?
             .to_string();
-        let label = input
+        let raw_display_alias = match input.get("displayAlias") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_account_alias",
+                    message: "displayAlias must be a string or null".to_string(),
+                });
+            }
+        };
+        let explicit_label = input
             .get("label")
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(&provider_kind)
-            .to_string();
+            .map(ToString::to_string);
         let auth_mode = input
             .get("authMode")
             .and_then(Value::as_str)
@@ -1093,12 +1109,34 @@ impl DeskDb {
                     [&provider_kind],
                     |r| r.get(0),
                 )?;
+                let default_display_number: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(default_display_number), 0) + 1 FROM provider_accounts WHERE provider_kind = ?1",
+                    [&provider_kind],
+                    |r| r.get(0),
+                )?;
+                let display_alias = match raw_display_alias.as_deref() {
+                    Some(raw) => crate::multi_account::validate_display_alias_on_conn(
+                        tx,
+                        &provider_kind,
+                        None,
+                        default_display_number,
+                        raw,
+                    )?,
+                    None => None,
+                };
+                let label = display_alias
+                    .clone()
+                    .or(explicit_label.clone())
+                    .unwrap_or_else(|| {
+                        crate::multi_account::default_account_display_label(default_display_number)
+                    });
                 tx.execute(
                     "INSERT INTO provider_accounts (
                         id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
                         vault_secret_ref, endpoint_url, enabled, priority, default_model,
-                        default_effort, created_at, updated_at, archived_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL)",
+                        default_effort, created_at, updated_at, archived_at,
+                        default_display_number, display_alias, auth_generation
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13, NULL, ?14, ?15, 1)",
                     params![
                         aid,
                         provider_kind,
@@ -1113,6 +1151,8 @@ impl DeskDb {
                         default_model,
                         default_effort,
                         now,
+                        default_display_number,
+                        display_alias,
                     ],
                 )?;
                 if let Some(registration_id) = register_key {
@@ -1198,7 +1238,36 @@ impl DeskDb {
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                if let Some(label) = patch_clone.get("label").and_then(Value::as_str) {
+                let own_default_number = existing
+                    .get("defaultDisplayNumber")
+                    .and_then(Value::as_i64)
+                    .filter(|n| *n > 0)
+                    .unwrap_or(1);
+                if let Some(raw_alias) = patch_clone.get("displayAlias") {
+                    let next_alias = match raw_alias {
+                        Value::Null => None,
+                        Value::String(s) => crate::multi_account::validate_display_alias_on_conn(
+                            tx,
+                            &provider_kind,
+                            Some(&aid),
+                            own_default_number,
+                            s,
+                        )?,
+                        _ => {
+                            return Err(DbError::InvalidInput {
+                                code: "invalid_account_alias",
+                                message: "displayAlias must be a string or null".to_string(),
+                            });
+                        }
+                    };
+                    let next_label = next_alias.clone().unwrap_or_else(|| {
+                        crate::multi_account::default_account_display_label(own_default_number)
+                    });
+                    tx.execute(
+                        "UPDATE provider_accounts SET display_alias = ?1, label = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![next_alias, next_label, now, aid],
+                    )?;
+                } else if let Some(label) = patch_clone.get("label").and_then(Value::as_str) {
                     tx.execute(
                         "UPDATE provider_accounts SET label = ?1, updated_at = ?2 WHERE id = ?3",
                         params![label.trim(), now, aid],
@@ -1396,6 +1465,8 @@ impl DeskDb {
                         true,
                     )?;
                 }
+                let now = now_iso();
+                crate::multi_account::clear_account_from_project_defaults_on_tx(tx, &aid, &now)?;
                 tx.execute("DELETE FROM provider_accounts WHERE id = ?1", [&aid])?;
                 if revoke_key {
                     bump_provider_account_key_generation_on_conn(tx, &aid, None)?;
@@ -3595,6 +3666,9 @@ impl DeskDb {
 }
 
 fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let default_display_number = r.get::<_, i64>(15).unwrap_or(1).max(1);
+    let display_alias: Option<String> = r.get::<_, Option<String>>(16).unwrap_or(None);
+    let auth_generation = r.get::<_, i64>(17).unwrap_or(1).max(1);
     Ok(json!({
         "id": r.get::<_, String>(0)?,
         "providerKind": r.get::<_, String>(1)?,
@@ -3611,6 +3685,9 @@ fn row_to_provider_account_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value
         "createdAt": r.get::<_, String>(12)?,
         "updatedAt": r.get::<_, String>(13)?,
         "archivedAt": r.get::<_, Option<String>>(14)?,
+        "defaultDisplayNumber": default_display_number,
+        "displayAlias": display_alias,
+        "authGeneration": auth_generation,
     }))
 }
 
@@ -4675,7 +4752,8 @@ fn get_provider_account_on_conn(conn: &Connection, id: &str) -> Result<Value, Db
     conn.query_row(
         "SELECT id, provider_kind, label, auth_mode, profile_isolation, profile_dir,
                         vault_secret_ref, endpoint_url, enabled, priority, default_model,
-                        default_effort, created_at, updated_at, archived_at
+                        default_effort, created_at, updated_at, archived_at,
+                        default_display_number, display_alias, auth_generation
                  FROM provider_accounts WHERE id = ?1 LIMIT 1",
         [id],
         row_to_provider_account_json,

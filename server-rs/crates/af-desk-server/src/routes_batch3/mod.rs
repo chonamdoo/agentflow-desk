@@ -135,6 +135,10 @@ pub struct Batch3State {
     pub orchestration: crate::orchestration::fleet_runtime::OrchestrationRuntime,
     pub estop_sweep: EstopSweepSignal,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
+    pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
+    pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
+    pub session_switch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
     pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
 }
@@ -156,6 +160,72 @@ impl Batch3State {
                 .entry(session_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    pub fn session_switch_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .session_switch_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            guard
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    pub fn active_turn_count_for_account(&self, account_id: &str) -> u64 {
+        self.active_account_turns
+            .lock()
+            .ok()
+            .map(|guard| {
+                guard
+                    .values()
+                    .flat_map(|sessions| sessions.values())
+                    .filter(|aid| aid.as_str() == account_id)
+                    .count() as u64
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn has_conflicting_provider_account_turn(
+        &self,
+        provider: &str,
+        session_id: &str,
+        account_id: &str,
+    ) -> bool {
+        let lower = provider.trim().to_ascii_lowercase();
+        let norm = af_desk_db::normalize_provider_id(&lower);
+        self.active_account_turns
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard.get(norm).map(|sessions| {
+                    sessions
+                        .iter()
+                        .any(|(sid, aid)| sid != session_id && aid != account_id)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn register_active_account_turn(&self, provider: &str, session_id: &str, account_id: &str) {
+        let lower = provider.trim().to_ascii_lowercase();
+        let norm = af_desk_db::normalize_provider_id(&lower);
+        if let Ok(mut guard) = self.active_account_turns.lock() {
+            guard
+                .entry(norm.to_string())
+                .or_default()
+                .insert(session_id.to_string(), account_id.to_string());
+        }
+    }
+
+    pub fn unregister_active_account_turn(&self, session_id: &str) {
+        if let Ok(mut guard) = self.active_account_turns.lock() {
+            for sessions in guard.values_mut() {
+                sessions.remove(session_id);
+            }
+        }
     }
 
     /// Increments and returns the auto-retry generation for `session_id`, cancelling pending scheduled limit retries.

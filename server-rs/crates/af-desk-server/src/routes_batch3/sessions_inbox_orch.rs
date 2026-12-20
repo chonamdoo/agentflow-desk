@@ -462,6 +462,7 @@ async fn dispatch_session_turn_action_locked(
     let host_mode = env.state.current_host_mode();
     let turn_provenance = crate::policy_shadow::TurnProvenance::for_actor(env.actor);
     let provider_update_action = Arc::clone(&env.state.provider_update);
+    let state_for_concurrency = Arc::clone(env.state);
     let (val, spawn_info) = run_db(env.db, move |db| {
         if is_control {
             crate::policy_shadow::clear_queued_turn_provenance_db(db, &sid_c);
@@ -530,6 +531,75 @@ async fn dispatch_session_turn_action_locked(
                 && provider_update_action.is_provider_id_updating(req_provider)
             {
                 return Err(crate::provider_update::provider_update_in_progress_db_error());
+            }
+            if crate::capability::misc::is_multi_account_login_available() {
+                if let Some(aid) = req_account {
+                    let probes = crate::provider_secrets_store::read_probes_map(&data_dir_for_db);
+                    if let Some(probe) = probes.get(aid) {
+                        if probe.isolation_status.as_deref() == Some("unsupported") {
+                            return Err(DbError::Conflict {
+                                code: "account_isolation_unsupported",
+                                message: "This account does not support isolated multi-account execution"
+                                    .to_string(),
+                            });
+                        }
+                        match probe.effective_verification_state() {
+                            "needs_login" => {
+                                return Err(DbError::Conflict {
+                                    code: "account_login_required",
+                                    message: "This account requires login before starting a turn"
+                                        .to_string(),
+                                });
+                            }
+                            "unverified" => {
+                                return Err(DbError::Conflict {
+                                    code: "account_identity_unverified",
+                                    message: "This account identity is not verified yet"
+                                        .to_string(),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Ok(provider) = crate::providers::SupportedProvider::from_id(req_provider)
+                        && !provider.multi_account_capabilities().concurrent_multi_account
+                        && state_for_concurrency.has_conflicting_provider_account_turn(
+                            req_provider,
+                            &sid_c,
+                            aid,
+                        )
+                    {
+                        return Err(DbError::Conflict {
+                            code: "account_concurrent_unsupported",
+                            message: "This provider does not support concurrent execution across different accounts"
+                                .to_string(),
+                        });
+                    }
+                } else {
+                    let lower_prov = req_provider.trim().to_ascii_lowercase();
+                    let norm_prov = af_desk_db::normalize_provider_id(&lower_prov);
+                    let enabled_count = db
+                        .list_provider_accounts()?
+                        .into_iter()
+                        .filter(|acc| {
+                            acc.get("enabled").and_then(Value::as_bool) == Some(true)
+                                && acc["archivedAt"].is_null()
+                                && acc.get("providerKind").and_then(Value::as_str).is_some_and(
+                                    |k| {
+                                        let lk = k.trim().to_ascii_lowercase();
+                                        af_desk_db::normalize_provider_id(&lk) == norm_prov
+                                    },
+                                )
+                        })
+                        .count();
+                    if enabled_count >= 2 {
+                        return Err(DbError::Conflict {
+                            code: "account_selection_required",
+                            message: "Multiple accounts are configured; select an account before starting a turn"
+                                .to_string(),
+                        });
+                    }
+                }
             }
             if session_violates_agy_read_only(
                 db,
@@ -1844,6 +1914,120 @@ pub async fn handle(
                 None,
                 &body_create,
             )?;
+            let mut explicit_account_missing = false;
+            let req_provider_raw = resolved
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let norm_prov =
+                af_desk_db::normalize_provider_id(&req_provider_raw.trim().to_ascii_lowercase())
+                    .to_string();
+            let explicit_req_account = body_create
+                .get("accountId")
+                .or_else(|| body_create.get("account_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let project_default_account = project_id
+                .and_then(|pid| db.get_project(pid).ok())
+                .and_then(|proj| proj.default_accounts.get(&norm_prov).cloned());
+            if explicit_req_account.is_none()
+                && let Some(ref default_acc_id) = project_default_account
+                && let Some(obj) = resolved.as_object_mut()
+            {
+                obj.insert(
+                    "accountId".to_string(),
+                    Value::String(default_acc_id.clone()),
+                );
+            }
+            if crate::capability::misc::is_multi_account_login_available() {
+                let chosen_explicit = explicit_req_account.or(project_default_account);
+                let all_accounts = db.list_provider_accounts().unwrap_or_default();
+                let active_sub_accounts: Vec<&Value> = all_accounts
+                    .iter()
+                    .filter(|acc| {
+                        acc.get("enabled").and_then(Value::as_bool) == Some(true)
+                            && acc.get("archivedAt").is_none_or(Value::is_null)
+                            && acc.get("authMode").and_then(Value::as_str)
+                                == Some("subscription_cli")
+                            && acc.get("providerKind").and_then(Value::as_str).is_some_and(
+                                |k| {
+                                    af_desk_db::normalize_provider_id(
+                                        &k.trim().to_ascii_lowercase(),
+                                    ) == norm_prov
+                                },
+                            )
+                    })
+                    .collect();
+                let target_account_id = if let Some(ref specified) = chosen_explicit {
+                    if let Some(found) = active_sub_accounts
+                        .iter()
+                        .find(|a| a.get("id").and_then(Value::as_str) == Some(specified.as_str()))
+                    {
+                        found
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    } else {
+                        explicit_account_missing = true;
+                        Some(specified.clone())
+                    }
+                } else if active_sub_accounts.len() >= 2 {
+                    return Err(DbError::Conflict {
+                        code: "account_selection_required",
+                        message: format!(
+                            "Multiple active accounts exist for '{norm_prov}'; specify accountId or set a project default account"
+                        ),
+                    });
+                } else {
+                    active_sub_accounts
+                        .first()
+                        .and_then(|a| a.get("id").and_then(Value::as_str))
+                        .map(ToString::to_string)
+                };
+                if let Some(ref resolved_acc_id) = target_account_id {
+                    if let Some(obj) = resolved.as_object_mut() {
+                        obj.insert(
+                            "accountId".to_string(),
+                            Value::String(resolved_acc_id.clone()),
+                        );
+                    }
+                    if !explicit_account_missing {
+                        let probes = crate::provider_secrets_store::read_probes_map(&data_dir);
+                        let ver_state = probes
+                            .get(resolved_acc_id)
+                            .map(|p| p.effective_verification_state().to_string());
+                        match ver_state.as_deref() {
+                            Some("verified") => {}
+                            Some("needs_login") => {
+                                return Err(DbError::Conflict {
+                                    code: "account_login_required",
+                                    message: format!(
+                                        "Account '{resolved_acc_id}' requires official CLI login"
+                                    ),
+                                });
+                            }
+                            Some("unsupported") => {
+                                return Err(DbError::Conflict {
+                                    code: "account_multi_login_unsupported",
+                                    message: format!(
+                                        "Multi-account isolation is unsupported for '{resolved_acc_id}'"
+                                    ),
+                                });
+                            }
+                            _ => {
+                                return Err(DbError::Conflict {
+                                    code: "account_identity_unverified",
+                                    message: format!(
+                                        "Account '{resolved_acc_id}' identity is unverified"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             let settings = af_desk_db::read_settings_json(&data_dir);
             let (mut autonomy_input, effective_grant) =
                 crate::policy_shadow::build_session_body_autonomy_input(
@@ -1877,7 +2061,7 @@ pub async fn handle(
                         requested_provider: req_provider,
                         requested_model: req_model,
                         requested_account: req_account,
-                        account_ready: true,
+                        account_ready: !explicit_account_missing,
                         backup_accounts: Vec::new(),
                         write_targets,
                         autonomy: autonomy_input,
@@ -3036,14 +3220,29 @@ fn session_registry(db: &DeskDb, session: &SessionRecord) -> Result<Registry, Db
     }
 }
 
+fn account_switch_blocked_response(
+    ctx: &Batch3Context<'_>,
+    block_reason: &'static str,
+    message: &str,
+) -> Response<Full<Bytes>> {
+    json_response_opts(
+        StatusCode::CONFLICT,
+        &json!({
+            "error": {
+                "code": "account_switch_blocked",
+                "message": message,
+                "blockReason": block_reason,
+            }
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
 async fn handle_session_switch_account(
     ctx: &Batch3Context<'_>,
     sid: String,
 ) -> Response<Full<Bytes>> {
-    let switch_recall_scope = match crate::approved_recall::recall_scope_for_request(ctx) {
-        Ok(scope) => scope,
-        Err(err) => return err.into_response(ctx.csp_host, ctx.skip_csp),
-    };
     let b1 = ctx.as_batch1();
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
@@ -3078,14 +3277,49 @@ async fn handle_session_switch_account(
             );
         }
     };
-    let retry_prompt = match body.get("retryPrompt").or_else(|| body.get("lastPrompt")) {
+    let backup_account_ids = match body.get("backupAccountIds") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => (!s.trim().is_empty()).then(|| s.trim().to_string()),
+        Some(Value::Array(arr)) => Some(Value::Array(arr.clone())),
+        _ => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_settings_patch",
+                "backupAccountIds must be an array",
+            );
+        }
+    };
+    let retry_prompt_present = match body.get("retryPrompt").or_else(|| body.get("lastPrompt")) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
         _ => {
             return ctx.err(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
                 "retryPrompt must be a string",
+            );
+        }
+    };
+    let expected_version = match body.get("expectedVersion") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) => Some(n),
+            None => {
+                return ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "expectedVersion must be an integer",
+                );
+            }
+        },
+    };
+    let start_new_session = match body.get("startNewSession") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(v)) => Some(*v),
+        _ => {
+            return ctx.err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "startNewSession must be a boolean",
             );
         }
     };
@@ -3101,6 +3335,68 @@ async fn handle_session_switch_account(
             );
         }
     };
+
+    if auto_switch_on_limit == Some(true)
+        || account_id.is_none()
+        || backup_account_ids
+            .as_ref()
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "account_auto_switch_forbidden",
+            "Automatic subscription account switching is disabled; select an explicit account manually",
+        );
+    }
+    if retry_prompt_present {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "account_switch_retry_transfer_forbidden",
+            "Transferring previous prompt or retry state across accounts is forbidden",
+        );
+    }
+
+    let mobile_verified = if ctx.actor == "mobile:readonly" {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Read-only mobile sessions cannot switch accounts",
+        );
+    } else if ctx.actor == "mobile:standard" {
+        let Some(verified) = ctx
+            .bearer_token
+            .and_then(|token| ctx.b2.verify_cds_token(token))
+            .filter(|v| v.scope == "mobile:standard")
+        else {
+            return ctx.err(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Missing or invalid mobile session token",
+            );
+        };
+        Some(verified)
+    } else {
+        None
+    };
+
+    let switch_lock = ctx.state.session_switch_lock(&sid);
+    let Ok(_switch_guard) = switch_lock.try_lock() else {
+        return account_switch_blocked_response(
+            ctx,
+            "switch_conflict",
+            "Another account switch is already in progress for this conversation",
+        );
+    };
+    if ctx
+        .state
+        .active_turns
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains_key(&sid))
+    {
+        return account_switch_blocked_response(ctx, "turn_running", "A turn is already active");
+    }
     let lock = ctx.state.session_lock(&sid);
     let lock_guard = lock.lock().await;
     if ctx
@@ -3110,12 +3406,9 @@ async fn handle_session_switch_account(
         .ok()
         .is_some_and(|guard| guard.contains_key(&sid))
     {
-        return ctx.err(
-            StatusCode::CONFLICT,
-            "turn_running",
-            "A turn is already active",
-        );
+        return account_switch_blocked_response(ctx, "turn_running", "A turn is already active");
     }
+
     let effort = if body.get("effort").is_some() || body.get("model").is_some() {
         let sid_pre = sid.clone();
         let current = match run_db(ctx.db, move |db| {
@@ -3165,32 +3458,66 @@ async fn handle_session_switch_account(
     } else {
         None
     };
-    let input = crate::account_failover::ManualSwitchInput {
-        account_id,
-        auto_switch_on_limit,
-        backup_account_ids: body.get("backupAccountIds").cloned(),
-        model,
-        effort,
-    };
+
+    let multi_account_available = crate::capability::misc::is_multi_account_login_available();
+    let probes = crate::provider_secrets_store::read_probes_map(ctx.data_dir);
+    let target_probe = account_id.as_deref().and_then(|aid| probes.get(aid));
+    let target_verification_state =
+        target_probe.map(|p| p.effective_verification_state().to_string());
+    let target_isolation_unsupported = target_probe
+        .and_then(|p| p.isolation_status.as_deref())
+        .is_some_and(|s| s == "unsupported");
+
     let data_dir = ctx.data_dir.to_path_buf();
     let sid_db = sid.clone();
-    let gate_retry = retry_prompt.is_some();
     let switch_host_mode = ctx.host_state.current_mode();
     let switch_provenance = crate::policy_shadow::TurnProvenance::for_actor(ctx.actor);
     let provider_update_switch = Arc::clone(&ctx.state.provider_update);
-    let outcome = match run_db(ctx.db, move |db| {
+    let actor_label = ctx.actor.to_string();
+    let mobile_device_id = mobile_verified.as_ref().map(|v| v.session_id.clone());
+    let mobile_allowed_projects = mobile_verified
+        .as_ref()
+        .map(|v| v.allowed_project_ids.clone());
+
+    let db_outcome = run_db(ctx.db, move |db| {
         let current = db.get_session(&sid_db)?;
         current.validate_wire_role()?;
-        if gate_retry {
-            let target_model = input
-                .model
-                .as_ref()
-                .and_then(Value::as_str)
-                .or(current.model.as_deref());
-            let target_account = input
-                .account_id
-                .as_deref()
-                .or(current.account_id.as_deref());
+        let registry = session_registry(db, &current)?;
+
+        if let Some(ref allowed_projects) = mobile_allowed_projects {
+            let allow_setting =
+                af_desk_db::read_mobile_allow_conversation_account_switch_from_dir(&data_dir);
+            let project_allowed = !allowed_projects.is_empty()
+                && current.project_id.as_deref().is_some_and(|storage_pid| {
+                    let mut public_pid = storage_pid.to_string();
+                    registry.public_id(&mut public_pid);
+                    allowed_projects
+                        .iter()
+                        .any(|p| p == storage_pid || *p == public_pid)
+                });
+            if !allow_setting || !project_allowed {
+                let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                    actor_kind: &actor_label,
+                    device_id: mobile_device_id.as_deref(),
+                    provider: &current.provider,
+                    account_id: account_id.as_deref(),
+                    project_id: current.project_id.as_deref(),
+                    session_id: Some(&sid_db),
+                    action: "session_switch_account",
+                    outcome: "denied",
+                    reason_code: Some("mobile_account_switch_forbidden"),
+                    auth_generation: None,
+                });
+                return Err(DbError::Forbidden {
+                    code: "mobile_account_switch_forbidden",
+                    message:
+                        "Mobile conversation account switching is not permitted for this session"
+                            .to_string(),
+                });
+            }
+        }
+
+        if let Some(Value::String(ref req_model)) = model {
             let settings = af_desk_db::read_settings_json(&data_dir);
             let raw =
                 crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, &current);
@@ -3199,7 +3526,7 @@ async fn handle_session_switch_account(
                 &settings,
                 &current,
                 &raw,
-                target_model,
+                Some(req_model.as_str()),
                 Some(switch_provenance),
             );
             let write_targets =
@@ -3212,8 +3539,8 @@ async fn handle_session_switch_account(
                     scope_paused: false,
                     project_paused: false,
                     requested_provider: &current.provider,
-                    requested_model: target_model,
-                    requested_account: target_account,
+                    requested_model: Some(req_model.as_str()),
+                    requested_account: account_id.as_deref(),
                     account_ready: true,
                     backup_accounts: Vec::new(),
                     write_targets,
@@ -3222,61 +3549,101 @@ async fn handle_session_switch_account(
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
-            if !current.is_af_bound()
-                && provider_update_switch.is_provider_id_updating(&current.provider)
-            {
-                return Err(crate::provider_update::provider_update_in_progress_db_error());
-            }
-            authorize_session_turn_with_host_mode(
-                db,
-                switch_host_mode,
-                &current.role,
-                current.project_id.as_deref(),
-            )?;
         }
-        let registry = session_registry(db, &current)?;
-        let mut outcome = crate::account_failover::apply_manual_session_switch_on_db(
+
+        let updating = !current.is_af_bound()
+            && provider_update_switch.is_provider_id_updating(&current.provider);
+        let input = crate::account_failover::ManualSwitchInput {
+            account_id: account_id.clone(),
+            auto_switch_on_limit,
+            backup_account_ids,
+            model,
+            effort,
+            retry_prompt_present,
+            expected_version,
+            start_new_session,
+            multi_account_available,
+            provider_update_in_progress: updating,
+            target_verification_state,
+            target_isolation_unsupported,
+        };
+        if mobile_allowed_projects.is_some()
+            && !af_desk_db::read_mobile_allow_conversation_account_switch_from_dir(&data_dir)
+        {
+            return Err(DbError::Forbidden {
+                code: "mobile_account_switch_forbidden",
+                message: "Mobile conversation account switching was disabled before commit"
+                    .to_string(),
+            });
+        }
+        match crate::account_failover::apply_manual_session_switch_on_db(
             db, &data_dir, &sid_db, input,
-        )?;
-        registry.session(&mut outcome.session);
-        Ok(outcome)
+        ) {
+            Ok(mut outcome) => {
+                registry.session(&mut outcome.session);
+                let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                    actor_kind: &actor_label,
+                    device_id: mobile_device_id.as_deref(),
+                    provider: &current.provider,
+                    account_id: Some(&outcome.account_id),
+                    project_id: current.project_id.as_deref(),
+                    session_id: Some(&outcome.session.id),
+                    action: "session_switch_account",
+                    outcome: "allowed",
+                    reason_code: None,
+                    auth_generation: None,
+                });
+                Ok(Ok(outcome))
+            }
+            Err(crate::account_failover::ManualSwitchError::Blocked {
+                block_reason,
+                message,
+            }) => {
+                let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                    actor_kind: &actor_label,
+                    device_id: mobile_device_id.as_deref(),
+                    provider: &current.provider,
+                    account_id: account_id.as_deref(),
+                    project_id: current.project_id.as_deref(),
+                    session_id: Some(&sid_db),
+                    action: "session_switch_account",
+                    outcome: "blocked",
+                    reason_code: Some(block_reason),
+                    auth_generation: None,
+                });
+                Ok(Err((block_reason, message)))
+            }
+            Err(crate::account_failover::ManualSwitchError::Db(err)) => Err(err),
+        }
     })
-    .await
-    {
-        Ok(v) => v,
+    .await;
+
+    let outcome = match db_outcome {
+        Ok(Ok(v)) => v,
+        Ok(Err((block_reason, message))) => {
+            return account_switch_blocked_response(ctx, block_reason, &message);
+        }
         Err(err) => return db_error_response(err, &b1),
     };
     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
     drop(lock_guard);
-    let turn = if let Some(prompt) = retry_prompt {
-        match dispatch_session_turn_action(
-            ctx,
-            switch_recall_scope,
-            sid,
-            "messages".to_string(),
-            json!({ "text": prompt }),
-            TurnOrigin::Host,
-        )
-        .await
-        {
-            Ok(val) => Some(val),
-            Err(err) => return session_turn_error_response(ctx, err, &b1),
-        }
-    } else {
-        None
-    };
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
-            "session": outcome.session,
-            "switchedFromAccountId": outcome.switched_from_account_id,
-            "accountId": outcome.account_id,
-            "autoSwitchOnLimit": outcome.auto_switch_on_limit,
-            "turn": turn,
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
+
+    let mut payload = json!({
+        "session": outcome.session,
+        "switchedFromAccountId": outcome.switched_from_account_id,
+        "accountId": outcome.account_id,
+        "autoSwitchOnLimit": false,
+        "turn": Value::Null,
+    });
+    if let Some(preserved_id) = outcome.preserved_source_session_id
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "preservedSourceSessionId".to_string(),
+            Value::String(preserved_id),
+        );
+    }
+    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
 const SIDE_CHAT_QUESTION_MAX_CHARS: usize = 16_000;

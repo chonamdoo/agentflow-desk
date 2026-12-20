@@ -33,6 +33,7 @@ pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;
 pub mod models;
+pub mod multi_account;
 mod personal_access;
 pub mod personal_assist;
 pub mod personal_drafts;
@@ -126,6 +127,12 @@ pub use lsp_install_intents::{
 };
 pub use migrate::{DbError, DeskDb};
 pub use models::*;
+pub use multi_account::{
+    AccountAuditInput, AccountAuditRecord, AccountImpactAutomation, AccountImpactBlockingWork,
+    AccountImpactCapabilities, AccountImpactPreservedRecords, AccountImpactProject,
+    AccountImpactScheduledJob, AccountImpactSummary, MAX_ACCOUNT_DISPLAY_ALIAS_CHARS,
+    default_account_display_label,
+};
 pub use pm_swarm::{
     BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,
     PmSwarmNote, PmSwarmPlan, PmSwarmSlice, RoleTurnGuard, SliceMode, SliceProvenance, SliceState,
@@ -161,10 +168,12 @@ pub use settings::{
     parse_session_auto_compact_override, read_account_failover_settings,
     read_account_failover_settings_from_dir, read_automations_enabled, read_blackbox_models,
     read_disabled_providers, read_global_auto_compact_threshold_percent, read_http_endpoint_hosts,
-    read_owner_autonomy_cap, read_project_settings_entry, read_provider_allowlist,
-    read_provider_default_model, read_provider_default_models, read_self_improvement_settings,
-    read_sessions_settings, read_settings_json, read_settings_schema_version, read_theme_mode,
-    read_token_saver_level, read_ui_locale, read_unattended_autonomy_cap, read_worktrees_settings,
+    read_mobile_allow_conversation_account_switch,
+    read_mobile_allow_conversation_account_switch_from_dir, read_owner_autonomy_cap,
+    read_project_settings_entry, read_provider_allowlist, read_provider_default_model,
+    read_provider_default_models, read_self_improvement_settings, read_sessions_settings,
+    read_settings_json, read_settings_schema_version, read_theme_mode, read_token_saver_level,
+    read_ui_locale, read_unattended_autonomy_cap, read_worktrees_settings,
     resolve_default_provider_for_kind, resolve_effective_compaction_threshold,
     resolve_enabled_provider, resolve_known_model_context_window,
     resolve_session_body_with_enabled_provider,

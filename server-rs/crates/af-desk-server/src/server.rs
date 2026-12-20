@@ -622,6 +622,10 @@ impl ServerState {
             None
         };
         let provider_update = Arc::new(crate::provider_update::ProviderUpdateManager::new());
+        let auth_checks = Arc::new(crate::account_auth_runtime::AuthCheckCoordinator::default());
+        let usage_cache = Arc::new(crate::account_auth_runtime::UsageQueryCache::default());
+        let active_account_turns =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let lsp_manager = LspManager::start(
             data_dir
                 .as_deref()
@@ -638,6 +642,9 @@ impl ServerState {
         }
         let mut batch2_inner = Batch2State::default();
         batch2_inner.provider_update = Arc::clone(&provider_update);
+        batch2_inner.auth_checks = Arc::clone(&auth_checks);
+        batch2_inner.usage_cache = Arc::clone(&usage_cache);
+        batch2_inner.active_account_turns = Arc::clone(&active_account_turns);
         #[cfg(any(test, feature = "test-support"))]
         if let Some(raw_manifest) = test_hooks.personal_release_manifest.as_deref() {
             batch2_inner
@@ -666,6 +673,9 @@ impl ServerState {
                 })
             }),
             provider_update: Arc::clone(&provider_update),
+            auth_checks: Arc::clone(&auth_checks),
+            usage_cache: Arc::clone(&usage_cache),
+            active_account_turns: Arc::clone(&active_account_turns),
             ..Default::default()
         });
         batch3_state.set_host_mode(Some(host_state.mode_handle()));

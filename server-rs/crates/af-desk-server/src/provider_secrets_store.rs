@@ -21,6 +21,24 @@ pub(crate) struct AccountProbeSnapshot {
     pub(crate) error_message: Option<String>,
     #[serde(default)]
     pub(crate) quota_status: Option<String>,
+    #[serde(default)]
+    pub(crate) verification_state: Option<String>,
+    #[serde(default)]
+    pub(crate) isolation_status: Option<String>,
+    #[serde(default)]
+    pub(crate) identity_source: Option<String>,
+    #[serde(default)]
+    pub(crate) identity_subject: Option<String>,
+    #[serde(default)]
+    pub(crate) identity_org: Option<String>,
+    #[serde(default)]
+    pub(crate) auth_generation: Option<i64>,
+    #[serde(default)]
+    pub(crate) failure_class: Option<String>,
+    #[serde(default)]
+    pub(crate) recheck_attempt: Option<u32>,
+    #[serde(default)]
+    pub(crate) next_retry_at: Option<String>,
 }
 
 impl AccountProbeSnapshot {
@@ -32,6 +50,15 @@ impl AccountProbeSnapshot {
             last_checked_at: now_iso(),
             error_message: None,
             quota_status: quota_status.map(ToString::to_string),
+            verification_state: Some("verified".to_string()),
+            isolation_status: None,
+            identity_source: None,
+            identity_subject: None,
+            identity_org: None,
+            auth_generation: None,
+            failure_class: None,
+            recheck_attempt: None,
+            next_retry_at: None,
         }
     }
 
@@ -43,6 +70,15 @@ impl AccountProbeSnapshot {
             last_checked_at: now_iso(),
             error_message,
             quota_status: None,
+            verification_state: Some("needs_login".to_string()),
+            isolation_status: None,
+            identity_source: None,
+            identity_subject: None,
+            identity_org: None,
+            auth_generation: None,
+            failure_class: None,
+            recheck_attempt: None,
+            next_retry_at: None,
         }
     }
 
@@ -58,6 +94,15 @@ impl AccountProbeSnapshot {
             last_checked_at: now_iso(),
             error_message: Some(error_message),
             quota_status: None,
+            verification_state: Some("needs_login".to_string()),
+            isolation_status: None,
+            identity_source: None,
+            identity_subject: None,
+            identity_org: None,
+            auth_generation: None,
+            failure_class: Some("cli_auth_expired".to_string()),
+            recheck_attempt: None,
+            next_retry_at: None,
         }
     }
 
@@ -69,7 +114,33 @@ impl AccountProbeSnapshot {
             last_checked_at: now_iso(),
             error_message: Some(error_message),
             quota_status: None,
+            verification_state: Some("unverified".to_string()),
+            isolation_status: None,
+            identity_source: None,
+            identity_subject: None,
+            identity_org: None,
+            auth_generation: None,
+            failure_class: Some("auth_check_delayed".to_string()),
+            recheck_attempt: None,
+            next_retry_at: None,
         }
+    }
+
+    pub(crate) fn effective_verification_state(&self) -> &str {
+        self.verification_state
+            .as_deref()
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "verified" | "unverified" | "needs_login" | "unsupported"
+                )
+            })
+            .unwrap_or_else(|| {
+                crate::account_auth_runtime::AccountVerificationState::from_legacy_auth_state(
+                    &self.auth_state,
+                )
+                .as_str()
+            })
     }
 
     pub(crate) fn probe_ok(&self) -> bool {

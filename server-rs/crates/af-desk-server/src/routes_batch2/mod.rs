@@ -169,6 +169,9 @@ pub struct Batch2State {
     pub diagnostics: Mutex<DiagnosticsState>,
     pub setup_status_cache: Arc<crate::setup_status::SetupStatusCache>,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
+    pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
+    pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
@@ -476,7 +479,7 @@ impl Batch2State {
             };
             (Some(nid), qa_grant.project_ids, plats)
         } else {
-            (None, Vec::new(), Vec::new())
+            (None, qa_grant.project_ids, Vec::new())
         };
 
         if let Ok(mut map) = self.pair_codes.lock() {
@@ -663,7 +666,7 @@ impl Batch2State {
                         grant.allowed_platforms.clone(),
                     )
                 } else {
-                    (None, Vec::new(), Vec::new())
+                    (None, grant.allowed_project_ids.clone(), Vec::new())
                 };
             (
                 key,
@@ -777,15 +780,17 @@ impl Batch2State {
         let now = Instant::now();
         let mut sessions = self.mobile_sessions.lock().ok()?;
         sessions.retain(|_, s| s.expires_at > now);
-        sessions.get(session_id).map(|record| VerifiedMobileSession {
-            session_id: session_id.to_string(),
-            label: record.label.clone(),
-            scope: record.scope.clone(),
-            bound_host: record.bound_host.clone(),
-            node_id: record.node_id.clone(),
-            allowed_project_ids: record.allowed_project_ids.clone(),
-            allowed_platforms: record.allowed_platforms.clone(),
-        })
+        sessions
+            .get(session_id)
+            .map(|record| VerifiedMobileSession {
+                session_id: session_id.to_string(),
+                label: record.label.clone(),
+                scope: record.scope.clone(),
+                bound_host: record.bound_host.clone(),
+                node_id: record.node_id.clone(),
+                allowed_project_ids: record.allowed_project_ids.clone(),
+                allowed_platforms: record.allowed_platforms.clone(),
+            })
     }
 
     pub fn verify_cds_token_for_host(&self, token: &str, request_host: &str) -> Option<String> {

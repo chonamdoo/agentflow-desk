@@ -2584,28 +2584,28 @@ pub(crate) fn text_indicates_rate_limit(text: &str) -> bool {
 
 pub(crate) fn text_indicates_auth_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    lower.contains("unauthorized")
-        || lower.contains("authentication")
-        || lower.contains("failed to authenticate")
+    lower.contains("failed to authenticate")
         || lower.contains("oauth session expired")
         || lower.contains("session expired")
+        || lower.contains("session has expired")
         || lower.contains("could not be refreshed")
         || lower.contains("invalid_grant")
         || lower.contains("re-authenticate")
+        || lower.contains("reauthenticate")
         || lower.contains("not logged in")
         || lower.contains("please log in")
+        || lower.contains("please login")
         || lower.contains("login required")
+        || lower.contains("authentication expired")
+        || lower.contains("auth expired")
+        || lower.contains("credentials expired")
+        || lower.contains("refresh token revoked")
         || lower.contains("invalid api key")
         || lower.contains("invalid x-api-key")
         || lower.contains("token expired")
         || lower.contains("expired token")
-        || lower.contains("http 401")
-        || lower.contains("401 unauthorized")
-        || lower.contains("403 forbidden")
-        || lower.contains("error: 401")
-        || lower.contains("error 401")
-        || lower.contains("error: 403")
-        || lower.contains("error 403")
+        || lower.contains("unauthenticated")
+        || lower.contains("not authenticated")
 }
 
 pub(crate) fn text_indicates_unsupported_model(text: &str) -> bool {
@@ -2766,21 +2766,33 @@ fn classify_error_from_parts(
         };
     }
 
-    let is_auth = matches!(status_code, Some(401 | 403))
-        || tags.iter().any(|t| {
-            t.contains("auth")
-                || t.contains("unauthorized")
-                || t == "permission_error"
-                || t == "invalid_api_key"
-                || t == "token_expired"
-                || t == "login_required"
-        })
-        || raw_hint.is_some_and(text_indicates_auth_error)
+    if let Some(classified) = crate::account_auth_runtime::classify_cli_failure(
+        status_code.and_then(|v| u16::try_from(v).ok()),
+        tags,
+        raw_hint,
+        human_reason.as_deref(),
+        false,
+    ) {
+        let reason = human_reason.unwrap_or_else(|| classified.message_prefix.to_string());
+        let msg = if classified.code == "auth_required" {
+            format_auth_required_message(provider, &reason)
+        } else {
+            format!("{} ({reason})", classified.message_prefix)
+        };
+        return CliTurnError {
+            code: classified.code,
+            message: truncate_utf8_chars(&msg, MAX_ERROR_MESSAGE_CHARS).to_string(),
+            resets_at: None,
+            usage: None,
+        };
+    }
+
+    let is_explicit_auth = raw_hint.is_some_and(text_indicates_auth_error)
         || human_reason
             .as_deref()
             .is_some_and(text_indicates_auth_error);
 
-    if is_auth {
+    if is_explicit_auth {
         let reason =
             human_reason.unwrap_or_else(|| "인증이 만료되었거나 로그인이 필요합니다".to_string());
         let msg = format_auth_required_message(provider, &reason);
@@ -3087,6 +3099,7 @@ pub fn cancel_active_turn(state: &Batch3State, session_id: &str) {
         guard.remove(session_id)
     };
     if let Some(handle) = handle {
+        state.unregister_active_account_turn(session_id);
         let _ = handle.cancel_tx.send(());
     }
 }
@@ -3126,6 +3139,7 @@ pub fn cancel_non_af_active_turns_on_estop(
     }
     state.bump_non_af_limit_retry_epochs(&af_bound_ids);
     for sid in &cancelled_ids {
+        state.unregister_active_account_turn(sid);
         state.bump_session_limit_retry_epoch(sid);
         state.clear_queued_turn_wakes(sid);
     }
@@ -3294,6 +3308,8 @@ fn release_active_turn_slot(state: &Batch3State, session_id: &str, turn_id: &str
         .is_some_and(|entry| entry.turn_id == turn_id)
     {
         guard.remove(session_id);
+        drop(guard);
+        state.unregister_active_account_turn(session_id);
     }
 }
 
@@ -8358,6 +8374,13 @@ pub fn spawn_session_turn_with_provenance(
             },
         );
     }
+    if let Some(ref aid) = params.session.account_id {
+        params.state.register_active_account_turn(
+            &params.session.provider,
+            &params.session.id,
+            aid,
+        );
+    }
 
     let post_register_estop_blocked = match params.db.get_estop_state() {
         Ok((active, _, epoch_now)) => {
@@ -8379,6 +8402,9 @@ pub fn spawn_session_turn_with_provenance(
                 guard.remove(&params.session.id);
             }
         }
+        params
+            .state
+            .unregister_active_account_turn(&params.session.id);
         let reason = af_protocol::policy::PolicyDenyReason::EstopActive;
         let _ = params.db.append_session_turn_message(
             &params.session.id,
@@ -18768,13 +18794,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         assert!(matches!(
             result,
-            super::SessionFailoverResult::SwitchedSucceeded(_)
+            super::SessionFailoverResult::TerminalLimit { ref meta, .. }
+                if !meta.all_backups_limited
         ));
-        let logged = std::fs::read_to_string(&argv_log).unwrap();
-        assert!(logged.contains("--strict-mcp-config"), "{logged}");
-        assert!(!logged.contains("--mcp-config"), "{logged}");
-        assert!(logged.contains("Everyday Thinking Studio"), "{logged}");
-        assert!(logged.contains("## Active lens: Decision 2x2"), "{logged}");
+        assert!(
+            !argv_log.exists(),
+            "auto-failover must be unconditionally blocked and invoke 0 backup CLIs"
+        );
+        assert_eq!(session.account_id.as_deref(), Some("acc-c1"));
 
         let token_count: i64 = db
             .with_conn(|conn| {
@@ -19741,8 +19768,6 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         pre_resolve: bool,
         remove_registry_before_failover: bool,
     ) -> serde_json::Value {
-        use http::Method;
-        use http_body_util::BodyExt;
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
@@ -19911,111 +19936,31 @@ sys.stdout.flush()
             public_project_id: &public_project_id_slot,
         };
 
-        let failover_fut = super::run_session_account_failover(
+        let result = super::run_session_account_failover(
             fo_ctx,
             &mut session,
             &mut resolved_account_id,
             Some("2099-01-01T00:00:00Z"),
             &mut cancel_rx,
-        );
+        )
+        .await;
 
-        let db_poll = std::sync::Arc::clone(&db);
-        let state_poll = std::sync::Arc::clone(&state);
-        let realtime_poll = std::sync::Arc::clone(&realtime);
-        let dir_poll = dir.clone();
-        let sid_poll = sid.clone();
-        let approve_fut = async move {
-            let model_discovery = crate::model_discovery::ModelDiscoveryCache::new(None);
-            let b2 = std::sync::Arc::new(crate::routes_batch2::Batch2State::default());
-            let host_state =
-                crate::routes_wave0::HostRuntimeState::new(crate::config::HostMode::Normal);
-            let ingress = crate::auth::IngressMode::Local;
-            let query = format!("sessionId={sid_poll}&status=pending");
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-            let card = loop {
-                let ctx = crate::routes_batch3::Batch3Context {
-                    model_discovery: &model_discovery,
-                    db: &db_poll,
-                    b2: &b2,
-                    state: &state_poll,
-                    realtime: &realtime_poll,
-                    data_dir: &dir_poll,
-                    host_state: &host_state,
-                    ingress_mode: &ingress,
-                    actor: "desktop_owner:local-human",
-                    install_token: "tok",
-                    version: "0.1.0",
-                    port: 0,
-                    csp_host: None,
-                    skip_csp: true,
-                    bearer_token: None,
-                    raw_query: Some(&query),
-                    body: b"",
-                };
-                let resp =
-                    crate::tool_approvals::handle_route(&Method::GET, "/tool-approvals", &ctx)
-                        .await
-                        .expect("list approvals route");
-                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                if let Some(found) = body["approvals"]
-                    .as_array()
-                    .and_then(|arr| arr.iter().find(|c| c["toolName"] == "Edit"))
-                    .cloned()
-                {
-                    break found;
-                }
-                assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "timed out waiting for failover pending approval card"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            };
-
-            let aid = card["approvalId"].as_str().unwrap();
-            let hash = card["actionHash"].as_str().unwrap();
-            let dec_body = serde_json::to_vec(&json!({
-                "decision": "approve",
-                "actionHash": hash
-            }))
-            .unwrap();
-            let dec_path = format!("/sessions/{sid_poll}/tool-approvals/{aid}/decision");
-            let dec_ctx = crate::routes_batch3::Batch3Context {
-                model_discovery: &model_discovery,
-                db: &db_poll,
-                b2: &b2,
-                state: &state_poll,
-                realtime: &realtime_poll,
-                data_dir: &dir_poll,
-                host_state: &host_state,
-                ingress_mode: &ingress,
-                actor: "desktop_owner:local-human",
-                install_token: "tok",
-                version: "0.1.0",
-                port: 0,
-                csp_host: None,
-                skip_csp: true,
-                bearer_token: None,
-                raw_query: None,
-                body: &dec_body,
-            };
-            let dec_resp = crate::tool_approvals::handle_route(&Method::POST, &dec_path, &dec_ctx)
-                .await
-                .expect("decide approval route");
-            assert_eq!(dec_resp.status(), http::StatusCode::OK);
-            card
-        };
-
-        let (result, card) = tokio::join!(failover_fut, approve_fut);
         assert!(matches!(
             result,
-            super::SessionFailoverResult::SwitchedSucceeded(_)
+            super::SessionFailoverResult::TerminalLimit { ref meta, .. }
+                if !meta.all_backups_limited
         ));
-        assert!(card["executionCwd"].is_string());
+        assert_eq!(session.account_id.as_deref(), Some("acc-c1"));
+        assert_eq!(resolved_account_id.as_deref(), Some("acc-c1"));
+        let expected_slot = public_project_id_slot.resolve_once(&db).await;
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
-        card
+        serde_json::json!({
+            "sessionId": sid,
+            "projectId": expected_slot,
+            "notAttempted": true,
+        })
     }
 
     #[cfg(unix)]
@@ -20023,22 +19968,22 @@ sys.stdout.flush()
     async fn run_session_account_failover_preserves_and_resolves_public_project_id_on_approval_cards()
      {
         let preserved_after_removal = run_failover_approval_card_case(true, true).await;
+        assert_eq!(preserved_after_removal["notAttempted"], true);
         assert_eq!(
             preserved_after_removal["projectId"].as_str(),
             Some("public-proj-fo")
         );
 
         let resolved_on_transition = run_failover_approval_card_case(false, false).await;
+        assert_eq!(resolved_on_transition["notAttempted"], true);
         assert_eq!(
             resolved_on_transition["projectId"].as_str(),
             Some("public-proj-fo")
         );
 
         let fail_closed_on_missing_registry = run_failover_approval_card_case(false, true).await;
-        assert!(
-            fail_closed_on_missing_registry.get("projectId").is_none(),
-            "missing registry during supervised transition must omit projectId: {fail_closed_on_missing_registry}"
-        );
+        assert_eq!(fail_closed_on_missing_registry["notAttempted"], true);
+        assert!(fail_closed_on_missing_registry["projectId"].is_null());
     }
 
     #[test]

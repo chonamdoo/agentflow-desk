@@ -268,8 +268,49 @@ fn read_single_provider_account_failover(
     provider: &str,
 ) -> ProviderAccountFailoverPolicy {
     let mut policy = read_single_provider_account_failover_raw(section, provider);
+    policy.auto_switch_on_limit = false;
+    policy.backup_account_ids.clear();
     policy.auto_downgrade_model_on_limit = false;
     policy
+}
+
+pub fn read_mobile_allow_conversation_account_switch(settings: &Value) -> bool {
+    settings
+        .get("mobile")
+        .and_then(Value::as_object)
+        .and_then(|mobile| mobile.get("allowConversationAccountSwitch"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+pub fn read_mobile_allow_conversation_account_switch_from_dir(data_dir: &Path) -> bool {
+    read_mobile_allow_conversation_account_switch(&read_settings_json(data_dir))
+}
+
+pub(crate) fn validate_mobile_settings_patch(patch: &Value) -> Result<(), DbError> {
+    let Some(mobile) = patch.get("mobile") else {
+        return Ok(());
+    };
+    let obj = mobile
+        .as_object()
+        .ok_or_else(|| invalid_settings_patch("mobile must be a JSON object"))?;
+    if let Some(k) = obj
+        .keys()
+        .find(|k| k.as_str() != "allowConversationAccountSwitch")
+    {
+        return Err(invalid_settings_patch(format!(
+            "Unknown mobile setting field '{k}'"
+        )));
+    }
+    if obj
+        .get("allowConversationAccountSwitch")
+        .is_some_and(|v| !v.is_boolean())
+    {
+        return Err(invalid_settings_patch(
+            "mobile.allowConversationAccountSwitch must be a boolean",
+        ));
+    }
+    Ok(())
 }
 
 pub fn read_account_failover_settings(settings: &Value) -> AccountFailoverSettingsData {
@@ -290,26 +331,20 @@ pub fn read_account_failover_settings_from_dir(data_dir: &Path) -> AccountFailov
 }
 
 pub(crate) fn normalize_account_failover_in_place(settings: &mut Value) {
-    let section = settings
-        .get("providers")
-        .and_then(Value::as_object)
-        .and_then(|providers| providers.get("accountFailover"))
-        .and_then(Value::as_object);
-    let normalized = AccountFailoverSettingsData {
-        claude: read_single_provider_account_failover_raw(section, "claude"),
-        codex: read_single_provider_account_failover_raw(section, "codex"),
-        agy: read_single_provider_account_failover_raw(section, "agy"),
-    };
+    let normalized = read_account_failover_settings(settings);
     let Some(root) = settings.as_object_mut() else {
         return;
     };
     if !root.get("providers").is_some_and(Value::is_object) {
         root.insert("providers".to_string(), json!({}));
     }
-    if let Some(providers) = root.get_mut("providers").and_then(Value::as_object_mut)
-        && let Ok(val) = serde_json::to_value(&normalized)
-    {
-        providers.insert("accountFailover".to_string(), val);
+    if let Some(providers) = root.get_mut("providers").and_then(Value::as_object_mut) {
+        if providers.contains_key("autoSwitchOnLimit") {
+            providers.insert("autoSwitchOnLimit".to_string(), Value::Bool(false));
+        }
+        if let Ok(val) = serde_json::to_value(&normalized) {
+            providers.insert("accountFailover".to_string(), val);
+        }
     }
 }
 
@@ -1897,6 +1932,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
     validate_response_style_patch(patch)?;
     validate_af_attach_patch(patch)?;
     validate_account_failover_patch(patch)?;
+    validate_mobile_settings_patch(patch)?;
     validate_provider_policy_patch(patch)?;
     validate_compaction_settings_patch(patch)?;
     validate_runtime_settings_sections(patch)?;
@@ -1960,6 +1996,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
 pub(crate) fn validate_merged_settings(settings: &Value) -> Result<(), DbError> {
     validate_self_improvement_patch(settings)?;
     validate_account_failover_patch(settings)?;
+    validate_mobile_settings_patch(settings)?;
     validate_provider_policy_patch(settings)?;
     if let Some(usage) = settings.get("usage") {
         let obj = require_settings_object(usage, "usage")?;
@@ -2587,6 +2624,9 @@ pub fn default_settings_json() -> Value {
                 "backoffMs": AF_ATTACH_DEFAULT_BACKOFF_MS,
                 "maxStalledTurns": AF_ATTACH_DEFAULT_MAX_STALLED_TURNS
             }
+        },
+        "mobile": {
+            "allowConversationAccountSwitch": false
         },
         "projects": {}
     })
@@ -4189,11 +4229,11 @@ mod tests {
             .expect("valid patch");
         let cfg = read_account_failover_settings(&updated);
         assert!(
-            cfg.is_auto_switch_enabled("claude")
-                && !cfg.is_auto_switch_enabled("codex")
-                && !cfg.is_auto_switch_enabled("agy")
+            ACCOUNT_FAILOVER_PROVIDERS
+                .iter()
+                .all(|p| !cfg.is_auto_switch_enabled(p))
         );
-        assert_eq!(cfg.claude.backup_account_ids, vec!["acc-c2", "acc-c1"]);
+        assert!(cfg.claude.backup_account_ids.is_empty());
         for raw in [
             r#"{"providers":{"accountFailover":{"gemini":{"autoSwitchOnLimit":true}}}}"#,
             r#"{"providers":{"accountFailover":{"claude":{"backupAccountIds":["acc-x1"]}}}}"#,

@@ -1,0 +1,1029 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::time::Duration;
+
+use af_desk_db::DeskDb;
+use bytes::Bytes;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TEST_TOKEN: &str = "multi-account-retention-e2e-token-0123456789";
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+struct ServerFx {
+    child: Child,
+    port: u16,
+    root: PathBuf,
+    token: String,
+    keep_root_on_drop: bool,
+}
+
+impl Drop for ServerFx {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if !self.keep_root_on_drop {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+fn write_exec(path: &Path, body: &str) {
+    fs::write(path, body).expect("write script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+impl ServerFx {
+    fn sub(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    async fn start(tag: &str, extra_env: &[(&str, &str)]) -> Self {
+        let root = std::env::temp_dir().join(format!("af-ma-ret-{tag}-{}", uuid::Uuid::new_v4()));
+        for d in ["bin", "home", "lock", "data", "proj-a", "proj-b", "logs"] {
+            fs::create_dir_all(root.join(d)).expect("mkdir");
+        }
+        Self::start_in_root(root, TEST_TOKEN, extra_env).await
+    }
+
+    async fn start_in_root(root: PathBuf, token: &str, extra_env: &[(&str, &str)]) -> Self {
+        let token_path = root.join("token.txt");
+        fs::write(&token_path, format!("{token}\n")).expect("token");
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let stderr = fs::File::create(root.join("server.stderr")).expect("stderr");
+        let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
+            "CARGO_BIN_EXE_af-desk-server"
+        ));
+        cmd.env(
+            "AFDESK_MIGRATIONS_DIR",
+            af_desk_db::test_support::migrations_dir(),
+        )
+        .env("HOME", root.join("home"))
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+        )
+        .env_remove("AFDESK_TEST_PROVIDER_BIN")
+        .env_remove("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE")
+        .env_remove("AFDESK_B_OFF");
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd
+            .args(["--host", "127.0.0.1", "--port", "0"])
+            .args(["--token-file", token_path.to_str().unwrap()])
+            .args(["--lock-home", root.join("lock").to_str().unwrap()])
+            .args(["--data-dir", root.join("data").to_str().unwrap()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .expect("spawn af-desk-server");
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).expect("ready line") > 0);
+        let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+        let port = ready["port"].as_u64().expect("port") as u16;
+        std::thread::spawn(move || {
+            let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+        });
+        let fx = Self {
+            child,
+            port,
+            root,
+            token: token.to_string(),
+            keep_root_on_drop: false,
+        };
+        let deadline = tokio::time::Instant::now() + TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            if fx
+                .try_api_with_token(Method::GET, "/api/health", None, Some(&fx.token))
+                .await
+                .is_some_and(|(s, _)| s == StatusCode::OK)
+            {
+                return fx;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        panic!("server did not become healthy");
+    }
+
+    async fn try_api_with_token(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        bearer: Option<&str>,
+    ) -> Option<(StatusCode, Value)> {
+        let stream = TcpStream::connect(("127.0.0.1", self.port)).await.ok()?;
+        let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .ok()?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let bytes = body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default();
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{}", self.port));
+        if let Some(tok) = bearer {
+            req = req.header("authorization", format!("Bearer {tok}"));
+        }
+        if !bytes.is_empty() {
+            req = req.header("content-type", "application/json");
+        }
+        let resp = tx
+            .send_request(req.body(Full::new(Bytes::from(bytes))).unwrap())
+            .await
+            .ok()?;
+        let st = resp.status();
+        let raw = resp.into_body().collect().await.ok()?.to_bytes();
+        Some((st, serde_json::from_slice(&raw).unwrap_or(Value::Null)))
+    }
+
+    async fn api(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.try_api_with_token(method, path, body, Some(&self.token))
+            .await
+            .expect("http")
+    }
+
+    async fn api_bearer(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        bearer: &str,
+    ) -> (StatusCode, Value) {
+        self.try_api_with_token(method, path, body, Some(bearer))
+            .await
+            .expect("http")
+    }
+
+    async fn create_account(&self, id: &str, kind: &str, label: &str) -> Value {
+        let pdir = self.sub("data").join("profiles").join(id);
+        fs::create_dir_all(&pdir).expect("profile dir");
+        fs::write(pdir.join("sentinel.json"), r#"{"sentinel":"preserved"}"#).expect("sentinel");
+        let (st, out) = self
+            .api(
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({
+                    "id": id,
+                    "providerKind": kind,
+                    "label": label,
+                    "authMode": "subscription_cli",
+                    "profileIsolation": "isolated_dir",
+                    "profileDir": format!("profiles/{id}")
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{out}");
+        out
+    }
+
+    async fn create_project(&self, name: &str, dir_name: &str) -> String {
+        let (st, out) = self
+            .api(
+                Method::POST,
+                "/api/projects",
+                Some(json!({
+                    "name": name,
+                    "path": self.sub(dir_name).display().to_string()
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{out}");
+        out["project"]["id"].as_str().expect("proj id").to_string()
+    }
+
+    async fn create_session(
+        &self,
+        project_id: &str,
+        provider: &str,
+        account_id: Option<&str>,
+    ) -> Value {
+        let mut payload = json!({
+            "projectId": project_id,
+            "role": "agent",
+            "provider": provider,
+            "purpose": "multi-account retention e2e"
+        });
+        if let Some(aid) = account_id {
+            payload["accountId"] = json!(aid);
+        }
+        let (st, out) = self.api(Method::POST, "/api/sessions", Some(payload)).await;
+        assert_eq!(st, StatusCode::CREATED, "{out}");
+        out
+    }
+
+    async fn send_and_wait(&self, sid: &str, text: &str) -> Value {
+        let (_, before) = self
+            .api(Method::GET, &format!("/api/sessions/{sid}"), None)
+            .await;
+        let prev = before["turns"].as_array().map_or(0, Vec::len);
+        let (st, out) = self
+            .api(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": text })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, detail) = self
+                    .api(Method::GET, &format!("/api/sessions/{sid}"), None)
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{detail}");
+                let status = detail["session"]["status"].as_str().unwrap_or("");
+                let turns = detail["turns"].as_array().map_or(0, Vec::len);
+                if turns >= prev + 1 && status != "running" {
+                    return detail;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("turn terminal")
+    }
+
+    async fn pair_mobile(
+        &self,
+        device_id: &str,
+        scope: &str,
+        project_ids: &[&str],
+    ) -> (String, String) {
+        let (st, issued) = self
+            .api(
+                Method::POST,
+                "/api/network/mobile-pair",
+                Some(json!({
+                    "allowLoopback": true,
+                    "scope": scope,
+                    "projectIds": project_ids
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{issued}");
+        let (st, exchanged) = self
+            .try_api_with_token(
+                Method::POST,
+                "/api/auth/pair/exchange",
+                Some(json!({
+                    "code": issued["code"],
+                    "env": issued["environmentId"],
+                    "deviceId": device_id,
+                    "deviceName": device_id,
+                    "platform": "ios"
+                })),
+                None,
+            )
+            .await
+            .expect("exchange");
+        assert_eq!(st, StatusCode::OK, "{exchanged}");
+        (
+            exchanged["sessionToken"]
+                .as_str()
+                .expect("sessionToken")
+                .to_string(),
+            exchanged["sessionId"]
+                .as_str()
+                .expect("sessionId")
+                .to_string(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn relogin_loop_false_positive_matrix_and_real_expiry_control_group() {
+    let fx = ServerFx::start("relogin-matrix", &[]).await;
+    let mode_file = fx.sub("logs").join("cli-mode");
+    let calls_log = fx.sub("logs").join("claude-calls.log");
+    write_exec(
+        &fx.sub("bin").join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nid=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\nprintf '%s\\n' \"$id\" >> \"{}\"\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  printf '{{\"loggedIn\":true,\"email\":\"%s@example.com\"}}\\n' \"$id\"\n  exit 0\nfi\nif [ \"$id\" = \"acc-c2\" ]; then\n  printf '{{\"type\":\"result\",\"result\":\"acc-c2-ok\",\"session_id\":\"s-c2\"}}\\n'\n  exit 0\nfi\nmode=\"\"\nif [ -f \"{}\" ]; then mode=$(cat \"{}\"); fi\ncase \"$mode\" in\n  perm403) echo \"HTTP 403 Forbidden permission_error: workspace write denied\" >&2; exit 1 ;;\n  model_restricted) echo \"HTTP 403 organization does not have access to model claude-opus\" >&2; exit 1 ;;\n  ambig401) echo \"HTTP 401 Unauthorized\" >&2; exit 1 ;;\n  network) echo \"HTTP 503 temporarily unavailable ECONNRESET\" >&2; exit 1 ;;\n  keychain) echo \"SecKeychainCopyMatching user interaction is not allowed\" >&2; exit 1 ;;\n  org_mismatch) echo \"organization mismatch for requested account\" >&2; exit 1 ;;\n  usage_fail) echo \"usage api failed while refreshing quota\" >&2; exit 1 ;;\n  real_expiry) echo \"HTTP 401 token_expired: Please log in again\" >&2; exit 1 ;;\n  *) printf '{{\"type\":\"result\",\"result\":\"acc-c1-ok\",\"session_id\":\"s-c1\"}}\\n' ;;\nesac\n",
+            calls_log.display(),
+            mode_file.display(),
+            mode_file.display()
+        ),
+    );
+
+    let (st_set, body_set) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "sessions": { "autoRetry": false } })),
+        )
+        .await;
+    assert_eq!(st_set, StatusCode::OK, "{body_set}");
+    fx.create_account("acc-c1", "claude", "Claude 1").await;
+    fx.create_account("acc-c2", "claude", "Claude 2").await;
+    let (st, probed) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-c1/probe",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{probed}");
+    assert_eq!(probed["status"]["verificationState"], "verified");
+
+    let pid = fx.create_project("Matrix Proj", "proj-a").await;
+    let sid1 = fx.create_session(&pid, "claude", Some("acc-c1")).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sid2 = fx.create_session(&pid, "claude", Some("acc-c2")).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for (mode, expected_code) in [
+        ("perm403", "workspace_permission_denied"),
+        ("model_restricted", "model_restricted"),
+        ("ambig401", "auth_check_delayed"),
+        ("network", "network_error"),
+        ("keychain", "os_keychain_locked"),
+        ("org_mismatch", "account_org_mismatch"),
+        ("usage_fail", "usage_api_failed"),
+    ] {
+        fs::write(&mode_file, mode).unwrap();
+        let detail = fx.send_and_wait(&sid1, &format!("trigger {mode}")).await;
+        let last = detail["turns"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["status"], "failed", "{mode}: {last}");
+        assert_eq!(
+            last["error"]["code"], expected_code,
+            "{mode} must never be misclassified as auth_required: {last}"
+        );
+        assert_ne!(last["error"]["code"], "auth_required", "{mode}");
+        assert_eq!(detail["session"]["accountId"], "acc-c1");
+    }
+
+    fs::write(&mode_file, "real_expiry").unwrap();
+    let expiry_detail = fx.send_and_wait(&sid1, "trigger real expiry").await;
+    let expiry_turn = expiry_detail["turns"].as_array().unwrap().last().unwrap();
+    assert_eq!(expiry_turn["status"], "failed");
+    assert_eq!(expiry_turn["error"]["code"], "auth_required");
+    assert_eq!(expiry_detail["session"]["accountId"], "acc-c1");
+
+    let c2_detail = fx.send_and_wait(&sid2, "control group acc-c2").await;
+    let c2_turn = c2_detail["turns"].as_array().unwrap().last().unwrap();
+    assert_eq!(c2_turn["status"], "completed", "{c2_detail}");
+    assert_eq!(c2_detail["session"]["accountId"], "acc-c2");
+}
+
+#[tokio::test]
+async fn auth_probe_coalescing_alias_management_and_zero_model_calls() {
+    let fx = ServerFx::start("probe-coalesce", &[]).await;
+    let status_log = fx.sub("logs").join("probe-status.log");
+    let model_log = fx.sub("logs").join("probe-model.log");
+    write_exec(
+        &fx.sub("bin").join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  printf 'status\\n' >> \"{}\"\n  sleep 0.25\n  printf '{{\"loggedIn\":true,\"email\":\"user1@example.com\"}}\\n'\n  exit 0\nfi\nprintf 'MODEL_CALL:%s\\n' \"$*\" >> \"{}\"\nexit 99\n",
+            status_log.display(),
+            model_log.display()
+        ),
+    );
+
+    let a1 = fx.create_account("acc-p1", "claude", "Primary").await;
+    let a2 = fx.create_account("acc-p2", "claude", "Secondary").await;
+    assert_eq!(a1["account"]["defaultDisplayNumber"], 1);
+    assert_eq!(a2["account"]["defaultDisplayNumber"], 2);
+    assert_eq!(a1["account"]["authGeneration"], 1);
+
+    let (r1, r2, r3, r4) = tokio::join!(
+        fx.api(
+            Method::POST,
+            "/api/provider-accounts/acc-p1/probe",
+            Some(json!({}))
+        ),
+        fx.api(
+            Method::POST,
+            "/api/provider-accounts/acc-p1/probe",
+            Some(json!({}))
+        ),
+        fx.api(
+            Method::POST,
+            "/api/provider-accounts/acc-p1/probe",
+            Some(json!({}))
+        ),
+        fx.api(
+            Method::POST,
+            "/api/provider-accounts/acc-p1/probe",
+            Some(json!({}))
+        )
+    );
+    for (st, body) in [&r1, &r2, &r3, &r4] {
+        assert_eq!(*st, StatusCode::OK, "{body}");
+        assert_eq!(body["status"]["verificationState"], "verified");
+    }
+    let status_calls = fs::read_to_string(&status_log)
+        .unwrap_or_default()
+        .lines()
+        .count();
+    assert_eq!(
+        status_calls, 1,
+        "4 concurrent probe requests must coalesce to 1 official status check"
+    );
+    assert!(
+        !model_log.exists(),
+        "auth/usage probe must trigger 0 model calls"
+    );
+
+    let (st, renamed) = fx
+        .api(
+            Method::PATCH,
+            "/api/provider-accounts/acc-p1",
+            Some(json!({ "displayAlias": "업무용" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["account"]["displayAlias"], "업무용");
+    assert_eq!(renamed["account"]["defaultDisplayNumber"], 1);
+    assert_eq!(renamed["account"]["authGeneration"], 1);
+    assert_eq!(renamed["status"]["verificationState"], "verified");
+
+    let (dup_st, dup_body) = fx
+        .api(
+            Method::PATCH,
+            "/api/provider-accounts/acc-p2",
+            Some(json!({ "displayAlias": "업무용" })),
+        )
+        .await;
+    assert_eq!(dup_st, StatusCode::CONFLICT, "{dup_body}");
+    assert_eq!(dup_body["error"]["code"], "account_alias_conflict");
+
+    let (res_st, res_body) = fx
+        .api(
+            Method::PATCH,
+            "/api/provider-accounts/acc-p2",
+            Some(json!({ "displayAlias": "계정 1" })),
+        )
+        .await;
+    assert_eq!(res_st, StatusCode::CONFLICT, "{res_body}");
+    assert_eq!(res_body["error"]["code"], "account_alias_conflict");
+
+    let (reset_st, reset_body) = fx
+        .api(
+            Method::PATCH,
+            "/api/provider-accounts/acc-p1",
+            Some(json!({ "displayAlias": null })),
+        )
+        .await;
+    assert_eq!(reset_st, StatusCode::OK, "{reset_body}");
+    assert!(reset_body["account"]["displayAlias"].is_null());
+    assert_eq!(reset_body["account"]["defaultDisplayNumber"], 1);
+}
+
+#[tokio::test]
+async fn impact_seven_items_busy_disconnect_block_and_three_way_separation() {
+    let fx = ServerFx::start("impact-sep", &[]).await;
+    let started_flag = fx.sub("logs").join("turn-started");
+    let release_flag = fx.sub("logs").join("turn-release");
+    write_exec(
+        &fx.sub("bin").join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\ntouch \"{}\"\ni=0\nwhile [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nprintf '{{\"type\":\"result\",\"result\":\"done\",\"session_id\":\"s-1\"}}\\n'\n",
+            started_flag.display(),
+            release_flag.display()
+        ),
+    );
+
+    fx.create_account("acc-i1", "claude", "Imp 1").await;
+    fx.create_account("acc-i2", "claude", "Imp 2").await;
+    let pid = fx.create_project("Impact Proj", "proj-a").await;
+    let (st, proj_patched) = fx
+        .api(
+            Method::PATCH,
+            &format!("/api/projects/{pid}"),
+            Some(json!({ "defaultAccounts": { "claude": "acc-i1" } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{proj_patched}");
+    assert_eq!(proj_patched["defaultAccounts"]["claude"], "acc-i1");
+
+    let created = fx.create_session(&pid, "claude", None).await;
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["session"]["accountId"], "acc-i1",
+        "new conversation must resolve project defaultAccounts when accountId omitted"
+    );
+
+    let (st, impact_before) = fx
+        .api(Method::GET, "/api/provider-accounts/acc-i1/impact", None)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{impact_before}");
+    assert_eq!(impact_before["accountId"], "acc-i1");
+    assert_eq!(impact_before["provider"], "claude");
+    assert_eq!(
+        impact_before["affectedProjects"].as_array().unwrap().len(),
+        1
+    );
+    assert!(impact_before["affectedScheduledJobs"].is_array());
+    assert!(impact_before["affectedAutomations"].is_array());
+    assert_eq!(impact_before["blockingWork"]["runningTurns"], 0);
+    assert_eq!(impact_before["blockingWork"]["pendingApprovals"], 0);
+    assert_eq!(impact_before["preservedRecords"]["sessionCount"], 1);
+    assert_eq!(
+        impact_before["preservedRecords"]["usageRecordsPreserved"],
+        true
+    );
+    assert_eq!(
+        impact_before["capabilities"]["individualLogoutSupported"],
+        false
+    );
+    assert_eq!(impact_before["capabilities"]["disconnectSupported"], true);
+
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "hold turn open" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::timeout(TIMEOUT, async {
+        while !started_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("turn started");
+
+    let (del_busy_st, del_busy_body) = fx
+        .api(Method::DELETE, "/api/provider-accounts/acc-i1", None)
+        .await;
+    assert_eq!(del_busy_st, StatusCode::CONFLICT, "{del_busy_body}");
+    assert_eq!(del_busy_body["error"]["code"], "account_switch_blocked");
+    assert_eq!(del_busy_body["error"]["blockReason"], "turn_running");
+
+    let (del_idle_st, del_idle_body) = fx
+        .api(Method::DELETE, "/api/provider-accounts/acc-i2", None)
+        .await;
+    assert_eq!(del_idle_st, StatusCode::OK, "{del_idle_body}");
+
+    fs::write(&release_flag, "go").unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (_, d) = fx
+                .api(Method::GET, &format!("/api/sessions/{sid}"), None)
+                .await;
+            if d["session"]["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("turn finished");
+
+    let (logout_st, logout_body) = fx
+        .api(
+            Method::POST,
+            "/api/provider-accounts/acc-i1/logout",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(logout_st, StatusCode::CONFLICT, "{logout_body}");
+    assert_eq!(logout_body["error"]["code"], "account_logout_unsupported");
+
+    let (del_ok_st, del_ok_body) = fx
+        .api(Method::DELETE, "/api/provider-accounts/acc-i1", None)
+        .await;
+    assert_eq!(del_ok_st, StatusCode::OK, "{del_ok_body}");
+    assert!(
+        fx.sub("data")
+            .join("profiles")
+            .join("acc-i1")
+            .join("sentinel.json")
+            .exists(),
+        "disconnecting account from app must NOT delete CLI profile credentials"
+    );
+
+    let (_, proj_after) = fx
+        .api(Method::GET, &format!("/api/projects/{pid}"), None)
+        .await;
+    assert!(
+        proj_after["project"]["defaultAccounts"]
+            .get("claude")
+            .or_else(|| proj_after["defaultAccounts"].get("claude"))
+            .is_none(),
+        "disconnect must clear deleted account from project defaultAccounts: {proj_after}"
+    );
+    let (sess_st, _) = fx
+        .api(Method::GET, &format!("/api/sessions/{sid}"), None)
+        .await;
+    assert_eq!(sess_st, StatusCode::OK, "session history must be preserved");
+}
+
+#[tokio::test]
+async fn multi_account_login_gate_concurrent_guard_and_new_session_switch() {
+    let fx_default = ServerFx::start("ma-cap-off", &[]).await;
+    let (st, caps_off) = fx_default.api(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{caps_off}");
+    assert_eq!(
+        caps_off["capabilities"]["items"]["providers.multi_account_login"]["state"],
+        "unavailable"
+    );
+    drop(fx_default);
+
+    let fx = ServerFx::start(
+        "ma-cap-on",
+        &[("AFDESK_MULTI_ACCOUNT_LOGIN_AVAILABLE", "1")],
+    )
+    .await;
+    let (st, caps_on) = fx.api(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st, StatusCode::OK, "{caps_on}");
+    assert_eq!(
+        caps_on["capabilities"]["items"]["providers.multi_account_login"]["state"],
+        "available"
+    );
+
+    let started_flag = fx.sub("logs").join("c1-started");
+    let release_flag = fx.sub("logs").join("c1-release");
+    write_exec(
+        &fx.sub("bin").join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nid=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  printf '{{\"loggedIn\":true,\"email\":\"%s@example.com\"}}\\n' \"$id\"\n  exit 0\nfi\nif [ \"$id\" = \"acc-m1\" ]; then\n  touch \"{}\"\n  i=0\n  while [ ! -f \"{}\" ] && [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\nfi\nprintf '{{\"type\":\"result\",\"result\":\"ok-%s\",\"session_id\":\"s-%s\"}}\\n' \"$id\" \"$id\"\n",
+            started_flag.display(),
+            release_flag.display()
+        ),
+    );
+
+    fx.create_account("acc-m1", "claude", "M1").await;
+    fx.create_account("acc-m2", "claude", "M2").await;
+    for aid in ["acc-m1", "acc-m2"] {
+        let (st, p) = fx
+            .api(
+                Method::POST,
+                &format!("/api/provider-accounts/{aid}/probe"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{p}");
+        assert_eq!(p["status"]["verificationState"], "verified");
+    }
+
+    let pid_a = fx.create_project("Proj A", "proj-a").await;
+    let pid_b = fx.create_project("Proj B", "proj-b").await;
+    let sid_a = fx.create_session(&pid_a, "claude", Some("acc-m1")).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sid_b = fx.create_session(&pid_b, "claude", Some("acc-m2")).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid_a}/messages"),
+            Some(json!({ "text": "hold acc-m1" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    tokio::time::timeout(TIMEOUT, async {
+        while !started_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("m1 started");
+
+    let (conc_st, conc_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid_b}/messages"),
+            Some(json!({ "text": "concurrent acc-m2 must fail" })),
+        )
+        .await;
+    assert_eq!(conc_st, StatusCode::CONFLICT, "{conc_body}");
+    assert_eq!(conc_body["error"]["code"], "account_concurrent_unsupported");
+
+    fs::write(&release_flag, "go").unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let (_, d) = fx
+                .api(Method::GET, &format!("/api/sessions/{sid_a}"), None)
+                .await;
+            if d["session"]["status"] != "running" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("m1 done");
+
+    let (no_new_st, no_new_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid_a}/switch-account"),
+            Some(json!({ "accountId": "acc-m2", "startNewSession": false })),
+        )
+        .await;
+    assert_eq!(no_new_st, StatusCode::CONFLICT, "{no_new_body}");
+    assert_eq!(
+        no_new_body["error"]["code"],
+        "account_switch_new_session_required"
+    );
+
+    let (ver_st, ver_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid_a}/switch-account"),
+            Some(json!({ "accountId": "acc-m2", "expectedVersion": 999 })),
+        )
+        .await;
+    assert_eq!(ver_st, StatusCode::CONFLICT, "{ver_body}");
+    assert_eq!(ver_body["error"]["code"], "account_switch_blocked");
+    assert_eq!(ver_body["error"]["blockReason"], "switch_conflict");
+
+    let (sw_st, sw_body) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{sid_a}/switch-account"),
+            Some(json!({ "accountId": "acc-m2", "expectedVersion": 1 })),
+        )
+        .await;
+    assert_eq!(sw_st, StatusCode::OK, "{sw_body}");
+    assert_eq!(sw_body["accountId"], "acc-m2");
+    assert_eq!(sw_body["preservedSourceSessionId"], sid_a);
+    assert_ne!(sw_body["session"]["id"], sid_a);
+    assert_eq!(sw_body["autoSwitchOnLimit"], false);
+    assert!(sw_body["turn"].is_null());
+}
+
+#[tokio::test]
+async fn mobile_section_7_6_403_layers_and_readonly_defense_in_depth() {
+    let fx = ServerFx::start("mobile-76", &[]).await;
+    fx.create_account("acc-mob-1", "claude", "Mob 1").await;
+    fx.create_account("acc-mob-2", "claude", "Mob 2").await;
+    let pid_a = fx.create_project("Mobile Allowed", "proj-a").await;
+    let pid_b = fx.create_project("Mobile Disallowed", "proj-b").await;
+    let sid_a = fx.create_session(&pid_a, "claude", Some("acc-mob-1")).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sid_b = fx.create_session(&pid_b, "claude", Some("acc-mob-1")).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (std_tok, std_session_id) = fx
+        .pair_mobile("dev-std-1", "mobile:standard", &[&pid_a])
+        .await;
+    let (ro_tok, _ro_session_id) = fx
+        .pair_mobile("dev-ro-1", "mobile:readonly", &[&pid_a])
+        .await;
+
+    for (tok, expected_write_code) in [(&std_tok, "owner_required"), (&ro_tok, "forbidden")] {
+        let (st, list) = fx
+            .api_bearer(Method::GET, "/api/provider-accounts", None, tok)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+
+        for (method, path, body) in [
+            (
+                Method::POST,
+                "/api/provider-accounts",
+                Some(json!({ "id": "acc-bad", "providerKind": "claude", "label": "X" })),
+            ),
+            (
+                Method::PATCH,
+                "/api/provider-accounts/acc-mob-1",
+                Some(json!({ "displayAlias": "hacked" })),
+            ),
+            (Method::DELETE, "/api/provider-accounts/acc-mob-1", None),
+            (
+                Method::POST,
+                "/api/provider-accounts/acc-mob-1/logout",
+                Some(json!({})),
+            ),
+            (
+                Method::POST,
+                "/api/provider-accounts/acc-mob-1/probe",
+                Some(json!({})),
+            ),
+            (Method::GET, "/api/provider-accounts/acc-mob-1/impact", None),
+            (Method::GET, "/api/provider-accounts/active-env", None),
+            (Method::GET, "/api/providers/claude/update", None),
+        ] {
+            let (st, err) = fx.api_bearer(method, path, body, tok).await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{path}: {err}");
+            assert_eq!(err["error"]["code"], "forbidden", "{path}: {err}");
+        }
+
+        let (proj_st, proj_err) = fx
+            .api_bearer(
+                Method::PATCH,
+                &format!("/api/projects/{pid_a}"),
+                Some(json!({ "defaultAccounts": { "claude": "acc-mob-2" } })),
+                tok,
+            )
+            .await;
+        assert_eq!(proj_st, StatusCode::FORBIDDEN, "{proj_err}");
+        assert_eq!(proj_err["error"]["code"], expected_write_code);
+
+        let (set_st, set_err) = fx
+            .api_bearer(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "mobile": { "allowConversationAccountSwitch": true } })),
+                tok,
+            )
+            .await;
+        assert_eq!(set_st, StatusCode::FORBIDDEN, "{set_err}");
+        assert_eq!(set_err["error"]["code"], expected_write_code);
+    }
+
+    let (off_st, off_err) = fx
+        .api_bearer(
+            Method::POST,
+            &format!("/api/sessions/{sid_a}/switch-account"),
+            Some(json!({ "accountId": "acc-mob-2" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(off_st, StatusCode::FORBIDDEN, "{off_err}");
+    assert_eq!(off_err["error"]["code"], "mobile_account_switch_forbidden");
+
+    let (en_st, en_body) = fx
+        .api(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "mobile": { "allowConversationAccountSwitch": true } })),
+        )
+        .await;
+    assert_eq!(en_st, StatusCode::OK, "{en_body}");
+    assert_eq!(en_body["mobile"]["allowConversationAccountSwitch"], true);
+
+    let (other_st, other_err) = fx
+        .api_bearer(
+            Method::POST,
+            &format!("/api/sessions/{sid_b}/switch-account"),
+            Some(json!({ "accountId": "acc-mob-2" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(other_st, StatusCode::FORBIDDEN, "{other_err}");
+    assert_eq!(
+        other_err["error"]["code"],
+        "mobile_account_switch_forbidden"
+    );
+
+    let (ro_st, ro_err) = fx
+        .api_bearer(
+            Method::POST,
+            &format!("/api/sessions/{sid_a}/switch-account"),
+            Some(json!({ "accountId": "acc-mob-2" })),
+            &ro_tok,
+        )
+        .await;
+    assert_eq!(ro_st, StatusCode::FORBIDDEN, "{ro_err}");
+    assert_eq!(
+        ro_err["error"]["code"], "forbidden",
+        "mobile:readonly must always receive 403 forbidden even when allowConversationAccountSwitch is true"
+    );
+
+    let (ok_st, ok_body) = fx
+        .api_bearer(
+            Method::POST,
+            &format!("/api/sessions/{sid_a}/switch-account"),
+            Some(json!({ "accountId": "acc-mob-2" })),
+            &std_tok,
+        )
+        .await;
+    assert_eq!(ok_st, StatusCode::OK, "{ok_body}");
+    assert_eq!(ok_body["accountId"], "acc-mob-2");
+
+    let (rev_st, rev_body) = fx
+        .api(
+            Method::DELETE,
+            &format!("/api/network/devices/{std_session_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(rev_st, StatusCode::OK, "{rev_body}");
+
+    let (unauth_st, unauth_body) = fx
+        .api_bearer(Method::GET, "/api/provider-accounts", None, &std_tok)
+        .await;
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED, "{unauth_body}");
+
+    let (owner_st, owner_accounts) = fx.api(Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(owner_st, StatusCode::OK, "{owner_accounts}");
+    assert_eq!(owner_accounts["accounts"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn host_restart_reconnect_and_legacy_backup_restore_zero_auto_switch() {
+    let mut fx1 = ServerFx::start("restart-legacy", &[]).await;
+    let root = fx1.root.clone();
+    let logs = fx1.sub("logs");
+    write_exec(
+        &fx1.sub("bin").join("claude"),
+        &format!(
+            "#!/bin/sh\nset -eu\nid=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\nprintf '%s\\n' \"$id\" >> \"{}/claude-$id.log\"\nprintf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\nexit 0\n",
+            logs.display()
+        ),
+    );
+
+    fx1.create_account("acc-r1", "claude", "R1").await;
+    fx1.create_account("acc-r2", "claude", "R2").await;
+    let pid = fx1.create_project("Restart Proj", "proj-a").await;
+    let sid = fx1.create_session(&pid, "claude", Some("acc-r1")).await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    fs::write(
+        fx1.sub("data").join("settings.json"),
+        serde_json::to_string_pretty(&json!({
+            "providers": {
+                "autoSwitchOnLimit": true,
+                "accountFailover": {
+                    "claude": {
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": ["acc-r2"],
+                        "autoDowngradeModelOnLimit": true,
+                        "fallbackModels": ["claude-sonnet-4-5"]
+                    }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    fx1.keep_root_on_drop = true;
+    drop(fx1);
+
+    let new_token = "multi-account-retention-rotated-token-9876543210";
+    let fx2 = ServerFx::start_in_root(root.clone(), new_token, &[]).await;
+
+    let (old_tok_st, _) = fx2
+        .api_bearer(Method::GET, "/api/provider-accounts", None, TEST_TOKEN)
+        .await;
+    assert_eq!(
+        old_tok_st,
+        StatusCode::UNAUTHORIZED,
+        "stale token from previous launch must fail closed after restart"
+    );
+
+    let (set_st, settings) = fx2.api(Method::GET, "/api/settings", None).await;
+    assert_eq!(set_st, StatusCode::OK, "{settings}");
+    assert_eq!(
+        settings["providers"]["accountFailover"]["claude"]["autoSwitchOnLimit"],
+        false
+    );
+    assert_eq!(
+        settings["providers"]["accountFailover"]["claude"]["backupAccountIds"],
+        json!([])
+    );
+
+    let (_, detail_after_restart) = fx2
+        .api(Method::GET, &format!("/api/sessions/{sid}"), None)
+        .await;
+    assert_eq!(
+        detail_after_restart["turns"].as_array().unwrap().len(),
+        0,
+        "host restart must not auto-send any turns"
+    );
+
+    let limit_detail = fx2.send_and_wait(&sid, "trigger limit after restore").await;
+    assert_eq!(
+        limit_detail["turns"].as_array().unwrap().last().unwrap()["status"],
+        "failed"
+    );
+    assert_eq!(limit_detail["session"]["accountId"], "acc-r1");
+    assert_eq!(
+        fs::read_to_string(logs.join("claude-acc-r1.log"))
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        1
+    );
+    assert!(
+        !logs.join("claude-acc-r2.log").exists(),
+        "legacy backup restore must produce 0 auto-switches"
+    );
+
+    let db = DeskDb::open(&fx2.sub("data").join("agentflow.db"), None).expect("db");
+    let events = db.list_events_after(0, 200).expect("events");
+    assert!(!events.iter().any(|e| e.event_type == "provider.failover"));
+}
