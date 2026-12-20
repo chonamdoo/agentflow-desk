@@ -14,6 +14,8 @@ public struct GenUiFrameView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     private let block: GenUiBlock
+    private let sessionInput: Bool
+    private var inlineSessionForm: Bool { sessionInput && block.rawKind == GenUiAllowedKind.form.rawValue }
     private let isSubmitted: Bool
     private let isSending: Bool
     private let isHeld: Bool
@@ -43,8 +45,10 @@ public struct GenUiFrameView: View {
         checklistError: String? = nil,
         onToggleChecklistItem: ((String, Bool) -> Void)? = nil,
         onSubmitForReview: @escaping ([String: String]) -> Void = { _ in },
-        onSelectChoice: ((String) -> Void)? = nil
+        onSelectChoice: ((String) -> Void)? = nil,
+        sessionInput: Bool = false
     ) {
+        self.sessionInput = sessionInput
         self.onSelectChoice = onSelectChoice
         self.checklistCheckedOverrides = checklistCheckedOverrides
         self.checklistBusy = checklistBusy
@@ -121,6 +125,9 @@ public struct GenUiFrameView: View {
                         .foregroundStyle(palette.fg4)
                 }
 
+                if sessionInput {
+                    Text(block.title).font(AgentFlowFont.ui.weight(.semibold))
+                }
                 if kind == .form && isLongForm {
                     formDecisionBody(palette: palette, isCollapsed: true)
                 } else {
@@ -140,7 +147,7 @@ public struct GenUiFrameView: View {
         .toolbar {
             if kind == .form && !isLongForm && focusedField != nil {
                 ToolbarItem(placement: .keyboard) {
-                    Text("보내면 확인 요청으로 올라갑니다")
+                    Text(inlineSessionForm ? "대화에 메시지로 보냅니다" : "보내면 확인 요청으로 올라갑니다")
                         .font(AgentFlowFont.xxs)
                         .lineLimit(1)
                         .fixedSize()
@@ -216,7 +223,7 @@ public struct GenUiFrameView: View {
                 VStack(spacing: AgentFlowSpace.u2) {
                     submitButton
                         .accessibilityIdentifier("form-submit")
-                    Text("보내면 확인 요청으로 올라갑니다")
+                    Text(inlineSessionForm ? "대화에 메시지로 보냅니다" : "보내면 확인 요청으로 올라갑니다")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
@@ -314,6 +321,11 @@ public struct GenUiFrameView: View {
         switch kind {
         case .form:
             formDecisionBody(palette: palette)
+            if inlineSessionForm && !isSubmitted {
+                submitButton
+                    .disabled(filledCount == 0 || block.fields.contains { $0.isRequired && fieldValues[$0.id, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                    .accessibilityIdentifier("session-form-submit")
+            }
 
         case .choiceList:
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
