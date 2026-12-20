@@ -58,10 +58,11 @@ pub enum HostDeploymentKind {
 #[serde(rename_all = "snake_case")]
 pub enum AccountVerificationState {
     Verified,
-    #[default]
-    Unverified,
     NeedsLogin,
     Unsupported,
+    #[default]
+    #[serde(other)]
+    Unverified,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +72,7 @@ pub enum AccountIsolationStatus {
     HostShared,
     Unsupported,
     #[default]
+    #[serde(other)]
     Unverified,
 }
 
@@ -78,8 +80,10 @@ pub enum AccountIsolationStatus {
 #[serde(rename_all = "snake_case")]
 pub enum AccountIdentitySource {
     CliStatus,
+    OfficialCli,
     AcpSession,
     #[default]
+    #[serde(other)]
     None,
 }
 

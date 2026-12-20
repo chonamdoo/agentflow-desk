@@ -32,23 +32,19 @@ export type AccountAuthState = z.infer<typeof AccountAuthState>;
 export const HostCompatibility = z.enum(["local_and_cloud", "local_only"]);
 export type HostCompatibility = z.infer<typeof HostCompatibility>;
 
-export const AccountVerificationState = z.enum([
-  "verified",
-  "unverified",
-  "needs_login",
-  "unsupported",
-]);
+export const AccountVerificationState = z
+  .enum(["verified", "unverified", "needs_login", "unsupported"])
+  .catch("unverified");
 export type AccountVerificationState = z.infer<typeof AccountVerificationState>;
 
-export const AccountIsolationStatus = z.enum([
-  "isolated_verified",
-  "host_shared",
-  "unsupported",
-  "unverified",
-]);
+export const AccountIsolationStatus = z
+  .enum(["isolated_verified", "host_shared", "unsupported", "unverified"])
+  .catch("unverified");
 export type AccountIsolationStatus = z.infer<typeof AccountIsolationStatus>;
 
-export const AccountIdentitySource = z.enum(["cli_status", "acp_session", "none"]);
+export const AccountIdentitySource = z
+  .enum(["cli_status", "official_cli", "acp_session", "none"])
+  .catch("none");
 export type AccountIdentitySource = z.infer<typeof AccountIdentitySource>;
 
 export const AccountFailureClass = z.enum([
@@ -132,7 +128,7 @@ export type ProviderAccount = z.infer<typeof ProviderAccount>;
 export const AccountQuotaSnapshot = z.object({
   windows: z.array(RateLimitWindow),
   worstRemainingPercent: z.number().min(0).max(100).nullable(),
-  status: z.enum(["ok", "warning", "limited"]),
+  status: z.enum(["ok", "warning", "limited", "unknown", "manual_only"]).catch("unknown"),
   resetsAt: Timestamp.nullable(),
 });
 export type AccountQuotaSnapshot = z.infer<typeof AccountQuotaSnapshot>;

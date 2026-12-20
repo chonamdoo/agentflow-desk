@@ -1,3 +1,5 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 
 const env = (name: string) => {
@@ -6,7 +8,7 @@ const env = (name: string) => {
   return value;
 };
 
-test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, probe, and failover settings persistence", async ({
+test("G-17 & #1989 multi-account UI: real af-desk-server isolated profiles, alias rename/reset, 7-item impact, mobile toggle, and CLI updates tab", async ({
   page,
 }) => {
   const baseUrl = env("CODEDEN_E2E_URL");
@@ -34,6 +36,8 @@ test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, pr
 
   const accountsSection = page.getByTestId("provider-accounts-section");
   await expect(accountsSection).toBeVisible();
+  await expect(page.getByTestId("account-failover-section")).toHaveCount(0);
+  await expect(page.getByText("다음에 묻지 않기")).toHaveCount(0);
 
   const createdIds: string[] = [];
   try {
@@ -43,23 +47,23 @@ test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, pr
     await page.getByTestId("add-provider-account-btn").click();
     const dialog = page.getByTestId("add-account-dialog");
     await expect(dialog).toBeVisible();
-    await dialog.getByLabel("프로바이더").selectOption("claude");
-    await dialog.getByLabel("계정 이름").fill("Claude E2E Primary");
+    await dialog.getByLabel("서비스").selectOption("claude");
+    await dialog.getByLabel("별칭 (선택)").fill("클로드일");
     await dialog.getByLabel("인증 방식").selectOption("subscription_cli");
     await dialog.getByRole("button", { name: "추가" }).click();
 
     const createReq = await createReqPromise;
     expect(createReq.postDataJSON()).toMatchObject({
       providerKind: "claude",
-      label: "Claude E2E Primary",
+      label: "클로드일",
+      displayAlias: "클로드일",
       authMode: "subscription_cli",
       profileIsolation: "isolated_dir",
     });
     await expect(dialog).toBeHidden();
 
-    const rowPrimary = accountsSection.locator("li", { hasText: "Claude E2E Primary" });
+    const rowPrimary = accountsSection.locator("li", { hasText: "클로드일" });
     await expect(rowPrimary).toBeVisible();
-    await expect(rowPrimary).toContainText("격리 프로필");
     const primaryTestId = await rowPrimary.getAttribute("data-testid");
     const primaryId = primaryTestId?.replace("provider-account-row-", "") ?? "";
     expect(primaryId.length).toBeGreaterThan(0);
@@ -75,15 +79,35 @@ test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, pr
     await loginDialog.getByRole("button", { name: "닫기" }).click();
     await expect(loginDialog).toBeHidden();
 
+    await page.getByTestId(`provider-account-detail-btn-${primaryId}`).click();
+    const detailDialog = page.getByTestId("account-detail-dialog");
+    await expect(detailDialog).toBeVisible();
+    await detailDialog.getByTestId("detail-rename-alias-btn").click();
+    const renameDialog = page.getByTestId("rename-alias-dialog");
+    await expect(renameDialog).toBeVisible();
+    await renameDialog.getByLabel("별칭 (선택)").fill("새벽");
+    await renameDialog.getByRole("button", { name: "저장" }).click();
+    await expect(renameDialog).toBeHidden();
+    await expect(detailDialog).toContainText("Claude · 새벽");
+
+    await detailDialog.getByTestId("detail-rename-alias-btn").click();
+    await expect(renameDialog).toBeVisible();
+    await renameDialog.getByLabel("별칭 (선택)").fill("");
+    await renameDialog.getByRole("button", { name: "저장" }).click();
+    await expect(renameDialog).toBeHidden();
+    await expect(detailDialog).toContainText(/Claude · 계정 \d+/);
+    await detailDialog.getByRole("button", { name: "닫기" }).click();
+    await expect(detailDialog).toBeHidden();
+
     await page.getByTestId("add-provider-account-btn").click();
     await expect(dialog).toBeVisible();
-    await dialog.getByLabel("프로바이더").selectOption("agy");
-    await dialog.getByLabel("계정 이름").fill("AGY E2E Manual");
+    await dialog.getByLabel("서비스").selectOption("agy");
+    await dialog.getByLabel("별칭 (선택)").fill("에이지수동");
     await dialog.getByLabel("인증 방식").selectOption("subscription_cli");
     await dialog.getByRole("button", { name: "추가" }).click();
     await expect(dialog).toBeHidden();
 
-    const rowAgy = accountsSection.locator("li", { hasText: "AGY E2E Manual" });
+    const rowAgy = accountsSection.locator("li", { hasText: "에이지수동" });
     await expect(rowAgy).toBeVisible();
     const agyTestId = await rowAgy.getAttribute("data-testid");
     const agyId = agyTestId?.replace("provider-account-row-", "") ?? "";
@@ -95,7 +119,7 @@ test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, pr
         res.url().includes(`/api/provider-accounts/${encodeURIComponent(agyId)}/probe`) &&
         res.request().method() === "POST",
     );
-    await rowAgy.getByRole("button", { name: "상태 확인: AGY E2E Manual" }).click();
+    await rowAgy.getByRole("button", { name: "상태 확인: 에이지수동" }).click();
     const probeRes = await probeResponsePromise;
     expect(probeRes.status()).toBe(200);
     expect(probeRes.url()).toContain("refresh=manual");
@@ -105,8 +129,8 @@ test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, pr
     );
     await page.getByTestId("add-provider-account-btn").click();
     await expect(dialog).toBeVisible();
-    await dialog.getByLabel("프로바이더").selectOption("claude");
-    await dialog.getByLabel("계정 이름").fill("Claude E2E API");
+    await dialog.getByLabel("서비스").selectOption("claude");
+    await dialog.getByLabel("별칭 (선택)").fill("클로드키");
     await dialog.getByLabel("인증 방식").selectOption("api_key");
     await dialog.getByLabel("API 키").fill("sk-ant-synthetic-e2e-only");
     await dialog.getByRole("button", { name: "추가" }).click();
@@ -114,9 +138,9 @@ test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, pr
     expect(apiKeyReq.postDataJSON()).not.toHaveProperty("profileIsolation");
     await expect(dialog).toBeHidden();
 
-    const rowApi = accountsSection.locator("li", { hasText: "Claude E2E API" });
+    const rowApi = accountsSection.locator("li", { hasText: "클로드키" });
     await expect(rowApi).toBeVisible();
-    await expect(rowApi).not.toContainText("격리 프로필");
+    await expect(rowApi).toContainText("API 키");
     const apiTestId = await rowApi.getAttribute("data-testid");
     const apiId = apiTestId?.replace("provider-account-row-", "") ?? "";
     expect(apiId.length).toBeGreaterThan(0);
@@ -138,91 +162,66 @@ test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, pr
     expect(apiRecord?.account.profileIsolation).toBe("host_default");
     expect(apiRecord?.account.profileDir).toBeNull();
 
-    const accountFailoverSection = page.getByTestId("account-failover-section");
-    await expect(accountFailoverSection).toBeVisible();
-    const claudeToggle = page.getByTestId("account-failover-toggle-claude");
-    const codexToggle = page.getByTestId("account-failover-toggle-codex");
-    const agyToggle = page.getByTestId("account-failover-toggle-agy");
-    await expect(claudeToggle).toHaveAttribute("aria-checked", "false");
-    await expect(codexToggle).toHaveAttribute("aria-checked", "false");
-    await expect(agyToggle).toHaveAttribute("aria-checked", "false");
-
-    await claudeToggle.click();
-    await expect(claudeToggle).toHaveAttribute("aria-checked", "true");
-    await page.getByTestId(`account-failover-add-claude-${primaryId}`).click();
-    await expect(page.getByTestId(`account-failover-backup-claude-${primaryId}`)).toBeVisible();
+    const mobileToggle = page.getByTestId("mobile-account-switch-toggle");
+    await expect(mobileToggle).toHaveAttribute("aria-checked", "false");
+    await mobileToggle.click();
+    await expect(mobileToggle).toHaveAttribute("aria-checked", "true");
 
     await page.reload();
     await expect(page.getByTestId("provider-accounts-section")).toBeVisible();
-    await expect(
-      page
-        .getByTestId("provider-accounts-section")
-        .locator("li", { hasText: "Claude E2E Primary" }),
-    ).toBeVisible();
-    await expect(page.getByTestId("account-failover-toggle-claude")).toHaveAttribute(
+    await expect(page.getByTestId("mobile-account-switch-toggle")).toHaveAttribute(
       "aria-checked",
       "true",
     );
-    await expect(page.getByTestId("account-failover-toggle-codex")).toHaveAttribute(
+    await page.getByTestId("mobile-account-switch-toggle").click();
+    await expect(page.getByTestId("mobile-account-switch-toggle")).toHaveAttribute(
       "aria-checked",
       "false",
     );
-    await expect(page.getByTestId(`account-failover-backup-claude-${primaryId}`)).toBeVisible();
 
-    const settingsRes = await page.request.fetch(`${baseUrl}/api/settings`, {
-      headers: authHeaders,
-    });
-    expect(settingsRes.status()).toBe(200);
-    interface ProviderFailoverSettings {
-      autoSwitchOnLimit: boolean;
-      backupAccountIds: string[];
-      autoDowngradeModelOnLimit: boolean;
-      fallbackModels: string[];
+    const shotDir = process.env.AF_CAPTURE_SCREENSHOT_DIR;
+    if (shotDir) {
+      mkdirSync(shotDir, { recursive: true });
+      for (const theme of ["light", "dark"] as const) {
+        await page.evaluate((mode) => {
+          document.documentElement.classList.toggle("dark", mode === "dark");
+          document.documentElement.dataset.theme = mode;
+        }, theme);
+        await page.setViewportSize({ width: 1440, height: 900 });
+        await page.screenshot({
+          path: join(shotDir, `web-accounts-${theme}-wide.png`),
+          fullPage: true,
+        });
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.screenshot({
+          path: join(shotDir, `web-accounts-${theme}-narrow.png`),
+          fullPage: true,
+        });
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
     }
-    const settingsJson = (await settingsRes.json()) as {
-      providers: {
-        accountFailover: {
-          claude: ProviderFailoverSettings;
-          codex: ProviderFailoverSettings;
-          agy: ProviderFailoverSettings;
-        };
-      };
-    };
-    expect(settingsJson.providers.accountFailover.claude).toEqual({
-      autoSwitchOnLimit: true,
-      backupAccountIds: [primaryId],
-      autoDowngradeModelOnLimit: false,
-      fallbackModels: [],
-    });
-    expect(settingsJson.providers.accountFailover.codex).toEqual({
-      autoSwitchOnLimit: false,
-      backupAccountIds: [],
-      autoDowngradeModelOnLimit: false,
-      fallbackModels: [],
-    });
-    expect(settingsJson.providers.accountFailover.agy).toEqual({
-      autoSwitchOnLimit: false,
-      backupAccountIds: [],
-      autoDowngradeModelOnLimit: false,
-      fallbackModels: [],
-    });
 
-    await page
-      .getByTestId(`account-failover-backup-claude-${primaryId}`)
-      .getByRole("button", { name: /백업 제거/ })
-      .click();
-    await page.getByTestId("account-failover-toggle-claude").click();
-    await expect(page.getByTestId("account-failover-toggle-claude")).toHaveAttribute(
-      "aria-checked",
-      "false",
-    );
+    await page.getByTestId("provider-tab-cli-updates").click();
+    await expect(page.getByTestId("provider-cli-updates-tab")).toBeVisible();
+    await page.goto(`${baseUrl}/settings/network`);
+    await page.getByTestId("updates-to-cli-updates-link").click();
+    await expect(page).toHaveURL(/\/settings\/providers\?tab=cli-updates/);
+    await expect(page.getByTestId("provider-cli-updates-tab")).toBeVisible();
+    await page.getByTestId("provider-tab-accounts").click();
 
-    for (const label of ["Claude E2E Primary", "AGY E2E Manual", "Claude E2E API"]) {
-      const delBtn = accountsSection
-        .locator("li", { hasText: label })
-        .getByRole("button", { name: `계정 삭제: ${label}` });
-      await delBtn.click();
-      await expect(accountsSection.locator("li", { hasText: label })).toHaveCount(0);
+    for (const id of [primaryId, agyId, apiId]) {
+      await page.getByTestId(`provider-account-detail-btn-${id}`).click();
+      const d = page.getByTestId("account-detail-dialog");
+      await expect(d).toBeVisible();
+      await d.getByTestId("detail-disconnect-account-btn").click();
+      const impact = page.getByTestId("account-impact-dialog");
+      await expect(impact).toBeVisible();
+      await expect(impact).toContainText("영향받는 프로젝트");
+      await expect(impact).toContainText("보존되는 대화");
+      await expect(impact).toContainText("보존되는 사용량 기록");
+      await impact.getByTestId("confirm-impact-action-btn").click();
+      await expect(impact).toBeHidden();
+      await expect(page.getByTestId(`provider-account-row-${id}`)).toHaveCount(0);
     }
     createdIds.length = 0;
 
@@ -233,15 +232,7 @@ test("G-17 & accountFailover parity: real af-desk-server isolated profileDir, pr
       .fetch(`${baseUrl}/api/settings`, {
         method: "PATCH",
         headers: authHeaders,
-        data: {
-          providers: {
-            accountFailover: {
-              claude: { autoSwitchOnLimit: false, backupAccountIds: [] },
-              codex: { autoSwitchOnLimit: false, backupAccountIds: [] },
-              agy: { autoSwitchOnLimit: false, backupAccountIds: [] },
-            },
-          },
-        },
+        data: { mobile: { allowConversationAccountSwitch: false } },
       })
       .catch(() => undefined);
     for (const id of createdIds) {

@@ -641,6 +641,7 @@ pub struct ProviderAccountsViewState {
     pub active_project_id: Option<String>,
     pub active_project_name: Option<String>,
     pub active_project_default_accounts: BTreeMap<String, String>,
+    pub multi_account_login_available: bool,
     pub cli_update_available: bool,
     pub cli_updates: BTreeMap<String, ProviderCliUpdateStatus>,
     pub cli_update_fetched_generation: Option<u64>,
@@ -677,6 +678,7 @@ impl Default for ProviderAccountsViewState {
             active_project_id: None,
             active_project_name: None,
             active_project_default_accounts: BTreeMap::new(),
+            multi_account_login_available: false,
             cli_update_available: false,
             cli_updates: BTreeMap::new(),
             cli_update_errors: BTreeMap::new(),
@@ -749,6 +751,10 @@ impl ProviderAccountsViewState {
         self.registry = snap.provider_registry();
         self.installed_providers = snap.runner.providers.clone();
         self.sync_from_settings(&snap.settings);
+        self.multi_account_login_available = is_capability_available(
+            snap.capabilities.as_ref(),
+            CapabilityId::ProvidersMultiAccountLogin,
+        );
         self.cli_update_available =
             is_capability_available(snap.capabilities.as_ref(), CapabilityId::ProvidersCliUpdate);
         if !self.cli_update_available {
@@ -2458,7 +2464,8 @@ fn render_provider_accounts_settings_observed_internal(
                     },
                 ));
             }
-            if let Some(project_id) = state.active_project_id.clone()
+            if state.multi_account_login_available
+                && let Some(project_id) = state.active_project_id.clone()
                 && acct.enabled
             {
                 let is_proj_default = state
@@ -5213,10 +5220,10 @@ mod tests {
 set -eu
 [ "$1" = "auth" ] && [ "$2" = "status" ]
 if [ -f "$CLAUDE_CONFIG_DIR/authenticated" ]; then
-  echo '{"loggedIn":true,"email":"gpui@example.com"}'
+  printf '{"loggedIn":true,"authMethod":"claude.ai","apiKeySource":"none","apiProvider":"firstParty","accountUuid":"acct-gpui-1","email":"gpui@example.com","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR"
   exit 0
 fi
-echo '{"loggedIn":false}'
+printf '{"loggedIn":false,"authMethod":"none","apiKeySource":"none","apiProvider":"firstParty","configDirectory":"%s"}\n' "$CLAUDE_CONFIG_DIR"
 exit 1
 "#,
         )

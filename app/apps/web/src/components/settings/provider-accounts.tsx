@@ -425,6 +425,11 @@ export function ProviderAccountsSettings({
     (s) => s.runner.providers,
     [] as ProviderInfo[],
   );
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const multiAccountLoginAvailable = isCapabilityAvailable(
+    capabilities,
+    "providers.multi_account_login",
+  );
   const [activeTab, setActiveTab] = useState<ProviderSettingsTab>(initialTab);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [addOpen, setAddOpen] = useState(false);
@@ -795,7 +800,16 @@ export function ProviderAccountsSettings({
       ) : (
         <>
           <SettingsSection rows title="연결 계정">
-            {activeProject && (
+            {!multiAccountLoginAvailable && (
+              <p
+                data-testid="multi-account-capability-notice"
+                className="px-[var(--s4u)] py-[var(--s2_5u)] text-xs text-muted-foreground"
+              >
+                다중 계정 로그인 표지(providers.multi_account_login) 개방 전에는 기존 계정 관리와
+                수동 점검 모드로 동작합니다.
+              </p>
+            )}
+            {activeProject && multiAccountLoginAvailable && (
               <div
                 className="flex flex-wrap items-center justify-between gap-[var(--s3u)] px-[var(--s4u)] py-[var(--s3u)]"
                 data-testid="project-default-account-bar"
@@ -1132,6 +1146,7 @@ export function ProviderAccountsSettings({
         initialProvider={addProvider}
         providers={snapshotProviders}
         existingAccounts={accounts}
+        multiAccountLoginAvailable={multiAccountLoginAvailable}
         onCreated={() => refresh()}
       />
 

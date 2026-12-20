@@ -239,8 +239,20 @@ function makeProject(
   });
 }
 
-function makeSnapshot(): Snapshot {
-  return snapshot(1, []);
+function makeSnapshot(multiAccountAvailable = true): Snapshot {
+  const snap = snapshot(1, []);
+  return {
+    ...snap,
+    capabilities: {
+      schema: snap.capabilities?.schema ?? 1,
+      items: {
+        ...snap.capabilities?.items,
+        "providers.multi_account_login": multiAccountAvailable
+          ? { state: "available" }
+          : { state: "unavailable", reason: "disabled" },
+      },
+    },
+  };
 }
 
 function setupQueryClient(snap: Snapshot) {

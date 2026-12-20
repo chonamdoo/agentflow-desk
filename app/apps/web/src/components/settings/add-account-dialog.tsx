@@ -43,6 +43,7 @@ export function AddAccountDialog({
   initialProvider,
   providers,
   existingAccounts = [],
+  multiAccountLoginAvailable = true,
   onCreated,
 }: {
   readonly open: boolean;
@@ -51,6 +52,7 @@ export function AddAccountDialog({
   readonly initialProvider?: ProviderKind;
   readonly providers?: readonly ProviderInfo[];
   readonly existingAccounts?: readonly ProviderAccountWithStatus[];
+  readonly multiAccountLoginAvailable?: boolean;
   readonly onCreated: (created?: ProviderAccountWithStatus) => void;
 }) {
   const client = useClient();
@@ -75,9 +77,9 @@ export function AddAccountDialog({
     (entry) => normalizeAccountFailoverProvider(entry.id) === normalizedProvider,
   );
   const multiProfileSupported =
-    descriptor === undefined
-      ? true
-      : descriptor.capabilities.isolatedMultiProfile === true || sameProviderAccounts.length === 0;
+    (multiAccountLoginAvailable &&
+      (descriptor === undefined ? true : descriptor.capabilities.isolatedMultiProfile === true)) ||
+    sameProviderAccounts.length === 0;
   const officialLoginSupported =
     descriptor === undefined ? true : descriptor.capabilities.officialLogin !== false;
   const isLocalHttp = effectiveProvider === "ollama" || effectiveProvider === "lmstudio";
