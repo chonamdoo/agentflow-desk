@@ -18,6 +18,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.Json
@@ -295,6 +296,8 @@ object DeskRealtimeEventParser {
 
             "personal_assist.access_revoked" -> DeskRealtimeEvent.PersonalAccessRevoked(timestampMs)
 
+            "personal_assist.capability_changed" -> DeskRealtimeEvent.PersonalCapabilityChanged(timestampMs)
+
             "provider.failover" -> {
                 val fromObj = payload["from"] as? JsonObject
                 val toObj = payload["to"] as? JsonObject
@@ -432,6 +435,33 @@ class DeskRealtimeClient(
         bearerToken: String?,
         binding: HostBinding? = null,
         onUnauthorized: () -> Unit = {},
+    ): Flow<DeskRealtimeEvent> = observeStream(
+        baseUrl = baseUrl,
+        bearerToken = bearerToken,
+        binding = binding,
+        onUnauthorized = onUnauthorized,
+        includeConnectionLifecycle = false,
+    )
+
+    fun observePersonalEvents(
+        baseUrl: String,
+        bearerToken: String?,
+        binding: HostBinding? = null,
+        onUnauthorized: () -> Unit = {},
+    ): Flow<DeskRealtimeEvent> = observeStream(
+        baseUrl = baseUrl,
+        bearerToken = bearerToken,
+        binding = binding,
+        onUnauthorized = onUnauthorized,
+        includeConnectionLifecycle = true,
+    ).buffer(Channel.UNLIMITED)
+
+    private fun observeStream(
+        baseUrl: String,
+        bearerToken: String?,
+        binding: HostBinding?,
+        onUnauthorized: () -> Unit,
+        includeConnectionLifecycle: Boolean,
     ): Flow<DeskRealtimeEvent> = channelFlow {
         val wsUrl = buildWebSocketUrl(baseUrl) ?: return@channelFlow
         if (!bearerToken.isNullOrBlank() && !TailscaleHostValidator.isSecureForBearer(baseUrl)) {
@@ -480,10 +510,11 @@ class DeskRealtimeClient(
                                 lastSeenSeq.set(helloSeq)
                             }
                             webSocket.send("""{"type":"subscribe","fromSeq":$subscribeFromSeq}""")
-                            if (hasCompletedHandshake.getAndSet(true)) {
+                            val hadHandshake = hasCompletedHandshake.getAndSet(true)
+                            if (hadHandshake || includeConnectionLifecycle) {
                                 trySend(
                                     DeskRealtimeEvent.Reconnected(
-                                        reason = "ws_reconnected",
+                                        reason = if (hadHandshake) "ws_reconnected" else "ws_connected",
                                         timestampEpochMs = System.currentTimeMillis(),
                                     ),
                                 )
@@ -517,6 +548,14 @@ class DeskRealtimeClient(
                                 stopReconnect.set(true)
                                 onUnauthorized()
                             }
+                            if (includeConnectionLifecycle) {
+                                trySend(
+                                    DeskRealtimeEvent.Disconnected(
+                                        reason = "ws_closing",
+                                        timestampEpochMs = System.currentTimeMillis(),
+                                    ),
+                                )
+                            }
                             closedSignal.trySend(Unit)
                         }
                     }
@@ -526,6 +565,14 @@ class DeskRealtimeClient(
                             if (isAuthRevokedCloseCode(code)) {
                                 stopReconnect.set(true)
                                 onUnauthorized()
+                            }
+                            if (includeConnectionLifecycle) {
+                                trySend(
+                                    DeskRealtimeEvent.Disconnected(
+                                        reason = "ws_closed",
+                                        timestampEpochMs = System.currentTimeMillis(),
+                                    ),
+                                )
                             }
                             closedSignal.trySend(Unit)
                         }
@@ -538,6 +585,14 @@ class DeskRealtimeClient(
                                 onUnauthorized()
                             } else if (t.message == DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE) {
                                 stopReconnect.set(true)
+                            }
+                            if (includeConnectionLifecycle) {
+                                trySend(
+                                    DeskRealtimeEvent.Disconnected(
+                                        reason = "ws_failure",
+                                        timestampEpochMs = System.currentTimeMillis(),
+                                    ),
+                                )
                             }
                             closedSignal.trySend(Unit)
                         }

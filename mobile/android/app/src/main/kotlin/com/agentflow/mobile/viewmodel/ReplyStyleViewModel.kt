@@ -16,7 +16,7 @@ class ReplyStyleViewModel @Inject constructor(
     private val realtime: DeskRealtimeRepository,
 ) : ViewModel() {
     fun onInvalidation(block: () -> Unit) = repository.onInvalidation(block)
-    fun events(): Flow<DeskRealtimeEvent> = realtime.observeEvents()
+    fun events(): Flow<DeskRealtimeEvent> = realtime.observePersonalEvents()
     internal fun authority(host: HostProfile, scope: CoroutineScope) =
         PersonalAuthority(scope) { repository.open(host) }
 }

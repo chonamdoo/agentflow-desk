@@ -412,6 +412,7 @@ interface SessionRecoveryRepository {
 
 interface DeskRealtimeRepository {
     fun observeEvents(): Flow<DeskRealtimeEvent>
+    fun observePersonalEvents(): Flow<DeskRealtimeEvent> = observeEvents()
 }
 
 interface RoomRepository {

@@ -8,12 +8,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -506,5 +508,50 @@ class ReplyStyleSettingsTest {
         assertEquals(4, session.checks)
         assertEquals(1, session.posts)
         assertEquals(4, repository.opens)
+    }
+
+    @Test
+    fun capabilityChangedAndDisconnectDiscardUiImmediatelyAndKeepRetryAccessible() {
+        val repository = FakeRepository(ready)
+        launch(repository)
+        compose.onNodeWithText("민감한 정보를 빼고 답장 예문을 입력하세요").performScrollTo().performTextInput("임시 예문")
+        openComposer()
+        compose.onNodeWithText("초안 만들기").performScrollTo().performClick()
+        compose.onNodeWithText("감사합니다").assertExists()
+
+        val gate = CompletableDeferred<Unit>()
+        repository.gate = gate
+        repository.result = ReplyStyleResult.Retry
+        compose.runOnIdle {
+            assertTrue(events.tryEmit(DeskRealtimeEvent.PersonalCapabilityChanged(1766000000000L)))
+        }
+        compose.waitForIdle()
+        for (text in listOf("감사합니다", "임시 예문", "개인 답장 예문", "이번만 적용")) {
+            compose.onNodeWithText(text).assertDoesNotExist()
+        }
+        compose.runOnIdle { gate.complete(Unit) }
+        compose.waitForIdle()
+        compose.onNodeWithText("다시 확인").assertExists().assertHeightIsAtLeast(48.dp)
+
+        repository.gate = null
+        repository.result = ready
+        compose.onNodeWithText("다시 확인").performScrollTo().performClick()
+        compose.onNodeWithText("개인 답장 예문").assertExists()
+        compose.onNodeWithText("감사합니다").assertDoesNotExist()
+        compose.onNodeWithText("임시 예문").assertDoesNotExist()
+
+        compose.runOnIdle {
+            assertTrue(events.tryEmit(DeskRealtimeEvent.Disconnected("ws_closed", 2L)))
+        }
+        compose.waitForIdle()
+        compose.onNodeWithTag("reply-style-unavailable").assertExists()
+        compose.onNodeWithText("개인 답장 예문").assertDoesNotExist()
+
+        returnToForeground()
+        compose.onNodeWithTag("reply-style-unavailable").assertExists()
+        compose.onNodeWithText("개인 답장 예문").assertDoesNotExist()
+
+        reconnect()
+        compose.onNodeWithText("개인 답장 예문").assertExists()
     }
 }
