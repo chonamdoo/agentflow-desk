@@ -25,16 +25,21 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::agent_instructions::discover_agent_skills_with_overrides;
+use crate::model_discovery::ChildDiscoveryEnv;
 use crate::provider_update::{AfActiveRunsState, provider_update_in_progress_response};
-use crate::providers::SupportedProvider;
+use crate::providers::{DiscoveryContext, SupportedProvider};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::setup_status::{SetupProbeEnv, parse_claude_auth, parse_codex_login, run_cli_command};
+use crate::setup_status::{
+    SetupProbeEnv, find_executable, parse_claude_auth, parse_codex_login, run_cli_command,
+};
 
 pub const AUTO_UPDATE_SOAK_WINDOW_SECS: i64 = 86_400;
 pub const AUTO_UPDATE_RETRY_BACKOFF_SECS: i64 = 86_400;
 pub const AUTO_UPDATE_MAX_RETRIES: u32 = 1;
 pub const MIN_PLAUSIBLE_EPOCH_SECS: i64 = 1_577_836_800;
 pub const MAX_AUDIT_ENTRIES: usize = 100;
+pub const MAX_UNEXPLAINED_FORWARD_WALL_JUMP_SECS: i64 = 3_600;
+pub const DEFAULT_AUTH_FLOW_LEASE_SECS: u64 = 300;
 
 pub trait AutoUpdateClock: Send + Sync {
     fn now_wall_secs(&self) -> Option<i64>;
@@ -78,10 +83,27 @@ impl SyntheticAutoUpdateClock {
     }
 
     pub fn set_wall_secs(&self, secs: Option<i64>) {
-        *self
+        let mut guard = self
             .wall_secs
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = secs;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let (Some(prev), Some(next)) = (*guard, secs)
+            && next > prev
+        {
+            self.monotonic_secs
+                .fetch_add((next - prev) as u64, Ordering::SeqCst);
+        }
+        *guard = secs;
+    }
+
+    pub fn jump_wall_secs_without_monotonic(&self, delta: i64) {
+        let mut guard = self
+            .wall_secs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cur) = *guard {
+            *guard = cur.checked_add(delta);
+        }
     }
 
     pub fn advance_secs(&self, delta: i64) {
@@ -444,9 +466,9 @@ pub fn unified_decision_defer_reason(decision: &UnifiedUpdateDecision) -> Option
         UnifiedUpdateDecision::SkipNotInstalled => "not_installed",
         UnifiedUpdateDecision::SkipUnsupportedInstallMethod => "unsupported_install_method",
         UnifiedUpdateDecision::SkipNoEligibleUpgrade => return None,
-        UnifiedUpdateDecision::SkipClockOrPublishTimeUncertain => "state_unknown",
+        UnifiedUpdateDecision::SkipClockOrPublishTimeUncertain => "clock_or_publish_time_uncertain",
         UnifiedUpdateDecision::DeferReleaseSoakPending { .. } => "release_soak_pending",
-        UnifiedUpdateDecision::SkipAutoPausedOrRetryExhausted => return None,
+        UnifiedUpdateDecision::SkipAutoPausedOrRetryExhausted => "retry_exhausted",
         UnifiedUpdateDecision::DeferRetryBackoff { .. } => "retry_backoff",
         UnifiedUpdateDecision::DeferUpdateInProgress => "update_in_progress",
         UnifiedUpdateDecision::DeferAfRunActive => "af_run_active",
@@ -579,6 +601,10 @@ pub struct AutoUpdatePersistedState {
     pub last_observed_wall_secs: Option<i64>,
     #[serde(default)]
     pub last_verified_generation: u64,
+    #[serde(default)]
+    pub last_seen_consent_enabled: Option<bool>,
+    #[serde(default)]
+    pub last_deferred_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -887,10 +913,14 @@ fn is_permanent_auth_or_source_error(lower: &str) -> bool {
         || lower.contains("permission denied")
         || lower.contains("signature verification failed")
         || lower.contains("checksum mismatch")
-        || lower.contains("unauthorized")
-        || lower.contains("forbidden")
-        || lower.contains("401")
-        || lower.contains("403")
+        || lower.contains("401 unauthorized")
+        || lower.contains("http 401")
+        || lower.contains("status 401")
+        || lower.contains("403 forbidden")
+        || lower.contains("http 403")
+        || lower.contains("status 403")
+        || lower.contains("authentication failed")
+        || lower.contains("invalid signature")
         || lower.contains("incompatible")
         || lower.contains("unsupported platform")
 }
@@ -956,6 +986,12 @@ impl VerificationEpochTracker {
         self.epochs[provider.ordinal()].load(Ordering::SeqCst)
     }
 
+    pub fn ensure_at_least(&self, provider: SupportedProvider, min_epoch: u64) -> u64 {
+        let slot = &self.epochs[provider.ordinal()];
+        let prev = slot.fetch_max(min_epoch.max(1), Ordering::SeqCst);
+        prev.max(min_epoch.max(1))
+    }
+
     pub fn bump(&self, provider: SupportedProvider) -> u64 {
         self.epochs[provider.ordinal()]
             .fetch_add(1, Ordering::SeqCst)
@@ -1011,14 +1047,17 @@ pub fn inspect_provider_busy_state(
         let mut action_stmt = conn.prepare(
             "SELECT pb.harness \
              FROM bot_pending_actions p \
+             JOIN bot_approvals a ON a.approval_id = p.approval_id \
              JOIN bots b ON b.bot_id = p.bot_id \
              LEFT JOIN provider_bindings pb ON pb.binding_id = b.binding_id \
-             WHERE p.status = 'waiting'",
+             WHERE p.status = 'waiting' AND a.status = 'pending' AND a.expires_at > ?1",
         )?;
-        let action_rows = action_stmt.query_map([], |r| r.get::<_, Option<String>>(0))?;
+        let action_rows =
+            action_stmt.query_map(params![now_ms], |r| r.get::<_, Option<String>>(0))?;
         for row in action_rows {
-            let harness = row?.unwrap_or_else(|| "codex".to_string());
-            if SupportedProvider::from_id(&harness) == Ok(provider) {
+            if let Some(harness) = row?
+                && SupportedProvider::from_id(&harness) == Ok(provider)
+            {
                 return Ok(true);
             }
         }
@@ -1152,22 +1191,28 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
     {
         let bin = bin.to_path_buf();
         let mut effective_env = probe_env.clone();
-        if let Some(profile_dir) = account_row
+        let profile_isolation = account_row
+            .get("profileIsolation")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let profile_dir_opt = account_row
             .get("profileDir")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            effective_env.home = PathBuf::from(profile_dir);
+            .map(PathBuf::from);
+        if let Some(ref profile_dir) = profile_dir_opt {
+            effective_env.home = profile_dir.clone();
         }
         Box::pin(async move {
             match provider {
                 SupportedProvider::Claude => {
                     let run =
                         run_cli_command(&bin, &["auth", "status", "--json"], &effective_env).await;
-                    if run.timed_out || run.code != Some(0) {
+                    if run.timed_out {
                         return AccountAuthCheckState::CheckFailed {
-                            reason_code: "claude_auth_status_failed".to_string(),
+                            reason_code: "claude_auth_status_timeout".to_string(),
                         };
                     }
                     let combined = format!("{}\n{}", run.stdout, run.stderr);
@@ -1178,6 +1223,10 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                             }
                         } else {
                             AccountAuthCheckState::Unauthenticated
+                        }
+                    } else if run.code != Some(0) {
+                        AccountAuthCheckState::CheckFailed {
+                            reason_code: "claude_auth_status_failed".to_string(),
                         }
                     } else {
                         AccountAuthCheckState::CheckFailed {
@@ -1215,7 +1264,27 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
                             reason_code: "agy_version_probe_failed".to_string(),
                         }
                     } else {
-                        AccountAuthCheckState::Authenticated { identity: None }
+                        let initialized = if profile_isolation == "isolated_dir" {
+                            profile_dir_opt.as_deref().is_some_and(|p| {
+                                crate::agy_account::is_agy_dir_initialized(
+                                    p,
+                                    crate::agy_account::AgyDir::IsolatedCli,
+                                )
+                            }) || crate::agy_account::is_agy_dir_initialized(
+                                &effective_env.home,
+                                crate::agy_account::AgyDir::Host,
+                            )
+                        } else {
+                            crate::agy_account::is_agy_dir_initialized(
+                                &effective_env.home,
+                                crate::agy_account::AgyDir::Host,
+                            )
+                        };
+                        if initialized {
+                            AccountAuthCheckState::Authenticated { identity: None }
+                        } else {
+                            AccountAuthCheckState::Unauthenticated
+                        }
                     }
                 }
             }
@@ -1227,12 +1296,45 @@ impl PostUpdateProbeHook for DefaultPostUpdateProbeHook {
         _phase: VerificationPhase,
         provider: SupportedProvider,
         data_dir: &Path,
-        _probe_env: &SetupProbeEnv,
+        probe_env: &SetupProbeEnv,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<BTreeSet<String>>> + Send + '_>>
     {
         let cache_path = data_dir.join("provider-models-cache.json");
         let provider_id = provider.id().to_string();
+        let live_env = probe_env.clone();
         Box::pin(async move {
+            if live_env.use_enriched_home_dirs
+                && let Some(bin_path) =
+                    find_executable(provider.descriptor().binary_name, &live_env)
+            {
+                let child_env = ChildDiscoveryEnv {
+                    path: live_env.effective_search_path(),
+                    home: live_env.home.clone(),
+                    user: None,
+                    extra: BTreeMap::new(),
+                    remove: Vec::new(),
+                    subscription_only: false,
+                };
+                let ctx = DiscoveryContext {
+                    bin_path: &bin_path,
+                    child_env: &child_env,
+                    extra_env: None,
+                };
+                if let Ok(models) = provider.discover_models(&ctx).await {
+                    let mut ids = BTreeSet::new();
+                    for item in models {
+                        if let Some(id) = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            ids.insert(id.to_string());
+                        }
+                    }
+                    return Some(ids);
+                }
+            }
             let raw = std::fs::read_to_string(&cache_path).ok()?;
             let parsed: Value = serde_json::from_str(&raw).ok()?;
             let entry = parsed
@@ -1383,7 +1485,7 @@ pub async fn capture_verification_snapshot(
         .probe_models(phase, provider, data_dir, probe_env)
         .await
         .unwrap_or_default();
-    let mcp_servers = collect_mcp_servers_readonly(db, provider, phase, hook);
+    let mcp_servers = collect_mcp_servers_readonly(db, provider, phase, probe_env, hook);
 
     let raw_skills = discover_agent_skills_with_overrides(&probe_env.home, None, None);
     let mut skills = BTreeMap::new();
@@ -1514,6 +1616,7 @@ fn collect_mcp_servers_readonly(
     db: &DeskDb,
     provider: SupportedProvider,
     phase: VerificationPhase,
+    probe_env: &SetupProbeEnv,
     hook: &dyn PostUpdateProbeHook,
 ) -> BTreeMap<String, McpServerVerificationEntry> {
     let mut out = BTreeMap::new();
@@ -1529,10 +1632,12 @@ fn collect_mcp_servers_readonly(
                 continue;
             };
             let enabled = item.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let spec_reachable = verify_mcp_spec_reachable(&item, probe_env);
             let default_connected = item
                 .get("lastTestOk")
                 .and_then(Value::as_bool)
-                .unwrap_or(enabled);
+                .unwrap_or(enabled)
+                && spec_reachable;
             let connected = hook.override_mcp_connectivity(phase, provider, id, default_connected);
             out.insert(
                 id.to_string(),
@@ -1567,6 +1672,41 @@ fn collect_mcp_servers_readonly(
         }
     }
     out
+}
+
+fn verify_mcp_spec_reachable(item: &Value, probe_env: &SetupProbeEnv) -> bool {
+    let Some(spec) = item.get("specWithoutSecrets").and_then(Value::as_object) else {
+        return true;
+    };
+    let transport = item
+        .get("transport")
+        .and_then(Value::as_str)
+        .or_else(|| spec.get("type").and_then(Value::as_str))
+        .unwrap_or("stdio");
+    match transport {
+        "stdio" => match spec
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(cmd) => {
+                let p = Path::new(cmd);
+                if p.is_absolute() {
+                    p.is_file()
+                } else {
+                    find_executable(cmd, probe_env).is_some()
+                }
+            }
+            None => true,
+        },
+        "http" | "sse" | "streamable-http" => spec
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_none_or(|u| u.starts_with("http://") || u.starts_with("https://")),
+        _ => true,
+    }
 }
 
 pub fn compare_verification_snapshots(
@@ -1643,6 +1783,7 @@ pub fn compare_verification_snapshots(
         };
         if (pre_sess.has_resume_token && !post_sess.has_resume_token)
             || pre_sess.account_id != post_sess.account_id
+            || pre_sess.model != post_sess.model
             || pre_sess.autonomy != post_sess.autonomy
         {
             has_degraded = true;
@@ -1711,6 +1852,7 @@ pub struct ProviderAutoUpdateContext {
     executable_locks: ExecutableLockTable,
     verification_epochs: VerificationEpochTracker,
     last_observed_wall_secs: AtomicI64,
+    clock_anchor: Mutex<Option<(i64, u64)>>,
     capability_override: Mutex<Option<crate::capability::State>>,
 }
 
@@ -1723,6 +1865,7 @@ impl Default for ProviderAutoUpdateContext {
             executable_locks: ExecutableLockTable::default(),
             verification_epochs: VerificationEpochTracker::default(),
             last_observed_wall_secs: AtomicI64::new(0),
+            clock_anchor: Mutex::new(None),
             capability_override: Mutex::new(None),
         }
     }
@@ -1744,6 +1887,10 @@ impl ProviderAutoUpdateContext {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = clock;
         self.last_observed_wall_secs.store(0, Ordering::SeqCst);
+        *self
+            .clock_anchor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     pub fn candidate_source(&self) -> Arc<dyn AutoUpdateCandidateSource> {
@@ -1786,6 +1933,15 @@ impl ProviderAutoUpdateContext {
         self.verification_epochs.current(provider)
     }
 
+    pub fn ensure_verification_epoch_at_least(
+        &self,
+        provider: SupportedProvider,
+        min_epoch: u64,
+    ) -> u64 {
+        self.verification_epochs
+            .ensure_at_least(provider, min_epoch)
+    }
+
     pub fn bump_verification_epoch(&self, provider: SupportedProvider) -> u64 {
         self.verification_epochs.bump(provider)
     }
@@ -1799,7 +1955,9 @@ impl ProviderAutoUpdateContext {
     }
 
     pub fn observe_wall_secs(&self, persisted_prev: Option<i64>) -> (Option<i64>, bool) {
-        let now = self.clock().now_wall_secs();
+        let clock = self.clock();
+        let now = clock.now_wall_secs();
+        let now_mono = clock.now_monotonic_secs();
         let mem_prev = self.last_observed_wall_secs.load(Ordering::SeqCst);
         let effective_prev = match (persisted_prev, mem_prev) {
             (Some(p), m) if m > 0 => Some(p.max(m)),
@@ -1807,7 +1965,31 @@ impl ProviderAutoUpdateContext {
             (None, m) if m > 0 => Some(m),
             (None, _) => None,
         };
-        let healthy = evaluate_clock_health(now, effective_prev, None);
+        let mut healthy = evaluate_clock_health(now, effective_prev, None);
+        if healthy && let Some(secs) = now {
+            let mut anchor_guard = self
+                .clock_anchor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((anchor_wall, anchor_mono)) = *anchor_guard {
+                if now_mono < anchor_mono {
+                    healthy = false;
+                } else {
+                    let delta_wall = secs.saturating_sub(anchor_wall);
+                    let delta_mono =
+                        i64::try_from(now_mono.saturating_sub(anchor_mono)).unwrap_or(i64::MAX);
+                    if delta_wall.saturating_sub(delta_mono)
+                        > MAX_UNEXPLAINED_FORWARD_WALL_JUMP_SECS
+                    {
+                        healthy = false;
+                    } else {
+                        *anchor_guard = Some((secs, now_mono));
+                    }
+                }
+            } else {
+                *anchor_guard = Some((secs, now_mono));
+            }
+        }
         if healthy && let Some(secs) = now {
             self.last_observed_wall_secs
                 .fetch_max(secs, Ordering::SeqCst);

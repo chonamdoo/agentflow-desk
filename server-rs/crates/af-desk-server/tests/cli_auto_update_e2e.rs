@@ -17,8 +17,9 @@ use af_desk_server::config::{Config, HostMode};
 use af_desk_server::provider_update::{ActiveUpdateRecord, AutoUpdateTickOutcome};
 use af_desk_server::provider_update_auto::{
     AUTO_UPDATE_RETRY_BACKOFF_SECS, AUTO_UPDATE_SOAK_WINDOW_SECS, AccountAuthCheckState,
-    AutoUpdateCandidateSnapshot, AutoUpdateCandidateSource, PostUpdateProbeHook,
-    SkillVerificationEntry, SyntheticAutoUpdateClock, VerificationPhase, format_epoch_rfc3339,
+    AutoUpdateCandidateSnapshot, AutoUpdateCandidateSource, DEFAULT_AUTH_FLOW_LEASE_SECS,
+    PostUpdateProbeHook, SkillVerificationEntry, SyntheticAutoUpdateClock, VerificationPhase,
+    format_epoch_rfc3339,
 };
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
@@ -358,6 +359,16 @@ STDERR_FILE="{stderr_file}"
 
 if [ "${{1:-}}" = "--version" ]; then
   /bin/cat "$VER_FILE"
+  exit 0
+fi
+
+if [ "${{1:-}}" = "auth" ] && [ "${{2:-}}" = "status" ]; then
+  printf '{{"loggedIn":true,"email":"owner@example.com"}}\n'
+  exit 0
+fi
+
+if [ "${{1:-}}" = "login" ] && [ "${{2:-}}" = "status" ]; then
+  printf 'Logged in using ChatGPT\n'
   exit 0
 fi
 
@@ -1416,5 +1427,325 @@ async fn pre_post_verification_stale_probe_guard_and_partial_failure_pause_recov
         recovered_manual["autoUpdate"]["autoPausedReason"],
         Value::Null
     );
+    assert_eq!(claude.turn_count(), 0);
+}
+
+#[tokio::test]
+async fn http_login_routes_defer_updates_and_clear_on_lease_expiry_or_ready_probe() {
+    let fx = AutoUpdateFx::start(true).await;
+    let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
+    let pub_secs = BASE_EPOCH - AUTO_UPDATE_SOAK_WINDOW_SECS - 60;
+    fx.candidates.set(
+        SupportedProvider::Claude,
+        stable_candidate("1.10.0", pub_secs),
+    );
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "cliAutoUpdate": { "claude": { "enabled": true } } } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (login_st, _) = fx.req(Method::POST, "/api/setup/login/claude", None).await;
+    assert_eq!(login_st, StatusCode::OK);
+
+    let defer_auto = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(
+            defer_auto,
+            AutoUpdateTickOutcome::Deferred { ref reason, .. } if reason == "auth_in_progress"
+        ),
+        "{defer_auto:?}"
+    );
+    let _ = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+
+    let (manual_st, manual_body) = fx
+        .req(Method::POST, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(manual_st, StatusCode::CONFLICT, "{manual_body}");
+    assert_eq!(manual_body["error"]["code"], "provider_update_deferred");
+    assert_eq!(manual_body["error"]["deferReason"], "auth_in_progress");
+    assert_eq!(claude.update_count(), 0);
+
+    let persisted = fx
+        .server()
+        .provider_update_manager()
+        .read_persisted_entry_for_test(&fx.data_dir, SupportedProvider::Claude);
+    let auth_defer_audits = persisted
+        .audit_log
+        .iter()
+        .filter(|e| e.outcome == "deferred" && e.reason_code.as_deref() == Some("auth_in_progress"))
+        .count();
+    assert_eq!(auth_defer_audits, 1);
+
+    fx.clock
+        .advance_secs(DEFAULT_AUTH_FLOW_LEASE_SECS as i64 + 1);
+    let expired_tick = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(expired_tick, AutoUpdateTickOutcome::Started { .. }),
+        "{expired_tick:?}"
+    );
+    let settled = fx.wait_idle("claude").await;
+    assert_eq!(settled["currentVersion"], "1.10.0");
+    assert_eq!(claude.update_count(), 1);
+
+    let db = DeskDb::open(&fx.data_dir.join("agentflow.db"), None).expect("open db");
+    let acc = db
+        .create_provider_account(&json!({
+            "providerKind": "claude",
+            "label": "Claude Auth Test",
+            "authMode": "subscription_cli",
+            "profileIsolation": "host_default"
+        }))
+        .expect("create claude account");
+    let acc_id = acc["id"].as_str().expect("account id");
+
+    let (cmd_st, _) = fx
+        .req(
+            Method::POST,
+            &format!("/api/provider-accounts/{acc_id}/login-command"),
+            None,
+        )
+        .await;
+    assert_eq!(cmd_st, StatusCode::OK);
+
+    let (blocked_st, blocked_body) = fx
+        .req(Method::POST, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(blocked_st, StatusCode::CONFLICT, "{blocked_body}");
+    assert_eq!(blocked_body["error"]["deferReason"], "auth_in_progress");
+
+    let (probe_st, probe_body) = fx
+        .req(
+            Method::POST,
+            &format!("/api/provider-accounts/{acc_id}/probe?refresh=1"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(probe_st, StatusCode::OK, "{probe_body}");
+
+    let (unblocked_st, _) = fx
+        .req(Method::POST, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(unblocked_st, StatusCode::ACCEPTED);
+    let _ = fx.wait_idle("claude").await;
+    assert_eq!(claude.turn_count(), 0);
+}
+
+#[tokio::test]
+async fn forward_clock_jump_restart_epoch_seeding_and_live_mcp_executable_check() {
+    let mut fx = AutoUpdateFx::start(true).await;
+    let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
+    let pub_secs = BASE_EPOCH;
+    fx.candidates.set(
+        SupportedProvider::Claude,
+        stable_candidate("1.10.0", pub_secs),
+    );
+
+    let mcp_bin = fx.bin_dir.join("mcp-live-demo");
+    fs::write(&mcp_bin, "#!/bin/sh\nexit 0\n").expect("write mcp bin");
+    fs::set_permissions(&mcp_bin, fs::Permissions::from_mode(0o755)).expect("chmod mcp bin");
+
+    let db = DeskDb::open(&fx.data_dir.join("agentflow.db"), None).expect("open db");
+    let spec_json = json!({ "type": "stdio", "command": "mcp-live-demo", "args": [] }).to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO mcp_marketplace_installs \
+             (install_id, catalog_id, name, title_ko, publisher, trust_tier, category, \
+              transport, risk_tier, pinned_version, enabled, spec_without_secrets_json, \
+              vault_refs_json, required_secrets_json, target_providers_json, \
+              target_bot_ids_json, tool_manifest_sha256, last_test_ok, installed_at, updated_at) \
+             VALUES ('mcp-live-1', 'cat-live', 'MCP Live', 'MCP Live', 'pub', 'verified_official', \
+                     'dev_code', 'stdio', 'read_only', '1.0.0', 1, ?1, '{}', '[]', \
+                     '[\"claude\"]', '[]', NULL, 1, 1000, 1000)",
+            [&spec_json],
+        )?;
+        Ok(())
+    })
+    .expect("insert live mcp");
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "cliAutoUpdate": { "claude": { "enabled": true } } } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    fx.clock.set_wall_secs(Some(pub_secs + 120));
+    let soak_defer = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(matches!(
+        soak_defer,
+        AutoUpdateTickOutcome::Deferred { ref reason, .. } if reason == "release_soak_pending"
+    ));
+
+    fx.clock
+        .jump_wall_secs_without_monotonic(AUTO_UPDATE_SOAK_WINDOW_SECS + 1000);
+    let jumped = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(
+            jumped,
+            AutoUpdateTickOutcome::Skipped { ref reason }
+                if reason == "skip_clock_or_publish_time_uncertain"
+        ),
+        "{jumped:?}"
+    );
+    assert_eq!(claude.update_count(), 0);
+
+    fx.clock.set_wall_secs(Some(pub_secs + 120));
+    fx.clock.advance_secs(AUTO_UPDATE_SOAK_WINDOW_SECS);
+    let ok_tick = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(ok_tick, AutoUpdateTickOutcome::Started { .. }),
+        "{ok_tick:?}"
+    );
+    let ok_status = fx.wait_idle("claude").await;
+    assert_eq!(ok_status["currentVersion"], "1.10.0");
+    assert_eq!(ok_status["postUpdateCheck"]["status"], "passed");
+
+    fx.shutdown_server().await;
+    fx.boot_server(HostMode::Normal).await;
+
+    fs::write(&claude.next_ver_file, "1.11.0\n").expect("next ver 1.11");
+    fx.candidates.set(
+        SupportedProvider::Claude,
+        stable_candidate("1.11.0", pub_secs),
+    );
+    let remove_cmd = format!(
+        "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then /bin/cat \"{}\"; exit 0; fi\nif [ \"${{1:-}}\" = \"update\" ]; then /bin/rm -f \"{}\"; /bin/cp \"{}\" \"{}\"; exit 0; fi\nexit 0\n",
+        claude.ver_file.display(),
+        mcp_bin.display(),
+        claude.next_ver_file.display(),
+        claude.ver_file.display(),
+    );
+    let claude_bin = fx.bin_dir.join("claude");
+    fs::write(&claude_bin, remove_cmd).expect("rewrite claude");
+    fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o755)).expect("chmod claude");
+
+    let post_restart_tick = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(post_restart_tick, AutoUpdateTickOutcome::Started { .. }),
+        "{post_restart_tick:?}"
+    );
+    let degraded = fx.wait_idle("claude").await;
+    assert_eq!(degraded["currentVersion"], "1.11.0");
+    assert_eq!(degraded["postUpdateCheck"]["status"], "degraded");
+    let issues = degraded["postUpdateCheck"]["issues"]
+        .as_array()
+        .expect("issues");
+    assert!(
+        issues
+            .iter()
+            .any(|v| v == "mcp_missing_or_disconnected:mcp-live-1"),
+        "{issues:?}"
+    );
+    assert!(degraded["autoUpdate"]["autoPausedReason"].is_string());
+    assert_eq!(claude.turn_count(), 0);
+}
+
+struct RevokeDuringPreUpdateHook {
+    data_dir: PathBuf,
+}
+
+impl PostUpdateProbeHook for RevokeDuringPreUpdateHook {
+    fn probe_account_auth(
+        &self,
+        _phase: VerificationPhase,
+        _provider: SupportedProvider,
+        _account_id: &str,
+        _account_row: &Value,
+        _bin: &Path,
+        _probe_env: &SetupProbeEnv,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AccountAuthCheckState> + Send + '_>>
+    {
+        Box::pin(async move { AccountAuthCheckState::Authenticated { identity: None } })
+    }
+
+    fn probe_models(
+        &self,
+        phase: VerificationPhase,
+        _provider: SupportedProvider,
+        _data_dir: &Path,
+        _probe_env: &SetupProbeEnv,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<BTreeSet<String>>> + Send + '_>>
+    {
+        if phase == VerificationPhase::PreUpdate {
+            let settings_path = self.data_dir.join("settings.json");
+            let _ = fs::write(
+                &settings_path,
+                serde_json::to_vec_pretty(&json!({
+                    "providers": { "cliAutoUpdate": { "claude": { "enabled": false } } }
+                }))
+                .expect("encode revoked settings"),
+            );
+        }
+        Box::pin(async move { Some(BTreeSet::new()) })
+    }
+}
+
+#[tokio::test]
+async fn pre_spawn_consent_revocation_aborts_cleanly_without_retry_or_uncertain_failure() {
+    let fx = AutoUpdateFx::start(true).await;
+    let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
+    let pub_secs = BASE_EPOCH - AUTO_UPDATE_SOAK_WINDOW_SECS - 60;
+    fx.candidates.set(
+        SupportedProvider::Claude,
+        stable_candidate("1.10.0", pub_secs),
+    );
+
+    fx.server()
+        .provider_update_manager()
+        .set_post_update_probe_hook(Arc::new(RevokeDuringPreUpdateHook {
+            data_dir: fx.data_dir.clone(),
+        }));
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "cliAutoUpdate": { "claude": { "enabled": true } } } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let tick = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(tick, AutoUpdateTickOutcome::Started { .. }),
+        "{tick:?}"
+    );
+    let settled = fx.wait_idle("claude").await;
+    assert_eq!(settled["currentVersion"], "1.9.0");
+    assert_eq!(settled["lastUpdate"], Value::Null);
+    assert_eq!(settled["autoUpdate"]["retryCount"], 0);
+    assert_eq!(settled["autoUpdate"]["autoPausedReason"], Value::Null);
+    assert_eq!(claude.update_count(), 0);
     assert_eq!(claude.turn_count(), 0);
 }

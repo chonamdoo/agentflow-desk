@@ -725,7 +725,13 @@ pub async fn handle(
                         }
                         let legacy_account =
                             build_default_legacy_probe_account(&id, legacy_provider);
-                        let probe_env = SetupProbeEnv::for_production(ctx.data_dir);
+                        let probe_env = ctx.state.setup_status_cache.probe_env(ctx.data_dir);
+                        let _auth_flow_guard =
+                            ctx.state.provider_update.begin_auth_flow(legacy_provider);
+                        let probe_epoch = ctx
+                            .state
+                            .provider_update
+                            .begin_verification_probe_epoch(legacy_provider);
                         let snapshot = probe_subscription_cli_account(
                             legacy_provider,
                             &legacy_account,
@@ -733,8 +739,19 @@ pub async fn handle(
                             &probe_env,
                         )
                         .await;
-                        persist_probe_entry(ctx.data_dir, &id, &snapshot);
+                        if ctx
+                            .state
+                            .provider_update
+                            .is_verification_epoch_current(legacy_provider, probe_epoch)
+                        {
+                            persist_probe_entry(ctx.data_dir, &id, &snapshot);
+                        }
                         let ok = snapshot.probe_ok();
+                        if ok && snapshot.auth_state == "ready" {
+                            ctx.state
+                                .provider_update
+                                .clear_auth_flow_window(legacy_provider);
+                        }
                         let status_ctx = load_account_status_context(ctx).await;
                         let mut wrapped =
                             wrap_provider_account_with_status(legacy_account, &status_ctx);
@@ -763,8 +780,16 @@ pub async fn handle(
                                 .get("providerKind")
                                 .and_then(Value::as_str)
                                 .and_then(|raw| SupportedProvider::from_id(raw).ok());
+                            let _auth_flow_guard =
+                                resolved.map(|p| ctx.state.provider_update.begin_auth_flow(p));
+                            let probe_epoch = resolved.map(|p| {
+                                (
+                                    p,
+                                    ctx.state.provider_update.begin_verification_probe_epoch(p),
+                                )
+                            });
                             let secrets = read_secrets_map(ctx.data_dir);
-                            let probe_env = SetupProbeEnv::for_production(ctx.data_dir);
+                            let probe_env = ctx.state.setup_status_cache.probe_env(ctx.data_dir);
                             let (snapshot, ok) = match resolved
                                 .map(|p| (p, p.descriptor().quota_refresh))
                             {
@@ -836,8 +861,19 @@ pub async fn handle(
                                     .await
                                 }
                             };
-                            if !acc_id.is_empty() {
+                            let epoch_current = probe_epoch.is_none_or(|(p, ep)| {
+                                ctx.state
+                                    .provider_update
+                                    .is_verification_epoch_current(p, ep)
+                            });
+                            if !acc_id.is_empty() && epoch_current {
                                 persist_probe_entry(ctx.data_dir, &acc_id, &snapshot);
+                            }
+                            if ok
+                                && snapshot.auth_state == "ready"
+                                && let Some(provider) = resolved
+                            {
+                                ctx.state.provider_update.clear_auth_flow_window(provider);
                             }
                             let status_ctx =
                                 load_account_status_context_with_secrets(ctx, secrets).await;
@@ -869,6 +905,10 @@ pub async fn handle(
                                 ctx.skip_csp,
                             ));
                         };
+                        ctx.state.provider_update.mark_auth_flow_window(
+                            legacy_provider,
+                            crate::provider_update_auto::DEFAULT_AUTH_FLOW_LEASE_SECS,
+                        );
                         return Some(json_response_opts(
                             StatusCode::OK,
                             &payload,
@@ -905,6 +945,12 @@ pub async fn handle(
                                     ctx.skip_csp,
                                 ));
                             };
+                            if let Ok(provider) = SupportedProvider::from_id(kind) {
+                                ctx.state.provider_update.mark_auth_flow_window(
+                                    provider,
+                                    crate::provider_update_auto::DEFAULT_AUTH_FLOW_LEASE_SECS,
+                                );
+                            }
                             json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                         }
                         Err(err) => db_error_response(err, &b1),
@@ -1255,6 +1301,12 @@ pub async fn handle(
                 ctx.skip_csp,
             ));
         };
+        if let Ok(provider) = SupportedProvider::from_id(tool) {
+            ctx.state.provider_update.mark_auth_flow_window(
+                provider,
+                crate::provider_update_auto::DEFAULT_AUTH_FLOW_LEASE_SECS,
+            );
+        }
         return Some(json_response_opts(
             StatusCode::OK,
             &json!({ "tool": tool, "command": command, "args": args }),
