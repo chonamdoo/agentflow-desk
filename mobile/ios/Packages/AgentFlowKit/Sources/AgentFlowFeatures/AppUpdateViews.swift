@@ -638,6 +638,7 @@ public struct DeviceUpdateMenuSheet: View {
     let onOpenUpdates: () -> Void
     let onOpenPair: () -> Void
     let onOpenSettings: () -> Void
+    let onOpenConnections: (() -> Void)?
     let onClose: () -> Void
 
     public init(
@@ -648,6 +649,7 @@ public struct DeviceUpdateMenuSheet: View {
         onOpenUpdates: @escaping () -> Void,
         onOpenPair: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
+        onOpenConnections: (() -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
         self.installed = installed
@@ -657,14 +659,23 @@ public struct DeviceUpdateMenuSheet: View {
         self.onOpenUpdates = onOpenUpdates
         self.onOpenPair = onOpenPair
         self.onOpenSettings = onOpenSettings
+        self.onOpenConnections = onOpenConnections
         self.onClose = onClose
     }
 
     public var body: some View {
+        ScrollView {
+            menuContent
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background(AgentFlowPalette.resolved(for: colorScheme).s1.ignoresSafeArea())
+    }
+
+    private var menuContent: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let rowShape = RoundedRectangle(cornerRadius: AgentFlowSpace.u5, style: .continuous)
 
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
             Capsule(style: .continuous)
                 .fill(palette.fg4)
                 .frame(width: 38, height: AgentFlowSpace.u1)
@@ -739,7 +750,7 @@ public struct DeviceUpdateMenuSheet: View {
             }
 
             Button(action: isConnected ? onOpenSettings : onOpenPair) {
-                Text(isConnected ? "기기 설정 열기" : "기기 연결")
+                Text(isConnected ? "기기 · 업데이트 설정" : "기기 연결")
                     .font(.system(size: AgentFlowTypeSize.ui, weight: .semibold))
                     .foregroundStyle(palette.actionInk)
                     .frame(maxWidth: .infinity, minHeight: AgentFlowSpace.u8)
@@ -752,10 +763,13 @@ public struct DeviceUpdateMenuSheet: View {
             .buttonStyle(TactileCardButtonStyle())
             .accessibilityIdentifier("device-menu-connection-action")
 
-            Spacer(minLength: AgentFlowSpace.u2)
+            if isConnected, let onOpenConnections {
+                Button("연결 · 채널 관리", action: onOpenConnections)
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .accessibilityIdentifier("device-menu-connections")
+            }
         }
         .padding(.horizontal, AgentFlowSpace.u5)
         .padding(.bottom, AgentFlowSpace.u4)
-        .background(palette.s1.ignoresSafeArea())
     }
 }

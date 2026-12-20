@@ -29,6 +29,7 @@ public struct BriefingView: View {
     private let onOpenNotifications: () -> Void
     private let onOpenHalt: () -> Void
     private let onOpenSettings: () -> Void
+    private let onOpenDeviceSettings: () -> Void
     private let onNewSession: (ProjectSummary) -> Void
     private let onOpenBots: () -> Void
     private let onOpenSchedules: () -> Void
@@ -40,6 +41,7 @@ public struct BriefingView: View {
         case openUpdates
         case openPair
         case openSettings
+        case openConnections
     }
 
     @FocusState private var composerFocused: Bool
@@ -79,6 +81,7 @@ public struct BriefingView: View {
         onOpenNotifications: @escaping () -> Void = {},
         onOpenHalt: @escaping () -> Void = {},
         onOpenSettings: @escaping () -> Void = {},
+        onOpenDeviceSettings: (() -> Void)? = nil,
         onNewSession: @escaping (ProjectSummary) -> Void = { _ in },
         onOpenBots: @escaping () -> Void = {},
         onOpenSchedules: @escaping () -> Void = {},
@@ -109,6 +112,7 @@ public struct BriefingView: View {
         self.onOpenNotifications = onOpenNotifications
         self.onOpenHalt = onOpenHalt
         self.onOpenSettings = onOpenSettings
+        self.onOpenDeviceSettings = onOpenDeviceSettings ?? onOpenSettings
         self.onNewSession = onNewSession
         self.onOpenBots = onOpenBots
         self.onOpenSchedules = onOpenSchedules
@@ -454,6 +458,10 @@ public struct BriefingView: View {
                     pendingDeviceUpdateAction = .openSettings
                     deviceUpdateMenuPresented = false
                 },
+                onOpenConnections: {
+                    pendingDeviceUpdateAction = .openConnections
+                    deviceUpdateMenuPresented = false
+                },
                 onClose: {
                     pendingDeviceUpdateAction = nil
                     deviceUpdateMenuPresented = false
@@ -784,7 +792,9 @@ public struct BriefingView: View {
         case .openPair:
             onPair()
         case .openSettings:
-            onOpenSettings()
+            onOpenDeviceSettings()
+        case .openConnections:
+            onOpenConnections()
         }
     }
 
