@@ -154,7 +154,7 @@ pub(super) fn access(
         let changed = state.signals != next;
         state.observe(next);
         if let Some(reason) = state.pending
-            && state.used < state.config.monthly_limit
+            && state.has_capacity()
             && idle(db, pid, state.config.idle_minutes, now)?
         {
             state.run(reason, now)?;

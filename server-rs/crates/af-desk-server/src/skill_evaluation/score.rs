@@ -188,15 +188,17 @@ fn improves(pairs: &[&Pair<'_>], holdout: bool) -> bool {
     independent.len() >= 8
 }
 
-fn climb(summary: &mut Summary, pairs: &[Pair<'_>]) {
+fn climb(summary: &mut Summary, pairs: &[Pair<'_>], identified: bool) {
     if pairs.is_empty() {
         return;
     }
     summary.decision = "insufficient".into();
-    if matches!(
-        summary.model.to_ascii_lowercase().as_str(),
-        "default" | "unknown" | "auto"
-    ) || !pairs.iter().all(Pair::reliable)
+    if !identified
+        || matches!(
+            summary.model.to_ascii_lowercase().as_str(),
+            "default" | "unknown" | "auto"
+        )
+        || !pairs.iter().all(Pair::reliable)
     {
         return;
     }
@@ -283,7 +285,10 @@ pub(super) fn evaluate(
             if !pairs.is_empty() {
                 summary.before = totals(pairs.iter().map(|p| p.without));
                 summary.after = totals(pairs.iter().map(|p| p.with));
-                climb(&mut summary, &pairs);
+                let identified = models
+                    .get(&provider)
+                    .is_some_and(|names| names.contains(&summary.model));
+                climb(&mut summary, &pairs, identified);
             }
             results.push(summary);
         }

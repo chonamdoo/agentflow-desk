@@ -198,6 +198,7 @@ function EvaluationForm({
     plan.projectId === project.id &&
     Date.parse(plan.expiresAt) > Date.now() &&
     !locked;
+  const reserved = !!readyPlan && state.used + 1 >= config.monthlyLimit;
   return (
     <>
       <SettingRow
@@ -347,7 +348,7 @@ function EvaluationForm({
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={locked || atLimit}
+                disabled={locked || atLimit || reserved}
                 onClick={() => submit({ revision, action: "evaluate" })}
               >
                 <RefreshCw />
@@ -360,6 +361,9 @@ function EvaluationForm({
                 approve={() => submit({ revision, action: "approve" })}
               />
             </div>
+          )}
+          {reserved && (
+            <p role="status">마지막 평가 1회는 승인한 실측 결과를 가져올 때 사용합니다.</p>
           )}
           {config.enabled && atLimit && <p role="status">이번 달 평가 한도에 도달했습니다.</p>}
           {readyPlan && (

@@ -205,8 +205,12 @@ impl State {
             "plan":self.plan,"history":self.history})
     }
 
+    fn has_capacity(&self) -> bool {
+        self.used + u16::from(self.plan.is_some()) < self.config.monthly_limit
+    }
+
     fn run(&mut self, reason: Reason, now: DateTime<Utc>) -> Outcome<()> {
-        if self.used >= self.config.monthly_limit {
+        if !self.has_capacity() {
             return Err("monthly_limit");
         }
         let results = score::evaluate(

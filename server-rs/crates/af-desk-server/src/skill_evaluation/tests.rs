@@ -5,6 +5,9 @@ fn fixture() -> State {
     s.config.enabled = true;
     s.config.providers = vec![Provider::Claude];
     s.signals.skill = digest(&"v1");
+    s.signals
+        .models
+        .insert(Provider::Claude, vec!["test-1".into()]);
     s
 }
 
@@ -70,7 +73,7 @@ fn training_cannot_overrule_holdout_or_missing_usage() {
 
 #[test]
 fn repeats_and_unidentified_models_cannot_qualify() {
-    for model in ["default", "test-1"] {
+    for model in ["default", "N/A", "unknown-model", "test-1"] {
         let mut s = fixture();
         for i in 0..16 {
             let mut v = rows(i);
@@ -82,7 +85,20 @@ fn repeats_and_unidentified_models_cannot_qualify() {
             }
             s.batches.push(batch(&s, v));
         }
-        assert_eq!(result(&s)["decision"], "insufficient");
+        let scores = json!(score::evaluate(
+            &s.config.providers,
+            &s.signals.models,
+            &s.batches,
+            &s.signals.binding()
+        ));
+        let actual = scores
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["model"] == model)
+            .unwrap();
+        assert_eq!(actual["decision"], "insufficient");
+        assert_eq!(actual["pairs"], 32);
     }
 }
 
@@ -250,5 +266,46 @@ fn failure_requires_two_consecutive_failed_turns_from_the_same_provider() {
     db.append_session_turn_message(&sid, "messages", &json!({"text":"retry"}), TurnOrigin::Host)
         .unwrap();
     assert_eq!(observe(), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn approved_import_reserves_the_final_slot_across_idle_ticks() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&dir).unwrap();
+    let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap();
+    let pid = db
+        .create_project(&json!({"name":"Budget","path":dir}))
+        .unwrap()
+        .0
+        .id;
+    let request = |revision, action| {
+        evaluation_store::access(
+            &dir,
+            &db,
+            &pid,
+            Signals::default(),
+            Some(Request { revision, action }),
+            false,
+        )
+    };
+    let config = Config {
+        monthly_limit: 1,
+        ..fixture().config
+    };
+    request(0, Action::Save { config }).unwrap();
+    let plan = request(1, Action::Approve {}).unwrap();
+    evaluation_store::tick(&dir, &db, Signals::default());
+    assert_eq!(request(2, Action::Evaluate {}), Err("monthly_limit"));
+    let state = request(
+        2,
+        Action::Import {
+            plan_id: plan["planId"].as_str().unwrap().into(),
+            rows: serde_json::from_value(rows(0)).unwrap(),
+        },
+    )
+    .unwrap();
+    assert_eq!(state["used"], 1);
+    assert_eq!(state["history"][0]["reason"], "records");
     std::fs::remove_dir_all(dir).unwrap();
 }

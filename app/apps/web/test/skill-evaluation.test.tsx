@@ -258,3 +258,12 @@ it("displays the proposed task reduction, folds unmeasured models and sends no c
   expect(screen.getByText("이전 평가 1건").closest("details")?.open).toBe(false);
   expect(calls).toHaveLength(0);
 });
+
+it("reserves the final slot for the approved import", async () => {
+  await setup({ ...planned, used: 19 });
+  await screen.findByText(/마지막 평가/);
+  expect(screen.getByRole("button", { name: "기록 재평가" }).hasAttribute("disabled")).toBe(true);
+  expect(screen.getByRole("button", { name: "결과 가져오기" }).hasAttribute("disabled")).toBe(
+    false,
+  );
+});
