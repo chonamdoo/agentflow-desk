@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use af_redact::{
@@ -9,9 +9,10 @@ use af_redact::{
     strip_untrusted_control_and_bidi_chars,
 };
 use chrono::{DateTime, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agy_account::is_legacy_agy_alias;
+use crate::agy_account::{AGY_MIN_USAGE_FETCH_INTERVAL_SECS, is_legacy_agy_alias};
 use crate::providers::ProviderDescriptor;
 use crate::providers::drivers::{json_f64, non_empty_trimmed};
 use crate::session_runner::CliRateLimitWindow;
@@ -24,7 +25,8 @@ pub const AGY_USAGE_PROBE_ENABLED: bool = true;
 pub const UNSHIP_TRIGGER: &str = "remove when agy CLI exposes an official machine-readable auth/quota status API without spawning usage --json";
 pub const AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS: bool = false;
 pub const AGY_USAGE_PROBE_MIN_VERSION: (u64, u64, u64) = (1, 5, 22);
-pub const AGY_USAGE_PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
+pub const AGY_USAGE_PROBE_CACHE_TTL: Duration =
+    Duration::from_secs(AGY_MIN_USAGE_FETCH_INTERVAL_SECS);
 pub const AGY_USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 pub const AGY_PROBE_VERSION_ARGS: [&str; 1] = ["--version"];
@@ -652,9 +654,14 @@ struct AgyQuotaCacheEntry {
 pub struct AgyQuotaProbeCache {
     entries: Mutex<HashMap<AgyQuotaCacheKey, AgyQuotaCacheEntry>>,
     refresh_lock: tokio::sync::Mutex<()>,
+    provenance: AgyProvenanceUsageCache,
 }
 
 impl AgyQuotaProbeCache {
+    pub fn provenance(&self) -> &AgyProvenanceUsageCache {
+        &self.provenance
+    }
+
     pub fn read_fresh_cached(
         &self,
         key: &AgyQuotaCacheKey,
@@ -786,5 +793,593 @@ pub(crate) fn append_host_usage(
             .billing
             .entry(provider.into())
             .or_insert_with(|| "subscription".into());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyUsageDataSource {
+    OfficialCli,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyUsageValidity {
+    Fresh,
+    Stale,
+    Expired,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyUsageUnavailableReason {
+    NotSupported,
+    IdentityUnverified,
+    AuthFailed,
+    ManualOnly,
+    RateLimited,
+    FetchFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyUsageFailureKind {
+    AuthExpired,
+    UsageQueryDenied,
+    ModelOrModeRestricted,
+    RateLimited { retry_after_secs: Option<u64> },
+    TimedOut,
+    SpawnError,
+    TransientFetchFailed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgyUsageProbeReport {
+    pub account_id: String,
+    pub auth_generation: u64,
+    pub data_source: AgyUsageDataSource,
+    pub validity: AgyUsageValidity,
+    pub unavailable_reason: Option<AgyUsageUnavailableReason>,
+    pub failure_kind: Option<AgyUsageFailureKind>,
+    pub account_confirmed: bool,
+    pub identity_verified: bool,
+    pub windows: Vec<CliRateLimitWindow>,
+    pub fetched_at: Option<String>,
+    pub next_fetch_allowed_at: Option<String>,
+    pub resets_at: Option<String>,
+    pub retry_after_secs: Option<u64>,
+    pub triggers_login_command: bool,
+    pub preserves_prior_records: bool,
+}
+
+impl AgyUsageProbeReport {
+    pub fn unavailable(
+        account_id: impl Into<String>,
+        auth_generation: u64,
+        reason: AgyUsageUnavailableReason,
+        failure_kind: Option<AgyUsageFailureKind>,
+    ) -> Self {
+        Self {
+            account_id: account_id.into(),
+            auth_generation,
+            data_source: AgyUsageDataSource::Unavailable,
+            validity: AgyUsageValidity::Unavailable,
+            unavailable_reason: Some(reason),
+            failure_kind,
+            account_confirmed: false,
+            identity_verified: false,
+            windows: Vec::new(),
+            fetched_at: None,
+            next_fetch_allowed_at: None,
+            resets_at: None,
+            retry_after_secs: match failure_kind {
+                Some(AgyUsageFailureKind::RateLimited { retry_after_secs }) => retry_after_secs,
+                _ => None,
+            },
+            triggers_login_command: false,
+            preserves_prior_records: true,
+        }
+    }
+}
+
+pub fn extract_retry_after_secs(stdout: &str, stderr: &str) -> Option<u64> {
+    if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+        for ptr in [
+            "/retryAfterSeconds",
+            "/retry_after_seconds",
+            "/retryAfter",
+            "/retry_after",
+            "/error/retryAfterSeconds",
+            "/error/retry_after_seconds",
+            "/error/retryAfter",
+            "/error/retry_after",
+        ] {
+            if let Some(secs) = val.pointer(ptr).and_then(Value::as_u64).filter(|s| *s > 0) {
+                return Some(secs.min(86_400));
+            }
+        }
+    }
+    for text in [stderr, stdout] {
+        let lower = text.to_ascii_lowercase();
+        for marker in ["retry-after:", "retry_after:", "retry after "] {
+            if let Some(idx) = lower.find(marker) {
+                let tail = lower[idx + marker.len()..].trim_start();
+                let digits: String = tail.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+                if let Ok(secs) = digits.parse::<u64>()
+                    && secs > 0
+                {
+                    return Some(secs.min(86_400));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn indicates_usage_query_denied(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("permission_denied")
+        || lower.contains("permission denied")
+        || lower.contains("403 forbidden")
+        || lower.contains("http 403")
+        || lower.contains("status 403")
+        || lower.contains("usage access denied")
+        || lower.contains("quota access denied")
+        || lower.contains("usage query denied")
+        || lower.contains("usage endpoint forbidden")
+        || lower.contains("usage not enabled")
+        || lower.contains("insufficient permissions")
+}
+
+fn indicates_usage_model_or_mode_restricted(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("unsupported model")
+        || lower.contains("model is not supported")
+        || lower.contains("model not supported")
+        || lower.contains("model not available")
+        || lower.contains("unsupported permission mode")
+        || lower.contains("permission mode not supported")
+        || lower.contains("mode not supported")
+}
+
+fn indicates_usage_rate_limited(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("status: 429")
+        || lower.contains("error 429")
+        || lower.contains("error: 429")
+        || lower.contains("code 429")
+        || lower.contains("\"code\":429")
+        || lower.contains("\"code\": 429")
+        || lower.contains("too many requests")
+        || lower.contains("resource_exhausted")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limited")
+        || lower.contains("retry-after")
+}
+
+fn earliest_window_resets_at(windows: &[CliRateLimitWindow]) -> Option<String> {
+    windows
+        .iter()
+        .filter_map(|w| w.resets_at.as_deref())
+        .filter_map(|raw| DateTime::parse_from_rfc3339(raw).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .min()
+        .map(|dt| dt.to_rfc3339())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct AgyUsageProbeOutputInput<'a> {
+    pub account_id: &'a str,
+    pub auth_generation: u64,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub spawn_error: Option<&'a str>,
+    pub stdout: &'a str,
+    pub stderr: &'a str,
+    pub min_interval: Duration,
+}
+
+pub fn parse_agy_usage_probe_report(input: &AgyUsageProbeOutputInput<'_>) -> AgyUsageProbeReport {
+    let account_id = input.account_id;
+    let auth_generation = input.auth_generation;
+    let exit_code = input.exit_code;
+    let timed_out = input.timed_out;
+    let spawn_error = input.spawn_error;
+    let stdout = input.stdout;
+    let stderr = input.stderr;
+    let min_interval = input.min_interval;
+    let now = Utc::now();
+    let fetched_at = Some(now.to_rfc3339());
+    let default_next = |dur: Duration| {
+        chrono::Duration::from_std(dur)
+            .ok()
+            .map(|delta| (now + delta).to_rfc3339())
+    };
+    if timed_out {
+        let mut report = AgyUsageProbeReport::unavailable(
+            account_id,
+            auth_generation,
+            AgyUsageUnavailableReason::FetchFailed,
+            Some(AgyUsageFailureKind::TimedOut),
+        );
+        report.fetched_at = fetched_at;
+        report.next_fetch_allowed_at = default_next(min_interval);
+        return report;
+    }
+    if spawn_error.is_some() {
+        let mut report = AgyUsageProbeReport::unavailable(
+            account_id,
+            auth_generation,
+            AgyUsageUnavailableReason::FetchFailed,
+            Some(AgyUsageFailureKind::SpawnError),
+        );
+        report.fetched_at = fetched_at;
+        report.next_fetch_allowed_at = default_next(min_interval);
+        return report;
+    }
+
+    let parsed_json = serde_json::from_str::<Value>(stdout.trim()).ok();
+    let json_failed = parsed_json
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|obj| has_failure_status(obj) || has_non_null_error(obj));
+    let failed_probe = exit_code != Some(0) || json_failed;
+    let combined = format!("{stdout}\n{stderr}");
+    if failed_probe && indicates_usage_rate_limited(&combined) {
+        let retry_after = extract_retry_after_secs(stdout, stderr);
+        let wait_dur = retry_after
+            .map(Duration::from_secs)
+            .map_or(min_interval, |ra| ra.max(min_interval));
+        let mut report = AgyUsageProbeReport::unavailable(
+            account_id,
+            auth_generation,
+            AgyUsageUnavailableReason::RateLimited,
+            Some(AgyUsageFailureKind::RateLimited {
+                retry_after_secs: retry_after,
+            }),
+        );
+        report.fetched_at = fetched_at;
+        report.next_fetch_allowed_at = default_next(wait_dur);
+        return report;
+    }
+    if failed_probe && indicates_usage_model_or_mode_restricted(&combined) {
+        let mut report = AgyUsageProbeReport::unavailable(
+            account_id,
+            auth_generation,
+            AgyUsageUnavailableReason::NotSupported,
+            Some(AgyUsageFailureKind::ModelOrModeRestricted),
+        );
+        report.fetched_at = fetched_at;
+        report.next_fetch_allowed_at = default_next(min_interval);
+        return report;
+    }
+    if failed_probe
+        && indicates_usage_query_denied(&combined)
+        && !indicates_agy_logged_out(&combined)
+    {
+        let mut report = AgyUsageProbeReport::unavailable(
+            account_id,
+            auth_generation,
+            AgyUsageUnavailableReason::FetchFailed,
+            Some(AgyUsageFailureKind::UsageQueryDenied),
+        );
+        report.fetched_at = fetched_at;
+        report.next_fetch_allowed_at = default_next(min_interval);
+        return report;
+    }
+
+    match parse_agy_usage_probe_output(exit_code, timed_out, spawn_error, stdout, stderr) {
+        AgyUsageProbeOutcome::LoggedIn { windows } => {
+            let resets_at = earliest_window_resets_at(&windows);
+            let has_windows = !windows.is_empty();
+            AgyUsageProbeReport {
+                account_id: account_id.to_string(),
+                auth_generation,
+                data_source: AgyUsageDataSource::OfficialCli,
+                validity: if has_windows {
+                    AgyUsageValidity::Fresh
+                } else {
+                    AgyUsageValidity::Unavailable
+                },
+                unavailable_reason: if has_windows {
+                    None
+                } else {
+                    Some(AgyUsageUnavailableReason::NotSupported)
+                },
+                failure_kind: None,
+                account_confirmed: true,
+                identity_verified: false,
+                windows,
+                fetched_at,
+                next_fetch_allowed_at: default_next(min_interval),
+                resets_at,
+                retry_after_secs: None,
+                triggers_login_command: false,
+                preserves_prior_records: true,
+            }
+        }
+        AgyUsageProbeOutcome::LoggedOut => {
+            let mut report = AgyUsageProbeReport::unavailable(
+                account_id,
+                auth_generation,
+                AgyUsageUnavailableReason::AuthFailed,
+                Some(AgyUsageFailureKind::AuthExpired),
+            );
+            report.fetched_at = fetched_at;
+            report.next_fetch_allowed_at = default_next(min_interval);
+            report
+        }
+        AgyUsageProbeOutcome::TimedOut => {
+            let mut report = AgyUsageProbeReport::unavailable(
+                account_id,
+                auth_generation,
+                AgyUsageUnavailableReason::FetchFailed,
+                Some(AgyUsageFailureKind::TimedOut),
+            );
+            report.fetched_at = fetched_at;
+            report.next_fetch_allowed_at = default_next(min_interval);
+            report
+        }
+        AgyUsageProbeOutcome::SpawnError => {
+            let mut report = AgyUsageProbeReport::unavailable(
+                account_id,
+                auth_generation,
+                AgyUsageUnavailableReason::FetchFailed,
+                Some(AgyUsageFailureKind::SpawnError),
+            );
+            report.fetched_at = fetched_at;
+            report.next_fetch_allowed_at = default_next(min_interval);
+            report
+        }
+        AgyUsageProbeOutcome::Unknown => {
+            if let Ok(val) = serde_json::from_str::<Value>(stdout.trim())
+                && val.get("error").is_some_and(|e| !e.is_null())
+                && indicates_usage_rate_limited(&combined)
+            {
+                let retry_after = extract_retry_after_secs(stdout, stderr);
+                let wait_dur = retry_after
+                    .map(Duration::from_secs)
+                    .map_or(min_interval, |ra| ra.max(min_interval));
+                let mut report = AgyUsageProbeReport::unavailable(
+                    account_id,
+                    auth_generation,
+                    AgyUsageUnavailableReason::RateLimited,
+                    Some(AgyUsageFailureKind::RateLimited {
+                        retry_after_secs: retry_after,
+                    }),
+                );
+                report.fetched_at = fetched_at;
+                report.next_fetch_allowed_at = default_next(wait_dur);
+                return report;
+            }
+            let mut report = AgyUsageProbeReport::unavailable(
+                account_id,
+                auth_generation,
+                AgyUsageUnavailableReason::FetchFailed,
+                Some(AgyUsageFailureKind::TransientFetchFailed),
+            );
+            report.fetched_at = fetched_at;
+            report.next_fetch_allowed_at = default_next(min_interval);
+            report
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AgyUsageProvenanceCacheKey {
+    pub account_id: String,
+    pub auth_generation: u64,
+    pub probe_key: AgyQuotaCacheKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgyProvenanceCachePolicy {
+    pub min_fetch_interval: Duration,
+}
+
+impl AgyProvenanceCachePolicy {
+    pub const fn production() -> Self {
+        Self {
+            min_fetch_interval: AGY_USAGE_PROBE_CACHE_TTL,
+        }
+    }
+
+    pub const fn for_test(min_fetch_interval: Duration) -> Self {
+        Self { min_fetch_interval }
+    }
+
+    pub fn effective_min_interval(
+        self,
+        requested: Duration,
+        enforce_production_floor: bool,
+    ) -> Duration {
+        let base = if enforce_production_floor {
+            self.min_fetch_interval.max(AGY_USAGE_PROBE_CACHE_TTL)
+        } else {
+            self.min_fetch_interval
+        };
+        requested.max(base)
+    }
+}
+
+pub(crate) fn outcome_from_usage_report(report: &AgyUsageProbeReport) -> AgyUsageProbeOutcome {
+    if report.account_confirmed && report.data_source == AgyUsageDataSource::OfficialCli {
+        return AgyUsageProbeOutcome::LoggedIn {
+            windows: report.windows.clone(),
+        };
+    }
+    match report.failure_kind {
+        Some(AgyUsageFailureKind::AuthExpired) => AgyUsageProbeOutcome::LoggedOut,
+        Some(AgyUsageFailureKind::TimedOut) => AgyUsageProbeOutcome::TimedOut,
+        Some(AgyUsageFailureKind::SpawnError) => AgyUsageProbeOutcome::SpawnError,
+        _ => AgyUsageProbeOutcome::Unknown,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AgyProvenanceCacheEntry {
+    next_fetch_allowed_at: Instant,
+    cli_version: Option<String>,
+    report: AgyUsageProbeReport,
+}
+
+#[derive(Default)]
+struct AgyProvenanceCacheInner {
+    entries: HashMap<AgyUsageProvenanceCacheKey, AgyProvenanceCacheEntry>,
+    latest_generations: HashMap<String, u64>,
+}
+
+const MAX_KEY_LOCKS_BEFORE_PRUNE: usize = 64;
+
+#[derive(Default)]
+pub struct AgyProvenanceUsageCache {
+    inner: Mutex<AgyProvenanceCacheInner>,
+    key_locks: Mutex<HashMap<AgyUsageProvenanceCacheKey, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl AgyProvenanceUsageCache {
+    pub fn lock_for_key(&self, key: &AgyUsageProvenanceCacheKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .key_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= MAX_KEY_LOCKS_BEFORE_PRUNE {
+            guard.retain(|k, lock| k == key || Arc::strong_count(lock) > 1);
+        }
+        guard
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) fn read_within_floor_with_version(
+        &self,
+        key: &AgyUsageProvenanceCacheKey,
+    ) -> Option<(Option<String>, AgyUsageProbeReport)> {
+        let now_inst = Instant::now();
+        let now_utc = Utc::now();
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let latest = guard.latest_generations.get(&key.account_id).copied();
+        let effective_key = match latest {
+            Some(latest_gen) if latest_gen > key.auth_generation => AgyUsageProvenanceCacheKey {
+                account_id: key.account_id.clone(),
+                auth_generation: latest_gen,
+                probe_key: key.probe_key.clone(),
+            },
+            _ => key.clone(),
+        };
+        let entry = guard.entries.get(&effective_key)?;
+        if let (Some(resets_at), Some(fetched_at)) = (
+            entry.report.resets_at.as_deref(),
+            entry.report.fetched_at.as_deref(),
+        ) && let (Ok(reset_dt), Ok(fetch_dt)) = (
+            DateTime::parse_from_rfc3339(resets_at),
+            DateTime::parse_from_rfc3339(fetched_at),
+        ) && reset_dt.with_timezone(&Utc) > fetch_dt.with_timezone(&Utc)
+            && reset_dt.with_timezone(&Utc) <= now_utc
+        {
+            return None;
+        }
+        if now_inst >= entry.next_fetch_allowed_at {
+            return None;
+        }
+        Some((entry.cli_version.clone(), entry.report.clone()))
+    }
+
+    pub(crate) fn store_if_current_generation_with_version(
+        &self,
+        key: AgyUsageProvenanceCacheKey,
+        cli_version: Option<String>,
+        report: AgyUsageProbeReport,
+        floor: Duration,
+    ) -> bool {
+        let effective_wait = report
+            .retry_after_secs
+            .map(Duration::from_secs)
+            .map_or(floor, |ra| ra.max(floor));
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&latest) = guard.latest_generations.get(&key.account_id)
+            && key.auth_generation < latest
+        {
+            return false;
+        }
+        guard
+            .latest_generations
+            .insert(key.account_id.clone(), key.auth_generation);
+        guard.entries.insert(
+            key,
+            AgyProvenanceCacheEntry {
+                next_fetch_allowed_at: Instant::now() + effective_wait,
+                cli_version,
+                report,
+            },
+        );
+        true
+    }
+
+    pub fn current_generation(&self, account_id: &str) -> u64 {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .latest_generations
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn bump_generation(&self, account_id: &str) -> u64 {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard
+            .latest_generations
+            .entry(account_id.to_string())
+            .or_insert(0);
+        *entry += 1;
+        let next = *entry;
+        guard.entries.retain(|k, _| k.account_id != account_id);
+        drop(guard);
+        let mut locks_guard = self
+            .key_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks_guard.retain(|k, lock| k.account_id != account_id || Arc::strong_count(lock) > 1);
+        next
+    }
+
+    pub fn invalidate_account(&self, account_id: &str) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entries.retain(|k, _| k.account_id != account_id);
+        drop(guard);
+        let mut locks_guard = self
+            .key_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks_guard.retain(|k, lock| k.account_id != account_id || Arc::strong_count(lock) > 1);
     }
 }

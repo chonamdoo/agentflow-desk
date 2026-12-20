@@ -83,6 +83,7 @@ export * from "./search";
 export * from "./search-text";
 export * from "./session-files";
 export * from "./settings";
+export * from "./skill-evaluation";
 export * from "./skills-sync";
 export * from "./slash-commands";
 export * from "./starter-issues";

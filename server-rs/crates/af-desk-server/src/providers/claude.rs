@@ -1128,9 +1128,15 @@ impl ProviderAdapter for ClaudeAdapter {
             live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
         },
         cli_update: CliUpdateSpec {
+            managed_local_cli: true,
+            latest_version_check: true,
+            opt_in_auto_update: false,
             update_argv: &["update"],
             disable_auto_update_env: None,
-            latest_version_source: None,
+            latest_version_source: Some(
+                "https://api.github.com/repos/anthropics/claude-code/releases/latest",
+            ),
+            install_methods: crate::provider_update::CLAUDE_INSTALL_METHODS,
         },
     };
 }
