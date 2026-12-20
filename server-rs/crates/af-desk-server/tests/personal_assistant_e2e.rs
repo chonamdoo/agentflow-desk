@@ -3193,6 +3193,32 @@ async fn full_personal_assistant_journey_across_providers_and_revocation() {
         exec_voided_after_revoke["error"]["code"],
         "capability_unavailable"
     );
+    let (voided_state, voided_code, voided_payload, voided_audit_count): (
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+    ) = db
+        .with_conn(|conn| {
+            let (state, code, payload): (String, Option<String>, Option<String>) = conn.query_row(
+                "SELECT state, outcome_code, payload_json \
+                 FROM personal_action_approvals WHERE action_id = ?1",
+                [&voided_cal_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let audit_cnt: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM personal_action_audit \
+                 WHERE action_id = ?1 AND event_kind = 'revoked' AND outcome_code = 'connection_revoked'",
+                [&voided_cal_id],
+                |r| r.get(0),
+            )?;
+            Ok((state, code, payload, audit_cnt))
+        })
+        .expect("query voided calendar action");
+    assert_eq!(voided_state, "revoked");
+    assert_eq!(voided_code.as_deref(), Some("connection_revoked"));
+    assert!(voided_payload.is_none());
+    assert_eq!(voided_audit_count, 1);
 
     let gmail_reads_before = provider.gmail_reads();
     let cal_reads_before = provider.calendar_reads();
@@ -3704,6 +3730,10 @@ async fn security_invariants_permission_version_content_hash_and_single_consumpt
         .await
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !exec_second.is_finished(),
+        "second execute must remain parked on exec_lock while first is in-flight"
+    );
 
     provider.pause_writes.store(false, Ordering::SeqCst);
     provider.write_resume.notify_one();
@@ -3936,13 +3966,12 @@ async fn fault_injection_midflight_revocation_shutdown_restore_and_scope_isolati
     })
     .await
     .expect("mid-flight timeout");
-    assert!(
-        matches!(
-            mf_st,
-            StatusCode::CONFLICT | StatusCode::FORBIDDEN | StatusCode::SERVICE_UNAVAILABLE
-        ),
-        "mid-flight revoked read must not succeed: {mf_st} {mf_body}"
+    assert_eq!(
+        mf_st,
+        StatusCode::CONFLICT,
+        "mid-flight revoked read must conflict: {mf_body}"
     );
+    assert_eq!(mf_body["error"]["code"], "permission_changed");
 
     let (st, _) = owner_req(
         h.port(),
@@ -4172,15 +4201,18 @@ async fn fault_injection_midflight_revocation_shutdown_restore_and_scope_isolati
     let restored = restore_backup_offline(restore_opts).expect("restore backup offline");
     assert!(restored.ok);
     assert!(restored.sqlite_sanitization.personal_restore_paused);
-    assert!(restored.sqlite_sanitization.revoked_personal_web_sessions >= 1);
-    assert!(
+    assert_eq!(
+        restored.sqlite_sanitization.revoked_personal_web_sessions,
+        1
+    );
+    assert_eq!(
         restored
             .sqlite_sanitization
-            .voided_personal_action_approvals
-            >= 1
+            .voided_personal_action_approvals,
+        1
     );
-    assert!(restored.sqlite_sanitization.uncertain_personal_actions >= 1);
-    assert!(restored.sqlite_sanitization.revoked_personal_connections >= 1);
+    assert_eq!(restored.sqlite_sanitization.uncertain_personal_actions, 1);
+    assert_eq!(restored.sqlite_sanitization.revoked_personal_connections, 1);
     assert!(!data_dir_path.join("personal-web-sessions").exists());
 
     let h2 = ServerHarness::start_with_root(root, saved_vault).await;
