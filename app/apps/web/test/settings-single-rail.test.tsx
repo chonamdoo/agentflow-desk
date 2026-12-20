@@ -102,6 +102,8 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
     const rail = await screen.findByTestId("settings-rail");
     expect(container.querySelectorAll("aside")).toHaveLength(1);
     expect(container.querySelector("aside")).toBe(rail);
+    expect(rail.querySelectorAll('input[type="search"]')).toHaveLength(1);
+    expect(rail.querySelector("nav, .set-footer, [data-testid=sidebar-search-btn]")).toBeNull();
     expect(
       container.querySelector('[data-e810-shell="true"]')?.getAttribute("data-shell-chrome"),
     ).toBe("route-footer");

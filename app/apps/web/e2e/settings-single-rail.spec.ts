@@ -37,7 +37,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await server?.stop();
   });
 
-  test("renders shared workspace rail on desktop 1280x800, filters settings, and exits in one click after multiple section switches", async ({
+  test("renders the settings-only rail on desktop 1280x800, filters settings, and exits in one click after multiple section switches", async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -132,7 +132,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await expect(headings.filter({ hasText: "음성 입력" })).toHaveCount(1);
   });
 
-  test("shares the server quota summary between the rail and account details", async ({ page }) => {
+  test("shows the quota summary only in account details", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await Promise.all([
       page.waitForResponse(
@@ -154,7 +154,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     );
     expect(entry.accountLabel).toBe("검증 계정");
     const rail = page.getByTestId("settings-rail");
-    await expect(rail.getByRole("button", { name: /검증 계정/ })).toBeVisible();
+    await expect(rail.getByRole("button", { name: /검증 계정/ })).toHaveCount(0);
     await page
       .getByTestId("provider-accounts-section")
       .getByRole("button", { name: /서비스별 남은 한도/ })
@@ -165,14 +165,13 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     expect(responses).toHaveLength(1);
   });
 
-  test("keeps both subscription entry points, the role selectors and fixed workspace links connected", async ({
+  test("keeps account details and search available without duplicating the workspace", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/settings/providers`);
     const rail = page.getByTestId("settings-rail");
-    const links = rail.getByRole("navigation");
     const defaults = page.getByTestId("settings-default-roles");
     const picker = 'button[data-composer-picker="model"]';
     await expect(defaults.locator(picker)).toHaveCount(2);
@@ -190,51 +189,69 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await expect(codexGroup.getByText("Codex", { exact: true })).toBeInViewport();
     await expect(codexGroup.getByText("검증 계정", { exact: true })).toBeInViewport();
     const bundle = section.getByRole("button", { name: /서비스별 남은 한도/ });
-    const summary = rail.getByRole("button", { name: /검증 계정/ });
-    await expect(summary).toBeInViewport();
-    await expect(links.getByRole("link")).toHaveCount(6);
-    await expect(rail.getByTestId("sidebar-search-btn")).toHaveCSS("height", "36px");
-    const top = await links.boundingBox();
-    await rail.locator('[data-section="about"]').scrollIntoViewIfNeeded();
-    expect(await links.boundingBox()).toEqual(top);
-    await expect(summary).toBeInViewport();
-    for (const opener of [summary, bundle]) {
-      await opener.click();
-      await expect(page.getByRole("dialog").last()).toContainText("검증 계정");
-      await page.keyboard.press("Escape");
-      await expect(opener).toBeFocused();
-    }
-    await expect(rail.locator(".set-footer [aria-current=location]")).toHaveText("설정");
-    await rail.getByRole("searchbox", { name: "작업 공간 링크 필터" }).fill("일정");
-    await expect(links.getByRole("link")).toHaveCount(1);
-    await expect(links.getByRole("link")).toHaveAttribute("href", "/schedules");
+    await expect(rail.getByRole("navigation")).toHaveCount(0);
+    await expect(rail.getByRole("searchbox")).toHaveCount(1);
+    await expect(rail.locator(".set-footer")).toHaveCount(0);
+    await expect(rail.getByTestId("sidebar-search-btn")).toHaveCount(0);
+    await bundle.click();
+    await expect(page.getByRole("dialog").last()).toContainText("검증 계정");
+    await page.keyboard.press("Escape");
+    await expect(bundle).toBeFocused();
     await page.setViewportSize({ width: 820, height: 600 });
-    await expect(rail.getByRole("searchbox", { name: "작업 공간 링크 필터" })).toBeInViewport();
     await page.reload();
-    await expect(summary).toBeInViewport();
-    const selected = rail.locator('[data-section="providers"]');
-    await expect(selected).toBeInViewport({ ratio: 1 });
-    const filter = rail.getByRole("searchbox", { name: "작업 공간 링크 필터" });
-    await rail.locator(".set-rail-content").evaluate((el) => {
-      el.scrollTop = 0;
-    });
-    await expect(selected).not.toBeInViewport();
+    await expect(rail.locator('[data-section="providers"]')).toBeInViewport({ ratio: 1 });
     await page.setViewportSize({ width: 820, height: 550 });
-    await page.evaluate(
-      () =>
-        new Promise<void>((done) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => done())),
-        ),
-    );
-    await expect(filter).toBeInViewport({ ratio: 1 });
-    await filter.fill("일정");
-    await expect(links.getByRole("link")).toHaveCount(1);
+    const filter = rail.getByTestId("settings-search-input");
+    await filter.fill("업데이트");
     await expect(filter).toBeFocused();
     await expect(filter).toBeInViewport({ ratio: 1 });
+    await expect(rail.locator('[data-section="providers"]')).toHaveCount(1);
+    await expect(rail.locator('[data-section="shortcuts"]')).toHaveCount(0);
     await rail.locator('[data-section="about"]').click();
     await expect(page.getByTestId("settings-section-heading")).toHaveText("기기 · 업데이트");
     await rail.getByTestId("settings-exit-btn").click();
     await page.waitForURL((u) => u.pathname === "/");
+  });
+
+  test("saves the chosen theme and restores the workspace when leaving settings", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(server.launchUrl);
+    await expect(page.getByTestId("sidebar-tree-root")).toBeVisible();
+    await page.getByTestId("sidebar-settings-link").click();
+    const rail = page.getByTestId("settings-rail");
+    await rail.locator('[data-section="general"]').click();
+    for (const theme of ["dark", "light"]) {
+      const choice = page.getByRole("button", {
+        name: theme === "dark" ? /^(다크|Dark)$/i : /^(라이트|Light)$/i,
+      });
+      await choice.click();
+      await expect
+        .poll(async () => {
+          const response = await page.request.get(`${server.url}/api/settings`, {
+            headers: { authorization: `Bearer ${server.token}` },
+          });
+          return (await response.json()).appearance?.theme;
+        })
+        .toBe(theme);
+      await page.reload();
+      await expect(choice).toHaveAttribute("aria-pressed", "true");
+      await expect
+        .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
+        .toBe(theme === "dark");
+      await expect(page.getByTestId("sidebar-tree-root")).toHaveCount(0);
+      await expect(rail.getByRole("searchbox")).toHaveCount(1);
+      await expect(rail.locator(".set-footer")).toHaveCount(0);
+      await page.screenshot({
+        path: test.info().outputPath(`settings-${theme}.png`),
+        animations: "disabled",
+      });
+    }
+    await page.getByTestId("settings-exit-btn").click();
+    await expect(page.getByTestId("sidebar-tree-root")).toBeVisible();
+    await expect(page.getByTestId("sidebar-search-btn")).toBeVisible();
+    await expect(rail).toHaveCount(0);
   });
 
   test("preserves navigation, subscription detail and return across both compact boundaries", async ({
@@ -312,7 +329,7 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     }
     await rail.locator('[data-section="about"]').click();
     await expect(rail.locator('[data-section="about"]')).toHaveAttribute("aria-current", "page");
-    await rail.locator(".set-footer [aria-current=location]").click();
+    await rail.locator('[data-section="general"]').click();
     await expect(rail.locator('[data-section="general"]')).toBeInViewport({ ratio: 1 });
   });
 

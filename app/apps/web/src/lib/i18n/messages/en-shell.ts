@@ -10,7 +10,6 @@ export const enShell = {
   "nav.usage": "Usage",
   "nav.incidents": "Safety & diagnostics",
   "nav.projects": "Projects",
-  "nav.filterLinks": "Filter workspace links",
   "nav.filterProjects": "Filter projects",
   "nav.showProjects": "View all {count} projects",
   "nav.foldProjects": "Collapse projects",
