@@ -90,21 +90,25 @@ class BotSearchServerTest {
             compose.onNodeWithContentDescription("대화 검색").performClick()
             compose.onNodeWithText("2건").assertIsDisplayed()
         }
+        compose.onNodeWithText("작성 중").assertIsDisplayed()
         open()
         find("점검")
         compose.runOnIdle { back.onBackPressed() }
         compose.onNodeWithContentDescription("대화에서 찾기").assertDoesNotExist()
+        compose.onNodeWithText("작성 중").assertIsDisplayed()
         open()
         find(" 점검 ")
         compose.onNodeWithText("1건").assertIsDisplayed()
         compose.onNodeWithText("이번 주 점검").assertIsDisplayed()
         compose.onNodeWithText("다음 주 QA").assertDoesNotExist()
         find("qa")
+        compose.onNodeWithText("1건").assertIsDisplayed()
+        compose.onNodeWithText("이번 주 점검").assertDoesNotExist()
         compose.onNodeWithText("다음 주 QA").assertIsDisplayed()
         find("없는 내용")
         compose.onNodeWithText("0건").assertIsDisplayed()
         compose.onNodeWithContentDescription("대화 검색 닫기").performClick()
         compose.onNodeWithText("이번 주 점검").assertIsDisplayed()
-        compose.runOnIdle { assertEquals("작성 중", draft.value.input) }
+        compose.onNodeWithText("작성 중").assertIsDisplayed()
     }
 }
