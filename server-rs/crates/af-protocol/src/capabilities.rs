@@ -100,6 +100,7 @@ define_capability_ids!(
     PersonalConnectorRead => "personal_assist.connector_read",
     PersonalWebRead => "personal_assist.web_read",
     PersonalDeviceQuery => "personal_assist.device_query",
+    PersonalAssistAction => "personal_assist.action",
     PersonalAssistReplyStyle => "personal_assist.reply_style",
     ProvidersMultiAccountLogin => "providers.multi_account_login",
 );

@@ -677,3 +677,159 @@ async fn g10_bot_approvals_cards_send_preview_deny_and_needs_you_question_option
 
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn g10_outbound_send_execute_blocks_revoked_binding_and_estop() {
+    let h = Harness::start("g10-hardened").await;
+    let p = h.port();
+    let mock = MockUpstream::start().await;
+    h.server
+        .set_connector_egress_override("slack-g10h.test:80", mock.addr);
+
+    let (st, bot_resp) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "slug": "g10-hardened-bot",
+            "displayName": "G10 Hardened Bot",
+            "kind": "specialist",
+            "role": "ops",
+            "autonomyLevel": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot_resp}");
+    let bot_id = bot_resp["bot"]["botId"]
+        .as_str()
+        .or_else(|| bot_resp["botId"].as_str())
+        .expect("botId")
+        .to_string();
+
+    let (st, conn_resp) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-g10h",
+            "kind": "slack",
+            "label": "Slack G10 Hardened",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-g10h.test/api" },
+            "secrets": { "botToken": "synthetic-g10h-token" },
+            "persistenceMode": "memory_only"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{conn_resp}");
+
+    let (st, bind_resp) = req_json(
+        p,
+        "PUT",
+        &format!("/api/connectors/bots/{bot_id}/bindings/slack-g10h"),
+        Some(json!({
+            "mode": "send_with_approval",
+            "allowedChannels": ["C_ALERTS"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bind_resp}");
+
+    let preview = json!({
+        "connectorId": "slack-g10h",
+        "kind": "slack",
+        "accountLabel": "Slack G10 Hardened",
+        "recipientsOrTarget": ["C_ALERTS"],
+        "bodyPreview": "Must be blocked when binding is downgraded"
+    });
+    let (st, send_req) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-g10h/send-request",
+        Some(json!({
+            "botId": bot_id,
+            "runId": "run-g10h-1",
+            "preview": preview
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{send_req}");
+    let aid = send_req["approvalId"].as_str().unwrap().to_string();
+    let sha = send_req["preview"]["payloadSha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let epoch = send_req["policyEpoch"].as_u64().unwrap();
+
+    let (st, issued) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "approvalId": aid,
+            "action": "approve",
+            "payloadSha256": sha,
+            "policyEpoch": epoch
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{issued}");
+    let (st, _) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticket": issued["ticket"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = req_json(
+        p,
+        "PUT",
+        &format!("/api/connectors/bots/{bot_id}/bindings/slack-g10h"),
+        Some(json!({
+            "mode": "read_only",
+            "allowedChannels": ["C_ALERTS"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, blocked_resp) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-g10h/send-execute",
+        Some(json!({
+            "approvalId": aid,
+            "botId": bot_id,
+            "runId": "run-g10h-1",
+            "policyEpoch": epoch,
+            "preview": preview
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{blocked_resp}");
+    assert_eq!(mock.count(), 0);
+
+    let db = h.db();
+    db.set_estop_with_expired_approvals(true)
+        .expect("enable estop");
+    let (st, estop_resp) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-g10h/send-execute",
+        Some(json!({
+            "approvalId": aid,
+            "botId": bot_id,
+            "runId": "run-g10h-1",
+            "policyEpoch": epoch,
+            "preview": preview
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{estop_resp}");
+    assert_eq!(estop_resp["error"]["code"], "estop_active");
+    assert_eq!(mock.count(), 0);
+
+    h.shutdown().await;
+}

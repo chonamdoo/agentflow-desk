@@ -52,6 +52,30 @@ pub(super) const ROWS: &[Row] = &[
         state: |ctx| ctx.personal_device_query_state(),
     },
     Row {
+        capability: Capability::PersonalAssistAction,
+        routes: &[
+            route(Verb::Post, "/api/personal-connections/actions/propose"),
+            route(
+                Verb::Post,
+                "/api/personal-connections/actions/*/request-approval",
+            ),
+            route(Verb::Post, "/api/personal-connections/actions/*/approve"),
+            route(Verb::Post, "/api/personal-connections/actions/*/reject"),
+            route(Verb::Post, "/api/personal-connections/actions/*/execute"),
+            route(Verb::Post, "/api/personal-connections/actions/*/reconcile"),
+        ],
+        state: |ctx| {
+            if ctx
+                .personal_connector_read
+                .is_some_and(|(db, server)| db.personal_action_available(server).unwrap_or(false))
+            {
+                available(ctx)
+            } else {
+                disabled(ctx)
+            }
+        },
+    },
+    Row {
         capability: Capability::ConnectorsRuntime,
         routes: &[
             route(Verb::Post, "/api/connectors/*/test"),

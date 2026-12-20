@@ -4,6 +4,7 @@ use crate::write::new_uuid;
 use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 use crate::{DbError, DeskDb};
 
+pub mod actions;
 pub mod chat;
 pub mod device;
 mod management;
@@ -129,6 +130,7 @@ fn install_schema(conn: &Connection) -> Result<(), DbError> {
         END;"
     )?;
     device::install_schema(conn)?;
+    conn.execute_batch(actions::SCHEMA_SQL)?;
     Ok(())
 }
 

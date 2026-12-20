@@ -2388,6 +2388,16 @@ impl DeskDb {
                         "UPDATE outbound_send_approvals SET status = 'rejected' WHERE status = 'pending'",
                         [],
                     )?;
+                    if crate::write_sessions::table_exists_on_conn(tx, "personal_action_approvals")?
+                    {
+                        tx.execute(
+                            "UPDATE personal_action_approvals \
+                             SET state = 'revoked', outcome_code = 'estop_active', \
+                                 payload_json = NULL, updated_at = ?1 \
+                             WHERE state IN ('proposed', 'pending_approval')",
+                            [now],
+                        )?;
+                    }
                     let expired_rows =
                         crate::session_tool_approvals::expire_pending_session_tool_approvals_on_conn(
                             tx,

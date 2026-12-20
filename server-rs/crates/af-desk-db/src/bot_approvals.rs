@@ -282,6 +282,13 @@ pub(crate) fn deny_bot_approval_on_tx(
         [aid],
     );
     let _ = tx.execute(
+        "UPDATE personal_action_approvals \
+         SET state = 'rejected', outcome_code = 'operator_denied', \
+             payload_json = NULL, completed_at = ?2, updated_at = ?2 \
+         WHERE approval_id = ?1 AND state IN ('proposed', 'pending_approval')",
+        params![aid, now],
+    );
+    let _ = tx.execute(
         "UPDATE bot_pending_actions SET status = 'denied', updated_at = ?2 \
          WHERE approval_id = ?1 AND status = 'waiting'",
         params![aid, now],

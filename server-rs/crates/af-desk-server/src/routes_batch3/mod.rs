@@ -1313,6 +1313,17 @@ pub async fn try_handle_batch3_with_headers(
     if *method == Method::POST && decoded_path == crate::personal_connections::slack::LINK {
         return Some(crate::personal_connections::slack::link_connector(ctx).await);
     }
+    if *method == Method::PUT
+        && decoded_path == crate::personal_connections::actions::ACTION_PERMISSION
+    {
+        return Some(crate::personal_connections::actions::handle_action_permission(ctx).await);
+    }
+    if crate::personal_connections::actions::parse_action_route(method, decoded_path).is_some() {
+        return Some(
+            crate::personal_connections::actions::handle_actions_route(method, decoded_path, ctx)
+                .await,
+        );
+    }
     if *method == Method::PUT && decoded_path == crate::personal_connections::chat::GRANT {
         return Some(crate::personal_connections::chat::permission(ctx).await);
     }
