@@ -1202,6 +1202,7 @@ public struct BotDashboardSectionView: View {
     private let onOpenWorkspaceTab: (BotDetailWorkspaceTab, String?) -> Void
     private let onOpenSettings: (() -> Void)?
     private let onUnauthorized: (@MainActor () -> Void)?
+    private let onRefreshCards: (() -> Void)?
     @Bindable private var viewModel: BotDashboardMemoryViewModel
     @State private var isExpanded = true
     @State private var showingPreviewSheet = false
@@ -1224,8 +1225,10 @@ public struct BotDashboardSectionView: View {
         onNavigateEvidence: @escaping (BotDashboardEvidenceLink) -> Void,
         onOpenWorkspaceTab: @escaping (BotDetailWorkspaceTab, String?) -> Void,
         onOpenSettings: (() -> Void)? = nil,
-        onUnauthorized: (@MainActor () -> Void)? = nil
+        onUnauthorized: (@MainActor () -> Void)? = nil,
+        onRefreshCards: (() -> Void)? = nil
     ) {
+        self.onRefreshCards = onRefreshCards
         self.botId = botId
         self.botName = botName
         self.hostId = hostId
@@ -1329,6 +1332,7 @@ public struct BotDashboardSectionView: View {
                     .accessibilityIdentifier("bot-dashboard-open-pages")
 
                     Button("새로고침") {
+                        onRefreshCards?()
                         Task {
                             await viewModel.loadAll(
                                 botId: botId,
