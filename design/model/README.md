@@ -422,27 +422,27 @@ cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift -- --s
 cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
-로컬 커버 파일·함수와 외부 경계의 전체 목록은 `coverage.tsv`가 정본이다. 아래 표는 `main` `9241c59e9` 기준 요약이다.
+로컬 커버 파일·함수와 외부 경계의 전체 목록은 `coverage.tsv`가 정본이다. 아래 표는 `main` `a209a7c74` 기준 요약이다.
 
 | 모델 | `sync_commit` | 상태 |
 |---|---|---|
 | `abort_model` | `ec4316cf0` | 동기화됨 |
-| `gates_model` | `ec4316cf0` | 동기화됨 |
+| `gates_model` | `a209a7c74` | #2017 `boot_hold.rs`의 차단 시작 경로 목록에 `/personal-connections/host/schedules/run`을 추가했다. 부팅 보류 차단 불변식은 유지한다. |
 | `qa_lease_model` | `bfa3a9b51` | #1435 만료 경계의 원자적 회복과 취소 예외를 기존 Q6에 대조 |
 | `custom_workflow_model` | `ec4316cf0` | 동기화됨 |
 | `review_gate_model` | `bfa3a9b51` | 검토 시험만 변경. 상태 전이 유지 |
 | `factory_loop_model` | `9241c59e9` | #1702 `loop_task.rs`의 검증 경로 존재 판정을 `matches!`로 바꿨다. `NotFound`만 비활성인 판정은 같다. CI 전이와 중단 순서는 유지한다. |
-| `failover_model` | `bfa3a9b51` | 실행 전 선택 거부 추가. 실행 중 계정 전환 유지 |
-| `resume_reseed_model` | `4abb62ac1` | #1687 메모리 유효성 함수의 공개 범위와 복원 API 시험 변경. 세션 재시드 전이는 유지한다. |
-| `stream_fanout_model` | `4abb62ac1` | #1687 메모리 함수의 공개 범위 변경. 이벤트 전달 경로는 유지한다. |
-| `session_failover_model` | `31888d57d` | #1685 사용률 값의 입력 형식 추가. 세션 전환 판정은 유지한다. |
-| `delegation_model` | `4abb62ac1` | #1687 메모리 복원 경로와 함수 공개 범위 변경. 위임 전이는 유지한다. |
-| `swarm_board_model` | `9241c59e9` | #1702 `routes_batch3`에 `/personal-assist` 경로 분기만 추가했다. 슬롯과 임대 상태는 유지한다. |
-| `policy_model` | `31888d57d` | #1685 사용률 입력 형식 추가. 정책 판정 절차는 유지한다. |
-| `project_materials_model` | `4abb62ac1` | #1687 백업 메모리 복원 요청 추가. 프로젝트 자료 경로는 유지한다. |
-| `room_delivery_model` | `8ebd64997` | #1744 [원문과 수신자별 답장](room_delivery.md). 도착 순서에 의존하거나 접수를 완료로 보는 결함을 변이로 보존한다. |
-| `room_sender_model` | `460a2fa5f` | #1743 [방 발신자](room_sender.md). 현행 본문 판정은 변이로 보존한다. 두 대안은 계약 개정 전이다. |
-| `personal_access_model` | `00e45a5f7` | #1999 [개인 계정 조회와 권한 철회](personal_access.md). `execute_steps`, `claim_outbound_send_approval`, `bot_slot`의 현재 경계와 확장 계약을 구분한다. |
+| `failover_model` | `a209a7c74` | #2063 구독 자동 전환 금지(`ban_subscription_auto_failover`)를 모델·출력·서버에 반영했다. 봇 실행 중 자동 전환 0건을 대조했다. |
+| `resume_reseed_model` | `a209a7c74` | #1953·#1956·#1827 압축 집계·기본 대화 ID 증가·AGY 기억 철회 시험만 변경. 재개 토큰 소비와 재시드 전이는 유지한다. |
+| `stream_fanout_model` | `a209a7c74` | #1969·#1992·#2078 개인 기능 알림 채널과 WS `connectionId`·하위 에이전트 이벤트 보강 추가. 커서 배수와 진행 게이트 전이는 유지한다. |
+| `session_failover_model` | `a209a7c74` | #2063 구독 자동 전환 금지, 무지정 전환·`autoSwitchOnLimit=true` 승격·`retryPrompt` 이전 거부를 모델·출력·서버에 반영했다. |
+| `delegation_model` | `a209a7c74` | #1956·#2011 기본 대화 ID 해석과 개인 액션 승인 거부 연동만 추가. 위임 시작·완료 봉인·중단 전이는 유지한다. |
+| `swarm_board_model` | `a209a7c74` | #1746·#1747·#2063 중단 자식 정리, 활성 계정 턴 예약과 경로 분기만 추가. 슬롯·임대·E-Stop 전이는 유지한다. |
+| `policy_model` | `a209a7c74` | #2063·#2006·#2014·#2118 `resolve_model`의 구독 예비 계정 자동 전환 금지와 개인 연결 읽기 전용 차단·기기 철회 연동을 반영하고 모델과 대조했다. |
+| `project_materials_model` | `a209a7c74` | #1998·#2006·#2063 A2UI 검증, 호스트 전용 계정 경로와 개인 연결 읽기 전용 차단만 추가. 프로젝트 자료 격리 경로는 유지한다. |
+| `room_delivery_model` | `a209a7c74` | #1744 [원문과 수신자별 답장](room_delivery.md). `room_reply.rs`의 쌍 고정·세대 검증·증거 해시·완료 분리 구현을 `coverage.tsv`에 등록하고 대조했다. |
+| `room_sender_model` | `a209a7c74` | #1743 [방 발신자](room_sender.md). `room_sender.rs`의 인증 발신자 정규화와 보정 시 실행 보류·명시 재개 구현을 대조했다. |
+| `personal_access_model` | `a209a7c74` | #1999·#2006·#2010·#2011 `bot_workflows/personal.rs`·`connectors.rs`·`browser_live`의 정의 무효화, E-Stop 차단과 웹 인계 잠금 구현을 대조했다. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
