@@ -1,5 +1,6 @@
 import { cn } from "cn";
 import type * as React from "react";
+import { botProfile } from "@/lib/bot-profiles";
 
 export type BotSilhouette = "circle" | "hex" | "drop" | "tri" | "cloud" | "shield" | "egg";
 
@@ -260,6 +261,7 @@ export function BotCharacter({
   style,
   ...props
 }: BotCharacterProps) {
+  const profile = botProfile(seed);
   const derived = seed ? botIdentity(seed) : undefined;
   const resolvedSilhouette = silhouette ?? derived?.silhouette ?? "circle";
   const resolvedHue =
@@ -289,8 +291,17 @@ export function BotCharacter({
       focusable="false"
       data-master={compact ? "small" : "standard"}
     >
-      <path className="af-bot-head" d={headPath} />
-      {compact ? renderSmallEyes(state) : renderStandardEyes(state)}
+      {profile ? (
+        <>
+          <image href={profile.light} width="100" height="100" className="dark:hidden" />
+          <image href={profile.dark} width="100" height="100" className="hidden dark:inline" />
+        </>
+      ) : (
+        <>
+          <path className="af-bot-head" d={headPath} />
+          {compact ? renderSmallEyes(state) : renderStandardEyes(state)}
+        </>
+      )}
       {showPip && (
         <>
           <circle className="af-bot-notch" cx="78" cy="78" r={notchRadius} />
@@ -319,7 +330,8 @@ export function BotCharacter({
       <span
         data-slot="bot-character"
         data-state={state}
-        data-silhouette={resolvedSilhouette}
+        data-silhouette={profile ? undefined : resolvedSilhouette}
+        data-preset={profile?.seed}
         data-compact={compact ? "true" : undefined}
         role="img"
         aria-label={label}
@@ -336,7 +348,8 @@ export function BotCharacter({
     <span
       data-slot="bot-character"
       data-state={state}
-      data-silhouette={resolvedSilhouette}
+      data-silhouette={profile ? undefined : resolvedSilhouette}
+      data-preset={profile?.seed}
       data-compact={compact ? "true" : undefined}
       aria-hidden="true"
       className={cn("af-bot", className)}

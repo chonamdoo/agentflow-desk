@@ -186,7 +186,7 @@ export interface BotApiSummaryRow {
   readonly state: string;
   readonly execHostId?: string;
   readonly originTemplateId?: string | null;
-  readonly avatarSeed?: string;
+  readonly avatarSeed?: string | null;
   readonly subagentConfigStatus?: BotSubagentConfigStatus;
 }
 
@@ -509,6 +509,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
   return {
     botId: row.botId,
     name: row.displayName,
+    avatarSeed: row.avatarSeed,
     role: row.role,
     originTemplateId: row.originTemplateId ?? null,
     isPrimary: row.kind === "primary",

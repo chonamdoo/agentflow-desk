@@ -238,6 +238,7 @@ export interface FirstChatProposalItem {
 }
 
 export interface BotRosterItem {
+  avatarSeed?: string | null;
   botId: string;
   name: string;
   role: string;
@@ -3380,7 +3381,7 @@ export function BotWorkspace({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-3">
                   <BotCharacter
-                    seed={`${activeBot.botId}:${activeBot.name}`}
+                    seed={activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
                     state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
                     size={34}
                     ground="var(--s1, var(--card))"
@@ -3584,7 +3585,7 @@ export function BotWorkspace({
                 <div className="flex flex-wrap items-center justify-between gap-2.5">
                   <div className="flex min-w-0 items-center gap-2.5">
                     <BotCharacter
-                      seed={`${activeBot.botId}:${activeBot.name}`}
+                      seed={activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
                       state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
                       size={32}
                       ground="var(--s1, var(--card))"
@@ -3637,7 +3638,7 @@ export function BotWorkspace({
                       className="flex flex-wrap items-center gap-3 rounded-[12px] p-3"
                     >
                       <BotCharacter
-                        seed={`${activeBot.botId}:${activeBot.name}`}
+                        seed={activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
                         state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
                         size={38}
                         ground="var(--s1, var(--card))"
@@ -4105,7 +4106,9 @@ export function BotWorkspace({
                               </div>
                               <div className="flex items-start gap-2.5">
                                 <BotCharacter
-                                  seed={`${activeBot.botId}:${activeBot.name}`}
+                                  seed={
+                                    activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`
+                                  }
                                   state={
                                     meta.tone === "running"
                                       ? "WORKING"
@@ -5947,7 +5950,7 @@ export function BotWorkspace({
               <div className="flex flex-col gap-2.5">
                 <div className="flex items-center gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
                   <BotCharacter
-                    seed={`${activeBot.botId}:${activeBot.name}`}
+                    seed={activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
                     state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
                     size={38}
                     ground="var(--s2, var(--secondary))"

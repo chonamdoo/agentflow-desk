@@ -486,7 +486,7 @@ export function Sidebar({
                       }}
                     >
                       <BotCharacter
-                        seed={`${bot.botId}:${bot.displayName}`}
+                        seed={bot.avatarSeed ?? `${bot.botId}:${bot.displayName}`}
                         state={sidebarBotCharacterState(bot.state)}
                         size={18}
                         ground="var(--sunk, var(--sidebar))"
