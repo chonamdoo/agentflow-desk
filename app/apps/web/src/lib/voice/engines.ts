@@ -90,28 +90,24 @@ const SERVICE_ERRORS = new Set(["network", "service-not-allowed"]);
 export function browserSttAvailability(): "available" | "unsupported" | "failed" {
   if (!recognitionCtor()) return "unsupported";
   try {
-    if (window.localStorage.getItem(UNAVAILABLE_KEY) === "1") return "failed";
+    return window.localStorage.getItem(UNAVAILABLE_KEY) === "1" ? "failed" : "available";
   } catch {
-    // storage blocked: assume it works
-  }
-  return "available";
-}
-
-/** Forget a remembered failure (the user picked the browser engine again). */
-export function resetBrowserSttAvailability(): void {
-  try {
-    window.localStorage.removeItem(UNAVAILABLE_KEY);
-  } catch {
-    // storage blocked
+    return "available";
   }
 }
 
-function markBrowserSttFailed(): void {
+function storeBrowserSttFailure(failed: boolean): boolean {
   try {
-    window.localStorage.setItem(UNAVAILABLE_KEY, "1");
+    if (failed) window.localStorage.setItem(UNAVAILABLE_KEY, "1");
+    else window.localStorage.removeItem(UNAVAILABLE_KEY);
+    return true;
   } catch {
-    // storage blocked
+    return false;
   }
+}
+
+export function resetBrowserSttAvailability(): boolean {
+  return storeBrowserSttFailure(false);
 }
 
 export const BROWSER_STT_UNAVAILABLE =
@@ -151,7 +147,7 @@ export function createBrowserStt(): SpeechToText {
       };
       rec.onerror = (e) => {
         if (SERVICE_ERRORS.has(e.error)) {
-          markBrowserSttFailed();
+          storeBrowserSttFailure(true);
           onError(BROWSER_STT_UNAVAILABLE);
           return;
         }
