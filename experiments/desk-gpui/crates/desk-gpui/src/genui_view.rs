@@ -4240,13 +4240,8 @@ pub fn resolve_room_action_proposal_state(
     }
 }
 
-/// Resolves allowed options for an `action_proposal` card and appends `닫기` (`dismiss`) when absent.
-/// Never fabricates unproposed host actions when no valid options are parsed.
-pub fn resolve_room_action_proposal_options(
-    card: &RoomOwnerCard,
-) -> Vec<(RoomActionKind, RoomActionProposalOption)> {
-    let mut out: Vec<(RoomActionKind, RoomActionProposalOption)> = card
-        .parsed_action_options()
+fn proposed_room_options(card: &RoomOwnerCard) -> Vec<(RoomActionKind, RoomActionProposalOption)> {
+    card.parsed_action_options()
         .into_iter()
         .filter_map(|mut opt| {
             let kind = RoomActionKind::from_wire(&opt.action_kind)?;
@@ -4258,22 +4253,19 @@ pub fn resolve_room_action_proposal_options(
             opt.label = canonical_label.to_string();
             Some((kind, opt))
         })
-        .collect();
+        .collect()
+}
 
-    if !out.iter().any(|(kind, _)| *kind == RoomActionKind::Dismiss) {
-        out.push((
-            RoomActionKind::Dismiss,
-            RoomActionProposalOption {
-                option_id: "dismiss".to_string(),
-                action_kind: RoomActionKind::Dismiss.as_str().to_string(),
-                label: RoomActionKind::Dismiss.display_label().to_string(),
-                description: None,
-                params: None,
-            },
-        ));
-    }
-
-    out
+fn room_action_rows(
+    options: &[(RoomActionKind, RoomActionProposalOption)],
+) -> impl Iterator<Item = (RoomActionKind, Option<&RoomActionProposalOption>)> {
+    let needs_dismiss = !options
+        .iter()
+        .any(|(kind, _)| *kind == RoomActionKind::Dismiss);
+    options
+        .iter()
+        .map(|(kind, opt)| (*kind, Some(opt)))
+        .chain(needs_dismiss.then_some((RoomActionKind::Dismiss, None)))
 }
 
 fn room_action_kind_glyph(kind: RoomActionKind) -> &'static str {
@@ -4563,7 +4555,7 @@ fn render_room_action_proposal_card_inner(
             );
         }
         RoomActionProposalState::Pending | RoomActionProposalState::Submitting => {
-            let options = resolve_room_action_proposal_options(card);
+            let options = proposed_room_options(card);
             let is_submitting = state == RoomActionProposalState::Submitting;
             if is_submitting {
                 body = body.child(div().flex().items_center().gap(px(space::S2U)).child(
@@ -4585,7 +4577,7 @@ fn render_room_action_proposal_card_inner(
                     *probe.borrow_mut() = kids;
                 });
             }
-            for (opt_ix, (kind, option)) in options.into_iter().enumerate() {
+            for (opt_ix, (kind, option)) in room_action_rows(&options).enumerate() {
                 let is_dismiss = kind == RoomActionKind::Dismiss;
                 let mut label_col = div()
                     .flex_1()
@@ -4609,8 +4601,7 @@ fn render_room_action_proposal_card_inner(
                             .child(kind.display_label()),
                     );
                 if let Some(desc) = option
-                    .description
-                    .as_deref()
+                    .and_then(|opt| opt.description.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
@@ -4658,9 +4649,11 @@ fn render_room_action_proposal_card_inner(
                     )
                     .child(label_col);
 
-                let opt_key = sanitize_single_line_text(&option.option_id);
-                let is_recommended = recommended_option_id.as_deref() == Some(opt_key.as_str());
-                let is_split_choice = split_option_ids.contains(&opt_key);
+                let opt_key = option.map(|opt| sanitize_single_line_text(&opt.option_id));
+                let is_recommended = opt_key.is_some() && recommended_option_id == opt_key;
+                let is_split_choice = opt_key
+                    .as_ref()
+                    .is_some_and(|key| split_option_ids.contains(key));
                 if is_split_choice {
                     row = row.flex_wrap().child(render_option_decision_badges(
                         is_recommended,
@@ -4676,8 +4669,8 @@ fn render_room_action_proposal_card_inner(
                         room_id: card.room_id.clone(),
                         card_id: card.card_id.clone(),
                         action_kind: kind,
-                        option_id: Some(option.option_id.clone()),
-                        params: option.params.clone(),
+                        option_id: option.map(|opt| opt.option_id.clone()),
+                        params: option.and_then(|opt| opt.params.clone()),
                         bot_id: card.bot_id.clone(),
                     };
                     row = row
@@ -4688,7 +4681,9 @@ fn render_room_action_proposal_card_inner(
                         });
                 }
 
-                if let Some(opt_claims) = ev_ctx.option_claims.get(&opt_key)
+                if let Some(opt_claims) = opt_key
+                    .as_ref()
+                    .and_then(|key| ev_ctx.option_claims.get(key))
                     && let Some(claims_el) = render_option_claims_section(opt_claims, palette)
                 {
                     options_col = options_col
@@ -5741,8 +5736,8 @@ mod tests {
         assert_eq!(expired_by_clock, RoomActionProposalState::Expired);
         assert!(!expired_by_clock.is_actionable());
 
-        let opts = resolve_room_action_proposal_options(&base_card);
-        let kinds: Vec<RoomActionKind> = opts.iter().map(|(k, _)| *k).collect();
+        let opts = proposed_room_options(&base_card);
+        let kinds: Vec<RoomActionKind> = room_action_rows(&opts).map(|(k, _)| k).collect();
         assert_eq!(
             kinds,
             vec![
@@ -5762,7 +5757,7 @@ mod tests {
             ])),
             ..base_card.clone()
         };
-        let spoofed_opts = resolve_room_action_proposal_options(&spoofed_label_card);
+        let spoofed_opts = proposed_room_options(&spoofed_label_card);
         assert_eq!(spoofed_opts[0].0, RoomActionKind::CreateNewProject);
         assert_eq!(spoofed_opts[0].1.label, "새 프로젝트 만들기");
         assert_eq!(spoofed_opts[0].1.description, None);
@@ -5771,9 +5766,43 @@ mod tests {
             options_json: None,
             ..base_card.clone()
         };
-        let empty_opts = resolve_room_action_proposal_options(&empty_opts_card);
-        assert_eq!(empty_opts.len(), 1);
-        assert_eq!(empty_opts[0].0, RoomActionKind::Dismiss);
+        let empty_opts = proposed_room_options(&empty_opts_card);
+        assert_eq!(
+            room_action_rows(&empty_opts).collect::<Vec<_>>(),
+            vec![(RoomActionKind::Dismiss, None)]
+        );
+        let ids = |card: &RoomOwnerCard| {
+            let proposed = proposed_room_options(card);
+            room_action_rows(&proposed)
+                .map(|(kind, opt)| (kind, opt.map(|v| v.option_id.clone())))
+                .collect::<Vec<_>>()
+        };
+        let collision = RoomOwnerCard {
+            options_json: Some(
+                json!([{"optionId":"dismiss","actionKind":"save_research_artifact","label":"저장"}]),
+            ),
+            ..base_card.clone()
+        };
+        assert_eq!(
+            ids(&collision),
+            vec![
+                (
+                    RoomActionKind::SaveResearchArtifact,
+                    Some("dismiss".to_string())
+                ),
+                (RoomActionKind::Dismiss, None)
+            ]
+        );
+        for id in ["dismiss", "close-card"] {
+            let explicit = RoomOwnerCard {
+                options_json: Some(json!([{"optionId":id,"actionKind":"dismiss","label":"닫기"}])),
+                ..base_card.clone()
+            };
+            assert_eq!(
+                ids(&explicit),
+                vec![(RoomActionKind::Dismiss, Some(id.to_string()))]
+            );
+        }
 
         assert_eq!(
             room_action_proposal_banner("기획 봇"),

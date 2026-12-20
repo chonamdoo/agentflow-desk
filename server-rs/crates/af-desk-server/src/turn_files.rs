@@ -36,7 +36,11 @@ impl Action {
     fn state(self, status: Option<&str>, pending: bool) -> State {
         match status {
             Some("completed" | "success" | "succeeded" | "applied") => {
-                if self == Self::Read { State::Read } else { State::Applied }
+                if self == Self::Read {
+                    State::Read
+                } else {
+                    State::Applied
+                }
             }
             Some("failed" | "declined" | "cancelled" | "rejected") => State::Failed,
             Some("in_progress" | "inProgress" | "pending" | "proposed") => self.pending(),
@@ -46,7 +50,11 @@ impl Action {
     }
 
     fn pending(self) -> State {
-        if self == Self::Read { State::Requested } else { State::Proposed }
+        if self == Self::Read {
+            State::Requested
+        } else {
+            State::Proposed
+        }
     }
 }
 
@@ -163,7 +171,9 @@ impl FileEvidence {
     ) -> Option<usize> {
         let call = call_id(call);
         if let Some(index) = call.and_then(|id| {
-            self.files.iter().position(|f| f.call.as_deref() == Some(id) && f.path == path)
+            self.files
+                .iter()
+                .position(|f| f.call.as_deref() == Some(id) && f.path == path)
         }) {
             return self.set_state(index, action, state);
         }
@@ -197,10 +207,14 @@ impl FileEvidence {
     }
 
     fn changes(&mut self, item: &Value, pending: bool) {
-        let Some(changes) = item["changes"].as_array() else { return; };
+        let Some(changes) = item["changes"].as_array() else {
+            return;
+        };
         self.truncated |= changes.len() > MAX_FILES;
         for change in changes.iter().take(MAX_FILES) {
-            let Some(path) = field(change, "path") else { continue; };
+            let Some(path) = field(change, "path") else {
+                continue;
+            };
             let kind = field(change, "change")
                 .or_else(|| field(change, "kind"))
                 .or_else(|| field(&change["kind"], "type"));
@@ -234,7 +248,9 @@ impl FileEvidence {
             Some("command_execution") => {
                 let output = match (field(event, "type"), item["exit_code"].as_i64()) {
                     (Some("item.completed"), Some(0))
-                        if item.get("status").is_none_or(|status| status == "completed") =>
+                        if item
+                            .get("status")
+                            .is_none_or(|status| status == "completed") =>
                     {
                         field(item, "command").and_then(codex_output::output_path)
                     }
@@ -258,7 +274,12 @@ impl FileEvidence {
                     if let Some(path) = field(action, "path")
                         && output.as_deref() != Some(path.trim_start_matches("./"))
                     {
-                        self.observe(field(item, "id"), path, Action::Read, Action::Read.state(status, pending));
+                        self.observe(
+                            field(item, "id"),
+                            path,
+                            Action::Read,
+                            Action::Read.state(status, pending),
+                        );
                     }
                 }
             }
@@ -278,42 +299,69 @@ impl FileEvidence {
             .or_else(|| field(&tool["function"], "name"));
         let action = match name {
             Some("Read" | "read_file") => Action::Read,
-            Some("Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit_file" | "write_file" | "replace") => Action::Edit,
+            Some(
+                "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "edit_file" | "write_file"
+                | "replace",
+            ) => Action::Edit,
             _ if field(tool, "toolKind") == Some("file_read") => Action::Read,
             _ => return,
         };
         let path = path_of(tool)
-            .or_else(|| ["input", "arguments", "args"].into_iter().find_map(|k| path_of(&tool[k])))
+            .or_else(|| {
+                ["input", "arguments", "args"]
+                    .into_iter()
+                    .find_map(|k| path_of(&tool[k]))
+            })
             .or_else(|| path_of(&tool["function"]["arguments"]));
         if let Some(path) = path {
-            self.observe(field(tool, "id"), path, action, action.state(field(tool, "status"), true));
+            self.observe(
+                field(tool, "id"),
+                path,
+                action,
+                action.state(field(tool, "status"), true),
+            );
         }
     }
 
     fn result_owner(&self, blocks: &[Value], result: &Value) -> Option<usize> {
-        let results = blocks.iter().enumerate().filter(|(_, b)| field(b, "type") == Some("tool_result"));
-        let explicit = result.get("tool_use_id").or_else(|| result.get("toolUseId"));
+        let results = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| field(b, "type") == Some("tool_result"));
+        let explicit = result
+            .get("tool_use_id")
+            .or_else(|| result.get("toolUseId"));
         let mut candidates = results.clone();
         let (first, _) = candidates.next()?;
         if explicit.is_none() && candidates.next().is_none() {
             return Some(first);
         }
         let mut matches = results.filter(|(_, block)| {
-            let Some(id) = call_id(field(block, "tool_use_id")) else { return false; };
+            let Some(id) = call_id(field(block, "tool_use_id")) else {
+                return false;
+            };
             if let Some(explicit) = explicit {
                 return explicit.as_str() == Some(id);
             }
-            path_of(result).is_some_and(|path| self.files.iter().any(|f| {
-                f.call.as_deref() == Some(id) && f.path == path
-            }))
+            path_of(result).is_some_and(|path| {
+                self.files
+                    .iter()
+                    .any(|f| f.call.as_deref() == Some(id) && f.path == path)
+            })
         });
         let (index, _) = matches.next()?;
         matches.next().is_none().then_some(index)
     }
 
     fn tool_result(&mut self, block: &Value, result: Option<&Value>) {
-        let Some(id) = call_id(field(block, "tool_use_id")) else { return; };
-        let Some(index) = self.files.iter().position(|f| f.call.as_deref() == Some(id)) else {
+        let Some(id) = call_id(field(block, "tool_use_id")) else {
+            return;
+        };
+        let Some(index) = self
+            .files
+            .iter()
+            .position(|f| f.call.as_deref() == Some(id))
+        else {
             return;
         };
         let action = self.files[index].action;
@@ -329,14 +377,19 @@ impl FileEvidence {
             },
             None => None,
         };
-        let Some(index) = self.set_state(index, action, action.state(Some("completed"), false)) else {
+        let Some(index) = self.set_state(index, action, action.state(Some("completed"), false))
+        else {
             return;
         };
         if let Some(path) = new_path {
             self.files[index].path = path;
         }
-        if action == Action::Read { return; }
-        let Some(result) = result else { return; };
+        if action == Action::Read {
+            return;
+        }
+        let Some(result) = result else {
+            return;
+        };
         if field(result, "type") == Some("create") {
             self.files[index].action = Action::Add;
         }
@@ -353,13 +406,18 @@ impl FileEvidence {
         }
         match field(event, "type") {
             Some("assistant" | "user") => {
-                let Some(blocks) = event.pointer("/message/content").and_then(Value::as_array) else { return; };
+                let Some(blocks) = event.pointer("/message/content").and_then(Value::as_array)
+                else {
+                    return;
+                };
                 let is_assistant = field(event, "type") == Some("assistant");
                 let result = event.get("tool_use_result").filter(|_| !is_assistant);
                 let owner = result.and_then(|r| self.result_owner(blocks, r));
                 for (index, block) in blocks.iter().enumerate() {
                     match (is_assistant, field(block, "type")) {
-                        (true, Some("tool_use" | "tool_call" | "function_call")) => self.tool_call(block),
+                        (true, Some("tool_use" | "tool_call" | "function_call")) => {
+                            self.tool_call(block)
+                        }
                         (false, Some("tool_result")) => {
                             self.tool_result(block, result.filter(|_| owner == Some(index)));
                         }
@@ -369,9 +427,19 @@ impl FileEvidence {
             }
             Some("tool_use" | "tool_call" | "function_call") => self.tool_call(event),
             _ => {
-                for key in ["toolCalls", "tool_calls", "toolUses", "tool_uses", "tools", "toolEvents", "tool_events"] {
+                for key in [
+                    "toolCalls",
+                    "tool_calls",
+                    "toolUses",
+                    "tool_uses",
+                    "tools",
+                    "toolEvents",
+                    "tool_events",
+                ] {
                     if let Some(tools) = event[key].as_array() {
-                        for tool in tools { self.tool_call(tool); }
+                        for tool in tools {
+                            self.tool_call(tool);
+                        }
                     }
                 }
             }
@@ -379,7 +447,9 @@ impl FileEvidence {
     }
 
     pub(crate) fn acp(&mut self, update: &Value) {
-        let Some(id) = call_id(field(update, "toolCallId")) else { return; };
+        let Some(id) = call_id(field(update, "toolCallId")) else {
+            return;
+        };
         let status = field(update, "status");
         let mut prior = self.pending_acp.get(id).copied();
         for index in 0..self.files.len() {
@@ -401,7 +471,10 @@ impl FileEvidence {
             _ => None,
         };
         let state_for = |action: Action| {
-            if status.is_none() && let Some((kind, state)) = prior && kind == action {
+            if status.is_none()
+                && let Some((kind, state)) = prior
+                && kind == action
+            {
                 return state;
             }
             action.state(status, true)
@@ -409,7 +482,9 @@ impl FileEvidence {
         let mut has_path = false;
         if let Some(content) = update["content"].as_array() {
             for diff in content.iter().filter(|d| field(d, "type") == Some("diff")) {
-                let Some(path) = field(diff, "path") else { continue; };
+                let Some(path) = field(diff, "path") else {
+                    continue;
+                };
                 let action = action.unwrap_or(Action::Edit);
                 has_path = true;
                 if let Some(index) = self.observe(Some(id), path, action, state_for(action))
@@ -419,7 +494,9 @@ impl FileEvidence {
                 }
             }
         }
-        let Some(action) = action else { return; };
+        let Some(action) = action else {
+            return;
+        };
         if let Some(locations) = update["locations"].as_array() {
             for loc in locations {
                 if let Some(path) = field(loc, "path") {
@@ -437,7 +514,8 @@ impl FileEvidence {
         } else if let Some(pending) = self.pending_acp.get_mut(id) {
             *pending = (action, state_for(action));
         } else if prior.is_none() && self.pending_acp.len() < MAX_FILES {
-            self.pending_acp.insert(id.to_owned(), (action, state_for(action)));
+            self.pending_acp
+                .insert(id.to_owned(), (action, state_for(action)));
         }
     }
 }
@@ -447,13 +525,23 @@ fn structured_patch(hunks: &Value) -> Option<(String, bool)> {
     let mut text = String::new();
     for hunk in hunks {
         let lines = hunk["lines"].as_array()?;
-        let header = format!("@@ -{},{} +{},{} @@", hunk["oldStart"].as_u64()?, hunk["oldLines"].as_u64()?, hunk["newStart"].as_u64()?, hunk["newLines"].as_u64()?);
+        let header = format!(
+            "@@ -{},{} +{},{} @@",
+            hunk["oldStart"].as_u64()?,
+            hunk["oldLines"].as_u64()?,
+            hunk["newStart"].as_u64()?,
+            hunk["newLines"].as_u64()?
+        );
         for line in std::iter::once(Some(header.as_str())).chain(lines.iter().map(Value::as_str)) {
             let line = line?;
-            if text.len() == MAX_PATCH { return Some((text, true)); }
+            if text.len() == MAX_PATCH {
+                return Some((text, true));
+            }
             let kept = prefix(line, MAX_PATCH - text.len() - 1);
             writeln!(&mut text, "{kept}").ok()?;
-            if kept.len() < line.len() { return Some((text, true)); }
+            if kept.len() < line.len() {
+                return Some((text, true));
+            }
         }
     }
     Some((text, false))
@@ -484,7 +572,11 @@ mod tests {
             }
             let mut evidence = FileEvidence::default();
             evidence.codex(&json!({"type":kind, "item":item}));
-            assert_eq!(evidence.has_records(), expected, "{kind} {status:?} {exit:?}");
+            assert_eq!(
+                evidence.has_records(),
+                expected,
+                "{kind} {status:?} {exit:?}"
+            );
         }
     }
 
@@ -516,15 +608,32 @@ mod tests {
             json!({"path": format!("src/file{n}"), "kind":"update", "diff": if n < 7 { large.as_str() } else { "" }})
         }).collect::<Vec<_>>();
         let line = json!({"type":"item.completed","item":{"type":"file_change","id":"i1","status":"completed","changes":changes}});
-        let (out, files) = capture_test_cli_stream("codex", &format!("{line}\n{{\"last_agent_message\":\"ok\"}}"));
+        let (out, files) = capture_test_cli_stream(
+            "codex",
+            &format!("{line}\n{{\"last_agent_message\":\"ok\"}}"),
+        );
         assert_eq!(out.text, "ok");
         let evidence = files.unwrap();
         assert_eq!(evidence["truncated"], true);
         let files = evidence["files"].as_array().unwrap();
         assert_eq!(files.len(), MAX_FILES);
-        assert_eq!(files.last().unwrap()["path"], format!("src/file{}", MAX_FILES - 1));
-        assert!(files.iter().all(|f| f["patch"].as_str().is_none_or(|p| p.len() <= MAX_PATCH)));
-        assert!(files.iter().filter_map(|f| f["patch"].as_str()).map(str::len).sum::<usize>() <= MAX_TURN_PATCH);
+        assert_eq!(
+            files.last().unwrap()["path"],
+            format!("src/file{}", MAX_FILES - 1)
+        );
+        assert!(
+            files
+                .iter()
+                .all(|f| f["patch"].as_str().is_none_or(|p| p.len() <= MAX_PATCH))
+        );
+        assert!(
+            files
+                .iter()
+                .filter_map(|f| f["patch"].as_str())
+                .map(str::len)
+                .sum::<usize>()
+                <= MAX_TURN_PATCH
+        );
         assert_eq!(files[0]["patch"].as_str().unwrap().len(), 4095);
         assert_eq!(files[0]["patchTruncated"], true);
         assert!(files[6].get("patch").is_none());

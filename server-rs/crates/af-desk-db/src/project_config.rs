@@ -374,7 +374,10 @@ fn read_bounded_config_file(project_path: &Path, dir_name: &str, rel_path: &str)
             code: "file_too_large",
             ..
         }) => {
-            return ProbeResult::Error(too_large_diag(rel_path, MAX_PROJECT_CONFIG_BYTES as u64 + 1));
+            return ProbeResult::Error(too_large_diag(
+                rel_path,
+                MAX_PROJECT_CONFIG_BYTES as u64 + 1,
+            ));
         }
         Err(SkillBundleError::Rejected {
             code: "non_regular_file",
