@@ -15630,11 +15630,12 @@ impl DeskApp {
     fn workspace_rail_width(&self, viewport: f32) -> f32 {
         use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
         if self.center_mode == CenterMode::Settings {
-            if self.show_settings_index() || (self.show_sidebar && !self.settings_single_column) {
-                rail_width(viewport)
-            } else {
-                0.
-            }
+            settings_rail_width(
+                viewport,
+                self.show_sidebar,
+                self.settings_single_column,
+                self.settings_detail_open,
+            )
         } else if matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
             let visible = if viewport < DESKTOP_RAIL_MIN {
                 self.narrow_start_rail_expanded
@@ -19007,14 +19008,13 @@ impl DeskApp {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let page = self.settings_page;
-        let mut nav = div()
+        let head = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(space::S1U))
             .p(px(space::S3U))
-            .border_t_1()
-            .border_color(rgba(palette.line))
+            .flex_shrink_0()
             .child(
                 ui_components::render_navigation_item(
                     "settings-workspace",
@@ -19061,6 +19061,13 @@ impl DeskApp {
                     }
                 })),
             );
+        let mut nav = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1U))
+            .px(px(space::S3U))
+            .pb(px(space::S3U));
         let parallel_review_ok = desk_protocol::is_capability_available(
             self.capabilities.as_ref(),
             desk_protocol::CapabilityId::AfParallelReview,
@@ -19104,7 +19111,18 @@ impl DeskApp {
                 })),
             );
         }
-        nav
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(head)
+            .child(ui_components::render_block_scroll_viewport(
+                "settings-navigation",
+                &self.settings_navigation_scroll,
+                nav,
+            ))
     }
 
     fn settings_keyboard_scope(&self, panel: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
@@ -20469,18 +20487,19 @@ impl DeskApp {
         let models_open = self.center_mode == CenterMode::Settings
             && !self.show_settings_index()
             && self.settings_page == SettingsPage::Native(SettingsTab::Models);
-        let subscriptions = if rail_width > 0. || models_open {
-            subscription_rail::groups(
-                &self.provider_accounts_state,
-                &mut meters,
-                self.active_session_id
-                    .as_ref()
-                    .and_then(|id| self.sessions_meta.get(id))
-                    .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
-            )
-        } else {
-            Vec::new()
-        };
+        let subscriptions =
+            if (rail_width > 0. && self.center_mode != CenterMode::Settings) || models_open {
+                subscription_rail::groups(
+                    &self.provider_accounts_state,
+                    &mut meters,
+                    self.active_session_id
+                        .as_ref()
+                        .and_then(|id| self.sessions_meta.get(id))
+                        .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
+                )
+            } else {
+                Vec::new()
+            };
         let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
         let footer_height = status_bar_height(
             self.server_error.is_some()
@@ -20502,6 +20521,19 @@ impl DeskApp {
             visible,
             footer_height,
         }
+    }
+}
+
+fn settings_rail_width(
+    viewport: f32,
+    show_sidebar: bool,
+    single_column: bool,
+    detail_open: bool,
+) -> f32 {
+    match (single_column, detail_open, show_sidebar) {
+        (true, false, _) => viewport,
+        (false, _, true) => theme::project_home_layout::rail_width(viewport),
+        _ => 0.,
     }
 }
 
@@ -21845,6 +21877,8 @@ impl Render for DeskApp {
             footer_height,
         } = self.shell_footer_layout(viewport_width, confirm_count);
         if self.root_modal_open()
+            || (self.center_mode == CenterMode::Settings
+                && self.open_subscription != Some(subscription_rail::Selection::All))
             || (!models_open && self.open_subscription == Some(subscription_rail::Selection::All))
             || self
                 .open_subscription
@@ -21905,6 +21939,10 @@ impl Render for DeskApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusTasks, window, cx| {
+                if this.center_mode == CenterMode::Settings {
+                    this.find_settings(cx);
+                    return;
+                }
                 this.task_pane.update(cx, |p, _| {
                     p.filter_focused = false;
                 });
@@ -22018,17 +22056,22 @@ impl Render for DeskApp {
             .child(
                 render_fill_row_clip()
                     .when(rail_width > 0., |d| {
-                        let navigation = (self.center_mode == CenterMode::Settings).then(|| {
-                            (
-                                self.render_settings_navigation(palette, cx),
-                                self.settings_navigation_scroll.clone(),
-                            )
-                        });
-                        let strip = self.subscription_strip(&subscriptions, visible, palette, cx);
-                        let sidebar = self.task_pane.update(cx, |pane, cx| {
-                            pane.render_sidebar(window, cx, navigation, Some(strip))
+                        let sidebar = if self.center_mode == CenterMode::Settings {
+                            let navigation = self.render_settings_navigation(palette, cx);
+                            self.task_pane
+                                .read(cx)
+                                .sidebar_shell()
+                                .id("settings-sidebar")
+                                .child(navigation)
                                 .into_any_element()
-                        });
+                        } else {
+                            let strip =
+                                self.subscription_strip(&subscriptions, visible, palette, cx);
+                            self.task_pane.update(cx, |pane, cx| {
+                                pane.render_sidebar(window, cx, Some(strip))
+                                    .into_any_element()
+                            })
+                        };
                         d.child(
                             div()
                                 .w(px(rail_width))
@@ -26564,6 +26607,27 @@ mod tests {
         assert!(!models.uses_wide_content(split, 0.));
         assert!(!SettingsLink::current(SettingsPage::Usage).uses_wide_content(split, rail));
         assert_eq!(models.heading(), "설정 / 작업 공간");
+    }
+
+    #[test]
+    fn settings_index_owns_the_narrow_column_until_a_page_opens() {
+        for visible in [true, false] {
+            for width in [390., 720., 1280.] {
+                assert_eq!(settings_rail_width(width, visible, true, false), width);
+                assert_eq!(settings_rail_width(width, visible, true, true), 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn settings_detail_switches_keep_one_desktop_rail_and_respect_collapse() {
+        for detail in [true, false] {
+            assert_eq!(
+                settings_rail_width(1280., true, false, detail),
+                theme::project_home_layout::rail_width(1280.)
+            );
+            assert_eq!(settings_rail_width(1280., false, false, detail), 0.);
+        }
     }
 
     #[test]

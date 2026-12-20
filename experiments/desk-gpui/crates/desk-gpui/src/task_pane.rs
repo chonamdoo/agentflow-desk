@@ -1423,30 +1423,13 @@ fn session_status_spec(status: &str) -> StatusBadgeSpec {
 
 impl Render for TaskListPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_sidebar(window, cx, None, None)
+        self.render_sidebar(window, cx, None)
     }
 }
 
 impl TaskListPane {
-    pub(crate) fn render_sidebar(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        navigation: Option<(gpui::Div, ScrollHandle)>,
-        subscription: Option<crate::subscription_rail::SubscriptionFooter>,
-    ) -> impl IntoElement + use<> {
-        let is_focused = self.focus_handle.is_focused(window);
+    pub(crate) fn sidebar_shell(&self) -> gpui::Div {
         let palette = ThemePalette::for_mode(self.theme_mode);
-        let query = self.filter_composer.text().trim().to_ascii_lowercase();
-        let has_query = !query.is_empty();
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let filter_active = is_focused && self.filter_focused;
-        let filter_caret_visible = CursorBlink::sync(
-            self,
-            |v| &mut v.cursor_blink,
-            filter_active && window.is_window_active(),
-            cx,
-        );
         let on_brand_home = self.callbacks.on_select_home.clone();
 
         let brand_header_pad_left = if crate::theme::TRAFFIC_LIGHT_INSET_PX > 0.0 {
@@ -1489,6 +1472,37 @@ impl TaskListPane {
                             .child("AgentFlow"),
                     ),
             );
+
+        div()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .size_full()
+            .overflow_hidden()
+            .bg(palette.sidebar_bg())
+            .border_r_1()
+            .border_color(rgba(palette.line))
+            .child(brand_header)
+    }
+
+    pub(crate) fn render_sidebar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        subscription: Option<crate::subscription_rail::SubscriptionFooter>,
+    ) -> impl IntoElement + use<> {
+        let is_focused = self.focus_handle.is_focused(window);
+        let palette = ThemePalette::for_mode(self.theme_mode);
+        let query = self.filter_composer.text().trim().to_ascii_lowercase();
+        let has_query = !query.is_empty();
+        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
+        let filter_active = is_focused && self.filter_focused;
+        let filter_caret_visible = CursorBlink::sync(
+            self,
+            |v| &mut v.cursor_blink,
+            filter_active && window.is_window_active(),
+            cx,
+        );
 
         let search_trigger =
             div()
@@ -1718,7 +1732,8 @@ impl TaskListPane {
         let nav_height = Rc::clone(&self.sidebar_nav_height);
         let body_measure = Rc::clone(&self.sidebar_body_measure);
 
-        let mut root = div()
+        let mut root = self
+            .sidebar_shell()
             .when(!has_query, |el| {
                 el.on_children_prepainted(move |children, window, _| {
                     if children.len() < 2 {
@@ -1750,15 +1765,6 @@ impl TaskListPane {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .size_full()
-            .overflow_hidden()
-            .bg(palette.sidebar_bg())
-            .border_r_1()
-            .border_color(rgba(palette.line))
-            .child(brand_header)
             .child(search_trigger);
 
         if let Some(err) = &self.error_message {
@@ -1964,21 +1970,6 @@ impl TaskListPane {
                 }
             })
             .child(primary_nav);
-
-        if let Some((links, handle)) = navigation {
-            return root
-                .child(crate::ui_components::render_block_scroll_viewport(
-                    "settings-navigation",
-                    &handle,
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .child(nav_slot)
-                        .child(links),
-                ))
-                .child(footer);
-        }
 
         let mut flat_nav = div()
             .w_full()
