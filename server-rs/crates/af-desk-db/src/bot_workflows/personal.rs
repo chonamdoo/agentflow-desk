@@ -145,8 +145,10 @@ impl DeskDb {
             let sha = jstr(&def, "definitionSha256");
             let generation = if has_row(tx, "workflow_runs", "workflow_run_id", &rid)? {
                 let (run, state) = RunState::load(tx, &rid)?;
-                if run["status"] != "PENDING"
-                    || state.bot_id != who.bot
+                if run["status"] != "PENDING" {
+                    return Err(cf("workflow_run_exists","This run is active or has ended. Start a new run.".into()));
+                }
+                if state.bot_id != who.bot
                     || state.wf_id != wf
                     || state.policy_epoch != ep
                     || run["definitionVersion"] != ver

@@ -85,10 +85,9 @@ async fn only_approved_read_and_filter_can_complete_without_persisting_mail() {
     ] {
         assert!(!format!("{steps} {response}").contains(marker));
     }
-    assert_eq!(
-        send(&s, Method::POST, RUN, run).await.0,
-        StatusCode::CONFLICT
-    );
+    let duplicate = send(&s, Method::POST, RUN, run).await;
+    assert_eq!(duplicate.0, StatusCode::CONFLICT);
+    assert_eq!(duplicate.1["error"]["code"], "workflow_run_exists");
     assert_eq!(provider.calls.lock().unwrap().len(), 3);
     drop(db);
     s.shutdown().await;
@@ -97,7 +96,7 @@ async fn only_approved_read_and_filter_can_complete_without_persisting_mail() {
 
 #[tokio::test]
 async fn late_result_cannot_advance_after_revocation_or_stop() {
-    for action in ["regrant", "stop", "cancel", "edit"] {
+    for action in ["regrant", "stop", "cancel", "edit", "host"] {
         let root = temp_root("workflow-stop");
         let (s, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
         let provider = gmail::provider(&s).await;
@@ -109,7 +108,10 @@ async fn late_result_cannot_advance_after_revocation_or_stop() {
         );
         let change = async {
             provider.entered.notified().await;
-            if action == "cancel" {
+            if action == "host" {
+                move_to_remote(&db);
+                assert_eq!(capability(&s).await, "unavailable");
+            } else if action == "cancel" {
                 db.cancel_workflow_run("late").unwrap();
             } else if action == "edit" {
                 db.update_bot_workflow_definition(
@@ -339,6 +341,15 @@ async fn stored_legacy_definitions_and_other_scopes_do_not_inherit_approval() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn move_to_remote(db: &af_desk_db::DeskDb) {
+    db.upsert_exec_host(
+        &json!({"hostId":"remote-workflow","kind":"ssh","label":"Remote","address":"192.0.2.1"}),
+    )
+    .unwrap();
+    db.update_bot("bot-mail", &json!({"execHostId":"remote-workflow"}))
+        .unwrap();
+}
+
 #[tokio::test]
 async fn remote_execution_host_cannot_receive_local_permission() {
     let root = temp_root("workflow-host");
@@ -346,14 +357,36 @@ async fn remote_execution_host_cannot_receive_local_permission() {
     let provider = gmail::provider(&s).await;
     let id = setup(&s, "workflow", false).await;
     let db = s.state().db.clone().unwrap();
-    db.upsert_exec_host(
-        &json!({"hostId":"remote-workflow","kind":"ssh","label":"Remote","address":"192.0.2.1"}),
-    )
-    .unwrap();
-    db.update_bot("bot-mail", &json!({"execHostId":"remote-workflow"}))
-        .unwrap();
+    assert_eq!(
+        send(&s, Method::PUT, GRANT, permission(&id, true)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(capability(&s).await, "available");
+    move_to_remote(&db);
+    assert_eq!(capability(&s).await, "unavailable");
+    let run = send(&s, Method::POST, RUN, json!({"workflowRunId":"remote"})).await;
+    assert_eq!(run.0, StatusCode::SERVICE_UNAVAILABLE, "{}", run.1);
+    assert_eq!(run.1["error"]["code"], "capability_unavailable");
+    assert!(db.list_workflow_steps("remote").is_err());
     let denied = send(&s, Method::PUT, GRANT, permission(&id, true)).await;
     assert_eq!(denied.1["error"]["code"], "host_unavailable", "{denied:?}");
+    let boot = db.start_personal_workflow_server().unwrap();
+    let who = af_desk_db::personal_connections::ReadPrincipal {
+        owner: db.oauth_owner(false).unwrap().account,
+        bot: "bot-mail".into(),
+        device: af_desk_db::bot_workflows::personal::device(
+            &db.get_bot_workflow_definition("bot-mail", "mail-filter")
+                .unwrap(),
+        ),
+        context: af_desk_db::personal_connections::ReadContext::Workflow("mail-filter".into()),
+    };
+    assert!(matches!(
+        db.begin_personal_workflow(&boot, &id, who, Some("remote")),
+        Err(af_desk_db::DbError::InvalidInput {
+            code: "host_unavailable",
+            ..
+        })
+    ));
     assert_eq!(capability(&s).await, "unavailable");
     assert!(provider.calls.lock().unwrap().is_empty());
     drop(db);
@@ -473,6 +506,19 @@ async fn only_local_owner_may_grant_or_execute_and_direct_scope_never_borrows_th
     }
     assert_eq!(capability(&s).await, "available");
     assert!(provider.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        send(&s, Method::PUT, GRANT, permission(&id, false)).await.0,
+        StatusCode::OK
+    );
+    let boot = db.start_personal_workflow_server().unwrap();
+    assert!(matches!(
+        db.begin_personal_workflow(&boot, &id, who, Some("direct-only")),
+        Err(af_desk_db::DbError::Forbidden {
+            code: "personal_read_denied",
+            ..
+        })
+    ));
+    assert!(db.list_workflow_steps("direct-only").is_err());
     drop(state);
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
