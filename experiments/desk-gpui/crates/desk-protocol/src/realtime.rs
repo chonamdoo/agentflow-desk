@@ -644,6 +644,10 @@ impl RealtimeLoop {
                     return Ok(());
                 }
                 let bound = self.client.set_ws_connection_id(connection_id.as_deref());
+                if *self.shutdown_rx.borrow() || self.client.gate().is_revoked() {
+                    self.client.clear_ws_connection_id();
+                    return Ok(());
+                }
                 self.set_connection(ConnectionState::Open);
                 let from_seq = self.state_tx.borrow().last_seq;
                 self.send_subscribe(write, from_seq).await?;

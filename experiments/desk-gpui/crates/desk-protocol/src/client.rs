@@ -4279,7 +4279,7 @@ mod tests {
                 ),
                 (
                     "403 Forbidden",
-                    json!({"code": "readonly_forbidden"}).to_string(),
+                    json!({"error": {"code": "readonly_forbidden"}}).to_string(),
                 ),
             ];
             let mut captured = Vec::new();
