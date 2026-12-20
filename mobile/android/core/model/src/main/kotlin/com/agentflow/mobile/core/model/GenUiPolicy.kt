@@ -145,6 +145,7 @@ data class GenUiPayload(
     val unverifiedOverflow: Int = 0,
     val triangulation: DecisionTriangulation? = null,
     val groundingSkipped: Int = 0,
+    val sessionInput: Boolean = false,
 ) {
     val blockClaims: DecisionOptionClaims
         get() = DecisionOptionClaims(impact = impact, pros = pros, cons = cons)
@@ -503,7 +504,7 @@ object A2UiSurfaceValidator {
         RegexOption.IGNORE_CASE,
     )
 
-    fun validate(surface: A2UiSurface): A2UiValidationResult {
+    fun validate(surface: A2UiSurface, session: Boolean = false): A2UiValidationResult {
         if (surface.components.isEmpty()) {
             return A2UiValidationResult.Rejected("invalid_surface", "Empty A2UI components", "유효하지 않은 A2UI 블록입니다.")
         }
@@ -544,6 +545,9 @@ object A2UiSurfaceValidator {
         }
         val column = cardChildren[0]
 
+        if (session) {
+            sessionInput(column, byId, surface.dataModel, fallbackText)?.let { return it }
+        }
         tryForm(column, byId, surface.dataModel, fallbackText)?.let { return it }
         tryTable(column, byId, surface.dataModel, fallbackText)?.let { return checkTitle(it, fallbackText) }
         tryPreviewCard(column, byId, surface.dataModel, fallbackText)?.let { return checkTitle(it, fallbackText) }
@@ -630,6 +634,49 @@ object A2UiSurfaceValidator {
             return false
         }
         return walk(rootId)
+    }
+
+    private fun sessionInput(
+        column: A2UiComponentNode,
+        byId: Map<String, A2UiComponentNode>,
+        model: Map<String, Any?>,
+        fallback: String,
+    ): A2UiValidationResult? {
+        val nodes = childrenOf(column, byId)
+        val button = nodes.lastOrNull()?.takeIf { it.component == "Button" } ?: return null
+        val action = button.props["action"] as? Map<*, *> ?: return null
+        val event = action["event"] as? Map<*, *> ?: return null
+        val name = event["name"] as? String ?: return null
+        if (name != "choice.submit" && name != "form.submit") return null
+        val invalid = A2UiValidationResult.Rejected("invalid_composition", "Invalid session input", fallback)
+        if (action.size != 1 || nodes.size != column.childIds().size || nodes.distinctBy { it.id }.size != nodes.size) return invalid
+        val caption = childrenOf(button, byId).singleOrNull()?.takeIf { it.component == "Text" } ?: return invalid
+        val label = nodeText(caption, model).ifBlank { return invalid }
+        val headings = nodes.takeWhile { it.component == "Text" }
+        val title = headings.joinToString("\n") { nodeText(it, model) }.trim().ifBlank { return invalid }
+        val controls = nodes.drop(headings.size).dropLast(1)
+        val valid = if (name == "form.submit") {
+            if (controls.isEmpty() || controls.any { it.component != "TextField" }) return invalid
+            val form = tryForm(column, byId, model, fallback)
+            if (form !is A2UiValidationResult.Valid) return form ?: invalid
+            if (form.payload.fields.map { it.label }.distinct().size != controls.size) return invalid
+            form.copy(title = title, payload = form.payload.copy(sessionInput = true))
+        } else {
+            val picker = controls.singleOrNull()?.takeIf { it.component == "ChoicePicker" } ?: return invalid
+            val raw = picker.props["options"] as? List<*> ?: return invalid
+            val options = raw.map {
+                val option = it as? Map<*, *> ?: return invalid
+                val id = (option["id"] as? String)?.trim()?.takeIf(String::isNotEmpty) ?: return invalid
+                val text = (option["label"] as? String)?.trim()?.takeIf(String::isNotEmpty) ?: return invalid
+                GenUiSelectOption(id, text)
+            }
+            if (options.isEmpty() || options.distinctBy { it.id }.size != raw.size || options.distinctBy { it.title }.size != raw.size) return invalid
+            A2UiValidationResult.Valid(
+                GenUiAllowedKind.SELECT_LIST, title, label,
+                GenUiPayload(options = options.toImmutableList(), fallbackText = fallback, sessionInput = true),
+            )
+        }
+        return relabel(valid, title, label)
     }
 
     private fun tryChoiceList(
