@@ -936,7 +936,7 @@ object InlineA2UiFences {
         return if (lines.size > 1 && lines.last().isEmpty()) lines.dropLast(1) else lines
     }
 
-    private fun scan(lines: List<String>): List<InlineA2UiFence> {
+    private fun scan(lines: List<String>, onCode: (Int, Int) -> Unit = { _, _ -> }): List<InlineA2UiFence> {
         val fences = mutableListOf<InlineA2UiFence>()
         var open: Open? = null
         var openLine = 0
@@ -951,6 +951,7 @@ object InlineA2UiFences {
                     code.clear()
                 }
             } else if (isClose(trimmed, current)) {
+                onCode(openLine, number + 1)
                 if (current.isTarget) fences += InlineA2UiFence(fences.size, code.joinToString("\n"), openLine, number)
                 open = null
                 code.clear()
@@ -959,20 +960,69 @@ object InlineA2UiFences {
             }
         }
         val tail = open
+        if (tail != null) onCode(openLine, lines.size)
         if (tail != null && tail.isTarget) fences += InlineA2UiFence(fences.size, code.joinToString("\n"), openLine, lines.lastIndex)
         return fences
     }
 
     fun extract(text: String): List<InlineA2UiFence> = scan(splitLines(text))
 
+    private val openingTag = Regex("<a2ui(-json)?>")
+
+    private fun tagRanges(source: String, code: List<IntRange>): List<IntRange> {
+        val ranges = mutableListOf<IntRange>()
+        var cursor = 0
+        var nextCode = 0
+        while (cursor < source.length) {
+            val open = openingTag.find(source, cursor) ?: break
+            val start = open.range.first
+            while (nextCode < code.size && code[nextCode].last < start) nextCode++
+            if (nextCode < code.size && start in code[nextCode]) {
+                cursor = code[nextCode].last + 1
+                continue
+            }
+            if (ranges.size >= 8) return emptyList()
+            val close = if (open.value == "<a2ui>") "</a2ui>" else "</a2ui-json>"
+            val end = source.indexOf(close, open.range.last + 1)
+            if (end < 0) return emptyList()
+            cursor = end + close.length
+            ranges += start until cursor
+        }
+        return ranges
+    }
+
     fun strip(text: String, indices: Collection<Int>): String {
         if (indices.isEmpty()) return text
         val lines = splitLines(text)
-        val removed = BooleanArray(lines.size)
-        scan(lines).forEach { fence ->
-            if (fence.index in indices) for (n in fence.firstLine..fence.lastLine) removed[n] = true
+        val source = lines.joinToString("\n")
+        val starts = IntArray(lines.size + 1)
+        lines.forEachIndexed { n, line -> starts[n + 1] = minOf(source.length, starts[n] + line.length + 1) }
+        val code = mutableListOf<IntRange>()
+        val fences = scan(lines) { start, end -> code += starts[start] until starts[end] }
+        val removed = mutableListOf<IntRange>()
+        var tail = lines.size
+        for (fence in fences.asReversed()) {
+            if (fence.index !in indices) continue
+            if (fence.lastLine + 1 == tail) {
+                tail = fence.firstLine
+            } else {
+                removed += starts[fence.firstLine] until starts[fence.lastLine + 1]
+            }
         }
-        return lines.filterIndexed { n, _ -> !removed[n] }.joinToString("\n")
+        if (tail < lines.size) removed += maxOf(0, starts[tail] - 1) until source.length
+        if (indices.any { it >= fences.size } && text.toByteArray().size <= 8 * 65_536) {
+            tagRanges(source, code).forEachIndexed { offset, range ->
+                if (fences.size + offset in indices) removed += range
+            }
+        }
+        return buildString {
+            var cursor = 0
+            for (range in removed.sortedBy { it.first }) {
+                if (cursor < range.first) append(source, cursor, range.first)
+                cursor = maxOf(cursor, range.last + 1)
+            }
+            append(source, cursor, source.length)
+        }
     }
 }
 

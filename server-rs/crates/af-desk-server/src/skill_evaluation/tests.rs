@@ -309,3 +309,92 @@ fn approved_import_reserves_the_final_slot_across_idle_ticks() {
     assert_eq!(state["history"][0]["reason"], "records");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn with_mcp(i: usize, status: &str, hash: &str) -> Value {
+    let mut v = rows(i);
+    for row in v
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|r| r["arm"] == "post")
+    {
+        row["mcp"] = json!({"skillId":"diagnosing-bugs","skillHash":hash,"status":status});
+    }
+    v
+}
+
+#[test]
+fn mcp_read_and_catalog_only_observations_do_not_affect_legacy_recommendations() {
+    let mut s = fixture();
+    let hash = digest(&"one");
+    for i in 0..16 {
+        let b = batch(&s, with_mcp(i, "read", &hash));
+        assert!(b.valid(&s.config, &s.batches));
+        s.batches.push(b);
+    }
+    let only = result(&s);
+    assert_eq!(only["pairs"], 32);
+    assert_eq!(only["decision"], "insufficient");
+    assert_eq!(only["rounds"], 0);
+    let mut v = with_mcp(16, "failed", &hash);
+    v[3]["mcp"]["status"] = json!("listed");
+    s.batches.push(batch(&s, v));
+    s.batches
+        .push(batch(&s, with_mcp(17, "read", &digest(&"two"))));
+    s.batches.push(batch(&s, rows(18)));
+    let results = json!(score::evaluate(
+        &s.config.providers,
+        &s.signals.models,
+        &s.batches,
+        &s.signals.binding()
+    ));
+    let groups = results.as_array().unwrap();
+    assert_eq!(groups.len(), 5);
+    assert!(groups.iter().all(|g| g["decision"] == "insufficient"));
+    assert_eq!(
+        groups
+            .iter()
+            .filter(|g| g["mcp"]["status"] == "read")
+            .count(),
+        2
+    );
+    for status in ["failed", "listed"] {
+        let trial = groups
+            .iter()
+            .find(|g| g["mcp"]["status"] == status)
+            .unwrap();
+        assert_eq!(trial["pairs"], 1);
+    }
+    assert_eq!(groups[0]["pairs"], 2);
+    assert!(groups[0].get("mcp").is_none());
+    assert!(
+        json!(&s.batches.last().unwrap().rows)[1]
+            .get("mcp")
+            .is_none()
+    );
+}
+
+#[test]
+fn reject_unpaired_mcp_metadata_and_unknown_status() {
+    let s = fixture();
+    let valid = with_mcp(1, "read", &digest(&"one"));
+    let mut pre = valid.clone();
+    pre[0]["mcp"] = valid[1]["mcp"].clone();
+    assert!(!batch(&s, pre).valid(&s.config, &[]));
+    let mut partial = valid.clone();
+    partial[1].as_object_mut().unwrap().remove("mcp");
+    assert!(!batch(&s, partial).valid(&s.config, &[]));
+    for field in ["skillId", "skillHash"] {
+        let mut changed = valid.clone();
+        changed[1]["mcp"][field] = json!("..");
+        assert!(!batch(&s, changed).valid(&s.config, &[]));
+    }
+    let mut mixed = valid.clone();
+    mixed[1]["mcp"]["skillHash"] = json!(digest(&"other"));
+    assert!(!batch(&s, mixed).valid(&s.config, &[]));
+    let mut unknown = valid;
+    unknown[1]["mcp"]["status"] = json!("called");
+    assert!(serde_json::from_value::<Vec<Row>>(unknown.clone()).is_err());
+    unknown[1]["mcp"] = Value::Null;
+    assert!(serde_json::from_value::<Vec<Row>>(unknown).is_err());
+}
