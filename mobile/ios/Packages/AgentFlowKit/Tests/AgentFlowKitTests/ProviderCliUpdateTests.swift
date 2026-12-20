@@ -60,6 +60,28 @@ final class ProviderCliUpdateTests: XCTestCase {
             from: Data(json.utf8)
         )
         XCTAssertNil(envelope.cliUpdateSummary)
+
+        let missingDisplayStateJson = """
+        {
+          "cliUpdateSummary": [
+            {
+              "provider": "codex",
+              "currentVersion": "0.179.0",
+              "latestVersion": "0.179.0",
+              "checkStatus": "up_to_date",
+              "checkedAt": "2026-12-20T01:00:00Z"
+            }
+          ]
+        }
+        """
+        let missingStateEnvelope = try JSONDecoder().decode(
+            UpdatesCliUpdateSummaryEnvelopeDTO.self,
+            from: Data(missingDisplayStateJson.utf8)
+        )
+        let mapped = (missingStateEnvelope.cliUpdateSummary ?? []).compactMap { $0.toDomain() }
+        XCTAssertEqual(mapped.count, 1)
+        XCTAssertEqual(mapped[0].checkStatus, .checkOnHost)
+        XCTAssertEqual(mapped[0].checkStatus.labelKo, "컴퓨터에서 확인")
     }
 
     func testUnknownCheckStatusAndOutcomeFallBackSafely() {

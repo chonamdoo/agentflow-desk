@@ -296,7 +296,13 @@ async fn real_server_provider_cli_update_polls_to_idle_and_reinstall_surfaces_ex
         .set_provider_cli_auto_update("claude", true)
         .await
         .expect("owner PATCH /api/settings providers.cliAutoUpdate enabled=true");
-    let auto_on_state = auto_on.auto_update.expect("autoUpdate status present");
+    assert!(auto_on.enabled);
+    assert!(auto_on.refresh_error.is_none());
+    let auto_on_state = auto_on
+        .status
+        .expect("refreshed status")
+        .auto_update
+        .expect("autoUpdate status present");
     assert!(auto_on_state.enabled);
     assert!(!auto_on_state.effective_enabled);
 
@@ -304,7 +310,13 @@ async fn real_server_provider_cli_update_polls_to_idle_and_reinstall_surfaces_ex
         .set_provider_cli_auto_update("claude", false)
         .await
         .expect("owner PATCH /api/settings providers.cliAutoUpdate enabled=false");
-    let auto_off_state = auto_off.auto_update.expect("autoUpdate status present");
+    assert!(!auto_off.enabled);
+    assert!(auto_off.refresh_error.is_none());
+    let auto_off_state = auto_off
+        .status
+        .expect("refreshed status")
+        .auto_update
+        .expect("autoUpdate status present");
     assert!(!auto_off_state.enabled);
 
     let http = reqwest::Client::new();

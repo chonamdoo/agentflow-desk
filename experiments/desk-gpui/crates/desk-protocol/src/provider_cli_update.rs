@@ -12,6 +12,13 @@ use crate::af_ops::AfOperationResult;
 use crate::client::{DeskClient, decode_json_response};
 use crate::error::DeskError;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderCliAutoUpdateSaveOutcome {
+    pub enabled: bool,
+    pub status: Option<ProviderCliUpdateStatus>,
+    pub refresh_error: Option<String>,
+}
+
 pub fn format_provider_cli_update_error(err: &DeskError) -> String {
     match err {
         DeskError::HttpStatus { message, .. } => format_provider_cli_update_error_body(message),
@@ -144,7 +151,7 @@ impl DeskClient {
         &self,
         provider_id: &str,
         enabled: bool,
-    ) -> Result<ProviderCliUpdateStatus, DeskError> {
+    ) -> Result<ProviderCliAutoUpdateSaveOutcome, DeskError> {
         let settings_url = self.config().http_url("api/settings")?;
         let patch = json!({
             "providers": {
@@ -162,7 +169,18 @@ impl DeskClient {
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let _saved: serde_json::Value = decode_json_response(response).await?;
-        self.get_provider_cli_update(provider_id).await
+        match self.get_provider_cli_update(provider_id).await {
+            Ok(status) => Ok(ProviderCliAutoUpdateSaveOutcome {
+                enabled,
+                status: Some(status),
+                refresh_error: None,
+            }),
+            Err(err) => Ok(ProviderCliAutoUpdateSaveOutcome {
+                enabled,
+                status: None,
+                refresh_error: Some(format_provider_cli_update_error(&err)),
+            }),
+        }
     }
 
     pub async fn reinstall_af_root(&self, root_path: &str) -> Result<(), DeskError> {

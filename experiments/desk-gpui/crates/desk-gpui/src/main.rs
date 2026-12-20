@@ -12546,15 +12546,13 @@ impl DeskApp {
             }
             BackendMsg::ProviderSettingsTabSelected(tab) => {
                 self.provider_accounts_state.active_tab = tab;
-                self.provider_accounts_state
-                    .cli_auto_update_pending_consent = None;
+                self.provider_accounts_state.cli_auto_update_pending_consent = None;
                 cx.notify();
             }
             BackendMsg::OpenProviderCliUpdatesTab => {
                 self.provider_accounts_state.active_tab =
                     crate::provider_accounts_view::ProviderSettingsTab::CliUpdates;
-                self.provider_accounts_state
-                    .cli_auto_update_pending_consent = None;
+                self.provider_accounts_state.cli_auto_update_pending_consent = None;
                 self.choose_settings_page(SettingsPage::Native(SettingsTab::Models), cx);
                 cx.notify();
             }
@@ -12604,6 +12602,12 @@ impl DeskApp {
                 self.provider_accounts_state.pending_impact = None;
                 cx.notify();
             }
+            BackendMsg::ProviderCliUpdateTriggering { provider_id, .. } => {
+                self.provider_accounts_state
+                    .cli_update_triggering
+                    .insert(provider_id);
+                cx.notify();
+            }
             BackendMsg::ProviderCliUpdateLoaded {
                 provider_id,
                 result,
@@ -12617,10 +12621,11 @@ impl DeskApp {
                 );
                 cx.notify();
             }
-            BackendMsg::ProviderCliAutoUpdateSaving(provider_id) => {
+            BackendMsg::ProviderCliAutoUpdateSaving { provider_id, .. } => {
                 self.provider_accounts_state
                     .cli_auto_update_saving
                     .insert(provider_id);
+                self.provider_accounts_state.cli_auto_update_pending_consent = None;
                 cx.notify();
             }
             BackendMsg::ProviderCliAutoUpdateSaved {
@@ -12631,27 +12636,58 @@ impl DeskApp {
                 self.provider_accounts_state
                     .cli_auto_update_saving
                     .remove(&provider_id);
-                self.provider_accounts_state
-                    .cli_auto_update_pending_consent = None;
-                if let Ok(ref status) = result
-                    && let Some(ref auto) = status.auto_update
-                {
-                    self.provider_accounts_state
-                        .cli_auto_update_settings
-                        .insert(provider_id.clone(), auto.enabled);
+                self.provider_accounts_state.cli_auto_update_pending_consent = None;
+                match result {
+                    Ok(outcome) => {
+                        self.provider_accounts_state
+                            .cli_auto_update_settings
+                            .insert(provider_id.clone(), outcome.enabled);
+                        if let Some(status) = outcome.status {
+                            if let Some(ref auto) = status.auto_update {
+                                self.provider_accounts_state
+                                    .cli_auto_update_settings
+                                    .insert(provider_id.clone(), auto.enabled);
+                            }
+                            self.provider_accounts_state.apply_cli_update_loaded(
+                                provider_id,
+                                Ok(status),
+                                true,
+                            );
+                        } else {
+                            if let Some(cached) = self
+                                .provider_accounts_state
+                                .cli_updates
+                                .get_mut(&provider_id)
+                                && let Some(ref mut auto) = cached.auto_update
+                            {
+                                auto.enabled = outcome.enabled;
+                                if !outcome.enabled {
+                                    auto.effective_enabled = false;
+                                }
+                            }
+                            let refresh_err = outcome
+                                .refresh_error
+                                .unwrap_or_else(|| "최신 상태를 불러오지 못했습니다".to_string());
+                            self.provider_accounts_state.cli_update_errors.insert(
+                                provider_id,
+                                format!("저장됨 · 상태 새로고침 실패: {refresh_err}"),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.provider_accounts_state
+                            .cli_update_errors
+                            .insert(provider_id, format!("저장 실패: {err}"));
+                    }
                 }
-                self.provider_accounts_state
-                    .apply_cli_update_loaded(provider_id, result, true);
                 cx.notify();
             }
             BackendMsg::RequestProviderCliAutoUpdateConsent(provider_id) => {
-                self.provider_accounts_state
-                    .cli_auto_update_pending_consent = Some(provider_id);
+                self.provider_accounts_state.cli_auto_update_pending_consent = Some(provider_id);
                 cx.notify();
             }
             BackendMsg::CancelProviderCliAutoUpdateConsent => {
-                self.provider_accounts_state
-                    .cli_auto_update_pending_consent = None;
+                self.provider_accounts_state.cli_auto_update_pending_consent = None;
                 cx.notify();
             }
             BackendMsg::ProviderCliReinstallStarted { root, .. } => {
@@ -19290,9 +19326,8 @@ impl DeskApp {
                             backend.reload_provider_cli_update(view_generation, id);
                         }
                         ProviderSettingsAction::RequestProviderCliAutoUpdateConsent(id) => {
-                            let _ = ui_tx.try_send(
-                                BackendMsg::RequestProviderCliAutoUpdateConsent(id),
-                            );
+                            let _ =
+                                ui_tx.try_send(BackendMsg::RequestProviderCliAutoUpdateConsent(id));
                         }
                         ProviderSettingsAction::CancelProviderCliAutoUpdateConsent => {
                             let _ = ui_tx.try_send(BackendMsg::CancelProviderCliAutoUpdateConsent);

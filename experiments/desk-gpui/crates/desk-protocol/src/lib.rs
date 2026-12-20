@@ -292,12 +292,12 @@ pub use provider_accounts::{
     RateLimitsResponse, UpdateProviderAccountRequest, parse_provider_failover_event,
 };
 pub use provider_cli_update::{
-    ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
-    ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason, ProviderCliUpdateFailureClass,
-    ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
-    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateSummaryDisplayState,
-    ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger, format_provider_cli_update_error,
-    format_provider_cli_update_error_body,
+    ProviderCliAutoUpdateSaveOutcome, ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck,
+    ProviderCliPostUpdateCheckStatus, ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason,
+    ProviderCliUpdateFailureClass, ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail,
+    ProviderCliUpdateRecord, ProviderCliUpdateState, ProviderCliUpdateStatus,
+    ProviderCliUpdateSummaryDisplayState, ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger,
+    format_provider_cli_update_error, format_provider_cli_update_error_body,
 };
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,

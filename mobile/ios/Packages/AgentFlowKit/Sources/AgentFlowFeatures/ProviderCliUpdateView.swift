@@ -66,6 +66,7 @@ public struct ProviderCliUpdateReadOnlySection: View {
         .onChange(of: connection.state.activeProfile?.id) { _, nextId in
             if nextId != loadedHostId {
                 result = nil
+                isLoading = nextId != nil
             }
         }
         .foregroundStyle(palette.fg)
@@ -77,12 +78,12 @@ public struct ProviderCliUpdateReadOnlySection: View {
               let client = connection.state.workspace else {
             result = nil
             loadedHostId = nil
+            isLoading = false
             return
         }
         isLoading = true
         let fetched = await client.cachedCliUpdateSummary()
-        guard connection.state.activeProfile?.id == activeId else {
-            isLoading = false
+        guard !Task.isCancelled, connection.state.activeProfile?.id == activeId else {
             return
         }
         result = fetched

@@ -339,7 +339,7 @@ fun SettingsScreen(
         if (host != null) item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
         item {
             SettingsRow(
-                title = "CLI 업데이트",
+                title = "CLI 업데이트 · 도구별 버전 보기",
                 subtitle = "설정 → 모델 · 계정 → CLI 업데이트에서 도구별 버전을 확인합니다",
                 onClick = {
                     modelsTab = "cli-updates"

@@ -702,6 +702,7 @@ pub struct ProviderAccountsViewState {
     pub cli_auto_update_settings: BTreeMap<String, bool>,
     pub cli_auto_update_pending_consent: Option<String>,
     pub cli_auto_update_saving: HashSet<String>,
+    pub cli_update_triggering: HashSet<String>,
     pub cli_updates: BTreeMap<String, ProviderCliUpdateStatus>,
     pub cli_update_fetched_generation: Option<u64>,
     pub cli_update_fetched_providers: HashSet<String>,
@@ -743,6 +744,7 @@ impl Default for ProviderAccountsViewState {
             cli_auto_update_settings: BTreeMap::new(),
             cli_auto_update_pending_consent: None,
             cli_auto_update_saving: HashSet::new(),
+            cli_update_triggering: HashSet::new(),
             cli_updates: BTreeMap::new(),
             cli_update_errors: BTreeMap::new(),
             cli_reinstalling_root: None,
@@ -864,6 +866,9 @@ impl ProviderAccountsViewState {
         if self.cli_update_fetched_generation != Some(generation) {
             self.cli_update_fetched_generation = Some(generation);
             self.cli_update_fetched_providers.clear();
+            self.cli_auto_update_saving.clear();
+            self.cli_auto_update_pending_consent = None;
+            self.cli_update_triggering.clear();
         }
         let mut pending = Vec::new();
         for provider in &self.installed_providers {
@@ -883,6 +888,7 @@ impl ProviderAccountsViewState {
         result: Result<ProviderCliUpdateStatus, String>,
         clear_error: bool,
     ) {
+        self.cli_update_triggering.remove(&provider_id);
         match result {
             Ok(status) => {
                 if clear_error {

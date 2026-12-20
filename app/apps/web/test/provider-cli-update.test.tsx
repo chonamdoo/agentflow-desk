@@ -446,7 +446,11 @@ describe("ProviderCliUpdateRow", () => {
       },
       postUpdateCheck: {
         status: "degraded",
-        issues: ["mcp: server disconnected", "login: token check delayed"],
+        issues: [
+          "mcp: server disconnected",
+          "login: token check delayed",
+          "project default restore failed",
+        ],
       },
     });
     const getProviderCliUpdate = vi.fn().mockResolvedValue(degradedStatus);
@@ -466,6 +470,15 @@ describe("ProviderCliUpdateRow", () => {
     for (const spec of POST_UPDATE_CHECK_DOMAINS) {
       expect(screen.getByTestId(`provider-cli-post-check-item-claude-${spec.domain}`)).toBeTruthy();
     }
+    expect(
+      screen.getByTestId("provider-cli-post-check-item-claude-accounts").textContent,
+    ).toContain("미확인");
+    expect(
+      screen.getByTestId("provider-cli-post-check-item-claude-accounts").textContent,
+    ).not.toContain("정상");
+    expect(screen.getByTestId("provider-cli-post-check-item-claude-other").textContent).toContain(
+      "project default restore failed",
+    );
     expect(screen.getByTestId("provider-cli-login-isolated-note-claude").textContent).toContain(
       "로그아웃하지 않습니다",
     );
@@ -476,6 +489,100 @@ describe("ProviderCliUpdateRow", () => {
       expect(getProviderCliUpdate.mock.calls.length).toBeGreaterThan(callsBefore);
     });
     expect(triggerProviderCliUpdate).not.toHaveBeenCalled();
+  });
+
+  it("keeps saved auto-update state when PATCH succeeds but GET refresh fails and allows withdrawal on unsupported install method", async () => {
+    const initial = makeStatus({
+      checkStatus: "update_available",
+      latestVersion: "2.0.0",
+      newVersionAvailable: true,
+      autoUpdate: {
+        enabled: false,
+        effectiveEnabled: false,
+        eligible: true,
+        deferReason: null,
+        nextEligibleAt: null,
+        retryCount: 0,
+        maxRetries: 1,
+        autoPausedReason: null,
+      },
+    });
+    const getProviderCliUpdate = vi
+      .fn()
+      .mockResolvedValueOnce(initial)
+      .mockRejectedValueOnce(new ApiRequestError(503, "network", "refresh down"));
+    const updateSettings = vi.fn().mockResolvedValue({});
+
+    renderRow({ getProviderCliUpdate, updateSettings }, { cliAutoUpdateAvailable: true });
+
+    const toggle = (await screen.findByTestId(
+      "provider-cli-auto-toggle-claude",
+    )) as HTMLButtonElement;
+    await screen.findByText(/2\.0\.0/);
+    fireEvent.click(toggle);
+    fireEvent.click(await screen.findByTestId("provider-cli-auto-consent-confirm-claude"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("provider-cli-auto-error-claude").textContent).toContain(
+        "저장됨 · 상태 새로고침 실패",
+      );
+    });
+    expect(screen.getByTestId("provider-cli-auto-toggle-claude").getAttribute("aria-checked")).toBe(
+      "true",
+    );
+  });
+
+  it("allows withdrawing enabled auto-update consent even when install method is unsupported", async () => {
+    const unsupportedEnabled = makeStatus({
+      checkStatus: "unsupported_install_method",
+      installMethod: "nix",
+      autoUpdate: {
+        enabled: true,
+        effectiveEnabled: false,
+        eligible: false,
+        deferReason: "unsupported_install_method",
+        nextEligibleAt: null,
+        retryCount: 0,
+        maxRetries: 1,
+        autoPausedReason: null,
+      },
+    });
+    const unsupportedDisabled = makeStatus({
+      checkStatus: "unsupported_install_method",
+      installMethod: "nix",
+      autoUpdate: {
+        enabled: false,
+        effectiveEnabled: false,
+        eligible: false,
+        deferReason: "unsupported_install_method",
+        nextEligibleAt: null,
+        retryCount: 0,
+        maxRetries: 1,
+        autoPausedReason: null,
+      },
+    });
+    const getProviderCliUpdate = vi
+      .fn()
+      .mockResolvedValueOnce(unsupportedEnabled)
+      .mockResolvedValueOnce(unsupportedDisabled);
+    const updateSettings = vi.fn().mockResolvedValue({});
+
+    renderRow({ getProviderCliUpdate, updateSettings }, { cliAutoUpdateAvailable: true });
+
+    const toggle = (await screen.findByTestId(
+      "provider-cli-auto-toggle-claude",
+    )) as HTMLButtonElement;
+    await waitFor(() => {
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+    });
+    expect(toggle.disabled).toBe(false);
+
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(updateSettings).toHaveBeenCalledWith({
+        providers: { cliAutoUpdate: { claude: { enabled: false } } },
+      });
+    });
   });
 
   it("shows afReinstallNeeded notice and invokes POST /api/af/install only on button click", async () => {

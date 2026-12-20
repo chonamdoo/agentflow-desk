@@ -6,7 +6,6 @@ public struct MobileCliUpdateSummaryItemDTO: Decodable, Sendable {
     public let currentVersion: String?
     public let latestVersion: String?
     public let displayState: String?
-    public let checkStatus: String?
     public let checkedAt: String?
 
     public func toDomain() -> ProviderCliUpdateStatusSummary? {
@@ -18,7 +17,7 @@ public struct MobileCliUpdateSummaryItemDTO: Decodable, Sendable {
         let current = cleanCurrent?.isEmpty == false ? cleanCurrent : nil
         let cleanLatest = latestVersion?.trimmingCharacters(in: .whitespacesAndNewlines)
         let latest = cleanLatest?.isEmpty == false ? cleanLatest : nil
-        let rawState = displayState ?? checkStatus
+        let rawState = displayState
         let isUpdating = rawState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "updating"
         let status = ProviderCliUpdateCheckStatus.fromMobileSummaryDisplayState(
             rawState,

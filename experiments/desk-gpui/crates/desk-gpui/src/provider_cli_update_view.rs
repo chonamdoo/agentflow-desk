@@ -22,11 +22,18 @@ use crate::ui_components::{
     render_wrap_row_tight,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostUpdateItemState {
+    Ok,
+    Needs,
+    Unverified,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostUpdateCheckItem {
     pub domain: &'static str,
     pub label: &'static str,
-    pub ok: bool,
+    pub state: PostUpdateItemState,
     pub detail: Option<String>,
 }
 
@@ -248,33 +255,64 @@ pub fn build_post_update_check_items(
     let Some(check) = check else {
         return Vec::new();
     };
-    let normalized: Vec<(String, String)> = check
+    let normalized: Vec<(usize, String, String)> = check
         .issues
         .iter()
-        .map(|raw| (raw.clone(), raw.to_ascii_lowercase()))
+        .enumerate()
+        .map(|(idx, raw)| (idx, raw.clone(), raw.to_ascii_lowercase()))
         .collect();
-    POST_UPDATE_CHECK_DOMAINS
+    let mut matched_indices = HashSet::new();
+    let mut items: Vec<PostUpdateCheckItem> = POST_UPDATE_CHECK_DOMAINS
         .iter()
         .map(|(domain, label, keywords)| {
-            let matched: Vec<&str> = normalized
+            let matched: Vec<(usize, &str)> = normalized
                 .iter()
-                .filter(|(_, lower)| keywords.iter().any(|kw| lower.contains(kw)))
-                .map(|(raw, _)| raw.as_str())
+                .filter(|(_, _, lower)| keywords.iter().any(|kw| lower.contains(kw)))
+                .map(|(idx, raw, _)| (*idx, raw.as_str()))
                 .collect();
-            let ok = check.status == ProviderCliPostUpdateCheckStatus::Passed || matched.is_empty();
+            for (idx, _) in &matched {
+                matched_indices.insert(*idx);
+            }
+            let state = if !matched.is_empty() {
+                PostUpdateItemState::Needs
+            } else if check.status == ProviderCliPostUpdateCheckStatus::Passed {
+                PostUpdateItemState::Ok
+            } else {
+                PostUpdateItemState::Unverified
+            };
             let detail = if matched.is_empty() {
                 None
             } else {
-                Some(matched.join(" · "))
+                Some(
+                    matched
+                        .iter()
+                        .map(|(_, raw)| *raw)
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                )
             };
             PostUpdateCheckItem {
                 domain,
                 label,
-                ok,
+                state,
                 detail,
             }
         })
-        .collect()
+        .collect();
+    let unmatched: Vec<&str> = normalized
+        .iter()
+        .filter(|(idx, _, _)| !matched_indices.contains(idx))
+        .map(|(_, raw, _)| raw.as_str())
+        .collect();
+    if !unmatched.is_empty() {
+        items.push(PostUpdateCheckItem {
+            domain: "other",
+            label: "기타",
+            state: PostUpdateItemState::Needs,
+            detail: Some(unmatched.join(" · ")),
+        });
+    }
+    items
 }
 
 pub fn post_update_check_status_label(
@@ -430,7 +468,8 @@ pub fn render_provider_cli_update_row(
     palette: &'static ThemePalette,
     on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
 ) -> Div {
-    let is_updating = status.state == ProviderCliUpdateState::Updating;
+    let is_updating = status.state == ProviderCliUpdateState::Updating
+        || state.cli_update_triggering.contains(provider_id);
     let check_status = resolve_check_status(status);
     let is_unsupported = check_status == ProviderCliUpdateCheckStatus::UnsupportedInstallMethod;
     let (check_label, check_tone) =
@@ -510,7 +549,7 @@ pub fn render_provider_cli_update_row(
         cli_small_btn(
             palette,
             ("provider-cli-refresh-btn", idx),
-            "다시 확인",
+            "상태 새로고침",
             move || {
                 if !is_updating {
                     cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone()));
@@ -673,7 +712,11 @@ pub fn render_provider_cli_update_row(
 
     if state.cli_auto_update_available {
         let subtitle = if is_unsupported {
-            "지원하지 않는 설치 방식에서는 자동 업데이트를 켤 수 없습니다."
+            if auto_enabled {
+                "지원하지 않는 설치 방식입니다. 동의를 철회(끄기)할 수 있습니다."
+            } else {
+                "지원하지 않는 설치 방식에서는 자동 업데이트를 켤 수 없습니다."
+            }
         } else if auto_saving {
             "자동 업데이트 설정을 저장하고 서버 상태를 다시 확인하는 중입니다."
         } else if auto_enabled {
@@ -708,7 +751,7 @@ pub fn render_provider_cli_update_row(
                 ),
         );
 
-        if !is_unsupported {
+        if !is_unsupported || auto_enabled {
             let cb = on_action.clone();
             let pid = provider_id.to_string();
             let next_enabled = !auto_enabled;
@@ -720,7 +763,7 @@ pub fn render_provider_cli_update_row(
                     palette,
                 )
                 .on_click(move |_, _, _| {
-                    if auto_saving {
+                    if auto_saving || (next_enabled && is_unsupported) {
                         return;
                     }
                     if next_enabled {
@@ -813,6 +856,9 @@ pub fn render_provider_cli_update_row(
                                     .text_color(confirm_fg)
                                     .cursor_pointer()
                                     .on_click(move |_, _, _| {
+                                        if auto_saving || is_unsupported {
+                                            return;
+                                        }
                                         cb_confirm(
                                             ProviderSettingsAction::SetProviderCliAutoUpdate {
                                                 provider_id: pid.clone(),
@@ -820,7 +866,11 @@ pub fn render_provider_cli_update_row(
                                             },
                                         );
                                     })
-                                    .child("켜기"),
+                                    .child(if auto_saving {
+                                        "저장 중…"
+                                    } else {
+                                        "켜기"
+                                    }),
                             ),
                     ),
             );
@@ -832,7 +882,9 @@ pub fn render_provider_cli_update_row(
     if let Some(post_check) = status.post_update_check.as_ref() {
         let (pc_label, pc_tone) = post_update_check_status_label(post_check.status);
         let items = build_post_update_check_items(Some(post_check));
-        let has_login_failure = items.iter().any(|item| item.domain == "login" && !item.ok);
+        let has_login_failure = items
+            .iter()
+            .any(|item| item.domain == "login" && item.state == PostUpdateItemState::Needs);
 
         let mut pc_box = div()
             .w_full()
@@ -882,19 +934,26 @@ pub fn render_provider_cli_update_row(
                     }),
             );
 
-            if item.ok {
-                item_row = item_row.child(status_pill(palette, "●", "정상", StatusTone::Done));
-            } else {
-                let cb = on_action.clone();
-                let pid = provider_id.to_string();
-                item_row = item_row.child(cli_small_btn(
-                    palette,
-                    ("provider-cli-postcheck-recheck", idx * 16 + item_idx),
-                    "다시 확인",
-                    move || {
-                        cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone()));
-                    },
-                ));
+            match item.state {
+                PostUpdateItemState::Ok => {
+                    item_row = item_row.child(status_pill(palette, "●", "정상", StatusTone::Done));
+                }
+                PostUpdateItemState::Unverified => {
+                    item_row =
+                        item_row.child(status_pill(palette, "●", "미확인", StatusTone::Idle));
+                }
+                PostUpdateItemState::Needs => {
+                    let cb = on_action.clone();
+                    let pid = provider_id.to_string();
+                    item_row = item_row.child(cli_small_btn(
+                        palette,
+                        ("provider-cli-postcheck-recheck", idx * 16 + item_idx),
+                        "상태 새로고침",
+                        move || {
+                            cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone()));
+                        },
+                    ));
+                }
             }
             pc_box = pc_box.child(item_row);
         }
@@ -1143,18 +1202,55 @@ mod tests {
                 "login: check delayed".into(),
                 "mcp: server disconnected".into(),
                 "skills: manifest reload needed".into(),
+                "project default restore failed".into(),
             ],
         };
         let items = build_post_update_check_items(Some(&check));
-        assert_eq!(items.len(), 8);
-        assert!(!items.iter().find(|i| i.domain == "login").unwrap().ok);
-        assert!(!items.iter().find(|i| i.domain == "mcp").unwrap().ok);
-        assert!(!items.iter().find(|i| i.domain == "skills").unwrap().ok);
-        assert!(items.iter().find(|i| i.domain == "accounts").unwrap().ok);
-        assert!(items.iter().find(|i| i.domain == "sessions").unwrap().ok);
-        assert!(items.iter().find(|i| i.domain == "drafts").unwrap().ok);
-        assert!(items.iter().find(|i| i.domain == "models").unwrap().ok);
-        assert!(items.iter().find(|i| i.domain == "permissions").unwrap().ok);
+        assert_eq!(items.len(), 9);
+        assert_eq!(
+            items.iter().find(|i| i.domain == "login").unwrap().state,
+            PostUpdateItemState::Needs
+        );
+        assert_eq!(
+            items.iter().find(|i| i.domain == "mcp").unwrap().state,
+            PostUpdateItemState::Needs
+        );
+        assert_eq!(
+            items.iter().find(|i| i.domain == "skills").unwrap().state,
+            PostUpdateItemState::Needs
+        );
+        assert_eq!(
+            items.iter().find(|i| i.domain == "other").unwrap().state,
+            PostUpdateItemState::Needs
+        );
+        assert_eq!(
+            items.iter().find(|i| i.domain == "accounts").unwrap().state,
+            PostUpdateItemState::Unverified
+        );
+
+        let unverified = ProviderCliPostUpdateCheck {
+            status: ProviderCliPostUpdateCheckStatus::Unverified,
+            issues: Vec::new(),
+        };
+        let unverified_items = build_post_update_check_items(Some(&unverified));
+        assert_eq!(unverified_items.len(), 8);
+        assert!(
+            unverified_items
+                .iter()
+                .all(|i| i.state == PostUpdateItemState::Unverified)
+        );
+
+        let passed = ProviderCliPostUpdateCheck {
+            status: ProviderCliPostUpdateCheckStatus::Passed,
+            issues: Vec::new(),
+        };
+        let passed_items = build_post_update_check_items(Some(&passed));
+        assert_eq!(passed_items.len(), 8);
+        assert!(
+            passed_items
+                .iter()
+                .all(|i| i.state == PostUpdateItemState::Ok)
+        );
     }
 
     #[test]

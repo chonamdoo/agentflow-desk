@@ -75,7 +75,13 @@ function useSaveProviderAutoUpdate(providerId: string) {
   const client = useClient();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (enabled: boolean) => {
+    mutationFn: async (
+      enabled: boolean,
+    ): Promise<{
+      enabled: boolean;
+      refreshed: ProviderCliUpdateStatus | null;
+      refreshError: string | null;
+    }> => {
       await client.updateSettings({
         providers: {
           cliAutoUpdate: {
@@ -83,14 +89,50 @@ function useSaveProviderAutoUpdate(providerId: string) {
           },
         },
       });
-      return client.getProviderCliUpdate(providerId);
+      try {
+        const refreshed = await client.getProviderCliUpdate(providerId);
+        return { enabled, refreshed, refreshError: null };
+      } catch (err) {
+        return { enabled, refreshed: null, refreshError: formatCliUpdateError(err) };
+      }
     },
-    onSuccess: (refreshed) => {
-      queryClient.setQueryData<ProviderCliUpdateStatus>(
-        providerCliUpdateKey(providerId),
-        refreshed,
-      );
-      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    onSuccess: ({ enabled, refreshed }) => {
+      if (refreshed) {
+        queryClient.setQueryData<ProviderCliUpdateStatus>(
+          providerCliUpdateKey(providerId),
+          refreshed,
+        );
+      } else {
+        queryClient.setQueryData<ProviderCliUpdateStatus>(
+          providerCliUpdateKey(providerId),
+          (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  autoUpdate: {
+                    enabled,
+                    effectiveEnabled: enabled
+                      ? (prev.autoUpdate?.effectiveEnabled ?? false)
+                      : false,
+                    eligible: prev.autoUpdate?.eligible ?? false,
+                    deferReason: prev.autoUpdate?.deferReason ?? null,
+                    nextEligibleAt: prev.autoUpdate?.nextEligibleAt ?? null,
+                    retryCount: prev.autoUpdate?.retryCount ?? 0,
+                    maxRetries: prev.autoUpdate?.maxRetries ?? 1,
+                    autoPausedReason: prev.autoUpdate?.autoPausedReason ?? null,
+                  },
+                }
+              : prev,
+        );
+      }
+    },
+    onSettled: (result, err) => {
+      if (!err) {
+        void queryClient.invalidateQueries({ queryKey: snapshotKey });
+        if (result && !result.refreshed) {
+          void queryClient.invalidateQueries({ queryKey: providerCliUpdateKey(providerId) });
+        }
+      }
     },
   });
 }
@@ -155,7 +197,7 @@ export function ProviderCliUpdateRow({
   const postCheckItems = buildPostUpdateCheckItems(postUpdateCheck);
   const postCheckMeta = postUpdateCheck ? postUpdateCheckStatusLabel(postUpdateCheck.status) : null;
   const hasLoginPostCheckFailure = postCheckItems.some(
-    (item) => item.domain === "login" && !item.ok,
+    (item) => item.domain === "login" && item.state === "needs",
   );
 
   const markState = isUpdating
@@ -179,6 +221,7 @@ export function ProviderCliUpdateRow({
   const handleAutoToggleChange = (nextChecked: boolean) => {
     if (autoUpdateMutation.isPending || toggleLockRef.current) return;
     if (nextChecked) {
+      if (isUnsupportedMethod) return;
       setConsentOpen(true);
       return;
     }
@@ -366,7 +409,14 @@ export function ProviderCliUpdateRow({
             className="t-2xs text-status-failed/90"
             data-testid={`provider-cli-auto-error-${providerId}`}
           >
-            {formatCliUpdateError(autoUpdateMutation.error)}
+            {`저장 실패: ${formatCliUpdateError(autoUpdateMutation.error)}`}
+          </div>
+        ) : autoUpdateMutation.data?.refreshError ? (
+          <div
+            className="t-2xs text-status-failed/90"
+            data-testid={`provider-cli-auto-error-${providerId}`}
+          >
+            {`저장됨 · 상태 새로고침 실패: ${autoUpdateMutation.data.refreshError}`}
           </div>
         ) : null}
 
@@ -379,7 +429,9 @@ export function ProviderCliUpdateRow({
               <div className="t-2xs font-medium text-foreground">자동 업데이트</div>
               <div className="t-3xs ink3 mt-[var(--s0_5u)]">
                 {isUnsupportedMethod
-                  ? "지원하지 않는 설치 방식에서는 자동 업데이트를 켤 수 없습니다."
+                  ? autoEnabled
+                    ? "지원하지 않는 설치 방식입니다. 동의를 철회(끄기)할 수 있습니다."
+                    : "지원하지 않는 설치 방식에서는 자동 업데이트를 켤 수 없습니다."
                   : autoEnabled
                     ? autoUpdate && !autoUpdate.effectiveEnabled
                       ? "동의가 저장되었지만 현재 자동 설치가 비활성 상태입니다."
@@ -391,7 +443,7 @@ export function ProviderCliUpdateRow({
               aria-label={`${displayName} 자동 업데이트`}
               data-testid={`provider-cli-auto-toggle-${providerId}`}
               checked={autoEnabled}
-              disabled={autoUpdateMutation.isPending || isUnsupportedMethod}
+              disabled={autoUpdateMutation.isPending || (isUnsupportedMethod && !autoEnabled)}
               onCheckedChange={handleAutoToggleChange}
             />
           </div>
@@ -427,8 +479,10 @@ export function ProviderCliUpdateRow({
                       <div className="t-3xs text-status-failed/90 break-words">{item.detail}</div>
                     ) : null}
                   </div>
-                  {item.ok ? (
+                  {item.state === "ok" ? (
                     <Badge tone="done">정상</Badge>
+                  ) : item.state === "unverified" ? (
+                    <Badge tone="idle">미확인</Badge>
                   ) : (
                     <Button
                       size="xs"
@@ -443,7 +497,7 @@ export function ProviderCliUpdateRow({
                           recheckingDomain === item.domain && isFetching && "animate-spin",
                         )}
                       />
-                      다시 확인
+                      상태 새로고침
                     </Button>
                   )}
                 </div>

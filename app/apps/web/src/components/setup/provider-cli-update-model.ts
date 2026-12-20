@@ -19,12 +19,15 @@ export type PostUpdateCheckDomain =
   | "models"
   | "permissions"
   | "mcp"
-  | "skills";
+  | "skills"
+  | "other";
+
+export type PostUpdateItemState = "ok" | "needs" | "unverified";
 
 export interface PostUpdateCheckItem {
   readonly domain: PostUpdateCheckDomain;
   readonly label: string;
-  readonly ok: boolean;
+  readonly state: PostUpdateItemState;
   readonly detail: string | null;
 }
 
@@ -273,21 +276,36 @@ export function buildPostUpdateCheckItems(
   check: ProviderCliPostUpdateCheck | null | undefined,
 ): PostUpdateCheckItem[] {
   if (!check) return [];
-  const normalizedIssues = check.issues.map((issue) => ({
+  const normalizedIssues = check.issues.map((issue, idx) => ({
+    idx,
     raw: issue,
     lower: issue.toLowerCase(),
   }));
-  return POST_UPDATE_CHECK_DOMAINS.map((spec) => {
+  const matchedIndices = new Set<number>();
+  const items: PostUpdateCheckItem[] = POST_UPDATE_CHECK_DOMAINS.map((spec) => {
     const matched = normalizedIssues.filter((issue) =>
       spec.keywords.some((kw) => issue.lower.includes(kw)),
     );
+    for (const item of matched) matchedIndices.add(item.idx);
+    const state: PostUpdateItemState =
+      matched.length > 0 ? "needs" : check.status === "passed" ? "ok" : "unverified";
     return {
       domain: spec.domain,
       label: spec.label,
-      ok: check.status === "passed" ? true : matched.length === 0,
+      state,
       detail: matched.length > 0 ? matched.map((m) => m.raw).join(" · ") : null,
     };
   });
+  const unmatched = normalizedIssues.filter((issue) => !matchedIndices.has(issue.idx));
+  if (unmatched.length > 0) {
+    items.push({
+      domain: "other",
+      label: "기타",
+      state: "needs",
+      detail: unmatched.map((m) => m.raw).join(" · "),
+    });
+  }
+  return items;
 }
 
 export function postUpdateCheckStatusLabel(status: ProviderCliPostUpdateCheck["status"]): {
