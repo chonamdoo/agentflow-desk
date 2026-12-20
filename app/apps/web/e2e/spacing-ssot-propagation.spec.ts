@@ -233,13 +233,15 @@ test("DS2 Web settings surfaces and shared spacing utilities follow :root --s*u 
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/settings/providers`);
   await expect(page.getByTestId("provider-accounts-section")).toBeVisible();
-  await expect(page.getByTestId("failover-chain-section")).toBeVisible();
+  await expect(page.getByTestId("http-endpoint-hosts-section")).toBeVisible();
   await finishAnimations(page);
 
   const readProviders = () =>
     page.evaluate(() => {
       const header = document.querySelector('[data-testid="settings-account-actions"]');
-      const row = document.querySelector('[data-testid="failover-chain-section"] .card > div');
+      const row = document.querySelector(
+        '[data-testid="http-endpoint-hosts-section"] .card > .set-option',
+      );
       const headerCs = header ? getComputedStyle(header) : null;
       const rowCs = row ? getComputedStyle(row) : null;
       return {

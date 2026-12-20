@@ -723,7 +723,7 @@ export function ProjectPage({
         }
       />
 
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--s1)]/60 px-4 py-2 md:px-6">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--s1)]/60 px-4 py-[var(--s1u)] sm:py-[var(--s2u)] md:px-6">
         <div
           className="seg"
           role="tablist"

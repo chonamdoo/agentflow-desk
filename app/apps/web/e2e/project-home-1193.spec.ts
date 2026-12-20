@@ -206,14 +206,24 @@ async function expectSelectedCandidate(list: Locator) {
 
 async function expectToolbarRow(tools: Locator) {
   const frame = await readableBox(tools);
-  const buttonRow = await tools.locator("button:visible, select:visible").evaluateAll((nodes) =>
+  const controls = await tools.locator("button:visible, select:visible").evaluateAll((nodes) =>
     nodes
       .filter((node) => !node.closest(".message-shortcuts"))
       .map((node) => {
         const r = node.getBoundingClientRect();
-        return { center: r.y + r.height / 2, left: r.left, right: r.right, top: r.top };
+        return {
+          center: r.y + r.height / 2,
+          left: r.left,
+          right: r.right,
+          top: r.top,
+          attach: node.classList.contains("message-attach"),
+        };
       }),
   );
+  const attach = controls.filter((control) => control.attach);
+  const rest = controls.filter((control) => !control.attach);
+  expect(attach.length).toBeLessThanOrEqual(1);
+  const buttonRow = [...attach, ...rest];
   expect(buttonRow.length).toBeGreaterThanOrEqual(2);
   const shortcuts = tools.locator(".message-shortcuts button");
   await expect(shortcuts).toHaveCount(2);
@@ -225,7 +235,10 @@ async function expectToolbarRow(tools: Locator) {
     const slash = await touchBox(shortcuts.last());
     expect(mention.right).toBeLessThanOrEqual(slash.left);
     expect(mention.top).toBeCloseTo(slash.top);
-    const first = buttonRow[0];
+    if (attach[0]) {
+      expect(attach[0].right).toBeLessThanOrEqual(mention.left);
+    }
+    const first = rest[0];
     if (!first) throw new Error("Missing composer controls");
     expect(slash.right <= first.left || slash.bottom <= first.top).toBe(true);
   }
@@ -287,6 +300,28 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
               path: info.outputPath(`home-${width}.png`),
               animations: "disabled",
             });
+          }
+          if (capture && width === 360) {
+            const targetPicker = tools.getByTestId("home-project-target-picker");
+            const targetSelect = tools.getByTestId("home-project-target-select");
+            const targetClear = tools.getByTestId("home-project-target-clear");
+            const more = tools.locator(".message-more");
+            await expect(targetPicker).toBeHidden();
+            await more.tap();
+            await expect(tools).toHaveAttribute("data-expanded", "true");
+            await expect(targetSelect).toBeVisible();
+            await targetSelect.selectOption(project.id);
+            await expect(targetPicker).toHaveAttribute("data-selected", "true");
+            await more.tap();
+            await expect(tools).toHaveAttribute("data-expanded", "false");
+            await expect(targetSelect).toBeVisible();
+            const chipBox = await visibleBox(targetPicker);
+            const clearBox = await visibleBox(targetClear);
+            const modelBox = await visibleBox(model);
+            expect(chipBox.bottom).toBeLessThanOrEqual(modelBox.top);
+            expect(clearBox.bottom).toBeLessThanOrEqual(modelBox.top);
+            await targetClear.tap();
+            await expect(targetPicker).toBeHidden();
           }
           if (capture && (width === 320 || width === 1280)) {
             const attach = tools.getByRole("button", { name: /^(Attach files|파일 첨부)$/ });
