@@ -32,6 +32,25 @@ OAuth NoPreview states=25 transitions=48 violations=1
   unconfirmed_impact Return -> Complete -> Confirm
 OAuth StaleImpact states=25 transitions=46 violations=1
   unconfirmed_impact Return -> Complete -> Preview -> AddSibling -> Confirm
+Workflow None states=26 transitions=34 violations=0
+Workflow Implicit states=26 transitions=37 violations=1
+  unapproved_read Begin
+Workflow Other states=26 transitions=35 violations=1
+  wrong_scope Allow -> OtherScope
+Workflow Persist states=18 transitions=23 violations=1
+  durable_mail Allow -> Begin -> ReceiveA
+Workflow IgnoreGeneration states=26 transitions=35 violations=1
+  old_reply Allow -> Begin -> Restart -> Recover -> ReceiveA
+Workflow UseStale states=34 transitions=58 violations=1
+  stale_filter Allow -> Begin -> ReceiveA -> Revoke -> Filter
+Workflow Resume states=26 transitions=36 violations=1
+  unauthorized_retry Allow -> Begin -> Restart -> Revoke -> Recover
+Workflow Replay states=37 transitions=53 violations=1
+  duplicate_completion Allow -> Begin -> ReceiveA -> Filter -> Restart -> Recover -> ReceiveB -> Filter
+Workflow Effect states=26 transitions=36 violations=1
+  external_effect Allow -> Begin -> ReceiveA -> Effect
+Workflow NoRecovery states=18 transitions=24 violations=1
+  recovery_missing Allow -> Begin -> Restart -> Recover
 All states=322 transitions=968 violations=0
 Save states=322 transitions=968 violations=1
   stale_save BeginRead -> Revoke -> Regrant -> Reply
