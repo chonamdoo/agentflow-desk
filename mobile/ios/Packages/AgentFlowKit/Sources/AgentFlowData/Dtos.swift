@@ -2389,19 +2389,29 @@ public struct ProvidersSettingsDTO: Codable, Sendable {
     public let accountFailover: [String: ProviderAccountFailoverPolicyDTO]?
 }
 
+public struct MobileSettingsDTO: Codable, Sendable {
+    public let allowConversationAccountSwitch: Bool?
+}
+
 public struct DeskSettingsDTO: Codable, Sendable {
     public let providers: ProvidersSettingsDTO?
+    public let mobile: MobileSettingsDTO?
 }
 
 public struct ProviderAccountDetailDTO: Decodable, Sendable {
-    public let id, providerKind, label, authMode, archivedAt: String?
+    public let id, providerKind, label, authMode, archivedAt, displayAlias: String?
     public let enabled: Bool?
-    public let priority: Int?
+    public let priority, defaultDisplayNumber: Int?
+}
+
+public struct ProviderAccountStatusDTO: Decodable, Sendable {
+    public let accountId, authState, verificationState, isolationStatus, failureClass, lastCheckedAt: String?
 }
 
 public struct ProviderAccountEnvelopeDTO: Decodable, Sendable {
     public let id: String?
     public let account: ProviderAccountDetailDTO?
+    public let status: ProviderAccountStatusDTO?
 }
 
 public struct ProviderAccountsResponseDTO: Decodable, Sendable {

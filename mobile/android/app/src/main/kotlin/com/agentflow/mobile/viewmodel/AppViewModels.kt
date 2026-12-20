@@ -3340,7 +3340,14 @@ class SettingsViewModel @Inject constructor(
 
     private fun publishFailoverState(isLoading: Boolean, errorMessage: String?) {
         val slices = AccountFailoverProjection.buildSlices(failoverSnapshot, savingProviders, providerErrors)
-        mutableAccountFailover.update { it.copy(isLoading = isLoading, errorMessage = errorMessage, slices = slices) }
+        mutableAccountFailover.update {
+            it.copy(
+                isLoading = isLoading,
+                errorMessage = errorMessage,
+                slices = slices,
+                allowConversationAccountSwitch = failoverSnapshot.allowConversationAccountSwitch,
+            )
+        }
     }
 }
 

@@ -20,6 +20,7 @@ import {
   remainingLimit,
 } from "@/components/usage/format";
 import {
+  effectiveAccountDisplayName,
   normalizeAccountFailoverProvider,
   useProviderAccountsList,
 } from "@/lib/api/provider-accounts-api";
@@ -67,9 +68,12 @@ function groupSubscriptions(
       for (const w of limits) if (w.accountId === account.id) remember(w);
     }
     const windows = [...latest.values()].filter((w) => currentLimit(w, now));
+    const sameProvider = items.filter(
+      (entry) => normalizeAccountFailoverProvider(entry.account.providerKind) === provider,
+    );
     const row = {
       id: account.id,
-      label: account.label,
+      label: effectiveAccountDisplayName({ account, status }, sameProvider),
       active: account.id === activeId,
       signedOut,
       windows,

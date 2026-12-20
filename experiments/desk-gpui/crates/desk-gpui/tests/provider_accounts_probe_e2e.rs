@@ -158,6 +158,7 @@ async fn desk_client_probe_round_trips_missing_needs_login_and_ready() {
         .create_provider_account(&CreateProviderAccountRequest {
             provider_kind: "claude".to_string(),
             label: "Claude Probe E2E".to_string(),
+            display_alias: None,
             auth_mode: ProviderAccountAuthMode::SubscriptionCli,
             profile_isolation: Some("isolated_dir".to_string()),
             api_key: None,
@@ -171,6 +172,7 @@ async fn desk_client_probe_round_trips_missing_needs_login_and_ready() {
         .create_provider_account(&CreateProviderAccountRequest {
             provider_kind: "ollama".to_string(),
             label: "Ollama Closed E2E".to_string(),
+            display_alias: None,
             auth_mode: ProviderAccountAuthMode::LocalNone,
             profile_isolation: None,
             api_key: None,

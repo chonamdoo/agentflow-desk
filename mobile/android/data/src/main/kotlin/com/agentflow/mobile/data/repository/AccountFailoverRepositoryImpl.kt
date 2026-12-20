@@ -8,6 +8,7 @@ import com.agentflow.mobile.domain.repository.*
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.collections.immutable.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.*
 
 @Singleton
@@ -16,18 +17,26 @@ class AccountFailoverRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : AccountFailoverRepository {
 
+    private fun checkUnauthorizedForCurrentHost(startedHostId: String, startedPairedAt: Long) {
+        val current = hostRepository.activeProfile.value
+        if (current == null || current.id != startedHostId || current.pairedAtEpochMs != startedPairedAt) {
+            throw CancellationException("Host changed before 401 response arrived")
+        }
+        throw UnauthorizedSessionException()
+    }
+
     override suspend fun load(): Result<AccountFailoverSnapshot> = runCatching {
-        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val activeHost = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
         val snapRes = api.getSnapshot()
-        if (snapRes.code() == 401) throw UnauthorizedSessionException()
+        if (snapRes.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
         val settingsDto = snapRes.body()?.settings ?: run {
             val res = api.getSettings()
-            if (res.code() == 401) throw UnauthorizedSessionException()
+            if (res.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
             if (!res.isSuccessful) throw IllegalStateException(parseApiError(res.errorBody()?.string())?.message ?: "설정을 불러오지 못했습니다 (HTTP ${res.code()})")
             res.body() ?: DeskSettingsDto()
         }
         val accountsRes = api.getProviderAccounts()
-        if (accountsRes.code() == 401) throw UnauthorizedSessionException()
+        if (accountsRes.code() == 401) checkUnauthorizedForCurrentHost(activeHost.id, activeHost.pairedAtEpochMs)
         if (!accountsRes.isSuccessful) throw IllegalStateException(parseApiError(accountsRes.errorBody()?.string())?.message ?: "프로바이더 계정을 불러오지 못했습니다 (HTTP ${accountsRes.code()})")
         val limits = runCatching { api.getUsageLimits() }.getOrNull()?.body()?.windows.orEmpty()
         val accounts = accountsRes.body()?.accounts.orEmpty().mapNotNull { envelope ->
@@ -37,32 +46,38 @@ class AccountFailoverRepositoryImpl @Inject constructor(
             val id = d.id.ifBlank { envelope.id }
             if (id.isBlank()) return@mapNotNull null
             val q = summarizeQuota(limits, provider, id)
-            ProviderAccountItem(id, provider, d.label.ifBlank { id }, d.authMode, d.enabled, d.priority, q.remainingPercent, q.isLimited, q.resetsAt)
+            ProviderAccountItem(
+                id = id,
+                provider = provider,
+                label = d.label.ifBlank { id },
+                authMode = d.authMode,
+                enabled = d.enabled,
+                priority = d.priority,
+                remainingPercent = q.remainingPercent,
+                isLimited = q.isLimited,
+                resetsAt = q.resetsAt,
+                displayAlias = d.displayAlias,
+                defaultDisplayNumber = d.defaultDisplayNumber,
+                verificationState = envelope.status?.verificationState,
+                isolationStatus = envelope.status?.isolationStatus,
+                failureClass = envelope.status?.failureClass,
+                lastCheckedAt = envelope.status?.lastCheckedAt,
+            )
         }.toImmutableList()
-        AccountFailoverSnapshot(policies = mapPolicies(settingsDto), accounts = accounts)
+        AccountFailoverSnapshot(
+            policies = persistentMapOf(),
+            accounts = accounts,
+            allowConversationAccountSwitch = settingsDto.mobile.allowConversationAccountSwitch,
+        )
     }
 
-    override suspend fun patchPolicy(provider: AccountFailoverProvider, autoSwitchOnLimit: Boolean?, backupAccountIds: List<String>?): Result<ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData>> = runCatching {
-        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
-        val patch = buildJsonObject { putJsonObject("providers") { putJsonObject("accountFailover") { putJsonObject(provider.wire) {
-            autoSwitchOnLimit?.let { put("autoSwitchOnLimit", it) }
-            backupAccountIds?.let { ids -> putJsonArray("backupAccountIds") { ids.forEach(::add) } }
-        } } } }
-        val res = api.patchSettings(patch)
-        if (res.code() == 401) throw UnauthorizedSessionException()
-        val body = res.body()
-        if (!res.isSuccessful || body == null) throw IllegalStateException(parseApiError(res.errorBody()?.string())?.message ?: "설정을 저장하지 못했습니다 (HTTP ${res.code()})")
-        mapPolicies(body)
-    }
-
-    private fun mapPolicies(dto: DeskSettingsDto): ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData> {
-        val rawMap = dto.providers.accountFailover
-        if (rawMap.isEmpty()) return persistentMapOf()
-        return AccountFailoverProvider.entries.associateWith { provider ->
-            val raw = rawMap[provider.wire]
-            ProviderFailoverPolicyData(raw?.autoSwitchOnLimit ?: false, raw?.backupAccountIds.orEmpty().toImmutableList())
-        }.toImmutableMap()
-    }
+    override suspend fun patchPolicy(
+        provider: AccountFailoverProvider,
+        autoSwitchOnLimit: Boolean?,
+        backupAccountIds: List<String>?,
+    ): Result<ImmutableMap<AccountFailoverProvider, ProviderFailoverPolicyData>> = Result.failure(
+        IllegalStateException("구독 계정 자동 전환은 지원하지 않습니다. 계정 관리는 연결된 컴퓨터에서 수행하세요."),
+    )
 
     private data class AccountQuotaSummary(val remainingPercent: Int?, val isLimited: Boolean, val resetsAt: String?)
 

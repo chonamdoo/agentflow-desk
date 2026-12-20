@@ -459,8 +459,14 @@ data class ProvidersSettingsDto(
 )
 
 @Serializable
+data class MobileSettingsDto(
+    val allowConversationAccountSwitch: Boolean = false,
+)
+
+@Serializable
 data class DeskSettingsDto(
     val providers: ProvidersSettingsDto = ProvidersSettingsDto(),
+    val mobile: MobileSettingsDto = MobileSettingsDto(),
 )
 
 @Serializable
@@ -472,12 +478,26 @@ data class ProviderAccountDetailDto(
     val enabled: Boolean = true,
     val priority: Int = 0,
     val archivedAt: String? = null,
+    val defaultDisplayNumber: Int? = null,
+    val displayAlias: String? = null,
+    val authGeneration: Long? = null,
+)
+
+@Serializable
+data class ProviderAccountStatusDto(
+    val accountId: String = "",
+    val authState: String = "unknown",
+    val verificationState: String? = null,
+    val isolationStatus: String? = null,
+    val failureClass: String? = null,
+    val lastCheckedAt: String? = null,
 )
 
 @Serializable
 data class ProviderAccountEnvelopeDto(
     val id: String = "",
     val account: ProviderAccountDetailDto = ProviderAccountDetailDto(),
+    val status: ProviderAccountStatusDto? = null,
 )
 
 @Serializable

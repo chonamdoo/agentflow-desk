@@ -33,33 +33,41 @@ public final class LiveAccountFailoverRepository: AccountFailoverRepository, Sen
                 guard !resolvedId.isEmpty else { return nil }
                 let quota = summarizeQuota(windows: windows, provider: provider, accountId: resolvedId)
                 return ProviderAccountItem(
-                    id: resolvedId, provider: provider,
+                    id: resolvedId,
+                    provider: provider,
                     label: (detail.label?.isEmpty == false ? detail.label : nil) ?? resolvedId,
                     authMode: detail.authMode ?? "subscription_cli",
-                    enabled: detail.enabled ?? true, priority: detail.priority ?? 0,
-                    remainingPercent: quota.remainingPercent, isLimited: quota.isLimited, resetsAt: quota.resetsAt
+                    enabled: detail.enabled ?? true,
+                    priority: detail.priority ?? 0,
+                    remainingPercent: quota.remainingPercent,
+                    isLimited: quota.isLimited,
+                    resetsAt: quota.resetsAt,
+                    displayAlias: detail.displayAlias,
+                    defaultDisplayNumber: detail.defaultDisplayNumber,
+                    verificationState: envelope.status?.verificationState,
+                    isolationStatus: envelope.status?.isolationStatus,
+                    failureClass: envelope.status?.failureClass,
+                    lastCheckedAt: envelope.status?.lastCheckedAt
                 )
             }
-            return AccountFailoverSnapshot(policies: mapPolicies(settingsDto), accounts: accounts)
+            return AccountFailoverSnapshot(
+                policies: [:],
+                accounts: accounts,
+                allowConversationAccountSwitch: settingsDto.mobile?.allowConversationAccountSwitch ?? false
+            )
         }
     }
 
-    public func patchPolicy(provider: AccountFailoverProvider, autoSwitchOnLimit: Bool?, backupAccountIds: [String]?) async throws -> [AccountFailoverProvider: ProviderFailoverPolicyData] {
-        try await profileStore.executeIsolated { context in
-            let request = AccountFailoverPatchRequestDTO(provider: provider.rawValue, autoSwitchOnLimit: autoSwitchOnLimit, backupAccountIds: backupAccountIds)
-            let updated: DeskSettingsDTO = try await apiClient.patch(baseURL: context.profile.baseURL, path: "/api/settings", body: request, bearerToken: context.token)
-            return mapPolicies(updated)
-        }
-    }
-
-    private func mapPolicies(_ dto: DeskSettingsDTO) -> [AccountFailoverProvider: ProviderFailoverPolicyData] {
-        guard let rawMap = dto.providers?.accountFailover else { return [:] }
-        var out: [AccountFailoverProvider: ProviderFailoverPolicyData] = [:]
-        for provider in AccountFailoverProvider.allCases {
-            let entry = rawMap[provider.rawValue]
-            out[provider] = ProviderFailoverPolicyData(autoSwitchOnLimit: entry?.autoSwitchOnLimit ?? false, backupAccountIds: entry?.backupAccountIds ?? [])
-        }
-        return out
+    public func patchPolicy(
+        provider: AccountFailoverProvider,
+        autoSwitchOnLimit: Bool?,
+        backupAccountIds: [String]?
+    ) async throws -> [AccountFailoverProvider: ProviderFailoverPolicyData] {
+        throw NSError(
+            domain: "AgentFlow.AccountPolicy",
+            code: 403,
+            userInfo: [NSLocalizedDescriptionKey: "구독 계정 자동 전환은 지원하지 않습니다. 계정 관리는 연결된 컴퓨터에서 수행하세요."]
+        )
     }
 
     private func summarizeQuota(windows: [UsageLimitsDTO.Window], provider: AccountFailoverProvider, accountId: String) -> (remainingPercent: Int?, isLimited: Bool, resetsAt: String?) {

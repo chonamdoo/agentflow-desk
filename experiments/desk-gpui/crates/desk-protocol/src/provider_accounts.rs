@@ -54,12 +54,151 @@ pub enum HostDeploymentKind {
     LocalOther,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountVerificationState {
+    Verified,
+    #[default]
+    Unverified,
+    NeedsLogin,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountIsolationStatus {
+    IsolatedVerified,
+    HostShared,
+    Unsupported,
+    #[default]
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountIdentitySource {
+    CliStatus,
+    AcpSession,
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountUsageMeta {
+    #[serde(default)]
+    pub data_source: String,
+    #[serde(default)]
+    pub fetched_at: Option<String>,
+    #[serde(default)]
+    pub next_fetch_allowed_at: Option<String>,
+    #[serde(default)]
+    pub resets_at: Option<String>,
+    #[serde(default)]
+    pub validity: String,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub min_interval_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountImpactProject {
+    pub project_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountImpactScheduledJob {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub schedule: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountImpactAutomation {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountImpactBlockingWork {
+    #[serde(default)]
+    pub running_turns: u64,
+    #[serde(default)]
+    pub pending_approvals: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountImpactPreservedRecords {
+    #[serde(default)]
+    pub session_count: u64,
+    #[serde(default)]
+    pub usage_record_count: Option<u64>,
+    #[serde(default = "default_true")]
+    pub usage_records_preserved: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountImpactCapabilities {
+    #[serde(default)]
+    pub individual_logout_supported: bool,
+    #[serde(default = "default_true")]
+    pub disconnect_supported: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountImpactResponse {
+    pub account_id: String,
+    pub provider: String,
+    #[serde(default)]
+    pub affected_projects: Vec<ProviderAccountImpactProject>,
+    #[serde(default)]
+    pub affected_scheduled_jobs: Vec<ProviderAccountImpactScheduledJob>,
+    #[serde(default)]
+    pub affected_automations: Vec<ProviderAccountImpactAutomation>,
+    #[serde(default)]
+    pub blocking_work: ProviderAccountImpactBlockingWork,
+    #[serde(default)]
+    pub preserved_records: ProviderAccountImpactPreservedRecords,
+    #[serde(default)]
+    pub capabilities: ProviderAccountImpactCapabilities,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAccountLogoutResponse {
+    pub ok: bool,
+    pub account_id: String,
+    #[serde(default)]
+    pub auth_generation: Option<i64>,
+    #[serde(default)]
+    pub verification_state: Option<AccountVerificationState>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAccount {
     pub id: String,
     pub provider_kind: String,
     pub label: String,
+    #[serde(default)]
+    pub default_display_number: Option<i64>,
+    #[serde(default)]
+    pub display_alias: Option<String>,
+    #[serde(default)]
+    pub auth_generation: Option<i64>,
     pub auth_mode: ProviderAccountAuthMode,
     pub profile_isolation: ProfileIsolation,
     #[serde(default)]
@@ -156,6 +295,22 @@ pub struct ProviderAccountStatus {
     #[serde(default)]
     pub auth_state: AccountAuthState,
     #[serde(default)]
+    pub verification_state: Option<AccountVerificationState>,
+    #[serde(default)]
+    pub isolation_status: Option<AccountIsolationStatus>,
+    #[serde(default)]
+    pub identity_source: Option<AccountIdentitySource>,
+    #[serde(default)]
+    pub identity_subject: Option<String>,
+    #[serde(default)]
+    pub identity_org: Option<String>,
+    #[serde(default)]
+    pub auth_generation: Option<i64>,
+    #[serde(default)]
+    pub failure_class: Option<String>,
+    #[serde(default)]
+    pub usage: Option<AccountUsageMeta>,
+    #[serde(default)]
     pub account_email: Option<String>,
     #[serde(default)]
     pub login_expires_at: Option<String>,
@@ -194,6 +349,8 @@ pub struct ProviderAccountsListResponse {
 pub struct CreateProviderAccountRequest {
     pub provider_kind: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_alias: Option<String>,
     pub auth_mode: ProviderAccountAuthMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_isolation: Option<String>,
@@ -212,6 +369,8 @@ pub struct CreateProviderAccountRequest {
 pub struct UpdateProviderAccountRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_alias: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -458,6 +617,58 @@ impl DeskClient {
         let url = self.account_url(account_id, Some("login-command"))?;
         let response = self
             .authorized_request(Method::POST, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn get_provider_account_impact(
+        &self,
+        account_id: &str,
+    ) -> Result<ProviderAccountImpactResponse, DeskError> {
+        let url = self.account_url(account_id, Some("impact"))?;
+        let response = self
+            .authorized_request(Method::GET, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn logout_provider_account(
+        &self,
+        account_id: &str,
+    ) -> Result<ProviderAccountLogoutResponse, DeskError> {
+        let url = self.account_url(account_id, Some("logout"))?;
+        let response = self
+            .authorized_request(Method::POST, url)?
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
+    pub async fn set_project_default_accounts(
+        &self,
+        project_id: &str,
+        default_accounts: &std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<Value, DeskError> {
+        if project_id.trim().is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "project_id must not be empty".to_string(),
+            ));
+        }
+        let mut url = self.config().http_url("api/projects")?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|()| DeskError::InvalidConfig("base_url cannot be a base".to_string()))?;
+            segs.push(project_id);
+        }
+        let response = self
+            .authorized_request(Method::PATCH, url)?
+            .json(&serde_json::json!({ "defaultAccounts": default_accounts }))
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
@@ -734,6 +945,7 @@ mod tests {
             .create_provider_account(&CreateProviderAccountRequest {
                 provider_kind: "agy".to_string(),
                 label: "AGY Work".to_string(),
+                display_alias: None,
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: Some("isolated_dir".to_string()),
                 api_key: None,
@@ -816,6 +1028,7 @@ mod tests {
         let isolated = CreateProviderAccountRequest {
             provider_kind: "codex".to_string(),
             label: "Codex Isolated".to_string(),
+            display_alias: None,
             auth_mode: ProviderAccountAuthMode::SubscriptionCli,
             profile_isolation: Some("isolated_dir".to_string()),
             api_key: None,
@@ -832,6 +1045,7 @@ mod tests {
         let api_key = CreateProviderAccountRequest {
             provider_kind: "claude".to_string(),
             label: "Claude Key".to_string(),
+            display_alias: None,
             auth_mode: ProviderAccountAuthMode::ApiKey,
             profile_isolation: None,
             api_key: Some("sk-ant-synthetic-g17".to_string()),

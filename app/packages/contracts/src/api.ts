@@ -168,6 +168,7 @@ export const CreateProjectRequest = z.object({
   /** Display name; defaults to the folder name. */
   name: z.string().trim().min(1).max(100).optional(),
   defaultProvider: ProviderId.nullable().optional(),
+  defaultAccounts: z.record(z.string(), z.string().nullable()).optional(),
   autonomy: AutonomyLevel.nullable().optional(),
 });
 export type CreateProjectRequest = z.infer<typeof CreateProjectRequest>;
@@ -198,6 +199,7 @@ export type CreateProjectResponse = z.infer<typeof CreateProjectResponse>;
 export const UpdateProjectRequest = z.object({
   name: z.string().trim().min(1).max(100).optional(),
   defaultProvider: ProviderId.nullable().optional(),
+  defaultAccounts: z.record(z.string(), z.string().nullable()).optional(),
   /**
    * The project's default model on `defaultProvider` (`Project.defaultModel`); needs a default
    * provider. Changing `defaultProvider` without one clears the model and effort.

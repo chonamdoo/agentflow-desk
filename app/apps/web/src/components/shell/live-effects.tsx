@@ -9,6 +9,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef } from "react";
 import { toast } from "sonner";
 import { useClient } from "@/lib/api";
+import { providerAccountsKey } from "@/lib/api/provider-accounts-api";
 import { attentionTarget, isBlockingKind } from "@/lib/attention/blocking";
 import {
   createUpdateGrouper,
@@ -22,7 +23,6 @@ import { onLiveEvent } from "@/lib/realtime";
 import { startReadAloud } from "@/lib/voice/read-aloud";
 import { useLocaleStore } from "@/stores/locale";
 import { getThemeRuntimeMeta, hydrateThemeFromServer, type ThemePreference } from "@/stores/theme";
-import { describeProviderFailover } from "./failover-toast";
 import { useAttention } from "./use-attention";
 
 const blockingVerb: Partial<Record<InboxItem["kind"], string>> = {
@@ -83,17 +83,10 @@ export function LiveEffects() {
         env.payload.error.code === "auth_required"
       ) {
         void queryClient.invalidateQueries({ queryKey: setupKey, exact: true });
+        void queryClient.invalidateQueries({ queryKey: providerAccountsKey });
         return;
       }
       if (env.type === "provider.failover") {
-        const view = describeProviderFailover(env.payload);
-        const show = view.tone === "warning" ? toast.warning : toast.info;
-        show(view.title, {
-          id: view.id,
-          description: view.description,
-          duration: UPDATE_TOAST_MS,
-          action: { label: "설정 열기", onClick: () => void navigate({ to: "/settings" }) },
-        });
         return;
       }
       if (env.type !== "inbox.created") return;

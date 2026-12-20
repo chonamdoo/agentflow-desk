@@ -2096,6 +2096,15 @@ pub(crate) fn apply_turn_failure_auth_expiry(
     provider: &str,
     error_code: Option<&str>,
 ) -> bool {
+    apply_turn_failure_account_auth_expiry(accounts, provider, None, error_code)
+}
+
+pub(crate) fn apply_turn_failure_account_auth_expiry(
+    accounts: &mut ProviderAccountsViewState,
+    provider: &str,
+    account_id: Option<&str>,
+    error_code: Option<&str>,
+) -> bool {
     let is_auth_required = error_code
         .map(str::trim)
         .is_some_and(|code| code.eq_ignore_ascii_case(working_card::AUTH_REQUIRED_ERROR_CODE));
@@ -2103,7 +2112,11 @@ pub(crate) fn apply_turn_failure_auth_expiry(
     if !is_auth_required || trimmed_provider.is_empty() {
         return false;
     }
-    accounts.mark_provider_auth_expired(trimmed_provider);
+    if let Some(acct_id) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        accounts.mark_account_auth_expired(acct_id);
+    } else {
+        accounts.mark_provider_auth_expired(trimmed_provider);
+    }
     true
 }
 
@@ -7152,8 +7165,14 @@ impl DeskApp {
                             Some(seq),
                         );
                     }),
-                    on_open_provider_accounts: Arc::new(move || {
-                        let _ = b_cr_accounts.try_send(BackendMsg::NavigateSettingsModels);
+                    on_open_provider_accounts: Arc::new({
+                        let tx = b_cr_accounts.clone();
+                        move || {
+                            let _ = tx.try_send(BackendMsg::NavigateSettingsModels);
+                        }
+                    }),
+                    on_open_cli_updates: Arc::new(move || {
+                        let _ = b_cr_accounts.try_send(BackendMsg::OpenProviderCliUpdatesTab);
                     }),
                 },
             );
@@ -9142,16 +9161,17 @@ impl DeskApp {
                     code.eq_ignore_ascii_case(working_card::AUTH_REQUIRED_ERROR_CODE)
                 });
                 if is_auth_required {
-                    if let Some(provider) = self
+                    if let Some((provider, account_id)) = self
                         .sessions_meta
                         .get(&session_id)
-                        .map(|meta| meta.provider.trim().to_string())
-                        .filter(|p| !p.is_empty())
+                        .map(|meta| (meta.provider.trim().to_string(), meta.account_id.clone()))
+                        .filter(|(p, _)| !p.is_empty())
                     {
                         self.pending_auth_expired_sessions.remove(&session_id);
-                        if apply_turn_failure_auth_expiry(
+                        if apply_turn_failure_account_auth_expiry(
                             &mut self.provider_accounts_state,
                             &provider,
+                            account_id.as_deref(),
                             error_code.as_deref(),
                         ) {
                             self.sync_picker_auth_needed(cx);
@@ -12383,12 +12403,15 @@ impl DeskApp {
                     res.is_ok(),
                 );
                 if res.is_ok() {
-                    if let Some(account_id) = recheck_account
-                        && self.backend.fetch_setup_status(connection, true)
-                    {
-                        self.pending_account_reauth_recheck = Some(account_id);
-                        self.setup_state.loading = true;
+                    if let Some(account_id) = recheck_account {
+                        self.provider_accounts_state
+                            .clear_account_auth_expired(&account_id);
+                        if self.backend.fetch_setup_status(connection, true) {
+                            self.pending_account_reauth_recheck = Some(account_id);
+                            self.setup_state.loading = true;
+                        }
                     }
+                    self.provider_accounts_state.pending_impact = None;
                     self.backend.refresh_provider_accounts();
                     if self.center_mode == CenterMode::Reports {
                         self.backend.load_usage_server_limits();
@@ -12401,6 +12424,48 @@ impl DeskApp {
                 self.provider_accounts_state.probing_account_id = None;
                 self.provider_account_probe_request = None;
                 self.provider_accounts_state.error_message = res.err();
+                cx.notify();
+            }
+            BackendMsg::ProviderSettingsTabSelected(tab) => {
+                self.provider_accounts_state.active_tab = tab;
+                cx.notify();
+            }
+            BackendMsg::OpenProviderCliUpdatesTab => {
+                self.provider_accounts_state.active_tab =
+                    crate::provider_accounts_view::ProviderSettingsTab::CliUpdates;
+                self.choose_settings_page(SettingsPage::Native(SettingsTab::Models), cx);
+                cx.notify();
+            }
+            BackendMsg::ProviderAccountImpactStarted(_, request, account_id, mode) => {
+                if !self.backend.latest_account_action(request) {
+                    return;
+                }
+                self.provider_accounts_state.pending_impact =
+                    Some(crate::provider_accounts_view::AccountImpactDialogState {
+                        account_id,
+                        mode,
+                        loading: true,
+                        impact: None,
+                        error: None,
+                    });
+                cx.notify();
+            }
+            BackendMsg::ProviderAccountImpactLoaded(_, request, account_id, mode, res) => {
+                if !self.backend.latest_account_action(request) {
+                    return;
+                }
+                self.provider_accounts_state.pending_impact =
+                    Some(crate::provider_accounts_view::AccountImpactDialogState {
+                        account_id,
+                        mode,
+                        loading: false,
+                        impact: res.as_ref().ok().cloned(),
+                        error: res.err(),
+                    });
+                cx.notify();
+            }
+            BackendMsg::DismissAccountImpactDialog => {
+                self.provider_accounts_state.pending_impact = None;
                 cx.notify();
             }
             BackendMsg::ProviderCliUpdateLoaded {
@@ -18914,6 +18979,9 @@ impl DeskApp {
                             let _ =
                                 ui_tx.try_send(BackendMsg::OpenAddAccountModal(view_generation));
                         }
+                        ProviderSettingsAction::SelectTab(tab) => {
+                            let _ = ui_tx.try_send(BackendMsg::ProviderSettingsTabSelected(tab));
+                        }
                         ProviderSettingsAction::ToggleProviderEnabled { id, enabled } => {
                             backend.set_provider_enabled(view_generation, id, enabled);
                         }
@@ -18938,6 +19006,57 @@ impl DeskApp {
                         }
                         ProviderSettingsAction::DeleteAccount(id) => {
                             backend.delete_provider_account(view_generation, id);
+                        }
+                        ProviderSettingsAction::RequestAccountImpact { account_id, mode } => {
+                            backend.fetch_provider_account_impact(
+                                view_generation,
+                                account_id,
+                                mode,
+                            );
+                        }
+                        ProviderSettingsAction::ConfirmLogoutAccount {
+                            account_id,
+                            expected_impact,
+                        } => {
+                            backend.confirm_account_impact_action(
+                                view_generation,
+                                account_id,
+                                crate::provider_accounts_view::AccountImpactActionMode::Logout,
+                                expected_impact,
+                            );
+                        }
+                        ProviderSettingsAction::ConfirmDisconnectAccount {
+                            account_id,
+                            expected_impact,
+                        } => {
+                            backend.confirm_account_impact_action(
+                                view_generation,
+                                account_id,
+                                crate::provider_accounts_view::AccountImpactActionMode::Disconnect,
+                                expected_impact,
+                            );
+                        }
+                        ProviderSettingsAction::DismissImpactDialog => {
+                            let _ = ui_tx.try_send(BackendMsg::DismissAccountImpactDialog);
+                        }
+                        ProviderSettingsAction::RenameAccountAlias { account_id, alias } => {
+                            backend.rename_provider_account_alias(
+                                view_generation,
+                                account_id,
+                                alias,
+                            );
+                        }
+                        ProviderSettingsAction::SetProjectDefaultAccount {
+                            project_id,
+                            provider_kind,
+                            account_id,
+                        } => {
+                            backend.set_project_default_account(
+                                view_generation,
+                                project_id,
+                                provider_kind,
+                                account_id,
+                            );
                         }
                         ProviderSettingsAction::DismissLoginCommand => {
                             backend.dismiss_account_login_command(view_generation);
@@ -23981,6 +24100,9 @@ mod tests {
                     id: id.to_string(),
                     provider_kind: provider_kind.to_string(),
                     label: id.to_string(),
+                    default_display_number: None,
+                    display_alias: None,
+                    auth_generation: None,
                     auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                     profile_isolation: ProfileIsolation::HostDefault,
                     profile_dir: None,
@@ -24009,6 +24131,14 @@ mod tests {
                     last_checked_at: None,
                     host_compatibility: HostCompatibility::LocalAndCloud,
                     error_message: None,
+                    verification_state: None,
+                    isolation_status: None,
+                    identity_source: None,
+                    identity_subject: None,
+                    identity_org: None,
+                    auth_generation: None,
+                    failure_class: None,
+                    usage: None,
                 },
             };
 
@@ -24158,6 +24288,9 @@ mod tests {
                 id: id.to_string(),
                 provider_kind: kind.to_string(),
                 label: id.to_string(),
+                default_display_number: None,
+                display_alias: None,
+                auth_generation: None,
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: ProfileIsolation::HostDefault,
                 profile_dir: None,
@@ -24174,6 +24307,14 @@ mod tests {
             status: ProviderAccountStatus {
                 account_id: id.to_string(),
                 auth_state: AccountAuthState::Ready,
+                verification_state: None,
+                isolation_status: None,
+                identity_source: None,
+                identity_subject: None,
+                identity_org: None,
+                auth_generation: None,
+                failure_class: None,
+                usage: None,
                 account_email: None,
                 login_expires_at: None,
                 quota_snapshot: AccountQuotaSnapshot {
@@ -25456,6 +25597,9 @@ mod tests {
                     id: id.to_string(),
                     provider_kind: "claude".to_string(),
                     label: "Work".to_string(),
+                    default_display_number: None,
+                    display_alias: None,
+                    auth_generation: None,
                     auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                     profile_isolation: isolation,
                     profile_dir: None,
@@ -25472,6 +25616,14 @@ mod tests {
                 status: ProviderAccountStatus {
                     account_id: id.to_string(),
                     auth_state: AccountAuthState::Ready,
+                    verification_state: None,
+                    isolation_status: None,
+                    identity_source: None,
+                    identity_subject: None,
+                    identity_org: None,
+                    auth_generation: None,
+                    failure_class: None,
+                    usage: None,
                     account_email: None,
                     login_expires_at: None,
                     quota_snapshot: AccountQuotaSnapshot {
@@ -26320,6 +26472,9 @@ mod tests {
                 id: id.to_string(),
                 provider_kind: provider.to_string(),
                 label: provider.to_string(),
+                default_display_number: None,
+                display_alias: None,
+                auth_generation: None,
                 auth_mode: desk_protocol::ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: desk_protocol::ProfileIsolation::IsolatedDir,
                 profile_dir: None,
@@ -26348,6 +26503,14 @@ mod tests {
                 last_checked_at: None,
                 host_compatibility: desk_protocol::HostCompatibility::LocalOnly,
                 error_message: None,
+                verification_state: None,
+                isolation_status: None,
+                identity_source: None,
+                identity_subject: None,
+                identity_org: None,
+                auth_generation: None,
+                failure_class: None,
+                usage: None,
             },
         }
     }
@@ -26615,6 +26778,9 @@ mod tests {
                     id: "acct-claude".to_string(),
                     provider_kind: "claude".to_string(),
                     label: "Claude".to_string(),
+                    default_display_number: None,
+                    display_alias: None,
+                    auth_generation: None,
                     auth_mode: desk_protocol::ProviderAccountAuthMode::SubscriptionCli,
                     profile_isolation: desk_protocol::ProfileIsolation::IsolatedDir,
                     profile_dir: None,
@@ -26631,6 +26797,14 @@ mod tests {
                 status: desk_protocol::ProviderAccountStatus {
                     account_id: "acct-claude".to_string(),
                     auth_state: desk_protocol::AccountAuthState::Ready,
+                    verification_state: None,
+                    isolation_status: None,
+                    identity_source: None,
+                    identity_subject: None,
+                    identity_org: None,
+                    auth_generation: None,
+                    failure_class: None,
+                    usage: None,
                     account_email: Some("dev@example.com".to_string()),
                     login_expires_at: None,
                     quota_snapshot: desk_protocol::AccountQuotaSnapshot {

@@ -1,54 +1,77 @@
 import {
   defaultSettings,
   type EventEnvelope,
+  Project,
+  type ProviderAccountImpactResponse,
   type ProviderAccountWithStatus,
+  type ProviderInfo,
+  type Session,
   type Snapshot,
 } from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { Toaster } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AddAccountDialog } from "@/components/settings/add-account-dialog";
-import { FailoverChainEditor } from "@/components/settings/failover-chain-editor";
 import {
   formatIsolatedLoginCommand,
   ProviderAccountsSettings,
 } from "@/components/settings/provider-accounts";
-import { AmbientStatusFooter } from "@/components/shell/ambient-bar";
+import { ProviderSettings } from "@/components/settings/sections-core";
 import { LiveEffects } from "@/components/shell/live-effects";
+import { UnauthorizedScreen } from "@/components/shell/unauthorized";
 import { ClientProvider } from "@/lib/api";
 import type { Fetcher } from "@/lib/api/http";
+import { httpSessionConflictApi } from "@/lib/api/http-orchestration";
 import { createMockClient } from "@/lib/api/mock";
 import {
-  accountQuotaSummary,
-  beginAccountFailoverPatch,
-  commitAccountFailoverPatch,
-  createAccountFailoverSyncState,
+  classifyAccountRecovery,
   createHttpProviderAccountsApi,
-  decodeFailoverSettings,
-  defaultAccountFailoverSettings,
-  defaultProviderFailoverSettingsState,
-  failoverSettingsKey,
-  type ProviderFailoverSettingsState,
-  rollbackAccountFailoverPatch,
-  sortBackupCandidates,
-  syncAccountFailoverFromServer,
+  effectiveAccountDisplayName,
+  validateAccountAlias,
 } from "@/lib/api/provider-accounts-api";
+import { SettingsPage } from "@/routes/settings";
+import { useConnectionStore } from "@/stores/connection";
 import { snapshot } from "./attention-fixtures";
 
 const mocks = vi.hoisted(() => ({
   liveListeners: new Set<(env: EventEnvelope) => void>(),
-  snap: null as Snapshot | null,
+  navigate: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-router", () => ({
-  Link: ({ children, to, ...props }: { children: React.ReactNode; to: string }) => (
-    <a href={to} {...props}>
-      {children}
-    </a>
-  ),
-  useNavigate: () => vi.fn(),
-  useRouterState: () => "/settings",
+  Link: ({
+    children,
+    to,
+    params,
+    search,
+    replace: _replace,
+    ...props
+  }: {
+    children: React.ReactNode;
+    to: string;
+    params?: Record<string, string>;
+    search?: Record<string, string>;
+    replace?: boolean;
+  }) => {
+    let href = to;
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        href = href.replace(`$${k}`, v);
+      }
+    }
+    if (search && Object.keys(search).length > 0) {
+      href = `${href}?${new URLSearchParams(search).toString()}`;
+    }
+    return (
+      <a href={href} {...props}>
+        {children}
+      </a>
+    );
+  },
+  useNavigate: () => mocks.navigate,
+  useRouter: () => ({ history: { back: vi.fn() } }),
+  useRouterState: () => "/settings/providers",
 }));
 
 vi.mock("@/lib/realtime", () => ({
@@ -65,101 +88,87 @@ vi.mock("@/components/shell/use-attention", () => ({ useAttention: () => {} }));
 
 afterEach(() => {
   mocks.liveListeners.clear();
-  mocks.snap = null;
+  mocks.navigate.mockReset();
+  vi.restoreAllMocks();
+  useConnectionStore.getState().setAuth("ok");
 });
 
-function makeAccountsFixture(): ProviderAccountWithStatus[] {
-  const now = "2026-11-27T00:00:00.000Z";
-  return [
-    {
-      account: {
-        id: "acct_personal",
-        providerKind: "claude",
-        label: "Claude 개인",
-        authMode: "subscription_cli",
-        profileIsolation: "isolated_dir",
-        profileDir: "/tmp/synthetic/acct_personal",
-        vaultSecretRef: null,
-        endpointUrl: null,
-        enabled: true,
-        priority: 0,
-        defaultModel: "claude-sonnet-4-6",
-        defaultEffort: null,
-        createdAt: now,
-        updatedAt: now,
-        archivedAt: null,
-      },
-      status: {
-        accountId: "acct_personal",
-        authState: "ready",
-        accountEmail: "personal@example.com",
-        loginExpiresAt: null,
-        quotaSnapshot: {
-          windows: [],
-          worstRemainingPercent: 12,
-          status: "warning",
-          resetsAt: null,
-        },
-        cooldownUntil: null,
-        lastCheckedAt: now,
-        hostCompatibility: "local_only",
-        errorMessage: null,
-      },
-    },
-    {
-      account: {
-        id: "acct_work",
-        providerKind: "claude",
-        label: "Claude 회사",
-        authMode: "api_key",
-        profileIsolation: "host_default",
-        profileDir: null,
-        vaultSecretRef: "vault:provider-account.acct_work.apiKey",
-        endpointUrl: null,
-        enabled: true,
-        priority: 1,
-        defaultModel: "claude-opus-4-6",
-        defaultEffort: null,
-        createdAt: now,
-        updatedAt: now,
-        archivedAt: null,
-      },
-      status: {
-        accountId: "acct_work",
-        authState: "ready",
-        accountEmail: null,
-        loginExpiresAt: null,
-        quotaSnapshot: { windows: [], worstRemainingPercent: 88, status: "ok", resetsAt: null },
-        cooldownUntil: null,
-        lastCheckedAt: now,
-        hostCompatibility: "local_and_cloud",
-        errorMessage: null,
-      },
-    },
-  ];
-}
-
-function makeRawServerAccount(
+function makeProviderInfo(
   id: string,
-  providerKind: string,
-  label: string,
-  authMode: "subscription_cli" | "api_key" | "local_none",
-  profileIsolation: "isolated_dir" | "host_default",
-) {
-  const now = "2026-12-07T00:00:00.000Z";
+  displayName: string,
+  overrides: Partial<ProviderInfo["capabilities"]> = {},
+): ProviderInfo {
   return {
     id,
+    displayName,
+    models: [],
+    capabilities: {
+      resume: true,
+      steer: true,
+      interrupt: true,
+      approvals: true,
+      userQuestions: false,
+      subagents: false,
+      rollback: false,
+      fork: false,
+      images: false,
+      planMode: false,
+      reasoningEffort: false,
+      mcp: false,
+      skills: false,
+      officialLogin: true,
+      identityVerification: true,
+      isolatedMultiProfile: true,
+      individualLogout: true,
+      concurrentMultiAccount: true,
+      perAccountUsageSource: true,
+      latestVersionCheck: true,
+      optInAutoUpdate: false,
+      ...overrides,
+    },
+  };
+}
+
+function makeAccount(
+  id: string,
+  providerKind: string,
+  num: number,
+  overrides: {
+    alias?: string | null;
+    authMode?: "subscription_cli" | "api_key" | "local_none";
+    verificationState?: "verified" | "unverified" | "needs_login" | "unsupported";
+    failureClass?: ProviderAccountWithStatus["status"]["failureClass"];
+    worstRemainingPercent?: number | null;
+    quotaStatus?: "ok" | "warning" | "limited";
+    resetsAt?: string | null;
+    windows?: ProviderAccountWithStatus["status"]["quotaSnapshot"]["windows"];
+    unavailableReason?:
+      | "not_supported"
+      | "identity_unverified"
+      | "auth_failed"
+      | "manual_only"
+      | "rate_limited"
+      | "fetch_failed"
+      | null;
+  } = {},
+): ProviderAccountWithStatus {
+  const now = "2026-12-20T05:00:00.000Z";
+  const label = overrides.alias ?? `계정 ${num}`;
+  return {
     account: {
       id,
       providerKind,
       label,
-      authMode,
-      profileIsolation,
-      profileDir: profileIsolation === "isolated_dir" ? `profiles/${id}` : null,
-      vaultSecretRef: authMode === "api_key" ? `vault:provider_account_${id}` : null,
+      defaultDisplayNumber: num,
+      displayAlias: overrides.alias ?? null,
+      authGeneration: 1,
+      authMode: overrides.authMode ?? "subscription_cli",
+      profileIsolation: "isolated_dir",
+      profileDir: `/tmp/synthetic/${id}`,
+      vaultSecretRef: overrides.authMode === "api_key" ? `vault:${id}` : null,
       endpointUrl: null,
       enabled: true,
-      priority: 0,
+      priority: num - 1,
       defaultModel: null,
       defaultEffort: null,
       createdAt: now,
@@ -168,901 +177,508 @@ function makeRawServerAccount(
     },
     status: {
       accountId: id,
-      authState: authMode === "api_key" ? "ready" : "ready",
+      authState:
+        overrides.verificationState === "needs_login"
+          ? "needs_login"
+          : overrides.verificationState === "unverified"
+            ? "unknown"
+            : "ready",
+      verificationState: overrides.verificationState ?? "verified",
+      isolationStatus:
+        overrides.verificationState === "unsupported" ? "unsupported" : "isolated_verified",
+      identitySource: "cli_status",
+      authGeneration: 1,
+      failureClass: overrides.failureClass ?? null,
+      usage: {
+        dataSource: overrides.unavailableReason ? "unavailable" : "official_cli",
+        fetchedAt: now,
+        nextFetchAllowedAt: "2026-12-20T05:01:00.000Z",
+        resetsAt: overrides.resetsAt ?? null,
+        validity: overrides.unavailableReason ? "unavailable" : "fresh",
+        unavailableReason: overrides.unavailableReason ?? null,
+      },
       accountEmail: null,
       loginExpiresAt: null,
       quotaSnapshot: {
-        windows: [],
-        worstRemainingPercent: null,
-        status: "unknown",
-        resetsAt: null,
+        windows: overrides.windows ?? [],
+        worstRemainingPercent: overrides.worstRemainingPercent ?? null,
+        status: overrides.quotaStatus ?? "ok",
+        resetsAt: overrides.resetsAt ?? null,
       },
       cooldownUntil: null,
       lastCheckedAt: now,
-      hostCompatibility: "local_and_cloud",
+      hostCompatibility: "local_only",
       errorMessage: null,
     },
   };
 }
 
-describe("Provider accounts & quota failover Web UI", () => {
-  it("shows the highest priority enabled, unarchived account with matching status without reordering the list", async () => {
-    const factory = (id: string, priority: number) => {
-      const [row] = makeAccountsFixture();
-      if (!row) throw new Error("Missing provider account fixture");
-      row.account.id = id;
-      row.account.label = id;
-      row.status.accountId = id;
-      row.account.priority = priority;
-      return row;
-    };
-    const disabled = factory("비활성", 0);
-    disabled.account.enabled = false;
-    const archived = factory("보관", 1);
-    const mixed = factory("다른 상태", 2);
-    mixed.status.accountId = "A";
-    archived.account.archivedAt = archived.account.createdAt;
-    const blocked = factory("제외한 프로바이더", 0);
-    blocked.account.providerKind = "codex";
+function makeProject(
+  id: string,
+  name: string,
+  defaultAccounts: Record<string, string | null> = {},
+): Project {
+  const now = "2026-12-20T05:00:00.000Z";
+  return Project.parse({
+    id,
+    kind: "local",
+    name,
+    slug: id,
+    path: `/tmp/${id}`,
+    isGitRepo: true,
+    defaultBranch: "main",
+    defaultProvider: "codex",
+    defaultAccounts,
+    defaultModel: null,
+    defaultEffort: null,
+    autonomy: null,
+    timezone: null,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+  });
+}
+
+function makeSnapshot(): Snapshot {
+  return snapshot(1, []);
+}
+
+function setupQueryClient(snap: Snapshot) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  queryClient.setQueryData(["snapshot"], snap);
+  return queryClient;
+}
+
+describe("Multi-account & session settings UI (#1989)", () => {
+  it("validates display aliases: NFC, spaces, duplicates, reserved numbers, cross-service allowed", () => {
+    const cx1 = makeAccount("cx1", "codex", 1);
+    const cx2 = makeAccount("cx2", "codex", 2);
+    const group = [cx1, cx2];
+
+    expect(validateAccountAlias("계정 1", cx2, group).ok).toBe(false);
+    expect(validateAccountAlias("계정  1", cx2, group).ok).toBe(false);
+    expect(validateAccountAlias("계정 99", cx2, group).ok).toBe(false);
+    expect(validateAccountAlias("", cx2, group)).toEqual({
+      ok: true,
+      alias: null,
+      resolvedDisplay: "계정 2",
+    });
+    expect(validateAccountAlias("노을", cx2, group)).toEqual({
+      ok: true,
+      alias: "노을",
+      resolvedDisplay: "노을",
+    });
+
+    const cl1 = makeAccount("cl1", "claude", 1, { alias: "노을" });
+    expect(validateAccountAlias("노을", cx2, group).ok).toBe(true);
+    expect(effectiveAccountDisplayName(cl1, [cl1])).toBe("노을");
+  });
+
+  it("renders service-grouped accounts (3+ supported), renames/resets alias, and sets project default", async () => {
     const accounts = [
-      disabled,
-      archived,
-      mixed,
-      blocked,
-      factory("후순위", 4),
-      factory("우선순위", 3),
+      makeAccount("cx1", "codex", 1, {
+        worstRemainingPercent: 68,
+        windows: [
+          {
+            provider: "codex",
+            accountId: "cx1",
+            windowId: "5h",
+            label: "5h",
+            status: "ok",
+            usedPercent: 32,
+            usedPercentAt: "2026-12-20T05:00:00.000Z",
+            resetsAt: "2026-12-20T07:20:00.000Z",
+            observedAt: "2026-12-20T05:00:00.000Z",
+            stale: false,
+          },
+          {
+            provider: "codex",
+            accountId: "cx1",
+            windowId: "weekly",
+            label: "weekly",
+            status: "ok",
+            usedPercent: 45,
+            usedPercentAt: "2026-12-20T05:00:00.000Z",
+            resetsAt: "2026-12-25T00:00:00.000Z",
+            observedAt: "2026-12-20T05:00:00.000Z",
+            stale: false,
+          },
+        ],
+      }),
+      makeAccount("cx2", "codex", 2, { worstRemainingPercent: 0, quotaStatus: "limited" }),
+      makeAccount("cx3", "codex", 3, { unavailableReason: "not_supported" }),
+      makeAccount("ag1", "agy", 1, { verificationState: "unverified" }),
     ];
     const client = createMockClient();
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={qc}>
-        <ClientProvider
-          client={{
-            ...client,
-            providerAccounts: {
-              ...client.providerAccounts,
-              list: async () => ({ accounts, hostKind: "local_mac" as const, isBOff: false }),
-            },
-          }}
-        >
-          <ProviderAccountsSettings disabledProviders={new Set(["codex"])} />
-        </ClientProvider>
-      </QueryClientProvider>,
-    );
-    expect(await screen.findByText("Claude · 우선순위")).toBeTruthy();
-    expect(screen.queryByText("Claude · 다른 상태")).toBeNull();
-    expect(screen.queryByText("Codex · 제외한 프로바이더")).toBeNull();
-    expect(
-      screen.getByTestId("provider-accounts-list").firstElementChild?.getAttribute("data-testid"),
-    ).toBe("provider-account-row-비활성");
-  });
-
-  it("lists accounts with isolated quota percentages and edits failover chain", async () => {
-    const baseClient = createMockClient();
-    const accounts = makeAccountsFixture();
-    const updatedSettings = vi.fn(async (patch) => {
-      const merged = {
-        ...defaultSettings(),
-        providers: { ...defaultSettings().providers, ...(patch.providers ?? {}) },
-      };
-      return merged;
+    const updateSpy = vi
+      .fn()
+      .mockImplementation(
+        async (id: string, req: { label?: string; displayAlias?: string | null }) => {
+          const hit = accounts.find((a) => a.account.id === id);
+          if (!hit) throw new Error("not found");
+          hit.account.label = req.label ?? hit.account.label;
+          hit.account.displayAlias = req.displayAlias ?? null;
+          return hit;
+        },
+      );
+    const updateProjectSpy = vi
+      .fn()
+      .mockImplementation(
+        async (id: string, patch: { defaultAccounts?: Record<string, string | null> }) => {
+          return makeProject(id, "샘플 프로젝트", patch.defaultAccounts ?? {});
+        },
+      );
+    client.providerAccounts.list = vi.fn().mockResolvedValue({
+      accounts,
+      hostKind: "local_mac",
+      isBOff: false,
     });
-    const client = {
-      ...baseClient,
-      updateSettings: updatedSettings,
-      providerAccounts: {
-        ...baseClient.providerAccounts,
-        list: async () => ({ accounts, hostKind: "local_mac" as const, isBOff: false }),
+    client.providerAccounts.update = updateSpy;
+    client.updateProject = updateProjectSpy;
+
+    const baseSnap = makeSnapshot();
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [makeProject("proj-1", "샘플 프로젝트", { codex: "cx1" })],
+      runner: {
+        ...baseSnap.runner,
+        providers: [
+          makeProviderInfo("codex", "Codex"),
+          makeProviderInfo("agy", "AGY", {
+            isolatedMultiProfile: false,
+            individualLogout: false,
+          }),
+        ],
       },
+      settings: defaultSettings(),
     };
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const snap = snapshot(1, []);
-    qc.setQueryData(["snapshot"], snap);
+    const queryClient = setupQueryClient(snap);
 
     render(
-      <QueryClientProvider client={qc}>
+      <QueryClientProvider client={queryClient}>
         <ClientProvider client={client}>
-          <ProviderAccountsSettings />
-          <FailoverChainEditor />
-        </ClientProvider>
-      </QueryClientProvider>,
-    );
-
-    expect(await screen.findByText("Claude 개인")).toBeTruthy();
-    expect(screen.getByText("Claude 회사")).toBeTruthy();
-    expect(screen.getByText("잔여 한도 12%")).toBeTruthy();
-    expect(screen.getByText("잔여 한도 88%")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: /체인에 추가/ }));
-    await waitFor(() => {
-      expect(updatedSettings).toHaveBeenCalled();
-    });
-  });
-
-  it("shows separate per-account quota meters in statusbar and lift-3 toast on provider.failover", async () => {
-    const baseClient = createMockClient();
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const snap = snapshot(1, []);
-    qc.setQueryData(["snapshot"], snap);
-    qc.setQueryData(["usage", "limits"], {
-      windows: [
-        {
-          provider: "claude",
-          accountId: "acct_personal",
-          accountLabel: "Claude 개인",
-          windowId: "5h",
-          label: "5h",
-          status: "limited",
-          usedPercent: 100,
-          usedPercentAt: "2026-11-27T00:00:00.000Z",
-          resetsAt: new Date(Date.now() + 7_200_000).toISOString(),
-          observedAt: "2026-11-27T00:00:00.000Z",
-          stale: false,
-        },
-        {
-          provider: "claude",
-          accountId: "acct_work",
-          accountLabel: "Claude 회사",
-          windowId: "5h",
-          label: "5h",
-          status: "ok",
-          usedPercent: 10,
-          usedPercentAt: "2026-11-27T00:00:00.000Z",
-          resetsAt: new Date(Date.now() + 10_800_000).toISOString(),
-          observedAt: "2026-11-27T00:00:00.000Z",
-          stale: false,
-        },
-      ],
-      warnPercent: 80,
-      billing: {},
-    });
-
-    render(
-      <QueryClientProvider client={qc}>
-        <ClientProvider client={baseClient}>
+          <ProviderSettings />
           <Toaster />
-          <LiveEffects />
-          <AmbientStatusFooter enableLiveQuota={false} />
         </ClientProvider>
       </QueryClientProvider>,
     );
 
-    expect(screen.getByTestId("statusbar-quota-claude").textContent).toContain(
-      "Claude · Claude 개인",
+    expect(await screen.findByTestId("provider-account-group-codex")).toBeTruthy();
+    expect(screen.getByTestId("provider-account-row-cx1")).toBeTruthy();
+    expect(screen.getByTestId("provider-account-row-cx2")).toBeTruthy();
+    expect(screen.getByTestId("provider-account-row-cx3")).toBeTruthy();
+    expect(screen.getByTestId("project-default-account-value").textContent).toContain(
+      "Codex · 계정 1",
     );
-    expect(screen.getByTestId("statusbar-quota-account-acct_work").textContent).toContain(
-      "Claude · Claude 회사",
-    );
+    expect(screen.queryByText(/프로바이더 계정 자동 전환/)).toBeNull();
+    expect(screen.queryByText(/다음에 묻지 않기/)).toBeNull();
 
-    act(() => {
-      const env: EventEnvelope = {
-        seq: 99,
-        ts: "2026-11-27T00:10:00.000Z",
-        type: "provider.failover",
-        sessionId: null,
-        payload: {
-          scope: "bot",
-          reason: "usage_limit",
-          from: { provider: "claude", accountId: "acct_personal", accountLabel: "Claude 개인" },
-          to: { provider: "claude", accountId: "acct_work", accountLabel: "Claude 회사" },
-          resetsAt: "2026-11-27T02:00:00.000Z",
-          targetId: "bot:main",
-          projectId: null,
-        },
-      };
-      for (const listener of mocks.liveListeners) listener(env);
-    });
+    fireEvent.click(screen.getByTestId("provider-account-detail-btn-cx1"));
+    expect(await screen.findByTestId("account-quota-windows")).toBeTruthy();
+    expect(screen.getByText(/68% 남음/)).toBeTruthy();
+    expect(screen.getByText(/55% 남음/)).toBeTruthy();
 
-    expect(await screen.findByText("사용량 한도로 자동 전환됨")).toBeTruthy();
-    expect(screen.getByTestId("statusbar-failover-pill").textContent).toContain(
-      "전환됨: Claude 개인 → Claude 회사",
+    fireEvent.click(screen.getByTestId("detail-rename-alias-btn"));
+    const renameDialog = await screen.findByTestId("rename-alias-dialog");
+    const aliasInput = within(renameDialog).getByLabelText(/별칭/);
+    fireEvent.change(aliasInput, { target: { value: "계정 2" } });
+    fireEvent.click(within(renameDialog).getByTestId("rename-alias-save-btn"));
+    expect(await within(renameDialog).findByTestId("rename-alias-error")).toBeTruthy();
+    expect(updateSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(aliasInput, { target: { value: "노을" } });
+    fireEvent.click(within(renameDialog).getByTestId("rename-alias-save-btn"));
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith("cx1", { label: "노을", displayAlias: "노을" }),
     );
   });
 
-  it("renders not_connected accounts with neutral badge, disconnected copy, and excludes from failover chain", async () => {
-    const baseClient = createMockClient();
-    const baseAccounts = makeAccountsFixture();
-    const now = "2026-11-28T00:00:00.000Z";
-    const accounts: ProviderAccountWithStatus[] = [
-      baseAccounts[0] as ProviderAccountWithStatus,
-      {
-        account: {
-          id: "default:opencode",
-          providerKind: "opencode",
-          label: "OpenCode (기본)",
-          authMode: "subscription_cli",
-          profileIsolation: "host_default",
-          profileDir: null,
-          vaultSecretRef: null,
-          endpointUrl: null,
-          enabled: true,
-          priority: 1,
-          defaultModel: null,
-          defaultEffort: null,
-          createdAt: now,
-          updatedAt: now,
-          archivedAt: null,
-        },
-        status: {
-          accountId: "default:opencode",
-          authState: "not_connected",
-          accountEmail: null,
-          loginExpiresAt: null,
-          quotaSnapshot: { windows: [], worstRemainingPercent: null, status: "ok", resetsAt: null },
-          cooldownUntil: null,
-          lastCheckedAt: now,
-          hostCompatibility: "local_only",
-          errorMessage: null,
-        },
-      },
-    ];
-    const client = {
-      ...baseClient,
-      providerAccounts: {
-        ...baseClient.providerAccounts,
-        list: async () => ({ accounts, hostKind: "local_mac" as const, isBOff: false }),
-      },
+  it("displays all 7 impact preview items before logout and blocks when work is running", async () => {
+    const accounts = [makeAccount("cx1", "codex", 1)];
+    const busyImpact: ProviderAccountImpactResponse = {
+      accountId: "cx1",
+      provider: "codex",
+      affectedProjects: [{ projectId: "p1", name: "프로젝트 A" }],
+      affectedScheduledJobs: [{ id: "j1", name: "아침 점검", botId: "b1", schedule: "0 9 * * *" }],
+      affectedAutomations: [{ id: "a1", kind: "automation", name: "PR 요약" }],
+      blockingWork: { runningTurns: 1, pendingApprovals: 2 },
+      preservedRecords: { sessionCount: 4, usageRecordCount: 19, usageRecordsPreserved: true },
+      capabilities: { individualLogoutSupported: true, disconnectSupported: true },
     };
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    qc.setQueryData(["snapshot"], snapshot(1, []));
+    const client = createMockClient();
+    client.providerAccounts.list = vi.fn().mockResolvedValue({
+      accounts,
+      hostKind: "local_mac",
+      isBOff: false,
+    });
+    client.providerAccounts.getImpact = vi.fn().mockResolvedValue(busyImpact);
+    const logoutSpy = vi.fn();
+    client.providerAccounts.logout = logoutSpy;
+
+    const baseSnap = makeSnapshot();
+    const snap: Snapshot = {
+      ...baseSnap,
+      runner: {
+        ...baseSnap.runner,
+        providers: [makeProviderInfo("codex", "Codex")],
+      },
+      settings: defaultSettings(),
+    };
+    const queryClient = setupQueryClient(snap);
 
     render(
-      <QueryClientProvider client={qc}>
+      <QueryClientProvider client={queryClient}>
         <ClientProvider client={client}>
           <ProviderAccountsSettings />
-          <FailoverChainEditor />
         </ClientProvider>
       </QueryClientProvider>,
     );
 
-    const openCodeRow = await screen.findByTestId("provider-account-row-default:opencode");
-    expect(openCodeRow.textContent).toContain("연결 안 함");
-    expect(openCodeRow.textContent).toContain("연결되지 않음");
-    expect(openCodeRow.textContent).not.toContain("오류");
+    fireEvent.click(await screen.findByTestId("provider-account-detail-btn-cx1"));
+    fireEvent.click(await screen.findByTestId("detail-individual-logout-btn"));
 
-    const badge = screen.getByText("연결 안 함");
-    expect((badge as HTMLElement).style.color).toBe("var(--idle)");
-
-    const select = screen.getByLabelText("추가할 계정 선택") as HTMLSelectElement;
-    const optionValues = Array.from(select.options).map((o) => o.value);
-    expect(optionValues).toEqual(["acct_personal"]);
+    expect(await screen.findByTestId("account-impact-preview")).toBeTruthy();
+    expect(screen.getByTestId("impact-projects").textContent).toContain("프로젝트 A");
+    expect(screen.getByTestId("impact-scheduled-jobs").textContent).toContain("아침 점검");
+    expect(screen.getByTestId("impact-automations").textContent).toContain("PR 요약");
+    expect(screen.getByTestId("impact-running-turns").textContent).toContain("1건");
+    expect(screen.getByTestId("impact-pending-approvals").textContent).toContain("2건");
+    expect(screen.getByTestId("impact-preserved-sessions").textContent).toContain("4건 유지");
+    expect(screen.getByTestId("impact-preserved-usage").textContent).toContain("19건 보존");
+    expect(screen.queryByTestId("confirm-impact-action-btn")).toBeNull();
+    expect(logoutSpy).not.toHaveBeenCalled();
   });
 
-  it("G-17: AddAccountDialog sends profileIsolation=isolated_dir only for subscription_cli", async () => {
-    const baseClient = createMockClient();
-    const createSpy = vi.fn(baseClient.providerAccounts.create);
-    const client = {
-      ...baseClient,
-      providerAccounts: { ...baseClient.providerAccounts, create: createSpy },
+  it("toggles mobile conversation account switch (default false) and routes updates -> cli-updates tab", async () => {
+    const client = createMockClient();
+    const updateSettingsSpy = vi
+      .fn()
+      .mockImplementation(async (patch: Record<string, unknown>) => ({
+        ...defaultSettings(),
+        ...patch,
+      }));
+    client.updateSettings = updateSettingsSpy;
+    client.providerAccounts.list = vi.fn().mockResolvedValue({
+      accounts: [],
+      hostKind: "local_mac",
+      isBOff: false,
+    });
+    const snap: Snapshot = {
+      ...makeSnapshot(),
+      settings: defaultSettings(),
     };
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const queryClient = setupQueryClient(snap);
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <SettingsPage section="providers" />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    const toggle = await screen.findByTestId("mobile-account-switch-toggle");
+    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(updateSettingsSpy).toHaveBeenCalledWith({
+        mobile: { allowConversationAccountSwitch: true },
+      }),
+    );
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <SettingsPage section="updates" />
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    const cliLink = await screen.findByTestId("updates-to-cli-updates-link");
+    expect(cliLink.getAttribute("href")).toBe("/settings/providers?tab=cli-updates");
+  });
+
+  it("gates multi-profile registration on provider capabilities and never asks for personal/work", async () => {
+    const client = createMockClient();
+    const createSpy = vi.fn();
+    client.providerAccounts.create = createSpy;
 
     render(
-      <QueryClientProvider client={qc}>
+      <QueryClientProvider client={new QueryClient()}>
         <ClientProvider client={client}>
           <AddAccountDialog
-            open={true}
-            onOpenChange={() => {}}
+            open
+            onOpenChange={vi.fn()}
             hostKind="local_mac"
-            onCreated={() => {}}
+            initialProvider="agy"
+            providers={[
+              makeProviderInfo("agy", "AGY", {
+                isolatedMultiProfile: false,
+                individualLogout: false,
+              }),
+            ]}
+            existingAccounts={[makeAccount("ag1", "agy", 1)]}
+            onCreated={vi.fn()}
           />
         </ClientProvider>
       </QueryClientProvider>,
     );
 
-    fireEvent.change(screen.getByLabelText("계정 이름"), { target: { value: "Claude Isolated" } });
-    fireEvent.click(screen.getByRole("button", { name: "추가" }));
-    await waitFor(() => {
-      expect(createSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          providerKind: "claude",
-          label: "Claude Isolated",
-          authMode: "subscription_cli",
-          profileIsolation: "isolated_dir",
-        }),
-      );
-    });
-
-    fireEvent.change(screen.getByLabelText("인증 방식"), { target: { value: "api_key" } });
-    fireEvent.change(screen.getByLabelText("계정 이름"), { target: { value: "Claude API" } });
-    fireEvent.change(screen.getByLabelText("API 키"), {
-      target: { value: "sk-ant-synthetic-g17" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "추가" }));
-    await waitFor(() => {
-      expect(createSpy).toHaveBeenLastCalledWith(
-        expect.objectContaining({
-          providerKind: "claude",
-          label: "Claude API",
-          authMode: "api_key",
-          apiKey: "sk-ant-synthetic-g17",
-        }),
-      );
-    });
-    const apiCallArg = createSpy.mock.calls.at(-1)?.[0];
-    expect(apiCallArg).not.toHaveProperty("profileIsolation");
+    expect(screen.queryByPlaceholderText(/회사/)).toBeNull();
+    expect(screen.getByPlaceholderText("계정 2")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "추가" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(createSpy).not.toHaveBeenCalled();
   });
 
-  it("decodes live server responses, { ok, data } envelopes, probe ok=false, and failover settings", async () => {
-    const calls: Array<{ method: string; path: string; body: unknown }> = [];
-    const rawCli = makeRawServerAccount(
-      "acct_live_1",
-      "claude",
-      "Claude Live",
-      "subscription_cli",
-      "isolated_dir",
-    );
-    const fetcher: Fetcher = {
-      async call(method, path, body, parse) {
-        calls.push({ method, path, body });
-        let raw: unknown;
-        if (method === "GET" && path === "/provider-accounts") {
-          raw = {
-            ok: true,
-            data: { accounts: [rawCli], hostKind: "local_mac", isBOff: false },
-          };
-        } else if (method === "POST" && path === "/provider-accounts") {
-          raw = rawCli;
-        } else if (method === "PATCH" && path === "/provider-accounts/acct_live_1") {
-          raw = { ok: true, data: rawCli };
-        } else if (method === "POST" && path === "/provider-accounts/reorder") {
-          raw = { accounts: [rawCli], hostKind: "local_mac", isBOff: false };
-        } else if (
-          method === "POST" &&
-          path === "/provider-accounts/acct_live_1/probe?refresh=manual"
-        ) {
-          raw = { ...rawCli, ok: false };
-        } else if (method === "POST" && path === "/provider-accounts/acct_live_1/login-command") {
-          raw = {
-            ok: true,
-            data: {
-              accountId: "acct_live_1",
-              command: "claude auth login",
-              argv: ["claude", "auth", "login"],
-              envKeys: ["CLAUDE_CONFIG_DIR"],
-              env: { CLAUDE_CONFIG_DIR: "/tmp/synthetic/profiles/acct_live_1" },
-              cwd: "/tmp/synthetic/profiles/acct_live_1",
-              profileDir: "/tmp/synthetic/profiles/acct_live_1",
-            },
-          };
-        } else if (method === "GET" && path === "/settings") {
-          raw = {
-            ok: true,
-            data: {
-              providers: {
-                autoSwitchOnLimit: true,
-                returnOnReset: false,
-                autoFailoverScopes: { roles: true, bots: false, sessions: true, afPreStart: false },
-                failoverChain: [],
-                accountFailover: {
-                  claude: {
-                    autoSwitchOnLimit: true,
-                    backupAccountIds: ["acct_live_1", "acct_live_1"],
-                  },
-                  codex: { autoSwitchOnLimit: false, backupAccountIds: [] },
-                  agy: { autoSwitchOnLimit: false, backupAccountIds: [] },
-                },
-              },
-            },
-          };
-        } else if (method === "PATCH" && path === "/settings") {
-          raw = {
-            providers: {
-              autoSwitchOnLimit: true,
-              returnOnReset: true,
-              autoFailoverScopes: { roles: true, bots: true, sessions: true, afPreStart: true },
-              failoverChain: [],
-              accountFailover: {
-                claude: { autoSwitchOnLimit: true, backupAccountIds: ["acct_live_1"] },
-                codex: { autoSwitchOnLimit: true, backupAccountIds: [] },
-                agy: { autoSwitchOnLimit: false, backupAccountIds: [] },
-              },
-            },
-          };
-        } else if (method === "GET" && path === "/usage/limits") {
-          raw = {
-            ok: true,
-            data: {
-              windows: [
-                {
-                  provider: "codex",
-                  accountId: "acct_c1",
-                  accountLabel: "Codex 1",
-                  windowId: "5h",
-                  label: "5h",
-                  status: "stale",
-                  usedPercent: 95,
-                  resetsAt: "2026-12-07T02:00:00.000Z",
-                  observedAt: "2026-12-07T00:00:00.000Z",
-                },
-              ],
-              warnPercent: 80,
-              billing: {},
-            },
-          };
-        } else {
-          raw = { ok: false, error: { message: "boom" } };
-        }
-        return parse ? parse(raw) : (raw as never);
-      },
-      get: (path, parse) => fetcher.call("GET", path, undefined, parse),
-      post: (path, body, parse) => fetcher.call("POST", path, body ?? {}, parse),
-      raw: async () => new Response(),
-    };
+  it("recovers host auth cleanly on UnauthorizedScreen without showing CLI login or auto-resending", async () => {
+    useConnectionStore.getState().setAuth("unauthorized");
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }),
+      )
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
 
-    const api = createHttpProviderAccountsApi(fetcher);
-    const listed = await api.list();
-    expect(listed.accounts[0]?.status.quotaSnapshot.status).toBe("ok");
+    render(<UnauthorizedScreen />);
+    expect(screen.queryByText(/claude auth login|codex login/i)).toBeNull();
 
-    const created = await api.create({
-      providerKind: "claude",
-      label: "Claude Live",
-      authMode: "subscription_cli",
-      profileIsolation: "isolated_dir",
-    });
-    expect(created.account.id).toBe("acct_live_1");
+    fireEvent.click(screen.getByTestId("host-reconnect-recheck-btn"));
+    expect((await screen.findByTestId("host-reconnect-status")).textContent).toContain("만료");
+    expect(useConnectionStore.getState().auth).toBe("unauthorized");
 
-    const updated = await api.update("acct_live_1", { enabled: false });
-    expect(updated.account.id).toBe("acct_live_1");
-
-    const reordered = await api.reorder(["acct_live_1"]);
-    expect(reordered).toHaveLength(1);
-    expect(calls.find((c) => c.path === "/provider-accounts/reorder")?.body).toEqual({
-      orderedIds: ["acct_live_1"],
-    });
-
-    const probed = await api.probe("acct_live_1", { refresh: "manual" });
-    expect(probed.account.id).toBe("acct_live_1");
-
-    const loginCmd = await api.loginCommand("acct_live_1");
-    expect(formatIsolatedLoginCommand(loginCmd)).toBe(
-      "CLAUDE_CONFIG_DIR=/tmp/synthetic/profiles/acct_live_1 claude auth login",
-    );
-
-    const fsState = await api.getFailoverSettings();
-    expect(fsState.returnOnReset).toBe(false);
-    expect(fsState.autoFailoverScopes.bots).toBe(false);
-    expect(fsState.accountFailover.claude).toEqual({
-      autoSwitchOnLimit: true,
-      backupAccountIds: ["acct_live_1"],
-    });
-    expect(fsState.accountFailover.codex.autoSwitchOnLimit).toBe(false);
-
-    const patched = await api.updateAccountFailover("codex", { autoSwitchOnLimit: true });
-    expect(patched.accountFailover.codex.autoSwitchOnLimit).toBe(true);
-    expect(calls.at(-1)?.body).toEqual({
-      providers: { accountFailover: { codex: { autoSwitchOnLimit: true } } },
-    });
-
-    const limits = await api.getUsageLimits();
-    expect(limits.windows[0]?.status).toBe("ok");
-    expect(limits.windows[0]?.stale).toBe(true);
-
-    const legacyOnly = decodeFailoverSettings({
-      providers: { autoSwitchOnLimit: true, returnOnReset: true },
-    });
-    expect(legacyOnly.accountFailover).toEqual(defaultAccountFailoverSettings());
-    await expect(api.remove("unknown")).rejects.toThrow("boom");
+    fireEvent.click(screen.getByTestId("host-reconnect-recheck-btn"));
+    await waitFor(() => expect(useConnectionStore.getState().auth).toBe("ok"));
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
-  it("toggles per-provider accountFailover, rolls back on error, sorts candidates by quota, and hides toggles when isBOff", async () => {
-    const baseClient = createMockClient();
-    const base = makeAccountsFixture();
-    const first = base[0];
-    if (!first) throw new Error("missing fixture");
-    const claudeBackup: ProviderAccountWithStatus = {
-      account: {
-        ...first.account,
-        id: "acct_backup",
-        label: "Claude 백업",
-        priority: 1,
+  it("accepts new-session switch-account response with preservedSourceSessionId and ignores legacy failover toast", async () => {
+    const now = "2026-12-20T05:05:00.000Z";
+    const newSession = {
+      id: "sess-new",
+      role: "agent",
+      projectId: "proj-1",
+      parentSessionId: null,
+      title: "새 대화",
+      startedBy: { kind: "user" },
+      purpose: "chat",
+      workKey: "chat:sess-new",
+      scope: { projectId: "proj-1", files: [], summary: "project" },
+      progress: {
+        text: "idle",
+        at: now,
       },
-      status: {
-        ...first.status,
-        accountId: "acct_backup",
-        quotaSnapshot: { windows: [], worstRemainingPercent: 76, status: "ok", resetsAt: null },
-      },
-    };
-    const claudeLimited: ProviderAccountWithStatus = {
-      account: {
-        ...first.account,
-        id: "acct_limited",
-        label: "Claude 소진",
-        priority: 0,
-      },
-      status: {
-        ...first.status,
-        accountId: "acct_limited",
-        quotaSnapshot: { windows: [], worstRemainingPercent: 0, status: "limited", resetsAt: null },
-      },
-    };
-
-    const sorted = sortBackupCandidates([claudeLimited, claudeBackup], [], false);
-    expect(sorted.map((c) => c.account.id)).toEqual(["acct_backup", "acct_limited"]);
-
-    let shouldFail = false;
-    const updateFailoverSpy = vi.fn(async (provider, patch) => {
-      if (shouldFail) throw new Error("server rejected");
-      const current = defaultProviderFailoverSettingsState();
-      return {
-        ...current,
-        accountFailover: {
-          ...current.accountFailover,
-          [provider]: {
-            autoSwitchOnLimit: patch.autoSwitchOnLimit ?? false,
-            backupAccountIds: patch.backupAccountIds ?? [],
-          },
-        },
-      };
-    });
-
-    const client = {
-      ...baseClient,
-      providerAccounts: {
-        ...baseClient.providerAccounts,
-        list: async () => ({
-          accounts: [first, claudeLimited, claudeBackup],
-          hostKind: "local_mac" as const,
-          isBOff: false,
+      provider: "codex",
+      accountId: "cx2",
+      model: null,
+      effort: null,
+      autonomy: "supervised",
+      planMode: false,
+      rootThreadId: "thread-1",
+      status: "idle",
+      cwd: "/tmp/proj-1",
+      worktreePath: null,
+      branch: null,
+      baseBranch: null,
+      issue: null,
+      pr: null,
+      resumeToken: null,
+      runnerId: null,
+      automationRunId: null,
+      createdAt: now,
+      updatedAt: now,
+      endedAt: null,
+      archivedAt: null,
+    } as unknown as Session;
+    const fakeHttp = {
+      call: vi.fn(),
+      get: vi.fn(),
+      post: vi.fn().mockImplementation(async (_path, _body, parse) =>
+        parse({
+          session: newSession,
+          switchedFromAccountId: "cx1",
+          accountId: "cx2",
+          autoSwitchOnLimit: false,
+          turn: null,
+          preservedSourceSessionId: "sess-old",
         }),
-        updateAccountFailover: updateFailoverSpy,
-      },
-    };
-
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    qc.setQueryData(["snapshot"], snapshot(1, []));
-
-    const { rerender } = render(
-      <QueryClientProvider client={qc}>
-        <ClientProvider client={client}>
-          <Toaster />
-          <FailoverChainEditor />
-        </ClientProvider>
-      </QueryClientProvider>,
-    );
-
-    const claudeToggle = (await screen.findByTestId(
-      "account-failover-toggle-claude",
-    )) as HTMLButtonElement;
-    expect(claudeToggle.getAttribute("aria-checked")).toBe("false");
-
-    shouldFail = true;
-    fireEvent.click(claudeToggle);
-    expect(await screen.findByText("server rejected")).toBeTruthy();
-    expect(claudeToggle.getAttribute("aria-checked")).toBe("false");
-
-    shouldFail = false;
-    fireEvent.click(claudeToggle);
-    await waitFor(() => {
-      expect(updateFailoverSpy).toHaveBeenLastCalledWith("claude", { autoSwitchOnLimit: true });
-    });
-    expect(claudeToggle.getAttribute("aria-checked")).toBe("true");
-
-    const bOffClient = {
-      ...client,
-      providerAccounts: {
-        ...client.providerAccounts,
-        list: async () => ({
-          accounts: [first],
-          hostKind: "local_mac" as const,
-          isBOff: true,
-        }),
-      },
-    };
-    const qcBOff = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    qcBOff.setQueryData(["snapshot"], snapshot(1, []));
-    rerender(
-      <QueryClientProvider client={qcBOff}>
-        <ClientProvider client={bOffClient}>
-          <FailoverChainEditor />
-        </ClientProvider>
-      </QueryClientProvider>,
-    );
-    expect(
-      await screen.findByText(
-        /안전 차단 모드에서 자동 백업 전환과 잔여량 정렬·배지가 비활성화되었습니다/,
       ),
-    ).toBeTruthy();
-    expect(screen.queryByTestId("account-failover-toggle-claude")).toBeNull();
+      raw: vi.fn(),
+    } as unknown as Fetcher;
 
-    let sync = createAccountFailoverSyncState();
-    const p1 = beginAccountFailoverPatch(sync, "claude", { autoSwitchOnLimit: true });
-    sync = p1.state;
-    const p2 = beginAccountFailoverPatch(sync, "agy", { backupAccountIds: ["a1"] });
-    sync = p2.state;
-    sync = syncAccountFailoverFromServer(sync, defaultAccountFailoverSettings());
-    expect(sync.effective.claude.autoSwitchOnLimit).toBe(true);
-    expect(sync.effective.agy.backupAccountIds).toEqual(["a1"]);
-    sync = rollbackAccountFailoverPatch(sync, p1.seq);
-    expect(sync.effective.claude.autoSwitchOnLimit).toBe(false);
-    expect(sync.effective.agy.backupAccountIds).toEqual(["a1"]);
-    sync = commitAccountFailoverPatch(sync, p2.seq, {
-      ...defaultAccountFailoverSettings(),
-      agy: { autoSwitchOnLimit: false, backupAccountIds: ["a1"] },
-    });
-    expect(sync.pending).toHaveLength(0);
-    expect(sync.effective.agy.backupAccountIds).toEqual(["a1"]);
-  });
+    const api = httpSessionConflictApi(fakeHttp);
+    const switched = await api.setSessionAccount("sess-old", "cx2", { startNewSession: true });
+    expect(switched.id).toBe("sess-new");
+    expect(switched.accountId).toBe("cx2");
 
-  it("serializes rapid back-to-back accountFailover patches without stale cache overwrite", async () => {
-    const baseClient = createMockClient();
-    const base = makeAccountsFixture();
-    let serverState = defaultProviderFailoverSettingsState();
-    const deferredActions: Array<(rejectWith?: Error) => void> = [];
-    const callOrder: string[] = [];
+    const accountsApi = createHttpProviderAccountsApi(fakeHttp);
+    expect(typeof accountsApi.getImpact).toBe("function");
+    expect(typeof accountsApi.logout).toBe("function");
 
-    const updateFailoverSpy = vi.fn(
-      (
-        provider: "claude" | "codex" | "agy",
-        patch: { autoSwitchOnLimit?: boolean; backupAccountIds?: string[] },
-      ) => {
-        callOrder.push(provider);
-        return new Promise<ProviderFailoverSettingsState>((resolve, reject) => {
-          deferredActions.push((rejectWith) => {
-            if (rejectWith) {
-              reject(rejectWith);
-              return;
-            }
-            serverState = {
-              ...serverState,
-              accountFailover: {
-                ...serverState.accountFailover,
-                [provider]: {
-                  autoSwitchOnLimit:
-                    patch.autoSwitchOnLimit ??
-                    serverState.accountFailover[provider].autoSwitchOnLimit,
-                  backupAccountIds:
-                    patch.backupAccountIds ??
-                    serverState.accountFailover[provider].backupAccountIds,
-                },
-              },
-            };
-            resolve({
-              ...serverState,
-              accountFailover: {
-                claude: { ...serverState.accountFailover.claude },
-                codex: { ...serverState.accountFailover.codex },
-                agy: { ...serverState.accountFailover.agy },
-              },
-            });
-          });
-        });
-      },
-    );
-
-    const client = {
-      ...baseClient,
-      providerAccounts: {
-        ...baseClient.providerAccounts,
-        list: async () => ({
-          accounts: base,
-          hostKind: "local_mac" as const,
-          isBOff: false,
-        }),
-        getFailoverSettings: async () => defaultProviderFailoverSettingsState(),
-        updateAccountFailover: updateFailoverSpy,
-      },
-    };
-
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    qc.setQueryData(["snapshot"], snapshot(1, []));
-
+    const client = createMockClient();
+    const queryClient = setupQueryClient(makeSnapshot());
     render(
-      <QueryClientProvider client={qc}>
+      <QueryClientProvider client={queryClient}>
         <ClientProvider client={client}>
+          <LiveEffects />
           <Toaster />
-          <FailoverChainEditor />
         </ClientProvider>
       </QueryClientProvider>,
     );
-
-    const claudeToggle = (await screen.findByTestId(
-      "account-failover-toggle-claude",
-    )) as HTMLButtonElement;
-    const codexToggle = (await screen.findByTestId(
-      "account-failover-toggle-codex",
-    )) as HTMLButtonElement;
-
-    fireEvent.click(claudeToggle);
-    fireEvent.click(codexToggle);
-
-    expect(claudeToggle.getAttribute("aria-checked")).toBe("true");
-    expect(codexToggle.getAttribute("aria-checked")).toBe("true");
-
-    await waitFor(() => {
-      expect(callOrder).toEqual(["claude"]);
+    act(() => {
+      for (const listener of mocks.liveListeners) {
+        listener({
+          seq: 1,
+          ts: "2026-12-20T05:00:00.000Z",
+          type: "provider.failover",
+          payload: {
+            fromProvider: "codex",
+            toProvider: "codex",
+            fromAccountId: "cx1",
+            toAccountId: "cx2",
+            reason: "rate_limit",
+            sessionId: "sess-old",
+          },
+        } as unknown as EventEnvelope);
+      }
     });
-    expect(deferredActions).toHaveLength(1);
-
-    await act(async () => {
-      deferredActions[0]?.();
-    });
-
-    await waitFor(() => {
-      expect(callOrder).toEqual(["claude", "codex"]);
-    });
-    expect(claudeToggle.getAttribute("aria-checked")).toBe("true");
-    expect(codexToggle.getAttribute("aria-checked")).toBe("true");
-    expect(
-      qc.getQueryData<ProviderFailoverSettingsState>(failoverSettingsKey)?.accountFailover.claude
-        .autoSwitchOnLimit,
-    ).toBe(true);
-
-    await act(async () => {
-      deferredActions[1]?.(new Error("codex patch failed"));
-    });
-
-    expect(await screen.findByText("codex patch failed")).toBeTruthy();
-    await waitFor(() => {
-      expect(codexToggle.getAttribute("aria-checked")).toBe("false");
-    });
-    expect(claudeToggle.getAttribute("aria-checked")).toBe("true");
-    expect(
-      qc.getQueryData<ProviderFailoverSettingsState>(failoverSettingsKey)?.accountFailover.claude
-        .autoSwitchOnLimit,
-    ).toBe(true);
-    expect(
-      qc.getQueryData<ProviderFailoverSettingsState>(failoverSettingsKey)?.accountFailover.codex
-        .autoSwitchOnLimit,
-    ).toBe(false);
-
-    fireEvent.click(codexToggle);
-    await waitFor(() => {
-      expect(callOrder).toEqual(["claude", "codex", "codex"]);
-    });
-    await act(async () => {
-      deferredActions[2]?.();
-    });
-
-    await waitFor(() => {
-      const cached = qc.getQueryData<ProviderFailoverSettingsState>(failoverSettingsKey);
-      expect(cached?.accountFailover.claude.autoSwitchOnLimit).toBe(true);
-      expect(cached?.accountFailover.codex.autoSwitchOnLimit).toBe(true);
-    });
-    expect(claudeToggle.getAttribute("aria-checked")).toBe("true");
-    expect(codexToggle.getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByText(/자동 전환/)).toBeNull();
   });
 
-  it("clears worstRemainingPercent for stale/expired quotaSnapshot and quotes POSIX shell metacharacters", async () => {
-    const rawStaleBase = makeRawServerAccount(
-      "acct_stale_1",
-      "claude",
-      "Claude Stale",
-      "subscription_cli",
-      "isolated_dir",
-    );
-    const rawStale = {
-      ...rawStaleBase,
-      status: {
-        ...rawStaleBase.status,
-        quotaSnapshot: {
-          windows: [],
-          worstRemainingPercent: 42,
-          status: "stale",
-          resetsAt: null,
-        },
-      },
-    };
-    const rawExpiredBase = makeRawServerAccount(
-      "acct_expired_1",
-      "codex",
-      "Codex Expired",
-      "subscription_cli",
-      "isolated_dir",
-    );
-    const rawExpired = {
-      ...rawExpiredBase,
-      status: {
-        ...rawExpiredBase.status,
-        quotaSnapshot: {
-          windows: [],
-          worstRemainingPercent: 18,
-          status: "expired",
-          resetsAt: null,
-        },
-      },
-    };
-
-    const fetcher: Fetcher = {
-      async call(_method, _path, _body, parse) {
-        const raw = {
-          ok: true,
-          data: { accounts: [rawStale, rawExpired], hostKind: "local_mac", isBOff: false },
-        };
-        return parse ? parse(raw) : (raw as never);
-      },
-      get: (path, parse) => fetcher.call("GET", path, undefined, parse),
-      post: (path, body, parse) => fetcher.call("POST", path, body ?? {}, parse),
-      raw: async () => new Response(),
-    };
-
-    const api = createHttpProviderAccountsApi(fetcher);
-    const listed = await api.list();
-    const staleAcct = listed.accounts[0];
-    const expiredAcct = listed.accounts[1];
-    if (!staleAcct || !expiredAcct) throw new Error("expected decoded accounts");
-
-    expect(staleAcct.status.quotaSnapshot.status).toBe("ok");
-    expect(staleAcct.status.quotaSnapshot.worstRemainingPercent).toBeNull();
-    expect(accountQuotaSummary(staleAcct, [])).toEqual({
-      remainingPercent: null,
-      isLimited: false,
+  it("classifies server failureClass verdicts and formats isolated login commands safely", () => {
+    const expired = makeAccount("cl2", "claude", 2, {
+      verificationState: "needs_login",
+      failureClass: "cli_auth_expired",
+    });
+    const transient = makeAccount("cl1", "claude", 1, {
+      failureClass: "auth_check_delayed",
+    });
+    const mismatch = makeAccount("cx1", "codex", 1, {
+      failureClass: "account_org_mismatch",
     });
 
-    expect(expiredAcct.status.quotaSnapshot.status).toBe("ok");
-    expect(expiredAcct.status.quotaSnapshot.worstRemainingPercent).toBeNull();
-    expect(accountQuotaSummary(expiredAcct, [])).toEqual({
-      remainingPercent: null,
-      isLimited: false,
-    });
+    const expGuide = classifyAccountRecovery(expired, "Claude", [transient, expired]);
+    expect(expGuide?.kind).toBe("login_expired");
+    expect(expGuide?.allowCliRelogin).toBe(true);
+    expect(expGuide?.title).toContain("Claude · 계정 2");
+
+    const trGuide = classifyAccountRecovery(transient, "Claude", [transient, expired]);
+    expect(trGuide?.kind).toBe("transient");
+    expect(trGuide?.allowCliRelogin).toBe(false);
+
+    const mmGuide = classifyAccountRecovery(mismatch, "Codex", [mismatch]);
+    expect(mmGuide?.kind).toBe("account_mismatch");
+    expect(mmGuide?.allowCliRelogin).toBe(false);
 
     expect(
       formatIsolatedLoginCommand({
-        accountId: "acct_meta",
-        command: "claude login",
-        argv: ["claude", "login"],
-        envKeys: ["CLAUDE_CONFIG_DIR", "EMPTY_VAR"],
-        env: {
-          CLAUDE_CONFIG_DIR: "/tmp/a$b&c;d(e)'f/dir",
-          EMPTY_VAR: "",
-        },
-        cwd: "/tmp",
-        profileDir: "/tmp",
+        accountId: "cl2",
+        command: "claude auth login",
+        argv: ["claude", "auth", "login"],
+        envKeys: ["CLAUDE_CONFIG_DIR"],
+        env: { CLAUDE_CONFIG_DIR: "/tmp/my profile" },
+        cwd: "/tmp/my profile",
+        profileDir: "/tmp/my profile",
       }),
-    ).toBe("CLAUDE_CONFIG_DIR='/tmp/a$b&c;d(e)'\\''f/dir' EMPTY_VAR='' claude login");
-  });
-
-  it("uses honest 0600 secret storage copy and forwards apiKey on api_key account add (G-16)", async () => {
-    const accounts = makeAccountsFixture();
-    const apiKeyAccount = accounts[1];
-    if (!apiKeyAccount) throw new Error("expected api_key fixture account");
-    const createSpy = vi.fn(async () => apiKeyAccount);
-    const baseClient = createMockClient();
-    const client = {
-      ...baseClient,
-      providerAccounts: {
-        ...baseClient.providerAccounts,
-        list: async () => ({
-          accounts: [apiKeyAccount],
-          hostKind: "local_mac" as const,
-          isBOff: false,
-        }),
-        create: createSpy,
-      },
-    };
-
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={qc}>
-        <ClientProvider client={client}>
-          <Toaster />
-          <AddAccountDialog open onOpenChange={() => {}} hostKind="cloud_vm" onCreated={() => {}} />
-          <ProviderAccountsSettings />
-        </ClientProvider>
-      </QueryClientProvider>,
-    );
-
-    const apiKeyOption = screen.getByRole("option", { name: /API 키/ });
-    expect(apiKeyOption.textContent).toContain("0600");
-    expect(apiKeyOption.textContent).not.toContain("암호화");
-
-    const badge = await screen.findByTitle("소유자 전용(0600) 시크릿 저장소에 보관");
-    expect(badge).toBeTruthy();
-    expect(screen.queryByTitle("암호화 금고 저장")).toBeNull();
-
-    fireEvent.change(screen.getByLabelText("계정 이름"), { target: { value: "Claude API" } });
-    fireEvent.click(screen.getByRole("button", { name: "추가" }));
-    expect(createSpy).not.toHaveBeenCalled();
-
-    fireEvent.change(screen.getByLabelText("API 키"), { target: { value: "  sk-ant-test-123  " } });
-    fireEvent.click(screen.getByRole("button", { name: "추가" }));
-    await waitFor(() => {
-      expect(createSpy).toHaveBeenCalledWith({
-        providerKind: "claude",
-        label: "Claude API",
-        authMode: "api_key",
-        apiKey: "sk-ant-test-123",
-      });
-    });
+    ).toBe("CLAUDE_CONFIG_DIR='/tmp/my profile' claude auth login");
   });
 });

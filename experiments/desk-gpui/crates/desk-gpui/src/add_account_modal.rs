@@ -216,7 +216,8 @@ impl AddAccountModalState {
             .then(|| "isolated_dir".to_string());
         Ok(CreateProviderAccountRequest {
             provider_kind: kind,
-            label,
+            label: label.clone(),
+            display_alias: Some(label),
             auth_mode,
             profile_isolation,
             api_key,
@@ -985,7 +986,7 @@ impl Render for AddAccountModal {
                             modal: cx.entity().clone(),
                             field: AddAccountField::Label,
                             palette,
-                            placeholder: "예: Claude 회사, Codex #1",
+                            placeholder: "예: 계정 2 (비워 두면 기본 번호 사용)",
                             text: self.state.label_composer.text().to_string(),
                             masked: false,
                             selected: self.state.label_composer.selected_range(),

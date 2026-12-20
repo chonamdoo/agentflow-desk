@@ -726,7 +726,7 @@ private struct SettingsDisconnectContent: View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             Button("연결 해제") { confirmingDisconnect = true }
                 .buttonStyle(SurfaceSecondaryButtonStyle())
-            Text("이 기기를 데스크톱에서 떼어 냅니다.")
+            Text("이 모바일 기기의 연결만 해제합니다. 호스트 CLI 로그인과 계정은 유지됩니다.")
                 .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
         }
         .confirmationDialog("이 기기를 연결 해제할까요?", isPresented: $confirmingDisconnect, titleVisibility: .visible) {
