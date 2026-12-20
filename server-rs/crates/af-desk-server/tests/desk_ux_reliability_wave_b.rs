@@ -813,7 +813,7 @@ async fn g17_isolated_cli_accounts_create_profile_dir_and_login_command_for_all_
     let port = srv.port();
 
     for (provider, env_key, expected_cmd) in [
-        ("claude", "CLAUDE_CONFIG_DIR", "claude login"),
+        ("claude", "CLAUDE_CONFIG_DIR", "claude auth login"),
         ("codex", "CODEX_HOME", "codex login"),
         ("agy", "AGY_HOME", "agy acp --login"),
     ] {
