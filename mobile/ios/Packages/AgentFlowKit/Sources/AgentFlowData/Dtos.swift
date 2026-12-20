@@ -1974,7 +1974,10 @@ extension DtoMapper {
             }
         let messages = sortedItems.compactMap(mapSessionItem)
         let reportedTodoLists = sortedItems.compactMap(mapSessionTodoList)
-        let observedSubagents = sortedItems.compactMap(mapSessionSubagent)
+        let observedSubagents = SessionObservedSubagent.sanitizedControls(
+            sortedItems.compactMap(mapSessionSubagent),
+            sessionId: session.id
+        )
         return ProjectSessionDetail(
             session: session,
             messages: messages,
@@ -2192,12 +2195,20 @@ extension DtoMapper {
 
     private static func mapSessionSubagent(_ entry: SessionItemDTO) -> SessionObservedSubagent? {
         guard let obj = entry.item?.objectValue else { return nil }
+        return mapSessionSubagent(itemObj: obj, turnId: entry.turnId, position: entry.position)
+    }
+
+    package static func mapSessionSubagent(
+        itemObj obj: [String: JsonValue],
+        turnId rawTurnId: String?,
+        position: Int?
+    ) -> SessionObservedSubagent? {
         let kind = (obj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard kind == "subagent" else { return nil }
         let id = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? obj["id"]!.stringValue!
-            : "\(entry.turnId ?? "turn")-subagent-\(entry.position ?? 0)"
-        let turnId = entry.turnId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : "\(rawTurnId ?? "turn")-subagent-\(position ?? 0)"
+        let turnId = rawTurnId?.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanTurnId = (turnId?.isEmpty == false) ? turnId : nil
         let childThreadId = obj["childThreadId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
             ?? obj["child_thread_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2220,6 +2231,8 @@ extension DtoMapper {
         } else {
             stats = nil
         }
+        let rawControllable = obj["controllable"]?.boolValue == true
+        let rawControlId = obj["controlId"]?.stringValue
         return SessionObservedSubagent(
             id: id,
             turnId: cleanTurnId,
@@ -2228,9 +2241,20 @@ extension DtoMapper {
             agentType: (agentType?.isEmpty == false) ? agentType : nil,
             description: (description?.isEmpty == false) ? description : nil,
             summary: (summary?.isEmpty == false) ? summary : nil,
-            stats: stats
+            stats: stats,
+            controllable: rawControllable,
+            controlId: rawControlId
         )
     }
+}
+
+struct StopSubagentRequestDTO: Encodable, Sendable {
+    let itemId: String
+    let controlId: String
+}
+
+struct StopSubagentResponseDTO: Decodable, Sendable {
+    let status: String?
 }
 
 public struct BotToolEventDTO: Decodable, Sendable {

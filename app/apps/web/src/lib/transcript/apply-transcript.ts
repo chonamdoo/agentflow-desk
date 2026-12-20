@@ -9,6 +9,7 @@ import {
   type TranscriptState,
   type TurnState,
 } from "./reducer";
+import { sanitizeSubagentItem } from "./subagent-control";
 
 function resolveTranscriptTurn(
   existing: TurnState | undefined,
@@ -42,16 +43,16 @@ function resolveTranscriptItem(
 ): Item {
   if (ownerTurn?.status === "interrupted") {
     if (incoming.status === "in_progress") {
-      return { ...incoming, status: "cancelled" };
+      return sanitizeSubagentItem({ ...incoming, status: "cancelled" });
     }
     if (sameSeq && existing?.item.status === "cancelled" && incoming.status !== "cancelled") {
-      return existing.item;
+      return sanitizeSubagentItem(existing.item);
     }
   }
   if (existing && isTerminalItemStatus(existing.item.status) && incoming.status === "in_progress") {
-    return existing.item;
+    return sanitizeSubagentItem(existing.item);
   }
-  return incoming;
+  return sanitizeSubagentItem(incoming);
 }
 
 /**
@@ -223,7 +224,10 @@ export function applyTranscriptMessage(
       state.turns[entry.turnId]?.status === "interrupted" &&
       entry.item.status === "in_progress"
     ) {
-      state.items[id] = { ...entry, item: { ...entry.item, status: "cancelled" } };
+      state.items[id] = {
+        ...entry,
+        item: sanitizeSubagentItem({ ...entry.item, status: "cancelled" }),
+      };
     }
   }
   if (msg.usage) state.usage = msg.usage;

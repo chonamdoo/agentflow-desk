@@ -8,6 +8,7 @@ pub mod claude;
 pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
+pub mod codex_auth;
 pub mod contract;
 pub mod drivers;
 pub mod live_progress;

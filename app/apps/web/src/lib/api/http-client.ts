@@ -68,6 +68,8 @@ import {
   StarterIssuesListResponse,
   StartSessionResponse,
   StartSideChatResponse,
+  StopSubagentRequest,
+  StopSubagentResponse,
   ToolOutputResponse,
   TranscriptSearchResponse,
   UpdateStatus,
@@ -244,6 +246,21 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
     },
     async interrupt(id) {
       await post(`/sessions/${enc(id)}/interrupt`);
+    },
+    stopSubagent(id, body) {
+      const parsed = StopSubagentRequest.safeParse(body);
+      if (
+        !parsed.success ||
+        parsed.data.controlId.trim() !== parsed.data.controlId ||
+        parsed.data.itemId.trim().length === 0
+      ) {
+        return Promise.reject(
+          new ApiRequestError(400, "invalid_request", "Invalid subagent stop target"),
+        );
+      }
+      return post(`/sessions/${enc(id)}/subagents/stop`, parsed.data, (v) =>
+        StopSubagentResponse.parse(v),
+      );
     },
     compactSession: (id) =>
       post(`/sessions/${enc(id)}/compact`, {}, (v) => CompactSessionResponse.parse(v)),
