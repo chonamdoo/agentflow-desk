@@ -1703,11 +1703,9 @@ public final class AppStores {
                     } catch {
                         guard !Task.isCancelled else { return }
                         if case DomainError.unauthorized = error {
-                            onClearRealtimeConnectionId()
                             dispatch(.clearSubagentControls)
                         } else if case DomainError.serverRefused(let code, _) = error,
-                                  code == "forbidden" || code == "mobile_readonly" || code == "http_403" {
-                            onClearRealtimeConnectionId()
+                                  ["mobile_readonly", "readonly_forbidden", "forbidden_origin", "token_revoked", "unauthorized", "sign_in_required"].contains(code) {
                             dispatch(.clearSubagentControls)
                         }
                         notifyIfUnauthorized(error)

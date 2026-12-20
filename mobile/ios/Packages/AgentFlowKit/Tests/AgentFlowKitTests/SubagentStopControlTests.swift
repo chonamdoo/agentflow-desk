@@ -696,15 +696,19 @@ final class SubagentStopControlTests: XCTestCase {
                 case .fail(let code):
                     throw URLError(code)
                 case .suspendUntilCancelled, nil:
-                    await withCheckedContinuation { continuation in
-                        let alreadyCancelled = lock.withLock { () -> Bool in
-                            if cancelled { return true }
-                            cancelWaiter = continuation
-                            return false
+                    await withTaskCancellationHandler {
+                        await withCheckedContinuation { continuation in
+                            let alreadyCancelled = lock.withLock { () -> Bool in
+                                if cancelled || Task.isCancelled { return true }
+                                cancelWaiter = continuation
+                                return false
+                            }
+                            if alreadyCancelled {
+                                continuation.resume()
+                            }
                         }
-                        if alreadyCancelled {
-                            continuation.resume()
-                        }
+                    } onCancel: {
+                        self.cancel(with: .goingAway, reason: nil)
                     }
                     throw URLError(.cancelled)
                 }
@@ -892,13 +896,17 @@ final class SubagentStopControlTests: XCTestCase {
                 let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: nil))
                 return (response, Data(#"{"status":"requested"}"#.utf8))
             }
+            if path.hasSuffix("/gh-401") {
+                let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil))
+                return (response, Data(#"{"error":{"code":"gh_unauthenticated","message":"gh login required"}}"#.utf8))
+            }
             if path.hasSuffix("/auth-401") {
                 let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil))
                 return (response, Data(#"{"error":{"code":"unauthorized","message":"expired"}}"#.utf8))
             }
             if path.hasSuffix("/sessions/sess-403") {
                 let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil))
-                return (response, Data(#"{"error":{"code":"forbidden","message":"denied"}}"#.utf8))
+                return (response, Data(#"{"error":{"code":"forbidden","message":"archived session"}}"#.utf8))
             }
             if path.hasSuffix("/projects/other-403") {
                 let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil, headerFields: nil))
@@ -962,19 +970,25 @@ final class SubagentStopControlTests: XCTestCase {
         XCTAssertEqual(connectionIdStore.connectionId(for: baseURL), connId)
 
         do {
-            let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/auth-401", bearerToken: "cds_tok")
-            XCTFail("Expected 401")
-        } catch DomainError.unauthorized {}
-        XCTAssertNil(connectionIdStore.currentConnectionId)
+            let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/gh-401", bearerToken: "cds_tok")
+            XCTFail("Expected non-session 401")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "gh_unauthenticated")
+        }
+        XCTAssertEqual(connectionIdStore.connectionId(for: baseURL), connId)
 
-        connectionIdStore.set(connId, baseURL: baseURL, owner: owner)
-        XCTAssertEqual(connectionIdStore.currentConnectionId, connId)
         do {
             let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/sessions/sess-403", bearerToken: "cds_tok")
-            XCTFail("Expected session 403")
+            XCTFail("Expected resource-level session 403")
         } catch DomainError.serverRefused(let code, _) {
             XCTAssertEqual(code, "forbidden")
         }
+        XCTAssertEqual(connectionIdStore.connectionId(for: baseURL), connId)
+
+        do {
+            let _: EmptyJsonResponse = try await apiClient.get(baseURL: baseURL, path: "/api/auth-401", bearerToken: "cds_tok")
+            XCTFail("Expected 401")
+        } catch DomainError.unauthorized {}
         XCTAssertNil(connectionIdStore.currentConnectionId)
 
         connectionIdStore.set(connId, baseURL: baseURL, owner: owner)
@@ -1201,11 +1215,13 @@ final class SubagentStopControlTests: XCTestCase {
         try await profileStore.saveProfile(profile, bearerToken: "cds_inval")
         _ = try await profileStore.selectProfile(id: profile.id)
 
+        let reconnectGate = TestGate()
         let socket1 = ConnectionIdTestSocket(steps: [
             .receive(#"{"type":"hello","protocolVersion":1,"seq":1,"connectionId":"wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#),
             .suspendUntilCancelled
         ])
         let socket2 = ConnectionIdTestSocket(steps: [
+            .wait(reconnectGate),
             .receive(#"{"type":"hello","protocolVersion":1,"seq":2,"connectionId":"wsc_cccccccccccccccccccccccccccccccc"}"#),
             .suspendUntilCancelled
         ])
@@ -1235,6 +1251,8 @@ final class SubagentStopControlTests: XCTestCase {
             seen.append((event, connectionIdStore.connectionId(for: baseURL)))
             if seen.count == 1 {
                 connectionIdStore.clear(for: baseURL)
+            } else if seen.count == 2 {
+                await reconnectGate.release()
             } else if seen.count == 3 {
                 break
             }

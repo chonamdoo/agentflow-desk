@@ -420,13 +420,14 @@ public final class AgentFlowAPIClient: Sendable {
         if let url = request.url,
            request.value(forHTTPHeaderField: "Authorization") != nil,
            url.path.hasPrefix("/api/") {
+            let trimmedCode = envelope?.error?.code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanCode = (trimmedCode?.isEmpty == false) ? trimmedCode : nil
             if http.statusCode == 401 {
-                connectionIdStore.clear(for: url)
+                if cleanCode.map({ Self.sessionAuthErrorCodes.contains($0) }) ?? true {
+                    connectionIdStore.clear(for: url)
+                }
             } else if http.statusCode == 403 {
-                let code = envelope?.error?.code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let isAuthLossCode = code.map { Self.authLossForbiddenCodes.contains($0) } ?? false
-                let isSessionPath = url.path.hasPrefix("/api/sessions/")
-                if isAuthLossCode || (isSessionPath && (code == nil || code == "forbidden")) {
+                if let cleanCode, Self.authLossForbiddenCodes.contains(cleanCode) {
                     connectionIdStore.clear(for: url)
                 }
             }
