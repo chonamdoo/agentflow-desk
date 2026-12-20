@@ -611,68 +611,68 @@ function Account({ account: a, page, busy, isCurrentSeq, sync, replace }: Props)
         workflowSummary.version === a.version &&
         ready &&
         allowed(workflowSummary.grant) && (
-        <section className={card} aria-label="워크플로 조회 결과">
-          <p>{workflowSummary.text}</p>
-          <Button variant="outline" disabled={busy} onClick={() => setWorkflowSummary(undefined)}>
-            결과 닫기
-          </Button>
-        </section>
-      )}
+          <section className={card} aria-label="워크플로 조회 결과">
+            <p>{workflowSummary.text}</p>
+            <Button variant="outline" disabled={busy} onClick={() => setWorkflowSummary(undefined)}>
+              결과 닫기
+            </Button>
+          </section>
+        )}
       {answer &&
         answer.version === a.version &&
         query &&
         ready &&
         scope &&
         allowed(chat(answer.operation)) && (
-        <section className={card} aria-label="조회 결과">
-          <p>{answer.data.summary}</p>
-          <p className="text-xs text-muted-foreground">
-            {names[a.kind]} #{a.number} · {answer.data.result.timeZone} ·{" "}
-            {new Date(answer.data.result.observedAt).toLocaleString("ko-KR", {
-              timeZone: answer.data.result.timeZone,
-            })}
-          </p>
-          {answer.data.result.status === "partial" && (
-            <p>일부 누락 · {answer.data.result.missing}건</p>
-          )}
-          {answer.data.result.nextCursor && <p>다음 페이지가 있습니다. 조건을 좁혀 주세요.</p>}
-          {answer.data.result.items.map((row) =>
-            "text" in row ? (
-              <p key={answer.data.requestId} className="whitespace-pre-wrap break-all">
-                {row.text}
-              </p>
-            ) : "start" in row ? (
-              <p key={row.start}>
-                {row.start} ~ {row.end}
-              </p>
-            ) : (
-              <div key={row.receivedAt + row.sender + row.subject} className="break-all">
-                <bdi>{row.subject}</bdi> · <bdi>{row.sender}</bdi> · {row.receivedAt}
-                {allowed(chat("mail.read")) &&
-                  answer.data.result.status === "ok" &&
-                  !answer.data.result.nextCursor && (
-                    <Button
-                      disabled={busy}
-                      size="sm"
-                      variant="outline"
-                      onClick={() => setTarget(row)}
-                    >
-                      상세 선택
-                    </Button>
-                  )}
-              </div>
-            ),
-          )}
-          {target && (
-            <Button disabled={busy} onClick={() => read(query, target)}>
-              선택한 메일 다시 확인 후 열기
+          <section className={card} aria-label="조회 결과">
+            <p>{answer.data.summary}</p>
+            <p className="text-xs text-muted-foreground">
+              {names[a.kind]} #{a.number} · {answer.data.result.timeZone} ·{" "}
+              {new Date(answer.data.result.observedAt).toLocaleString("ko-KR", {
+                timeZone: answer.data.result.timeZone,
+              })}
+            </p>
+            {answer.data.result.status === "partial" && (
+              <p>일부 누락 · {answer.data.result.missing}건</p>
+            )}
+            {answer.data.result.nextCursor && <p>다음 페이지가 있습니다. 조건을 좁혀 주세요.</p>}
+            {answer.data.result.items.map((row) =>
+              "text" in row ? (
+                <p key={answer.data.requestId} className="whitespace-pre-wrap break-all">
+                  {row.text}
+                </p>
+              ) : "start" in row ? (
+                <p key={row.start}>
+                  {row.start} ~ {row.end}
+                </p>
+              ) : (
+                <div key={row.receivedAt + row.sender + row.subject} className="break-all">
+                  <bdi>{row.subject}</bdi> · <bdi>{row.sender}</bdi> · {row.receivedAt}
+                  {allowed(chat("mail.read")) &&
+                    answer.data.result.status === "ok" &&
+                    !answer.data.result.nextCursor && (
+                      <Button
+                        disabled={busy}
+                        size="sm"
+                        variant="outline"
+                        onClick={() => setTarget(row)}
+                      >
+                        상세 선택
+                      </Button>
+                    )}
+                </div>
+              ),
+            )}
+            {target && (
+              <Button disabled={busy} onClick={() => read(query, target)}>
+                선택한 메일 다시 확인 후 열기
+              </Button>
+            )}
+            <Button variant="outline" disabled={busy} onClick={clear}>
+              결과 닫기
             </Button>
-          )}
-          <Button variant="outline" disabled={busy} onClick={clear}>
-            결과 닫기
-          </Button>
-        </section>
-      )}
+          </section>
+        )}
       <Button
         disabled={busy}
         variant="outline"

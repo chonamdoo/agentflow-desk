@@ -1479,7 +1479,12 @@ async fn handle_connectors(
                 Some("sync") => {
                     return Some(connectors_runtime::handle_connector_sync(&cid, ctx).await);
                 }
-                Some(action @ ("oauth/refresh" | "oauth/revoke-preview" | "oauth/revoke")) => {
+                Some(
+                    action @ ("oauth/refresh"
+                    | "oauth/revoke-preview"
+                    | "oauth/revoke"
+                    | "oauth/cancel"),
+                ) => {
                     return Some(super::personal_oauth::handle(ctx, &cid, action).await);
                 }
                 Some(action @ ("oauth/start" | "oauth/complete"))

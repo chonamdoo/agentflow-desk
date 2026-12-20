@@ -136,17 +136,42 @@ export async function login(
   )
     throw new PersonalFailure("invalid_login");
   open(start.authorizeUrl);
-  while (!signal.aborted && Date.now() < start.expiresAt) {
-    await new Promise((resolve) => setTimeout(resolve, 1200));
-    signal.throwIfAborted();
-    const next = await call(signal, `${provider}complete`, PersonalConsentSchema, "POST", {
-      personal: true,
-      state: start.state,
-      session: start.session,
-    });
-    if ("connectionId" in next) return next.connectionId;
+  const cancelServerLogin = () => {
+    void fetch(`${serverOrigin}/api${provider}cancel`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      keepalive: true,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ personal: true, state: start.state, session: start.session }),
+    }).catch(() => undefined);
+  };
+  let completed = false;
+  signal.addEventListener(
+    "abort",
+    () => {
+      if (!completed) cancelServerLogin();
+    },
+    { once: true },
+  );
+  try {
+    while (!signal.aborted && Date.now() < start.expiresAt) {
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+      signal.throwIfAborted();
+      const next = await call(signal, `${provider}complete`, PersonalConsentSchema, "POST", {
+        personal: true,
+        state: start.state,
+        session: start.session,
+      });
+      if ("connectionId" in next) {
+        completed = true;
+        return next.connectionId;
+      }
+    }
+    throw new PersonalFailure("reauth_required");
+  } finally {
+    if (!completed && signal.aborted) cancelServerLogin();
   }
-  throw new PersonalFailure("reauth_required");
 }
 export function setGrant(
   signal: AbortSignal,

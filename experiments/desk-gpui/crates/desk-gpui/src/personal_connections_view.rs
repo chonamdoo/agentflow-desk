@@ -69,6 +69,7 @@ pub struct PersonalConnectionsView {
     client_slot: Option<Arc<Mutex<Option<DeskClient>>>>,
     runtime: Option<Arc<tokio::runtime::Runtime>>,
     guard: PersonalRequestGuard,
+    active_task: Option<tokio::task::AbortHandle>,
     management: Option<PersonalManagementResponse>,
     selected_connection_id: Option<String>,
     selected_service: Option<PersonalService>,
@@ -181,6 +182,7 @@ impl PersonalConnectionsView {
             client_slot: None,
             runtime: None,
             guard: PersonalRequestGuard::default(),
+            active_task: None,
             management: None,
             selected_connection_id: None,
             selected_service: None,
@@ -242,8 +244,19 @@ impl PersonalConnectionsView {
 
     fn invalidate_transient_state(&mut self) {
         self.guard.advance();
+        if let Some(handle) = self.active_task.take() {
+            handle.abort();
+        }
+        if let Some(pending) = self.pending_oauth.take()
+            && let (Ok(client), Some(runtime)) = (self.current_client(), self.runtime.clone())
+        {
+            runtime.spawn(async move {
+                let _ = client
+                    .cancel_personal_oauth(&pending.service.kind, &pending.state, &pending.session)
+                    .await;
+            });
+        }
         self.busy = false;
-        self.pending_oauth = None;
         self.answer = None;
         self.workflow_outcome = None;
         self.selected_mail_target = None;
@@ -305,6 +318,9 @@ impl PersonalConnectionsView {
         A: FnOnce(&mut Self, Result<T, desk_protocol::DeskError>, &mut Context<Self>) + 'static,
     {
         let req_seq = self.guard.advance();
+        if let Some(handle) = self.active_task.take() {
+            handle.abort();
+        }
         let Some(runtime) = self.runtime.clone() else {
             self.error_message = Some("백엔드 런타임이 준비되지 않았습니다.".to_string());
             cx.notify();
@@ -314,16 +330,18 @@ impl PersonalConnectionsView {
         self.error_message = None;
         cx.notify();
         let (tx, rx) = async_channel::bounded::<Result<T, desk_protocol::DeskError>>(1);
-        runtime.spawn(async move {
+        let join = runtime.spawn(async move {
             let outcome = work.await;
             let _ = tx.send(outcome).await;
         });
+        self.active_task = Some(join.abort_handle());
         cx.spawn(async move |this, cx| {
             if let Ok(result) = rx.recv().await {
                 let _ = this.update(cx, |view, cx| {
                     if !view.guard.matches(req_seq) {
                         return;
                     }
+                    view.active_task = None;
                     view.busy = false;
                     apply(view, result, cx);
                     cx.notify();
@@ -335,7 +353,7 @@ impl PersonalConnectionsView {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.gate_blocked {
+        if self.gate_blocked || self.pending_oauth.is_some() {
             return;
         }
         let client = match self.current_client() {
@@ -1029,11 +1047,8 @@ impl PersonalConnectionsView {
         let key = event.keystroke.key.as_str();
         if key == "escape" {
             self.active_field = None;
-            self.confirm_disconnect = false;
-            self.revoke_preview = None;
             self.selected_service = None;
-            self.pending_oauth = None;
-            self.guard.advance();
+            self.invalidate_transient_state();
             cx.notify();
             return;
         }

@@ -80,6 +80,18 @@ test("personal management uses a local owner and rechecks authorizations", async
     };
     await expect(panel).toBeVisible();
     await button("Gmail 연결").click();
+    await expect(panel.getByRole("checkbox")).not.toBeChecked();
+    const cancelClient = panel.getByLabel("OAuth 클라이언트 ID");
+    if (await cancelClient.isVisible()) await cancelClient.fill("test-client");
+    await button("로그인 준비").click();
+    await expect(panel.getByRole("link", { name: "Google에서 계정 선택 및 인증" })).toBeVisible();
+    const cancelReq = page.waitForResponse(
+      (r) => r.url().endsWith("/oauth/cancel") && r.request().method() === "POST",
+    );
+    await button("취소").click();
+    expect((await cancelReq).status()).toBe(200);
+
+    await button("Gmail 연결").click();
     await consent("private-alpha");
     await panel.getByLabel("이 기기의 별칭").fill("업무");
     await button("별칭 저장").click();
@@ -126,9 +138,7 @@ test("personal management uses a local owner and rechecks authorizations", async
     const mgmtBeforeRevoke = await (
       await page.request.get(`${url}/api/personal-connections/management`, { headers })
     ).json();
-    const firstConn = mgmtBeforeRevoke.connections.find(
-      (c: { number?: number }) => c.number === 1,
-    );
+    const firstConn = mgmtBeforeRevoke.connections.find((c: { number?: number }) => c.number === 1);
     const firstGrant = firstConn.grants[0];
     expect(
       (

@@ -326,6 +326,16 @@ pub fn personal_connection_is_current(
     true
 }
 
+pub fn accept_verified_personal_response(
+    guard: &PersonalRequestGuard,
+    req_seq: u64,
+    page: &PersonalManagementResponse,
+    account: &PersonalConnection,
+    expected_grant: &PersonalGrantKey,
+) -> bool {
+    guard.matches(req_seq) && personal_connection_is_current(page, account, Some(expected_grant))
+}
+
 pub fn personal_error_reason(err: &DeskError) -> String {
     match err {
         DeskError::HttpStatus { status, message } => {
@@ -495,6 +505,28 @@ impl DeskClient {
         });
         self.personal_send_json(Method::POST, &path, Some(&body))
             .await
+    }
+
+    pub async fn cancel_personal_oauth(
+        &self,
+        service_kind: &str,
+        state: &str,
+        session: &str,
+    ) -> Result<(), DeskError> {
+        let connector_id = personal_connector_id(service_kind);
+        let path = format!(
+            "api/connectors/{}/oauth/cancel",
+            encode_segment(&connector_id)
+        );
+        let body = json!({
+            "personal": true,
+            "state": state,
+            "session": session,
+        });
+        let _: Value = self
+            .personal_send_json(Method::POST, &path, Some(&body))
+            .await?;
+        Ok(())
     }
 
     pub async fn refresh_personal_oauth(

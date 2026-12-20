@@ -402,6 +402,29 @@ fn consume(
         code,
     )))
 }
+
+fn cancel_login(ctx: &Batch3Context<'_>, owner: &Owner, cid: &str) -> ResultOf<Value> {
+    let input: Complete = serde_json::from_slice(ctx.body).map_err(|_| Error::Invalid)?;
+    let mut map = ctx
+        .state
+        .personal_oauth
+        .logins
+        .lock()
+        .map_err(|_| Error::Temporary)?;
+    let pending = map.get(&input.state).ok_or(Error::Changed)?;
+    if !input.personal
+        || pending.owner != *owner
+        || pending.connector != cid
+        || !bool::from(pending.session.as_bytes().ct_eq(input.session.as_bytes()))
+    {
+        return Err(Error::Invalid);
+    }
+    if let Some(login) = map.remove(&input.state) {
+        login.cancelled.store(true, Ordering::Release);
+        login.task.abort();
+    }
+    Ok(json!({"cancelled": true}))
+}
 #[derive(Serialize, Deserialize)]
 struct Grant {
     #[serde(default = "legacy_kind")]
@@ -997,11 +1020,13 @@ async fn route(ctx: &Batch3Context<'_>, cid: &str, action: &str) -> ResultOf<Opt
         .map_err(|_| Error::Missing)?;
     let vault = ctx.state.vault().ok_or(Error::Storage)?;
     let value = match action {
-        "oauth/start" | "oauth/complete" => {
+        "oauth/start" | "oauth/complete" | "oauth/cancel" => {
             let gate = ctx.state.card_commit_lock("personal_oauth_login", cid);
             let _login = gate.try_lock().map_err(|_| Error::Changed)?;
             if action == "oauth/start" {
                 start(ctx, cid, owner).await?
+            } else if action == "oauth/cancel" {
+                cancel_login(ctx, &owner, cid)?
             } else {
                 return complete(ctx, &owner, cid, &vault).await;
             }

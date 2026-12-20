@@ -1,13 +1,24 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use desk_protocol::{
     DeskClient, DeskConfig, PersonalGrantKey, PersonalOAuthCompleteResponse, PersonalRequestGuard,
-    personal_connection_is_current, personal_error_reason,
+    accept_verified_personal_response, personal_connection_is_current, personal_error_reason,
 };
 use serde_json::{Value, json};
 use url::Url;
+
+struct ChildDropGuard(Option<Child>);
+
+impl Drop for ChildDropGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -19,32 +30,33 @@ fn repo_root() -> PathBuf {
 #[tokio::test]
 async fn mac_personal_management_real_server_journey() {
     let root = repo_root();
-    let example_bin = root.join("server-rs/target/debug/examples/personal_journey");
-    if !example_bin.exists() {
-        let status = Command::new("cargo")
-            .args([
-                "build",
-                "--locked",
-                "--manifest-path",
-                "server-rs/Cargo.toml",
-                "-p",
-                "af-desk-server",
-                "--example",
-                "personal_journey",
-            ])
-            .current_dir(&root)
-            .status()
-            .expect("build personal_journey");
-        assert!(status.success(), "personal_journey build failed");
-    }
-
-    let mut child = Command::new(&example_bin)
+    let status = Command::new("cargo")
+        .args([
+            "build",
+            "--locked",
+            "--manifest-path",
+            "server-rs/Cargo.toml",
+            "-p",
+            "af-desk-server",
+            "--example",
+            "personal_journey",
+        ])
         .current_dir(&root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn personal_journey");
+        .status()
+        .expect("build personal_journey");
+    assert!(status.success(), "personal_journey build failed");
+    let example_bin = root.join("server-rs/target/debug/examples/personal_journey");
+
+    let mut child_guard = ChildDropGuard(Some(
+        Command::new(&example_bin)
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn personal_journey"),
+    ));
+    let child = child_guard.0.as_mut().expect("child");
 
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
@@ -134,6 +146,15 @@ async fn mac_personal_management_real_server_journey() {
                 .await
         }
     };
+
+    let cancelled_start = client
+        .start_personal_oauth("gmail", Some("test-client"), false, &gmail_svc.scopes)
+        .await
+        .expect("start before cancel");
+    client
+        .cancel_personal_oauth("gmail", &cancelled_start.state, &cancelled_start.session)
+        .await
+        .expect("cancel oauth login");
 
     let first_id = match link_account("private-alpha".to_string())
         .await
@@ -302,7 +323,14 @@ async fn mac_personal_management_real_server_journey() {
     stdin.flush().expect("flush resume");
     let late_result = late_handle.await.expect("join late");
     assert!(late_result.is_ok());
-    assert!(!guard.matches(req_ticket));
+    let fresh_after_late = client.get_personal_management().await.expect("after late");
+    assert!(!accept_verified_personal_response(
+        &guard,
+        req_ticket,
+        &fresh_after_late,
+        &first,
+        &grant,
+    ));
 
     let expired_err = client
         .execute_personal_chat_read(
@@ -359,5 +387,7 @@ async fn mac_personal_management_real_server_journey() {
     assert!(final_page.connections.is_empty());
 
     drop(stdin);
-    let _ = child.wait();
+    if let Some(mut child) = child_guard.0.take() {
+        let _ = child.wait();
+    }
 }

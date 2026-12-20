@@ -383,6 +383,22 @@ async fn only_matching_cancellation_closes_the_listener_and_preview_expires() {
         send_return(&old, &format!("state={state}&error=access_denied")).await,
         StatusCode::OK
     );
+    let second = start(&srv, "a", false).await;
+    assert_eq!(
+        post(
+            &srv,
+            "a",
+            "cancel",
+            json!({"personal":true,"state":second["state"],"session":"wrong-session"})
+        )
+        .await
+        .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        post(&srv, "a", "cancel", completion(&second)).await.0,
+        StatusCode::OK
+    );
     let target = link(&srv, "a", "after", false).await;
     let stale = post(&srv, "a", "complete", completion(&old)).await;
     assert_eq!(stale.0, StatusCode::CONFLICT);
