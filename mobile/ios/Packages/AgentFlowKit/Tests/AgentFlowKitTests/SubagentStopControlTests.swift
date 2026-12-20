@@ -324,32 +324,68 @@ final class SubagentStopControlTests: XCTestCase {
         ).state
         XCTAssertTrue(state.canStopSubagent(child, sessionScope: .standard))
 
-        let disconnected = reducer.reduce(state: state, intent: .realtimeDisconnected).state
+        let resynced = reducer.reduce(state: state, intent: .realtimeResync).state
+        XCTAssertNil(resynced.observedSubagents.first?.effectiveControlId)
+        XCTAssertFalse(resynced.expiredSubagentControlIds.contains("ctrl-1"))
+        let resyncedLoaded = reducer.reduce(
+            state: resynced,
+            intent: .loaded(ProjectSessionDetail(session: session, observedSubagents: [child]), generation: resynced.loadGeneration)
+        ).state
+        XCTAssertEqual(resyncedLoaded.observedSubagents.first?.effectiveControlId, "ctrl-1")
+        XCTAssertTrue(resyncedLoaded.canStopSubagent(child, sessionScope: .standard))
+
+        let backgrounded = reducer.reduce(state: resyncedLoaded, intent: .clearSubagentControls).state
+        XCTAssertNil(backgrounded.observedSubagents.first?.effectiveControlId)
+        XCTAssertFalse(backgrounded.expiredSubagentControlIds.contains("ctrl-1"))
+        let foregrounded = reducer.reduce(
+            state: backgrounded,
+            intent: .loaded(ProjectSessionDetail(session: session, observedSubagents: [child]), generation: backgrounded.loadGeneration)
+        ).state
+        XCTAssertEqual(foregrounded.observedSubagents.first?.effectiveControlId, "ctrl-1")
+
+        let wrongSessionDisconnect = reducer.reduce(
+            state: foregrounded,
+            intent: .realtimeDisconnected(sessionId: "sess-other")
+        ).state
+        XCTAssertTrue(wrongSessionDisconnect.isRealtimeConnected)
+        XCTAssertEqual(wrongSessionDisconnect.observedSubagents.first?.effectiveControlId, "ctrl-1")
+
+        let disconnected = reducer.reduce(
+            state: foregrounded,
+            intent: .realtimeDisconnected(sessionId: "sess-1")
+        ).state
         XCTAssertFalse(disconnected.isRealtimeConnected)
         XCTAssertNil(disconnected.observedSubagents.first?.effectiveControlId)
         XCTAssertTrue(disconnected.expiredSubagentControlIds.contains("ctrl-1"))
         XCTAssertFalse(disconnected.canStopSubagent(child, sessionScope: .standard))
 
+        let polledWhileDisconnected = reducer.reduce(
+            state: disconnected,
+            intent: .loaded(ProjectSessionDetail(session: session, observedSubagents: [child]), generation: disconnected.loadGeneration)
+        ).state
+        XCTAssertFalse(polledWhileDisconnected.isRealtimeConnected)
+        XCTAssertNil(polledWhileDisconnected.observedSubagents.first?.effectiveControlId)
+
+        let wrongSessionUpdate = reducer.reduce(
+            state: disconnected,
+            intent: .realtimeSubagentUpdated(sessionId: "sess-other", subagent: makeControllableChild(id: "item-1", childThreadId: "child-1", controlId: "ctrl-2"))
+        ).state
+        XCTAssertFalse(wrongSessionUpdate.isRealtimeConnected)
+
         let staleResync = reducer.reduce(
             state: disconnected,
-            intent: .realtimeSubagentUpdated(child)
+            intent: .realtimeSubagentUpdated(sessionId: "sess-1", subagent: child)
         ).state
         XCTAssertNil(staleResync.observedSubagents.first?.effectiveControlId)
 
         let freshChild = makeControllableChild(id: "item-1", childThreadId: "child-1", controlId: "ctrl-2")
         let reconnected = reducer.reduce(
             state: staleResync,
-            intent: .realtimeSubagentUpdated(freshChild)
+            intent: .realtimeSubagentUpdated(sessionId: "sess-1", subagent: freshChild)
         ).state
+        XCTAssertTrue(reconnected.isRealtimeConnected)
         XCTAssertEqual(reconnected.observedSubagents.first?.effectiveControlId, "ctrl-2")
         XCTAssertTrue(reconnected.canStopSubagent(freshChild, sessionScope: .standard))
-
-        let backgrounded = reducer.reduce(state: reconnected, intent: .clearSubagentControls).state
-        XCTAssertNil(backgrounded.observedSubagents.first?.effectiveControlId)
-        XCTAssertTrue(backgrounded.expiredSubagentControlIds.contains("ctrl-2"))
-
-        let resynced = reducer.reduce(state: reconnected, intent: .realtimeResync).state
-        XCTAssertNil(resynced.observedSubagents.first?.effectiveControlId)
 
         let reset = reducer.reduce(state: reconnected, intent: .resetForConnectionChange).state
         XCTAssertTrue(reset.observedSubagents.isEmpty)
@@ -374,6 +410,7 @@ final class SubagentStopControlTests: XCTestCase {
         XCTAssertFalse(state.canStopSubagent(child, sessionScope: .standard, estopActive: true))
         XCTAssertFalse(state.canStopSubagent(child, sessionScope: .standard, hostMode: .quarantine))
         XCTAssertFalse(state.canStopSubagent(child, sessionScope: .standard, hostMode: .adopting))
+        XCTAssertFalse(state.canStopSubagent(child, sessionScope: .standard, connectionAllowsControl: false))
 
         let roResult = reducer.reduce(state: state, intent: .stopSubagent(itemId: "item-1", sessionScope: .readonly))
         XCTAssertTrue(roResult.effects.isEmpty)
@@ -381,6 +418,12 @@ final class SubagentStopControlTests: XCTestCase {
 
         let nilScopeResult = reducer.reduce(state: state, intent: .stopSubagent(itemId: "item-1", sessionScope: nil))
         XCTAssertTrue(nilScopeResult.effects.isEmpty)
+
+        let repairResult = reducer.reduce(
+            state: state,
+            intent: .stopSubagent(itemId: "item-1", sessionScope: .standard, connectionAllowsControl: false)
+        )
+        XCTAssertTrue(repairResult.effects.isEmpty)
     }
 
     func testStopOutcomesHandle202RequestedUnknown409And503WithoutAffectingParentOrSiblings() {
@@ -458,6 +501,27 @@ final class SubagentStopControlTests: XCTestCase {
         } else {
             XCTFail("Expected runner_unavailable notice")
         }
+
+        let transportDropResult = reducer.reduce(
+            state: stopping.state,
+            intent: .subagentStopFailed(sessionId: "sess-2", itemId: "item-1", controlId: "ctrl-1", code: nil, message: "timeout")
+        )
+        XCTAssertEqual(transportDropResult.state.subagentStopPhases["item-1"], .unknown)
+        XCTAssertNil(transportDropResult.state.observedSubagents.first(where: { $0.id == "item-1" })?.effectiveControlId)
+        XCTAssertEqual(transportDropResult.state.observedSubagents.first(where: { $0.id == "item-2" })?.effectiveControlId, "ctrl-2")
+        XCTAssertEqual(transportDropResult.effects, [.fetchSession(sessionId: "sess-2", generation: 2)])
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeoutSeconds: TimeInterval = 2.0,
+        condition: @MainActor () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !condition(), Date() < deadline {
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(5))
+        }
     }
 
     @MainActor
@@ -477,11 +541,11 @@ final class SubagentStopControlTests: XCTestCase {
         )
         let store = AppStores.makeProjectSessionStore(projectRepo: repo)
         store.send(.open(sessionId: "sess-store", projectName: "desk", cachedSession: session))
-        try await Task.sleep(for: .milliseconds(50))
+        await waitUntil { store.state.observedSubagents.first?.effectiveControlId == "ctrl-store" }
         XCTAssertEqual(store.state.observedSubagents.first?.effectiveControlId, "ctrl-store")
 
         store.send(.stopSubagent(itemId: "item-store", sessionScope: .standard))
-        try await Task.sleep(for: .milliseconds(50))
+        await waitUntil { store.state.subagentStopPhases["item-store"] == .requested }
         let stops = recorder.recordedStops()
         XCTAssertEqual(stops.count, 1)
         XCTAssertEqual(stops.first?.sessionId, "sess-store")
@@ -556,7 +620,7 @@ final class SubagentStopControlTests: XCTestCase {
         )
         let store = AppStores.makeProjectSessionStore(projectRepo: repo)
         store.send(.open(sessionId: "sess-scene", projectName: "desk", cachedSession: session))
-        try await Task.sleep(for: .milliseconds(50))
+        await waitUntil { store.state.observedSubagents.first?.effectiveControlId == "ctrl-scene" }
         XCTAssertEqual(store.state.observedSubagents.first?.effectiveControlId, "ctrl-scene")
 
         ProjectSessionView.handleScenePhaseChange(from: .active, to: .background, store: store)

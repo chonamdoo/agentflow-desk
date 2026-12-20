@@ -440,10 +440,10 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 state = reducer.reduce(state: state, intent: .realtimeProgress(turnId: tid, label: label)).state
             case .resync:
                 state = reducer.reduce(state: state, intent: .realtimeResync).state
-            case .subagentUpdated(_, let subagent):
-                state = reducer.reduce(state: state, intent: .realtimeSubagentUpdated(subagent)).state
-            case .disconnected:
-                state = reducer.reduce(state: state, intent: .realtimeDisconnected).state
+            case .subagentUpdated(let sid, let subagent):
+                state = reducer.reduce(state: state, intent: .realtimeSubagentUpdated(sessionId: sid, subagent: subagent)).state
+            case .disconnected(let sid):
+                state = reducer.reduce(state: state, intent: .realtimeDisconnected(sessionId: sid)).state
             }
         }
         XCTAssertTrue(state.livenessGuard.isTurnTerminal("turn-A"))

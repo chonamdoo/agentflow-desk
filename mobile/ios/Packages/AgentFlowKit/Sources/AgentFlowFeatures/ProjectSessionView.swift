@@ -132,13 +132,13 @@ public struct ProjectSessionView: View {
                         observedSubagents: state.observedSubagents,
                         subagentStopPhases: state.subagentStopPhases,
                         canStopSubagent: { child in
-                            connectionAllowsControl
-                                && state.canStopSubagent(
-                                    child,
-                                    sessionScope: sessionScope,
-                                    estopActive: estopActive,
-                                    hostMode: hostMode
-                                )
+                            state.canStopSubagent(
+                                child,
+                                sessionScope: sessionScope,
+                                estopActive: estopActive,
+                                hostMode: hostMode,
+                                connectionAllowsControl: connectionAllowsControl
+                            )
                         },
                         onStopSubagent: { child in
                             store.send(
@@ -146,7 +146,8 @@ public struct ProjectSessionView: View {
                                     itemId: child.id,
                                     sessionScope: sessionScope,
                                     estopActive: estopActive,
-                                    hostMode: hostMode
+                                    hostMode: hostMode,
+                                    connectionAllowsControl: connectionAllowsControl
                                 )
                             )
                         }
@@ -335,10 +336,10 @@ public struct ProjectSessionView: View {
         case .resync:
             store.send(.realtimeResync)
             onRefresh?()
-        case .subagentUpdated(_, let subagent):
-            store.send(.realtimeSubagentUpdated(subagent))
-        case .disconnected:
-            store.send(.realtimeDisconnected)
+        case .subagentUpdated(let eventSessionId, let subagent):
+            store.send(.realtimeSubagentUpdated(sessionId: eventSessionId, subagent: subagent))
+        case .disconnected(let eventSessionId):
+            store.send(.realtimeDisconnected(sessionId: eventSessionId))
         }
     }
 

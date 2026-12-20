@@ -1837,7 +1837,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             return ProjectSessionDetail(
                 session: detail.session,
                 messages: detail.messages,
-                hasResolvedCardState: detail.session.linkedCardState != nil
+                hasResolvedCardState: detail.session.linkedCardState != nil,
+                reportedTodoLists: detail.reportedTodoLists,
+                observedSubagents: detail.observedSubagents
             )
         }
         do {
@@ -1850,7 +1852,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             return ProjectSessionDetail(
                 session: detail.session.withLinkedCardState(resolvedCardState),
                 messages: detail.messages,
-                hasResolvedCardState: true
+                hasResolvedCardState: true,
+                reportedTodoLists: detail.reportedTodoLists,
+                observedSubagents: detail.observedSubagents
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -1858,7 +1862,9 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, ComposerUsa
             return ProjectSessionDetail(
                 session: detail.session,
                 messages: detail.messages,
-                hasResolvedCardState: detail.session.linkedCardState != nil
+                hasResolvedCardState: detail.session.linkedCardState != nil,
+                reportedTodoLists: detail.reportedTodoLists,
+                observedSubagents: detail.observedSubagents
             )
         }
     }
