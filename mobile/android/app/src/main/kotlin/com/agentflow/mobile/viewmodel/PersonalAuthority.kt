@@ -221,6 +221,8 @@ internal class PersonalAuthority(
     fun receive(event: DeskRealtimeEvent) {
         when (event) {
             is DeskRealtimeEvent.PersonalAccessRevoked -> invalidate()
+            is DeskRealtimeEvent.PersonalCapabilityChanged -> capabilityChanged()
+            is DeskRealtimeEvent.Disconnected -> disconnect()
             is DeskRealtimeEvent.PersonalStyleChanged -> synchronized(lock) {
                 dropStyle()
                 requestRefresh()
@@ -231,6 +233,18 @@ internal class PersonalAuthority(
             }
             else -> Unit
         }
+    }
+
+    fun capabilityChanged() = synchronized(lock) {
+        preempt()
+        purge()
+        requestRefresh()
+    }
+
+    fun disconnect() = synchronized(lock) {
+        refreshWanted = false
+        preempt()
+        purge()
     }
 
     fun invalidate() = synchronized(lock) {

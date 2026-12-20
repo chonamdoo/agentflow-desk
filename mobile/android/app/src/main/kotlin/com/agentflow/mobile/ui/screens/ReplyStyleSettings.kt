@@ -2,6 +2,7 @@ package com.agentflow.mobile.ui.screens
 
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -17,6 +18,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -25,6 +29,7 @@ import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.viewmodel.PersonalAuthority
 import com.agentflow.mobile.viewmodel.PersonalGrant
@@ -61,8 +66,12 @@ internal fun ReplyStyleSettings(host: HostProfile, model: ReplyStyleViewModel = 
         Column(if (authority.unavailable) Modifier.testTag("reply-style-unavailable") else Modifier) {
             if (grant == null) {
                 authority.loadFailure?.let { message ->
-                    Text(message)
-                    TextButton({ authority.retry() }, enabled = authority.idle) { Text("다시 확인") }
+                    Text(message, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    TextButton(
+                        onClick = { authority.retry() },
+                        enabled = authority.idle,
+                        modifier = Modifier.heightIn(min = AgentFlowComponentSize.controlMd),
+                    ) { Text("다시 확인") }
                 }
             } else {
                 ExampleSettings(authority, grant)
@@ -86,7 +95,7 @@ private fun ExampleSettings(authority: PersonalAuthority, grant: PersonalGrant) 
             enabled = authority.writable,
             modifier = Modifier.fillMaxWidth(),
         )
-        authority.exampleNotice?.let { Text(it) }
+        authority.exampleNotice?.let { Text(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
         PrimaryActionButton(
             "예문 저장",
             { authority.save(grant) },
@@ -101,12 +110,20 @@ private fun ExampleSettings(authority: PersonalAuthority, grant: PersonalGrant) 
             onDismissRequest = { confirming = false },
             title = { Text("연결된 내 모든 기기에서 예문을 삭제할까요?") },
             confirmButton = {
-                TextButton({
-                    confirming = false
-                    authority.revokeExamples(grant)
-                }) { Text("모두 삭제하고 철회") }
+                TextButton(
+                    onClick = {
+                        confirming = false
+                        authority.revokeExamples(grant)
+                    },
+                    modifier = Modifier.heightIn(min = AgentFlowComponentSize.controlMd),
+                ) { Text("모두 삭제하고 철회") }
             },
-            dismissButton = { TextButton({ confirming = false }) { Text("취소") } },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirming = false },
+                    modifier = Modifier.heightIn(min = AgentFlowComponentSize.controlMd),
+                ) { Text("취소") }
+            },
         )
     }
 }

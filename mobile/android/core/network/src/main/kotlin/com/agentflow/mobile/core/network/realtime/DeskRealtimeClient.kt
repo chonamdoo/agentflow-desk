@@ -295,6 +295,8 @@ object DeskRealtimeEventParser {
 
             "personal_assist.access_revoked" -> DeskRealtimeEvent.PersonalAccessRevoked(timestampMs)
 
+            "personal_assist.capability_changed" -> DeskRealtimeEvent.PersonalCapabilityChanged(timestampMs)
+
             "provider.failover" -> {
                 val fromObj = payload["from"] as? JsonObject
                 val toObj = payload["to"] as? JsonObject
@@ -432,6 +434,7 @@ class DeskRealtimeClient(
         bearerToken: String?,
         binding: HostBinding? = null,
         onUnauthorized: () -> Unit = {},
+        onDisconnected: (String) -> Unit = {},
     ): Flow<DeskRealtimeEvent> = channelFlow {
         val wsUrl = buildWebSocketUrl(baseUrl) ?: return@channelFlow
         if (!bearerToken.isNullOrBlank() && !TailscaleHostValidator.isSecureForBearer(baseUrl)) {
@@ -517,6 +520,7 @@ class DeskRealtimeClient(
                                 stopReconnect.set(true)
                                 onUnauthorized()
                             }
+                            onDisconnected("ws_closing")
                             closedSignal.trySend(Unit)
                         }
                     }
@@ -527,6 +531,7 @@ class DeskRealtimeClient(
                                 stopReconnect.set(true)
                                 onUnauthorized()
                             }
+                            onDisconnected("ws_closed")
                             closedSignal.trySend(Unit)
                         }
                     }
@@ -539,6 +544,7 @@ class DeskRealtimeClient(
                             } else if (t.message == DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE) {
                                 stopReconnect.set(true)
                             }
+                            onDisconnected("ws_failure")
                             closedSignal.trySend(Unit)
                         }
                     }

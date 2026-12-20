@@ -64,7 +64,11 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
         val expired: Boolean,
     )
 
-    override fun observeEvents(): Flow<DeskRealtimeEvent> =
+    override fun observeEvents(): Flow<DeskRealtimeEvent> = observeStream(includeDisconnects = false)
+
+    override fun observePersonalEvents(): Flow<DeskRealtimeEvent> = observeStream(includeDisconnects = true)
+
+    private fun observeStream(includeDisconnects: Boolean): Flow<DeskRealtimeEvent> =
         combine(hostRepository.activeProfile, sessionExpiry.epochs) { profile, _ ->
             profile?.let {
                 RealtimeSessionKey(
@@ -77,30 +81,45 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
         }
             .distinctUntilChangedBy { it?.first }
             .flatMapLatest { pair ->
-                val (key, profile) = pair ?: return@flatMapLatest emptyFlow()
-                if (key.expired) return@flatMapLatest emptyFlow()
-                flow {
+                val (key, profile) = pair ?: return@flatMapLatest if (includeDisconnects) {
+                    flow { emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis())) }
+                } else {
+                    emptyFlow()
+                }
+                if (key.expired) {
+                    return@flatMapLatest if (includeDisconnects) {
+                        flow { emit(DeskRealtimeEvent.PersonalAccessRevoked(System.currentTimeMillis())) }
+                    } else {
+                        emptyFlow()
+                    }
+                }
+                kotlinx.coroutines.flow.channelFlow {
                     val token = hostRepository.activeBearerToken()
                     val endpoint = registry.snapshot()?.takeIf { it.baseUrl == profile.baseUrl }
-                    emitAll(
-                        realtimeClient.observeEvents(
-                            baseUrl = profile.baseUrl,
-                            bearerToken = token,
-                            binding = endpoint?.binding,
-                            onUnauthorized = {
-                                val current = hostRepository.activeProfile.value
-                                val matchesActive = current != null &&
-                                    current.id == profile.id &&
-                                    current.baseUrl == profile.baseUrl &&
-                                    current.pairedAtEpochMs == profile.pairedAtEpochMs
-                                val matchesEndpoint = endpoint == null || registry.snapshot() === endpoint
-                                if (matchesActive && matchesEndpoint) {
-                                    endpoint?.let(registry::notifyUnauthorized)
-                                    sessionExpiry.expire(profile)
-                                }
-                            },
-                        ),
-                    )
+                    realtimeClient.observeEvents(
+                        baseUrl = profile.baseUrl,
+                        bearerToken = token,
+                        binding = endpoint?.binding,
+                        onUnauthorized = {
+                            val current = hostRepository.activeProfile.value
+                            val matchesActive = current != null &&
+                                current.id == profile.id &&
+                                current.baseUrl == profile.baseUrl &&
+                                current.pairedAtEpochMs == profile.pairedAtEpochMs
+                            val matchesEndpoint = endpoint == null || registry.snapshot() === endpoint
+                            if (matchesActive && matchesEndpoint) {
+                                endpoint?.let(registry::notifyUnauthorized)
+                                sessionExpiry.expire(profile)
+                            }
+                        },
+                        onDisconnected = { reason ->
+                            if (includeDisconnects) {
+                                trySend(DeskRealtimeEvent.Disconnected(reason, System.currentTimeMillis()))
+                            }
+                        },
+                    ).collect { event ->
+                        send(event)
+                    }
                 }
             }
 }

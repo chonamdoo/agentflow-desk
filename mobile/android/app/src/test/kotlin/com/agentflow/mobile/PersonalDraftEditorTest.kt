@@ -876,4 +876,117 @@ class PersonalDraftEditorTest {
         runCurrent()
         assertEquals("고맙습니다", authority.state?.body)
     }
+
+    @Test
+    fun capabilityChangedDiscardsImmediatelyBeforeSnapshotSettlesAndDropsLateResponses() = authorityTest {
+        val session = FakeSession()
+        val server = Server(session)
+        val authority = applying(server)
+        authority.typeExample(authority.held, "임시 예문")
+        val oldGrant = authority.held
+        val oldVersion = requireNotNull(authority.state).version
+        val snapshotGate = hold()
+        server.gate = snapshotGate
+        server.result = ReplyStyleResult.Denied
+
+        authority.receive(DeskRealtimeEvent.PersonalCapabilityChanged(1766000000000L))
+
+        assertNull(authority.grant)
+        assertNull(authority.state)
+        assertNull(authority.pendingApply)
+        assertFalse(authority.opened)
+        assertEquals("", authority.input)
+        assertEquals("", authority.exampleText)
+        assertNull(authority.exampleNotice)
+        assertNull(authority.loadFailure)
+
+        session.styled.complete(success)
+        authority.type(oldGrant, "늦은 입력")
+        authority.typeExample(oldGrant, "늦은 예문")
+        authority.edit(oldGrant, oldVersion, "늦은 편집")
+        runCurrent()
+        assertNull(authority.grant)
+        assertNull(authority.state)
+        assertEquals("", authority.input)
+        assertEquals("", authority.exampleText)
+        assertEquals(2, server.opens)
+
+        snapshotGate.complete(Unit)
+        runCurrent()
+        assertNull(authority.grant)
+        assertNull(authority.state)
+        assertTrue(authority.unavailable)
+    }
+
+    @Test
+    fun capabilityChangedStaysBlockedOnRefetchFailureAndReopensOnlyAfterContextRecheck() = authorityTest {
+        val session = FakeSession()
+        val server = Server(session)
+        val authority = drafted(server)
+        authority.typeExample(authority.held, "기존 예문")
+
+        server.result = ReplyStyleResult.Retry
+        authority.receive(DeskRealtimeEvent.PersonalCapabilityChanged(1L))
+        runCurrent()
+        assertNull(authority.grant)
+        assertNull(authority.state)
+        assertFalse(authority.opened)
+        assertEquals("", authority.exampleText)
+        assertNotNull(authority.loadFailure)
+
+        val contextGate = hold()
+        server.result = null
+        session.checkGate = contextGate
+        authority.receive(DeskRealtimeEvent.PersonalCapabilityChanged(2L))
+        runCurrent()
+        assertNull(authority.grant)
+        assertNull(authority.state)
+        assertEquals("", authority.exampleText)
+
+        contextGate.complete(Unit)
+        runCurrent()
+        assertNotNull(authority.grant)
+        assertNull(authority.state)
+        assertFalse(authority.opened)
+        assertEquals("", authority.exampleText)
+    }
+
+    @Test
+    fun disconnectDiscardsImmediatelyAndStaysBlockedUntilReconnectReverifies() = authorityTest {
+        val session = FakeSession()
+        val server = Server(session)
+        val authority = applying(server)
+        authority.typeExample(authority.held, "임시 예문")
+        val opensBeforeDisconnect = server.opens
+
+        authority.receive(DeskRealtimeEvent.Disconnected("ws_closed", 1L))
+        assertNull(authority.grant)
+        assertNull(authority.state)
+        assertNull(authority.pendingApply)
+        assertFalse(authority.opened)
+        assertEquals("", authority.input)
+        assertEquals("", authority.exampleText)
+        assertTrue(authority.unavailable)
+        assertEquals(opensBeforeDisconnect, server.opens)
+
+        session.styled.complete(success)
+        runCurrent()
+        assertNull(authority.grant)
+        assertNull(authority.state)
+        assertEquals(opensBeforeDisconnect, server.opens)
+
+        val checkGate = hold()
+        session.checkGate = checkGate
+        authority.receive(reconnected)
+        runCurrent()
+        assertNull(authority.grant)
+        assertEquals(opensBeforeDisconnect + 1, server.opens)
+
+        checkGate.complete(Unit)
+        runCurrent()
+        assertNotNull(authority.grant)
+        assertNull(authority.state)
+        assertFalse(authority.opened)
+        assertEquals("", authority.exampleText)
+    }
 }

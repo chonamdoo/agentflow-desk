@@ -31,7 +31,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import retrofit2.Response
 
 internal fun styleFailure(status: Int, saving: Boolean): ReplyStyleResult = when (status) {
-    401, 403 -> ReplyStyleResult.Denied
+    401, 403, 503 -> ReplyStyleResult.Denied
     400, 422 -> if (saving) ReplyStyleResult.Rejected else ReplyStyleResult.Retry
     else -> ReplyStyleResult.Retry
 }
@@ -230,7 +230,7 @@ class ReplyStyleRepositoryImpl @Inject constructor(
         suspend fun attempt(): ReplyStyleResult {
             checkHost()
             val capabilities = snapshots.snapshot(binding).verified().capabilities
-            if (capabilities?.schema != 1 || capabilities.items["personal_assist.reply_style"]?.state != "available") return if (expected == null) ReplyStyleResult.Denied else ReplyStyleResult.Retry
+            if (capabilities?.schema != 1 || capabilities.items["personal_assist.reply_style"]?.state != "available") return ReplyStyleResult.Denied
             val identity = api.context(binding).verified()
             if (!identity.valid || (expected != null && identity != expected)) return ReplyStyleResult.Denied
             try {

@@ -486,6 +486,15 @@ sealed interface DeskRealtimeEvent {
     data class PersonalAccessRevoked(override val timestampEpochMs: Long) : DeskRealtimeEvent
 
     @Immutable
+    data class PersonalCapabilityChanged(override val timestampEpochMs: Long) : DeskRealtimeEvent
+
+    @Immutable
+    data class Disconnected(
+        val reason: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
     data class ProviderFailover(
         val scope: String,
         val reason: String,
