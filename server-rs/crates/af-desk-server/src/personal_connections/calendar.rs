@@ -535,4 +535,24 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn sanitize_event_link_accepts_only_clean_https_urls() {
+        assert_eq!(
+            sanitize_event_link(Some("https://calendar.google.com/calendar/event?eid=abc")),
+            Some("https://calendar.google.com/calendar/event?eid=abc".to_string())
+        );
+        assert_eq!(
+            sanitize_event_link(Some("http://calendar.google.com/calendar/event?eid=abc")),
+            None
+        );
+        assert_eq!(
+            sanitize_event_link(Some("https://calendar.google.com/event\r\nX-Injected: 1")),
+            None
+        );
+        let too_long = format!("https://calendar.google.com/{}", "a".repeat(2049));
+        assert_eq!(sanitize_event_link(Some(&too_long)), None);
+        assert_eq!(sanitize_event_link(Some("   ")), None);
+        assert_eq!(sanitize_event_link(None), None);
+    }
 }

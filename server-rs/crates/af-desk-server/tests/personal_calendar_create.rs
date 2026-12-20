@@ -1607,13 +1607,20 @@ async fn single_creation_dedup_response_loss_and_restart_reconcile_return_link_a
         owner_req(h1.port(), "POST", &exec_path1, Some(binding1.clone())),
         owner_req(h1.port(), "POST", &exec_path1, Some(binding1.clone())),
     );
-    let (exec_body, conflict_st) = if st_a == StatusCode::OK {
-        (body_a, st_b)
+    let (exec_body, conflict_st, conflict_body) = if st_a == StatusCode::OK {
+        (body_a, st_b, body_b)
     } else {
         assert_eq!(st_b, StatusCode::OK, "a={st_a} {body_a} b={st_b} {body_b}");
-        (body_b, st_a)
+        (body_b, st_a, body_a)
     };
-    assert_eq!(conflict_st, StatusCode::CONFLICT);
+    assert_eq!(conflict_st, StatusCode::CONFLICT, "{conflict_body}");
+    assert!(
+        matches!(
+            conflict_body["error"]["code"].as_str(),
+            Some("action_already_executed" | "action_already_claimed" | "action_not_executable")
+        ),
+        "{conflict_body}"
+    );
     assert_eq!(exec_body["ok"], true);
     assert_eq!(exec_body["state"], "succeeded");
     assert_eq!(exec_body["externalRef"], "gcal-evt-1");
@@ -1637,6 +1644,37 @@ async fn single_creation_dedup_response_loss_and_restart_reconcile_return_link_a
     assert_eq!(st, StatusCode::CONFLICT, "{dup_exec}");
     assert_eq!(provider.creations(), 1);
     assert_eq!(provider.invites(), 2);
+
+    let (st, bypass_succeeded) = owner_req(
+        h1.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": conn_id,
+            "botId": bot_id,
+            "conversationId": conv_id,
+            "actionKind": "calendar.create",
+            "deviceScope": "local_only",
+            "payload": {
+                "calendarId": "primary",
+                "title": "Secret Roadmap Sync",
+                "description": "Confidential agenda item",
+                "start": "2026-12-29T15:00:00+09:00",
+                "end": "2026-12-29T16:00:00+09:00",
+                "timeZone": "Asia/Seoul",
+                "allowConflicts": true,
+                "attendees": ["alice@example.test", "bob@example.test"],
+                "sendInvites": true,
+                "reminderMinutes": 15
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{bypass_succeeded}");
+    assert_eq!(
+        bypass_succeeded["error"]["code"],
+        "effect_already_succeeded"
+    );
 
     let (st, audit_resp) = owner_req(
         h1.port(),
@@ -1697,6 +1735,35 @@ async fn single_creation_dedup_response_loss_and_restart_reconcile_return_link_a
     assert_eq!(after_restart["action"]["state"], "outcome_uncertain");
     assert_eq!(provider.creations(), 2);
     assert_eq!(provider.invites(), 3);
+
+    let (st, bypass_uncertain) = owner_req(
+        h2.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": conn_id,
+            "botId": bot_id,
+            "conversationId": conv_id,
+            "actionKind": "calendar.create",
+            "deviceScope": "local_only",
+            "payload": {
+                "calendarId": "primary",
+                "title": "Dropped Response Event",
+                "start": "2026-12-30T10:00:00+09:00",
+                "end": "2026-12-30T11:00:00+09:00",
+                "timeZone": "Asia/Seoul",
+                "allowConflicts": true,
+                "attendees": ["dave@example.test"],
+                "sendInvites": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{bypass_uncertain}");
+    assert_eq!(
+        bypass_uncertain["error"]["code"],
+        "effect_reconcile_required"
+    );
 
     let (st, rec_resp) = owner_req(
         h2.port(),
@@ -1823,6 +1890,7 @@ async fn single_creation_dedup_response_loss_and_restart_reconcile_return_link_a
     assert_eq!(rec3["confirmedEnd"], "2026-12-31T11:00:00+09:00");
     assert_eq!(provider.creations(), 3);
     assert_eq!(provider.invites(), 4);
+    assert_eq!(provider.lookup_count.load(Ordering::SeqCst), 2);
 
     h3.shutdown().await;
 }

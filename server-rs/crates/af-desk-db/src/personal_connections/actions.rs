@@ -861,13 +861,19 @@ fn compute_effect_fingerprint(
     action_kind: PersonalActionKind,
     canonical_payload: &Value,
 ) -> Result<String, DbError> {
+    let mut effect_payload = canonicalize_json(canonical_payload);
+    if action_kind == PersonalActionKind::CalendarCreate
+        && let Some(obj) = effect_payload.as_object_mut()
+    {
+        obj.remove("allowConflicts");
+    }
     let envelope = json!([
         "af.personal_effect.v1",
         owner,
         service_kind,
         account_id,
         action_kind.as_str(),
-        canonicalize_json(canonical_payload),
+        effect_payload,
     ]);
     let bytes = serde_json::to_vec(&envelope)?;
     Ok(sha256_hex(&bytes))
