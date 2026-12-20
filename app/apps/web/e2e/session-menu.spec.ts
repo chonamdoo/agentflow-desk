@@ -79,7 +79,9 @@ test("archive a session from the sidebar, find it under archived, unarchive it",
 
   await test.step("the project lists it under archived", async () => {
     await page.getByTestId("project-tab-work").click();
-    const archivedTab = page.getByRole("tab", { name: /^보관됨 · / });
+    const archivedTab = page.getByRole("tab", {
+      name: new RegExp(`^(?:보관됨|Archived) · ${before + 1}$`),
+    });
     await expect(archivedTab).toBeVisible();
     await archivedTab.click();
     await expect(page).toHaveURL(/archived=true/);
