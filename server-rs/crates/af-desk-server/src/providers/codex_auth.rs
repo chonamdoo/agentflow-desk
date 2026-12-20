@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -375,6 +375,7 @@ pub enum CodexReauthRecoveryOutcome {
     },
 }
 
+#[derive(Debug)]
 pub(crate) struct CodexTurnPreflight {
     pub(crate) started_generation: i64,
 }
@@ -398,6 +399,8 @@ struct CodexAccountSlot {
     inflight_probe: tokio::sync::Mutex<Option<InflightWatch>>,
     inflight_refresh: tokio::sync::Mutex<Option<InflightWatch>>,
     op_lock: Arc<RwLock<()>>,
+    logout_in_progress: Arc<AtomicBool>,
+    logout_seq: AtomicU64,
 }
 
 impl Default for CodexAccountSlot {
@@ -409,6 +412,22 @@ impl Default for CodexAccountSlot {
             inflight_probe: tokio::sync::Mutex::new(None),
             inflight_refresh: tokio::sync::Mutex::new(None),
             op_lock: Arc::new(RwLock::new(())),
+            logout_in_progress: Arc::new(AtomicBool::new(false)),
+            logout_seq: AtomicU64::new(0),
+        }
+    }
+}
+
+pub(crate) struct CodexAccountExclusiveGuard {
+    slot_key: String,
+    logout_flag: Option<Arc<AtomicBool>>,
+    _write_guard: OwnedRwLockWriteGuard<()>,
+}
+
+impl Drop for CodexAccountExclusiveGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.logout_flag {
+            flag.store(false, Ordering::Release);
         }
     }
 }
@@ -556,13 +575,21 @@ impl CodexAccountCoordinator {
         }
     }
 
-    pub(crate) async fn lock_account_exclusive(
+    pub(crate) async fn lock_account_for_logout(
         &self,
         data_dir: &Path,
         account_id: &str,
-    ) -> OwnedRwLockWriteGuard<()> {
+    ) -> CodexAccountExclusiveGuard {
+        let slot_key = Self::slot_key(data_dir, account_id);
         let slot = self.get_slot(data_dir, account_id);
-        Arc::clone(&slot.op_lock).write_owned().await
+        let write_guard = Arc::clone(&slot.op_lock).write_owned().await;
+        slot.logout_seq.fetch_add(1, Ordering::AcqRel);
+        slot.logout_in_progress.store(true, Ordering::SeqCst);
+        CodexAccountExclusiveGuard {
+            slot_key,
+            logout_flag: Some(Arc::clone(&slot.logout_in_progress)),
+            _write_guard: write_guard,
+        }
     }
 
     pub(crate) fn seed_bound_identity_from_snapshot(
@@ -850,7 +877,7 @@ impl CodexAccountCoordinator {
         req: &CodexProbeRequest<'_>,
     ) -> Result<CodexLogoutResult, CodexLogoutError> {
         let guard = self
-            .lock_account_exclusive(req.data_dir, req.account_id)
+            .lock_account_for_logout(req.data_dir, req.account_id)
             .await;
         self.logout_account_with_lock(req, &guard).await
     }
@@ -858,8 +885,14 @@ impl CodexAccountCoordinator {
     pub(crate) async fn logout_account_with_lock(
         &self,
         req: &CodexProbeRequest<'_>,
-        _exclusive_guard: &OwnedRwLockWriteGuard<()>,
+        exclusive_guard: &CodexAccountExclusiveGuard,
     ) -> Result<CodexLogoutResult, CodexLogoutError> {
+        let expected_slot_key = Self::slot_key(req.data_dir, req.account_id);
+        if exclusive_guard.slot_key != expected_slot_key || exclusive_guard.logout_flag.is_none() {
+            return Err(CodexLogoutError::Failed(
+                "로그아웃 잠금 소유권이 요청한 Codex 계정과 일치하지 않습니다".to_string(),
+            ));
+        }
         if !req.isolated {
             return Err(CodexLogoutError::Unsupported(
                 "단일 호스트 로그인 프로필은 개별 로그아웃을 지원하지 않습니다".to_string(),
@@ -1003,11 +1036,28 @@ impl CodexAccountCoordinator {
             req.probe_env.command_timeout,
         )
         .await;
+        if verify_run.timed_out {
+            return Err(CodexLogoutError::Failed(
+                "codex logout 후 로그인 상태 확인 시간이 초과되었습니다".to_string(),
+            ));
+        }
+        if verify_run.spawn_error.is_some() {
+            return Err(CodexLogoutError::Failed(redact_sensitive_text(
+                &format_run_detail("codex login status", &verify_run),
+            )));
+        }
         let verify_combined = format!("{}\n{}", verify_run.stdout, verify_run.stderr);
-        if !verify_run.timed_out
-            && verify_run.spawn_error.is_none()
-            && parse_codex_login(verify_run.code, &verify_combined).logged_in
-        {
+        if is_keychain_locked_error(&verify_combined) {
+            return Err(CodexLogoutError::Failed(redact_sensitive_text(
+                &verify_combined,
+            )));
+        }
+        if is_transient_network_or_refresh_error(&verify_combined) {
+            return Err(CodexLogoutError::Failed(redact_sensitive_text(
+                &verify_combined,
+            )));
+        }
+        if parse_codex_login(verify_run.code, &verify_combined).logged_in {
             return Err(CodexLogoutError::Failed(
                 "codex logout 후에도 이 프로필의 로그인이 유지되고 있습니다".to_string(),
             ));
@@ -1104,7 +1154,7 @@ impl CodexAccountCoordinator {
     }
 }
 
-pub(crate) fn preflight_codex_turn_account(
+pub(crate) async fn preflight_codex_turn_account(
     data_dir: &Path,
     account_id: Option<&str>,
 ) -> Result<CodexTurnPreflight, (&'static str, String)> {
@@ -1114,6 +1164,40 @@ pub(crate) fn preflight_codex_turn_account(
         });
     };
     let coordinator = global_codex_coordinator();
+    let slot = coordinator.get_slot(data_dir, acct_id);
+    let logout_seq_before = slot.logout_seq.load(Ordering::Acquire);
+    let _op_read_guard = match slot.op_lock.try_read() {
+        Ok(guard) => {
+            if slot.logout_in_progress.load(Ordering::Acquire) {
+                return Err((
+                    "account_logout_in_progress",
+                    "이 Codex 계정의 로그아웃이 진행 중이라 새 작업을 시작할 수 없습니다"
+                        .to_string(),
+                ));
+            }
+            guard
+        }
+        Err(_) => {
+            if slot.logout_in_progress.load(Ordering::Acquire) {
+                return Err((
+                    "account_logout_in_progress",
+                    "이 Codex 계정의 로그아웃이 진행 중이라 새 작업을 시작할 수 없습니다"
+                        .to_string(),
+                ));
+            }
+            let guard = slot.op_lock.read().await;
+            if slot.logout_in_progress.load(Ordering::Acquire)
+                || slot.logout_seq.load(Ordering::Acquire) != logout_seq_before
+            {
+                return Err((
+                    "account_logout_in_progress",
+                    "이 Codex 계정의 로그아웃이 진행 중이라 새 작업을 시작할 수 없습니다"
+                        .to_string(),
+                ));
+            }
+            guard
+        }
+    };
     let probes = read_probes_map(data_dir);
     if let Some(snap) = probes.get(acct_id) {
         coordinator.seed_bound_identity_from_snapshot(data_dir, acct_id, snap);
@@ -1806,7 +1890,14 @@ async fn verify_canary_isolation(
     probe_env: &SetupProbeEnv,
     store_mode: CodexCredentialsStoreMode,
 ) -> CanaryIsolationVerdict {
-    let canary_guard = match CanaryDirGuard::create_for_store_mode(data_dir, store_mode) {
+    let effective_store_mode = match store_mode {
+        CodexCredentialsStoreMode::Unknown => CodexCredentialsStoreMode::Auto,
+        CodexCredentialsStoreMode::File => CodexCredentialsStoreMode::File,
+        CodexCredentialsStoreMode::Keyring => CodexCredentialsStoreMode::Keyring,
+        CodexCredentialsStoreMode::Auto => CodexCredentialsStoreMode::Auto,
+        CodexCredentialsStoreMode::Ephemeral => CodexCredentialsStoreMode::Ephemeral,
+    };
+    let canary_guard = match CanaryDirGuard::create_for_store_mode(data_dir, effective_store_mode) {
         Ok(g) => g,
         Err(msg) => return CanaryIsolationVerdict::CheckFailed(msg),
     };
@@ -1837,7 +1928,7 @@ async fn verify_canary_isolation(
         return CanaryIsolationVerdict::SharedStoreDetected;
     }
 
-    if store_mode.uses_os_store_candidate() {
+    if effective_store_mode.uses_os_store_candidate() {
         match run_codex_app_server_probe(bin, probe_env, &canary_env, &canary_remove, false).await {
             AppServerProbeOutcome::Ok(probe) => {
                 let Some(reported) = probe.reported_codex_home.as_deref() else {
@@ -3316,5 +3407,222 @@ exit 1
             CodexVerificationState::Verified
         );
         assert_eq!(late_result.auth_generation, newer_gen);
+    }
+
+    #[tokio::test]
+    async fn preflight_blocks_while_logout_holds_lock_and_guard_rejects_wrong_account() {
+        let root = TestTempDir::new("logout-lock-preflight");
+        let data_dir = root.path().join("data");
+        let bin_dir = root.path().join("bin");
+        let home_dir = root.path().join("home");
+        let profile_a = data_dir.join("profiles/acc-a");
+        fs::create_dir_all(&profile_a).expect("mkdir a");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let bin = bin_dir.join("codex");
+        write_script(&bin, "#!/bin/sh\nexit 1\n");
+        let probe_env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(3));
+
+        let coord = global_codex_coordinator();
+        let logout_guard_a = coord.lock_account_for_logout(&data_dir, "acc-a").await;
+        let blocked = preflight_codex_turn_account(&data_dir, Some("acc-a"))
+            .await
+            .expect_err("turn preflight must fail while logout lock is held");
+        assert_eq!(blocked.0, "account_logout_in_progress");
+
+        let other_ok = preflight_codex_turn_account(&data_dir, Some("acc-b"))
+            .await
+            .expect("other account preflight must remain unblocked");
+        assert!(other_ok.started_generation >= 1);
+
+        let wrong_guard_b = coord.lock_account_for_logout(&data_dir, "acc-b").await;
+        let req_a = CodexProbeRequest {
+            bin: &bin,
+            data_dir: &data_dir,
+            account_id: "acc-a",
+            isolated: true,
+            profile_dir: Some(&profile_a),
+            probe_env: &probe_env,
+            previous_bound: None,
+        };
+        let wrong_err = coord
+            .logout_account_with_lock(&req_a, &wrong_guard_b)
+            .await
+            .expect_err("mismatched slot guard must be rejected");
+        assert!(matches!(wrong_err, CodexLogoutError::Failed(_)));
+
+        drop(wrong_guard_b);
+        drop(logout_guard_a);
+
+        let after_drop = preflight_codex_turn_account(&data_dir, Some("acc-a"))
+            .await
+            .expect("preflight succeeds after logout guard drops");
+        assert!(after_drop.started_generation >= 1);
+    }
+
+    #[tokio::test]
+    async fn logout_fails_closed_when_post_logout_status_verify_fails_or_keychain_locked() {
+        let root = TestTempDir::new("logout-verify-fail-closed");
+        let data_dir = root.path().join("data");
+        let bin_dir = root.path().join("bin");
+        let home_dir = root.path().join("home");
+        let profile_a = data_dir.join("profiles/acc-a");
+        fs::create_dir_all(&profile_a).expect("mkdir a");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let bin = bin_dir.join("codex");
+        write_script(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$1" = "logout" ]; then
+  echo "logged_out" > "$CODEX_HOME/logout_called"
+  exit 0
+fi
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  if [ -f "$CODEX_HOME/logout_called" ]; then
+    if [ -f "{profile}/verify_timeout" ]; then
+      /bin/sleep 3
+    fi
+    echo "macOS keychain is locked (errSecInteractionNotAllowed)" >&2
+    exit 1
+  fi
+  if [ "$CODEX_HOME" = "{profile}" ]; then
+    echo "Logged in using ChatGPT"
+    exit 0
+  fi
+  echo "Not logged in"
+  exit 1
+fi
+if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{{"jsonrpc":"2.0","id":1,"result":{{"codexHome":"%s"}}}}\n' "$CODEX_HOME"
+        ;;
+      *'"method":"config/read"'*)
+        echo '{{"jsonrpc":"2.0","id":2,"result":{{"config":{{"cli_auth_credentials_store":"file"}}}}}}'
+        ;;
+      *'"method":"account/read"'*)
+        if [ "$CODEX_HOME" = "{profile}" ]; then
+          echo '{{"jsonrpc":"2.0","id":3,"result":{{"requiresOpenaiAuth":true,"userId":"u-a","account":{{"type":"chatgpt","email":"a@example.com","planType":"pro"}}}}}}'
+        else
+          echo '{{"jsonrpc":"2.0","id":3,"result":{{"requiresOpenaiAuth":true,"account":null}}}}'
+        fi
+        break
+        ;;
+    esac
+  done
+  exit 0
+fi
+exit 1
+"#,
+                profile = profile_a.display()
+            ),
+        );
+        let probe_env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(1));
+        let coord = CodexAccountCoordinator::default();
+        let req = CodexProbeRequest {
+            bin: &bin,
+            data_dir: &data_dir,
+            account_id: "acc-a",
+            isolated: true,
+            profile_dir: Some(&profile_a),
+            probe_env: &probe_env,
+            previous_bound: None,
+        };
+        let initial = coord.probe_account(&req).await;
+        assert_eq!(initial.verification_state, CodexVerificationState::Verified);
+        assert!(coord.bound_identity(&data_dir, "acc-a").is_some());
+
+        let locked_err = coord
+            .logout_account(&req)
+            .await
+            .expect_err("keychain-locked post-logout status must fail closed");
+        assert!(matches!(locked_err, CodexLogoutError::Failed(_)));
+        assert!(
+            coord.bound_identity(&data_dir, "acc-a").is_some(),
+            "bound identity must not be cleared when post-logout verify fails"
+        );
+
+        let _ = fs::remove_file(profile_a.join("logout_called"));
+        fs::write(profile_a.join("verify_timeout"), "1").expect("mark timeout");
+        let timeout_err = coord
+            .logout_account(&req)
+            .await
+            .expect_err("timed-out post-logout status must fail closed");
+        assert!(matches!(timeout_err, CodexLogoutError::Failed(_)));
+        assert!(coord.bound_identity(&data_dir, "acc-a").is_some());
+    }
+
+    #[tokio::test]
+    async fn unknown_credentials_store_normalizes_canary_to_auto_and_detects_shared_store() {
+        let root = TestTempDir::new("unknown-store-canary-auto");
+        let data_dir = root.path().join("data");
+        let bin_dir = root.path().join("bin");
+        let home_dir = root.path().join("home");
+        let profile_a = data_dir.join("profiles/acc-a");
+        fs::create_dir_all(&profile_a).expect("mkdir a");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let bin = bin_dir.join("codex");
+        write_script(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+STORE="unknown"
+if [ -f "$CODEX_HOME/config.toml" ]; then
+  case "$(/bin/cat "$CODEX_HOME/config.toml")" in
+    *'cli_auth_credentials_store = "auto"'*) STORE="auto" ;;
+  esac
+fi
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  if [ "$CODEX_HOME" = "{profile}" ]; then
+    echo "Logged in using ChatGPT"
+    exit 0
+  fi
+  echo "Not logged in"
+  exit 1
+fi
+if [ "$1" = "app-server" ]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{{"jsonrpc":"2.0","id":1,"result":{{"codexHome":"%s"}}}}\n' "$CODEX_HOME"
+        ;;
+      *'"method":"config/read"'*)
+        echo '{{"jsonrpc":"2.0","id":2,"result":{{"config":{{}}}}}}'
+        ;;
+      *'"method":"account/read"'*)
+        if [ "$CODEX_HOME" = "{profile}" ] || [ "$STORE" = "auto" ]; then
+          echo '{{"jsonrpc":"2.0","id":3,"result":{{"requiresOpenaiAuth":true,"userId":"shared-u","account":{{"type":"chatgpt","email":"shared@example.com","planType":"pro"}}}}}}'
+        else
+          echo '{{"jsonrpc":"2.0","id":3,"result":{{"requiresOpenaiAuth":true,"account":null}}}}'
+        fi
+        break
+        ;;
+    esac
+  done
+  exit 0
+fi
+exit 1
+"#,
+                profile = profile_a.display()
+            ),
+        );
+        let probe_env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(5));
+        let coord = CodexAccountCoordinator::default();
+        let req = CodexProbeRequest {
+            bin: &bin,
+            data_dir: &data_dir,
+            account_id: "acc-a",
+            isolated: true,
+            profile_dir: Some(&profile_a),
+            probe_env: &probe_env,
+            previous_bound: None,
+        };
+        let res = coord.probe_account(&req).await;
+        assert_eq!(res.credentials_store, CodexCredentialsStoreMode::Unknown);
+        assert_eq!(res.isolation_status, CodexIsolationStatus::HostShared);
+        assert_eq!(res.verification_state, CodexVerificationState::Unsupported);
     }
 }

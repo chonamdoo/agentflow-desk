@@ -3869,7 +3869,7 @@ async fn handle_provider_account_logout(
     }
 
     let exclusive_guard = crate::providers::codex_auth::global_codex_coordinator()
-        .lock_account_exclusive(ctx.data_dir, &id)
+        .lock_account_for_logout(ctx.data_dir, &id)
         .await;
 
     let check_id = id.clone();

@@ -8784,7 +8784,9 @@ pub fn spawn_session_turn_with_provenance(
             match crate::providers::codex_auth::preflight_codex_turn_account(
                 &data_dir,
                 resolved_account_id.as_deref(),
-            ) {
+            )
+            .await
+            {
                 Ok(preflight) => preflight.started_generation,
                 Err((code, msg)) => {
                     let session_lock = state.session_lock(&session.id);
