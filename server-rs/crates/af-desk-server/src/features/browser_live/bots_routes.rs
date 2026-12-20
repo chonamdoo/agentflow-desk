@@ -227,6 +227,23 @@ async fn handle_get_state(
         Ok(p) => p,
         Err(err) => return db_error_response(err, b1),
     };
+    if manager.has_active_handoff_for_bot(&policy.bot_id) {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "botId": policy.bot_id,
+                "open": false,
+                "handoffActive": true,
+                "url": "",
+                "origin": "",
+                "activeWall": null,
+                "latestArtifactId": null,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let slot = manager.bot_slot(&policy.bot_id).await;
     let guard = slot.lock().await;
     let payload = match guard.as_ref() {
@@ -288,6 +305,13 @@ async fn handle_action(
             StatusCode::CONFLICT,
             "estop_active",
             "Emergency stop is active; bot browser actions are blocked",
+        );
+    }
+    if manager.record_blocked_non_owner_input_if_handoff(&policy.bot_id) {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "handoff_active",
+            "Bot browser actions are blocked while owner direct login handoff is active",
         );
     }
 

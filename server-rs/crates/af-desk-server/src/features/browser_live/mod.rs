@@ -1,7 +1,9 @@
 pub mod bots_routes;
 mod cdp;
 mod egress;
+pub mod handoff;
 pub mod public_read;
+pub(crate) mod session_store;
 pub mod workbench_routes;
 pub mod workbench_ws;
 
@@ -9,8 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
+
+use af_vault::keystore::{InMemoryKeyStore, MasterKeyStore};
+use af_vault::os_keystore::OsKeyringMasterKeyStore;
 
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -350,17 +356,36 @@ pub(crate) struct BotBrowserSession {
 }
 
 pub struct LiveBrowserManager {
+    data_dir: PathBuf,
+    server_boot_id: String,
     profiles_root: PathBuf,
     artifacts_root: PathBuf,
     browser_binary: RwLock<Option<PathBuf>>,
     protected_ports: Arc<StdRwLock<BTreeSet<u16>>>,
     #[cfg(feature = "test-support")]
     allowed_test_bot_ports: Arc<StdRwLock<BTreeSet<u16>>>,
+    web_session_keystore: StdMutex<Option<Arc<dyn MasterKeyStore>>>,
     workbench_sessions: Mutex<BTreeMap<String, Arc<WorkbenchSessionSlot>>>,
     bot_sessions: Mutex<BTreeMap<String, Arc<Mutex<Option<BotBrowserSession>>>>>,
+    active_handoffs: Mutex<BTreeMap<String, Arc<Mutex<handoff::ActiveHandoff>>>>,
+    handoff_bot_locks: StdMutex<BTreeMap<String, (String, Arc<AtomicU64>)>>,
+    handoff_account_locks: StdMutex<BTreeMap<String, String>>,
+    personal_web_sessions:
+        Mutex<BTreeMap<String, Arc<Mutex<Option<handoff::IsolatedChromeSession>>>>>,
+    personal_session_deadlines: StdMutex<BTreeMap<String, Instant>>,
     public_read_calls: StdMutex<BTreeMap<(String, String), Vec<Instant>>>,
     lifecycle: RwLock<()>,
     shutdown: watch::Receiver<bool>,
+}
+
+fn default_web_session_keystore() -> Arc<dyn MasterKeyStore> {
+    let use_fake = cfg!(any(test, feature = "test-support"))
+        || std::env::var("AFDESK_TEST").as_deref() == Ok("1");
+    if use_fake {
+        Arc::new(InMemoryKeyStore::new())
+    } else {
+        Arc::new(OsKeyringMasterKeyStore::new())
+    }
 }
 
 impl LiveBrowserManager {
@@ -369,18 +394,289 @@ impl LiveBrowserManager {
         let artifacts_root = data_dir.join("bot-browser-artifacts");
         create_private_dir(&artifacts_root)?;
         Ok(Arc::new(Self {
+            data_dir: data_dir.to_path_buf(),
+            server_boot_id: Uuid::new_v4().to_string(),
             profiles_root,
             artifacts_root,
             browser_binary: RwLock::new(find_browser_binary()),
             protected_ports: Arc::new(StdRwLock::new(BTreeSet::new())),
             #[cfg(feature = "test-support")]
             allowed_test_bot_ports: Arc::new(StdRwLock::new(BTreeSet::new())),
+            web_session_keystore: StdMutex::new(None),
             workbench_sessions: Mutex::new(BTreeMap::new()),
             bot_sessions: Mutex::new(BTreeMap::new()),
+            active_handoffs: Mutex::new(BTreeMap::new()),
+            handoff_bot_locks: StdMutex::new(BTreeMap::new()),
+            handoff_account_locks: StdMutex::new(BTreeMap::new()),
+            personal_web_sessions: Mutex::new(BTreeMap::new()),
+            personal_session_deadlines: StdMutex::new(BTreeMap::new()),
             public_read_calls: StdMutex::new(BTreeMap::new()),
             lifecycle: RwLock::new(()),
             shutdown,
         }))
+    }
+
+    pub fn server_boot_id(&self) -> &str {
+        &self.server_boot_id
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_web_session_keystore(&self, keystore: Arc<dyn MasterKeyStore>) {
+        if let Ok(mut guard) = self.web_session_keystore.lock() {
+            *guard = Some(keystore);
+        }
+    }
+
+    pub(crate) fn web_session_store(&self) -> session_store::ProtectedWebSessionStore {
+        let ks = {
+            let mut guard = self
+                .web_session_keystore
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(guard.get_or_insert_with(default_web_session_keystore))
+        };
+        session_store::ProtectedWebSessionStore::new(&self.data_dir, ks)
+    }
+
+    pub(crate) fn fresh_profile_dir(&self) -> PathBuf {
+        self.profiles_root.join(Uuid::new_v4().to_string())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn allowed_test_bot_ports_arc(&self) -> Arc<StdRwLock<BTreeSet<u16>>> {
+        Arc::clone(&self.allowed_test_bot_ports)
+    }
+
+    pub(crate) async fn resolve_binary_for(&self, cap: Capability) -> LiveBrowserResult<PathBuf> {
+        let _lifecycle = self.lifecycle.read().await;
+        if *self.shutdown.borrow() {
+            return Err(LiveBrowserError::unavailable(
+                cap,
+                Reason::Disabled,
+                "Server is shutting down",
+            ));
+        }
+        self.resolve_binary(cap).await
+    }
+
+    pub(crate) fn has_active_handoff_for_bot(&self, bot_id: &str) -> bool {
+        self.handoff_bot_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(bot_id)
+    }
+
+    pub(crate) fn record_blocked_non_owner_input_if_handoff(&self, bot_id: &str) -> bool {
+        let guard = self
+            .handoff_bot_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((_, counter)) = guard.get(bot_id) {
+            counter.fetch_add(1, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn try_acquire_handoff_locks(
+        &self,
+        bot_id: &str,
+        owner: &str,
+        origin: &str,
+        account_id: &str,
+        handoff_id: &str,
+        blocked_counter: Arc<AtomicU64>,
+    ) -> bool {
+        let account_key = handoff::handoff_lock_account_key(owner, origin, account_id);
+        let mut bots = self
+            .handoff_bot_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut accounts = self
+            .handoff_account_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if bots.contains_key(bot_id) || accounts.contains_key(&account_key) {
+            return false;
+        }
+        bots.insert(
+            bot_id.to_string(),
+            (handoff_id.to_string(), blocked_counter),
+        );
+        accounts.insert(account_key, handoff_id.to_string());
+        true
+    }
+
+    pub(crate) fn release_handoff_locks(
+        &self,
+        bot_id: &str,
+        owner: &str,
+        origin: &str,
+        account_id: &str,
+        handoff_id: &str,
+    ) {
+        let account_key = handoff::handoff_lock_account_key(owner, origin, account_id);
+        let mut bots = self
+            .handoff_bot_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if bots
+            .get(bot_id)
+            .is_some_and(|(id, _)| id.as_str() == handoff_id)
+        {
+            bots.remove(bot_id);
+        }
+        let mut accounts = self
+            .handoff_account_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if accounts
+            .get(&account_key)
+            .is_some_and(|id| id.as_str() == handoff_id)
+        {
+            accounts.remove(&account_key);
+        }
+    }
+
+    pub(crate) async fn insert_active_handoff(&self, active: handoff::ActiveHandoff) {
+        let id = active.handoff_id.clone();
+        self.active_handoffs
+            .lock()
+            .await
+            .insert(id, Arc::new(Mutex::new(active)));
+    }
+
+    pub(crate) async fn get_active_handoff(
+        &self,
+        handoff_id: &str,
+    ) -> Option<Arc<Mutex<handoff::ActiveHandoff>>> {
+        self.active_handoffs.lock().await.get(handoff_id).cloned()
+    }
+
+    pub(crate) async fn invalidate_active_handoffs_for_account(
+        &self,
+        owner: &str,
+        origin: &str,
+        account_id: &str,
+    ) {
+        let account_key = handoff::handoff_lock_account_key(owner, origin, account_id);
+        let target_ids: Vec<String> = {
+            let accounts = self
+                .handoff_account_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            accounts.get(&account_key).cloned().into_iter().collect()
+        };
+        for hid in target_ids {
+            if let Some(slot) = self.get_active_handoff(&hid).await {
+                let mut h = slot.lock().await;
+                h.control_lease_token = None;
+                h.close_browser().await;
+                h.state_machine.cancel();
+                self.release_handoff_locks(
+                    &h.bot_id,
+                    &h.owner,
+                    &h.canonical_origin,
+                    &h.account_id,
+                    &h.handoff_id,
+                );
+            }
+        }
+    }
+
+    async fn web_session_slot(
+        &self,
+        session_id: &str,
+    ) -> Arc<Mutex<Option<handoff::IsolatedChromeSession>>> {
+        let mut map = self.personal_web_sessions.lock().await;
+        Arc::clone(
+            map.entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    }
+
+    async fn store_ephemeral_web_session(
+        &self,
+        session_id: &str,
+        browser: handoff::IsolatedChromeSession,
+    ) {
+        let slot = self.web_session_slot(session_id).await;
+        let prev = slot.lock().await.replace(browser);
+        if let Some(old) = prev {
+            old.close_and_wipe().await;
+        }
+    }
+
+    pub(crate) async fn close_ephemeral_web_session(&self, session_id: &str) {
+        let slot = self.web_session_slot(session_id).await;
+        let existing = slot.lock().await.take();
+        if let Some(browser) = existing {
+            browser.close_and_wipe().await;
+        }
+    }
+
+    pub(crate) fn record_session_monotonic_deadline(&self, session_id: &str, deadline: Instant) {
+        self.personal_session_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session_id.to_string(), deadline);
+    }
+
+    pub(crate) fn is_session_monotonically_expired(&self, session_id: &str) -> bool {
+        self.personal_session_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session_id)
+            .is_some_and(|dl| Instant::now() >= *dl)
+    }
+
+    pub(crate) async fn wipe_web_session_runtime(&self, session_id: &str) {
+        self.close_ephemeral_web_session(session_id).await;
+        self.personal_session_deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
+        let _ = self.web_session_store().delete_session_blob(session_id);
+        if is_safe_browser_id(session_id) {
+            let shot_dir = self.artifacts_root.join("web-sessions").join(session_id);
+            let _ = fs::remove_dir_all(shot_dir);
+        }
+    }
+
+    pub(crate) fn save_web_session_screenshot_png(
+        &self,
+        session_id: &str,
+        png_bytes: &[u8],
+    ) -> LiveBrowserResult<String> {
+        if !is_safe_browser_id(session_id) {
+            return Err(LiveBrowserError::bad_request(
+                "invalid_identifier",
+                "Invalid web session identifier",
+            ));
+        }
+        if png_bytes.is_empty()
+            || png_bytes.len() > MAX_SCREENSHOT_BYTES
+            || !png_bytes.starts_with(PNG_MAGIC)
+        {
+            return Err(LiveBrowserError::gateway(
+                "Screenshot artifact failed PNG validation",
+            ));
+        }
+        let sess_dir = self.artifacts_root.join("web-sessions").join(session_id);
+        create_private_dir(&sess_dir).map_err(|_| {
+            LiveBrowserError::gateway("Could not create session artifact directory")
+        })?;
+        let artifact_id = format!("ws-shot-{}", Uuid::new_v4().simple());
+        let file_path = sess_dir.join(format!("{artifact_id}.png"));
+        fs::write(&file_path, png_bytes)
+            .map_err(|_| LiveBrowserError::gateway("Could not write screenshot artifact"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(artifact_id)
     }
 
     pub fn protect_port(&self, port: u16) {
@@ -928,6 +1224,36 @@ impl LiveBrowserManager {
             if let Some(sess) = slot.lock().await.take() {
                 sess.cdp.close().await;
                 sess.process.stop().await;
+            }
+        }
+        let handoff_slots = std::mem::take(&mut *self.active_handoffs.lock().await);
+        for (_, slot) in handoff_slots {
+            let mut h = slot.lock().await;
+            h.control_lease_token = None;
+            h.close_browser().await;
+            let keys = handoff::collect_handoff_map_ids(
+                &self
+                    .handoff_account_locks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
+                &h.handoff_id,
+            );
+            let mut accounts = self
+                .handoff_account_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for k in keys {
+                accounts.remove(&k);
+            }
+        }
+        self.handoff_bot_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let web_slots = std::mem::take(&mut *self.personal_web_sessions.lock().await);
+        for (_, slot) in web_slots {
+            if let Some(browser) = slot.lock().await.take() {
+                browser.close_and_wipe().await;
             }
         }
     }

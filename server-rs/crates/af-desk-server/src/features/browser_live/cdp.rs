@@ -1452,6 +1452,35 @@ impl LiveCdpClient {
             .ok_or_else(|| LiveBrowserError::gateway("No page evaluation value"))
     }
 
+    pub(super) async fn read_account_identity(
+        &self,
+        selector: &str,
+    ) -> LiveBrowserResult<Option<String>> {
+        let (_, session_id) = self.resolve_tab_session(None).await?;
+        let sel_json = serde_json::to_string(selector)
+            .map_err(|_| LiveBrowserError::gateway("Could not serialize account selector"))?;
+        let script = format!(
+            r#"(() => {{
+                const el = document.querySelector({sel_json});
+                if (!el) return null;
+                const attr = el.getAttribute("data-account-id");
+                const raw = (attr && attr.trim()) ? attr.trim() : (el.textContent || "").trim();
+                return raw ? raw.slice(0, 128) : null;
+            }})()"#
+        );
+        let value = self.evaluate_in_session(&session_id, &script).await?;
+        Ok(value
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+            .map(ToString::to_string))
+    }
+
+    pub(super) async fn close_browser_gracefully(&self) {
+        let _ = self.send("Browser.close", json!({}), None).await;
+        self.close().await;
+    }
+
     pub(super) async fn close(&self) {
         let _ = self.send("Browser.close", json!({}), None).await;
     }

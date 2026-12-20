@@ -99,6 +99,7 @@ define_capability_ids!(
     BotsMemoryRestoreReview => "bots.memory_restore_review",
     PersonalConnectorRead => "personal_assist.connector_read",
     PersonalWebRead => "personal_assist.web_read",
+    PersonalWebHandoff => "personal_assist.web_handoff",
     PersonalDeviceQuery => "personal_assist.device_query",
     PersonalAssistAction => "personal_assist.action",
     PersonalAssistReplyStyle => "personal_assist.reply_style",
