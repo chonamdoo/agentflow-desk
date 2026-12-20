@@ -12,7 +12,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agy_account::is_legacy_agy_alias;
+use crate::agy_account::{AGY_MIN_USAGE_FETCH_INTERVAL_SECS, is_legacy_agy_alias};
 use crate::providers::ProviderDescriptor;
 use crate::providers::drivers::{json_f64, non_empty_trimmed};
 use crate::session_runner::CliRateLimitWindow;
@@ -25,7 +25,8 @@ pub const AGY_USAGE_PROBE_ENABLED: bool = true;
 pub const UNSHIP_TRIGGER: &str = "remove when agy CLI exposes an official machine-readable auth/quota status API without spawning usage --json";
 pub const AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS: bool = false;
 pub const AGY_USAGE_PROBE_MIN_VERSION: (u64, u64, u64) = (1, 5, 22);
-pub const AGY_USAGE_PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
+pub const AGY_USAGE_PROBE_CACHE_TTL: Duration =
+    Duration::from_secs(AGY_MIN_USAGE_FETCH_INTERVAL_SECS);
 pub const AGY_USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const CLASS_B_OFF_ENV: &str = "AFDESK_B_OFF";
 pub const AGY_PROBE_VERSION_ARGS: [&str; 1] = ["--version"];
@@ -954,7 +955,14 @@ fn indicates_usage_rate_limited(text: &str) -> bool {
     if lower.is_empty() {
         return false;
     }
-    lower.contains("429")
+    lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("status: 429")
+        || lower.contains("error 429")
+        || lower.contains("error: 429")
+        || lower.contains("code 429")
+        || lower.contains("\"code\":429")
+        || lower.contains("\"code\": 429")
         || lower.contains("too many requests")
         || lower.contains("resource_exhausted")
         || lower.contains("rate limit")
@@ -1023,30 +1031,14 @@ pub fn parse_agy_usage_probe_report(input: &AgyUsageProbeOutputInput<'_>) -> Agy
         return report;
     }
 
+    let parsed_json = serde_json::from_str::<Value>(stdout.trim()).ok();
+    let json_failed = parsed_json
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|obj| has_failure_status(obj) || has_non_null_error(obj));
+    let failed_probe = exit_code != Some(0) || json_failed;
     let combined = format!("{stdout}\n{stderr}");
-    if indicates_usage_model_or_mode_restricted(&combined) {
-        let mut report = AgyUsageProbeReport::unavailable(
-            account_id,
-            auth_generation,
-            AgyUsageUnavailableReason::NotSupported,
-            Some(AgyUsageFailureKind::ModelOrModeRestricted),
-        );
-        report.fetched_at = fetched_at;
-        report.next_fetch_allowed_at = default_next(min_interval);
-        return report;
-    }
-    if indicates_usage_query_denied(&combined) && !indicates_agy_logged_out(&combined) {
-        let mut report = AgyUsageProbeReport::unavailable(
-            account_id,
-            auth_generation,
-            AgyUsageUnavailableReason::FetchFailed,
-            Some(AgyUsageFailureKind::UsageQueryDenied),
-        );
-        report.fetched_at = fetched_at;
-        report.next_fetch_allowed_at = default_next(min_interval);
-        return report;
-    }
-    if exit_code != Some(0) && indicates_usage_rate_limited(&combined) {
+    if failed_probe && indicates_usage_rate_limited(&combined) {
         let retry_after = extract_retry_after_secs(stdout, stderr);
         let wait_dur = retry_after
             .map(Duration::from_secs)
@@ -1061,6 +1053,31 @@ pub fn parse_agy_usage_probe_report(input: &AgyUsageProbeOutputInput<'_>) -> Agy
         );
         report.fetched_at = fetched_at;
         report.next_fetch_allowed_at = default_next(wait_dur);
+        return report;
+    }
+    if failed_probe && indicates_usage_model_or_mode_restricted(&combined) {
+        let mut report = AgyUsageProbeReport::unavailable(
+            account_id,
+            auth_generation,
+            AgyUsageUnavailableReason::NotSupported,
+            Some(AgyUsageFailureKind::ModelOrModeRestricted),
+        );
+        report.fetched_at = fetched_at;
+        report.next_fetch_allowed_at = default_next(min_interval);
+        return report;
+    }
+    if failed_probe
+        && indicates_usage_query_denied(&combined)
+        && !indicates_agy_logged_out(&combined)
+    {
+        let mut report = AgyUsageProbeReport::unavailable(
+            account_id,
+            auth_generation,
+            AgyUsageUnavailableReason::FetchFailed,
+            Some(AgyUsageFailureKind::UsageQueryDenied),
+        );
+        report.fetched_at = fetched_at;
+        report.next_fetch_allowed_at = default_next(min_interval);
         return report;
     }
 
@@ -1198,6 +1215,20 @@ impl AgyProvenanceCachePolicy {
     }
 }
 
+pub(crate) fn outcome_from_usage_report(report: &AgyUsageProbeReport) -> AgyUsageProbeOutcome {
+    if report.account_confirmed && report.data_source == AgyUsageDataSource::OfficialCli {
+        return AgyUsageProbeOutcome::LoggedIn {
+            windows: report.windows.clone(),
+        };
+    }
+    match report.failure_kind {
+        Some(AgyUsageFailureKind::AuthExpired) => AgyUsageProbeOutcome::LoggedOut,
+        Some(AgyUsageFailureKind::TimedOut) => AgyUsageProbeOutcome::TimedOut,
+        Some(AgyUsageFailureKind::SpawnError) => AgyUsageProbeOutcome::SpawnError,
+        _ => AgyUsageProbeOutcome::Unknown,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AgyProvenanceCacheEntry {
     next_fetch_allowed_at: Instant,
@@ -1205,9 +1236,16 @@ struct AgyProvenanceCacheEntry {
 }
 
 #[derive(Default)]
+struct AgyProvenanceCacheInner {
+    entries: HashMap<AgyUsageProvenanceCacheKey, AgyProvenanceCacheEntry>,
+    latest_generations: HashMap<String, u64>,
+}
+
+const MAX_KEY_LOCKS_BEFORE_PRUNE: usize = 64;
+
+#[derive(Default)]
 pub struct AgyProvenanceUsageCache {
-    entries: Mutex<HashMap<AgyUsageProvenanceCacheKey, AgyProvenanceCacheEntry>>,
-    latest_generations: Mutex<HashMap<String, u64>>,
+    inner: Mutex<AgyProvenanceCacheInner>,
     key_locks: Mutex<HashMap<AgyUsageProvenanceCacheKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -1217,6 +1255,9 @@ impl AgyProvenanceUsageCache {
             .key_locks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() >= MAX_KEY_LOCKS_BEFORE_PRUNE {
+            guard.retain(|k, lock| k == key || Arc::strong_count(lock) > 1);
+        }
         guard
             .entry(key.clone())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -1230,10 +1271,15 @@ impl AgyProvenanceUsageCache {
         let now_inst = Instant::now();
         let now_utc = Utc::now();
         let guard = self
-            .entries
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.get(key)?;
+        if let Some(&latest) = guard.latest_generations.get(&key.account_id)
+            && key.auth_generation < latest
+        {
+            return None;
+        }
+        let entry = guard.entries.get(key)?;
         if let (Some(resets_at), Some(fetched_at)) = (
             entry.report.resets_at.as_deref(),
             entry.report.fetched_at.as_deref(),
@@ -1257,27 +1303,23 @@ impl AgyProvenanceUsageCache {
         report: AgyUsageProbeReport,
         floor: Duration,
     ) -> bool {
-        let mut gen_guard = self
-            .latest_generations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(&latest) = gen_guard.get(&key.account_id)
-            && key.auth_generation < latest
-        {
-            return false;
-        }
-        gen_guard.insert(key.account_id.clone(), key.auth_generation);
-        drop(gen_guard);
-
         let effective_wait = report
             .retry_after_secs
             .map(Duration::from_secs)
             .map_or(floor, |ra| ra.max(floor));
-        let mut entries_guard = self
-            .entries
+        let mut guard = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries_guard.insert(
+        if let Some(&latest) = guard.latest_generations.get(&key.account_id)
+            && key.auth_generation < latest
+        {
+            return false;
+        }
+        guard
+            .latest_generations
+            .insert(key.account_id.clone(), key.auth_generation);
+        guard.entries.insert(
             key,
             AgyProvenanceCacheEntry {
                 next_fetch_allowed_at: Instant::now() + effective_wait,
@@ -1288,46 +1330,66 @@ impl AgyProvenanceUsageCache {
     }
 
     pub fn current_generation(&self, account_id: &str) -> u64 {
-        let gen_guard = self
-            .latest_generations
+        let guard = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        gen_guard.get(account_id).copied().unwrap_or(0)
+        guard
+            .latest_generations
+            .get(account_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub fn bump_generation(&self, account_id: &str) -> u64 {
-        let mut gen_guard = self
-            .latest_generations
+        let mut guard = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = gen_guard.entry(account_id.to_string()).or_insert(0);
+        let entry = guard
+            .latest_generations
+            .entry(account_id.to_string())
+            .or_insert(0);
         *entry += 1;
         let next = *entry;
-        drop(gen_guard);
-        self.invalidate_account(account_id);
+        guard.entries.retain(|k, _| k.account_id != account_id);
+        drop(guard);
+        let mut locks_guard = self
+            .key_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks_guard.retain(|k, lock| k.account_id != account_id || Arc::strong_count(lock) > 1);
         next
     }
 
     pub fn advance_generation(&self, account_id: &str, new_generation: u64) {
-        let mut gen_guard = self
-            .latest_generations
+        let mut guard = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = gen_guard.entry(account_id.to_string()).or_insert(0);
+        let entry = guard
+            .latest_generations
+            .entry(account_id.to_string())
+            .or_insert(0);
         if new_generation > *entry {
             *entry = new_generation;
         }
-        drop(gen_guard);
-        self.invalidate_account(account_id);
+        guard.entries.retain(|k, _| k.account_id != account_id);
+        drop(guard);
+        let mut locks_guard = self
+            .key_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks_guard.retain(|k, lock| k.account_id != account_id || Arc::strong_count(lock) > 1);
     }
 
     pub fn invalidate_account(&self, account_id: &str) {
-        let mut entries_guard = self
-            .entries
+        let mut guard = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        entries_guard.retain(|k, _| k.account_id != account_id);
-        drop(entries_guard);
+        guard.entries.retain(|k, _| k.account_id != account_id);
+        drop(guard);
         let mut locks_guard = self
             .key_locks
             .lock()

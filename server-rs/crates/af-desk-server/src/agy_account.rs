@@ -8,6 +8,8 @@ use serde_json::Value;
 pub const AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
 pub const AGY_MIN_USAGE_FETCH_INTERVAL_SECS: u64 = 300;
 pub const AGY_HOST_LOGIN_GUIDANCE: &str = "이 컴퓨터에서 연결 확인";
+pub const AGY_HOST_SHARED_CACHE_KEY: &str = "host:agy";
+const MAX_TRACKED_ACP_SESSIONS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,15 +139,18 @@ pub enum AgyReconnectReason {
 pub enum AgyIdentityBlockReason {
     IdentityUnverifiedAfterDisconnect,
     IdentityMismatchAfterReconnect,
+    SharedUnderlyingIdentityAcrossAccounts,
+    StaleAuthGeneration,
     MultiAccountUnsupported,
 }
 
 impl AgyIdentityBlockReason {
     pub const fn error_code(self) -> &'static str {
         match self {
-            Self::IdentityUnverifiedAfterDisconnect | Self::IdentityMismatchAfterReconnect => {
-                "account_identity_unverified"
-            }
+            Self::IdentityUnverifiedAfterDisconnect
+            | Self::IdentityMismatchAfterReconnect
+            | Self::SharedUnderlyingIdentityAcrossAccounts
+            | Self::StaleAuthGeneration => "account_identity_unverified",
             Self::MultiAccountUnsupported => "account_multi_login_unsupported",
         }
     }
@@ -157,6 +162,12 @@ impl AgyIdentityBlockReason {
             }
             Self::IdentityMismatchAfterReconnect => {
                 "AGY 연결 계정 또는 조직이 기존 대화와 일치하지 않습니다. 새 대화에서 계정을 확인해 주세요."
+            }
+            Self::SharedUnderlyingIdentityAcrossAccounts => {
+                "서로 다른 계정이 같은 공식 로그인 신원을 공유하고 있어 전환을 진행할 수 없습니다. 이 컴퓨터에서 연결 확인 후 다시 시도해 주세요."
+            }
+            Self::StaleAuthGeneration => {
+                "이전 인증 세대의 요청은 현재 AGY 세션에 적용할 수 없습니다. 최신 연결 상태로 다시 시도해 주세요."
             }
             Self::MultiAccountUnsupported => {
                 "Antigravity (agy)는 검증된 독립 다중 로그인을 지원하지 않아 단일 호스트 로그인만 사용할 수 있습니다."
@@ -176,11 +187,20 @@ pub enum AgyAcpReconnectDecision {
 struct AgyAcpTrackedSession {
     binding: AgyAcpConnectionBinding,
     acp_resume_session_id: Option<String>,
+    invalidated: bool,
+    touched_seq: u64,
+}
+
+#[derive(Default)]
+struct AgyAcpTrackerState {
+    sessions: HashMap<String, AgyAcpTrackedSession>,
+    invalidated_accounts: std::collections::HashSet<String>,
+    next_seq: u64,
 }
 
 #[derive(Default)]
 pub struct AgyAcpSessionTracker {
-    sessions: Mutex<HashMap<String, AgyAcpTrackedSession>>,
+    state: Mutex<AgyAcpTrackerState>,
 }
 
 static GLOBAL_AGY_ACP_SESSION_TRACKER: LazyLock<AgyAcpSessionTracker> =
@@ -190,28 +210,63 @@ pub fn global_agy_acp_session_tracker() -> &'static AgyAcpSessionTracker {
     &GLOBAL_AGY_ACP_SESSION_TRACKER
 }
 
+pub fn canonical_agy_account_scope_key(profile_kind: AgyProfileKind, account_id: &str) -> String {
+    match profile_kind {
+        AgyProfileKind::HostSingleLogin => AGY_HOST_SHARED_CACHE_KEY.to_string(),
+        AgyProfileKind::IsolatedAcpProfile | AgyProfileKind::ApiKey => {
+            let trimmed = account_id.trim();
+            if trimmed.is_empty() {
+                AGY_HOST_SHARED_CACHE_KEY.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
 impl AgyAcpSessionTracker {
+    fn evict_if_over_capacity(state: &mut AgyAcpTrackerState) {
+        while state.sessions.len() >= MAX_TRACKED_ACP_SESSIONS {
+            let Some(oldest_key) = state
+                .sessions
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            state.sessions.remove(&oldest_key);
+        }
+    }
+
     pub fn record_connected(
         &self,
         desk_session_id: &str,
         binding: AgyAcpConnectionBinding,
         acp_resume_session_id: Option<String>,
     ) -> bool {
-        let mut guard = self
-            .sessions
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard.get(desk_session_id)
+        if let Some(existing) = state.sessions.get(desk_session_id)
             && existing.binding.account_id == binding.account_id
             && binding.auth_generation < existing.binding.auth_generation
         {
             return false;
         }
-        guard.insert(
+        if !state.sessions.contains_key(desk_session_id) {
+            Self::evict_if_over_capacity(&mut state);
+        }
+        state.next_seq = state.next_seq.saturating_add(1);
+        let seq = state.next_seq;
+        state.sessions.insert(
             desk_session_id.to_string(),
             AgyAcpTrackedSession {
                 binding,
                 acp_resume_session_id,
+                invalidated: false,
+                touched_seq: seq,
             },
         );
         true
@@ -223,19 +278,39 @@ impl AgyAcpSessionTracker {
         current_binding: &AgyAcpConnectionBinding,
         disconnected_or_login_changed: bool,
     ) -> Result<Option<String>, AgyIdentityBlockReason> {
-        let mut guard = self
-            .sessions
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let prior = guard.get(desk_session_id).map(|entry| &entry.binding);
-        match evaluate_acp_reconnect(prior, current_binding, disconnected_or_login_changed) {
-            AgyAcpReconnectDecision::ReuseExistingSession => Ok(guard
-                .get(desk_session_id)
-                .and_then(|entry| entry.acp_resume_session_id.clone())),
+        let prior_entry = state.sessions.get(desk_session_id).cloned();
+        let account_was_invalidated = state
+            .invalidated_accounts
+            .contains(&current_binding.account_id);
+        let effective_disconnected = disconnected_or_login_changed
+            || prior_entry.as_ref().is_some_and(|entry| entry.invalidated);
+        if prior_entry.is_none() && account_was_invalidated {
+            return Ok(None);
+        }
+        let prior_binding = prior_entry.as_ref().map(|entry| &entry.binding);
+        match evaluate_acp_reconnect(prior_binding, current_binding, effective_disconnected) {
+            AgyAcpReconnectDecision::ReuseExistingSession => {
+                if prior_entry.as_ref().is_some_and(|entry| entry.invalidated) {
+                    return Ok(None);
+                }
+                Ok(prior_entry.and_then(|entry| entry.acp_resume_session_id))
+            }
             AgyAcpReconnectDecision::ReconnectFresh { .. } => {
-                if let Some(entry) = guard.get_mut(desk_session_id) {
-                    entry.binding = current_binding.clone();
+                state.next_seq = state.next_seq.saturating_add(1);
+                let seq = state.next_seq;
+                if let Some(entry) = state.sessions.get_mut(desk_session_id) {
+                    if current_binding.auth_generation >= entry.binding.auth_generation
+                        || current_binding.account_id != entry.binding.account_id
+                    {
+                        entry.binding = current_binding.clone();
+                    }
                     entry.acp_resume_session_id = None;
+                    entry.invalidated = false;
+                    entry.touched_seq = seq;
                 }
                 Ok(None)
             }
@@ -244,29 +319,52 @@ impl AgyAcpSessionTracker {
     }
 
     pub fn invalidate_account(&self, account_id: &str) {
-        let mut guard = self
-            .sessions
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.retain(|_, entry| entry.binding.account_id != account_id);
+        state.invalidated_accounts.insert(account_id.to_string());
+        for entry in state.sessions.values_mut() {
+            if entry.binding.account_id == account_id {
+                entry.invalidated = true;
+                entry.acp_resume_session_id = None;
+            }
+        }
     }
 
     pub fn invalidate_session(&self, desk_session_id: &str) {
-        let mut guard = self
-            .sessions
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(desk_session_id);
+        if let Some(entry) = state.sessions.get_mut(desk_session_id) {
+            entry.invalidated = true;
+            entry.acp_resume_session_id = None;
+        }
     }
 
     pub fn tracked_binding(&self, desk_session_id: &str) -> Option<AgyAcpConnectionBinding> {
-        let guard = self
-            .sessions
+        let state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
+        state
+            .sessions
             .get(desk_session_id)
             .map(|entry| entry.binding.clone())
+    }
+
+    pub fn is_session_invalidated(&self, desk_session_id: &str, account_id: &str) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .sessions
+            .get(desk_session_id)
+            .is_some_and(|entry| entry.invalidated)
+            || (!state.sessions.contains_key(desk_session_id)
+                && state.invalidated_accounts.contains(account_id))
     }
 }
 
@@ -305,7 +403,6 @@ pub fn evaluate_acp_reconnect(
 ) -> AgyAcpReconnectDecision {
     if let Some(prev) = prior {
         let account_changed = prev.account_id != current.account_id;
-        let gen_changed = prev.auth_generation != current.auth_generation;
         let profile_changed = prev.profile_fingerprint != current.profile_fingerprint;
         if account_changed {
             if let (Some(prev_id), Some(cur_id)) = (&prev.identity, &current.identity)
@@ -313,14 +410,19 @@ pub fn evaluate_acp_reconnect(
                 && prev_id.organization == cur_id.organization
             {
                 return AgyAcpReconnectDecision::BlockUnverifiedIdentity {
-                    reason: AgyIdentityBlockReason::IdentityMismatchAfterReconnect,
+                    reason: AgyIdentityBlockReason::SharedUnderlyingIdentityAcrossAccounts,
                 };
             }
             return AgyAcpReconnectDecision::ReconnectFresh {
                 reason: AgyReconnectReason::AccountSwitched,
             };
         }
-        if gen_changed {
+        if current.auth_generation < prev.auth_generation {
+            return AgyAcpReconnectDecision::BlockUnverifiedIdentity {
+                reason: AgyIdentityBlockReason::StaleAuthGeneration,
+            };
+        }
+        if current.auth_generation > prev.auth_generation {
             return AgyAcpReconnectDecision::ReconnectFresh {
                 reason: AgyReconnectReason::AuthGenerationChanged,
             };

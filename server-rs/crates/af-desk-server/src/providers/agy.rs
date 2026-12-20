@@ -11,7 +11,7 @@ use tokio::process::{ChildStdin, Command};
 
 use crate::agy_account::{
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, AgyUsageProvenance, assess_agy_account_profile,
-    global_agy_acp_session_tracker, resolve_agy_account_env,
+    canonical_agy_account_scope_key, global_agy_acp_session_tracker, resolve_agy_account_env,
 };
 use crate::agy_acp::{AGY_ACP_ARGS, AGY_ACP_STRIP_ENV_KEYS, AcpTurnPlan, MAX_ACP_LINE_BYTES};
 use crate::chat_attachments::{append_attachments_prompt_block, collect_attachment_parent_dirs};
@@ -29,10 +29,11 @@ use crate::providers::agy_model_discovery::{
 use crate::providers::agy_usage_probe::{
     AGY_USAGE_PROBE_ALLOW_ISOLATED_ACCOUNTS, AGY_USAGE_PROBE_CACHE_TTL, AgyProbeCommand,
     AgyProvenanceCachePolicy, AgyProvenanceUsageCache, AgyQuotaCacheKey, AgyQuotaProbeCache,
-    AgyUsageProbeOptions, AgyUsageProbeOutcome, AgyUsageProbeOutputInput, AgyUsageProbeReport,
-    AgyUsageProvenanceCacheKey, AgyUsageUnavailableReason, apply_agy_usage_outcome_to_check,
-    is_isolated_agy_account, is_parent_session_env_key, meets_min_usage_probe_version,
-    parse_agy_usage_probe_output, parse_agy_usage_probe_report,
+    AgyUsageFailureKind, AgyUsageProbeOptions, AgyUsageProbeOutcome, AgyUsageProbeOutputInput,
+    AgyUsageProbeReport, AgyUsageProvenanceCacheKey, AgyUsageUnavailableReason,
+    apply_agy_usage_outcome_to_check, is_isolated_agy_account, is_parent_session_env_key,
+    meets_min_usage_probe_version, outcome_from_usage_report, parse_agy_usage_probe_output,
+    parse_agy_usage_probe_report,
 };
 use crate::providers::drivers::{
     JsonStreamIngestor, ProcessGroupGuard, StreamingUsageTracker, build_enriched_path,
@@ -64,6 +65,20 @@ const SANDBOX_ARG: &str = "--sandbox";
 const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 static GLOBAL_AGY_QUOTA_CACHE: LazyLock<AgyQuotaProbeCache> =
     LazyLock::new(AgyQuotaProbeCache::default);
+
+pub(crate) fn current_agy_auth_generation(scope_key: &str) -> u64 {
+    GLOBAL_AGY_QUOTA_CACHE
+        .provenance()
+        .current_generation(scope_key)
+}
+
+pub(crate) fn bump_agy_auth_generation(scope_key: &str) -> u64 {
+    let next = GLOBAL_AGY_QUOTA_CACHE
+        .provenance()
+        .bump_generation(scope_key);
+    global_agy_acp_session_tracker().invalidate_account(scope_key);
+    next
+}
 
 /// ACP sandbox and policy resolution produced by `AgyAdapter::permission_plan`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,6 +414,44 @@ pub async fn probe_agy_setup_for_account(
     }
     let search_path = env.effective_search_path();
 
+    if env.use_enriched_home_dirs {
+        let assessment =
+            assess_agy_account_profile(data_dir, &env.home, env_agy_home.as_deref(), account);
+        let scope_key =
+            canonical_agy_account_scope_key(assessment.profile_kind, &assessment.account_id);
+        let generation = GLOBAL_AGY_QUOTA_CACHE
+            .provenance()
+            .current_generation(&scope_key);
+        let req = AgyUsageProvenanceRequest {
+            data_dir,
+            home: &env.home,
+            env_path: Some(&search_path),
+            account,
+            auth_generation: generation,
+            options,
+            cache_policy: AgyProvenanceCachePolicy::production(),
+        };
+        let (parsed_version, report) =
+            probe_agy_usage_with_provenance_and_version(GLOBAL_AGY_QUOTA_CACHE.provenance(), &req)
+                .await;
+        check.version = parsed_version.clone();
+        let outcome = outcome_from_usage_report(&report);
+        if account.is_none() && matches!(outcome, AgyUsageProbeOutcome::LoggedIn { .. }) {
+            let _ = env
+                .host_agy_usage
+                .set(super::agy_usage_probe::HostAgyObservation {
+                    key,
+                    checked: Instant::now(),
+                    observed_at: af_desk_db::write::now_iso(),
+                    version: parsed_version,
+                    outcome: outcome.clone(),
+                });
+        }
+        apply_agy_usage_outcome_to_check(&mut check, outcome, desc);
+        check.duration_ms = elapsed_ms(started);
+        return check;
+    }
+
     let ver_run = run_agy_probe_command(
         &bin,
         AgyProbeCommand::Version,
@@ -431,27 +484,19 @@ pub async fn probe_agy_setup_for_account(
         options.timeout,
     )
     .await;
-    let outcome = parse_agy_usage_probe_output(
-        usage_run.code,
-        usage_run.timed_out,
-        usage_run.spawn_error.as_deref(),
-        &usage_run.stdout,
-        &usage_run.stderr,
-    );
-    if options.allow_system_dirs && matches!(outcome, AgyUsageProbeOutcome::LoggedOut) {
-        let account_id = account
+    let report = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+        account_id: account
             .and_then(|acc| acc.get("id").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default:agy");
-        let next_gen = GLOBAL_AGY_QUOTA_CACHE
-            .provenance()
-            .bump_generation(account_id);
-        GLOBAL_AGY_QUOTA_CACHE
-            .provenance()
-            .advance_generation(account_id, next_gen);
-        global_agy_acp_session_tracker().invalidate_account(account_id);
-    }
+            .unwrap_or("default:agy"),
+        auth_generation: 0,
+        exit_code: usage_run.code,
+        timed_out: usage_run.timed_out,
+        spawn_error: usage_run.spawn_error.as_deref(),
+        stdout: &usage_run.stdout,
+        stderr: &usage_run.stderr,
+        min_interval: options.cache_ttl,
+    });
+    let outcome = outcome_from_usage_report(&report);
     if account.is_none() && matches!(outcome, AgyUsageProbeOutcome::LoggedIn { .. }) {
         let _ = env
             .host_agy_usage
@@ -506,12 +551,15 @@ pub async fn probe_agy_quota_with_options(
     refresh: bool,
 ) -> Option<Vec<CliRateLimitWindow>> {
     if !refresh && !options.allow_isolated_accounts {
-        let account_id = account
-            .and_then(|acc| acc.get("id").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default:agy");
-        let generation = cache.provenance().current_generation(account_id);
+        let env_agy_home = options
+            .allow_system_dirs
+            .then(|| std::env::var("AGY_HOME").ok())
+            .flatten();
+        let assessment =
+            assess_agy_account_profile(data_dir, home, env_agy_home.as_deref(), account);
+        let scope_key =
+            canonical_agy_account_scope_key(assessment.profile_kind, &assessment.account_id);
+        let generation = cache.provenance().current_generation(&scope_key);
         let request = AgyUsageProvenanceRequest {
             data_dir,
             home,
@@ -636,6 +684,15 @@ pub async fn probe_agy_usage_with_provenance(
     cache: &AgyProvenanceUsageCache,
     request: &AgyUsageProvenanceRequest<'_>,
 ) -> AgyUsageProbeReport {
+    probe_agy_usage_with_provenance_and_version(cache, request)
+        .await
+        .1
+}
+
+async fn probe_agy_usage_with_provenance_and_version(
+    cache: &AgyProvenanceUsageCache,
+    request: &AgyUsageProvenanceRequest<'_>,
+) -> (Option<String>, AgyUsageProbeReport) {
     let data_dir = request.data_dir;
     let home = request.home;
     let env_path = request.env_path;
@@ -649,31 +706,41 @@ pub async fn probe_agy_usage_with_provenance(
         .flatten();
     let assessment = assess_agy_account_profile(data_dir, home, env_agy_home.as_deref(), account);
     let account_id = assessment.account_id.clone();
+    let scope_key = canonical_agy_account_scope_key(assessment.profile_kind, &account_id);
 
     if !options.is_active() {
-        return AgyUsageProbeReport::unavailable(
-            account_id,
-            auth_generation,
-            AgyUsageUnavailableReason::NotSupported,
+        return (
             None,
+            AgyUsageProbeReport::unavailable(
+                account_id,
+                auth_generation,
+                AgyUsageUnavailableReason::NotSupported,
+                None,
+            ),
         );
     }
 
     match assessment.usage_provenance {
         AgyUsageProvenance::UnavailableApiKey | AgyUsageProvenance::UnavailableDisabled => {
-            return AgyUsageProbeReport::unavailable(
-                account_id,
-                auth_generation,
-                AgyUsageUnavailableReason::NotSupported,
+            return (
                 None,
+                AgyUsageProbeReport::unavailable(
+                    account_id,
+                    auth_generation,
+                    AgyUsageUnavailableReason::NotSupported,
+                    None,
+                ),
             );
         }
         AgyUsageProvenance::UnavailableUnverifiedIdentity => {
-            return AgyUsageProbeReport::unavailable(
-                account_id,
-                auth_generation,
-                AgyUsageUnavailableReason::IdentityUnverified,
+            return (
                 None,
+                AgyUsageProbeReport::unavailable(
+                    account_id,
+                    auth_generation,
+                    AgyUsageUnavailableReason::IdentityUnverified,
+                    None,
+                ),
             );
         }
         AgyUsageProvenance::HostSingleLogin => {}
@@ -691,11 +758,14 @@ pub async fn probe_agy_usage_with_provenance(
             find_executable(AgyAdapter::DESCRIPTOR.binary_name, &isolated_env)
         })
     }) else {
-        return AgyUsageProbeReport::unavailable(
-            account_id,
-            auth_generation,
-            AgyUsageUnavailableReason::NotSupported,
+        return (
             None,
+            AgyUsageProbeReport::unavailable(
+                account_id,
+                auth_generation,
+                AgyUsageUnavailableReason::NotSupported,
+                None,
+            ),
         );
     };
 
@@ -707,21 +777,23 @@ pub async fn probe_agy_usage_with_provenance(
     let probe_key =
         AgyQuotaCacheKey::from_probe_env(&bin, home, &resolved.agy_home, force_file_token_storage);
     let cache_key = AgyUsageProvenanceCacheKey {
-        account_id: account_id.clone(),
+        account_id: scope_key.clone(),
         auth_generation,
-        probe_key,
+        probe_key: probe_key.clone(),
     };
     let effective_floor =
         cache_policy.effective_min_interval(options.cache_ttl, options.allow_system_dirs);
 
-    if let Some(cached) = cache.read_within_floor(&cache_key) {
-        return cached;
+    if let Some(mut cached) = cache.read_within_floor(&cache_key) {
+        cached.account_id = account_id;
+        return (None, cached);
     }
 
     let key_lock = cache.lock_for_key(&cache_key);
     let _guard = key_lock.lock().await;
-    if let Some(cached) = cache.read_within_floor(&cache_key) {
-        return cached;
+    if let Some(mut cached) = cache.read_within_floor(&cache_key) {
+        cached.account_id = account_id;
+        return (None, cached);
     }
 
     let search_path = if options.allow_system_dirs {
@@ -739,11 +811,14 @@ pub async fn probe_agy_usage_with_provenance(
         ver_timeout,
     )
     .await;
-    let version_ok = !ver_run.timed_out
-        && ver_run.code == Some(0)
-        && parse_version(&ver_run.stdout)
-            .as_deref()
-            .is_some_and(meets_min_usage_probe_version);
+    let parsed_version = if !ver_run.timed_out && ver_run.code == Some(0) {
+        parse_version(&ver_run.stdout)
+    } else {
+        None
+    };
+    let version_ok = parsed_version
+        .as_deref()
+        .is_some_and(meets_min_usage_probe_version);
     if !version_ok {
         let report = AgyUsageProbeReport::unavailable(
             account_id,
@@ -752,7 +827,7 @@ pub async fn probe_agy_usage_with_provenance(
             None,
         );
         cache.store_if_current_generation(cache_key, report.clone(), effective_floor);
-        return report;
+        return (parsed_version, report);
     }
 
     let usage_run = run_agy_probe_command(
@@ -764,7 +839,7 @@ pub async fn probe_agy_usage_with_provenance(
         options.timeout,
     )
     .await;
-    let report = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+    let mut report = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
         account_id: &account_id,
         auth_generation,
         exit_code: usage_run.code,
@@ -774,8 +849,20 @@ pub async fn probe_agy_usage_with_provenance(
         stderr: &usage_run.stderr,
         min_interval: effective_floor,
     });
-    cache.store_if_current_generation(cache_key, report.clone(), effective_floor);
-    report
+    if options.allow_system_dirs && report.failure_kind == Some(AgyUsageFailureKind::AuthExpired) {
+        let bumped_gen = cache.bump_generation(&scope_key);
+        global_agy_acp_session_tracker().invalidate_account(&scope_key);
+        report.auth_generation = bumped_gen;
+        let bumped_key = AgyUsageProvenanceCacheKey {
+            account_id: scope_key,
+            auth_generation: bumped_gen,
+            probe_key,
+        };
+        cache.store_if_current_generation(bumped_key, report.clone(), effective_floor);
+    } else {
+        cache.store_if_current_generation(cache_key, report.clone(), effective_floor);
+    }
+    (parsed_version, report)
 }
 
 pub fn build_agy_probe_child_env(

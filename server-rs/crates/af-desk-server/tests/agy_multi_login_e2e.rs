@@ -9,16 +9,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_server::agy_account::{
-    AGY_HOST_LOGIN_GUIDANCE, AGY_MIN_USAGE_FETCH_INTERVAL_SECS, AGY_MULTI_ACCOUNT_CAPABILITIES,
-    AgyAccountIdentity, AgyAcpConnectionBinding, AgyAcpReconnectDecision, AgyAcpSessionTracker,
-    AgyIdentityBlockReason, AgyIdentitySource, AgyIsolationStatus, AgyProfileKind,
-    AgyReconnectReason, AgyUsageProvenance, AgyVerificationState,
-    agy_supports_concurrent_multi_account, agy_supports_individual_logout,
-    agy_supports_multi_account, assess_agy_account_profile, compute_agy_profile_fingerprint,
-    evaluate_acp_reconnect, isolated_acp_home, reject_agy_individual_logout,
+    AGY_HOST_LOGIN_GUIDANCE, AGY_HOST_SHARED_CACHE_KEY, AGY_MIN_USAGE_FETCH_INTERVAL_SECS,
+    AGY_MULTI_ACCOUNT_CAPABILITIES, AgyAccountIdentity, AgyAcpConnectionBinding,
+    AgyAcpReconnectDecision, AgyAcpSessionTracker, AgyIdentityBlockReason, AgyIdentitySource,
+    AgyIsolationStatus, AgyProfileKind, AgyReconnectReason, AgyUsageProvenance,
+    AgyVerificationState, agy_supports_concurrent_multi_account, agy_supports_individual_logout,
+    agy_supports_multi_account, assess_agy_account_profile, canonical_agy_account_scope_key,
+    compute_agy_profile_fingerprint, evaluate_acp_reconnect, global_agy_acp_session_tracker,
+    isolated_acp_home, reject_agy_individual_logout,
 };
 use af_desk_server::agy_acp::{
-    AGY_ACP_ARGS, AcpTurnPlan, classify_acp_error_code, extract_acp_non_secret_identity,
+    AGY_ACP_ARGS, AcpTurnPlan, AgyAcpErrorCategory, classify_acp_error_category,
+    classify_acp_error_code, extract_acp_non_secret_identity,
     run_agy_pm_turn_with_default_sandbox_and_host,
 };
 use af_desk_server::providers::agy::{AgyUsageProvenanceRequest, probe_agy_usage_with_provenance};
@@ -428,6 +430,28 @@ exit 0\n",
     assert_eq!(repeated.windows, h1.windows);
     assert_eq!(fs::read_to_string(&hit_log).unwrap().lines().count(), 1);
 
+    let host_alias = json!({
+        "id": "host-alias-custom",
+        "providerKind": "agy",
+        "authMode": "subscription_cli",
+        "profileIsolation": "host_default"
+    });
+    assert_eq!(
+        canonical_agy_account_scope_key(AgyProfileKind::HostSingleLogin, "host-alias-custom"),
+        AGY_HOST_SHARED_CACHE_KEY
+    );
+    let alias_cached = probe_agy_usage_with_provenance(
+        &cache,
+        &AgyUsageProvenanceRequest {
+            account: Some(&host_alias),
+            ..host_req
+        },
+    )
+    .await;
+    assert_eq!(alias_cached.account_id, "host-alias-custom");
+    assert_eq!(alias_cached.windows, h1.windows);
+    assert_eq!(fs::read_to_string(&hit_log).unwrap().lines().count(), 1);
+
     let iso_after_host = probe_agy_usage_with_provenance(
         &cache,
         &AgyUsageProvenanceRequest {
@@ -448,7 +472,7 @@ exit 0\n",
         Some(AgyUsageUnavailableReason::IdentityUnverified)
     );
 
-    cache.advance_generation("default:agy", 2);
+    cache.advance_generation(AGY_HOST_SHARED_CACHE_KEY, 2);
     let host_gen2 = probe_agy_usage_with_provenance(
         &cache,
         &AgyUsageProvenanceRequest {
@@ -459,6 +483,35 @@ exit 0\n",
     .await;
     assert_eq!(host_gen2.auth_generation, 2);
     assert_eq!(fs::read_to_string(&hit_log).unwrap().lines().count(), 2);
+
+    let ok_with_stderr_warn = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+        account_id: "default:agy",
+        auth_generation: 2,
+        exit_code: Some(0),
+        timed_out: false,
+        spawn_error: None,
+        stdout: r#"{"status":"success","command":{"name":"usage","data":{"groups":[{"name":"g","buckets":[{"id":"5h","window":"5h","remaining_fraction":0.6}]}]}}}"#,
+        stderr: "warning: permission denied reading optional cache file",
+        min_interval: Duration::from_secs(300),
+    });
+    assert!(ok_with_stderr_warn.account_confirmed);
+    assert_eq!(ok_with_stderr_warn.windows.len(), 1);
+    assert_eq!(ok_with_stderr_warn.failure_kind, None);
+
+    let port_4290_err = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+        account_id: "default:agy",
+        auth_generation: 2,
+        exit_code: Some(1),
+        timed_out: false,
+        spawn_error: None,
+        stdout: "",
+        stderr: "dial tcp 127.0.0.1:4290: connection refused",
+        min_interval: Duration::from_secs(300),
+    });
+    assert_eq!(
+        port_4290_err.failure_kind,
+        Some(AgyUsageFailureKind::TransientFetchFailed)
+    );
 
     let empty_confirmed = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
         account_id: "default:agy",
@@ -570,9 +623,18 @@ fn acp_error_classification_separates_auth_expiry_model_restriction_and_permissi
         "OAuth session expired",
         "invalid_grant: token expired",
         "Error: not logged in",
+        "PERMISSION_DENIED: insufficient authentication scopes, please re-authenticate",
     ] {
-        let code = classify_acp_error_code(raw);
-        assert_eq!(code, "auth_required", "expected auth_required for {raw}");
+        assert_eq!(
+            classify_acp_error_code(raw),
+            "auth_required",
+            "expected auth_required for {raw}"
+        );
+        assert_eq!(
+            classify_acp_error_category(raw),
+            AgyAcpErrorCategory::AuthExpired,
+            "expected AuthExpired for {raw}"
+        );
     }
 
     for raw in [
@@ -581,10 +643,15 @@ fn acp_error_classification_separates_auth_expiry_model_restriction_and_permissi
         "model_not_found: unknown model id",
         "AGY 세션이 플레이스홀더 모델(MODEL_PLACEHOLDER_1)에 연결되어 작업을 계속할 수 없습니다.",
     ] {
-        let code = classify_acp_error_code(raw);
         assert_eq!(
-            code, "model_restricted",
-            "expected model_restricted for {raw}"
+            classify_acp_error_code(raw),
+            "unsupported_model",
+            "expected unsupported_model for {raw}"
+        );
+        assert_eq!(
+            classify_acp_error_category(raw),
+            AgyAcpErrorCategory::ModelRestricted,
+            "expected ModelRestricted for {raw}"
         );
     }
 
@@ -595,19 +662,37 @@ fn acp_error_classification_separates_auth_expiry_model_restriction_and_permissi
         "AGY 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다",
         "AGY 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: auto)",
     ] {
-        let code = classify_acp_error_code(raw);
         assert_eq!(
-            code, "permission_denied",
-            "expected permission_denied for {raw}"
+            classify_acp_error_code(raw),
+            "cli_failed",
+            "expected registered cli_failed (never auth_required) for {raw}"
+        );
+        assert_eq!(
+            classify_acp_error_category(raw),
+            AgyAcpErrorCategory::PermissionDenied,
+            "expected PermissionDenied for {raw}"
         );
     }
 
-    let author_code = classify_acp_error_code("author metadata missing in response");
-    assert_eq!(author_code, "cli_failed");
+    assert_eq!(
+        classify_acp_error_code("author metadata missing in response"),
+        "cli_failed"
+    );
+    assert_eq!(
+        classify_acp_error_category("author metadata missing in response"),
+        AgyAcpErrorCategory::GeneralFailure
+    );
 
-    let quota_code =
-        classify_acp_error_code("RESOURCE_EXHAUSTED quota exceeded until 2099-01-01T00:00:00Z");
-    assert_eq!(quota_code, "usage_limit_reached");
+    for raw in [
+        "RESOURCE_EXHAUSTED quota exceeded until 2099-01-01T00:00:00Z",
+        "429 RESOURCE_EXHAUSTED: model not available until 2099-01-01T00:00:00Z",
+    ] {
+        assert_eq!(classify_acp_error_code(raw), "usage_limit_reached");
+        assert_eq!(
+            classify_acp_error_category(raw),
+            AgyAcpErrorCategory::QuotaExceeded
+        );
+    }
 }
 
 #[tokio::test]
@@ -634,7 +719,7 @@ for line in sys.stdin:
     if method == "initialize":
         resp = {{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True}}}}}}
     elif method == "session/new":
-        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-1","modes":{{"currentModeId":"auto","availableModes":[{{"id":"auto","name":"Auto"}},{{"id":"accept-edits","name":"Accept edits"}}]}}}}}}
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-1","modes":{{"currentModeId":"yolo-unrestricted","availableModes":[{{"id":"yolo-unrestricted","name":"Unrestricted"}},{{"id":"accept-edits","name":"Accept edits"}}]}}}}}}
     elif method == "session/prompt":
         with open("{}", "a") as f:
             f.write("PROMPT_SENT\n")
@@ -668,8 +753,12 @@ for line in sys.stdin:
         AgyPmSandboxSupport::Supported,
     )
     .await
-    .expect_err("must reject escalated auto mode when default mode unsupported");
-    assert_eq!(err.code, "permission_denied");
+    .expect_err("must reject unknown escalated mode outside allowlist when default unsupported");
+    assert_eq!(err.code, "cli_failed");
+    assert_eq!(
+        classify_acp_error_category(&err.message),
+        AgyAcpErrorCategory::PermissionDenied
+    );
     assert!(!prompt_log.exists());
 
     let mode_log = root.0.join("modes.log");
@@ -776,7 +865,13 @@ async fn acp_prevents_reusing_old_connection_after_switch_and_verifies_identity_
     assert_eq!(
         evaluate_acp_reconnect(Some(&bind_a_g1), &bind_b_shared_identity, false),
         AgyAcpReconnectDecision::BlockUnverifiedIdentity {
-            reason: AgyIdentityBlockReason::IdentityMismatchAfterReconnect,
+            reason: AgyIdentityBlockReason::SharedUnderlyingIdentityAcrossAccounts,
+        }
+    );
+    assert_eq!(
+        evaluate_acp_reconnect(Some(&bind_a_g2), &bind_a_g1, false),
+        AgyAcpReconnectDecision::BlockUnverifiedIdentity {
+            reason: AgyIdentityBlockReason::StaleAuthGeneration,
         }
     );
 
@@ -790,15 +885,30 @@ async fn acp_prevents_reusing_old_connection_after_switch_and_verifies_identity_
         tracker.resolve_turn_resume("desk-s1", &bind_a_g2, false),
         Ok(None)
     );
+    assert_eq!(
+        tracker.resolve_turn_resume("desk-s1", &bind_a_g1, false),
+        Err(AgyIdentityBlockReason::StaleAuthGeneration)
+    );
     assert!(!tracker.record_connected("desk-s1", bind_a_g1.clone(), Some("stale-1".to_string())));
     assert_eq!(
         tracker.tracked_binding("desk-s1").unwrap().auth_generation,
         2
     );
 
+    tracker.invalidate_account("acc-a");
+    assert!(tracker.is_session_invalidated("desk-s1", "acc-a"));
+    let bind_a_g3 = AgyAcpConnectionBinding {
+        auth_generation: 3,
+        ..bind_a_g2.clone()
+    };
+    assert_eq!(
+        tracker.resolve_turn_resume("desk-s1", &bind_a_g3, false),
+        Ok(None)
+    );
+
     let unverified_after_dc = AgyAcpConnectionBinding {
         identity: None,
-        ..bind_a_g2.clone()
+        ..bind_a_g3.clone()
     };
     assert_eq!(
         tracker.resolve_turn_resume("desk-s1", &unverified_after_dc, true),
@@ -914,6 +1024,38 @@ for line in sys.stdin:
         .map(ToString::to_string)
         .collect();
     assert_eq!(methods, vec!["NEW".to_string(), "NEW".to_string()]);
+
+    global_agy_acp_session_tracker().invalidate_account(AGY_HOST_SHARED_CACHE_KEY);
+    let mut post_logout_plan = minimal_acp_plan(
+        "post disconnect unverified turn",
+        TurnPermissionPolicy::WorkspaceAutoEdit,
+        ToolProfile::WriteWorker,
+    );
+    post_logout_plan.resume_session_id = Some("s-switch-1".to_string());
+    let mut cmd_post_logout = TokioCommand::new(&fake_acp);
+    cmd_post_logout
+        .args(AGY_ACP_ARGS)
+        .env("AGY_HOME", root.0.join("home-b"));
+    let post_logout_err = run_agy_pm_turn_with_default_sandbox_and_host(
+        cmd_post_logout,
+        &post_logout_plan,
+        &ws_dir,
+        None,
+        false,
+        AgyPmSandboxSupport::Supported,
+    )
+    .await
+    .expect_err("unverified reconnect after disconnect must fail closed before spawning CLI");
+    assert_eq!(post_logout_err.code, "account_identity_unverified");
+    let methods_after_logout: Vec<String> = fs::read_to_string(&resume_log)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(
+        methods_after_logout,
+        vec!["NEW".to_string(), "NEW".to_string()]
+    );
 }
 
 #[tokio::test]
