@@ -1,5 +1,13 @@
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
-import { type RefObject, useId, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useEffectEvent,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Button } from "@/components/ui/button";
 import { useI18n } from "@/lib/i18n";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
@@ -29,12 +37,16 @@ export function matchingMessages(
 }
 
 export function BotMessageSearch({
+  badges,
+  children,
   messages,
   botId,
   conversationId,
   feed,
   hasOlder,
 }: {
+  badges: ReactNode;
+  children: ReactNode;
   messages: readonly BotChatMessageRow[];
   botId: string;
   conversationId: string | null;
@@ -47,9 +59,9 @@ export function BotMessageSearch({
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [current, setCurrent] = useState<string | null>(null);
+  const [current, setCurrent] = useState<{ row: HTMLElement; id: string } | null>(null);
   const matches = matchingMessages(messages, botId, conversationId, query);
-  const selected = matches.findIndex((m) => m.messageId === current);
+  const selected = matches.findIndex((m) => m.messageId === current?.id);
   const close = () => {
     setQuery("");
     setCurrent(null);
@@ -65,25 +77,53 @@ export function BotMessageSearch({
       `[data-testid="${CSS.escape(`bot-chat-msg-${match.messageId}`)}"]`,
     );
     if (!row) return;
-    setCurrent(match.messageId);
+    setCurrent({ id: match.messageId, row });
+  };
+  const navigate = (event: KeyboardEvent) => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key !== "Enter" && event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.key === "Escape") close();
+    else move(event.shiftKey ? -1 : 1);
+  };
+  const onResultKey = useEffectEvent(navigate);
+  const target = selected < 0 ? null : current;
+  useLayoutEffect(() => {
+    if (!target) return;
+    const { row } = target;
+    const original = row.getAttribute("tabindex");
+    const handle = (event: KeyboardEvent) => {
+      if (event.target === row) onResultKey(event);
+    };
     row.tabIndex = -1;
+    row.addEventListener("keydown", handle);
     row.focus({ preventScroll: true });
     row.scrollIntoView({ block: "center" });
-  };
+    return () => {
+      row.removeEventListener("keydown", handle);
+      if (original === null) row.removeAttribute("tabindex");
+      else row.setAttribute("tabindex", original);
+    };
+  }, [target]);
   return (
     <>
-      <Button
-        type="button"
-        variant="ghost"
-        size="icon"
-        ref={trigger}
-        aria-label={title}
-        aria-expanded={open}
-        aria-controls={open ? id : undefined}
-        onClick={() => (open ? close() : setOpen(true))}
-      >
-        <Search />
-      </Button>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {badges}
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          ref={trigger}
+          aria-label={title}
+          aria-expanded={open}
+          aria-controls={open ? id : undefined}
+          onClick={() => (open ? close() : setOpen(true))}
+        >
+          <Search />
+        </Button>
+        {children}
+      </div>
       {open && (
         <search
           id={id}
@@ -100,19 +140,7 @@ export function BotMessageSearch({
               setQuery(event.target.value);
               setCurrent(null);
             }}
-            onKeyDown={(event) => {
-              if (event.nativeEvent.isComposing) return;
-              if (event.key === "Escape") {
-                event.preventDefault();
-                event.stopPropagation();
-                close();
-              }
-              if (event.key === "Enter") {
-                event.preventDefault();
-                event.stopPropagation();
-                move(event.shiftKey ? -1 : 1);
-              }
-            }}
+            onKeyDown={(event) => navigate(event.nativeEvent)}
           />
           <output data-testid="bot-message-matches" className="text-xs text-muted-foreground">
             {ko ? `${matches.length}건` : `${matches.length} matches`}

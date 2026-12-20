@@ -87,8 +87,20 @@ test("find loaded messages only in this bot, without posting or changing the dra
           animations: "disabled",
         });
         await expect(trigger).toBeVisible({ timeout: 2500 });
+        const placement = () =>
+          trigger.evaluate((el) => {
+            const group = el.parentElement;
+            if (!group) throw new Error("Missing actions");
+            const outer = group.getBoundingClientRect();
+            return [...group.children].map((child) => {
+              const bounds = child.getBoundingClientRect();
+              return [bounds.x - outer.x, bounds.y - outer.y, bounds.width, bounds.height];
+            });
+          });
+        const before = await placement();
         await trigger.click();
         await expect(input).toBeFocused();
+        expect(await placement()).toEqual(before);
         await input.fill("점검");
         await expect(results).toHaveText("2건");
         await expect(page.locator("html")).toHaveClass(
@@ -105,6 +117,17 @@ test("find loaded messages only in this bot, without posting or changing the dra
         ).toBe(0);
         await input.press("Enter");
         await expect(page.locator('li[data-message-role="user"]')).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(page.locator('li[data-message-role="assistant"]')).toBeFocused();
+        await page.keyboard.press("Shift+Enter");
+        await expect(page.locator('li[data-message-role="user"]')).toBeFocused();
+        await page.keyboard.press("Escape");
+        await expect(trigger).toBeFocused();
+        await expect(input).toHaveCount(0);
+        await expect(page.locator("li[data-message-role][tabindex]")).toHaveCount(0);
+        await trigger.click();
+        await input.fill("점검");
+        await input.press("Enter");
         await page.getByRole("button", { name: "다음 결과", exact: true }).click();
         await expect(page.locator('li[data-message-role="assistant"]')).toBeFocused();
         await page.getByRole("button", { name: "이전 결과", exact: true }).click();
@@ -120,8 +143,12 @@ test("find loaded messages only in this bot, without posting or changing the dra
     }
     await trigger.click();
     await input.fill("점검");
+    await input.press("Enter");
+    const original = await page.locator('li[data-message-role="user"]').elementHandle();
+    expect(await original?.getAttribute("tabindex")).toBe("-1");
     await page.locator('a[href="/bots/other"]').first().click();
     await expect(page).toHaveURL(`${server.url}/bots/other`);
+    expect(await original?.getAttribute("tabindex")).toBeNull();
     await expect(input).toHaveCount(0);
     await trigger.click();
     await input.fill("점검");

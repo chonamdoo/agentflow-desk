@@ -3407,29 +3407,32 @@ export function BotWorkspace({
                     </p>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5 has-[search]:contents">
-                  <span data-testid="m4-guarantee-grade">
-                    <ToneBadge tone="idle" glyph="shield">
-                      {activeBot.guaranteeGrade?.labelKo ??
-                        guaranteeGrade?.labelKo ??
-                        "중단 보장 수준 확인 중"}
-                    </ToneBadge>
-                  </span>
-                  <ToneBadge
-                    tone={AUTONOMY_TONES[activeBot.autonomyLevel]}
-                    glyph={activeBot.status === "paused" ? "paused" : "working"}
-                  >
-                    {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].short} ·{" "}
-                    {formatBotStatusKo(activeBot.status)}
-                  </ToneBadge>
-                  <BotMessageSearch
-                    key={JSON.stringify([activeBot.botId, activeBotConversationId])}
-                    botId={activeBot.botId}
-                    conversationId={activeBotConversationId}
-                    messages={chronologicalMessages}
-                    feed={botRunsListRef}
-                    hasOlder={Boolean(hasOlderMessages)}
-                  />
+                <BotMessageSearch
+                  key={JSON.stringify([activeBot.botId, activeBotConversationId])}
+                  botId={activeBot.botId}
+                  conversationId={activeBotConversationId}
+                  messages={chronologicalMessages}
+                  feed={botRunsListRef}
+                  hasOlder={Boolean(hasOlderMessages)}
+                  badges={
+                    <>
+                      <span data-testid="m4-guarantee-grade">
+                        <ToneBadge tone="idle" glyph="shield">
+                          {activeBot.guaranteeGrade?.labelKo ??
+                            guaranteeGrade?.labelKo ??
+                            "중단 보장 수준 확인 중"}
+                        </ToneBadge>
+                      </span>
+                      <ToneBadge
+                        tone={AUTONOMY_TONES[activeBot.autonomyLevel]}
+                        glyph={activeBot.status === "paused" ? "paused" : "working"}
+                      >
+                        {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].short} ·{" "}
+                        {formatBotStatusKo(activeBot.status)}
+                      </ToneBadge>
+                    </>
+                  }
+                >
                   <button
                     type="button"
                     data-testid="toggle-inspector-btn"
@@ -3439,7 +3442,7 @@ export function BotWorkspace({
                   >
                     {inspectorOpen ? "설정 닫기" : "설정"}
                   </button>
-                </div>
+                </BotMessageSearch>
               </div>
               {activeBotPackCopy?.summary ? (
                 <p
