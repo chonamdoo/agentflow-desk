@@ -1,0 +1,360 @@
+use af_desk_db::{
+    DbError, DeskDb,
+    personal_connections::{ReadPermit, ReadPrincipal},
+};
+use bytes::Bytes;
+use http::{Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+use crate::{
+    auth::IngressMode, routes_batch1::run_db, routes_batch3::Batch3Context,
+    routes_wave0::json_response_opts,
+};
+
+const ROOT: &str = "/api/personal-connections/";
+const READ: &str = "/api/personal-connections/read";
+const MAX_BODY: usize = 64 * 1024;
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(crate) fn revoke_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
+    if *method != Method::DELETE {
+        return None;
+    }
+    let id = path.strip_prefix(ROOT)?.strip_prefix("revoke/")?;
+    identifier(id).then_some(id)
+}
+
+pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
+    (raw.starts_with(ROOT) || path.starts_with(ROOT))
+        && (raw != path
+            || !((*method == Method::POST && path == READ) || revoke_id(method, path).is_some()))
+}
+
+pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    if !matches!(ctx.ingress_mode, IngressMode::Local)
+        || !crate::personal_access::is_install_owner(&ctx.as_batch2())
+    {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Local owner required",
+        );
+    }
+    if !ctx.body.is_empty() {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "No body expected",
+        );
+    }
+    let state = ctx.state.clone();
+    let id = id.to_owned();
+    let vault = ctx.state.vault();
+    let result = run_db(ctx.db, move |db| {
+        let (owner, _) = db
+            .personal_install_owner(false)?
+            .ok_or_else(|| DbError::NotFound {
+                code: "personal_connection_not_found",
+                message: "Connection not found".into(),
+            })?;
+        if db.revoke_personal_connection(&owner, &id)? {
+            state.personal_reads.clear_connection(&id);
+            let vault = vault
+                .filter(|vault| vault.personal_cleanup_available())
+                .ok_or(DbError::Poisoned)?;
+            vault
+                .delete_secret(&format!("personal.{id}"))
+                .map_err(|_| DbError::Poisoned)?;
+            db.finish_personal_cleanup(&owner, &id)?;
+        }
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(()) => json_response_opts(
+            StatusCode::OK,
+            &serde_json::json!({"revoked":true}),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(DbError::NotFound { .. }) => ctx.err(
+            StatusCode::NOT_FOUND,
+            "personal_connection_not_found",
+            "Connection not found",
+        ),
+        Err(_) => ctx.err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "revocation_unconfirmed",
+            "Retry connection cleanup",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Request {
+    connector_id: String,
+    request_id: String,
+    operation: Operation,
+    args: Arguments,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+enum Operation {
+    #[serde(rename = "mail.list")]
+    MailList,
+}
+
+impl Operation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::MailList => "mail.list",
+        }
+    }
+
+    fn accepts(self, kind: &str) -> bool {
+        match self {
+            Self::MailList => matches!(kind, "gmail" | "imap_smtp"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Arguments {
+    limit: u8,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum ReadError {
+    Disabled,
+    Invalid,
+    Denied,
+    NotFound,
+    Changed,
+    Reauthenticate,
+    Unavailable,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MailHeader {
+    pub subject: String,
+    pub sender: String,
+    pub received_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProviderPage {
+    items: Vec<MailHeader>,
+    next: Option<String>,
+    missing: u16,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    pub items: Vec<MailHeader>,
+    pub source: String,
+    pub observed_at: chrono::DateTime<chrono::Utc>,
+    pub time_zone: &'static str,
+    pub status: &'static str,
+    pub missing: u16,
+    pub next_cursor: Option<String>,
+}
+
+pub struct Query {
+    pub permit: ReadPermit,
+    pub limit: u8,
+    pub cursor: Option<String>,
+}
+
+struct Continuation {
+    who: ReadPrincipal,
+    permit: ReadPermit,
+    created: Instant,
+    position: String,
+    limit: u8,
+    operation: &'static str,
+}
+
+#[derive(Default)]
+pub struct ReadService {
+    cursors: Mutex<HashMap<String, Continuation>>,
+}
+
+impl ReadService {
+    fn clear_connection(&self, id: &str) {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| entry.permit.connection != id);
+    }
+
+    pub(crate) fn clear_connector(&self, id: &str) {
+        self.cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, entry| entry.permit.connector != id);
+    }
+
+    fn start(
+        &self,
+        request: &Request,
+        who: &ReadPrincipal,
+        permit: ReadPermit,
+    ) -> Result<Query, ReadError> {
+        if !request.operation.accepts(&permit.kind) {
+            return Err(ReadError::Denied);
+        }
+        let cursor = if let Some(key) = &request.args.cursor {
+            let mut cursors = self.cursors.lock().map_err(|_| ReadError::Unavailable)?;
+            let item = cursors.get(key).ok_or(ReadError::Changed)?;
+            if item.created.elapsed() >= Duration::from_secs(120)
+                || item.permit != permit
+                || &item.who != who
+                || item.limit != request.args.limit
+                || item.operation != request.operation.name()
+            {
+                return Err(ReadError::Changed);
+            }
+            cursors.remove(key).map(|item| item.position)
+        } else {
+            None
+        };
+        Ok(Query {
+            permit,
+            limit: request.args.limit,
+            cursor,
+        })
+    }
+
+    fn page(
+        &self,
+        who: &ReadPrincipal,
+        permit: ReadPermit,
+        request: &Request,
+        raw: Bytes,
+    ) -> Result<Page, ReadError> {
+        if raw.len() > MAX_BODY {
+            return Err(ReadError::Unavailable);
+        }
+        let data: ProviderPage =
+            serde_json::from_slice(&raw).map_err(|_| ReadError::Unavailable)?;
+        if data.items.len() > usize::from(request.args.limit)
+            || data.items.iter().any(|item| {
+                item.subject.len() > 512
+                    || item.sender.len() > 320
+                    || item
+                        .subject
+                        .chars()
+                        .chain(item.sender.chars())
+                        .any(char::is_control)
+            })
+            || data
+                .next
+                .as_ref()
+                .is_some_and(|s| s.is_empty() || s.len() > 2048)
+        {
+            return Err(ReadError::Unavailable);
+        }
+        let source = Uuid::new_v4().to_string();
+        let next_cursor = if let Some(position) = data.next {
+            let mut cursors = self.cursors.lock().map_err(|_| ReadError::Unavailable)?;
+            cursors.retain(|_, c| c.created.elapsed() < Duration::from_secs(120));
+            if cursors.len() >= 256 {
+                return Err(ReadError::Unavailable);
+            }
+            let key = Uuid::new_v4().to_string();
+            cursors.insert(
+                key.clone(),
+                Continuation {
+                    who: who.clone(),
+                    permit,
+                    position,
+                    created: Instant::now(),
+                    limit: request.args.limit,
+                    operation: request.operation.name(),
+                },
+            );
+            Some(key)
+        } else {
+            None
+        };
+        Ok(Page {
+            items: data.items,
+            source,
+            observed_at: chrono::Utc::now(),
+            time_zone: "UTC",
+            status: if data.missing == 0 { "ok" } else { "partial" },
+            missing: data.missing,
+            next_cursor,
+        })
+    }
+
+    pub async fn execute<T>(
+        &self,
+        db: &DeskDb,
+        who: &ReadPrincipal,
+        enabled: impl Fn() -> bool,
+        body: &[u8],
+        dispatch: impl FnOnce(Query) -> tokio::sync::oneshot::Receiver<Result<Bytes, ReadError>>,
+        publish: impl FnOnce(Page) -> T,
+    ) -> Result<T, ReadError> {
+        if !enabled() {
+            return Err(ReadError::Disabled);
+        }
+        if body.len() > 4096 {
+            return Err(ReadError::Invalid);
+        }
+        let r: Request = serde_json::from_slice(body).map_err(|_| ReadError::Invalid)?;
+        if !identifier(&r.connector_id)
+            || !identifier(&r.request_id)
+            || !(1..=20).contains(&r.args.limit)
+        {
+            return Err(ReadError::Invalid);
+        }
+        let op = r.operation.name();
+        let (permit, pending) = db
+            .with_personal_read(&r.connector_id, who, op, None, |permit| {
+                if !enabled() {
+                    return Err(ReadError::Disabled);
+                }
+                let query = self.start(&r, who, permit.clone())?;
+                Ok((permit, dispatch(query)))
+            })
+            .map_err(|error| match error {
+                DbError::NotFound { .. } => ReadError::NotFound,
+                DbError::Forbidden { .. } => ReadError::Denied,
+                _ => ReadError::Unavailable,
+            })??;
+        let response = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(Err(ReadError::Unavailable));
+        db.with_personal_read(&r.connector_id, who, op, Some(&permit), |current| {
+            if !enabled() {
+                return Err(ReadError::Disabled);
+            }
+            self.page(who, current, &r, response?).map(publish)
+        })
+        .map_err(|_| ReadError::Changed)?
+    }
+}

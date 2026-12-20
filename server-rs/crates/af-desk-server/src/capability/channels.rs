@@ -16,6 +16,11 @@ pub(super) const ROWS: &[Row] = &[
         state: available,
     },
     Row {
+        capability: Capability::PersonalConnectorRead,
+        routes: &[route(Verb::Post, "/api/personal-connections/read")],
+        state: disabled,
+    },
+    Row {
         capability: Capability::ConnectorsRuntime,
         routes: &[
             route(Verb::Post, "/api/connectors/*/test"),

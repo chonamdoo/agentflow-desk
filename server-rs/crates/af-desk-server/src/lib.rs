@@ -45,6 +45,7 @@ pub mod oncall_repro;
 pub mod oncall_repro_switch;
 pub mod orchestration;
 pub mod personal_access;
+pub mod personal_connections;
 pub(crate) mod personal_drafts;
 pub(crate) mod personal_release;
 mod policy_api;

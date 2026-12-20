@@ -422,3 +422,29 @@ fn env_scrub_helpers_strip_afdesk_vault_key_and_preserve_other_vars() {
     assert!(!stdout.contains("should-not-leak"));
     assert!(stdout.contains("KEEP_ME=visible"));
 }
+
+#[test]
+fn failed_disk_delete_stays_retryable_without_restoring_memory() {
+    let dir = temp_dir("retry-delete");
+    let vault = SecretVault::new_with_backends(
+        Some(dir.clone()),
+        Arc::new(InMemoryKeyStore::new()),
+        Arc::new(MapEnvLookup::empty()),
+    );
+    let key = "personal.connection";
+    vault
+        .set_secret(key, "synthetic-secret", PersistenceMode::Remember)
+        .unwrap();
+    let path = dir.join(VAULT_FILE_NAME);
+    let saved = dir.join("saved");
+    fs::rename(&path, &saved).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(vault.delete_secret(key).is_err());
+    assert!(vault.get_secret(key).is_none());
+    fs::remove_dir(&path).unwrap();
+    fs::rename(saved, &path).unwrap();
+    assert!(vault.delete_secret(key).unwrap());
+    assert!(!path.exists());
+    assert!(!vault.delete_secret(key).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}

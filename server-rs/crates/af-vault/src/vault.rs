@@ -266,11 +266,16 @@ impl SecretVault {
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let removed_mem = guard.memory.remove(key).is_some();
-        let removed_disk = guard.persisted.remove(key).is_some();
-        if removed_disk && let Some(ref path) = self.vault_path {
-            self.flush_persisted_map(path, &guard.persisted)?;
+        let Some(value) = guard.persisted.remove(key) else {
+            return Ok(removed_mem);
+        };
+        if let Some(ref path) = self.vault_path
+            && let Err(error) = self.flush_persisted_map(path, &guard.persisted)
+        {
+            guard.persisted.insert(key.to_owned(), value);
+            return Err(error);
         }
-        Ok(removed_mem || removed_disk)
+        Ok(true)
     }
 
     /// Lists configured secret keys and whether each is persisted in encrypted storage.

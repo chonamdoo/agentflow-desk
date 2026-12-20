@@ -83,6 +83,7 @@ pub type ActiveBotTurnMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::Send
 
 #[derive(Default)]
 pub struct Batch3State {
+    pub(crate) personal_reads: crate::personal_connections::ReadService,
     pub studios: Mutex<BTreeMap<String, Value>>,
     pub recipes: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,
@@ -1135,6 +1136,10 @@ pub async fn try_handle_batch3_with_headers(
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
+
+    if let Some(id) = crate::personal_connections::revoke_id(method, decoded_path) {
+        return Some(crate::personal_connections::revoke(id, ctx).await);
+    }
 
     if let Some(parent) = subagent_stop::parent_id(method, decoded_path) {
         return Some(subagent_stop::handle(parent, ctx).await);

@@ -3248,6 +3248,14 @@ async fn handle_http_request(
         }
     };
 
+    if crate::personal_connections::reject_path(
+        &parts.method,
+        parts.uri.path(),
+        &auth_parts.decoded_path,
+    ) {
+        return Ok(empty_status_response(StatusCode::NOT_FOUND));
+    }
+
     if !auth_parts.proxy_only
         && let Some(db) = state.db.as_ref()
         && let Some(relative) = auth_parts.decoded_path.strip_prefix("/api")

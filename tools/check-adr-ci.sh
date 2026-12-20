@@ -192,6 +192,7 @@ SERVER_TEST_TARGETS=(
   "review_entitlement_race"
   "review_round_parallel_merge_gate"
   "lsp_manager_ls7_e2e"
+  "personal_connector_read"
   "personal_assist_e2e"
   "personal_assist_release_e2e"
   "bot_delete_resend_e2e"
