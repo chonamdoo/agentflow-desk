@@ -19,11 +19,30 @@ try {
     await page.setViewportSize({ width, height: 900 });
     const device = width === 360 ? "iOS" : "Web";
     await page.goto(new URL("?device=" + device + "#d-start", gallery).href);
-    for (const path of ["1", "2", "3", "0"]) {
+    for (const path of ["1", "2", "3", "4", "0"]) {
       const tab = page.locator('#tabs button[data-tab="' + path + '"]');
       await tab.click();
       assert.equal(await tab.getAttribute("aria-current"), "page");
       assert.equal(await page.locator("#dev").inputValue(), device);
+      if (path === "1") {
+        await page.locator('[data-open="3"]').first().click();
+        const bots = page.locator("#detail .all-bots .face");
+        assert.equal(await bots.count(), 16);
+        assert.equal(await bots.locator("svg").count(), 16);
+        assert.equal(await bots.evaluateAll(nodes => new Set(nodes.map(n => n.ariaLabel).filter(Boolean)).size), 16);
+        await page.keyboard.press("Escape");
+      }
+      if (path === "4") {
+        assert.equal(await page.locator(".jf-card").count(), 33);
+        const stages = await page.locator(".jf-node[data-stage]").evaluateAll(nodes => [...new Set(nodes.map(n => n.dataset.stage))]);
+        assert.equal(stages.length, screens.length + 15 + 8);
+        assert.deepEqual(screens.map(s => s.id).filter(id => !stages.includes(id)), []);
+        assert.equal(stages.filter(id => id.startsWith("rv-")).length, 8);
+        await page.locator('[data-stage="rv-home"]').first().click();
+        await page.locator(".rv-title h1").waitFor();
+        await tab.click();
+        await page.locator('.jf-selected[data-stage="rv-home"]').first().waitFor();
+      }
       const ok = await page.evaluate(() => {
         const root = getComputedStyle(document.documentElement);
         return [root.getPropertyValue("--af-ring").trim(), document.documentElement.scrollWidth - innerWidth];
@@ -125,7 +144,7 @@ try {
     const mobile = await preview(page, "iOS", theme, "flow-bot");
     await mobile.locator('[data-id="palette"]:visible').first().click();
     const swatches = mobile.locator(".swatches button");
-    assert.equal(await swatches.count(), 5);
+    assert.equal(await swatches.count(), 16);
     const contrast = await swatches.evaluateAll(buttons => {
       const canvas = document.createElement("canvas").getContext("2d");
       function luminance(color) {
@@ -145,8 +164,22 @@ try {
     });
     assert(Math.min(...contrast) >= 3, theme + " " + contrast.join(", "));
   }
+  for (const device of ["iOS", "Android"]) {
+    await preview(page, device, "light", "d-start", false);
+    const toggle = page.locator(".screenwork:not([hidden]) [data-wide]");
+    await toggle.click();
+    const tablet = page.frameLocator("#viewport iframe").first();
+    const tabs = tablet.locator(".mh-tabs:visible button");
+    await tabs.last().waitFor();
+    assert.deepEqual((await tabs.allInnerTexts()).map(label => label.trim()), ["홈", "확인", "프로젝트", "봇"]);
+    await tabs.last().click();
+    await page.locator('#links [data-go="flow-bots"].on').waitFor({state:"attached"});
+    await tablet.locator(".mh-tabs.mh-wide:visible").waitFor();
+    await toggle.click();
+    await tablet.frameLocator("iframe").first().locator("html[data-af-covered]").waitFor({state:"attached"});
+  }
   assert.deepEqual(errors, []);
-  console.log("8 gallery pages and 16 home previews passed");
+  console.log("10 gallery pages and 16 home previews passed");
 } finally {
   await browser.close();
 }
