@@ -32,6 +32,7 @@ import {
 } from "@/lib/api/provider-accounts-api";
 import { SettingsPage } from "@/routes/settings";
 import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
 import { snapshot } from "./attention-fixtures";
 
 const mocks = vi.hoisted(() => ({
@@ -542,26 +543,37 @@ describe("Multi-account & session settings UI (#1989)", () => {
     expect(createSpy).not.toHaveBeenCalled();
   });
 
-  it("recovers host auth cleanly on UnauthorizedScreen without showing CLI login or auto-resending", async () => {
-    useConnectionStore.getState().setAuth("unauthorized");
-    const fetchSpy = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }),
-      )
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+  it.each(["ko", "en"] as const)(
+    "%s recovers host auth cleanly on UnauthorizedScreen without showing CLI login or auto-resending",
+    async (language) => {
+      const previous = useLocaleStore.getState().language;
+      useLocaleStore.getState().setLanguage(language);
+      try {
+        useConnectionStore.getState().setAuth("unauthorized");
+        const fetchSpy = vi
+          .spyOn(globalThis, "fetch")
+          .mockResolvedValueOnce(
+            new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }),
+          )
+          .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
 
-    render(<UnauthorizedScreen />);
-    expect(screen.queryByText(/claude auth login|codex login/i)).toBeNull();
+        render(<UnauthorizedScreen />);
+        expect(screen.queryByText(/claude auth login|codex login/i)).toBeNull();
 
-    fireEvent.click(screen.getByTestId("host-reconnect-recheck-btn"));
-    expect((await screen.findByTestId("host-reconnect-status")).textContent).toContain("만료");
-    expect(useConnectionStore.getState().auth).toBe("unauthorized");
+        fireEvent.click(screen.getByTestId("host-reconnect-recheck-btn"));
+        expect((await screen.findByTestId("host-reconnect-status")).textContent).toContain(
+          language === "ko" ? "만료" : "expired",
+        );
+        expect(useConnectionStore.getState().auth).toBe("unauthorized");
 
-    fireEvent.click(screen.getByTestId("host-reconnect-recheck-btn"));
-    await waitFor(() => expect(useConnectionStore.getState().auth).toBe("ok"));
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
-  });
+        fireEvent.click(screen.getByTestId("host-reconnect-recheck-btn"));
+        await waitFor(() => expect(useConnectionStore.getState().auth).toBe("ok"));
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+      } finally {
+        useLocaleStore.getState().setLanguage(previous);
+      }
+    },
+  );
 
   it("accepts new-session switch-account response with preservedSourceSessionId and ignores legacy failover toast", async () => {
     const now = "2026-12-20T05:05:00.000Z";

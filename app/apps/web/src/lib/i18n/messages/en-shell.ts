@@ -1,6 +1,21 @@
 export const enShell = {
   "initialConnection.title": "Connecting to the server",
   "initialConnection.elapsed": "{seconds}s elapsed · Waiting",
+  "hostReconnect.title": "Open AgentFlow from the terminal link",
+  "hostReconnect.description":
+    "The browser closed or the server restarted, ending your host session. Reconnect using the host link. Your drafts won’t be sent automatically.",
+  "hostReconnect.recheck": "Re-check host connection",
+  "hostReconnect.checking": "Checking host connection…",
+  "hostReconnect.connected": "Host connection confirmed. Your draft won’t be sent automatically.",
+  "hostReconnect.expired":
+    "Your host session cookie has expired or is invalid. Reopen the link shown in the terminal.",
+  "hostReconnect.unresponsive": "The host server isn’t responding. Check its status and try again.",
+  "hostReconnect.unreachable":
+    "Couldn’t connect to the host server. Try again after the server restarts.",
+  "hostReconnect.commandStart": "Run",
+  "hostReconnect.commandEnd": "in the terminal to find the running host and open a signed-in tab.",
+  "hostReconnect.linkStart": "Or open the private link printed at server startup (",
+  "hostReconnect.linkEnd": "). This restores your host session without signing in to the CLI.",
   "nav.home": "Home",
   "nav.orchestrator": "Home",
   "nav.think": "Think / Ideas",

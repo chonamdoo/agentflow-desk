@@ -66,8 +66,41 @@ for (const language of ["ko", "en"]) {
       expect((await page.request.get(`${origin}/api/snapshot`)).status()).toBe(401);
       await expect(page.getByTestId("unauthorized")).toBeVisible();
       await expect(
-        page.getByRole("heading", { name: "Open AgentFlow from the terminal link" }),
+        page.getByRole("heading", {
+          name:
+            language === "ko"
+              ? "호스트 접속 링크로 다시 연결하세요"
+              : "Open AgentFlow from the terminal link",
+          exact: true,
+        }),
       ).toBeVisible();
+      await page
+        .getByRole("button", {
+          name: language === "ko" ? "호스트 연결 다시 확인" : "Re-check host connection",
+          exact: true,
+        })
+        .click();
+      await expect(page.getByTestId("host-reconnect-status")).toContainText(
+        language === "ko" ? "인증 쿠키가 만료" : "session cookie has expired",
+      );
+      await expect(page.getByTestId("unauthorized")).toBeVisible();
+      await expect(page.locator("html")).toHaveAttribute("lang", language);
+      for (const [width, height] of [
+        [360, 740],
+        [390, 844],
+        [1280, 800],
+        [1440, 900],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        await expect(page.getByTestId("host-reconnect-recheck-btn")).toBeInViewport({ ratio: 1 });
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+          width,
+        );
+        await page.screenshot({
+          path: test.info().outputPath(`expired-${language}-${width}.png`),
+          fullPage: true,
+        });
+      }
     } finally {
       await server.stop();
     }
