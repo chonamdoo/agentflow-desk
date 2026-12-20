@@ -4,6 +4,8 @@ use crate::write::new_uuid;
 use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 use crate::{DbError, DeskDb};
 
+pub mod chat;
+
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS personal_connections (
@@ -51,6 +53,9 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             operation TEXT NOT NULL,
             PRIMARY KEY (connection_id,device,bot,context_kind,context_id,operation)
         );
+        CREATE TABLE IF NOT EXISTS personal_chat_active (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),generation TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS personal_workflow_server (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), boot TEXT NOT NULL
         );
@@ -85,6 +90,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
 #[derive(Clone, PartialEq, Eq)]
 pub enum ReadContext {
     Direct(String),
+    Chat(chat::Turn),
     Workflow(String),
     Attempt(crate::bot_workflows::personal::Attempt),
 }
@@ -92,6 +98,7 @@ pub enum ReadContext {
 impl ReadContext {
     fn parts(&self) -> (&'static str, &str) {
         match self {
+            Self::Chat(turn) => ("direct", &turn.conversation),
             Self::Direct(id) => ("direct", id),
             Self::Attempt(a) => ("workflow", &a.workflow),
             Self::Workflow(id) => ("workflow", id),
@@ -187,14 +194,32 @@ impl DeskDb {
         {
             return Err(denied());
         }
+        let expected = if allow && who.device == chat::DEVICE {
+            Some(self.with_conn(|tx|{
+                let binding=owner_binding(tx,&who.owner)?;
+                let version=tx.query_row("SELECT version FROM personal_connections WHERE id=?1 AND owner=?2 AND binding=?3 AND status='active'",params![id,who.owner,binding],|r|r.get::<_,i64>(0)).optional()?.ok_or_else(missing)?;
+                Ok((version,estop_epoch_on_conn(tx)?))
+            })?)
+        } else {
+            None
+        };
         self.with_write_tx(|tx| {
             let binding = owner_binding(tx, &who.owner)?;
+            if let Some((version,stop))=expected && (is_estop_on_conn(tx)? || estop_epoch_on_conn(tx)?!=stop ||
+                !tx.query_row("SELECT EXISTS(SELECT 1 FROM personal_connections WHERE id=?1 AND version=?2 AND status='active')",params![id,version],|r|r.get::<_,bool>(0))?){
+                return Err(DbError::Conflict{code:"permission_changed",message:"Permission changed".into()});
+            }
             if allow && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=?1)",[id],|r|r.get::<_,bool>(0)
             )? { return Err(denied()); }
             if tx.execute("UPDATE personal_connections SET version=version+1
                 WHERE id=?1 AND owner=?2 AND binding=?3 AND status='active'", params![id,who.owner,binding])? != 1 {
                 return Err(missing());
+            }
+            if allow && kind=="direct" && who.device==chat::DEVICE {
+                chat::check_conversation(tx,&who.bot,context)?;
+                if !tx.query_row("SELECT EXISTS(SELECT 1 FROM personal_connections c JOIN personal_oauth_sources s
+                    ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding WHERE c.id=?1)", [id],|r|r.get::<_,bool>(0))?{return Err(denied());}
             }
             if kind=="workflow" && who.device.starts_with("local:") {
                 if allow {
@@ -234,6 +259,9 @@ impl DeskDb {
         expected: Option<&ReadPermit>,
         commit: impl FnOnce(ReadPermit) -> T,
     ) -> Result<T, DbError> {
+        if who.device == chat::DEVICE && !matches!(who.context, ReadContext::Chat(_)) {
+            return Err(denied());
+        }
         if matches!(who.context, ReadContext::Workflow(_)) && who.device.starts_with("local:") {
             return Err(denied());
         }
@@ -322,6 +350,9 @@ pub(crate) fn read_permit(
         });
     }
 
+    if let ReadContext::Chat(turn) = &who.context {
+        chat::check_turn(tx, turn, who, &permit, operation)?;
+    }
     if let ReadContext::Attempt(a) = &who.context {
         crate::bot_workflows::personal::check_attempt(tx, a, &permit, who)?;
     }

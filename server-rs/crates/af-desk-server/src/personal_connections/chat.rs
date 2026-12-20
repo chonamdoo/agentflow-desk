@@ -1,0 +1,302 @@
+use super::{ReadError, gmail, identifier};
+use crate::{
+    auth::IngressMode,
+    routes_batch1::{db_error_response, run_db},
+    routes_batch3::Batch3Context,
+    routes_wave0::json_response_opts,
+};
+use af_desk_db::{
+    DbError,
+    personal_connections::{ReadContext, ReadPrincipal, chat::DEVICE},
+};
+use bytes::Bytes;
+use http::{Response, StatusCode};
+use http_body_util::Full;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+type Reply = Response<Full<Bytes>>;
+pub(crate) const GRANT: &str = "/api/personal-connections/chat-permission";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Permission {
+    bot_id: String,
+    connector_id: String,
+    conversation_id: String,
+    operation: String,
+    allow: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Message {
+    conversation_id: String,
+    content: String,
+    personal_read: Request,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Request {
+    connector_id: Option<String>,
+    operation: String,
+    request_id: String,
+    args: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Detail {
+    search: Value,
+    target: Target,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Target {
+    sender: String,
+    subject: String,
+    received_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn owner(ctx: &Batch3Context<'_>) -> bool {
+    matches!(ctx.ingress_mode, IngressMode::Local)
+        && crate::personal_access::is_install_owner(&ctx.as_batch2())
+}
+
+fn failure(ctx: &Batch3Context<'_>, e: ReadError) -> Reply {
+    let (status, code, message) = match e {
+        ReadError::Disabled => {
+            return crate::capability::unavailable_response_with_message(
+                crate::capability::Capability::PersonalConnectorRead,
+                crate::capability::Reason::Disabled,
+                "Allow mail listing for this private conversation.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        ReadError::Invalid => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_personal_chat",
+            "Check the account, private conversation and mail search.",
+        ),
+        ReadError::Denied => (
+            StatusCode::FORBIDDEN,
+            "personal_read_denied",
+            "Use the local owner and allow this operation.",
+        ),
+        ReadError::Changed => (
+            StatusCode::CONFLICT,
+            "permission_changed",
+            "Check the current account and conversation, then ask again.",
+        ),
+        ReadError::Reauthenticate => (
+            StatusCode::CONFLICT,
+            "reauth_required",
+            "Reconnect this account.",
+        ),
+        ReadError::NotFound => (
+            StatusCode::NOT_FOUND,
+            "personal_connection_not_found",
+            "Choose an active account.",
+        ),
+        ReadError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "source_unavailable",
+            "Mail unavailable. Retry later.",
+        ),
+    };
+    ctx.err(status, code, message)
+}
+
+pub(crate) async fn permission(ctx: &Batch3Context<'_>) -> Reply {
+    if !owner(ctx) {
+        return failure(ctx, ReadError::Denied);
+    }
+    let Ok(p) = serde_json::from_slice::<Permission>(ctx.body) else {
+        return failure(ctx, ReadError::Invalid);
+    };
+    if ctx.raw_query.is_some()
+        || !matches!(p.operation.as_str(), "mail.list" | "mail.read")
+        || !identifier(&p.connector_id)
+        || !identifier(&p.bot_id)
+        || !identifier(&p.conversation_id)
+    {
+        return failure(ctx, ReadError::Invalid);
+    }
+    let result = run_db(ctx.db, move |db| {
+        let (owner, _) = db.personal_install_owner(false)?.ok_or(DbError::NotFound {
+            code: "personal_connection_not_found",
+            message: "Choose an active account.".into(),
+        })?;
+        let who = ReadPrincipal {
+            owner,
+            device: DEVICE.into(),
+            bot: p.bot_id,
+            context: ReadContext::Direct(p.conversation_id),
+        };
+        db.set_personal_read_permission(&p.connector_id, &who, &p.operation, p.allow)
+    })
+    .await;
+    match result {
+        Ok(()) => json_response_opts(
+            StatusCode::OK,
+            &json!({"allowed":p.allow}),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(e) => db_error_response(e, &ctx.as_batch1()),
+    }
+}
+
+async fn fetch(
+    ctx: &Batch3Context<'_>,
+    run: &gmail::Run<'_>,
+    who: &ReadPrincipal,
+    request: &Request,
+    op: &str,
+    args: Value,
+) -> Result<Value, ReadError> {
+    let data=json!({"connectorId":request.connector_id,"requestId":request.request_id,"operation":op,"args":args}).to_string();
+    let read = Batch3Context {
+        body: data.as_bytes(),
+        ..*ctx
+    };
+    gmail::execute(run, &read, who, || owner(ctx), |page| page).await
+}
+
+fn selection(page: &Value, target: Target) -> Option<Value> {
+    if page["status"] != "ok" || page["missing"] != 0 || !page["nextCursor"].is_null() {
+        return None;
+    }
+    let mut rows = page["items"].as_array()?.iter().filter(|row| {
+        row["sender"] == target.sender
+            && row["subject"] == target.subject
+            && row["receivedAt"] == json!(target.received_at)
+    });
+    let row = rows.next()?;
+    if rows.next().is_some() {
+        return None;
+    }
+    Some(json!({"messageRef":row["messageRef"],"source":page["source"]}))
+}
+
+pub(crate) async fn interrupt(ctx: &Batch3Context<'_>) -> Result<(), DbError> {
+    if owner(ctx)
+        && let Some(server) = ctx.state.personal_workflow_server.clone()
+    {
+        run_db(ctx.db, move |db| db.interrupt_personal_chat(&server)).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
+    if !owner(ctx) {
+        return failure(ctx, ReadError::Denied);
+    }
+    let Some(server) = ctx.state.personal_workflow_server.clone() else {
+        return failure(ctx, ReadError::Disabled);
+    };
+    let host = server.clone();
+    let slot = match run_db(ctx.db, move |db| db.reserve_personal_chat(&host)).await {
+        Ok(slot) => slot,
+        Err(e) => return db_error_response(e, &ctx.as_batch1()),
+    };
+    let Ok(input) = serde_json::from_slice::<Message>(ctx.body) else {
+        return failure(ctx, ReadError::Invalid);
+    };
+    let r = input.personal_read;
+    let Some(id) = r.connector_id.clone() else {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "account_selection_required",
+            "Select the account for this question.",
+        );
+    };
+    if ctx.raw_query.is_some()
+        || ctx.body.len() > 8192
+        || input.content.trim().is_empty()
+        || !identifier(&input.conversation_id)
+        || !identifier(&bot)
+        || !identifier(&r.request_id)
+        || !identifier(&id)
+    {
+        return failure(ctx, ReadError::Invalid);
+    }
+    let (search, target) = match r.operation.as_str() {
+        "mail.list" => (r.args.clone(), None),
+        "mail.read" => {
+            let Ok(d) = serde_json::from_value::<Detail>(r.args.clone()) else {
+                return failure(ctx, ReadError::Invalid);
+            };
+            if d.target.sender.is_empty()
+                || d.target.sender.len() > 320
+                || d.target.subject.len() > 512
+            {
+                return failure(ctx, ReadError::Invalid);
+            }
+            (d.search, Some(d.target))
+        }
+        _ => return failure(ctx, ReadError::Invalid),
+    };
+    if !gmail::valid_workflow_search(&search) {
+        return failure(ctx, ReadError::Invalid);
+    }
+    let conversation = input.conversation_id.clone();
+    let detail = target.is_some();
+    let started = run_db(ctx.db, move |db| {
+        if !db.personal_connector_available(&server)? {
+            return Ok(None);
+        }
+        db.begin_personal_chat(slot, &id, &bot, &conversation, detail)
+            .map(Some)
+    })
+    .await;
+    let who = match started {
+        Ok(Some(who)) => who,
+        Ok(None) => return failure(ctx, ReadError::Disabled),
+        Err(e) => return db_error_response(e, &ctx.as_batch1()),
+    };
+    let run = gmail::Run::new(ctx.state);
+    let page = match fetch(ctx, &run, &who, &r, "mail.list", search).await {
+        Ok(v) => v,
+        Err(e) => return failure(ctx, e),
+    };
+    let result = if let Some(target) = target {
+        let Some(selected) = selection(&page, target) else {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "mail_selection_required",
+                "Refresh the list and select one matching message.",
+            );
+        };
+        match fetch(ctx, &run, &who, &r, "mail.read", selected).await {
+            Ok(v) => v,
+            Err(e) => return failure(ctx, e),
+        }
+    } else {
+        page
+    };
+    let count = result["items"].as_array().map_or(0, Vec::len);
+    let summary = if result["status"] == "partial" {
+        format!("메일 {count}건을 확인했습니다. 일부 메일은 가져오지 못했습니다.")
+    } else if detail {
+        "다시 확인한 메일 한 건을 열었습니다.".to_owned()
+    } else {
+        format!("조건에 맞는 메일 {count}건을 확인했습니다.")
+    };
+    let answer = json!({"conversationId":input.conversation_id,"requestId":r.request_id,"summary":summary,"result":result});
+    let csp = ctx.csp_host.map(str::to_owned);
+    let skip = ctx.skip_csp;
+    match run_db(ctx.db, move |db| {
+        db.finish_personal_chat(&who, || {
+            json_response_opts(StatusCode::OK, &answer, csp.as_deref(), skip)
+        })
+    })
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => failure(ctx, ReadError::Changed),
+    }
+}

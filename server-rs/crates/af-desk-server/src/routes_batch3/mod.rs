@@ -1142,6 +1142,9 @@ pub async fn try_handle_batch3_with_headers(
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
+    if *method == Method::PUT && decoded_path == crate::personal_connections::chat::GRANT {
+        return Some(crate::personal_connections::chat::permission(ctx).await);
+    }
     if *method == Method::PUT && decoded_path == crate::personal_connections::WORKFLOW_PERMISSION {
         return Some(bot_workflows::personal::permission(ctx).await);
     }

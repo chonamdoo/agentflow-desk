@@ -2,7 +2,7 @@ use super::*;
 use crate::personal_connections::{ReadContext, ReadPermit, ReadPrincipal, read_permit};
 
 #[derive(Clone)]
-pub struct WorkflowServer(String);
+pub struct WorkflowServer(pub(crate) String);
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Attempt {
@@ -37,7 +37,7 @@ pub(super) fn invalidate_definition(
     Ok(())
 }
 
-fn current(tx: &Connection, boot: &str) -> Result<(), DbError> {
+pub(crate) fn current(tx: &Connection, boot: &str) -> Result<(), DbError> {
     if !tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM personal_workflow_server WHERE singleton=1 AND boot=?1)",
         [boot],

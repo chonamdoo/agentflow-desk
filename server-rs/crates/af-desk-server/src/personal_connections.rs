@@ -19,6 +19,7 @@ use crate::{
     routes_wave0::json_response_opts,
 };
 
+pub(crate) mod chat;
 pub mod gmail;
 
 const ROOT: &str = "/api/personal-connections/";
@@ -45,7 +46,7 @@ pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
     (raw.starts_with(ROOT) || path.starts_with(ROOT))
         && (raw != path
             || !((*method == Method::POST && path == READ)
-                || (*method == Method::PUT && path == WORKFLOW_PERMISSION)
+                || (*method == Method::PUT && matches!(path, WORKFLOW_PERMISSION | chat::GRANT))
                 || revoke_id(method, path).is_some()))
 }
 

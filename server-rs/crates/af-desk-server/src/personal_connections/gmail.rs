@@ -575,6 +575,7 @@ pub async fn execute<T>(
         .map_err(|e| match e {
             DbError::NotFound { .. } => ReadError::NotFound,
             DbError::Forbidden { .. } => ReadError::Denied,
+            DbError::Conflict { .. } => ReadError::Changed,
             _ => ReadError::Unavailable,
         })?;
     if permit.kind != "gmail" {

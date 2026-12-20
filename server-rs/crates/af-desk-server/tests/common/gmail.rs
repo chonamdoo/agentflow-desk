@@ -70,7 +70,15 @@ pub async fn provider(server: &RunningServer) -> Arc<Service> {
                                             s.entered.notify_one();
                                             s.resume.notified().await;
                                         }
-                                        if query.contains("workflow") {
+                                        if query.contains("expired") {
+                                            status = 401;
+                                            json!({"error":"PRIVATE_ERROR"})
+                                        } else if query.contains("offline") {
+                                            status = 503;
+                                            json!({"error":"PRIVATE_ERROR"})
+                                        } else if query.contains("ambiguous") {
+                                            json!({"messages":[{"id":"chosen"},{"id":"twin"}]})
+                                        } else if query.contains("workflow") {
                                             json!({"messages":[{"id":"chosen"},{"id":"rejected"}]})
                                         } else if query.contains("special") {
                                             json!({"messages":[{"id":"blank"},{"id":"html"}],"nextPageToken":"other"})
@@ -97,7 +105,7 @@ pub async fn provider(server: &RunningServer) -> Arc<Service> {
                                             "1735657200000"
                                         };
                                         let payload = if format == "metadata" {
-                                            json!({"headers":[{"name":"From","value":format!("{token}@example.test")},{"name":"Subject","value":if id=="chosen"{"Selected".to_owned()}else if id=="rejected"{"Private subject".to_owned()}else if id=="html"{"s".repeat(513)}else{"Subject".to_owned()}}]})
+                                            json!({"headers":[{"name":"From","value":format!("{token}@example.test")},{"name":"Subject","value":if matches!(id,"chosen"|"twin"){"Selected".to_owned()}else if id=="rejected"{"Private subject".to_owned()}else if id=="html"{"s".repeat(513)}else{"Subject".to_owned()}}]})
                                         } else if id == "blank" {
                                             json!({"mimeType":"text/plain","body":{"size":0}})
                                         } else if id == "html" {
