@@ -5,7 +5,7 @@ pub mod safety;
 pub mod takeover;
 pub mod tree_diff;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -126,17 +126,30 @@ impl BotHelperSlot {
     }
 }
 
+#[derive(Default)]
+struct BackgroundQueue {
+    accepted: Arc<AsyncMutex<bool>>,
+    participants: usize,
+}
+
 struct BackgroundPress<'a> {
-    pending: &'a StdMutex<HashSet<String>>,
+    pending: &'a StdMutex<HashMap<String, BackgroundQueue>>,
     payload: &'a str,
+    accepted: Arc<AsyncMutex<bool>>,
+    owner: bool,
 }
 
 impl Drop for BackgroundPress<'_> {
     fn drop(&mut self) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(self.payload);
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(queue) = pending.get_mut(self.payload)
+            && Arc::ptr_eq(&queue.accepted, &self.accepted)
+        {
+            queue.participants -= 1;
+            if self.owner || queue.participants == 0 {
+                pending.remove(self.payload);
+            }
+        }
     }
 }
 
@@ -209,7 +222,7 @@ pub struct ComputerUseManager {
     dry_run_os_commands: AtomicBool,
     estop_epoch: AtomicU64,
     sessions: AsyncMutex<HashMap<String, Arc<BotHelperSlot>>>,
-    pending_background_presses: StdMutex<HashSet<String>>,
+    pending_background_presses: StdMutex<HashMap<String, BackgroundQueue>>,
     bot_exec_locks: StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     bot_cancels: StdMutex<HashMap<String, watch::Sender<Option<String>>>>,
     circuit_breaker: StdMutex<HelperCircuitBreaker>,
@@ -239,7 +252,7 @@ impl ComputerUseManager {
             dry_run_os_commands: AtomicBool::new(false),
             estop_epoch: AtomicU64::new(0),
             sessions: AsyncMutex::new(HashMap::new()),
-            pending_background_presses: StdMutex::new(HashSet::new()),
+            pending_background_presses: StdMutex::new(HashMap::new()),
             bot_exec_locks: StdMutex::new(HashMap::new()),
             bot_cancels: StdMutex::new(HashMap::new()),
             circuit_breaker: StdMutex::new(HelperCircuitBreaker::default()),
@@ -671,13 +684,17 @@ impl ComputerUseManager {
         self.sessions.lock().await.len()
     }
 
-    fn reserve_background_press<'a>(&'a self, payload: &'a str) -> Option<BackgroundPress<'a>> {
+    fn join_background_queue<'a>(&'a self, payload: &'a str) -> BackgroundPress<'a> {
         let pending = &self.pending_background_presses;
         let mut presses = pending.lock().unwrap_or_else(|e| e.into_inner());
-        if !presses.insert(payload.to_owned()) {
-            return None;
+        let queue = presses.entry(payload.to_owned()).or_default();
+        queue.participants += 1;
+        BackgroundPress {
+            pending,
+            payload,
+            accepted: Arc::clone(&queue.accepted),
+            owner: false,
         }
-        Some(BackgroundPress { pending, payload })
     }
 
     pub async fn execute_action(
@@ -794,16 +811,19 @@ impl ComputerUseManager {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let _background_press = if background_click
-            && match decision.effect {
-                DecisionEffect::Allow => true,
-                DecisionEffect::Ask => approval_id.is_some(),
-                DecisionEffect::Deny => false,
-            } {
-            let Some(press) = self.reserve_background_press(&payload_sha256) else {
+        let eligible = match decision.effect {
+            DecisionEffect::Allow => true,
+            DecisionEffect::Ask => approval_id.is_some(),
+            DecisionEffect::Deny => false,
+        };
+        let mut press =
+            (background_click && eligible).then(|| self.join_background_queue(&payload_sha256));
+        let validation = if let Some(press) = &press {
+            let accepted = Arc::clone(&press.accepted).lock_owned().await;
+            if *accepted {
                 return Ok(denied_response("background_click_in_progress"));
-            };
-            Some(press)
+            }
+            Some(accepted)
         } else {
             None
         };
@@ -896,6 +916,10 @@ impl ComputerUseManager {
             DecisionEffect::Allow => None,
         };
 
+        if let (Some(mut accepted), Some(press)) = (validation, &mut press) {
+            *accepted = true;
+            press.owner = true;
+        }
         let exec_lock = self.bot_exec_lock(&canonical_bot_id);
         let _exec_guard = exec_lock.lock().await;
 
@@ -1542,7 +1566,8 @@ mod tests {
     async fn background_reservation_is_scoped_and_released_on_cancellation() {
         let manager = ComputerUseManager::new();
         let pending = async {
-            let _press = manager.reserve_background_press("first").unwrap();
+            let invalid = manager.join_background_queue("first");
+            let _checking = invalid.accepted.lock().await;
             std::future::pending::<()>().await;
         };
         let mut task = Box::pin(pending);
@@ -1551,11 +1576,85 @@ mod tests {
             _ = &mut task => panic!("expected pending press"),
             _ = std::future::ready(()) => {}
         }
-        assert!(manager.reserve_background_press("first").is_none());
-        let _other = manager.reserve_background_press("other").unwrap();
+        let mut valid = manager.join_background_queue("first");
+        let same_batch = manager.join_background_queue("first");
+        let other = manager.join_background_queue("other");
+        assert!(valid.accepted.try_lock().is_err());
+        assert!(!*other.accepted.try_lock().unwrap());
         drop(task);
-        assert!(manager.reserve_background_press("first").is_some());
-        assert!(manager.reserve_background_press("other").is_none());
+        *valid.accepted.lock().await = true;
+        valid.owner = true;
+        drop(valid);
+        let later = manager.join_background_queue("first");
+        assert!(*same_batch.accepted.lock().await);
+        drop(same_batch);
+        assert!(!*later.accepted.lock().await);
+        let retry = manager.join_background_queue("first");
+        assert!(Arc::ptr_eq(&retry.accepted, &later.accepted));
+        drop((retry, later, other));
+        assert!(
+            manager
+                .pending_background_presses
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_invalid_approval_cannot_reject_an_approved_background_press() {
+        let root = unique_temp_dir("approval-race");
+        let helper = write_mock_helper_script(&root, "unverified_write", None);
+        let mgr = ComputerUseManager::with_test_helper(helper, Duration::from_secs(5));
+        let db = open_test_db(&root);
+        let bot = create_test_bot(&db, "Approval Race", 3);
+        let rt = Arc::new(Batch4State::default());
+        let params =
+            json!({"bundleId":"com.example.button","windowId":17,"backgroundButton":"유지"});
+        let payload = super::compute_action_payload_sha256(&bot, "click", &params);
+        let request = |approval_id| ComputerActionRequest {
+            method: "click".to_owned(),
+            params: params.clone(),
+            approval_id,
+        };
+        let first = mgr
+            .execute_action(&db, &rt, &bot, request(None))
+            .await
+            .unwrap();
+        assert_eq!(first.status, "approval_required");
+        let aid = first.approval_id.unwrap();
+        db.approve_bot_approval_only(&bot, &aid, "local-human")
+            .unwrap();
+        let invalid = mgr.join_background_queue(&payload);
+        let checking = invalid.accepted.lock().await;
+        let valid = mgr.execute_action(&db, &rt, &bot, request(Some(aid.clone())));
+        tokio::pin!(valid);
+        let ready = async {
+            loop {
+                if mgr.pending_background_presses.lock().unwrap()[&payload].participants == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut valid => panic!("premature decision: {:?}", result.unwrap().reason),
+            _ = ready => (),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("valid click never queued"),
+        }
+        drop(checking);
+        drop(invalid);
+        let result = valid.await.unwrap();
+        assert_eq!(result.status, "unverified", "{:?}", result.reason);
+        assert_eq!(result.approval_id.as_deref(), Some(aid.as_str()));
+        let retry = mgr
+            .execute_action(&db, &rt, &bot, request(Some(aid)))
+            .await
+            .unwrap();
+        assert_eq!(retry.status, "denied");
+        mgr.terminate_all_helpers().await;
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
