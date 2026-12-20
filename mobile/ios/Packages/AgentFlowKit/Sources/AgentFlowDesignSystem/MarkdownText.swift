@@ -49,7 +49,7 @@ public enum MarkdownBlockParser {
         return lines.enumerated().filter { !removed.contains($0.offset) }.map(\.element).joined(separator: "\n")
     }
 
-    static func targetFences(inLines lines: [String]) -> [TargetFence] {
+    static func targetFences(inLines lines: [String], onCode: (Int, Int) -> Void = { _, _ in }) -> [TargetFence] {
         var result: [TargetFence] = []
         var index = 0
         while index < lines.count {
@@ -67,6 +67,7 @@ public enum MarkdownBlockParser {
                 }
                 cursor += 1
             }
+            onCode(index, min(close + 1, lines.count))
             if inlineBlockFenceLanguages.contains(open.info.lowercased()) {
                 result.append(TargetFence(
                     index: result.count,
@@ -116,21 +117,66 @@ public enum MarkdownBlockParser {
         return (marker, run.count, String(leading[leading.startIndex..<end]))
     }
 
+    private static func tagRanges(in source: NSString, excluding code: [Range<Int>]) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        var cursor = 0
+        var nextCode = 0
+        while cursor < source.length {
+            let remaining = NSRange(location: cursor, length: source.length - cursor)
+            let open = source.range(of: "<a2ui(-json)?>", options: .regularExpression, range: remaining)
+            guard open.location != NSNotFound else { break }
+            while nextCode < code.count, code[nextCode].upperBound <= open.location { nextCode += 1 }
+            if nextCode < code.count, code[nextCode].contains(open.location) {
+                cursor = code[nextCode].upperBound
+                continue
+            }
+            guard ranges.count < 8 else { return [] }
+            let close = source.substring(with: open) == "<a2ui>" ? "</a2ui>" : "</a2ui-json>"
+            let rest = NSRange(location: NSMaxRange(open), length: source.length - NSMaxRange(open))
+            let end = source.range(of: close, options: .literal, range: rest)
+            guard end.location != NSNotFound else { return [] }
+            cursor = NSMaxRange(end)
+            ranges.append(open.location..<cursor)
+        }
+        return ranges
+    }
+
     public static func splitting(_ text: String, replacingA2UiFences replaced: Set<Int>) -> [InlineFenceSegment] {
         let lines = fenceLines(text)
-        let fences = targetFences(inLines: lines).filter { replaced.contains($0.index) }
+        let source = lines.joined(separator: "\n") as NSString
+        var starts: [Int] = []
+        var position = 0
+        for line in lines {
+            starts.append(position)
+            position += line.utf16.count + 1
+        }
+        starts.append(source.length)
+        var code: [Range<Int>] = []
+        let fences = targetFences(inLines: lines) { start, end in
+            code.append(starts[start]..<starts[end])
+        }
+        var replacements = fences.filter { replaced.contains($0.index) }.map {
+            (index: $0.index, range: starts[$0.openLine]..<starts[$0.closeLine + 1])
+        }
+        if replaced.contains(where: { $0 >= fences.count }), text.utf8.count <= 8 * 65_536 {
+            for (offset, range) in tagRanges(in: source, excluding: code).enumerated() {
+                let index = fences.count + offset
+                if replaced.contains(index) { replacements.append((index, range)) }
+            }
+        }
         var segments: [InlineFenceSegment] = []
         var cursor = 0
         func flush(upTo end: Int) {
-            let joined = lines[cursor..<end].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty { segments.append(.text(joined)) }
+            let content = source.substring(with: NSRange(cursor..<end)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !content.isEmpty { segments.append(.text(content)) }
         }
-        for fence in fences {
-            flush(upTo: fence.openLine)
-            segments.append(.fence(fence.index))
-            cursor = fence.closeLine + 1
+        for entry in replacements.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }) {
+            guard entry.range.lowerBound >= cursor else { continue }
+            flush(upTo: entry.range.lowerBound)
+            segments.append(.fence(entry.index))
+            cursor = entry.range.upperBound
         }
-        flush(upTo: lines.count)
+        flush(upTo: source.length)
         return segments
     }
 

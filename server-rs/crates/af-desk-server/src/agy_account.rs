@@ -1,10 +1,558 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+pub const AGY_MIN_USAGE_FETCH_INTERVAL_SECS: u64 = 300;
+pub const AGY_HOST_LOGIN_GUIDANCE: &str = "이 컴퓨터에서 연결 확인";
+pub const AGY_HOST_SHARED_CACHE_KEY: &str = "host:agy";
+const MAX_TRACKED_ACP_SESSIONS: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyMultiAccountCapabilities {
+    pub official_login: bool,
+    pub identity_verification: bool,
+    pub isolated_multi_profile: bool,
+    pub individual_logout: bool,
+    pub concurrent_multi_account: bool,
+    pub per_account_usage_source: bool,
+    pub latest_version_check: bool,
+    pub opt_in_auto_update: bool,
+}
+
+pub const AGY_MULTI_ACCOUNT_CAPABILITIES: AgyMultiAccountCapabilities =
+    AgyMultiAccountCapabilities {
+        official_login: true,
+        identity_verification: false,
+        isolated_multi_profile: false,
+        individual_logout: false,
+        concurrent_multi_account: false,
+        per_account_usage_source: false,
+        latest_version_check: false,
+        opt_in_auto_update: false,
+    };
+
+pub const fn agy_supports_multi_account() -> bool {
+    AGY_MULTI_ACCOUNT_CAPABILITIES.isolated_multi_profile
+        && AGY_MULTI_ACCOUNT_CAPABILITIES.identity_verification
+}
+
+pub const fn agy_supports_individual_logout() -> bool {
+    AGY_MULTI_ACCOUNT_CAPABILITIES.individual_logout
+}
+
+pub const fn agy_supports_concurrent_multi_account() -> bool {
+    AGY_MULTI_ACCOUNT_CAPABILITIES.concurrent_multi_account
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyProfileKind {
+    HostSingleLogin,
+    IsolatedAcpProfile,
+    ApiKey,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyIsolationStatus {
+    HostShared,
+    Unsupported,
+    Unverified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyVerificationState {
+    Unsupported,
+    Unverified,
+    NeedsLogin,
+    Verified,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyIdentitySource {
+    None,
+    AcpSession,
+    CliStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyUsageProvenance {
+    HostSingleLogin,
+    UnavailableUnverifiedIdentity,
+    UnavailableApiKey,
+    UnavailableDisabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyAccountIdentity {
+    pub subject: String,
+    pub organization: Option<String>,
+    pub source: AgyIdentitySource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyProfileAssessment {
+    pub account_id: String,
+    pub profile_kind: AgyProfileKind,
+    pub isolation_status: AgyIsolationStatus,
+    pub verification_state: AgyVerificationState,
+    pub identity_source: AgyIdentitySource,
+    pub usage_provenance: AgyUsageProvenance,
+    pub supports_multi_account: bool,
+    pub supports_individual_logout: bool,
+    pub supports_concurrent_multi_account: bool,
+    pub profile_fingerprint: String,
+    pub guidance_message: String,
+    pub logout_rejection_code: Option<String>,
+    pub capabilities: AgyMultiAccountCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyAcpConnectionBinding {
+    pub account_id: String,
+    pub auth_generation: u64,
+    pub profile_fingerprint: String,
+    pub identity: Option<AgyAccountIdentity>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyReconnectReason {
+    AccountSwitched,
+    AuthGenerationChanged,
+    ProfileChanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyIdentityBlockReason {
+    IdentityUnverifiedAfterDisconnect,
+    IdentityMismatchAfterReconnect,
+    SharedUnderlyingIdentityAcrossAccounts,
+    StaleAuthGeneration,
+    MultiAccountUnsupported,
+}
+
+impl AgyIdentityBlockReason {
+    pub const fn error_code(self) -> &'static str {
+        match self {
+            Self::IdentityUnverifiedAfterDisconnect
+            | Self::IdentityMismatchAfterReconnect
+            | Self::SharedUnderlyingIdentityAcrossAccounts
+            | Self::StaleAuthGeneration => "account_identity_unverified",
+            Self::MultiAccountUnsupported => "account_multi_login_unsupported",
+        }
+    }
+
+    pub const fn user_message(self) -> &'static str {
+        match self {
+            Self::IdentityUnverifiedAfterDisconnect => {
+                "AGY 연결 종료 후 계정 신원을 확인할 수 없습니다. 이 컴퓨터에서 연결 확인 후 다시 시도해 주세요."
+            }
+            Self::IdentityMismatchAfterReconnect => {
+                "AGY 연결 계정 또는 조직이 기존 대화와 일치하지 않습니다. 새 대화에서 계정을 확인해 주세요."
+            }
+            Self::SharedUnderlyingIdentityAcrossAccounts => {
+                "서로 다른 계정이 같은 공식 로그인 신원을 공유하고 있어 전환을 진행할 수 없습니다. 이 컴퓨터에서 연결 확인 후 다시 시도해 주세요."
+            }
+            Self::StaleAuthGeneration => {
+                "이전 인증 세대의 요청은 현재 AGY 세션에 적용할 수 없습니다. 최신 연결 상태로 다시 시도해 주세요."
+            }
+            Self::MultiAccountUnsupported => {
+                "Antigravity (agy)는 검증된 독립 다중 로그인을 지원하지 않아 단일 호스트 로그인만 사용할 수 있습니다."
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyAcpReconnectDecision {
+    ReuseExistingSession,
+    ReconnectFresh { reason: AgyReconnectReason },
+    BlockUnverifiedIdentity { reason: AgyIdentityBlockReason },
+}
+
+#[derive(Debug, Clone)]
+struct AgyAcpTrackedSession {
+    binding: AgyAcpConnectionBinding,
+    acp_resume_session_id: Option<String>,
+    invalidated: bool,
+    touched_seq: u64,
+}
+
+#[derive(Default)]
+struct AgyAcpTrackerState {
+    sessions: HashMap<String, AgyAcpTrackedSession>,
+    invalidated_accounts: std::collections::HashSet<String>,
+    next_seq: u64,
+}
+
+#[derive(Default)]
+pub struct AgyAcpSessionTracker {
+    state: Mutex<AgyAcpTrackerState>,
+}
+
+static GLOBAL_AGY_ACP_SESSION_TRACKER: LazyLock<AgyAcpSessionTracker> =
+    LazyLock::new(AgyAcpSessionTracker::default);
+
+pub fn global_agy_acp_session_tracker() -> &'static AgyAcpSessionTracker {
+    &GLOBAL_AGY_ACP_SESSION_TRACKER
+}
+
+pub fn canonical_agy_account_scope_key(profile_kind: AgyProfileKind, account_id: &str) -> String {
+    match profile_kind {
+        AgyProfileKind::HostSingleLogin => AGY_HOST_SHARED_CACHE_KEY.to_string(),
+        AgyProfileKind::IsolatedAcpProfile | AgyProfileKind::ApiKey => {
+            let trimmed = account_id.trim();
+            if trimmed.is_empty() {
+                AGY_HOST_SHARED_CACHE_KEY.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
+impl AgyAcpSessionTracker {
+    fn evict_if_over_capacity(state: &mut AgyAcpTrackerState) {
+        while state.sessions.len() >= MAX_TRACKED_ACP_SESSIONS {
+            let Some(oldest_key) = state
+                .sessions
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            state.sessions.remove(&oldest_key);
+        }
+    }
+
+    pub fn record_connected(
+        &self,
+        desk_session_id: &str,
+        binding: AgyAcpConnectionBinding,
+        acp_resume_session_id: Option<String>,
+    ) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = state.sessions.get(desk_session_id)
+            && existing.binding.account_id == binding.account_id
+            && binding.auth_generation < existing.binding.auth_generation
+        {
+            return false;
+        }
+        if !state.sessions.contains_key(desk_session_id) {
+            Self::evict_if_over_capacity(&mut state);
+        }
+        state.next_seq = state.next_seq.saturating_add(1);
+        let seq = state.next_seq;
+        state.sessions.insert(
+            desk_session_id.to_string(),
+            AgyAcpTrackedSession {
+                binding,
+                acp_resume_session_id,
+                invalidated: false,
+                touched_seq: seq,
+            },
+        );
+        true
+    }
+
+    pub fn resolve_turn_resume(
+        &self,
+        desk_session_id: &str,
+        current_binding: &AgyAcpConnectionBinding,
+        disconnected_or_login_changed: bool,
+    ) -> Result<Option<String>, AgyIdentityBlockReason> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prior_entry = state.sessions.get(desk_session_id).cloned();
+        let account_was_invalidated = state
+            .invalidated_accounts
+            .contains(&current_binding.account_id);
+        let effective_disconnected = disconnected_or_login_changed
+            || prior_entry.as_ref().is_some_and(|entry| entry.invalidated);
+        if prior_entry.is_none() && account_was_invalidated {
+            return Ok(None);
+        }
+        let prior_binding = prior_entry.as_ref().map(|entry| &entry.binding);
+        match evaluate_acp_reconnect(prior_binding, current_binding, effective_disconnected) {
+            AgyAcpReconnectDecision::ReuseExistingSession => {
+                if prior_entry.as_ref().is_some_and(|entry| entry.invalidated) {
+                    return Ok(None);
+                }
+                Ok(prior_entry.and_then(|entry| entry.acp_resume_session_id))
+            }
+            AgyAcpReconnectDecision::ReconnectFresh { .. } => {
+                state.next_seq = state.next_seq.saturating_add(1);
+                let seq = state.next_seq;
+                if let Some(entry) = state.sessions.get_mut(desk_session_id) {
+                    if current_binding.auth_generation >= entry.binding.auth_generation
+                        || current_binding.account_id != entry.binding.account_id
+                    {
+                        entry.binding = current_binding.clone();
+                    }
+                    entry.acp_resume_session_id = None;
+                    entry.invalidated = false;
+                    entry.touched_seq = seq;
+                }
+                Ok(None)
+            }
+            AgyAcpReconnectDecision::BlockUnverifiedIdentity { reason } => Err(reason),
+        }
+    }
+
+    pub fn invalidate_account(&self, account_id: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.invalidated_accounts.insert(account_id.to_string());
+        for entry in state.sessions.values_mut() {
+            if entry.binding.account_id == account_id {
+                entry.invalidated = true;
+                entry.acp_resume_session_id = None;
+            }
+        }
+    }
+
+    pub fn invalidate_session(&self, desk_session_id: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = state.sessions.get_mut(desk_session_id) {
+            entry.invalidated = true;
+            entry.acp_resume_session_id = None;
+        }
+    }
+
+    pub fn tracked_binding(&self, desk_session_id: &str) -> Option<AgyAcpConnectionBinding> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .sessions
+            .get(desk_session_id)
+            .map(|entry| entry.binding.clone())
+    }
+
+    pub fn is_session_invalidated(&self, desk_session_id: &str, account_id: &str) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .sessions
+            .get(desk_session_id)
+            .is_some_and(|entry| entry.invalidated)
+            || (!state.sessions.contains_key(desk_session_id)
+                && state.invalidated_accounts.contains(account_id))
+    }
+}
+
+pub fn reject_agy_individual_logout() -> (&'static str, &'static str) {
+    (
+        "account_logout_unsupported",
+        "Antigravity (agy)는 다른 프로필에 영향을 주지 않는 공식 개별 로그아웃을 지원하지 않습니다",
+    )
+}
+
+pub fn compute_agy_profile_fingerprint(
+    profile_kind: AgyProfileKind,
+    agy_home: &str,
+    force_file_token_storage: bool,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let kind_tag = match profile_kind {
+        AgyProfileKind::HostSingleLogin => "host_single_login",
+        AgyProfileKind::IsolatedAcpProfile => "isolated_acp_profile",
+        AgyProfileKind::ApiKey => "api_key",
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(kind_tag.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(agy_home.trim().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(if force_file_token_storage { b"1" } else { b"0" });
+    format!("{:x}", hasher.finalize())
+}
+
+pub fn evaluate_acp_reconnect(
+    prior: Option<&AgyAcpConnectionBinding>,
+    current: &AgyAcpConnectionBinding,
+    disconnected_or_login_changed: bool,
+) -> AgyAcpReconnectDecision {
+    if let Some(prev) = prior {
+        let account_changed = prev.account_id != current.account_id;
+        let profile_changed = prev.profile_fingerprint != current.profile_fingerprint;
+        if account_changed {
+            if let (Some(prev_id), Some(cur_id)) = (&prev.identity, &current.identity)
+                && prev_id.subject == cur_id.subject
+                && prev_id.organization == cur_id.organization
+            {
+                return AgyAcpReconnectDecision::BlockUnverifiedIdentity {
+                    reason: AgyIdentityBlockReason::SharedUnderlyingIdentityAcrossAccounts,
+                };
+            }
+            return AgyAcpReconnectDecision::ReconnectFresh {
+                reason: AgyReconnectReason::AccountSwitched,
+            };
+        }
+        if current.auth_generation < prev.auth_generation {
+            return AgyAcpReconnectDecision::BlockUnverifiedIdentity {
+                reason: AgyIdentityBlockReason::StaleAuthGeneration,
+            };
+        }
+        if current.auth_generation > prev.auth_generation {
+            return AgyAcpReconnectDecision::ReconnectFresh {
+                reason: AgyReconnectReason::AuthGenerationChanged,
+            };
+        }
+        if profile_changed {
+            return AgyAcpReconnectDecision::ReconnectFresh {
+                reason: AgyReconnectReason::ProfileChanged,
+            };
+        }
+        if disconnected_or_login_changed {
+            return match (&prev.identity, &current.identity) {
+                (Some(prev_id), Some(cur_id))
+                    if prev_id.subject == cur_id.subject
+                        && prev_id.organization == cur_id.organization =>
+                {
+                    AgyAcpReconnectDecision::ReuseExistingSession
+                }
+                (Some(_), Some(_)) => AgyAcpReconnectDecision::BlockUnverifiedIdentity {
+                    reason: AgyIdentityBlockReason::IdentityMismatchAfterReconnect,
+                },
+                _ => AgyAcpReconnectDecision::BlockUnverifiedIdentity {
+                    reason: AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect,
+                },
+            };
+        }
+    } else if disconnected_or_login_changed && current.identity.is_none() {
+        return AgyAcpReconnectDecision::BlockUnverifiedIdentity {
+            reason: AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect,
+        };
+    }
+    AgyAcpReconnectDecision::ReuseExistingSession
+}
+
+pub fn assess_agy_account_profile(
+    data_dir: &Path,
+    home_dir: &Path,
+    env_agy_home: Option<&str>,
+    account: Option<&Value>,
+) -> AgyProfileAssessment {
+    let account_id = account
+        .and_then(|acc| acc.get("id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default:agy")
+        .to_string();
+    let is_api_key = account
+        .and_then(|acc| acc.get("authMode").and_then(Value::as_str))
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("api_key"));
+    let resolved = resolve_agy_account_env(data_dir, home_dir, env_agy_home, account);
+    let force_file = resolved
+        .env
+        .get(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV)
+        .is_some_and(|v| v == "1");
+    if is_api_key {
+        let fingerprint =
+            compute_agy_profile_fingerprint(AgyProfileKind::ApiKey, &resolved.agy_home, false);
+        let logout_rejection_code = Some(reject_agy_individual_logout().0.to_string());
+        return AgyProfileAssessment {
+            account_id,
+            profile_kind: AgyProfileKind::ApiKey,
+            isolation_status: AgyIsolationStatus::Unsupported,
+            verification_state: AgyVerificationState::Unsupported,
+            identity_source: AgyIdentitySource::None,
+            usage_provenance: AgyUsageProvenance::UnavailableApiKey,
+            supports_multi_account: false,
+            supports_individual_logout: false,
+            supports_concurrent_multi_account: false,
+            profile_fingerprint: fingerprint,
+            guidance_message: AGY_HOST_LOGIN_GUIDANCE.to_string(),
+            logout_rejection_code,
+            capabilities: AGY_MULTI_ACCOUNT_CAPABILITIES,
+        };
+    }
+    let is_legacy = is_legacy_agy_alias(&account_id);
+    let is_isolated = !is_legacy
+        && account.and_then(|acc| acc.get("profileIsolation").and_then(Value::as_str))
+            == Some("isolated_dir");
+    if is_isolated {
+        let fingerprint = compute_agy_profile_fingerprint(
+            AgyProfileKind::IsolatedAcpProfile,
+            &resolved.agy_home,
+            force_file,
+        );
+        let logout_rejection_code = (!agy_supports_individual_logout())
+            .then(|| reject_agy_individual_logout().0.to_string());
+        return AgyProfileAssessment {
+            account_id,
+            profile_kind: AgyProfileKind::IsolatedAcpProfile,
+            isolation_status: AgyIsolationStatus::Unsupported,
+            verification_state: AgyVerificationState::Unsupported,
+            identity_source: AgyIdentitySource::None,
+            usage_provenance: AgyUsageProvenance::UnavailableUnverifiedIdentity,
+            supports_multi_account: agy_supports_multi_account(),
+            supports_individual_logout: agy_supports_individual_logout(),
+            supports_concurrent_multi_account: agy_supports_concurrent_multi_account(),
+            profile_fingerprint: fingerprint,
+            guidance_message: AGY_HOST_LOGIN_GUIDANCE.to_string(),
+            logout_rejection_code,
+            capabilities: AGY_MULTI_ACCOUNT_CAPABILITIES,
+        };
+    }
+    let agy_path = PathBuf::from(&resolved.agy_home);
+    let initialized = is_agy_dir_initialized(&agy_path, AgyDir::Host);
+    let fingerprint = compute_agy_profile_fingerprint(
+        AgyProfileKind::HostSingleLogin,
+        &resolved.agy_home,
+        force_file,
+    );
+    let logout_rejection_code =
+        (!agy_supports_individual_logout()).then(|| reject_agy_individual_logout().0.to_string());
+    AgyProfileAssessment {
+        account_id,
+        profile_kind: AgyProfileKind::HostSingleLogin,
+        isolation_status: AgyIsolationStatus::HostShared,
+        verification_state: if initialized {
+            AgyVerificationState::Unverified
+        } else {
+            AgyVerificationState::NeedsLogin
+        },
+        identity_source: AgyIdentitySource::None,
+        usage_provenance: AgyUsageProvenance::HostSingleLogin,
+        supports_multi_account: agy_supports_multi_account(),
+        supports_individual_logout: agy_supports_individual_logout(),
+        supports_concurrent_multi_account: agy_supports_concurrent_multi_account(),
+        profile_fingerprint: fingerprint,
+        guidance_message: AGY_HOST_LOGIN_GUIDANCE.to_string(),
+        logout_rejection_code,
+        capabilities: AGY_MULTI_ACCOUNT_CAPABILITIES,
+    }
+}
 
 pub(crate) const REVIEW_HOME_DIR: &str = "agy-gated";
 pub(crate) const REVIEW_APP_DATA_DIR: &str = "review";
