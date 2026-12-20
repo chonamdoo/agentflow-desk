@@ -186,6 +186,27 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
       }
       world.updateSession(sessionId, { status: "idle" });
     },
+    async stopSubagent(sessionId, body) {
+      const t = world.transcript(sessionId);
+      const entry = t.items[body.itemId];
+      if (entry?.item.kind !== "subagent") {
+        throw new ApiRequestError(404, "subagent_not_found", "Subagent not found");
+      }
+      if (entry.item.status !== "in_progress") {
+        throw new ApiRequestError(409, "subagent_stale", "Subagent is not running");
+      }
+      if (entry.item.controllable !== true || entry.item.controlId !== body.controlId) {
+        throw new ApiRequestError(409, "subagent_not_controllable", "Subagent is observe-only");
+      }
+      const { controllable: _controllable, controlId: _controlId, ...rest } = entry.item;
+      world.emitAgent(sessionId, {
+        type: "item.updated",
+        threadId: entry.threadId,
+        turnId: entry.turnId,
+        item: rest,
+      });
+      return { status: "requested" as const };
+    },
     async compactSession(sessionId) {
       const session = world.snapshot.sessions.find((s) => s.id === sessionId);
       if (running.has(sessionId) || session?.status === "running") {

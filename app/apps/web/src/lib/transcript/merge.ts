@@ -8,6 +8,7 @@ import {
   type TranscriptState,
   type TurnState,
 } from "./reducer";
+import { sanitizeSubagentItem } from "./subagent-control";
 
 // A loaded transcript is always the latest turns of the root thread (§6): a snapshot asks for
 // them (`?turns=`), and the session watch keeps them current. `earlierTurns` counts the root
@@ -35,9 +36,29 @@ function hasNewerTerminalTransition(have: TranscriptState, next: TranscriptState
   return false;
 }
 
+function hasSubagentControlChange(have: TranscriptState, next: TranscriptState): boolean {
+  const keys = new Set([...Object.keys(have.items), ...Object.keys(next.items)]);
+  for (const id of keys) {
+    const prevItem = have.items[id]?.item;
+    const nextItem = next.items[id]?.item;
+    if (prevItem?.kind !== "subagent" && nextItem?.kind !== "subagent") continue;
+    const prevControllable = prevItem?.kind === "subagent" ? prevItem.controllable : undefined;
+    const nextControllable = nextItem?.kind === "subagent" ? nextItem.controllable : undefined;
+    const prevControlId = prevItem?.kind === "subagent" ? prevItem.controlId : undefined;
+    const nextControlId = nextItem?.kind === "subagent" ? nextItem.controlId : undefined;
+    if (prevControllable !== nextControllable || prevControlId !== nextControlId) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function coversTranscript(have: TranscriptState, next: TranscriptState): boolean {
   const coverage = compareCoverage(have, next);
-  if (have.seq === next.seq && hasNewerTerminalTransition(have, next)) {
+  if (
+    have.seq === next.seq &&
+    (hasNewerTerminalTransition(have, next) || hasSubagentControlChange(have, next))
+  ) {
     return false;
   }
   return have.seq >= next.seq && coverage !== undefined && coverage <= 0;
@@ -105,17 +126,21 @@ export function mergeTranscripts(have: TranscriptState, next: TranscriptState): 
       items[id] = position === undefined ? prev : { ...prev, position };
       continue;
     }
-    const resolvedItem =
+    const resolvedItem = sanitizeSubagentItem(
       ownerTurn?.status === "interrupted" && entry.item.status === "in_progress"
         ? { ...entry.item, status: "cancelled" as const }
-        : entry.item;
+        : entry.item,
+    );
     const nextEntry: ItemEntry =
       resolvedItem === entry.item ? entry : { ...entry, item: resolvedItem };
     items[id] = position === undefined ? nextEntry : { ...nextEntry, position };
   }
   for (const [id, entry] of Object.entries(items)) {
     if (turns[entry.turnId]?.status === "interrupted" && entry.item.status === "in_progress") {
-      items[id] = { ...entry, item: { ...entry.item, status: "cancelled" } };
+      items[id] = {
+        ...entry,
+        item: sanitizeSubagentItem({ ...entry.item, status: "cancelled" }),
+      };
     }
   }
   const threads: Record<string, ThreadState> = {};
