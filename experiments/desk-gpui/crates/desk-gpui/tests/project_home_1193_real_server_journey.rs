@@ -545,6 +545,54 @@ fn real_server_phase_a_project_home_read_paths_create_zero_sessions() {
     assert_eq!(final_snapshot.sessions.len(), 0);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn real_server_mac_only_the_confirmed_bot_pauses_and_resumes() {
+    let server = spawn_real_server();
+    let config = DeskConfig::new(server.url.clone(), server.token.clone()).expect("desk config");
+    let client = DeskClient::new(config).expect("desk client");
+    let request = |name: &str| CreateBotRequest {
+        slug: name.to_owned(),
+        display_name: name.to_owned(),
+        kind: "specialist".into(),
+        role: "coding".into(),
+        autonomy_level: 1,
+        write_mode: Some("read_only".into()),
+        exec_host_id: Some("local".into()),
+        ..Default::default()
+    };
+    let selected = client
+        .create_bot(&request("mac-selected"))
+        .await
+        .expect("create target");
+    let other = client
+        .create_bot(&request("mac-other"))
+        .await
+        .expect("create control");
+    for state in ["paused", "active"] {
+        client
+            .patch_bot(
+                &selected.bot_id,
+                &desk_protocol::BotPatchRequest {
+                    state: Some(state.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("toggle selected bot");
+        let bots = client.list_bots().await.expect("reopen bots");
+        let target = bots
+            .iter()
+            .find(|b| b.bot_id == selected.bot_id)
+            .expect("selected");
+        let control = bots
+            .iter()
+            .find(|b| b.bot_id == other.bot_id)
+            .expect("other");
+        assert_eq!(target.state, state);
+        assert_eq!(control.state, other.state);
+    }
+}
+
 fn create_local_project(srv: &TempServer, dir_name: &str, name: &str) -> String {
     let project_dir = srv.home.join(dir_name);
     std::fs::create_dir_all(&project_dir).expect("create project_dir");
@@ -581,6 +629,29 @@ fn create_local_project(srv: &TempServer, dir_name: &str, name: &str) -> String 
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
         .expect("created project id")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_server_mac_calendar_uses_the_requested_display_offset() {
+    let server = spawn_real_server();
+    let config = DeskConfig::new(server.url.clone(), server.token.clone()).expect("desk config");
+    let client = DeskClient::new(config).expect("desk client");
+
+    let start = 1_764_000_000_000_i64;
+    let end = start + 86_400_000;
+    for (minutes, zone) in [
+        (540, "Asia/Seoul"),
+        (-210, "UTC-03:30"),
+        (345, "UTC+05:45"),
+        (0, "UTC"),
+    ] {
+        let calendar = client
+            .get_schedule_calendar(start, end, minutes, 20)
+            .await
+            .expect("load calendar");
+        assert_eq!(calendar.timezone, zone);
+        assert_eq!((calendar.start_ms, calendar.end_ms), (start, end));
+    }
 }
 
 fn start_turnless_project_session(
