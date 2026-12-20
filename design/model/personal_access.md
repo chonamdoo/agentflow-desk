@@ -2,13 +2,13 @@
 
 ## 무엇을 검증했나
 
-기준 커밋 `00e45a5f7`에서 세 동작을 확인했다.
+최초 설계 기준 커밋 `00e45a5f7`의 경계를 출발점으로, `a209a7c74`에서 실제 구현을 대조했다.
 
-- `af-desk-db/src/bot_workflows.rs`의 `execute_steps`는 `connector_read`를 `E_WF_CONNECTOR_UNWIRED`로 거절한다.
-- `af-desk-db/src/connectors.rs`의 `claim_outbound_send_approval`은 연결, 봇, 실행, 정책 버전과 내용을 대조하고 트랜잭션에서 승인을 소비한다.
-- `af-desk-server/src/features/browser_live/mod.rs`의 `bot_slot`은 봇 식별자로 실행 중인 세션을 찾는다.
+- `af-desk-db/src/bot_workflows.rs`의 `execute_steps`는 비인가 실행에서 `connector_read`를 `E_WF_CONNECTOR_CONTEXT_REQUIRED`(초기 `E_WF_CONNECTOR_UNWIRED`)로 거절하고, 정의 수정·삭제 시 `bot_workflows/personal.rs::invalidate_definition`과 `begin_personal_workflow`/`finish_personal_workflow`가 세대·버전을 검증한다.
+- `af-desk-db/src/connectors.rs`의 `claim_outbound_send_approval`은 E-Stop, 연결·봇·바인딩·정책 버전과 내용을 트랜잭션에서 대조해 승인을 1회 소비한다.
+- `af-desk-server/src/features/browser_live/{mod.rs,handoff.rs,handoff_state.rs}`의 `bot_slot`·`try_acquire_handoff_locks`·`invalidate_active_handoffs_for_account`와 `personal_connections/*`·`personal_oauth.rs`·`routes_batch3/personal_management.rs`가 권한 철회·계정 전환·웹 로그인 인계 경계를 구현한다.
 
-경로는 모두 `server-rs/crates/` 아래다. 이 모델은 세 동작을 개인 계정으로 확장할 때 [계약 §26.10](../SPEC/CONTRACTS.md)이 요구하는 안전 조건을 검증한다. 아직 연결하지 않은 기능의 동작이나 실제 사고를 입증하지 않는다.
+경로는 모두 `server-rs/crates/` 아래다. 이 유한 모델은 [계약 §26.10](../SPEC/CONTRACTS.md)이 요구하는 추상 안전 조건(권한 철회·승인 소비·웹 인계 제어·OAuth·워크플로·대화·캘린더·관리 상태 전이)만 검증한다. 아직 연결하지 않은 기능의 동작, 각 화면 구현이나 실제 사고를 입증하지 않는다.
 
 ## 탐색 범위
 
