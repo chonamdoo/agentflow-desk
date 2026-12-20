@@ -110,6 +110,7 @@ struct ScheduleCalendarSection: View {
             AgentFlowSegmentedTabs(
                 ScheduleCalendarRange.allCases,
                 selected: window.range,
+                separated: true,
                 label: { $0.label },
                 identifier: { "schedule-calendar-range-\($0.rawValue)" },
                 select: { onChangeWindow(window.switching(to: $0, calendar: calendar)) }

@@ -5,6 +5,35 @@ import SwiftUI
 import XCTest
 
 final class MobileDesignTests: XCTestCase {
+    @MainActor
+    func testSeparatedScheduleTabsRevealEightPointGapsWithoutChangingDefaultTabs() throws {
+        let ranges = ScheduleCalendarRange.allCases
+        for theme in [ColorScheme.light, .dark] {
+            for selection in ranges {
+                for separated in [false, true] {
+                    let tabs = AgentFlowSegmentedTabs(
+                        ranges, selected: selection, separated: separated,
+                        label: { $0.label }, identifier: { $0.rawValue }, select: { _ in }
+                    )
+                    let renderer = ImageRenderer(content: tabs.frame(width: 240).environment(\.colorScheme, theme))
+                    renderer.scale = 1
+                    let image = try XCTUnwrap(renderer.cgImage)
+                    XCTAssertEqual(image.width, 240)
+                    XCTAssertGreaterThanOrEqual(image.height, 44)
+                    let context = try XCTUnwrap(CGContext(
+                        data: nil, width: image.width, height: 1, bitsPerComponent: 8,
+                        bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                    ))
+                    context.draw(image, in: CGRect(x: 0, y: -image.height / 2, width: image.width, height: image.height))
+                    let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+                    let transparent = (4..<236).filter { bytes[$0 * 4 + 3] == 0 }
+                    XCTAssertEqual(transparent, separated ? Array(76..<84) + Array(156..<164) : [])
+                }
+            }
+        }
+    }
+
     // MARK: - SVG glyphs
 
     @MainActor

@@ -121,13 +121,22 @@ public struct AgentFlowSegmentedTabs<Item: Hashable>: View {
     @Environment(\.colorScheme) private var scheme
     private let items: [Item]
     private let selection: Item
+    private let separated: Bool
     private let label: (Item) -> String
     private let identifier: (Item) -> String
     private let select: (Item) -> Void
 
-    public init(_ items: [Item], selected: Item, label: @escaping (Item) -> String, identifier: @escaping (Item) -> String, select: @escaping (Item) -> Void) {
+    public init(
+        _ items: [Item],
+        selected: Item,
+        separated: Bool = false,
+        label: @escaping (Item) -> String,
+        identifier: @escaping (Item) -> String,
+        select: @escaping (Item) -> Void
+    ) {
         self.items = items
         selection = selected
+        self.separated = separated
         self.label = label
         self.identifier = identifier
         self.select = select
@@ -135,16 +144,23 @@ public struct AgentFlowSegmentedTabs<Item: Hashable>: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: scheme)
-        HStack(spacing: AgentFlowSpace.u1) {
+        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.sm)
+        HStack(spacing: separated ? AgentFlowSpace.u2 : AgentFlowSpace.u1) {
             ForEach(items, id: \.self) { item in
                 let active = selection == item
+                let inactiveFill = separated ? palette.s1 : Color.clear
                 Button { select(item) } label: {
                     Text(label(item))
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(active ? palette.accentTintInk : palette.fg2)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
-                        .background(active ? palette.accentTint : Color.clear, in: RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
+                        .background(active ? palette.accentTint : inactiveFill, in: shape)
+                        .overlay {
+                            if separated {
+                                shape.strokeBorder(active ? palette.accent : palette.line, lineWidth: AgentFlowBorder.hairline)
+                            }
+                        }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(TactilePillButtonStyle())
@@ -153,7 +169,7 @@ public struct AgentFlowSegmentedTabs<Item: Hashable>: View {
             }
         }
         .padding(AgentFlowSpace.u1)
-        .background(palette.s1, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
+        .background(separated ? Color.clear : palette.s1, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
     }
 }
 
