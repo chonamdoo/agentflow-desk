@@ -43,6 +43,15 @@ pub(super) const ROWS: &[Row] = &[
         },
     },
     Row {
+        capability: Capability::PersonalDeviceQuery,
+        routes: &[
+            route(Verb::Post, "/api/personal-connections/device/query"),
+            route(Verb::Get, "/api/personal-connections/device/pending"),
+            route(Verb::Post, "/api/personal-connections/device/respond"),
+        ],
+        state: |ctx| ctx.personal_device_query_state(),
+    },
+    Row {
         capability: Capability::ConnectorsRuntime,
         routes: &[
             route(Verb::Post, "/api/connectors/*/test"),

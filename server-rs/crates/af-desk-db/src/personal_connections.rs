@@ -5,6 +5,7 @@ use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 use crate::{DbError, DeskDb};
 
 pub mod chat;
+pub mod device;
 mod management;
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
@@ -127,6 +128,7 @@ fn install_schema(conn: &Connection) -> Result<(), DbError> {
                 account = NULL, connector = NULL WHERE connector = OLD.id AND status = 'active';
         END;"
     )?;
+    device::install_schema(conn)?;
     Ok(())
 }
 
