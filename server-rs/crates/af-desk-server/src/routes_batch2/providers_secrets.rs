@@ -43,8 +43,8 @@ use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::setup_status::{
-    CommandRun, LOGIN_EXPIRY_WARNING_DAYS, SetupProbeEnv, contains_ascii_ci, expires_within,
-    find_executable, format_run_detail, parse_claude_auth, parse_codex_login,
+    CommandRun, SetupProbeEnv, contains_ascii_ci, find_executable, format_run_detail,
+    parse_codex_login,
 };
 
 fn direct_api_account_rejection(
@@ -2294,6 +2294,7 @@ fn remove_probe_entry(data_dir: &Path, account_id: &str) {
     {
         let _ = write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded);
     }
+    crate::providers::claude_auth::remove_claude_auth_record(data_dir, account_id);
 }
 
 fn indicates_needs_login(output: &str) -> bool {
@@ -2463,67 +2464,9 @@ async fn probe_subscription_cli_account(
             }
         }
         SupportedProvider::Claude => {
-            let (extra_env, env_remove) = match resolve_cli_probe_env(provider, account, data_dir) {
-                Ok(pair) => pair,
-                Err(msg) => return AccountProbeSnapshot::error(redact_sensitive_text(&msg)),
-            };
-            let run = run_account_cli_command(
-                &bin,
-                &["auth", "status"],
-                env,
-                &extra_env,
-                &env_remove,
-                desc.account_env.profile_dir.env_var_name(),
-            )
-            .await;
-            if run.timed_out {
-                return AccountProbeSnapshot::error(
-                    "Claude Code 로그인 상태 확인 시간이 초과되었습니다".to_string(),
-                );
-            }
-            if run.spawn_error.is_some() {
-                return AccountProbeSnapshot::error(format_run_detail("claude auth status", &run));
-            }
-            if let Some(auth) = parse_claude_auth(&run.stdout) {
-                if !auth.logged_in {
-                    return AccountProbeSnapshot::needs_login(
-                        auth.account,
-                        auth.login_expires_at,
-                        "Claude Code 로그인이 필요합니다".to_string(),
-                    );
-                }
-                if expires_within(auth.login_expires_at.as_deref(), LOGIN_EXPIRY_WARNING_DAYS) {
-                    return AccountProbeSnapshot {
-                        auth_state: "expiring".to_string(),
-                        account_email: auth.account,
-                        login_expires_at: auth.login_expires_at,
-                        last_checked_at: now_iso(),
-                        error_message: Some(
-                            "Claude Code 로그인이 곧 만료됩니다. 다시 로그인하세요".to_string(),
-                        ),
-                        quota_status: None,
-                    };
-                }
-                return AccountProbeSnapshot {
-                    auth_state: "ready".to_string(),
-                    account_email: auth.account,
-                    login_expires_at: auth.login_expires_at,
-                    last_checked_at: now_iso(),
-                    error_message: None,
-                    quota_status: None,
-                };
-            }
-            let combined = format!("{}\n{}", run.stdout, run.stderr);
-            if indicates_needs_login(&combined)
-                || (run.code == Some(1) && combined.trim().is_empty())
-            {
-                return AccountProbeSnapshot::needs_login(
-                    None,
-                    None,
-                    "Claude Code 로그인이 필요합니다".to_string(),
-                );
-            }
-            AccountProbeSnapshot::error(format_run_detail("claude auth status", &run))
+            crate::providers::claude_auth::probe_claude_subscription_account(account, data_dir, env)
+                .await
+                .snapshot
         }
         SupportedProvider::Codex => {
             let (extra_env, env_remove) = match resolve_cli_probe_env(provider, account, data_dir) {
@@ -3681,7 +3624,16 @@ fn build_login_command_payload(
                 "profileDir": resolved.agy_home,
             }))
         }
-        ProfileDirEnv::ClaudeConfigDir | ProfileDirEnv::CodexHome => {
+        ProfileDirEnv::ClaudeConfigDir => {
+            let home_dir = resolve_user_home_dir(data_dir);
+            crate::providers::claude_auth::build_claude_login_command_payload(
+                account_id,
+                data_dir,
+                validated_profile_dir,
+                &home_dir,
+            )
+        }
+        ProfileDirEnv::CodexHome => {
             let env_key = desc.account_env.profile_dir.env_var_name();
             let mut env = BTreeMap::new();
             let mut env_keys = Vec::new();
@@ -4298,7 +4250,7 @@ set -eu
 [ "${{CLAUDE_CONFIG_DIR:-}}" = "{}/profiles/c-iso" ]
 if [ -f "$CLAUDE_CONFIG_DIR/expiring" ]; then
   IFS= read -r EXP < "$CLAUDE_CONFIG_DIR/expiring"
-  printf '{{"loggedIn":true,"email":"exp@example.com","loginExpiresAt":"%s"}}\n' "$EXP"
+  printf '{{"loggedIn":true,"email":"ok@example.com","loginExpiresAt":"%s"}}\n' "$EXP"
   exit 0
 fi
 if [ -f "$CLAUDE_CONFIG_DIR/ready" ]; then
@@ -4336,7 +4288,7 @@ exit 1
         )
         .await;
         assert_eq!(expiring.auth_state, "expiring");
-        assert_eq!(expiring.account_email.as_deref(), Some("exp@example.com"));
+        assert_eq!(expiring.account_email.as_deref(), Some("ok@example.com"));
 
         std::fs::remove_file(iso_dir.join("expiring")).unwrap();
         std::fs::write(iso_dir.join("ready"), "1").unwrap();

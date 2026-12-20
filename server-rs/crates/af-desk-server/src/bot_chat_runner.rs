@@ -2917,7 +2917,7 @@ pub(crate) async fn resolve_account_runtime_env(
     let mut env = resolve_account_extra_env(data_dir, &norm_provider, profile_dir);
     let mut env_remove = Vec::new();
     let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        if subscription_only {
+        if subscription_only || norm_provider == SupportedProvider::Claude.id() {
             env_remove = provider_subscription_env_removals(&norm_provider, false);
         }
         return Ok(ProviderAccountRuntimeEnv { env, env_remove });
@@ -3010,7 +3010,9 @@ pub(crate) async fn resolve_account_runtime_env(
             &api_key,
             endpoint,
         )?;
-    } else if subscription_only {
+    } else if subscription_only
+        || (norm_provider == SupportedProvider::Claude.id() && auth_mode != Some("api_key"))
+    {
         env_remove = provider_subscription_env_removals(&norm_provider, is_isolated_dir);
     } else if auth_mode == Some("subscription_cli") && is_isolated_dir {
         env_remove.extend(provider_isolated_subscription_env_removals(&norm_provider));

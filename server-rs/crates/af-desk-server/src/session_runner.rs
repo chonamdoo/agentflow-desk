@@ -3345,6 +3345,34 @@ pub(crate) async fn resolve_session_account_isolation_for_state(
     .await
 }
 
+#[cfg(any(test, feature = "test-support"))]
+fn claude_preflight_probe_env(
+    state: &Batch3State,
+    data_dir: &Path,
+) -> crate::setup_status::SetupProbeEnv {
+    if let Some(exec_env) = state
+        .test_provider_exec_env
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        return crate::setup_status::SetupProbeEnv::for_isolated_path(
+            exec_env.bin_dir,
+            exec_env.home_dir,
+            crate::setup_status::DEFAULT_COMMAND_TIMEOUT,
+        );
+    }
+    crate::setup_status::SetupProbeEnv::for_production(data_dir)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn claude_preflight_probe_env(
+    _state: &Batch3State,
+    data_dir: &Path,
+) -> crate::setup_status::SetupProbeEnv {
+    crate::setup_status::SetupProbeEnv::for_production(data_dir)
+}
+
 async fn resolve_session_account_isolation_with_agy_home(
     db: &Arc<DeskDb>,
     data_dir: &Path,
@@ -3454,7 +3482,11 @@ async fn resolve_session_account_isolation_with_agy_home(
     } else {
         BTreeMap::new()
     };
-    let mut env_remove = if subscription_only {
+    let is_claude_subscription = desc.account_env.profile_dir == ProfileDirEnv::ClaudeConfigDir
+        && matched
+            .as_ref()
+            .is_none_or(|a| a.get("authMode").and_then(Value::as_str) != Some("api_key"));
+    let mut env_remove = if subscription_only || is_claude_subscription {
         let isolated = matched
             .as_ref()
             .is_some_and(|a| a["profileIsolation"] == "isolated_dir");
@@ -8984,6 +9016,61 @@ pub fn spawn_session_turn_with_provenance(
             env: account_env,
             env_remove: account_env_remove,
         };
+        let claude_turn_auth_generation = if provider == SupportedProvider::Claude
+            && !runtime_account_env.env.contains_key("ANTHROPIC_API_KEY")
+        {
+            if let Some(ref aid) = resolved_account_id
+                && crate::providers::claude_auth::should_run_live_claude_preflight(&data_dir, aid)
+            {
+                let aid_lookup = aid.clone();
+                let maybe_acc = run_db(&db, move |d| d.get_provider_account(&aid_lookup))
+                    .await
+                    .ok();
+                if let Some(acc) = maybe_acc
+                    && acc.get("authMode").and_then(Value::as_str) != Some("api_key")
+                {
+                    let probe_env = claude_preflight_probe_env(&state, &data_dir);
+                    match crate::providers::claude_auth::preflight_claude_subscription_turn(
+                        &acc, &data_dir, &probe_env,
+                    )
+                    .await
+                    {
+                        Ok(preflight) => Some((aid.clone(), preflight.auth_generation)),
+                        Err(pre_err) => {
+                            let session_lock = state.session_lock(&session.id);
+                            let _session_guard = session_lock.lock().await;
+                            if finish_active_turn_handle(
+                                &state,
+                                &session.id,
+                                &turn_id,
+                                &mut cancel_rx,
+                            ) {
+                                return;
+                            }
+                            fail_turn_and_notify(
+                                &db,
+                                &realtime,
+                                &turn,
+                                pre_err.code,
+                                &pre_err.message,
+                                None,
+                                None,
+                            )
+                            .await;
+                            drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id)
+                                .await;
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let session_work_items_mcp = if let Some(scope) =
             crate::work_items::SessionMcpScope::resolve(
                 should_attach_session_work_items_mcp(&session, permission),
@@ -10527,6 +10614,19 @@ pub fn spawn_session_turn_with_provenance(
                 }
             }
             Err(error) => {
+                if let Some((ref aid, started_gen)) = claude_turn_auth_generation {
+                    let failure_class = crate::providers::claude_auth::classify_claude_turn_error(
+                        error.code,
+                        &error.message,
+                        None,
+                    );
+                    let _ = crate::providers::claude_auth::record_claude_turn_auth_failure(
+                        &data_dir,
+                        aid,
+                        started_gen,
+                        failure_class,
+                    );
+                }
                 if error.code == "session_not_found"
                     && session.resume_token.is_some()
                     && !stale_resume_cleared

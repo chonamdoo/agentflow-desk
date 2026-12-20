@@ -1135,6 +1135,7 @@ pub fn parse_version(output: &str) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 pub(crate) struct ClaudeAuth {
     pub(crate) logged_in: bool,
     pub(crate) auth_method: Option<String>,
@@ -1142,31 +1143,14 @@ pub(crate) struct ClaudeAuth {
     pub(crate) login_expires_at: Option<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn parse_claude_auth(stdout: &str) -> Option<ClaudeAuth> {
-    let raw: Value = serde_json::from_str(stdout.trim()).ok()?;
-    let logged_in = raw.get("loggedIn")?.as_bool()?;
-    let auth_method = raw
-        .get("authMethod")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let account = raw
-        .get("email")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-    let login_expires_at = raw
-        .get("loginExpiresAt")
-        .and_then(Value::as_str)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc).to_rfc3339());
+    let status = crate::providers::claude_auth::parse_claude_auth_status(stdout)?;
     Some(ClaudeAuth {
-        logged_in,
-        auth_method,
-        account,
-        login_expires_at,
+        logged_in: status.logged_in,
+        auth_method: status.auth_method,
+        account: status.email,
+        login_expires_at: status.login_expires_at,
     })
 }
 
@@ -1370,6 +1354,7 @@ mod tests {
         assert!(!claude_out.logged_in);
         assert_eq!(claude_out.auth_method.as_deref(), Some("none"));
         assert_eq!(claude_out.account, None);
+        assert_eq!(claude_out.login_expires_at, None);
 
         assert_eq!(
             parse_version("codex-cli 0.177.1").as_deref(),
