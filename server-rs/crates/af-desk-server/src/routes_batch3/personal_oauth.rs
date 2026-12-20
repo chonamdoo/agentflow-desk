@@ -44,6 +44,7 @@ enum Error {
     Denied,
     NoRefresh,
     Revoked,
+    AccountMismatch,
 }
 
 impl Error {
@@ -61,13 +62,14 @@ impl Error {
             Self::Scope => (StatusCode::FORBIDDEN, "insufficient_scope"),
             Self::Denied => (StatusCode::FORBIDDEN, "owner_required"),
             Self::NoRefresh => (StatusCode::CONFLICT, "refresh_missing"),
+            Self::AccountMismatch => (StatusCode::CONFLICT, "account_mismatch"),
             Self::Revoked => (StatusCode::CONFLICT, "grant_revoked"),
         };
         ctx.err(status, code, "Personal account request failed")
     }
 }
 
-type PendingRefresh = std::sync::Weak<tokio::sync::OnceCell<ResultOf<Value>>>;
+type PendingRefresh = std::sync::Weak<tokio::sync::watch::Receiver<Option<ResultOf<Value>>>>;
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -482,7 +484,7 @@ async fn update(ctx: &Batch3Context<'_>, mut grant: Grant, data: Value) -> Resul
     let identity: Value = serde_json::from_slice(&reply.body).map_err(|_| Error::Temporary)?;
     let subject = token_text(&identity["sub"])?;
     if subject.len() > 255 || (!grant.subject.is_empty() && grant.subject != subject) {
-        return Err(Error::Changed);
+        return Err(Error::AccountMismatch);
     }
     grant.subject = subject.into();
     Ok(grant)
@@ -583,7 +585,7 @@ async fn complete(
 }
 
 async fn refresh(ctx: &Batch3Context<'_>, link: &Link, vault: &ServerVault) -> ResultOf<Value> {
-    let shared = {
+    let (shared, leader) = {
         let mut pending = ctx
             .state
             .personal_oauth
@@ -592,17 +594,26 @@ async fn refresh(ctx: &Batch3Context<'_>, link: &Link, vault: &ServerVault) -> R
             .map_err(|_| Error::Temporary)?;
         pending.retain(|_, v| v.strong_count() > 0);
         if let Some(current) = pending.get(link).and_then(std::sync::Weak::upgrade) {
-            current
+            (current, None)
         } else {
-            let current = Arc::new(tokio::sync::OnceCell::new());
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            let current = Arc::new(rx);
             pending.insert(link.clone(), Arc::downgrade(&current));
-            current
+            (current, Some(tx))
         }
     };
-    let result = shared
-        .get_or_init(|| refresh_once(ctx, link, vault))
-        .await
-        .clone()?;
+    let result = if let Some(tx) = leader {
+        let result = refresh_once(ctx, link, vault).await;
+        tx.send_replace(Some(result.clone()));
+        result?
+    } else {
+        let mut waiter = shared.as_ref().clone();
+        let reply = waiter
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| Error::Temporary)?;
+        reply.clone().ok_or(Error::Temporary)??
+    };
     ctx.db
         .with_current_oauth(link, || result)
         .map_err(|_| Error::Changed)
@@ -663,7 +674,14 @@ async fn refresh_once(
         result => result?,
     };
     let grant = match update(ctx, grant, response).await {
-        Err(error @ (Error::Scope | Error::Changed | Error::Expired)) => {
+        Err(error @ (Error::Scope | Error::Expired)) => {
+            ctx.db
+                .suspend_personal_oauth(link)
+                .map_err(|_| Error::Changed)?;
+            ctx.state.personal_reads.clear_connection(&link.id);
+            return Err(error);
+        }
+        Err(error @ Error::AccountMismatch) => {
             disable(ctx, link, vault)?;
             return Err(error);
         }

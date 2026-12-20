@@ -253,7 +253,7 @@ async fn provider(server: &RunningServer) -> Arc<Provider> {
                                         status = 503;
                                         json!({"error":"MOCK_ACCESS_OUTAGE"})
                                     } else {
-                                        let mut output = json!({"token_type":"Bearer","access_token":format!("MOCK_ACCESS_{code}"),"scope":if code=="partial"{"openid"}else{"openid https://www.googleapis.com/auth/gmail.readonly"},"expires_in":if refreshing{3600}else{20}});
+                                        let mut output = json!({"token_type":"Bearer","access_token":format!("MOCK_ACCESS_{}",if refreshing && code=="mismatch"{"other"}else{code}),"scope":if code=="partial" || (refreshing && code=="reduced"){"openid"}else{"openid https://www.googleapis.com/auth/gmail.readonly"},"expires_in":if refreshing{3600}else{20}});
                                         if !refreshing && code != "absent" {
                                             output["refresh_token"] =
                                                 json!(format!("MOCK_REFRESH_{code}"));
@@ -587,13 +587,89 @@ async fn legacy_connectors_stay_separate_and_stop_epoch_invalidates_a_pending_re
     );
     db.set_estop_with_expired_approvals(true).unwrap();
     db.set_estop_with_expired_approvals(false).unwrap();
-    assert!(
-        post(&srv, "new", "complete", completion(&flow))
-            .await
-            .0
-            .is_client_error()
-    );
+    let stopped = post(&srv, "new", "complete", completion(&flow)).await;
+    assert_eq!(stopped.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(stopped.1["error"]["code"], "invalid_oauth_input");
     assert_eq!(stats.exchanges.load(Ordering::SeqCst), 0);
+    drop(db);
+    srv.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn personal_source_is_not_a_legacy_poll_target_and_partial_refresh_keeps_revocation() {
+    let root = temp_root("oauth-partial");
+    let (srv, _, dir) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let stats = provider(&srv).await;
+    let db = af_desk_db::DeskDb::open(&dir.join("agentflow.db"), None).unwrap();
+    let target = link(&srv, "private", "reduced", false).await;
+    assert!(
+        db.get_connector_runtime_record("private")
+            .unwrap()
+            .is_none()
+    );
+    assert!(db.list_connectors_rich().unwrap().is_empty());
+    assert!(!db.delete_connector("private").unwrap());
+    assert!(
+        db.upsert_connector_with_vault_meta(
+            &json!({"id":"private","kind":"gmail","state":"connected"}),
+            None,
+            None,
+            None
+        )
+        .is_err()
+    );
+    let who = db.oauth_owner(false).unwrap();
+    assert!(
+        db.link_personal_google(&who, "private", "different", None, |_| panic!())
+            .is_err()
+    );
+    let id = target["connectionId"].as_str().unwrap();
+    db.create_bot(&json!({"botId":"bot-conn-pa","slug":"bot-conn-pa","displayName":"Connector Bot","agentHarness":"codex","subagentConfig":{"mode":"off"}})).unwrap();
+    let principal = af_desk_db::personal_connections::ReadPrincipal {
+        owner: who.account,
+        device: "local".into(),
+        bot: "bot-conn-pa".into(),
+        context: af_desk_db::personal_connections::ReadContext::Direct("private".into()),
+    };
+    db.set_personal_read_permission(id, &principal, "mail.list", true)
+        .unwrap();
+    let permit = db
+        .with_personal_read(id, &principal, "mail.list", None, |p| p)
+        .unwrap();
+    assert_eq!(permit.account, "reduced");
+    assert_eq!(permit.kind, "gmail");
+    let old = consent(&srv, "private", &target).await;
+    let response = post(&srv, "private", "refresh", target.clone()).await;
+    assert_eq!(response.1["error"]["code"], "insufficient_scope");
+    assert_eq!(
+        post(&srv, "private", "revoke", old).await.0,
+        StatusCode::CONFLICT
+    );
+    assert!(
+        db.with_personal_read(id, &principal, "mail.list", None, |_| ())
+            .is_err()
+    );
+    assert!(
+        db.set_personal_read_permission(id, &principal, "mail.list", true)
+            .is_err()
+    );
+    let confirm = consent(&srv, "private", &target).await;
+    assert_eq!(
+        post(&srv, "private", "revoke", confirm).await.1["remote"],
+        "accepted"
+    );
+    assert_eq!(stats.revokes.load(Ordering::SeqCst), 1);
+    let swapped = link(&srv, "swap", "mismatch", false).await;
+    assert_eq!(
+        post(&srv, "swap", "refresh", swapped.clone()).await.1["error"]["code"],
+        "account_mismatch"
+    );
+    assert_eq!(
+        post(&srv, "swap", "revoke-preview", swapped).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(stats.revokes.load(Ordering::SeqCst), 1);
     drop(db);
     srv.shutdown().await;
     fs::remove_dir_all(root).unwrap();

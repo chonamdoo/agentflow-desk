@@ -1,6 +1,6 @@
 use crate::{
     DbError, DeskDb,
-    write::{new_uuid, now_millis},
+    write::new_uuid,
     write_bots::{estop_epoch_on_conn, is_estop_on_conn},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -45,34 +45,47 @@ fn validate(tx: &Connection, who: &Owner) -> Result<(), DbError> {
 
 fn source(tx: &Connection, owner: &Owner, connector: &str) -> Result<Option<String>, DbError> {
     validate(tx, owner)?;
-    let found: Option<Option<String>> = tx
+    let reserved: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM external_connectors WHERE id=?1)
+         OR EXISTS(SELECT 1 FROM personal_oauth_sources WHERE connector=?1 AND (owner<>?2 OR binding<>?3))",
+        params![connector, owner.account, owner.binding], |row|row.get(0))?;
+    if reserved {
+        return Err(changed());
+    }
+    Ok(tx
         .query_row(
-            "SELECT s.instance FROM external_connectors e
-        LEFT JOIN personal_oauth_sources s ON s.connector=e.id AND s.owner=?1 AND s.binding=?2
-        AND e.kind='gmail' AND e.state='connected' AND e.vault_ref IS NULL WHERE e.id=?3",
-            params![owner.account, owner.binding, connector],
+            "SELECT instance FROM personal_oauth_sources WHERE connector=?1",
+            [connector],
             |row| row.get(0),
         )
-        .optional()?;
-    match found {
-        Some(None) => Err(changed()),
-        other => Ok(other.flatten()),
-    }
+        .optional()?)
 }
 
 fn lookup(tx: &Connection, who: &Owner, connector: &str, id: &str) -> Result<Link, DbError> {
     source(tx, who, connector)?.ok_or_else(changed)?;
-    tx.query_row("SELECT c.account,c.version FROM personal_connections c JOIN external_connectors e ON e.id=c.connector
+    tx.query_row(
+        "SELECT c.account,c.version FROM personal_connections c
         WHERE c.id=?1 AND c.connector=?2 AND c.status='active' AND c.owner=?3 AND c.binding=?4
-        AND e.kind='gmail' AND e.state='connected'",params![id,connector,who.account,who.binding],
-        |row|Ok(Link{id:id.to_owned(),connector:connector.to_owned(),subject:row.get(0)?,version:row.get(1)?,owner:who.clone()}))
-        .optional()?.ok_or_else(changed)
+        ",
+        params![id, connector, who.account, who.binding],
+        |row| {
+            Ok(Link {
+                id: id.to_owned(),
+                connector: connector.to_owned(),
+                subject: row.get(0)?,
+                version: row.get(1)?,
+                owner: who.clone(),
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(changed)
 }
 
 fn impact(tx: &Connection, target: Link) -> Result<Impact, DbError> {
     let mut statement = tx.prepare(
         "SELECT c.id,c.connector,c.version FROM personal_connections c
-        JOIN external_connectors e ON e.id=c.connector WHERE e.kind='gmail' AND c.status='active'
+        JOIN personal_oauth_sources s ON s.connector=c.connector WHERE c.status='active'
         AND c.owner=?1 AND c.binding=?2 AND c.account=?3 ORDER BY c.id",
     )?;
     let related = statement
@@ -134,15 +147,11 @@ impl DeskDb {
             if source(tx,owner,connector)?.as_deref()!=instance{return Err(changed());}
             let id=new_uuid();
             if instance.is_none(){
-            tx.execute("INSERT INTO external_connectors
-                (id,kind,label,transport_mode,state,config_json_nonsecret,cursor_json,allowlist_json,created_at,updated_at)
-                VALUES (?1,'gmail','Gmail','oauth_polling','connected','{}','{}','{\"ownerOnlyChat\":true}',?2,?2)
-                ",params![connector,now_millis()])?;
-            tx.execute("INSERT INTO personal_oauth_sources (connector,owner,binding,instance) VALUES (?1,?2,?3,?4)",
+            tx.execute("INSERT INTO personal_oauth_sources (connector,owner,binding,instance,kind) VALUES (?1,?2,?3,?4,'gmail')",
                 params![connector,owner.account,owner.binding,new_uuid()])?;
             }
             let n=tx.execute("INSERT INTO personal_connections(id,owner,binding,connector,account,status)
-                SELECT ?1,?2,?3,id,?5,'active' FROM external_connectors WHERE id=?4 AND kind='gmail' AND state='connected'
+                VALUES (?1,?2,?3,?4,?5,'active')
                 ON CONFLICT(connector,account) WHERE status='active' DO NOTHING",params![id,owner.account,owner.binding,connector,subject])?;
             if n!=1{return Err(changed());}
             save(&id)?;
@@ -151,7 +160,18 @@ impl DeskDb {
     }
 
     pub fn oauth_link(&self, owner: &Owner, connector: &str, id: &str) -> Result<Link, DbError> {
-        self.with_write_tx(|tx| lookup(tx, owner, connector, id))
+        self.with_write_tx(|tx| {
+            let link = lookup(tx, owner, connector, id)?;
+            let blocked: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            if blocked {
+                return Err(changed());
+            }
+            Ok(link)
+        })
     }
 
     pub fn with_current_oauth<T>(
@@ -164,6 +184,27 @@ impl DeskDb {
                 return Err(changed());
             }
             Ok(action())
+        })
+    }
+
+    pub fn suspend_personal_oauth(&self, link: &Link) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            if lookup(tx, &link.owner, &link.connector, &link.id)? != *link {
+                return Err(changed());
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO personal_oauth_suspended(connection_id) VALUES (?1)",
+                [&link.id],
+            )?;
+            tx.execute(
+                "UPDATE personal_connections SET version=version+1 WHERE id=?1",
+                [&link.id],
+            )?;
+            tx.execute(
+                "DELETE FROM personal_read_permissions WHERE connection_id=?1",
+                [&link.id],
+            )?;
+            Ok(())
         })
     }
 

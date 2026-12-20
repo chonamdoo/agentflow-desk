@@ -16,11 +16,27 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
             status TEXT NOT NULL CHECK (status IN ('active','pending','removed'))
         );
         CREATE TABLE IF NOT EXISTS personal_oauth_sources (
-            connector TEXT PRIMARY KEY NOT NULL REFERENCES external_connectors(id) ON DELETE CASCADE,
+            connector TEXT PRIMARY KEY NOT NULL,
+            kind TEXT NOT NULL CHECK(kind='gmail'),
             owner TEXT NOT NULL,
             binding TEXT NOT NULL,
             instance TEXT NOT NULL UNIQUE
         );
+        CREATE TRIGGER IF NOT EXISTS personal_source_reserved BEFORE INSERT ON external_connectors
+        WHEN EXISTS(SELECT 1 FROM personal_oauth_sources WHERE connector=NEW.id)
+        BEGIN
+            SELECT RAISE(ABORT, 'reserved personal source');
+        END;
+        CREATE TABLE IF NOT EXISTS personal_oauth_suspended (
+            connection_id TEXT PRIMARY KEY NOT NULL REFERENCES personal_connections(id) ON DELETE CASCADE
+        );
+        CREATE TRIGGER IF NOT EXISTS personal_source_cleanup AFTER UPDATE OF status ON personal_connections
+        WHEN OLD.status='active' AND NEW.status<>'active'
+        BEGIN
+            DELETE FROM personal_oauth_suspended WHERE connection_id=OLD.id;
+            DELETE FROM personal_oauth_sources WHERE connector=OLD.connector
+                AND NOT EXISTS (SELECT 1 FROM personal_connections WHERE connector=OLD.connector AND status='active');
+        END;
         CREATE INDEX IF NOT EXISTS personal_connection_source ON personal_connections(connector);
         CREATE UNIQUE INDEX IF NOT EXISTS personal_active_account
           ON personal_connections(connector, account) WHERE status='active';
@@ -163,6 +179,9 @@ impl DeskDb {
         }
         self.with_write_tx(|tx| {
             let binding = owner_binding(tx, &who.owner)?;
+            if allow && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=?1)",[id],|r|r.get::<_,bool>(0)
+            )? { return Err(denied()); }
             if tx.execute("UPDATE personal_connections SET version=version+1
                 WHERE id=?1 AND owner=?2 AND binding=?3 AND status='active'", params![id,who.owner,binding])? != 1 {
                 return Err(missing());
@@ -197,13 +216,16 @@ impl DeskDb {
                 return Err(missing());
             }
             let permit = tx.query_row(
-                "SELECT c.connector, e.kind, c.account, c.version
+                "SELECT c.connector, COALESCE(e.kind,s.kind), c.account, c.version
                  FROM personal_connections c
                  JOIN personal_read_permissions p ON p.connection_id=c.id
-                 JOIN external_connectors e ON e.id=c.connector AND e.state='connected'
+                 LEFT JOIN external_connectors e ON e.id=c.connector AND e.state='connected'
+                 LEFT JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
                  JOIN bots b ON b.bot_id=p.bot AND b.state='active'
                     AND b.policy_epoch=p.policy_epoch AND b.binding_generation=p.binding_generation
                  WHERE c.id=?1 AND c.owner=?2 AND c.binding=?3 AND c.status='active'
+                    AND ((e.id IS NOT NULL) <> (s.instance IS NOT NULL))
+                    AND NOT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=c.id)
                     AND p.device=?4 AND p.bot=?5 AND p.context_kind=?6 AND p.context_id=?7 AND p.operation=?8",
                 params![id,who.owner,binding,who.device,who.bot,kind,context,operation],
                 |r| Ok(ReadPermit { connection: id.into(), connector: r.get(0)?, kind: r.get(1)?,
