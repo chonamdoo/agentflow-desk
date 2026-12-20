@@ -60,8 +60,7 @@ pub use crate::provider_update::version::{
     parse_cli_version_from_output, parse_strict_cli_version,
 };
 use crate::provider_update_auto::{
-    AutoUpdateCandidateSnapshot, AutoUpdateCandidateSource, AutoUpdateClock,
-    AutoUpdatePersistedState, FinishAutoUpdateTransition, PostUpdateProbeHook,
+    AutoUpdateCandidateSnapshot, AutoUpdatePersistedState, FinishAutoUpdateTransition,
     ProviderAutoUpdateContext, ProviderUpdateAuditEntry, UnifiedUpdateDecision,
     UnifiedUpdateDecisionInput, VerificationPhase, VerificationSnapshotInput, VersionOrder,
     append_audit_entry, apply_consent_re_enabled, apply_consent_revoked,
@@ -70,6 +69,10 @@ use crate::provider_update_auto::{
     decide_provider_update_v2, inspect_provider_busy_state, mark_auto_attempt_starting,
     parse_rfc3339_epoch_secs, reconcile_target_version, sha256_path_hash,
     unified_decision_rejection_response,
+};
+#[cfg(any(test, feature = "test-support"))]
+use crate::provider_update_auto::{
+    AutoUpdateCandidateSource, AutoUpdateClock, PostUpdateProbeHook,
 };
 use crate::providers::drivers::{
     ProcessGroupGuard, apply_isolated_env_clear, isolated_bin_dir_from_env,
