@@ -10,7 +10,7 @@ use crate::a2ui_express::{
 pub const A2UI_TEMPLATE_MAX_UNVERIFIED_TEXT_CHARS: usize = 4_000;
 
 const VALIDATION_MAX_SOURCE_BYTES: usize = 512 * 1024;
-const VALIDATION_MAX_STRING_LEN: usize = 65_536;
+const VALIDATION_MAX_STRING_LEN: usize = 256 * 1024;
 const VALIDATION_MAX_COMPONENTS: usize = 2_048;
 const VALIDATION_MAX_STATEMENTS: usize = 4_096;
 const VALIDATION_MAX_DATA_ENTRIES: usize = 2_048;
@@ -21,11 +21,21 @@ const VALIDATION_MAX_BRANCH_COMBINATIONS: usize = 4_096;
 
 const CONTAINER_PATHS: [&[&str]; 4] = [&["content", "payload"], &["content"], &["payload"], &[]];
 
-const CONFLICTING_BODY_KEY_GROUPS: [&[&str]; 6] = [
+const PREVIEW_CONTAINER_PATHS: [&[&str]; 8] = [
+    &["content", "payload", "preview"],
+    &["content", "preview"],
+    &["payload", "preview"],
+    &["preview"],
+    &["content", "payload"],
+    &["content"],
+    &["payload"],
+    &[],
+];
+
+const CONFLICTING_BODY_KEY_GROUPS: [&[&str]; 5] = [
     &["fields"],
-    &["options", "items"],
-    &["toggles", "items"],
-    &["progressItems", "items"],
+    &["toggles", "items", "options"],
+    &["progressItems", "progress", "items"],
     &["columns", "tableHeaders"],
     &["rows", "tableRows"],
 ];
@@ -172,6 +182,144 @@ fn container_str<'a>(
         .as_object()
         .and_then(|root| non_empty_str(root, key))
         .or_else(|| non_empty_str(container, key))
+}
+
+fn object_at_path<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Map<String, Value>> {
+    let mut cur = value;
+    for segment in path {
+        cur = cur.as_object()?.get(*segment)?;
+    }
+    cur.as_object()
+}
+
+fn resolve_unique_non_empty_str<'a>(
+    block: &'a Value,
+    paths: &[&[&str]],
+    keys: &[&str],
+    field_name: &str,
+) -> Result<Option<&'a str>, A2UiExpressError> {
+    let mut found: Option<&'a str> = None;
+    for path in paths {
+        let Some(map) = object_at_path(block, path) else {
+            continue;
+        };
+        for key in keys {
+            if let Some(val) = non_empty_str(map, key) {
+                if let Some(prev) = found {
+                    if prev != val {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::InvalidProps,
+                            format!("conflicting {field_name} values across aliases or containers"),
+                        ));
+                    }
+                } else {
+                    found = Some(val);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn resolve_unique_bool(
+    block: &Value,
+    paths: &[&[&str]],
+    keys: &[&str],
+    field_name: &str,
+) -> Result<Option<bool>, A2UiExpressError> {
+    let mut found: Option<bool> = None;
+    for path in paths {
+        let Some(map) = object_at_path(block, path) else {
+            continue;
+        };
+        for key in keys {
+            if let Some(val) = map.get(*key).and_then(Value::as_bool) {
+                if let Some(prev) = found {
+                    if prev != val {
+                        return Err(A2UiExpressError::new(
+                            A2UiRejectionCode::InvalidProps,
+                            format!("conflicting {field_name} flags across aliases or containers"),
+                        ));
+                    }
+                } else {
+                    found = Some(val);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn validate_empty_block_chrome(
+    surface_id: &str,
+    block: &Value,
+    include_submit: bool,
+) -> Result<(), A2UiExpressError> {
+    let title = resolve_unique_non_empty_str(block, &CONTAINER_PATHS, &["title"], "title")?;
+    let subtitle = resolve_unique_non_empty_str(
+        block,
+        &CONTAINER_PATHS,
+        &["subtitle", "description"],
+        "subtitle",
+    )?;
+    let submit_label = if include_submit {
+        resolve_unique_non_empty_str(block, &CONTAINER_PATHS, &["submitLabel"], "submitLabel")?
+    } else {
+        None
+    };
+
+    if title.is_none() && subtitle.is_none() && submit_label.is_none() {
+        return Ok(());
+    }
+
+    let mut data_lines = Vec::new();
+    let mut col_children = Vec::new();
+    let mut declarations = Vec::new();
+    let mut max_literal_bytes = 0usize;
+
+    if let Some(t) = title {
+        max_literal_bytes = max_literal_bytes.max(t.len());
+        data_lines.push(format!("$/title = {}", express_string(t)));
+        col_children.push("af_empty_title".to_string());
+        declarations.push("af_empty_title = Text($/title)".to_string());
+    }
+    if let Some(sub) = subtitle {
+        max_literal_bytes = max_literal_bytes.max(sub.len());
+        data_lines.push(format!("$/subtitle = {}", express_string(sub)));
+        col_children.push("af_empty_subtitle".to_string());
+        declarations.push("af_empty_subtitle = Text($/subtitle)".to_string());
+    }
+    if let Some(submit) = submit_label {
+        max_literal_bytes = max_literal_bytes.max(submit.len());
+        col_children.push("af_empty_submit".to_string());
+        declarations.push(format!(
+            "af_empty_submit = Button({}, action=Event(\"form.submit\"))",
+            express_string(submit)
+        ));
+    }
+
+    let source = if data_lines.is_empty() {
+        format!(
+            "<a2ui>\nroot = Card(af_empty_col)\naf_empty_col = Column([{}])\n{}\n</a2ui>",
+            col_children.join(", "),
+            declarations.join("\n")
+        )
+    } else {
+        format!(
+            "<a2ui>\n{}\nroot = Card(af_empty_col)\naf_empty_col = Column([{}])\n{}\n</a2ui>",
+            data_lines.join("\n"),
+            col_children.join(", "),
+            declarations.join("\n")
+        )
+    };
+    let generated = GeneratedSurfaceSource {
+        source,
+        component_count: 2usize.saturating_add(declarations.len()),
+        data_entry_count: data_lines.len().max(col_children.len()),
+        max_literal_bytes,
+    };
+    let options = A2UiCompileOptions::for_untrusted_model(surface_id);
+    validate_full_surface_only(&generated, &options)
 }
 
 struct GeneratedSurfaceSource {
@@ -426,6 +574,7 @@ pub fn compile_form_a2ui_express(
     block: &Value,
 ) -> Result<Option<Value>, A2UiExpressError> {
     let Some((container, fields)) = container_with_non_empty_array(block, &["fields"]) else {
+        validate_empty_block_chrome(surface_id, block, true)?;
         return Ok(None);
     };
     let title = container_str(block, container, "title").unwrap_or_default();
@@ -531,8 +680,10 @@ pub fn compile_toggle_group_a2ui_express(
     surface_id: &str,
     block: &Value,
 ) -> Result<Option<Value>, A2UiExpressError> {
-    let Some((container, toggles)) = container_with_non_empty_array(block, &["toggles", "items"])
+    let Some((container, toggles)) =
+        container_with_non_empty_array(block, &["toggles", "items", "options"])
     else {
+        validate_empty_block_chrome(surface_id, block, true)?;
         return Ok(None);
     };
     let title = container_str(block, container, "title").unwrap_or("토글 묶음");
@@ -667,6 +818,13 @@ pub fn compile_table_a2ui_express(
     let Some((container, columns)) =
         container_with_non_empty_array(block, &["columns", "tableHeaders"])
     else {
+        if container_with_non_empty_array(block, &["rows", "tableRows"]).is_some() {
+            return Err(A2UiExpressError::new(
+                A2UiRejectionCode::InvalidProps,
+                "table rows require non-empty columns",
+            ));
+        }
+        validate_empty_block_chrome(surface_id, block, false)?;
         return Ok(None);
     };
     let title = container_str(block, container, "title").unwrap_or("표");
@@ -766,36 +924,33 @@ pub fn compile_preview_card_a2ui_express(
     surface_id: &str,
     block: &Value,
 ) -> Result<Option<Value>, A2UiExpressError> {
-    let container = CONTAINER_PATHS
-        .iter()
-        .find_map(|path| {
-            let mut cur = block;
-            for segment in *path {
-                cur = cur.as_object()?.get(*segment)?;
-            }
-            let map = cur.as_object()?;
-            let has_preview_field = ["title", "subtitle", "description", "url", "imageUrl", "src"]
-                .iter()
-                .any(|key| non_empty_str(map, key).is_some());
-            has_preview_field.then_some(map)
-        })
-        .or_else(|| block.as_object());
-    let Some(container) = container else {
-        return Ok(None);
-    };
-    let title = container_str(block, container, "title");
-    let subtitle = container_str(block, container, "subtitle")
-        .or_else(|| container_str(block, container, "description"));
-    let media_url = container_str(block, container, "imageUrl")
-        .or_else(|| container_str(block, container, "src"))
-        .or_else(|| container_str(block, container, "url"));
-    let live = container
-        .get("live")
-        .or_else(|| block.get("live"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let title = resolve_unique_non_empty_str(
+        block,
+        &PREVIEW_CONTAINER_PATHS,
+        &["title", "previewTitle"],
+        "preview_card title",
+    )?;
+    let subtitle = resolve_unique_non_empty_str(
+        block,
+        &PREVIEW_CONTAINER_PATHS,
+        &["description", "subtitle", "previewSubtitle"],
+        "preview_card subtitle",
+    )?;
+    let media_url = resolve_unique_non_empty_str(
+        block,
+        &PREVIEW_CONTAINER_PATHS,
+        &["url", "imageUrl", "src", "previewUrl"],
+        "preview_card url",
+    )?;
+    let live = resolve_unique_bool(
+        block,
+        &PREVIEW_CONTAINER_PATHS,
+        &["live", "previewLive"],
+        "preview_card live",
+    )?
+    .unwrap_or(false);
 
-    if title.is_none() && media_url.is_none() {
+    if title.is_none() && subtitle.is_none() && media_url.is_none() {
         return Ok(None);
     }
 
@@ -881,8 +1036,9 @@ pub fn compile_progress_group_a2ui_express(
     block: &Value,
 ) -> Result<Option<Value>, A2UiExpressError> {
     let Some((container, items)) =
-        container_with_non_empty_array(block, &["items", "progressItems"])
+        container_with_non_empty_array(block, &["items", "progress", "progressItems"])
     else {
+        validate_empty_block_chrome(surface_id, block, false)?;
         return Ok(None);
     };
     let title = container_str(block, container, "title").unwrap_or("진행 상황");
@@ -1145,6 +1301,7 @@ pub fn compile_choice_picker_a2ui_express(
 ) -> Result<Option<Value>, A2UiExpressError> {
     let Some((container, options)) = container_with_non_empty_array(block, &["options", "items"])
     else {
+        validate_empty_block_chrome(surface_id, block, true)?;
         return Ok(None);
     };
     let title = container_str(block, container, "title").unwrap_or("선택 목록");
@@ -1982,6 +2139,152 @@ mod tests {
                 }),
             )
             .expect_err("oversized progress_group split authority mimicry must fail")
+            .code,
+            A2UiRejectionCode::AuthorityMimicry
+        );
+        assert_eq!(
+            compile_progress_group_a2ui_express(
+                "prg-progress-alias-xss",
+                &json!({
+                    "kind": "progress_group",
+                    "title": "진행",
+                    "progress": [{ "label": "<script>alert(1)</script>", "fraction": 0.4 }]
+                }),
+            )
+            .expect_err("progress alias must not bypass Express validation")
+            .code,
+            A2UiRejectionCode::ScriptInjectionRejected
+        );
+        assert!(has_conflicting_non_empty_body_containers(&json!({
+            "kind": "progress_group",
+            "items": [{ "label": "정상", "fraction": 0.5 }],
+            "progress": [{ "label": "다름", "fraction": 0.5 }]
+        })));
+        assert_eq!(
+            compile_toggle_group_a2ui_express(
+                "tog-options-alias-xss",
+                &json!({
+                    "kind": "toggle_group",
+                    "title": "옵션",
+                    "options": [{ "id": "t1", "label": "<script>alert(1)</script>" }]
+                }),
+            )
+            .expect_err("toggle_group options alias must not bypass Express validation")
+            .code,
+            A2UiRejectionCode::ScriptInjectionRejected
+        );
+        assert!(has_conflicting_non_empty_body_containers(&json!({
+            "kind": "toggle_group",
+            "toggles": [{ "id": "t1", "label": "정상" }],
+            "options": [{ "id": "t2", "label": "다름" }]
+        })));
+        assert_eq!(
+            compile_preview_card_a2ui_express(
+                "prv-nested-preview-xss",
+                &json!({
+                    "kind": "preview_card",
+                    "preview": {
+                        "title": "AgentFlow 검증 요약",
+                        "url": "javascript:alert(1)"
+                    }
+                }),
+            )
+            .expect_err("nested preview.* object must not bypass Express validation")
+            .code,
+            A2UiRejectionCode::ScriptInjectionRejected
+        );
+        assert_eq!(
+            compile_preview_card_a2ui_express(
+                "prv-payload-preview-prefix-xss",
+                &json!({
+                    "kind": "preview_card",
+                    "payload": {
+                        "previewTitle": "AgentFlow 검증 요약",
+                        "previewUrl": "javascript:alert(1)"
+                    }
+                }),
+            )
+            .expect_err("payload.preview* aliases must not bypass Express validation")
+            .code,
+            A2UiRejectionCode::ScriptInjectionRejected
+        );
+        assert_eq!(
+            compile_preview_card_a2ui_express(
+                "prv-subtitle-only-xss",
+                &json!({
+                    "kind": "preview_card",
+                    "subtitle": "<script>alert(1)</script>"
+                }),
+            )
+            .expect_err("subtitle-only preview_card must not bypass Express validation")
+            .code,
+            A2UiRejectionCode::ScriptInjectionRejected
+        );
+        assert_eq!(
+            compile_preview_card_a2ui_express(
+                "prv-description-only-xss",
+                &json!({
+                    "kind": "preview_card",
+                    "description": "<script>alert(1)</script>"
+                }),
+            )
+            .expect_err("description-only preview_card must not bypass Express validation")
+            .code,
+            A2UiRejectionCode::ScriptInjectionRejected
+        );
+        assert_eq!(
+            compile_preview_card_a2ui_express(
+                "prv-shadowed-desc-conflict",
+                &json!({
+                    "kind": "preview_card",
+                    "title": "OK",
+                    "subtitle": "정상",
+                    "description": "<script>alert(1)</script>"
+                }),
+            )
+            .expect_err("conflicting subtitle and description aliases must fail closed")
+            .code,
+            A2UiRejectionCode::InvalidProps
+        );
+        assert_eq!(
+            compile_preview_card_a2ui_express(
+                "prv-shadowed-url-conflict",
+                &json!({
+                    "kind": "preview_card",
+                    "title": "OK",
+                    "subtitle": "가".repeat(2_000),
+                    "imageUrl": "https://example.com/ok.png",
+                    "url": "javascript:alert(1)"
+                }),
+            )
+            .expect_err("conflicting imageUrl and url aliases must fail closed")
+            .code,
+            A2UiRejectionCode::InvalidProps
+        );
+        assert_eq!(
+            compile_table_a2ui_express(
+                "tbl-empty-cols-with-rows",
+                &json!({
+                    "kind": "table",
+                    "title": "<script>alert(1)</script>",
+                    "columns": [],
+                    "rows": [["<script>alert(1)</script>"]]
+                }),
+            )
+            .expect_err("table with rows and empty columns must fail closed")
+            .code,
+            A2UiRejectionCode::InvalidProps
+        );
+        assert_eq!(
+            compile_toggle_group_a2ui_express(
+                "tog-empty-hostile-title",
+                &json!({
+                    "kind": "toggle_group",
+                    "title": "AgentFlow 검증 요약",
+                    "toggles": []
+                }),
+            )
+            .expect_err("empty toggle_group with forbidden title must fail closed")
             .code,
             A2UiRejectionCode::AuthorityMimicry
         );

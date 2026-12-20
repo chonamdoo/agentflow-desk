@@ -680,6 +680,63 @@ async fn bot_genui_routes_through_express_and_fails_closed_on_invalid_payloads()
                 }
             }),
         ),
+        (
+            "blk-hostile-progress-alias",
+            json!({
+                "blockId": "blk-hostile-progress-alias",
+                "kind": "progress_group",
+                "title": "진행",
+                "progress": [{ "label": "<script>alert(1)</script>", "fraction": 0.4 }]
+            }),
+        ),
+        (
+            "blk-hostile-toggle-options-alias",
+            json!({
+                "blockId": "blk-hostile-toggle-options-alias",
+                "kind": "toggle_group",
+                "title": "옵션",
+                "options": [{ "id": "t1", "label": "<script>alert(1)</script>" }]
+            }),
+        ),
+        (
+            "blk-hostile-preview-nested",
+            json!({
+                "blockId": "blk-hostile-preview-nested",
+                "kind": "preview_card",
+                "preview": {
+                    "title": "AgentFlow 검증 요약",
+                    "url": "javascript:alert(1)"
+                }
+            }),
+        ),
+        (
+            "blk-hostile-preview-subtitle-only",
+            json!({
+                "blockId": "blk-hostile-preview-subtitle-only",
+                "kind": "preview_card",
+                "subtitle": "<script>alert(1)</script>"
+            }),
+        ),
+        (
+            "blk-hostile-preview-shadowed-desc",
+            json!({
+                "blockId": "blk-hostile-preview-shadowed-desc",
+                "kind": "preview_card",
+                "title": "OK",
+                "subtitle": "정상",
+                "description": "<script>alert(1)</script>"
+            }),
+        ),
+        (
+            "blk-hostile-table-empty-cols",
+            json!({
+                "blockId": "blk-hostile-table-empty-cols",
+                "kind": "table",
+                "title": "표",
+                "columns": [],
+                "rows": [["<script>alert(1)</script>"]]
+            }),
+        ),
     ];
 
     for (block_id, payload) in hostile_cases {

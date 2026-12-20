@@ -104,16 +104,26 @@ fn check_bot_genui_metadata(body: &Value) -> Result<(), String> {
     Ok(())
 }
 
-const BOT_FLAT_BODY_KEYS: [&str; 9] = [
+const BOT_FLAT_BODY_KEYS: [&str; 10] = [
     "fields",
     "options",
     "items",
     "toggles",
+    "progress",
     "progressItems",
     "columns",
     "tableHeaders",
     "rows",
     "tableRows",
+];
+
+const BOT_FLAT_PREVIEW_SCALAR_KEYS: [&str; 6] = [
+    "previewTitle",
+    "previewSubtitle",
+    "previewUrl",
+    "imageUrl",
+    "src",
+    "url",
 ];
 
 fn has_flat_legacy_body_in_block(body: &Value) -> bool {
@@ -139,6 +149,22 @@ fn has_flat_legacy_body_in_block(body: &Value) -> bool {
                 .get(key)
                 .and_then(Value::as_array)
                 .is_some_and(|arr| !arr.is_empty())
+            {
+                return true;
+            }
+        }
+        if map
+            .get("preview")
+            .and_then(Value::as_object)
+            .is_some_and(|obj| !obj.is_empty())
+        {
+            return true;
+        }
+        for key in BOT_FLAT_PREVIEW_SCALAR_KEYS {
+            if map
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
             {
                 return true;
             }
