@@ -19,7 +19,23 @@ pub struct Turn {
     boot: String,
     generation: String,
     permit: ReadPermit,
-    detail: bool,
+    operation: Operation,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    List,
+    Detail,
+    Calendar,
+}
+
+impl Operation {
+    fn first(self) -> &'static str {
+        match self {
+            Self::List | Self::Detail => "mail.list",
+            Self::Calendar => "calendar.availability",
+        }
+    }
 }
 
 pub(super) fn check_conversation(
@@ -52,7 +68,8 @@ pub(super) fn check_turn(
     if who.bot != turn.bot
         || who.device != DEVICE
         || turn.permit != *p
-        || (operation != "mail.list" && !(turn.detail && operation == "mail.read"))
+        || (operation != turn.operation.first()
+            && !(turn.operation == Operation::Detail && operation == "mail.read"))
         || !tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM personal_chat_active WHERE singleton=1 AND generation=?1)",
             [&turn.generation],
@@ -80,7 +97,8 @@ impl DeskDb {
                 JOIN personal_connections c ON c.id=p.connection_id AND c.status='active'
                 JOIN personal_assist_install_owner o ON o.singleton=1 AND o.account_id=c.owner AND o.binding_id=c.binding
                 JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
-                WHERE p.device=?1 AND p.context_kind='direct' AND p.operation='mail.list'
+                WHERE p.device=?1 AND p.context_kind='direct' AND ((p.operation='mail.list' AND s.kind='gmail')
+                    OR (p.operation='calendar.availability' AND s.kind='google_calendar'))
                 AND NOT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=c.id)")?;
             let mut rows=query.query([DEVICE])?;
             while let Some(row)=rows.next()? {
@@ -112,7 +130,7 @@ impl DeskDb {
         id: &str,
         bot: &str,
         conversation: &str,
-        detail: bool,
+        operation: Operation,
     ) -> Result<ReadPrincipal, DbError> {
         let (owner, _) = self.personal_install_owner(false)?.ok_or_else(denied)?;
         self.with_write_tx(|tx| {
@@ -125,8 +143,8 @@ impl DeskDb {
                 bot: bot.into(),
                 context: ReadContext::Direct(conversation.into()),
             };
-            let permit = read_permit(tx, id, &who, "mail.list", None)?;
-            if detail {
+            let permit = read_permit(tx, id, &who, operation.first(), None)?;
+            if operation==Operation::Detail {
                 read_permit(tx, id, &who, "mail.read", Some(&permit))?;
             }
             who.context = ReadContext::Chat(Turn {
@@ -135,7 +153,7 @@ impl DeskDb {
                 boot: slot.boot,
                 generation:slot.generation,
                 permit,
-                detail,
+                operation,
             });
             Ok(who)
         })
@@ -172,10 +190,10 @@ impl DeskDb {
                 tx,
                 &turn.permit.connection,
                 who,
-                "mail.list",
+                turn.operation.first(),
                 Some(&turn.permit),
             )?;
-            if turn.detail {
+            if turn.operation == Operation::Detail {
                 read_permit(
                     tx,
                     &turn.permit.connection,

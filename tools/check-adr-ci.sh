@@ -199,6 +199,7 @@ SERVER_TEST_TARGETS=(
   "personal_gmail_read"
   "personal_workflow_read"
   "personal_chat_read"
+  "personal_calendar_availability"
   "personal_assist_e2e"
   "personal_assist_release_e2e"
   "bot_delete_resend_e2e"

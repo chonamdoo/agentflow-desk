@@ -29,6 +29,7 @@ use url::Url;
 
 type Reply = Response<Full<Bytes>>;
 type ResultOf<T> = Result<T, Error>;
+use crate::personal_connections::calendar;
 use rt::GMAIL_READ_SCOPE as READ;
 const TTL: Duration = Duration::from_secs(600);
 
@@ -87,6 +88,7 @@ use std::sync::{
 };
 
 struct Login {
+    kind: String,
     instance: Option<String>,
     cancelled: Arc<AtomicBool>,
     owner: Owner,
@@ -208,12 +210,13 @@ struct Start {
 
 async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Value> {
     let input: Start = serde_json::from_slice(ctx.body).map_err(|_| Error::Invalid)?;
-    if !input.personal || input.kind != "gmail" {
+    if !input.personal {
         return Err(Error::Invalid);
     }
+    let scope = required_scope(&input.kind)?;
     let instance = ctx
         .db
-        .personal_oauth_source(&owner, cid)
+        .google_source(&owner, cid, &input.kind)
         .map_err(|_| Error::Changed)?;
     let (client, secret) = rt::env_oauth_client_pair("gmail");
     let (client, secret) = match input.client_id {
@@ -248,7 +251,8 @@ async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Val
         .append_pair("response_type", "code")
         .append_pair("client_id", &client)
         .append_pair("redirect_uri", &redirect)
-        .append_pair("scope", &format!("openid {READ}"))
+        .append_pair("scope", &format!("openid {scope}"))
+        .append_pair("include_granted_scopes", "false")
         .append_pair("state", &nonce)
         .append_pair("access_type", "offline")
         .append_pair("prompt", "consent select_account")
@@ -268,7 +272,7 @@ async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Val
     if map.len() >= 64 {
         return Err(Error::Temporary);
     }
-    let response = json!({"state":nonce,"session":session.as_str(),"redirectUri":redirect,"authorizeUrl":url.as_str(),"expiresAt":now_millis()+600000,"scopes":["openid",READ],"mode":"loopback"});
+    let response = json!({"state":nonce,"session":session.as_str(),"redirectUri":redirect,"authorizeUrl":url.as_str(),"expiresAt":now_millis()+600000,"scopes":["openid",scope],"mode":"loopback"});
     let (tx, callback) = oneshot::channel();
     let state = nonce.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -289,6 +293,7 @@ async fn start(ctx: &Batch3Context<'_>, cid: &str, owner: Owner) -> ResultOf<Val
     map.insert(
         nonce,
         Login {
+            kind: input.kind,
             instance,
             cancelled,
             owner,
@@ -354,6 +359,8 @@ fn consume(
 }
 #[derive(Serialize, Deserialize)]
 struct Grant {
+    #[serde(default = "legacy_kind")]
+    kind: String,
     subject: String,
     client: String,
     secret: Option<String>,
@@ -438,6 +445,28 @@ fn token_text(value: &Value) -> ResultOf<&str> {
         .ok_or(Error::Temporary)
 }
 
+fn legacy_kind() -> String {
+    "gmail".into()
+}
+
+fn required_scope(kind: &str) -> ResultOf<&'static str> {
+    match kind {
+        "gmail" => Ok(READ),
+        "google_calendar" => Ok(calendar::SCOPE),
+        _ => Err(Error::Invalid),
+    }
+}
+
+fn valid_scopes(grant: &Grant) -> bool {
+    let Ok(scope) = required_scope(&grant.kind) else {
+        return false;
+    };
+    ["openid", scope]
+        .iter()
+        .all(|required| grant.scopes.iter().any(|v| v == required))
+        && (grant.kind != "google_calendar" || grant.scopes.len() == 2)
+}
+
 async fn update(ctx: &Batch3Context<'_>, mut grant: Grant, data: Value) -> ResultOf<Grant> {
     if !data["token_type"]
         .as_str()
@@ -464,10 +493,7 @@ async fn update(ctx: &Batch3Context<'_>, mut grant: Grant, data: Value) -> Resul
             .map(str::to_owned)
             .collect();
     }
-    if !["openid", READ]
-        .iter()
-        .all(|required| grant.scopes.iter().any(|value| value == required))
-    {
+    if !valid_scopes(&grant) {
         return Err(Error::Scope);
     }
     let url = endpoint(ctx, "https://openidconnect.googleapis.com/v1/userinfo");
@@ -502,7 +528,7 @@ impl Grant {
             .get_secret(&format!("personal.{}", link.id))
             .ok_or(Error::Expired)?;
         let grant: Self = serde_json::from_str(&raw).map_err(|_| Error::Storage)?;
-        if grant.subject != link.subject {
+        if grant.kind != link.kind || grant.subject != link.subject || !valid_scopes(&grant) {
             return Err(Error::Changed);
         }
         Ok(grant)
@@ -512,7 +538,7 @@ impl Grant {
     }
 }
 
-pub(crate) fn gmail_access(
+pub(crate) fn google_access(
     ctx: &Batch3Context<'_>,
     permit: &af_desk_db::personal_connections::ReadPermit,
 ) -> Result<Zeroizing<String>, crate::personal_connections::ReadError> {
@@ -522,7 +548,7 @@ pub(crate) fn gmail_access(
         .get_secret(&format!("personal.{}", permit.connection))
         .ok_or(ReadError::Reauthenticate)?;
     let grant: Grant = serde_json::from_str(&raw).map_err(|_| ReadError::Unavailable)?;
-    if grant.subject != permit.account || !grant.scopes.iter().any(|v| v == READ) {
+    if grant.subject != permit.account || grant.kind != permit.kind || !valid_scopes(&grant) {
         return Err(ReadError::Denied);
     }
     if grant.expires <= now_millis() {
@@ -542,7 +568,7 @@ async fn complete(
     };
     if ctx
         .db
-        .personal_oauth_source(owner, cid)
+        .google_source(owner, cid, &login.kind)
         .map_err(|_| Error::Changed)?
         != login.instance
     {
@@ -559,6 +585,7 @@ async fn complete(
     let grant = update(
         ctx,
         Grant {
+            kind: login.kind.clone(),
             subject: String::new(),
             client: login.client.clone(),
             secret: secret.map(str::to_owned),
@@ -575,9 +602,10 @@ async fn complete(
         return Err(Error::Expired);
     }
     let mut saved = None;
-    let result = ctx.db.link_personal_google(
+    let result = ctx.db.link_google_service(
         owner,
         cid,
+        &login.kind,
         &grant.subject,
         login.instance.as_deref(),
         |id| {

@@ -14,6 +14,7 @@ pub struct Owner {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Link {
+    pub kind: String,
     pub id: String,
     pub connector: String,
     pub subject: String,
@@ -61,10 +62,22 @@ fn source(tx: &Connection, owner: &Owner, connector: &str) -> Result<Option<Stri
         .optional()?)
 }
 
+fn source_kind(
+    tx: &Connection,
+    owner: &Owner,
+    connector: &str,
+    kind: &str,
+) -> Result<Option<String>, DbError> {
+    let instance = source(tx, owner, connector)?;
+    if !matches!(kind,"gmail"|"google_calendar") || (instance.is_some() &&
+        !tx.query_row("SELECT EXISTS(SELECT 1 FROM personal_oauth_sources WHERE connector=?1 AND kind=?2)",[connector,kind],|row|row.get::<_,bool>(0))?) {return Err(changed());}
+    Ok(instance)
+}
+
 fn lookup(tx: &Connection, who: &Owner, connector: &str, id: &str) -> Result<Link, DbError> {
     source(tx, who, connector)?.ok_or_else(changed)?;
     tx.query_row(
-        "SELECT c.account,c.version FROM personal_connections c
+        "SELECT c.account,c.version,s.kind FROM personal_connections c JOIN personal_oauth_sources s ON s.connector=c.connector
         WHERE c.id=?1 AND c.connector=?2 AND c.status='active' AND c.owner=?3 AND c.binding=?4
         ",
         params![id, connector, who.account, who.binding],
@@ -73,6 +86,7 @@ fn lookup(tx: &Connection, who: &Owner, connector: &str, id: &str) -> Result<Lin
                 id: id.to_owned(),
                 connector: connector.to_owned(),
                 subject: row.get(0)?,
+                kind: row.get(2)?,
                 version: row.get(1)?,
                 owner: who.clone(),
             })
@@ -129,10 +143,31 @@ impl DeskDb {
         self.with_write_tx(|tx| source(tx, owner, connector))
     }
 
+    pub fn google_source(
+        &self,
+        owner: &Owner,
+        connector: &str,
+        kind: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.with_write_tx(|tx| source_kind(tx, owner, connector, kind))
+    }
+
     pub fn link_personal_google(
         &self,
         owner: &Owner,
         connector: &str,
+        subject: &str,
+        instance: Option<&str>,
+        save: impl FnOnce(&str) -> Result<(), DbError>,
+    ) -> Result<String, DbError> {
+        self.link_google_service(owner, connector, "gmail", subject, instance, save)
+    }
+
+    pub fn link_google_service(
+        &self,
+        owner: &Owner,
+        connector: &str,
+        kind: &str,
         subject: &str,
         instance: Option<&str>,
         save: impl FnOnce(&str) -> Result<(), DbError>,
@@ -144,11 +179,11 @@ impl DeskDb {
             return Err(changed());
         }
         self.with_write_tx(|tx|{
-            if source(tx,owner,connector)?.as_deref()!=instance{return Err(changed());}
+            if source_kind(tx,owner,connector,kind)?.as_deref()!=instance{return Err(changed());}
             let id=new_uuid();
             if instance.is_none(){
-            tx.execute("INSERT INTO personal_oauth_sources (connector,owner,binding,instance,kind) VALUES (?1,?2,?3,?4,'gmail')",
-                params![connector,owner.account,owner.binding,new_uuid()])?;
+            tx.execute("INSERT INTO personal_oauth_sources (connector,owner,binding,instance,kind) VALUES (?1,?2,?3,?4,?5)",
+                params![connector,owner.account,owner.binding,new_uuid(),kind])?;
             }
             let n=tx.execute("INSERT INTO personal_connections(id,owner,binding,connector,account,status)
                 VALUES (?1,?2,?3,?4,?5,'active')

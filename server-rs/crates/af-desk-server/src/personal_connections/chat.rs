@@ -1,4 +1,4 @@
-use super::{ReadError, gmail, identifier};
+use super::{ReadError, calendar, gmail, identifier};
 use crate::{
     auth::IngressMode,
     routes_batch1::{db_error_response, run_db},
@@ -7,7 +7,10 @@ use crate::{
 };
 use af_desk_db::{
     DbError,
-    personal_connections::{ReadContext, ReadPrincipal, chat::DEVICE},
+    personal_connections::{
+        ReadContext, ReadPrincipal,
+        chat::{DEVICE, Operation},
+    },
 };
 use bytes::Bytes;
 use http::{Response, StatusCode};
@@ -71,7 +74,7 @@ fn failure(ctx: &Batch3Context<'_>, e: ReadError) -> Reply {
             return crate::capability::unavailable_response_with_message(
                 crate::capability::Capability::PersonalConnectorRead,
                 crate::capability::Reason::Disabled,
-                "Allow mail listing for this private conversation.",
+                "Allow this read for the private conversation.",
                 ctx.csp_host,
                 ctx.skip_csp,
             );
@@ -79,7 +82,7 @@ fn failure(ctx: &Batch3Context<'_>, e: ReadError) -> Reply {
         ReadError::Invalid => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_personal_chat",
-            "Check the account, private conversation and mail search.",
+            "Check the account, private conversation and query.",
         ),
         ReadError::Denied => (
             StatusCode::FORBIDDEN,
@@ -104,7 +107,7 @@ fn failure(ctx: &Batch3Context<'_>, e: ReadError) -> Reply {
         ReadError::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             "source_unavailable",
-            "Mail unavailable. Retry later.",
+            "Source unavailable. Retry later.",
         ),
     };
     ctx.err(status, code, message)
@@ -118,7 +121,10 @@ pub(crate) async fn permission(ctx: &Batch3Context<'_>) -> Reply {
         return failure(ctx, ReadError::Invalid);
     };
     if ctx.raw_query.is_some()
-        || !matches!(p.operation.as_str(), "mail.list" | "mail.read")
+        || !matches!(
+            p.operation.as_str(),
+            "mail.list" | "mail.read" | calendar::OP
+        )
         || !identifier(&p.connector_id)
         || !identifier(&p.bot_id)
         || !identifier(&p.conversation_id)
@@ -225,7 +231,7 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
         return failure(ctx, ReadError::Invalid);
     }
     let (search, target) = match r.operation.as_str() {
-        "mail.list" => (r.args.clone(), None),
+        "mail.list" | calendar::OP => (r.args.clone(), None),
         "mail.read" => {
             let Ok(d) = serde_json::from_value::<Detail>(r.args.clone()) else {
                 return failure(ctx, ReadError::Invalid);
@@ -240,16 +246,21 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
         }
         _ => return failure(ctx, ReadError::Invalid),
     };
-    if !gmail::valid_workflow_search(&search) {
+    if r.operation != calendar::OP && !gmail::valid_workflow_search(&search) {
         return failure(ctx, ReadError::Invalid);
     }
     let conversation = input.conversation_id.clone();
-    let detail = target.is_some();
+    let operation = match r.operation.as_str() {
+        calendar::OP => Operation::Calendar,
+        "mail.read" => Operation::Detail,
+        _ => Operation::List,
+    };
+    let connection = id.clone();
     let started = run_db(ctx.db, move |db| {
         if !db.personal_connector_available(&server)? {
             return Ok(None);
         }
-        db.begin_personal_chat(slot, &id, &bot, &conversation, detail)
+        db.begin_personal_chat(slot, &id, &bot, &conversation, operation)
             .map(Some)
     })
     .await;
@@ -258,32 +269,45 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
         Ok(None) => return failure(ctx, ReadError::Disabled),
         Err(e) => return db_error_response(e, &ctx.as_batch1()),
     };
-    let run = gmail::Run::new(ctx.state);
-    let page = match fetch(ctx, &run, &who, &r, "mail.list", search).await {
-        Ok(v) => v,
-        Err(e) => return failure(ctx, e),
-    };
-    let result = if let Some(target) = target {
-        let Some(selected) = selection(&page, target) else {
-            return ctx.err(
-                StatusCode::CONFLICT,
-                "mail_selection_required",
-                "Refresh the list and select one matching message.",
-            );
-        };
-        match fetch(ctx, &run, &who, &r, "mail.read", selected).await {
-            Ok(v) => v,
+    let result = if operation == Operation::Calendar {
+        match calendar::execute(ctx, &who, &connection, search).await {
+            Ok(answer) => answer,
             Err(e) => return failure(ctx, e),
         }
     } else {
-        page
+        let run = gmail::Run::new(ctx.state);
+        let page = match fetch(ctx, &run, &who, &r, "mail.list", search).await {
+            Ok(v) => v,
+            Err(e) => return failure(ctx, e),
+        };
+        if let Some(target) = target {
+            let Some(selected) = selection(&page, target) else {
+                return ctx.err(
+                    StatusCode::CONFLICT,
+                    "mail_selection_required",
+                    "Refresh the list and select one matching message.",
+                );
+            };
+            match fetch(ctx, &run, &who, &r, "mail.read", selected).await {
+                Ok(v) => v,
+                Err(e) => return failure(ctx, e),
+            }
+        } else {
+            page
+        }
     };
     let count = result["items"].as_array().map_or(0, Vec::len);
-    let summary = if result["status"] == "partial" {
+    let summary = if operation == Operation::Calendar {
+        if result["status"] == "partial" {
+            "기본 달력의 일정을 확인하지 못해 빈 시간을 확정할 수 없습니다.".to_owned()
+        } else {
+            format!("기본 달력에서 조건에 맞는 빈 시간 {count}개를 확인했습니다.")
+        }
+    } else if result["status"] == "partial" {
         format!("메일 {count}건을 확인했습니다. 일부 메일은 가져오지 못했습니다.")
     } else if !result["nextCursor"].is_null() {
         format!("메일 {count}건을 확인했습니다. 다음 페이지가 있습니다.")
-    } else if detail {
+    } else if operation == Operation::Detail {
         "다시 확인한 메일 한 건을 열었습니다.".to_owned()
     } else {
         format!("조건에 맞는 메일 {count}건을 확인했습니다.")
@@ -293,7 +317,12 @@ pub(crate) async fn execute(ctx: &Batch3Context<'_>, bot: String) -> Reply {
     let skip = ctx.skip_csp;
     match run_db(ctx.db, move |db| {
         db.finish_personal_chat(&who, || {
-            json_response_opts(StatusCode::OK, &answer, csp.as_deref(), skip)
+            crate::routes_batch3::connectors_runtime::with_no_store(json_response_opts(
+                StatusCode::OK,
+                &answer,
+                csp.as_deref(),
+                skip,
+            ))
         })
     })
     .await

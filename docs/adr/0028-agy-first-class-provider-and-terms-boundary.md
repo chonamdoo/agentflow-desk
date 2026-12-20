@@ -49,6 +49,8 @@
 | T5 | 자동 호출을 묶는다 | `agy usage`는 수동과 `300`초 캐시 하한(§7.1; 계약 §26.7 사용량 단일 정책의 기본 `60`초보다 긴 제공자 하한 우선)을 유지한다. 모델 목록은 수동. 세션 내부 CLI 자체 자동 갱신은 상수로 끄고(`AGY_CLI_DISABLE_AUTO_UPDATE=true`), 호스트 CLI 갱신은 계약 §32의 소유자 명시 수동·선택형(기본 OFF, 배포 후 24시간 유휴) 경계만 따른다 | 프로브가 캐시 수명 안에서 한 번만 실행된다는 시험(가짜 `agy`의 호출 횟수 파일) 및 세션 환경 변수 검증 |
 | T6 | 정체를 속이지 않는다 | `clientInfo`는 `agentflow-desk`(`agy_acp.rs:51-53`), af는 `agentflow` | 상수 시험. `--override_user_agent_name` 금지(T2) |
 
+T2에서 본인 캘린더의 빈 시간 조회(#2005)는 `server-rs/crates/af-desk-server/src/personal_connections/calendar.rs`에만 `https://www.googleapis.com/auth/calendar.freebusy`와 `https://www.googleapis.com/calendar/v3/freeBusy`를 정확히 허용한다. 다른 모듈, agy 함수, 경로·쿼리 추가와 대소문자 변경은 거절한다. 공유 달력 조회, 일정 생성과 초대는 허용하지 않는다.
+
 T2에서 개인 계정 연결은 별도로 검사한다(#2001). `server-rs/crates/af-desk-server/src/routes_batch3/personal_oauth.rs`에서만 계정 확인용 `https://openidconnect.googleapis.com/v1/userinfo`와 권한 취소용 `https://oauth2.googleapis.com/revoke`를 정확히 일치할 때 허용한다. 경로 추가, 쿼리 추가, 대소문자 변경은 거절한다. agy 모듈 안에서는 두 주소를 모두 차단한다. 기존 메일 읽기 범위와 토큰 교환 주소는 `connectors_runtime.rs`의 상수를 재사용한다.
 
 ## 3. 대안 및 영향 비교

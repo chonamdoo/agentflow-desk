@@ -18,6 +18,7 @@ const ACC: &str = "server-rs/crates/af-desk-server/src/agy_account.rs";
 const PROBE: &str = "server-rs/crates/af-desk-server/src/providers/agy_usage_probe.rs";
 const SMALLS: &str = "server-rs/crates/af-desk-server/src/routes_batch2/smalls.rs";
 const MOBILE: &str = "server-rs/crates/af-desk-server/src/routes_batch3/mobile_parity.rs";
+const CALENDAR: &str = "server-rs/crates/af-desk-server/src/personal_connections/calendar.rs";
 const PERSONAL_OAUTH: &str = "server-rs/crates/af-desk-server/src/routes_batch3/personal_oauth.rs";
 const CONNECTORS: &str = "server-rs/crates/af-desk-server/src/routes_batch3/connectors_runtime.rs";
 const DIRECT_API: &str = "server-rs/crates/af-desk-db/src/direct_api_binding.rs";
@@ -335,6 +336,16 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
         ("endpoint-oauth-in-rogue-file", R, r#"pub fn url() -> &'static str { "https://oauth2.googleapis.com/token" }"#, 1, "Google API endpoint"),
         ("endpoint-gemini-in-agy-provider", AGY, r#"pub fn url() -> &'static str { "https://generativelanguage.googleapis.com/v1beta" }"#, 1, "Google API endpoint"),
         ("endpoint-fcm-in-agy-account", ACC, r#"pub fn url() -> &'static str { "https://fcm.googleapis.com/v1/projects/p/messages:send" }"#, 1, "Google API endpoint"),
+        ("calendar-agy", AGY, r#"const URL:&str="https://www.googleapis.com/calendar/v3/freeBusy";"#, 1, "Google API endpoint"),
+        ("calendar-rogue", R, r#"const URL:&str="https://www.googleapis.com/auth/calendar.freebusy";"#, 1, "Google API endpoint"),
+        ("calendar-oauth", PERSONAL_OAUTH, r#"const URL:&str="https://www.googleapis.com/calendar/v3/freeBusy";"#, 1, "Google API endpoint"),
+        ("calendar-case", CALENDAR, r#"const URL:&str="https://www.googleapis.com/calendar/v3/freebusy";"#, 1, "Google API endpoint"),
+        ("calendar-query", CALENDAR, r#"const URL:&str="https://www.googleapis.com/calendar/v3/freeBusy?x=1";"#, 1, "Google API endpoint"),
+        ("calendar-path", CALENDAR, r#"const URL:&str="https://www.googleapis.com/calendar/v3/freeBusy/more";"#, 1, "Google API endpoint"),
+        ("calendar-write", CALENDAR, r#"const URL:&str="https://www.googleapis.com/calendar/v3/events";"#, 1, "Google API endpoint"),
+        ("calendar-scope", CALENDAR, r#"const URL:&str="https://www.googleapis.com/auth/calendar.events.freebusy";"#, 1, "Google API endpoint"),
+        ("calendar-scope-agy", AGY, r#"const URL:&str="https://www.googleapis.com/auth/calendar.freebusy";"#, 1, "Google API endpoint"),
+        ("calendar-agy-fn", CALENDAR, r#"fn probe_agy(){let _="https://www.googleapis.com/calendar/v3/freeBusy";}"#, 1, "Google API endpoint"),
         ("personal-userinfo-in-agy", AGY, r#"const URL:&str="https://openidconnect.googleapis.com/v1/userinfo";"#, 1, "Google API endpoint"),
         ("personal-revoke-in-agy", AGY_ROUTING, r#"const URL:&str="https://oauth2.googleapis.com/revoke";"#, 1, "Google API endpoint"),
         ("personal-revoke-in-agy-function", PERSONAL_OAUTH, r#"fn probe_agy(){let _="https://oauth2.googleapis.com/revoke";}"#, 1, "Google API endpoint"),
@@ -426,6 +437,10 @@ fn t2_launch_site_subcommand_and_flags_each_vector_is_individually_detected() {
             (
                 MOBILE,
                 "const FCM_SCOPE: &str = \"https://www.googleapis.com/auth/firebase.messaging\";\nconst FCM_TOKEN_URL: &str = \"https://oauth2.googleapis.com/token\";\npub fn send_fcm(project_id: &str) -> String {\n    format!(\"https://fcm.googleapis.com/v1/projects/{project_id}/messages:send\")\n}\n",
+            ),
+            (
+                CALENDAR,
+                r#"const SCOPE:&str="https://www.googleapis.com/auth/calendar.freebusy"; const ENDPOINT:&str="https://www.googleapis.com/calendar/v3/freeBusy";"#,
             ),
             (
                 PERSONAL_OAUTH,

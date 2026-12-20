@@ -19,6 +19,7 @@ use crate::{
     routes_wave0::json_response_opts,
 };
 
+pub(crate) mod calendar;
 pub(crate) mod chat;
 pub mod gmail;
 

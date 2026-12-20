@@ -18,6 +18,10 @@ pub(crate) const VAULT_OS_KEYSTORE_PATH: &str = "server-rs/crates/af-vault/src/o
 pub(crate) const SMALLS_PATH: &str = "server-rs/crates/af-desk-server/src/routes_batch2/smalls.rs";
 pub(crate) const MOBILE_PARITY_PATH: &str =
     "server-rs/crates/af-desk-server/src/routes_batch3/mobile_parity.rs";
+pub(crate) const PERSONAL_CALENDAR_PATH: &str =
+    "server-rs/crates/af-desk-server/src/personal_connections/calendar.rs";
+pub(crate) const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar.freebusy";
+pub(crate) const CALENDAR_FREEBUSY: &str = "https://www.googleapis.com/calendar/v3/freeBusy";
 pub(crate) const PERSONAL_OAUTH_PATH: &str =
     "server-rs/crates/af-desk-server/src/routes_batch3/personal_oauth.rs";
 pub(crate) const PERSONAL_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";

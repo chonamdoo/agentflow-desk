@@ -249,7 +249,7 @@ impl Access<'_> {
     }
 
     async fn get(&self, url: Url) -> Outcome<Value> {
-        let token = self.check(|| personal_oauth::gmail_access(self.ctx, &self.permit))?;
+        let token = self.check(|| personal_oauth::google_access(self.ctx, &self.permit))?;
         let mut denied = None;
         let mut headers = [(
             "Authorization".to_owned(),

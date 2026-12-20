@@ -7,6 +7,28 @@ use crate::{DbError, DeskDb};
 pub mod chat;
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
+    crate::write::with_write_tx(conn, |tx| {
+        let legacy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_oauth_sources' AND instr(sql,?1)>0)",["CHECK(kind='gmail')"],|r|r.get(0))?;
+        if legacy {
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS personal_source_cleanup;
+                DROP TRIGGER IF EXISTS personal_source_reserved;
+                ALTER TABLE personal_oauth_sources RENAME TO personal_oauth_mail_legacy;",
+            )?;
+        }
+        install_schema(tx)?;
+        if legacy {
+            tx.execute_batch(
+                "INSERT INTO personal_oauth_sources(connector,kind,owner,binding,instance)
+                SELECT connector,kind,owner,binding,instance FROM personal_oauth_mail_legacy;
+                DROP TABLE personal_oauth_mail_legacy;",
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn install_schema(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS personal_connections (
             id TEXT PRIMARY KEY NOT NULL,
@@ -19,7 +41,7 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
         );
         CREATE TABLE IF NOT EXISTS personal_oauth_sources (
             connector TEXT PRIMARY KEY NOT NULL,
-            kind TEXT NOT NULL CHECK(kind='gmail'),
+            kind TEXT NOT NULL CHECK(kind IN ('gmail','google_calendar')),
             owner TEXT NOT NULL,
             binding TEXT NOT NULL,
             instance TEXT NOT NULL UNIQUE
@@ -185,7 +207,12 @@ impl DeskDb {
         allow: bool,
     ) -> Result<(), DbError> {
         let (kind, context) = who.context.parts();
-        if allow && !matches!(operation, "mail.list" | "mail.read") {
+        if allow
+            && !(matches!(operation, "mail.list" | "mail.read")
+                || (who.device == chat::DEVICE
+                    && kind == "direct"
+                    && operation == "calendar.availability"))
+        {
             return Err(denied());
         }
         if [who.device.as_str(), who.bot.as_str(), context, operation]
@@ -219,7 +246,7 @@ impl DeskDb {
             if allow && kind=="direct" && who.device==chat::DEVICE {
                 chat::check_conversation(tx,&who.bot,context)?;
                 if !tx.query_row("SELECT EXISTS(SELECT 1 FROM personal_connections c JOIN personal_oauth_sources s
-                    ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding WHERE c.id=?1)", [id],|r|r.get::<_,bool>(0))?{return Err(denied());}
+                    ON c.connector=s.connector AND c.owner=s.owner AND c.binding=s.binding WHERE c.id=?1 AND s.kind=?2)", params![id,if operation=="calendar.availability" {"google_calendar"}else{"gmail"}],|r|r.get::<_,bool>(0))?{return Err(denied());}
             }
             if kind=="workflow" && who.device.starts_with("local:") {
                 if allow {
@@ -229,7 +256,7 @@ impl DeskDb {
                     "SELECT EXISTS(SELECT 1 FROM workflow_definitions d
                      JOIN personal_connections c ON c.id=?1
                      JOIN personal_oauth_sources s ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
-                     WHERE d.bot_id=?2 AND d.workflow_id=?3 AND d.enabled=1
+                     WHERE d.bot_id=?2 AND d.workflow_id=?3 AND d.enabled=1 AND s.kind='gmail'
                      AND printf('local:%d:%s',d.version,d.definition_sha256)=?4
                      AND json_extract(d.definition_json,'$.steps[0].connectorId')=?1
                      AND json_extract(d.definition_json,'$.steps[0].operation')=?5)",

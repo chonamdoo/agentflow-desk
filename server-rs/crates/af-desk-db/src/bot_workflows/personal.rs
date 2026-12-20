@@ -108,7 +108,7 @@ impl DeskDb {
              LEFT JOIN bot_exec_hosts h ON h.host_id=COALESCE(NULLIF(trim(b.exec_host_id),''),'local')
              WHERE ((h.kind='local' AND h.state='ready') OR
                 (h.host_id IS NULL AND COALESCE(NULLIF(trim(b.exec_host_id),''),'local')='local'))
-             AND p.context_kind='workflow' AND p.operation='mail.list'
+             AND p.context_kind='workflow' AND p.operation='mail.list' AND s.kind='gmail'
              AND p.device=printf('local:%d:%s',d.version,d.definition_sha256)
              AND NOT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=c.id))",
                 [],
