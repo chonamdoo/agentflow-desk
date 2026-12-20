@@ -1,3 +1,6 @@
+#[path = "personal_access_model/lifecycle.rs"]
+mod lifecycle;
+
 use Event::*;
 use af_design_model::{Outcome, Step, StepKind, explore, trace};
 
@@ -204,7 +207,8 @@ fn check(guard: Guard, expected: Option<&str>) -> bool {
 }
 
 fn verify() -> bool {
-    let mut ok = check(Guard::All, None);
+    let mut ok = lifecycle::verify();
+    ok &= check(Guard::All, None);
     for (guard, expected) in [
         (Guard::Save, "stale_save"),
         (Guard::Show, "stale_display"),
