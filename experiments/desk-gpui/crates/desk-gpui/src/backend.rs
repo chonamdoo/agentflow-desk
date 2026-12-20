@@ -720,6 +720,9 @@ pub enum BackendMsg {
         connection: u64,
         revoked: bool,
     },
+    PersonalCapabilityChanged {
+        connection: u64,
+    },
     ProviderLimitReached(u64, ProviderLimitReachedNotice),
     ProviderAccountCreated(u64, Result<(), String>),
     ProviderAccountProbeStarted(u64, u64, String),
@@ -1003,6 +1006,9 @@ impl BackendMsg {
             | Self::PersonalAssistChanged {
                 connection: generation,
                 ..
+            }
+            | Self::PersonalCapabilityChanged {
+                connection: generation,
             }
             | Self::SessionTurnFailed {
                 connection: generation,
@@ -2241,6 +2247,10 @@ impl BackendController {
 
     pub(crate) fn shared_client_slot(&self) -> Arc<Mutex<Option<DeskClient>>> {
         self.client_slot.clone()
+    }
+
+    pub(crate) fn shared_realtime_slot(&self) -> Arc<Mutex<Option<RealtimeHandle>>> {
+        self.realtime_slot.clone()
     }
 
     pub(crate) fn connection_generation(&self) -> u64 {
@@ -10505,6 +10515,13 @@ async fn refresh_connection_snapshot(
     tx: &async_channel::Sender<BackendMsg>,
     scope: Option<(&AtomicU64, u64)>,
 ) {
+    let fetch_epoch = {
+        let guard = rt_slot.lock().expect("realtime slot");
+        guard
+            .as_ref()
+            .filter(|handle| handle.same_connection(client.gate()))
+            .map(RealtimeHandle::begin_snapshot_fetch)
+    };
     let Ok(snap) = client.get_snapshot().await else {
         return;
     };
@@ -10514,7 +10531,14 @@ async fn refresh_connection_snapshot(
             return;
         }
         if let Some(handle) = guard.as_ref() {
-            handle.replace_snapshot(snap)
+            if handle.same_connection(client.gate()) {
+                match fetch_epoch {
+                    Some(epoch) => handle.replace_snapshot_for_epoch(epoch, snap),
+                    None => handle.replace_snapshot(snap),
+                }
+            } else {
+                return;
+            }
         } else {
             let inbox = snap.inbox.clone();
             let seq = snap.seq;
@@ -10653,6 +10677,9 @@ pub fn map_realtime_notice_to_backend_msg(
             connection,
             revoked: true,
         }),
+        RealtimeNotice::PersonalCapabilityChanged => {
+            Some(BackendMsg::PersonalCapabilityChanged { connection })
+        }
         RealtimeNotice::ProvidersUpdated { reason, .. } => {
             Some(BackendMsg::ProvidersUpdated { connection, reason })
         }
@@ -14601,6 +14628,19 @@ Idle: 2
             map_realtime_notice_to_backend_msg(prog_notice, 3),
             Some(BackendMsg::RoomProgressEvent(ev)) if ev.room_id == "r-1" && ev.bot_id == "bot-a"
         ));
+    }
+
+    #[test]
+    fn personal_capability_changed_notice_maps_and_respects_connection_epoch() {
+        let mapped =
+            map_realtime_notice_to_backend_msg(RealtimeNotice::PersonalCapabilityChanged, 7);
+        assert!(matches!(
+            mapped,
+            Some(BackendMsg::PersonalCapabilityChanged { connection: 7 })
+        ));
+        let msg = mapped.unwrap();
+        assert!(!msg.is_from_previous_quota_connection(7));
+        assert!(msg.is_from_previous_quota_connection(8));
     }
 
     #[test]
