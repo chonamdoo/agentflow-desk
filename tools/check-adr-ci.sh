@@ -212,6 +212,7 @@ SERVER_TEST_TARGETS=(
   "personal_calendar_create"
   "personal_reply_send"
   "personal_host_recovery"
+  "personal_assistant_e2e"
   "personal_assist_e2e"
   "personal_assist_release_e2e"
   "bot_delete_resend_e2e"
