@@ -677,6 +677,16 @@ impl ServerState {
         if config.legacy_upstream.is_none() {
             power_gate.refresh().await;
             power_gate.spawn_poller(shutdown_tx.subscribe());
+            if let (Some(opened_db), Some(dir)) = (&db, &data_dir) {
+                provider_update.spawn_auto_update_scheduler(
+                    Arc::clone(opened_db),
+                    dir.clone(),
+                    host_state.mode_handle(),
+                    Arc::clone(&batch2_state.setup_status_cache),
+                    publish_credential.clone(),
+                    shutdown_tx.subscribe(),
+                );
+            }
         }
         batch3_state.set_shutdown_rx(Some(shutdown_tx.subscribe()));
         batch3_state.set_sandbox_host(
@@ -1514,6 +1524,42 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_test_provider_update_timeout(&self, timeout: Option<Duration>) {
         self.state.provider_update.set_timeout_override(timeout);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_cli_auto_update_capability(
+        &self,
+        state: Option<crate::capability::State>,
+    ) {
+        self.state
+            .provider_update
+            .set_cli_auto_update_capability_override(state);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn provider_update_manager(&self) -> Arc<crate::provider_update::ProviderUpdateManager> {
+        Arc::clone(&self.state.provider_update)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn trigger_provider_auto_update_tick(
+        &self,
+        provider: crate::providers::SupportedProvider,
+    ) -> crate::provider_update::AutoUpdateTickOutcome {
+        let db = self.state.db.as_ref().expect("server db");
+        let data_dir = self.state.data_dir.as_deref().expect("server data_dir");
+        self.state
+            .provider_update
+            .run_auto_update_tick_for_provider(crate::provider_update::AutoUpdateTickRequest {
+                provider,
+                db,
+                data_dir,
+                host_mode: self.state.host_state.current_mode(),
+                host_mode_handle: Some(self.state.host_state.mode_handle()),
+                setup_cache: &self.state.batch2_state.setup_status_cache,
+                publish_credential: self.state.publish_credential.clone(),
+            })
+            .await
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3777,6 +3823,7 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
             state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
         )
         .with_personal_reply_style(state.personal_reply_style_state())
+        .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
 }
 
 fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {
