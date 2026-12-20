@@ -229,6 +229,7 @@ export interface CodeDenClient extends AfCompositionsApi {
 
   /** Live connection state of the realtime socket. Returns an unsubscribe function. */
   onConnectionChange(listener: (state: "connecting" | "open" | "closed") => void): () => void;
+  clearConnectionId?: () => void;
 
   // Sessions and turns.
   getSessionDetail(sessionId: string): Promise<SessionDetail>;

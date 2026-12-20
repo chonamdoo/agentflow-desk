@@ -396,8 +396,8 @@ export const ServerToClientMessage = z.discriminatedUnion("type", [
     type: z.literal("hello"),
     protocolVersion: z.int().positive(),
     serverVersion: z.string(),
-    /** Current head of the event log. */
     seq: z.int().nonnegative(),
+    connectionId: z.string().optional(),
   }),
   /**
    * Ordered batch of events. Payloads are sent raw; parse with `EventEnvelope` and skip
