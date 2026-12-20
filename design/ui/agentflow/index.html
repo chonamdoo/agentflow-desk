@@ -3404,7 +3404,6 @@ function mountAccountDesk(mobile){
  }
  function publish(){
   q.publish()
-  window.dispatchEvent(new Event('af-accounts'))
  }
  function close(){
   dialog()?.close()
@@ -3448,7 +3447,7 @@ function mountAccountDesk(mobile){
   provider=p;pending=id
   const name=id?title(user(id)):p
   if(mobile||!supported(p)){
-   show(p+' 연결 안내',stack('Studio Mac에서 확인하세요',mobile?'컴퓨터의 설정 → 모델·계정에서 '+p+' 로그인을 마친 뒤 이 기기에서 다시 확인하세요.':'공식 AGY CLI에서 로그인한 계정을 확인하세요. 계정별 연결이 확인되기 전에는 이 Mac에서 여러 계정을 선택할 수 없습니다.')+sub('로그인 정보는 이 화면에 입력하지 않습니다.'),primary('check','다시 확인'))
+   show(p+' 연결 안내',stack('Studio Mac에서 확인하세요',supported(p)?'컴퓨터의 설정 → 모델·계정에서 '+p+' 로그인을 마친 뒤 이 기기에서 다시 확인하세요.':'공식 AGY CLI에서 로그인한 계정을 확인하세요. 계정별 연결이 확인되기 전에는 이 Mac에서 여러 계정을 선택할 수 없습니다.')+sub('로그인 정보는 이 화면에 입력하지 않습니다.'),primary('check','다시 확인'))
    return
   }
   show(p+(id?' 다시 로그인':' 계정 추가'),(id?stack(name):aliasField(p))+stack('Studio Mac에서 공식 로그인','예시 화면입니다. 비밀번호나 인증 코드를 입력하지 마세요.'),cancel()+primary('login','공식 로그인 예시'))
@@ -3466,7 +3465,7 @@ function mountAccountDesk(mobile){
   const periods=q.periods(id)
   const stats=periods.map(w=>'<div class="ac-window">'+stack(w.label+' · '+w.left+'% 남음',w.reset+' 초기화')+q.meter(w)+'</div>').join('')
   const logout=a.billing==='subscription'&&!mobile&&supported(a.provider)&&a.status!=='signedOut'?button('logout:'+id,'이 계정 로그아웃','ac-danger'):''
-  show(title(a),label(aid(a)||'연결됨',aid(a)?'':'pick')+stack(safe(projects[project]),assigned()===id?'이 프로젝트의 기본 계정입니다.':'다른 프로젝트의 선택은 유지됩니다.')+(stats||sub('이 계정의 한도 정보를 확인할 수 없습니다.'))+sub('Studio Mac · 14:00 확인 · 예시')+(mobile?'':button('rename:'+id,'별칭 바꾸기','quiet'))+logout,controls.join(''))
+  show(title(a),label(aid(a)||'연결됨',aid(a)?'':'pick')+stack(safe(projects[project]),assigned()===id?(eligible(a)?'이 프로젝트의 기본 계정입니다.':'이 프로젝트에 사용할 계정을 다시 선택하세요.'):'다른 프로젝트의 선택은 유지됩니다.')+(stats||sub('이 계정의 한도 정보를 확인할 수 없습니다.'))+sub('Studio Mac · 14:00 확인 · 예시')+(mobile?'':button('rename:'+id,'별칭 바꾸기','quiet'))+logout,controls.join(''))
  }
  function recover(step){
   const owner=!mobile
@@ -3864,7 +3863,7 @@ function installPlanUsage(state,desktop=false,previewMark=null){
  function open(id=account()){
   parent.postMessage({go:'usage-ok',quotaFor:id===null?'':resolve(id),quotaOrigin:window.afApplyAccount&&(window.afCanApplyAccount?.()??true)?account():null},'*')
  }
- function publish(){parent.postMessage({usageSelection:state},'*')}
+ function publish(){window.dispatchEvent(new Event('af-accounts'));parent.postMessage({usageSelection:state},'*')}
  function scope(key,id){
   if(!key)return
   if(get(id))state.scopes[key]=id

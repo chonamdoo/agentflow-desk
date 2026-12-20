@@ -33,6 +33,9 @@ try {
       await click("close");
       if (mobile) {
         assert.equal(await view.locator('#acProject').count(), 0);
+        await click("add:AGY");
+        assert.match(await dialog.innerText(), /공식 AGY CLI/);
+        await click("close");
         await click("add:Claude");
         assert.match(await dialog.innerText(), /Studio Mac/);
         assert.equal(await action("login").count(), 0);
@@ -90,6 +93,17 @@ try {
           return q.beforeSend(id);
         }), null);
         assert.match(await action("info:cx2").innerText(), /남음/);
+        await click("info:cx1");
+        assert.match(await dialog.innerText(), /다시 선택하세요/);
+        await click("close");
+        await click("usage");
+        await frame.locator("[data-aq-manage]").first().click();
+        await frame.locator('[data-aq-detail="cx2"]').first().click();
+        await frame.locator("#aq-status").selectOption("expired");
+        await frame.locator('[data-aq-action="save"]').click();
+        await frame.locator('[data-aq-action="accounts"]').first().click();
+        await view.waitFor();
+        assert.match(await action("info:cx2").innerText(), /다시 로그인/);
       }
       await click("help");
       await click("helpstep:unknown");
