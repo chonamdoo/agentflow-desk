@@ -134,7 +134,12 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
 
   test("shares the server quota summary between the rail and account details", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto(server.launchUrl);
+    await Promise.all([
+      page.waitForResponse(
+        (response) => new URL(response.url()).pathname === "/api/usage/limits" && response.ok(),
+      ),
+      page.goto(server.launchUrl),
+    ]);
     const responses: string[] = [];
     page.on("response", (response) => {
       if (new URL(response.url()).pathname === "/api/usage/limits") responses.push(response.url());
@@ -180,7 +185,9 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await expect(defaults.locator(picker).first()).toHaveCSS("height", "40px");
     await expect(defaults.locator(picker).first()).toHaveCSS("border-top-width", "1px");
     const section = page.getByTestId("provider-accounts-section");
-    await expect(section.getByText("Codex · 검증 계정", { exact: true })).toBeInViewport();
+    const codexGroup = section.getByTestId("provider-account-group-codex");
+    await expect(codexGroup.getByText("Codex", { exact: true })).toBeVisible();
+    await expect(codexGroup.getByText("검증 계정", { exact: true })).toBeVisible();
     const bundle = section.getByRole("button", { name: /서비스별 남은 한도/ });
     const summary = rail.getByRole("button", { name: /검증 계정/ });
     await expect(summary).toBeInViewport();

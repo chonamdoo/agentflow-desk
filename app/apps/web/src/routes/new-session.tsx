@@ -218,8 +218,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
         workKey={draft.workKey}
         onWorkKey={(key) => setWorkKey(projectId, key)}
       />
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] pt-[var(--s3u)] pb-[var(--s7u)] scroll-pb-[var(--s8u)] scroll-thin sm:px-[var(--s6u)] sm:py-[var(--s6u)] sm:scroll-pb-[var(--s6u)]">
-        <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-[var(--s2u)] text-center sm:py-[var(--s4u)]">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--s4u)] pt-[var(--s1_5u)] pb-[var(--s7u)] scroll-pb-[var(--s8u)] scroll-thin sm:px-[var(--s6u)] sm:py-[var(--s6u)] sm:scroll-pb-[var(--s6u)]">
+        <div className="mx-auto mt-auto flex w-full max-w-[860px] flex-col items-center py-[var(--s1u)] text-center sm:py-[var(--s4u)]">
           <div className="card mb-[var(--s4u)] hidden size-12 items-center justify-center text-[var(--fg3)] sm:flex">
             <MessageSquareDashed className="size-5" />
           </div>

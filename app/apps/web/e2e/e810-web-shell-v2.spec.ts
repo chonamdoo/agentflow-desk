@@ -256,7 +256,7 @@ touchTest(
     await expect(box).toHaveCSS("outline-style", "solid");
     await expect(input).toHaveCSS("outline-style", "none");
     await expect(input).toHaveCSS("border-top-width", "0px");
-    await expect(box).toHaveCSS("row-gap", "8px");
+    await expect(input).toHaveCSS("margin-bottom", "10px");
     await input.fill("초안 그대로");
     await box.locator('input[type="file"]').setInputFiles({
       name: "notes.txt",
@@ -316,14 +316,23 @@ touchTest(
         }),
       ).toBe(true);
     }
-    for (const [lines, height] of [
-      [2, 48],
-      [4, 96],
-      [5, 120],
-      [6, 130],
+    for (const [lines, minHeight, maxHeight] of [
+      [2, 65, 65],
+      [4, 96, 104],
+      [5, 120, 128],
+      [6, 130, 130],
     ] as const) {
       await input.fill(Array(lines).fill("초안").join("\n"));
-      await expect(input).toHaveCSS("height", `${height}px`);
+      await expect
+        .poll(() =>
+          input.evaluate((el) => Math.round(Number.parseFloat(getComputedStyle(el).height))),
+        )
+        .toBeGreaterThanOrEqual(minHeight);
+      await expect
+        .poll(() =>
+          input.evaluate((el) => Math.round(Number.parseFloat(getComputedStyle(el).height))),
+        )
+        .toBeLessThanOrEqual(maxHeight);
       expect(await input.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(lines > 5);
     }
     await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();

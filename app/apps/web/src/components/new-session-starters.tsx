@@ -739,7 +739,7 @@ export function NewSessionStarters({
       data-testid="new-session-starters"
       tabIndex={-1}
       aria-label={copy.heading}
-      className="mt-[var(--s4u)] w-full text-left sm:mt-[var(--s6u)]"
+      className="mt-[var(--s2u)] w-full text-left sm:mt-[var(--s6u)]"
     >
       <PreviousSessionFailure
         project={project}
@@ -809,7 +809,7 @@ export function NewSessionStarters({
       ) : (
         <div
           data-testid="new-session-starters-panel"
-          className="rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s4u)] shadow-[var(--lift-1)]"
+          className="rounded-[var(--r-xl)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s3u)] sm:p-[var(--s4u)] shadow-[var(--lift-1)]"
         >
           <div className="flex flex-wrap items-start justify-between gap-[var(--s3u)]">
             <div className="flex min-w-0 flex-1 flex-col gap-[var(--s1u)]">
@@ -1039,8 +1039,11 @@ export function NewSessionStarters({
             </div>
           )}
 
-          <div className="mt-[var(--s4u)]" data-testid="starter-examples-section">
-            <p className="mb-[var(--s3u)] text-2xs font-medium tracking-wide text-[var(--fg3)]">
+          <div
+            className="mt-[var(--s2u)] sm:mt-[var(--s4u)]"
+            data-testid="starter-examples-section"
+          >
+            <p className="mb-[var(--s1_5u)] sm:mb-[var(--s3u)] text-2xs font-medium tracking-wide text-[var(--fg3)]">
               {copy.examplesSectionTitle}
             </p>
             <div

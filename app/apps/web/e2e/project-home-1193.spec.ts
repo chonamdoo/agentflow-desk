@@ -212,7 +212,8 @@ async function expectToolbarRow(tools: Locator) {
       .map((node) => {
         const r = node.getBoundingClientRect();
         return { center: r.y + r.height / 2, left: r.left, right: r.right, top: r.top };
-      }),
+      })
+      .sort((a, b) => a.left - b.left),
   );
   expect(buttonRow.length).toBeGreaterThanOrEqual(2);
   const shortcuts = tools.locator(".message-shortcuts button");
@@ -225,9 +226,11 @@ async function expectToolbarRow(tools: Locator) {
     const slash = await touchBox(shortcuts.last());
     expect(mention.right).toBeLessThanOrEqual(slash.left);
     expect(mention.top).toBeCloseTo(slash.top);
-    const first = buttonRow[0];
-    if (!first) throw new Error("Missing composer controls");
-    expect(slash.right <= first.left || slash.bottom <= first.top).toBe(true);
+    for (const control of buttonRow) {
+      expect(
+        control.right <= mention.left || slash.right <= control.left || slash.bottom <= control.top,
+      ).toBe(true);
+    }
   }
   for (const [index, control] of buttonRow.entries()) {
     expect(Math.abs(control.center - (buttonRow[0]?.center ?? Number.NaN))).toBeLessThanOrEqual(1);
