@@ -1106,6 +1106,18 @@ async fn read_only_local_drafts_cancel_and_prompt_injection_trigger_zero_sends()
         "personal_action_approval_required"
     );
 
+    let db = h.db();
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO channel_pairings \
+             (id, pairing_id, provider, sender_id, display_name, provenance, scopes_json, is_owner, token_hash, created_at, expires_at) \
+             VALUES ('rec-bypass-1', 'pair-bypass-1', 'slack', 'U_OWNER', 'Owner', 'local', '[\"approve\"]', 1, '1111111111111111111111111111111111111111111111111111111111111111', '2025-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("seed channel pairing");
+
     let (st, ticket_err) = owner_req(
         h.port(),
         "POST",
@@ -1132,7 +1144,7 @@ async fn read_only_local_drafts_cancel_and_prompt_injection_trigger_zero_sends()
         "POST",
         "/api/channels/tickets",
         Some(json!({
-            "recordId": "rec-bypass-2",
+            "recordId": "rec-bypass-1",
             "provider": "slack",
             "channelId": "C_REPLY",
             "project": "proj-pa15",
