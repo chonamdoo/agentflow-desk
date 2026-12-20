@@ -274,6 +274,7 @@ async fn incomplete_ambiguous_and_failed_searches_cannot_open_mail_or_masquerade
     for (term, code) in [
         ("expired", "reauth_required"),
         ("offline", "source_unavailable"),
+        ("quota", "source_unavailable"),
     ] {
         let failure = send(&s, Method::POST, CHAT, query(&id, term, term)).await;
         assert_eq!(failure.1["error"]["code"], code);

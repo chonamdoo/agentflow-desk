@@ -64,12 +64,24 @@ async fn consent(s: &RunningServer, cid: &str) -> Value {
 async fn calendar_requires_separate_consent_and_its_own_permission() {
     let root = temp_root("calendar-access");
     let (s, p, id) = setup(&root).await;
+    let other = connect_calendar(&s, "ungranted", "cal").await.1;
+    let ungranted = other["connectionId"].as_str().unwrap();
+    let (status, not_allowed) = send(&s, CHAT, question(ungranted)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(not_allowed["error"]["code"], "personal_read_denied");
+    let (status, not_found) = send(&s, CHAT, question("unlinked")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(not_found["error"]["code"], "personal_connection_not_found");
     let (status, invalid) = send(&s, GRANT, grant("unlinked", OP, true)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(invalid["error"]["code"], "personal_connection_not_found");
     assert_eq!(
         send(&s, GRANT, grant(&id, OP, false)).await.0,
         StatusCode::OK
+    );
+    assert_eq!(
+        send(&s, CHAT, question("unlinked")).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
     );
     let (status, disabled) = send(&s, CHAT, question(&id)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
@@ -84,6 +96,7 @@ async fn calendar_requires_separate_consent_and_its_own_permission() {
 struct Provider {
     calls: std::sync::Mutex<Vec<(String, Value)>>,
     calendar: std::sync::Mutex<Value>,
+    revoked: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -124,6 +137,20 @@ async fn provider(s: &RunningServer) -> Arc<Provider> {
                                     json!({"token_type":"Bearer","scope":scopes,"access_token":format!("MOCK_{code}"),"refresh_token":"MOCK_REFRESH","expires_in":if code=="short"{10}else{3600}})
                                 }
                                 ("GET", "/v1/userinfo") => json!({"sub":"same-account"}),
+                                ("POST", "/revoke") => {
+                                    fixture
+                                        .revoked
+                                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    json!({})
+                                }
+                                ("GET", "/gmail/v1/users/me/messages")
+                                    if fixture
+                                        .revoked
+                                        .load(std::sync::atomic::Ordering::SeqCst) =>
+                                {
+                                    status = 401;
+                                    json!({})
+                                }
                                 (verb, path) => {
                                     let payload: Value =
                                         serde_json::from_slice(&raw).unwrap_or_default();
@@ -273,6 +300,7 @@ async fn calendar_and_gmail_cannot_use_each_others_grants_or_expand_scopes() {
         post(&s, "calendar", "revoke-preview", json!({"connectionId":id})).await;
     assert_eq!(status, StatusCode::OK);
     let affected = preview["affected"].as_array().unwrap();
+    assert_eq!(affected.len(), 2);
     assert!(affected.iter().any(|item| item["connectionId"] == gmail));
     assert!(affected.iter().any(|item| item["connectionId"] == id));
     assert_eq!(
@@ -349,6 +377,7 @@ async fn missing_invalid_and_offline_are_distinct_from_a_fully_booked_day() {
         (json!(403), "personal_read_denied"),
         (json!("quota"), "source_unavailable"),
         (json!(503), "source_unavailable"),
+        (json!(429), "source_unavailable"),
         (json!({"shared":{"busy":[]}}), "source_unavailable"),
     ] {
         *p.calendar.lock().unwrap() = data;
@@ -564,5 +593,41 @@ fn existing_mail_database_keeps_original_identity_after_calendar_upgrade() {
         Ok(())
     }).unwrap();
     drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn provider_revoke_can_require_reauthentication_for_related_mail() {
+    let root = temp_root("calendar-revoke");
+    let (s, p, id) = setup(&root).await;
+    let mail = link(&s, "mail", "mail", false).await;
+    let gmail = mail["connectionId"].as_str().unwrap();
+    assert_eq!(
+        send(&s, GRANT, grant(gmail, "mail.list", true)).await.0,
+        StatusCode::OK
+    );
+    let (status, preview) =
+        post(&s, "calendar", "revoke-preview", json!({"connectionId":id})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["affected"].as_array().unwrap().len(), 2);
+    assert!(!p.revoked.load(std::sync::atomic::Ordering::SeqCst));
+    let (status, revoked) = post(
+        &s,
+        "calendar",
+        "revoke",
+        json!({"connectionId":id,"previewId":preview["previewId"],"confirm":true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["remote"], "accepted");
+    assert!(p.revoked.load(std::sync::atomic::Ordering::SeqCst));
+    let mut read = question(gmail);
+    read["personalRead"]["operation"] = json!("mail.list");
+    read["personalRead"]["args"] = json!({"mailbox":"INBOX","start":"2025-01-01T00:00:00+09:00","end":"2025-01-02T00:00:00+09:00","timeZone":"Asia/Seoul","limit":3,"search":"today"});
+    let (code, answer) = send(&s, CHAT, read).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(answer["error"]["code"], "reauth_required");
+    assert!(answer.get("result").is_none());
+    s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }

@@ -75,6 +75,9 @@ pub async fn provider(server: &RunningServer) -> Arc<Service> {
                                         if query.contains("expired") {
                                             status = 401;
                                             json!({"error":"PRIVATE_ERROR"})
+                                        } else if query.contains("quota") {
+                                            status = 403;
+                                            json!({"error":{"errors":[{"reason":"quotaExceeded"}]}})
                                         } else if query.contains("offline") {
                                             status = 503;
                                             json!({"error":"PRIVATE_ERROR"})
