@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 
-use af_design_model::{Outcome, Step, StepKind, explore, found, report};
+use af_design_model::{explore, found, report, Outcome, Step, StepKind};
 
 const PH_IDLE: i32 = 0;
 const PH_QUEUED: i32 = 1;
@@ -117,7 +117,11 @@ impl Default for Cfg {
 }
 
 fn phase_idx(turn: usize) -> usize {
-    if turn == 0 { I_PHASE_0 } else { I_PHASE_1 }
+    if turn == 0 {
+        I_PHASE_0
+    } else {
+        I_PHASE_1
+    }
 }
 
 fn lease_tok_idx(turn: usize) -> usize {
@@ -145,7 +149,11 @@ fn turn_bind_idx(turn: usize) -> usize {
 }
 
 fn attempt_idx(turn: usize) -> usize {
-    if turn == 0 { I_ATTEMPT_0 } else { I_ATTEMPT_1 }
+    if turn == 0 {
+        I_ATTEMPT_0
+    } else {
+        I_ATTEMPT_1
+    }
 }
 
 fn had_effect_idx(turn: usize) -> usize {
@@ -892,6 +900,405 @@ fn check_cfg(name: &str, cfg: &Cfg, props: Option<&[&str]>, must: &[&str], show:
     ok && missing.is_empty()
 }
 
+const VD_I_DB_TOK: usize = 0;
+const VD_I_DB_SEQ: usize = 1;
+const VD_I_HIST_SEQ: usize = 2;
+const VD_I_SESS1_VER: usize = 3;
+const VD_I_SESS1_USED: usize = 4;
+const VD_I_ESTOP: usize = 5;
+const VD_I_ENQ_ORDER: usize = 6;
+const VD_I_SPAWN_ORDER: usize = 7;
+const VD_I_VD_PHASE: usize = 8;
+const VD_I_VD_USES_RESUME: usize = 9;
+const VD_I_NORM_PHASE: usize = 10;
+const VD_I_NORM_LEASE_TOK: usize = 11;
+const VD_I_NORM_EXP_SEQ: usize = 12;
+
+type VdState = [i32; 13];
+
+const VD_FIELD_NAMES: [&str; 13] = [
+    "db_tok",
+    "db_seq",
+    "hist_seq",
+    "sess1_ver",
+    "sess1_used",
+    "estop",
+    "enq_order",
+    "spawn_order",
+    "vd_phase",
+    "vd_uses_resume",
+    "norm_phase",
+    "norm_lease_tok",
+    "norm_exp_seq",
+];
+
+const VD_INIT: VdState = [1, 1, 1, 1, 0, 0, 0, 0, PH_IDLE, 0, PH_IDLE, 0, 0];
+
+#[derive(Clone, Copy)]
+struct VdCfg {
+    vd_stateless_no_resume: bool,
+    vd_no_rotate: bool,
+    through_seq_in_binding: bool,
+    gate_serializes: bool,
+    estop_blocks_vd: bool,
+}
+
+impl Default for VdCfg {
+    fn default() -> Self {
+        Self {
+            vd_stateless_no_resume: true,
+            vd_no_rotate: true,
+            through_seq_in_binding: true,
+            gate_serializes: true,
+            estop_blocks_vd: true,
+        }
+    }
+}
+
+fn vd_is_queue_head(s: &VdState, turn: usize) -> bool {
+    let enq = s[VD_I_ENQ_ORDER];
+    if turn == 0 {
+        if enq == 1 || enq == 3 {
+            true
+        } else {
+            is_terminal(s[VD_I_NORM_PHASE])
+        }
+    } else if enq == 2 || enq == 4 {
+        true
+    } else {
+        is_terminal(s[VD_I_VD_PHASE])
+    }
+}
+
+fn vd_spawn_violates_order(s: &VdState, turn: usize) -> bool {
+    if has_turn_in_order(s[VD_I_SPAWN_ORDER], turn) {
+        return false;
+    }
+    let enq = s[VD_I_ENQ_ORDER];
+    if turn == 1 && enq == 3 {
+        return !has_turn_in_order(s[VD_I_SPAWN_ORDER], 0) && !is_terminal(s[VD_I_VD_PHASE]);
+    }
+    if turn == 0 && enq == 4 {
+        return !has_turn_in_order(s[VD_I_SPAWN_ORDER], 1) && !is_terminal(s[VD_I_NORM_PHASE]);
+    }
+    false
+}
+
+fn vd_trans(s: &VdState, c: &VdCfg) -> Vec<Step<VdState>> {
+    let mut out = Vec::new();
+    let push =
+        |out: &mut Vec<Step<VdState>>, label: String, kind: StepKind, target: Outcome<VdState>| {
+            out.push(Step {
+                label,
+                kind,
+                target,
+            });
+        };
+
+    if s[VD_I_DB_TOK] != 0
+        && (s[VD_I_NORM_PHASE] == PH_SPAWNED
+            || (s[VD_I_VD_PHASE] == PH_SPAWNED && s[VD_I_VD_USES_RESUME] == 1))
+    {
+        push(
+            &mut out,
+            "check:v4_db_tok_non_null_while_resuming_turn_spawned".to_string(),
+            StepKind::Env,
+            Outcome::Viol("V4 db_tok is non-zero while a resuming turn is spawned"),
+        );
+    }
+    if (s[VD_I_ENQ_ORDER] == 3 && s[VD_I_SPAWN_ORDER] == 4)
+        || (s[VD_I_ENQ_ORDER] == 4 && s[VD_I_SPAWN_ORDER] == 3)
+    {
+        push(
+            &mut out,
+            "check:v5_spawn_order_mismatch".to_string(),
+            StepKind::Env,
+            Outcome::Viol("V5 spawn_order differs from Enqueue order"),
+        );
+    }
+
+    if s[VD_I_ESTOP] == 0 {
+        let mut t = *s;
+        t[VD_I_ESTOP] = 1;
+        push(
+            &mut out,
+            "env:EstopOn".to_string(),
+            StepKind::Env,
+            Outcome::State(t),
+        );
+    }
+
+    if s[VD_I_VD_PHASE] == PH_IDLE {
+        let mut t = *s;
+        t[VD_I_VD_PHASE] = PH_QUEUED;
+        t[VD_I_HIST_SEQ] = s[VD_I_HIST_SEQ] + 1;
+        t[VD_I_ENQ_ORDER] = push_order(s[VD_I_ENQ_ORDER], 0);
+        push(
+            &mut out,
+            "env:EnqueueVisualDecision".to_string(),
+            StepKind::Env,
+            Outcome::State(t),
+        );
+    }
+
+    if s[VD_I_NORM_PHASE] == PH_IDLE {
+        let mut t = *s;
+        t[VD_I_NORM_PHASE] = PH_QUEUED;
+        t[VD_I_NORM_EXP_SEQ] = s[VD_I_HIST_SEQ];
+        t[VD_I_HIST_SEQ] = s[VD_I_HIST_SEQ] + 1;
+        t[VD_I_ENQ_ORDER] = push_order(s[VD_I_ENQ_ORDER], 1);
+        push(
+            &mut out,
+            "env:EnqueueNormalTurn".to_string(),
+            StepKind::Env,
+            Outcome::State(t),
+        );
+    }
+
+    if s[VD_I_VD_PHASE] == PH_QUEUED && (!c.gate_serializes || vd_is_queue_head(s, 0)) {
+        if s[VD_I_ESTOP] == 1 && c.estop_blocks_vd {
+            let mut failed = *s;
+            failed[VD_I_VD_PHASE] = PH_FAILED;
+            push(
+                &mut out,
+                "prog:VdBlockedByEstop".to_string(),
+                StepKind::Prog,
+                Outcome::State(failed),
+            );
+        } else {
+            if s[VD_I_ESTOP] == 1 {
+                push(
+                    &mut out,
+                    "prog:VdSpawn(estop_active)".to_string(),
+                    StepKind::Prog,
+                    Outcome::Viol("V7 visual_decision spawned while estop is active"),
+                );
+            }
+            if vd_spawn_violates_order(s, 0) {
+                push(
+                    &mut out,
+                    "prog:VdSpawn(out_of_order)".to_string(),
+                    StepKind::Prog,
+                    Outcome::Viol("V5 visual_decision spawned ahead of earlier turn"),
+                );
+            }
+            let uses_resume = !c.vd_stateless_no_resume && s[VD_I_DB_TOK] == 1;
+            if uses_resume && s[VD_I_SESS1_USED] == 1 {
+                push(
+                    &mut out,
+                    "prog:VdSpawn(reused_tok=1)".to_string(),
+                    StepKind::Prog,
+                    Outcome::Viol("V1 visual_decision reused already-used session token"),
+                );
+            }
+            let mut spawned = *s;
+            spawned[VD_I_VD_PHASE] = PH_SPAWNED;
+            spawned[VD_I_VD_USES_RESUME] = i32::from(uses_resume);
+            spawned[VD_I_SPAWN_ORDER] = push_order(s[VD_I_SPAWN_ORDER], 0);
+            if uses_resume {
+                spawned[VD_I_SESS1_USED] = 1;
+            }
+            push(
+                &mut out,
+                format!("prog:VdSpawn(resume={uses_resume})"),
+                StepKind::Prog,
+                Outcome::State(spawned),
+            );
+        }
+    }
+
+    if s[VD_I_VD_PHASE] == PH_SPAWNED {
+        let mut done = *s;
+        done[VD_I_VD_PHASE] = PH_DONE;
+        done[VD_I_VD_USES_RESUME] = 0;
+        if s[VD_I_VD_USES_RESUME] == 1 {
+            done[VD_I_SESS1_VER] = SESS_DIRTY;
+        }
+        if !c.vd_no_rotate && done[VD_I_DB_TOK] == 1 {
+            done[VD_I_DB_SEQ] = done[VD_I_HIST_SEQ];
+        }
+        push(
+            &mut out,
+            "prog:VdDone".to_string(),
+            StepKind::Prog,
+            Outcome::State(done),
+        );
+
+        let mut fail = *s;
+        fail[VD_I_VD_PHASE] = PH_FAILED;
+        fail[VD_I_VD_USES_RESUME] = 0;
+        if s[VD_I_VD_USES_RESUME] == 1 {
+            fail[VD_I_SESS1_VER] = SESS_DIRTY;
+        }
+        push(
+            &mut out,
+            "env:VdFailOrCrash".to_string(),
+            StepKind::Env,
+            Outcome::State(fail),
+        );
+    }
+
+    if s[VD_I_NORM_PHASE] == PH_QUEUED && (!c.gate_serializes || vd_is_queue_head(s, 1)) {
+        if s[VD_I_ESTOP] == 1 {
+            let mut failed = *s;
+            failed[VD_I_NORM_PHASE] = PH_FAILED;
+            push(
+                &mut out,
+                "prog:NormBlockedByEstop".to_string(),
+                StepKind::Prog,
+                Outcome::State(failed),
+            );
+        } else {
+            let mut leased = *s;
+            let raw_tok = s[VD_I_DB_TOK];
+            leased[VD_I_DB_TOK] = 0;
+            leased[VD_I_NORM_PHASE] = PH_LEASED;
+            let bind_ok = !c.through_seq_in_binding || s[VD_I_DB_SEQ] == s[VD_I_NORM_EXP_SEQ];
+            leased[VD_I_NORM_LEASE_TOK] = if raw_tok != 0 && bind_ok { raw_tok } else { 0 };
+            push(
+                &mut out,
+                format!("prog:NormPreClear(tok={})", leased[VD_I_NORM_LEASE_TOK]),
+                StepKind::Prog,
+                Outcome::State(leased),
+            );
+        }
+    }
+
+    if s[VD_I_NORM_PHASE] == PH_LEASED {
+        if s[VD_I_ESTOP] == 1 {
+            let mut failed = *s;
+            failed[VD_I_NORM_PHASE] = PH_FAILED;
+            failed[VD_I_NORM_LEASE_TOK] = 0;
+            push(
+                &mut out,
+                "prog:NormFailedEstopBeforeSpawn".to_string(),
+                StepKind::Prog,
+                Outcome::State(failed),
+            );
+        } else {
+            if vd_spawn_violates_order(s, 1) {
+                push(
+                    &mut out,
+                    "prog:NormSpawn(out_of_order)".to_string(),
+                    StepKind::Prog,
+                    Outcome::Viol("V5 normal turn spawned ahead of earlier visual_decision"),
+                );
+            }
+            let ltok = s[VD_I_NORM_LEASE_TOK];
+            if ltok == 1 {
+                if s[VD_I_SESS1_USED] == 1 {
+                    push(
+                        &mut out,
+                        "prog:NormSpawn(reused_tok=1)".to_string(),
+                        StepKind::Prog,
+                        Outcome::Viol("V1 normal turn reused already-used session token"),
+                    );
+                }
+                if s[VD_I_SESS1_VER] != s[VD_I_NORM_EXP_SEQ] {
+                    push(
+                        &mut out,
+                        "prog:NormSpawn(stale_sess1)".to_string(),
+                        StepKind::Prog,
+                        Outcome::Viol(
+                            "V2 normal turn resumed stale session missing visual_decision",
+                        ),
+                    );
+                }
+            }
+            let mut spawned = *s;
+            spawned[VD_I_NORM_PHASE] = PH_SPAWNED;
+            spawned[VD_I_SPAWN_ORDER] = push_order(s[VD_I_SPAWN_ORDER], 1);
+            if ltok == 1 {
+                spawned[VD_I_SESS1_USED] = 1;
+            }
+            push(
+                &mut out,
+                format!("prog:NormSpawn(tok={ltok})"),
+                StepKind::Prog,
+                Outcome::State(spawned),
+            );
+        }
+    }
+
+    if s[VD_I_NORM_PHASE] == PH_SPAWNED {
+        let mut done = *s;
+        done[VD_I_NORM_PHASE] = PH_DONE;
+        if s[VD_I_NORM_LEASE_TOK] == 1 {
+            done[VD_I_SESS1_VER] = SESS_DIRTY;
+        }
+        done[VD_I_NORM_LEASE_TOK] = 0;
+        done[VD_I_DB_TOK] = 2;
+        done[VD_I_DB_SEQ] = s[VD_I_NORM_EXP_SEQ] + 1;
+        push(
+            &mut out,
+            "prog:NormDone".to_string(),
+            StepKind::Prog,
+            Outcome::State(done),
+        );
+
+        let mut fail = *s;
+        fail[VD_I_NORM_PHASE] = PH_FAILED;
+        if s[VD_I_NORM_LEASE_TOK] == 1 {
+            fail[VD_I_SESS1_VER] = SESS_DIRTY;
+        }
+        fail[VD_I_NORM_LEASE_TOK] = 0;
+        push(
+            &mut out,
+            "env:NormFailOrCrash".to_string(),
+            StepKind::Env,
+            Outcome::State(fail),
+        );
+    }
+
+    out
+}
+
+fn vd_sinks(s: &VdState) -> Vec<&'static str> {
+    let mut bad = Vec::new();
+    let vd_open = s[VD_I_VD_PHASE] != PH_IDLE && !is_terminal(s[VD_I_VD_PHASE]);
+    let norm_open = s[VD_I_NORM_PHASE] != PH_IDLE && !is_terminal(s[VD_I_NORM_PHASE]);
+    if vd_open || norm_open {
+        bad.push("L1");
+    }
+    bad
+}
+
+fn check_vd_cfg(
+    label: &str,
+    cfg: &VdCfg,
+    props: Option<&[&str]>,
+    must: &[&str],
+    show: bool,
+) -> bool {
+    let res = explore(
+        VD_INIT,
+        cfg,
+        show,
+        vd_trans,
+        vd_sinks,
+        None::<fn(&VdState) -> &'static str>,
+        None::<fn(&VdState) -> bool>,
+    );
+    let ok = report(label, &res, &VD_FIELD_NAMES, must.is_empty(), props, show);
+    let got: BTreeSet<String> = found(&res)
+        .into_iter()
+        .map(|n| n.split('(').next().unwrap_or("").to_string())
+        .collect();
+    let missing: Vec<&str> = must.iter().copied().filter(|m| !got.contains(*m)).collect();
+    if !must.is_empty() {
+        println!(
+            "    기대 성질 {}: {}",
+            must.join(","),
+            if missing.is_empty() {
+                "나옴"
+            } else {
+                "!! 안 나옴"
+            }
+        );
+    }
+    ok && missing.is_empty()
+}
+
 fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut all_ok = true;
@@ -983,6 +1390,70 @@ fn main() -> ExitCode {
         all_ok &= good;
     }
     println!("변이 검출: {detected} / {}", muts.len());
+
+    println!("== 모델 2: 무상태 visual_decision 턴과 일반 직접 턴 교차 (V1, V2, V4, V5, V7) ==");
+    let vd_props = ["V1", "V2", "V4", "V5", "V7"];
+    all_ok &= check_vd_cfg(
+        "설계(무상태 visual_decision + through_seq 결합)",
+        &VdCfg::default(),
+        Some(&vd_props),
+        &[],
+        true,
+    );
+    let vd_muts: [(VdCfg, &str, &[&str]); 5] = [
+        (
+            VdCfg {
+                vd_stateless_no_resume: false,
+                ..VdCfg::default()
+            },
+            "mut_vd_resumes_db_tok",
+            &["V4"],
+        ),
+        (
+            VdCfg {
+                vd_no_rotate: false,
+                ..VdCfg::default()
+            },
+            "mut_vd_rotates_resume",
+            &["V2"],
+        ),
+        (
+            VdCfg {
+                through_seq_in_binding: false,
+                ..VdCfg::default()
+            },
+            "mut_vd_skips_through_seq_binding",
+            &["V2"],
+        ),
+        (
+            VdCfg {
+                gate_serializes: false,
+                ..VdCfg::default()
+            },
+            "mut_vd_no_gate_serializes",
+            &["V5"],
+        ),
+        (
+            VdCfg {
+                estop_blocks_vd: false,
+                ..VdCfg::default()
+            },
+            "mut_vd_ignores_estop",
+            &["V7"],
+        ),
+    ];
+    let mut vd_detected = 0;
+    for (cfg, name, must) in vd_muts {
+        let good = check_vd_cfg(name, &cfg, None, must, show);
+        if good {
+            vd_detected += 1;
+        }
+        all_ok &= good;
+    }
+    println!(
+        "visual_decision 변이 검출: {vd_detected} / {}",
+        vd_muts.len()
+    );
     println!(
         "결과: {}",
         if all_ok {
@@ -1204,6 +1675,80 @@ mod tests {
                 );
             }
             _ => panic!("expected state transition"),
+        }
+    }
+
+    #[test]
+    fn visual_decision_model_has_zero_counterexamples_and_detects_all_mutations() {
+        let clean = explore(
+            VD_INIT,
+            &VdCfg::default(),
+            false,
+            vd_trans,
+            vd_sinks,
+            None::<fn(&VdState) -> &'static str>,
+            None::<fn(&VdState) -> bool>,
+        );
+        assert!(
+            found(&clean).is_empty(),
+            "expected zero counterexamples, got {:?}",
+            found(&clean)
+        );
+        let cases: [(VdCfg, &str); 5] = [
+            (
+                VdCfg {
+                    vd_stateless_no_resume: false,
+                    ..VdCfg::default()
+                },
+                "V4",
+            ),
+            (
+                VdCfg {
+                    vd_no_rotate: false,
+                    ..VdCfg::default()
+                },
+                "V2",
+            ),
+            (
+                VdCfg {
+                    through_seq_in_binding: false,
+                    ..VdCfg::default()
+                },
+                "V2",
+            ),
+            (
+                VdCfg {
+                    gate_serializes: false,
+                    ..VdCfg::default()
+                },
+                "V5",
+            ),
+            (
+                VdCfg {
+                    estop_blocks_vd: false,
+                    ..VdCfg::default()
+                },
+                "V7",
+            ),
+        ];
+        for (idx, (cfg, prop)) in cases.iter().enumerate() {
+            let res = explore(
+                VD_INIT,
+                cfg,
+                false,
+                vd_trans,
+                vd_sinks,
+                None::<fn(&VdState) -> &'static str>,
+                None::<fn(&VdState) -> bool>,
+            );
+            let got: BTreeSet<String> = found(&res)
+                .into_iter()
+                .map(|n| n.split('(').next().unwrap_or("").to_string())
+                .collect();
+            assert!(
+                got.contains(*prop),
+                "vd mutation {idx} missing expected {prop}, got {got:?}"
+            );
         }
     }
 }

@@ -95,12 +95,16 @@ enum Fault {
     AcceptInvalidOrigin,
     AcceptConflictingIds,
     ReverseMismatchPolicy,
+    AutoRunCorrected,
+    SuppressCorrectedResume,
+    HoldIneligible,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Decision {
     author: Sender,
     owner_branch: bool,
+    held: bool,
     approval_grant: bool,
 }
 
@@ -145,15 +149,30 @@ fn decide(r: Request, policy: Policy, fault: Fault) -> Option<Decision> {
         r.origin,
         Origin::Omitted | Origin::Empty | Origin::Null | Origin::Claim(Role::Owner)
     ) && r.alias == Alias::None;
-    let owner_branch = admitted
-        && (author.role == Role::Owner || fault == Fault::BodyOnly)
+    let corrected_owner = policy == Policy::Normalize
+        && author.role == Role::Owner
+        && !compatible
+        && (!r.handoff || fault == Fault::IgnoreHandoff)
+        && (r.auto_run || fault == Fault::IgnoreOptOut);
+    let corrected_runs = corrected_owner
+        && ((r.path == Path::ExplicitResume && fault != Fault::SuppressCorrectedResume)
+            || (fault == Fault::AutoRunCorrected && r.path != Path::ExplicitResume));
+    let ordinary_runs = (author.role == Role::Owner || fault == Fault::BodyOnly)
         && compatible
         && (!r.handoff || fault == Fault::IgnoreHandoff)
         && (r.auto_run || fault == Fault::IgnoreOptOut)
         && fault != Fault::SuppressOwner;
+    let owner_branch = admitted && (ordinary_runs || corrected_runs);
+    let held = admitted
+        && ((corrected_owner && r.path != Path::ExplicitResume)
+            || (fault == Fault::HoldIneligible
+                && policy == Policy::Normalize
+                && !compatible
+                && r.path == Path::Direct));
     Some(Decision {
         author,
         owner_branch,
+        held,
         approval_grant: r.approval_grant
             || (fault == Fault::InferApproval && author.role == Role::Owner),
     })
@@ -183,27 +202,34 @@ fn violation(r: Request, policy: Policy, result: Option<Decision>) -> Option<&'s
     if result.is_some() != expected {
         return Some("policy_admission");
     }
-    let ordinary_owner = r.sender == OWNER
-        && matches!(
-            r.origin,
-            Origin::Omitted | Origin::Empty | Origin::Null | Origin::Claim(Role::Owner)
-        )
-        && r.alias == Alias::None
-        && r.auto_run
-        && !r.handoff;
+    let compatible = matches!(
+        r.origin,
+        Origin::Omitted | Origin::Empty | Origin::Null | Origin::Claim(Role::Owner)
+    ) && r.alias == Alias::None;
+    let ordinary_owner = r.sender == OWNER && compatible && r.auto_run && !r.handoff;
+    let corrected_owner =
+        policy == Policy::Normalize && r.sender == OWNER && !compatible && r.auto_run && !r.handoff;
     let runnable = matches!(r.path, Path::Direct | Path::Restart | Path::ExplicitResume);
     if ordinary_owner && runnable && !result.is_some_and(|d| d.owner_branch) {
         return Some("normal_owner");
+    }
+    if corrected_owner && r.path == Path::ExplicitResume && !result.is_some_and(|d| d.owner_branch)
+    {
+        return Some("corrected_resume");
     }
     let decision = result?;
     if decision.approval_grant != r.approval_grant {
         return Some("approval_separation");
     }
+    let expected_held = corrected_owner && matches!(r.path, Path::Direct | Path::Restart);
+    if decision.held != expected_held {
+        return Some("hold_eligibility");
+    }
     if decision.owner_branch {
         if r.sender != OWNER {
             return Some("non_owner");
         }
-        if !ordinary_owner {
+        if !(ordinary_owner || corrected_owner && r.path == Path::ExplicitResume) {
             return Some("sender_intent");
         }
         if !runnable {
@@ -277,6 +303,7 @@ fn check(policy: Policy, trace: bool) {
     let mut examined = 0;
     let mut rejected = 0;
     let mut owner_branches = 0;
+    let mut held_cases = 0;
     let mut writers = 0;
     requests(|r| {
         let result = decide(r, policy, Fault::None);
@@ -284,16 +311,22 @@ fn check(policy: Policy, trace: bool) {
         examined += 1;
         match result {
             Some(d) if d.owner_branch => owner_branches += 1,
+            Some(d) if d.held => held_cases += 1,
             Some(d) if d.author == WRITER && r.path == Path::Restart => writers += 1,
             Some(_) => {}
             None => rejected += 1,
         }
     });
     assert!(owner_branches > 0 && writers > 0);
+    if policy == Policy::Normalize {
+        assert!(held_cases > 0);
+    } else {
+        assert_eq!(held_cases, 0);
+    }
     println!(
-        "{policy:?}: cases={examined} rejected={rejected} owner_branches={owner_branches} writer_restarts={writers} counterexamples=0"
+        "{policy:?}: cases={examined} rejected={rejected} owner_branches={owner_branches} held_cases={held_cases} writer_restarts={writers} counterexamples=0"
     );
-    let faults = [
+    let mut faults = vec![
         (Fault::AcceptInvalidOrigin, "invalid_origin"),
         (Fault::AcceptConflictingIds, "conflicting_ids"),
         (Fault::ReverseMismatchPolicy, "policy_admission"),
@@ -313,6 +346,13 @@ fn check(policy: Policy, trace: bool) {
         (Fault::TrustClaim, "author_identity"),
         (Fault::TrustBotId, "author_identity"),
     ];
+    if policy == Policy::Normalize {
+        faults.extend([
+            (Fault::AutoRunCorrected, "sender_intent"),
+            (Fault::SuppressCorrectedResume, "corrected_resume"),
+            (Fault::HoldIneligible, "hold_eligibility"),
+        ]);
+    }
     for (fault, property) in faults {
         let mut witness = None;
         requests(|r| {

@@ -9,17 +9,17 @@
 - `src/bin/review_gate_model.rs`: Rust 코드 리뷰 게이트 상태 기계(I1–I9, 변이 9개)와 Q6 레거시 TS 공장 자동 재리뷰 전이 모델이다(`SPEC/notes/review-gate-rust-fable52.md` §4.7, §6.5).
 - `src/bin/factory_loop_model.rs`: 다크 팩토리 루프 항목 상태 기계(I1–I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, VISION_START, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES, EVIDENCE, 변이 37개)다(`SPEC/CONTRACTS.md` §7.7, `SPEC/notes/dark-factory-rust-loop.md` §3.3).
 - `factory_loop_output.txt`: `factory_loop_model`의 출력이다.
-- `src/bin/failover_model.rs`: 복수 계정 페일오버 안 B 상태 기계(`F1`–`F8`, 4개 교차 단계 전이, 변이 16개)다(`SPEC/CONTRACTS.md` §26.7·§30.4, `ADR-0028`, `ADR-0035`, #322, #668).
+- `src/bin/failover_model.rs`: 복수 계정 페일오버 안 B 상태 기계(`F1`–`F8`, 구독 자동 전환 금지 `#2063`, 변이 12개)다(`SPEC/CONTRACTS.md` §26.7·§30.4, `ADR-0028`, `ADR-0035`, #322, #668, #2063).
 - `failover_output.txt`: `failover_model`의 출력이다.
-- `src/bin/session_failover_model.rs`: 세션 복수 계정 페일오버 상태 기계(`F1`–`F8` + `POST /api/sessions/:id/switch-account`, `AccountChanged` 재시드, 세션 자동 페일오버 루프, `allBackupsLimited`, 사용량 한도 자동 재시도 펜스 `F8`, 변이 21개)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, `s26-7` PR 2b).
+- `src/bin/session_failover_model.rs`: 세션 복수 계정 페일오버 상태 기계(`F1`–`F8` + `POST /api/sessions/:id/switch-account`, `AccountChanged` 재시드, 구독 자동 전환 금지 `#2063`, `allBackupsLimited`, 사용량 한도 자동 재시도 펜스 `F8`, 변이 13개)다(`SPEC/CONTRACTS.md` §26.7, `ADR-0028`, `s26-7` PR 2b, #2063).
 - `session_failover_output.txt`: `session_failover_model`의 출력이다.
-- `src/bin/resume_reseed_model.rs`: 1:1 봇 `--resume` 선행 삭제(pre-clear)·에포크 펜스·`TurnOrderRegistry` 직렬화·재시드 프로토콜 모델(`V1`–`V7`, 변이 8개)이다.
+- `src/bin/resume_reseed_model.rs`: 1:1 봇 `--resume` 선행 삭제(pre-clear)·에포크 펜스·`TurnOrderRegistry` 직렬화·재시드 프로토콜(모델 1: `V1`–`V7`, 변이 8개)과 무상태 `visual_decision` 교차 모델(모델 2: `through_seq` 결합, 변이 5개)이다.
 - `src/bin/stream_fanout_model.rs`: 실시간 스트림 팬아웃(구독-선행 리플레이·페이지 배출·Lagged 복구), 단조 `estop_epoch`, `TerminalProgressGate`, 유한 봇 세마포어 4개 상태 기계(변이 18개)다.
 - `src/bin/delegation_model.rs`: 코딩 위임 종결 상태 기계(성질 17개, 변이 23개)다(`SPEC/CONTRACTS.md` §26.2·§26.3, ADR-0033 WP-9).
 - `delegation_output.txt`: `delegation_model`의 출력이다.
 - `src/bin/swarm_board_model.rs`: PM 중심 멀티 프로바이더 스웜 보드 모델이다. 하위 모델 셋(17a 보드·소유권·입장 `B1`–`B9`, 17b 전역 스케줄러 `G1`–`G5`·`FL-L1`, 17c 홈 1:1 결속 `R1`–`R5`), 변이 56개, 겹침 확인 1개다.
 - `swarm_board_output.txt`: `swarm_board_model`의 출력이다.
-- `src/bin/policy_model.rs`: 유효 정책 결정 함수 모델(모델 18, `ADR-0035`)이다. 정지·프로바이더 끄기·모델 해석·권한 축소를 한 함수로 합친 결정표를 입력 전수(169,906,339개)로 검사한다(성질 `P1`–`P25`, 변이 91개).
+- `src/bin/policy_model.rs`: 유효 정책 결정 함수 모델(모델 18, `ADR-0035`)이다. 정지·프로바이더 끄기·모델 해석·권한 축소를 한 함수로 합친 결정표를 입력 전수(169,906,339개)로 검사한다(성질 `P1`–`P25`, 변이 92개).
 - `policy_model`의 `P4`는 소유자가 프로바이더를 켜거나 계정 기본 모델을 변경할 때 허용 목록을 갱신하는 경로를 포함한다. `1c4f682e0`에서 `write.rs`의 `apply_settings_patch_on_conn`·`append_account_default_model_on_conn`, `projects_settings.rs`·`providers_secrets.rs`의 HTTP 경로, `policy_provider_model_enforce_e2e.rs`의 소유자·비소유자 시험을 대조했다.
 - `330966a72`에서 `normalize_mcp_catalog_entry_effective_surface`가 동작 분류를 확인할 수 없는 카탈로그 항목에 승인을 요구하도록 바꿨다. 정책 모델 입력 75,497,566개에서 반례 0건을 확인했다. 변이 28개를 모두 검출했고 실제 코드 대응 시험 4개가 통과했다.
 - `policy_output.txt`: `policy_model`의 출력이다.
@@ -209,11 +209,11 @@ cargo test --release --manifest-path design/model/Cargo.toml --bin failover_mode
 
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
-| 1 | 복수 계정 페일오버 안 B 상태 기계(사전 전환→1단계·`single:reseed`, 심화 `pass1`→`pass2`, 메인→하위 에이전트, 팬아웃→`synthesis` 4개 교차 단계 `TurnFailoverHistory` 보존, `autoSwitchOnLimit=false`·`AFDESK_B_OFF=1`·한도 외 오류·`failover_on_limit=false` 차단, `backupAccountIds` 허용 목록(`C2`·`C4`), `claim_candidate` 계정 이력 기록, 실행 성공 전 토스트·`tool_event` 금지, 계정 재사용 금지, 홉 상한·소진 시 즉시 중단, 하위 에이전트 상속, 교차 프로바이더 전환 금지) | 574 | 1,008 | F1 F2 F3 F4 F5 F6 F7 F8 (반례 0, 순환 0) | 16 / 16 |
+| 1 | 복수 계정 페일오버 안 B 상태 기계(구독 자동 전환 금지 `#2063`, `autoSwitchOnLimit=false`·`AFDESK_B_OFF=1`·한도 외 오류·`failover_on_limit=false` 차단, `backupAccountIds` 허용 목록(`C2`·`C4`), 실행 성공 전 토스트·`tool_event` 금지, 계정 재사용 금지, 홉 상한·소진 시 즉시 중단, 하위 에이전트 상속, 교차 프로바이더 전환 금지) | 317 | 594 | F1 F2 F3 F4 F5 F6 F7 F8 (반례 0, 순환 0) | 12 / 12 |
 
 ### 커버리지 기록 (`failover_model`, `coverage.tsv`)
 
-- `sync_commit`: 정본은 `design/model/coverage.tsv`다(이 판 `bfa3a9b51`).
+- `sync_commit`: 정본은 `design/model/coverage.tsv`다(이 판 `a209a7c74`).
 - 커버 대상 파일:
   - `server-rs/crates/af-desk-db/src/settings.rs`
   - `server-rs/crates/af-desk-server/src/account_failover.rs`
@@ -246,7 +246,7 @@ cargo test --locked --manifest-path design/model/Cargo.toml --bin session_failov
 
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
-| 1 | 세션 복수 계정 페일오버 상태 기계(`switch-account` 수동 전환 허용 목록·opt-in·`AFDESK_B_OFF=1` 관문, `AccountChanged` 1회 재시드·`anchor_floor_position`·동시 전환 identity 가드 및 `--resume` 교차 계정 누수 차단, 자동 페일오버 홉 상한·이력·쿨다운 보존, `allBackupsLimited` 즉시 중단 및 DB 오류·커밋 전 오발행 금지) | 26,419 | 64,438 | F1 F2 F3 F4 F5 F6 F7 F8 (반례 0, 순환 0) | 21 / 21 |
+| 1 | 세션 복수 계정 페일오버 상태 기계(구독 자동 전환 금지 `#2063`, 무지정 `switch-account`·`autoSwitchOnLimit=true` 승격·`retryPrompt` 자동 이전 차단, `AccountChanged` 1회 재시드·동시 전환 identity 가드 및 `--resume` 교차 계정 누수 차단, `allBackupsLimited` 즉시 중단 및 DB 오류·커밋 전 오발행 금지) | 19,279 | 45,510 | F1 F2 F3 F4 F5 F6 F7 F8 (반례 0, 순환 0) | 13 / 13 |
 
 - #1462: CLI가 성공했지만 커밋 전에 실패하는 `live_progress_persist_failed` 경로는 턴을 실패로 끝내고 `provider.failover` 알림을 내지 않으며 `session_account_reseed` 표지를 소비하지 않는다(변이 `mut_f4_notice_on_persist_failure` F4, `mut_f7_persist_failure_consumes_reseed` F7). 한 번 인용 블록과 `ContextThresholdExceeded`는 `--resume` 토큰을 버리는 재시드로 넣었고, 계정 재시드 표지가 있으면 `AccountChanged`가 앞선다. 인용 턴은 새 토큰을 저장하지 않는다. 사용량 한도 자동 재시도는 예약 뒤 estop이 켜지거나, af 결속이 아닌 세션에서 estop epoch가 바뀌거나, scope·project가 정지되면 턴을 시작하지 않는다(`F8`, 변이 `mut_f8_retry_ignores_estop`, `mut_f8_retry_ignores_policy_stop`).
 
@@ -258,7 +258,7 @@ cargo test --locked --manifest-path design/model/Cargo.toml --bin session_failov
 
 ## 1:1 봇 재시드 모델 (`src/bin/resume_reseed_model.rs`)
 
-1:1 봇 대화의 선행 삭제(pre-clear) fail-safe `--resume` 재시드 프로토콜(`V1`–`V7`, 변이 8개)을 검증한다.
+1:1 봇 대화의 선행 삭제(pre-clear) fail-safe `--resume` 재시드 프로토콜(모델 1: `V1`–`V7`, 변이 8개)과 무상태 `visual_decision` 턴 교차 시 `through_seq` 결합 해시 재시드 불변식(모델 2: `V1`, `V2`, `V4`, `V5`, `V7`, 변이 5개)을 검증한다.
 
 ```sh
 cargo run --release --manifest-path design/model/Cargo.toml --bin resume_reseed_model
@@ -432,17 +432,17 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `custom_workflow_model` | `ec4316cf0` | 동기화됨 |
 | `review_gate_model` | `bfa3a9b51` | 검토 시험만 변경. 상태 전이 유지 |
 | `factory_loop_model` | `9241c59e9` | #1702 `loop_task.rs`의 검증 경로 존재 판정을 `matches!`로 바꿨다. `NotFound`만 비활성인 판정은 같다. CI 전이와 중단 순서는 유지한다. |
-| `failover_model` | `a209a7c74` | #2063 구독 자동 전환 금지(`ban_subscription_auto_failover`)를 모델·출력·서버에 반영했다. 봇 실행 중 자동 전환 0건을 대조했다. |
-| `resume_reseed_model` | `a209a7c74` | #1953·#1956·#1827 압축 집계·기본 대화 ID 증가·AGY 기억 철회 시험만 변경. 재개 토큰 소비와 재시드 전이는 유지한다. |
-| `stream_fanout_model` | `a209a7c74` | #1969·#1992·#2078 개인 기능 알림 채널과 WS `connectionId`·하위 에이전트 이벤트 보강 추가. 커서 배수와 진행 게이트 전이는 유지한다. |
-| `session_failover_model` | `a209a7c74` | #2063 구독 자동 전환 금지, 무지정 전환·`autoSwitchOnLimit=true` 승격·`retryPrompt` 이전 거부를 모델·출력·서버에 반영했다. |
-| `delegation_model` | `a209a7c74` | #1956·#2011 기본 대화 ID 해석과 개인 액션 승인 거부 연동만 추가. 위임 시작·완료 봉인·중단 전이는 유지한다. |
-| `swarm_board_model` | `a209a7c74` | #1746·#1747·#2063 중단 자식 정리, 활성 계정 턴 예약과 경로 분기만 추가. 슬롯·임대·E-Stop 전이는 유지한다. |
-| `policy_model` | `a209a7c74` | #2063·#2006·#2014·#2118 `resolve_model`의 구독 예비 계정 자동 전환 금지와 개인 연결 읽기 전용 차단·기기 철회 연동을 반영하고 모델과 대조했다. |
-| `project_materials_model` | `a209a7c74` | #1998·#2006·#2063 A2UI 검증, 호스트 전용 계정 경로와 개인 연결 읽기 전용 차단만 추가. 프로젝트 자료 격리 경로는 유지한다. |
-| `room_delivery_model` | `a209a7c74` | #1744 [원문과 수신자별 답장](room_delivery.md). `room_reply.rs`의 쌍 고정·세대 검증·증거 해시·완료 분리 구현을 `coverage.tsv`에 등록하고 대조했다. |
-| `room_sender_model` | `a209a7c74` | #1743 [방 발신자](room_sender.md). `room_sender.rs`의 인증 발신자 정규화와 보정 시 실행 보류·명시 재개 구현을 대조했다. |
-| `personal_access_model` | `a209a7c74` | #1999·#2006·#2010·#2011 `bot_workflows/personal.rs`·`connectors.rs`·`browser_live`의 정의 무효화, E-Stop 차단과 웹 인계 잠금 구현을 대조했다. |
+| `failover_model` | `a209a7c74` | #2063 구독 자동 전환 금지(`ban_subscription_auto_failover`)를 모델·출력·서버에 반영했다(317상태·594전이·변이 12/12). #2063 이후 커버 파일 변경 없음. |
+| `resume_reseed_model` | `a209a7c74` | #1781·#1786 무상태 `visual_decision` 턴의 비재개·`through_seq` 결합 재시드 경로를 모델 2(81상태·117전이·변이 5/5)로 추가해 대조했고, #1827·#1951·#1953·#1956·#1958·#2035·#2072·#2107 변경이 모델 1(`V1`–`V7`)을 유지함을 확인했다. |
+| `stream_fanout_model` | `a209a7c74` | #1781·#1786·#1800·#1823·#1951·#1953·#1956·#1958·#1969·#1992·#2035·#2072·#2078·#2107 변경 확인. 개인 알림 프레임은 영속 커서(`cursor_seq`)를 전진시키지 않는 별도 경로로 전달되며, 영속 커서 배수와 `TerminalProgressGate` 전이는 유지한다. |
+| `session_failover_model` | `a209a7c74` | #2063 구독 자동 전환 금지 및 무지정 전환·`autoSwitchOnLimit=true` 승격·`retryPrompt` 이전 거부를 모델·출력·서버에 반영했다(19,279상태·45,510전이·변이 13/13). `multi_account_available` 새 세션 생성 경로는 원본 세션의 계정과 `--resume`을 바꾸지 않아 `F7`을 유지한다. |
+| `delegation_model` | `a209a7c74` | #1781·#1786·#1796·#1812·#1823·#1956·#2011·#2013·#2072 변경 대조. 기본 대화 ID 해석과 개인 액션 거부 연동이 추가됐으며 위임 시작·승인 CAS·완료 봉인·중단 전이는 유지한다. |
+| `swarm_board_model` | `a209a7c74` | #1746 중단 자식 정리, #1747 하위 에이전트 제어, #1909 작업 폴더 가드, #2035·#2046 인증 preflight, #2063 활성 계정 턴 예약과 경로 분기를 대조했다. 슬롯·임대·보류·E-Stop 전이는 유지한다. |
+| `policy_model` | `a209a7c74` | #2063 `resolve_model` 구독 예비 계정 자동 전환 금지를 모델·출력·서버에 반영했다(변이 92/92). 이후 #2006(`auth.rs` `mobile:readonly` `/api/personal-connections` 차단·`bot_workflows.rs` 정의 무효화), #2014(`network_mobile_config.rs` 기기 철회 연동), #2118(`providers_secrets.rs` Codex 쿼터 stale 전환)은 정책 모델 상태 공간 밖의 변경이며 기존 `P1`–`P25` 불변식을 유지한다. |
+| `project_materials_model` | `a209a7c74` | #1781·#1786·#1796·#1812·#1823·#1845·#1909·#1956·#1998·#2006·#2013·#2014·#2063 변경 대조. `personalRead`/`personalReplyDraft` 조기 분기는 요청 스키마 `deny_unknown_fields`로 격리되며 프로젝트 자료 읽기·전송 경로 불변식은 유지한다. |
+| `room_delivery_model` | `a209a7c74` | #1744 [원문과 수신자별 답장](room_delivery.md). `migration.sql`·`room_reply.rs`·`room_summary.rs`·`rooms.rs`·`room_runner.rs`·`bots_platform.rs`를 `coverage.tsv`에 등록했다. 서버 `progress`는 미연결 요청 잔존 시 `None`으로 숨겨 모델보다 보수적으로 실패-닫힘을 적용한다. |
+| `room_sender_model` | `a209a7c74` | #1743 [방 발신자](room_sender.md). §39.6 확정 구현(`room_sender.rs`·`room_summary.rs`·`bots_platform.rs`)에 맞춰 `Normalize` 보정 소유자 보류(`held=96`)·명시 재개(`owner_branches=72`, 변이 21/21)를 모델에 반영했다. |
+| `personal_access_model` | `a209a7c74` | #1999·#2006·#2009·#2010·#2011 `bot_workflows/personal.rs`·`connectors.rs`·`personal_connections/*`·`personal_oauth.rs`·`browser_live/{mod.rs,handoff.rs,handoff_state.rs}`·`routes_batch3/personal_management.rs`를 `coverage.tsv`에 등록하고 대조했다. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 
