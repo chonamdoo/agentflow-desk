@@ -17,6 +17,34 @@ console.log(JSON.stringify(summary(report)))
 - `evidence`는 작업 폴더 밖에 있는 기존 폴더다.
 - `handlers`는 개발자가 직접 작성한 함수다. PR이나 이슈의 문자열을 명령으로 실행하지 않는다. `command`는 재현용 기록이며 실행하지 않는다.
 
+## 명령으로 실행하기 (`qa-execute.mjs`)
+
+관리 작업을 시작하기 전에 감독자가 지정한 `AF_VERIFY_PROJECT`, `AF_VERIFY_PR`, `AF_VERIFY_TASK`로 `sh tools/local-verification/complete.sh --preflight claude`를 실행한다. 공급자 자리에 `codex`, `agy`도 쓸 수 있다. 현재 Node 경로, 설치 경로, 프로젝트, 서명과 QA 파일을 확인한다. `installed: true`는 설치 확인만 뜻한다. 실패하면 [병합된 버전 설치 절차](../../docs/qa/factory-readiness.md)를 확인한다.
+
+관리 작업에서 선택, 실행, 기록을 한 번에 한다. 깨끗한 대상 커밋의 작업 폴더에서 실행한다.
+
+```sh
+node tools/local-verification/qa-execute.mjs run --base BASE_SHA --head HEAD_SHA --evidence /absolute/folder --provider claude --task TASK_ID
+```
+
+- 다섯 값이 모두 필요하다. `--base`는 `--head`의 조상이어야 한다. 다른 체크아웃에서 실행하면 `foreign_checkout`으로 거절한다.
+- 검사는 파일 안의 고정 목록 `catalog`에서만 고른다. 핸들러 경로, 모듈, 명령 문자열을 입력으로 받지 않는다.
+- 선택은 항상 최종 단계 기준이다. 같은 대상의 파일이 여러 개 바뀌어도 검사별로 한 번만 실행한다.
+
+| `state` | 종료 코드 | 뜻 |
+|---|---|---|
+| `passed` | 0 | 선택한 추가 검사가 모두 실행되고 통과했다 |
+| `not_needed` | 0 | 일반 문서처럼 추가 검사가 없다. 체크아웃만 확인했다 |
+| `held` | 1 | 실패, 실행 불가, 연결하지 않은 검사, 커밋 불일치가 있다 |
+| 없음 | 2 | 입력이나 환경이 잘못돼 시작하지 않았다. 사유는 표준 오류에 있다 |
+
+- `uncovered:검사:경로`는 그 파일을 확인하는 검사가 없다는 뜻이다. 하나라도 있으면 어떤 검사도 시작하지 않는다.
+- `selector_weakened`는 검증 도구를 바꾼 커밋이 다섯 검사를 모두 고르지 않았다는 뜻이다.
+- `requiredChecks`는 이 명령이 실행하지 않은 기존 필수 검사다. `passed`여도 그대로 실행한다.
+- `metrics`에는 검사 건수와 시간이 있다. 모델을 호출하지 않으므로 `modelCalls`는 0이고 `tokens`는 `null`이다.
+
+선택기와 실행 명령은 실제 Node 시험과 선택 규칙 검사를 실행한다. 완료 어댑터와 종료 훅은 실제 종료 코드, 반복 종료, 검사 무력화를 확인한다. 사이드바 표시 변경에는 웹 렌더링 시험도 필요하다. 추가 검사가 필요한 경로 중 연결하지 않은 파일은 `held`다. 대상을 늘릴 때는 그 파일을 실제로 실행하는 검사를 `catalog`에 추가한다. `--base`가 작업의 실제 시작점인지는 확인하지 못한다.
+
 ## 검사 연결
 
 모든 항목은 `{ command, tools, probes: [...] }` 형식이다. `tools`에는 결과에 영향을 주는 도구의 버전이나 해시를 적는다.
