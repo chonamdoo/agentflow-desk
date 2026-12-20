@@ -16,6 +16,33 @@ enum Arm {
     Post,
 }
 
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum McpStatus {
+    Listed,
+    Read,
+    Failed,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct McpObservation {
+    skill_id: String,
+    skill_hash: String,
+    status: McpStatus,
+}
+
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn observation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<McpObservation>, D::Error> {
+    McpObservation::deserialize(d).map(Some)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Row {
@@ -32,6 +59,12 @@ pub(super) struct Row {
     evidence_hash: String,
     delivered: bool,
     completed: bool,
+    #[serde(
+        default,
+        deserialize_with = "observation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    mcp: Option<McpObservation>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,12 +109,22 @@ impl Batch {
                 && row.tokens.is_none_or(|n| (1..=1_000_000_000).contains(&n))
                 && [&row.evidence_hash, &row.input_hash, &row.grader_hash]
                     .into_iter()
-                    .all(|hash| {
-                        hash.len() == 64
-                            && hash
-                                .bytes()
-                                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                    })
+                    .all(|hash| valid_hash(hash))
+                && row.mcp.as_ref().is_none_or(|meta| {
+                    row.arm == Arm::Post
+                        && crate::skill_mcp::is_valid_skill_mcp_name(&meta.skill_id)
+                        && valid_hash(&meta.skill_hash)
+                        && self
+                            .rows
+                            .iter()
+                            .filter(|r| r.provider == row.provider && r.arm == Arm::Post)
+                            .all(|r| {
+                                r.mcp.as_ref().is_some_and(|other| {
+                                    other.skill_id == meta.skill_id
+                                        && other.skill_hash == meta.skill_hash
+                                })
+                            })
+                })
                 && task_ref.is_some_and(|r| {
                     r.input_hash == row.input_hash && r.grader_hash == row.grader_hash
                 })
@@ -130,6 +173,8 @@ pub(super) struct Summary {
     before: Option<Metrics>,
     after: Option<Metrics>,
     reduced_tasks: Vec<Task>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mcp: Option<McpObservation>,
 }
 
 struct Pair<'a> {
@@ -193,7 +238,8 @@ fn climb(summary: &mut Summary, pairs: &[Pair<'_>], identified: bool) {
         return;
     }
     summary.decision = "insufficient".into();
-    if !identified
+    if summary.mcp.is_some()
+        || !identified
         || matches!(
             summary.model.to_ascii_lowercase().as_str(),
             "default" | "unknown" | "auto"
@@ -245,10 +291,7 @@ pub(super) fn evaluate(
 ) -> Vec<Summary> {
     let mut results = Vec::new();
     for &provider in providers {
-        let mut groups: BTreeMap<String, Vec<Pair<'_>>> = BTreeMap::new();
-        for name in models.get(&provider).into_iter().flatten() {
-            groups.entry(name.clone()).or_default();
-        }
+        let mut groups = BTreeMap::<_, Vec<Pair<'_>>>::new();
         for batch in batches.iter().filter(|b| b.binding == binding) {
             for without in batch
                 .rows
@@ -262,19 +305,25 @@ pub(super) fn evaluate(
                         && r.arm == Arm::Post
                 }) {
                     groups
-                        .entry(with.model.clone())
+                        .entry((with.model.clone(), with.mcp.clone()))
                         .or_default()
                         .push(Pair { without, with });
                 }
             }
         }
-        if groups.is_empty() {
-            groups.insert("—".into(), vec![]);
+        for name in models.get(&provider).into_iter().flatten() {
+            if !groups.keys().any(|(model, _)| model == name) {
+                groups.insert((name.clone(), None), vec![]);
+            }
         }
-        for (model, pairs) in groups {
+        if groups.is_empty() {
+            groups.insert(("—".into(), None), vec![]);
+        }
+        for ((model, mcp), pairs) in groups {
             let mut summary = Summary {
                 provider,
                 model,
+                mcp,
                 decision: "unmeasured".into(),
                 pairs: pairs.len(),
                 rounds: 0,
