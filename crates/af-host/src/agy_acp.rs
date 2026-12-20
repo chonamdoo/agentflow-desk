@@ -489,15 +489,30 @@ pub fn map_tool_call_update(params: &Value) -> ToolCallMapping {
     if !output_text.is_empty() && af_core::secret::secret_shaped(&output_text).is_some() {
         return ToolCallMapping::DroppedSecret;
     }
-    let exit_code = update
-        .get("exitCode")
-        .or_else(|| {
-            update
-                .get("rawOutput")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("exitCode").or_else(|| m.get("exit_code")))
-        })
-        .and_then(Value::as_i64);
+    let raw_obj = update.get("rawOutput").and_then(Value::as_object);
+    let mut exit_code: Option<i64> = None;
+    let mut conflict = false;
+    for candidate in [
+        update.get("exitCode"),
+        update.get("exit_code"),
+        raw_obj.and_then(|m| m.get("exitCode")),
+        raw_obj.and_then(|m| m.get("exit_code")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match candidate.as_i64() {
+            Some(code) => match exit_code {
+                None => exit_code = Some(code),
+                Some(prev) if prev == code => {}
+                Some(_) => conflict = true,
+            },
+            None => conflict = true,
+        }
+    }
+    if conflict {
+        exit_code = None;
+    }
     ToolCallMapping::Recorded(StreamCommandEvidence {
         command: command.to_owned(),
         exit_code,
@@ -899,6 +914,39 @@ mod tests {
             "rawOutput": "AIzaSyD12345678901234567890123456789012"
         }));
         assert_eq!(secret, ToolCallMapping::DroppedSecret);
+
+        let snake = map_tool_call_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "name": "run_command",
+            "rawInput": {"CommandLine": "echo ok"},
+            "exit_code": 0
+        }));
+        assert_eq!(
+            snake,
+            ToolCallMapping::Recorded(StreamCommandEvidence {
+                command: "echo ok".into(),
+                exit_code: Some(0),
+                source: "host_stream",
+                exit_source: "stream",
+            })
+        );
+
+        let conflict = map_tool_call_update(&json!({
+            "sessionUpdate": "tool_call_update",
+            "name": "run_command",
+            "rawInput": {"CommandLine": "echo ok"},
+            "exitCode": 0,
+            "rawOutput": {"exitCode": 1}
+        }));
+        assert_eq!(
+            conflict,
+            ToolCallMapping::Recorded(StreamCommandEvidence {
+                command: "echo ok".into(),
+                exit_code: None,
+                source: "host_stream",
+                exit_source: "stream",
+            })
+        );
     }
 
     #[test]

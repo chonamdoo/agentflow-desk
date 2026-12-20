@@ -86,6 +86,16 @@ pub fn sbpl_for_kind(
     protected: &[PathBuf],
     kind: ProfileKind,
 ) -> String {
+    sbpl_for_profile_kind(rules, network, protected, kind, false)
+}
+
+pub fn sbpl_for_profile_kind(
+    rules: &[Resolved],
+    network: Network,
+    protected: &[PathBuf],
+    kind: ProfileKind,
+    allow_private_pty: bool,
+) -> String {
     let mut out = String::from("(version 1)\n(deny default)\n");
     out.push_str("(allow process-fork)\n(allow process-exec)\n");
     out.push_str("(allow signal (target same-sandbox))\n");
@@ -93,6 +103,12 @@ pub fn sbpl_for_kind(
     out.push_str("(allow sysctl-read)\n");
     if kind != ProfileKind::ManagedWorker {
         out.push_str("(allow ipc-posix-shm* ipc-posix-sem)\n");
+    } else if allow_private_pty {
+        out.push_str("(allow pseudo-tty)\n");
+        out.push_str("(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))\n");
+        out.push_str(
+            "(allow file-read* file-write* file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n",
+        );
     }
     out.push_str("(allow file-read-data (literal \"/\"))\n");
     out.push_str("(allow file-read-metadata)\n");
@@ -131,7 +147,7 @@ mod mac {
     use std::os::fd::OwnedFd;
     use std::path::{Path, PathBuf};
 
-    use super::{Resolved, SANDBOX_EXEC, sbpl_for_kind};
+    use super::{Resolved, SANDBOX_EXEC, sbpl_for_profile_kind};
     use crate::backend::{Backend, PrepareError};
     use crate::profile::{Access, Profile};
     use crate::protect::HOST_CONFIG_NAMES;
@@ -165,6 +181,41 @@ mod mac {
             error.raw_os_error(),
             Some(libc::ENOENT | libc::ENXIO | libc::ENODEV)
         )
+    }
+
+    fn unavailable_terminal(rule: &crate::profile::Rule, real: &Path, error: &io::Error) -> bool {
+        !rule.required
+            && rule.access == Access::Device
+            && rule.path == Path::new("/dev/tty")
+            && real == rule.path
+            && error.raw_os_error() == Some(libc::ENXIO)
+    }
+
+    #[test]
+    fn only_the_absent_optional_controlling_terminal_is_omitted() {
+        let mut rule = crate::profile::Rule {
+            path: PathBuf::from("/dev/tty"),
+            access: Access::Device,
+            required: false,
+        };
+        let tty = Path::new("/dev/tty");
+        let missing = io::Error::from_raw_os_error(libc::ENXIO);
+        let denied = io::Error::from_raw_os_error(libc::EACCES);
+        assert!(unavailable_terminal(&rule, tty, &missing));
+        assert!(!unavailable_terminal(&rule, tty, &denied));
+        assert!(!unavailable_terminal(
+            &rule,
+            Path::new("/dev/null"),
+            &missing
+        ));
+        rule.required = true;
+        assert!(!unavailable_terminal(&rule, tty, &missing));
+        rule.required = false;
+        rule.access = Access::ReadWrite;
+        assert!(!unavailable_terminal(&rule, tty, &missing));
+        rule.access = Access::Device;
+        rule.path = PathBuf::from("/dev/other");
+        assert!(!unavailable_terminal(&rule, tty, &missing));
     }
 
     /// The resolved paths of the protected host configuration names: the
@@ -212,10 +263,16 @@ mod mac {
             };
             let is_dir = Path::new(&real).is_dir();
             if rule.access != Access::Read {
-                let fd = std::fs::File::open(&real).map_err(|error| PrepareError::Path {
-                    path: shown.clone(),
-                    reason: error.to_string(),
-                })?;
+                let fd = match std::fs::File::open(&real) {
+                    Ok(fd) => fd,
+                    Err(error) if unavailable_terminal(rule, &real, &error) => continue,
+                    Err(error) => {
+                        return Err(PrepareError::Path {
+                            path: shown,
+                            reason: error.to_string(),
+                        });
+                    }
+                };
                 writable_roots.push(OwnedFd::from(fd));
             }
             rules.push(Resolved {
@@ -239,7 +296,13 @@ mod mac {
             protected.push(resolution.path);
         }
         Ok(Prepared {
-            policy: sbpl_for_kind(&rules, profile.network, &protected, profile.kind),
+            policy: sbpl_for_profile_kind(
+                &rules,
+                profile.network,
+                &protected,
+                profile.kind,
+                profile.allow_private_pty,
+            ),
             writable_roots,
         })
     }
@@ -340,6 +403,57 @@ mod tests {
             !managed.contains("(allow ipc-posix-shm* ipc-posix-sem)"),
             "{managed}"
         );
+    }
+
+    #[test]
+    fn only_managed_worker_policy_includes_kernel_scoped_private_pty_rules() {
+        let pty_rules = [
+            "(allow pseudo-tty)\n",
+            "(allow file-read* file-write* file-ioctl (literal \"/dev/ptmx\"))\n",
+            "(allow file-read* file-write* file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n",
+        ];
+        let agy_managed =
+            sbpl_for_profile_kind(&[], Network::Inherit, &[], ProfileKind::ManagedWorker, true);
+        for expected in pty_rules {
+            assert!(
+                agy_managed.contains(expected),
+                "missing {expected} in {agy_managed}"
+            );
+        }
+        let default_managed = sbpl_for_profile_kind(
+            &[],
+            Network::Inherit,
+            &[],
+            ProfileKind::ManagedWorker,
+            false,
+        );
+        for forbidden in [
+            "pseudo-tty",
+            "/dev/ptmx",
+            "com.apple.sandbox.pty",
+            "/dev/ttys",
+        ] {
+            assert!(
+                !default_managed.contains(forbidden),
+                "unexpected {forbidden} in default ManagedWorker: {default_managed}"
+            );
+        }
+        for kind in [ProfileKind::Verify, ProfileKind::Reviewer] {
+            for flag in [false, true] {
+                let policy = sbpl_for_profile_kind(&[], Network::Inherit, &[], kind, flag);
+                for forbidden in [
+                    "pseudo-tty",
+                    "/dev/ptmx",
+                    "com.apple.sandbox.pty",
+                    "/dev/ttys",
+                ] {
+                    assert!(
+                        !policy.contains(forbidden),
+                        "unexpected {forbidden} in {kind:?} (flag={flag}): {policy}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -159,11 +159,36 @@ fn probe_version_command(cmd: &mut Command) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn pin(path: &Path) -> Value {
+fn codex_version(path: &Path, excluded: &Excluded) -> Option<String> {
+    let parent = fs::canonicalize(std::env::temp_dir()).ok()?;
+    if excluded.contains(&parent).is_some() {
+        return None;
+    }
+    let mut nonce = [0; 16];
+    fs::File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut nonce)
+        .ok()?;
+    let home = parent.join(format!(
+        "af-codex-probe-{:032x}",
+        u128::from_ne_bytes(nonce)
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&home).ok()?;
+    let version = probe_version_command(Command::new(path).env("CODEX_HOME", &home));
+    fs::remove_dir_all(home).ok()?;
+    version
+}
+
+fn pin(name: &str, path: &Path, excluded: &Excluded) -> Value {
     let digest = fs::read(path).map(|b| crate::fsutil::sha256_hex(&b)).ok();
+    let version = if name == "codex" {
+        codex_version(path, excluded)
+    } else {
+        probe_version(path)
+    };
     json!({
         "path": path.to_string_lossy(),
-        "version": probe_version(path),
+        "version": version,
         "sha256": digest,
     })
 }
@@ -258,7 +283,7 @@ pub fn probe(
                     choice.display()
                 ));
             }
-            out.insert((*name).to_owned(), pin(&real));
+            out.insert((*name).to_owned(), pin(name, &real, excluded));
             continue;
         }
         let mut found = Value::Null;
@@ -278,7 +303,7 @@ pub fn probe(
                 if excluded.contains(&real).is_some() {
                     continue;
                 }
-                found = pin(&real);
+                found = pin(name, &real, excluded);
                 break 'search;
             }
         }
@@ -440,6 +465,38 @@ pub fn probe_dirs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_version_probe_uses_a_disposable_private_home_and_keeps_the_pin() {
+        let bin = std::env::temp_dir().join(format!("af-test-probe-{}", std::process::id()));
+        fs::create_dir(&bin).unwrap();
+        let exe = bin.join("codex");
+        let script = r#"#!/bin/sh
+test "$#" = 1 && test "$1" = --version || exit 1
+test -n "$CODEX_HOME" && test "$CODEX_HOME" != "$HOME" || exit 1
+printf '%s' "$CODEX_HOME"
+"#;
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let explicit = BTreeMap::from([("codex".to_owned(), exe.clone())]);
+        let excluded = Excluded { roots: vec![] };
+        let name = [("codex", &["codex"][..])];
+        let search = bin.to_str().unwrap();
+        for choices in [&explicit, &BTreeMap::new()] {
+            let pins = probe(&name, Some(search), choices, &excluded).unwrap();
+            let pin = &pins["codex"];
+            assert_eq!(pin["path"], json!(exe.canonicalize().unwrap()));
+            assert_eq!(pin["sha256"], crate::fsutil::sha256_hex(script.as_bytes()));
+            let home = Path::new(
+                pin["version"]
+                    .as_str()
+                    .expect("probe must report its private directory"),
+            );
+            assert!(home.is_absolute());
+            assert!(!home.exists());
+        }
+        fs::remove_dir_all(bin).unwrap();
+    }
 
     #[test]
     fn only_etc_java_link_targets_widen_the_read_dirs() {

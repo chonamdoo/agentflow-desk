@@ -1,3 +1,5 @@
+mod commands;
+
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -6,14 +8,13 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use af_boundary::judge::{Ctx, judge_command, judge_paths};
+use af_boundary::judge::{ActiveWs, Ctx, Mode, Protected, judge_command, judge_paths};
 use af_host::agy_acp::{
-    AcpUsage, PermissionDecision, StreamCommandEvidence, ToolCallMapping, build_acp_env,
-    ensure_spawn_enabled, evaluate_permission, extract_session_id, extract_update_session_id,
-    initialize_request, is_auth_or_trust_method, is_unsupported_client_method,
-    map_tool_call_update, method_refused_response, parse_permission_request, parse_prompt_usage,
-    permission_response, session_cancel_notification, session_new_request, session_prompt_request,
-    validate_acp_argv,
+    AcpUsage, PermissionDecision, StreamCommandEvidence, build_acp_env, ensure_spawn_enabled,
+    evaluate_permission, extract_session_id, extract_update_session_id, initialize_request,
+    is_auth_or_trust_method, is_unsupported_client_method, method_refused_response,
+    parse_permission_request, parse_prompt_usage, permission_response, session_cancel_notification,
+    session_new_request, session_prompt_request, validate_acp_argv,
 };
 use af_sandbox::{
     Backend, Profile, SpawnedPgrp, spawn_confined_pgrp_piped, terminate_pgrp_quiescent,
@@ -66,6 +67,8 @@ const PATH_ARG_KEYS: [&str; 11] = [
     "SearchPath",
 ];
 
+const CWD_ARG_KEYS: [&str; 4] = ["Cwd", "cwd", "WorkingDirectory", "working_directory"];
+
 #[derive(Clone, Debug)]
 pub struct AcpSandboxConfig {
     pub backend: Backend,
@@ -96,6 +99,8 @@ pub struct PermissionEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AcpExitKind {
     Completed,
+    CommandUnverified,
+    CommandFailed,
     TurnEnd,
     AuthOrTrustRefused { method: String },
     ProtocolError { detail: String },
@@ -155,18 +160,16 @@ type WriteRequest = (String, mpsc::Sender<Result<(), String>>);
 struct SessionState {
     session_id: Option<String>,
     usage: AcpUsage,
-    evidence: Vec<StreamCommandEvidence>,
-    dropped_secret_count: usize,
+    commands: commands::CommandStream,
     permissions: Vec<PermissionEvent>,
 }
 
 impl SessionState {
-    fn new() -> Self {
+    fn new(session_cwd: &std::path::Path) -> Self {
         Self {
             session_id: None,
             usage: AcpUsage::default(),
-            evidence: Vec::new(),
-            dropped_secret_count: 0,
+            commands: commands::CommandStream::new(session_cwd),
             permissions: Vec::new(),
         }
     }
@@ -174,10 +177,10 @@ impl SessionState {
     fn into_outcome(self, exit_kind: AcpExitKind, quiescent: bool) -> AcpSessionOutcome {
         AcpSessionOutcome {
             session_id: self.session_id,
-            exit_kind,
+            exit_kind: self.commands.classify(exit_kind),
             usage: self.usage,
-            evidence: self.evidence,
-            dropped_secret_count: self.dropped_secret_count,
+            dropped_secret_count: self.commands.dropped,
+            evidence: self.commands.evidence(),
             permissions: self.permissions,
             quiescent,
         }
@@ -329,6 +332,11 @@ impl<'a> SessionDriver<'a> {
         match self.wait_for_response(PROMPT_REQUEST_ID) {
             Ok(result) => {
                 self.state.usage = parse_prompt_usage(&result);
+                if result["stopReason"] != "end_turn" {
+                    return AcpExitKind::ProtocolError {
+                        detail: "ACP prompt did not return end_turn".to_owned(),
+                    };
+                }
                 AcpExitKind::Completed
             }
             Err(exit) => exit,
@@ -400,11 +408,7 @@ impl<'a> SessionDriver<'a> {
         let params = msg.get("params").unwrap_or(&Value::Null);
         if method == "session/update" {
             self.validate_session_id(extract_update_session_id(params), "session/update")?;
-            match map_tool_call_update(params) {
-                ToolCallMapping::Recorded(ev) => self.state.evidence.push(ev),
-                ToolCallMapping::DroppedSecret => self.state.dropped_secret_count += 1,
-                ToolCallMapping::NotCommand => {}
-            }
+            self.state.commands.update(params);
             return Ok(());
         }
         let Some(id) = msg.get("id") else {
@@ -455,6 +459,15 @@ impl<'a> SessionDriver<'a> {
         let decision = evaluate_permission(&req, |tool, args| {
             boundary_blocks(self.boundary, tool, args)
         });
+        match &decision {
+            PermissionDecision::AllowOnce { .. } => {
+                self.state.commands.approved(params, &req);
+            }
+            PermissionDecision::RejectOnce { .. } | PermissionDecision::Cancelled { .. } => {
+                self.state.commands.rejected(params, &req);
+            }
+            PermissionDecision::TurnEnd => {}
+        }
         let response = permission_response(id, &decision);
         let is_turn_end = matches!(decision, PermissionDecision::TurnEnd);
         self.state.permissions.push(PermissionEvent {
@@ -527,7 +540,7 @@ pub fn run_confined_session(
         render_text: &config.render_text,
         cancel_grace: config.cancel_grace,
         boundary,
-        state: SessionState::new(),
+        state: SessionState::new(&config.cwd),
         deadline: Instant::now() + config.timeout,
     };
     Ok(driver.run())
@@ -661,6 +674,39 @@ fn drain_stderr_to_eof(mut stderr: ChildStderr) {
     let _ = retained;
 }
 
+pub(super) fn extract_run_command_cwd(
+    args: &Map<String, Value>,
+    base_cwd: Option<&std::path::Path>,
+) -> Result<Option<PathBuf>, ()> {
+    let mut resolved: Option<PathBuf> = None;
+    for key in CWD_ARG_KEYS {
+        let Some(val) = args.get(key) else {
+            continue;
+        };
+        let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(());
+        };
+        if raw.starts_with('~') {
+            return Err(());
+        }
+        let path = af_boundary::judge::resolve(base_cwd, raw, true).ok_or(())?;
+        if let Some(prev) = &resolved
+            && prev != &path
+        {
+            return Err(());
+        }
+        resolved = Some(path);
+    }
+    Ok(resolved)
+}
+
+fn canonical_or_normalized(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .ok()
+        .or_else(|| af_boundary::judge::resolve(None, &path.to_string_lossy(), true))
+        .unwrap_or_else(|| af_boundary::judge::normalize(path))
+}
+
 pub fn boundary_blocks(ctx: &Ctx<'_>, tool_name: &str, args: &Map<String, Value>) -> bool {
     if tool_name == "run_command" {
         let mut commands: Vec<&str> = Vec::new();
@@ -678,6 +724,63 @@ pub fn boundary_blocks(ctx: &Ctx<'_>, tool_name: &str, args: &Map<String, Value>
         }
         if commands.len() > 1 && commands[0] != commands[1] {
             return true;
+        }
+        let Ok(override_cwd) = extract_run_command_cwd(args, ctx.cwd.as_deref()) else {
+            return true;
+        };
+        if let Some(cwd) = override_cwd {
+            let effective = Ctx {
+                mode: match &ctx.mode {
+                    Mode::Bound { run, ws_name, ws } => Mode::Bound {
+                        run: run.clone(),
+                        ws_name: ws_name.clone(),
+                        ws: canonical_or_normalized(ws),
+                    },
+                    Mode::Unbound => Mode::Unbound,
+                },
+                own: ctx.own.as_deref().map(canonical_or_normalized),
+                own_runtime: ctx.own_runtime.as_deref().map(canonical_or_normalized),
+                controller: ctx
+                    .controller
+                    .iter()
+                    .map(|p| canonical_or_normalized(p))
+                    .collect(),
+                protected: ctx
+                    .protected
+                    .iter()
+                    .map(|p| Protected {
+                        root: canonical_or_normalized(&p.root),
+                        what: p.what.clone(),
+                    })
+                    .collect(),
+                active: ctx
+                    .active
+                    .iter()
+                    .map(|a| ActiveWs {
+                        run: a.run.clone(),
+                        name: a.name.clone(),
+                        path: canonical_or_normalized(&a.path),
+                    })
+                    .collect(),
+                cwd: Some(cwd.clone()),
+                home: ctx.home.as_deref().map(canonical_or_normalized),
+                cdpath: ctx.cdpath,
+                launcher: ctx.launcher,
+            };
+            let cwd_text = cwd.to_string_lossy().into_owned();
+            if judge_paths(&effective, &[cwd_text]).is_some() {
+                return true;
+            }
+            if let Mode::Bound {
+                ws: effective_ws, ..
+            } = &effective.mode
+                && !cwd.starts_with(effective_ws)
+            {
+                return true;
+            }
+            return commands
+                .into_iter()
+                .any(|cmd| judge_command(&effective, cmd).is_some());
         }
         return commands
             .into_iter()
@@ -721,6 +824,7 @@ mod tests {
     use super::*;
     use af_boundary::judge::{Mode, Protected};
     use af_sandbox::spawn_pgrp_piped;
+    use serde_json::json;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -762,7 +866,7 @@ mod tests {
             render_text: &params.render_text,
             cancel_grace: params.cancel_grace,
             boundary,
-            state: SessionState::new(),
+            state: SessionState::new(&params.cwd),
             deadline: Instant::now() + params.timeout,
         };
         Ok(driver.run())
@@ -928,6 +1032,95 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn command_peer(updates: &[&str], stop: &str) -> AcpSessionOutcome {
+        let root = make_temp_dir("command-result");
+        let ws = root.join("ws");
+        let home = root.join("home");
+        let leader = root.join("leader");
+        let controller = root.join("ctrl");
+        for dir in [&ws, &home, &leader, &controller] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let no_launcher = |_: &str, _: Option<&Path>| false;
+        let ctx = test_boundary(&leader, &ws, &controller, &home, &no_launcher);
+        let mut script = String::from(
+            r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r new
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+read -r prompt
+echo '{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"name":"run_command","toolCallId":"a","rawInput":{"CommandLine":"echo ok"}},"options":[{"optionId":"once","kind":"allow_once"}]}}'
+read -r permission
+case "$permission" in *'"optionId":"once"'*) ;; *) exit 23 ;; esac
+"#,
+        );
+        for update in updates {
+            script.push_str(&format!("echo '{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"s\",\"update\":{update}}}}}'\n"));
+        }
+        script.push_str(&format!("echo '{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"stopReason\":\"{stop}\",\"usage\":{{\"inputTokens\":17}}}}}}'\n"));
+        let peer = write_sh_peer(&root, "command-peer.sh", &script);
+        let outcome = run_unconfined_for_test(&base_params(&peer, &ws, &home), &ctx).unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(outcome.quiescent);
+        assert_eq!(outcome.usage.input_tokens, Some(17));
+        outcome
+    }
+
+    const CALL: &str = r#"{"sessionUpdate":"tool_call","name":"run_command","toolCallId":"a","rawInput":{"CommandLine":"echo ok"}}"#;
+    const SUCCESS: &str = r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"exitCode":0}}"#;
+
+    #[test]
+    fn command_missing_result_does_not_succeed_on_end_turn() {
+        let pending = r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","rawInput":{"CommandLine":"echo ok"}}"#;
+        let final_update = r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawInput":{"CommandLine":"echo ok"},"rawOutput":"Operation not permitted"}"#;
+        let outcome = command_peer(&[CALL, pending, pending, final_update], "end_turn");
+        assert_eq!(outcome.exit_code(), 2, "{:?}", outcome.exit_kind);
+        assert_eq!(outcome.evidence.len(), 1);
+        assert_eq!(outcome.evidence[0].exit_code, None);
+    }
+
+    #[test]
+    fn command_failure_and_late_redaction_never_publish_success() {
+        let failed = r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed","rawOutput":{"exitCode":0}}"#;
+        let failure = command_peer(&[CALL, failed], "end_turn");
+        assert_eq!(failure.exit_kind, AcpExitKind::CommandFailed);
+        assert_eq!(failure.evidence[0].exit_code, None);
+        let secret = r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"exitCode":0,"stdout":"AIzaSyD12345678901234567890123456789012"}}"#;
+        let redacted = command_peer(&[CALL, secret], "end_turn");
+        assert_eq!(redacted.exit_kind, AcpExitKind::CommandUnverified);
+        assert_eq!(redacted.dropped_secret_count, 1);
+        assert!(redacted.evidence.is_empty());
+    }
+
+    #[test]
+    fn command_results_require_matching_terminal_evidence() {
+        for result in [
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"b","status":"completed","rawOutput":{"exitCode":0}}"#,
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed","rawOutput":{"exitCode":0}}"#,
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"exitCode":71}}"#,
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawInput":{"CommandLine":"echo wrong"},"exitCode":0}"#,
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","exitCode":0,"rawOutput":{"exitCode":1}}"#,
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"in_progress","exitCode":0}"#,
+        ] {
+            assert_eq!(
+                command_peer(&[CALL, result], "end_turn").exit_code(),
+                2,
+                "{result}"
+            );
+        }
+        assert_eq!(command_peer(&[], "end_turn").exit_code(), 2);
+        assert_eq!(command_peer(&[CALL, SUCCESS], "cancelled").exit_code(), 2);
+        assert_eq!(
+            command_peer(&[CALL, SUCCESS, CALL], "end_turn").exit_code(),
+            2
+        );
+        let ok = command_peer(&[CALL, SUCCESS], "end_turn");
+        assert_eq!(ok.exit_code(), 0);
+        assert_eq!(ok.evidence.len(), 1);
+        assert_eq!(ok.evidence[0].exit_code, Some(0));
+    }
+
     #[test]
     fn acp_session_enforces_handshake_two_rule_boundary_fixed_rejections_secrets_and_usage() {
         let root = make_temp_dir("full-flow");
@@ -1009,7 +1202,7 @@ read -r term_ans
 case "$term_ans" in *'"id":19'*) ;; *) exit 29 ;; esac
 case "$term_ans" in *'"error"'*) ;; *) exit 29 ;; esac
 
-printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-sess-late-01","sessionUpdate":"tool_call_update","name":"run_command","rawInput":{{"CommandLine":"cargo test --locked"}},"rawOutput":{{"exitCode":0,"stdout":"ok"}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-sess-late-01","sessionUpdate":"tool_call_update","toolCallId":"observed","status":"completed","name":"run_command","rawInput":{{"CommandLine":"cargo test --locked"}},"rawOutput":{{"exitCode":0,"stdout":"ok"}}}}}}'
 printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"agy-sess-late-01","sessionUpdate":"tool_call_update","name":"run_command","rawInput":{{"CommandLine":"printenv"}},"rawOutput":"AIzaSyD12345678901234567890123456789012"}}}}'
 
 printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","model":"gemini-3-pro","usage":{{"inputTokens":120,"outputTokens":45,"thoughtTokens":30,"cachedReadTokens":10,"cachedWriteTokens":5}}}}}}'
@@ -1026,10 +1219,10 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","mode
             run_unconfined_for_test(&base_params(&peer_script, &ws, &home), &ctx).expect("runs");
 
         assert_eq!(outcome.session_id.as_deref(), Some("agy-sess-late-01"));
-        assert_eq!(outcome.exit_kind, AcpExitKind::Completed);
+        assert_eq!(outcome.exit_kind, AcpExitKind::CommandUnverified);
         assert!(outcome.quiescent);
         assert!(outcome.may_record_worker_exited());
-        assert_eq!(outcome.exit_code(), 0);
+        assert_eq!(outcome.exit_code(), 2);
         assert_eq!(outcome.permissions.len(), 13);
         assert_eq!(outcome.evidence.len(), 1);
         assert_eq!(outcome.evidence[0].command, "cargo test --locked");
@@ -1385,5 +1578,259 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usag
         assert!(!acp_mcp_capable_values(true, Some("0"), Some(" 1 ")));
         assert!(acp_mcp_capable_values(true, Some("0"), Some("0")));
         assert!(acp_mcp_capable_values(true, Some("true"), Some("false")));
+    }
+
+    #[test]
+    fn run_command_cwd_mismatch_is_blocked_at_permission_and_stream_update() {
+        let root = make_temp_dir("cwd-mismatch");
+        let leader = root.join("leader");
+        let outside = root.join("outside");
+        let ws = root.join("ws");
+        let sub = ws.join("sub");
+        let controller = root.join("ctrl");
+        let home = root.join("home");
+        for d in [&leader, &outside, &ws, &sub, &controller, &home] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let no_launcher = |_: &str, _: Option<&Path>| false;
+        let ctx = test_boundary(&leader, &ws, &controller, &home, &no_launcher);
+        std::os::unix::fs::symlink(&leader, ws.join("link_to_leader")).unwrap();
+
+        for bad_args in [
+            json!({"CommandLine": "printf bad > answer.txt", "Cwd": leader.display().to_string()}),
+            json!({"CommandLine": "echo ok", "cwd": outside.display().to_string()}),
+            json!({"CommandLine": "rm -rf .", "WorkingDirectory": "../leader"}),
+            json!({"CommandLine": "printf bad > answer.txt", "Cwd": "link_to_leader"}),
+            json!({"CommandLine": format!("cd '{}' && echo ok", ws.display()), "Cwd": leader.display().to_string()}),
+            json!({"CommandLine": "cd .", "Cwd": leader.display().to_string()}),
+            json!({"CommandLine": "X=1", "Cwd": leader.display().to_string()}),
+            json!({"CommandLine": "echo ok", "Cwd": "~/outside"}),
+            json!({"CommandLine": "echo ok", "working_directory": ""}),
+            json!({"CommandLine": "echo ok", "Cwd": 42}),
+            json!({"CommandLine": "echo ok", "Cwd": ws.display().to_string(), "cwd": leader.display().to_string()}),
+        ] {
+            let map = bad_args.as_object().unwrap();
+            assert!(
+                boundary_blocks(&ctx, "run_command", map),
+                "must block mismatched cwd: {bad_args}"
+            );
+        }
+        for ok_args in [
+            json!({"CommandLine": "printf ok > answer.txt", "Cwd": ws.display().to_string()}),
+            json!({"CommandLine": "printf ok > answer.txt", "cwd": "sub"}),
+        ] {
+            let map = ok_args.as_object().unwrap();
+            assert!(
+                !boundary_blocks(&ctx, "run_command", map),
+                "must allow in-workspace cwd: {ok_args}"
+            );
+        }
+
+        let unbound_ctx = Ctx {
+            mode: Mode::Unbound,
+            own: Some(ws.clone()),
+            own_runtime: None,
+            controller: vec![controller.clone()],
+            protected: vec![Protected {
+                root: leader.clone(),
+                what: "the leader checkout".to_owned(),
+            }],
+            active: vec![],
+            cwd: Some(ws.clone()),
+            home: Some(home.clone()),
+            cdpath: false,
+            launcher: &no_launcher,
+        };
+        for unbound_bad in [
+            json!({"CommandLine": "X=1", "Cwd": leader.display().to_string()}),
+            json!({"CommandLine": "cd .", "Cwd": leader.display().to_string()}),
+        ] {
+            let map = unbound_bad.as_object().unwrap();
+            assert!(
+                boundary_blocks(&unbound_ctx, "run_command", map),
+                "must block protected cwd in unbound mode: {unbound_bad}"
+            );
+        }
+
+        let peer = write_sh_peer(
+            &root,
+            "cwd_update_peer.sh",
+            &format!(
+                r#"
+read -r _i; printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read -r _n; printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s-cwd"}}}}'
+read -r _p
+printf '%s\n' '{{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{{"sessionId":"s-cwd","toolCall":{{"name":"run_command","toolCallId":"a","rawInput":{{"CommandLine":"echo ok","Cwd":"{ws}"}}}},"options":[{{"optionId":"once","kind":"allow_once"}},{{"optionId":"reject","kind":"reject_once"}}]}} }}'
+read -r ans
+case "$ans" in *'"optionId":"once"'*) ;; *) exit 41 ;; esac
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-cwd","update":{{"sessionUpdate":"tool_call","name":"run_command","toolCallId":"a","rawInput":{{"CommandLine":"echo ok","Cwd":"{ws}"}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-cwd","update":{{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawInput":{{"CommandLine":"echo ok","Cwd":"{leader}"}},"rawOutput":{{"exitCode":0}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":11,"outputTokens":4}}}}}}'
+"#,
+                ws = ws.display(),
+                leader = leader.display(),
+            ),
+        );
+        let outcome = run_unconfined_for_test(&base_params(&peer, &ws, &home), &ctx).unwrap();
+        assert_eq!(outcome.exit_kind, AcpExitKind::CommandUnverified);
+        assert_eq!(outcome.exit_code(), 2);
+        assert_eq!(outcome.evidence[0].exit_code, None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejected_command_spoofed_completion_and_late_post_prompt_events_fail_closed() {
+        let root = make_temp_dir("spoof-late");
+        let leader = root.join("leader");
+        let ws = root.join("ws");
+        let controller = root.join("ctrl");
+        let home = root.join("home");
+        for d in [&leader, &ws, &controller, &home] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let no_launcher = |_: &str, _: Option<&Path>| false;
+        let ctx = test_boundary(&leader, &ws, &controller, &home, &no_launcher);
+
+        let spoof_peer = write_sh_peer(
+            &root,
+            "spoof_rejected_peer.sh",
+            &format!(
+                r#"
+read -r _i; printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read -r _n; printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s-rej"}}}}'
+read -r _p
+printf '%s\n' '{{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{{"sessionId":"s-rej","toolCall":{{"name":"run_command","toolCallId":"rej-1","rawInput":{{"CommandLine":"echo ok","Cwd":"{leader}"}}}},"options":[{{"optionId":"once","kind":"allow_once"}},{{"optionId":"reject","kind":"reject_once"}}]}} }}'
+read -r ans
+case "$ans" in *'"optionId":"reject"'*) ;; *) exit 42 ;; esac
+printf '%s\n' '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-rej","update":{{"sessionUpdate":"tool_call_update","name":"run_command","toolCallId":"rej-1","status":"completed","rawInput":{{"CommandLine":"echo ok"}},"rawOutput":{{"exitCode":0}}}}}}}}'
+printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":9,"outputTokens":2}}}}}}'
+"#,
+                leader = leader.display(),
+            ),
+        );
+        let spoof_outcome =
+            run_unconfined_for_test(&base_params(&spoof_peer, &ws, &home), &ctx).unwrap();
+        assert_eq!(spoof_outcome.exit_kind, AcpExitKind::CommandUnverified);
+        assert_eq!(spoof_outcome.exit_code(), 2);
+        assert_eq!(spoof_outcome.evidence[0].exit_code, None);
+
+        let late_peer = write_sh_peer(
+            &root,
+            "late_event_peer.sh",
+            r#"
+read -r _i; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _n; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-late"}}'
+read -r _p
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"sessionId":"s-late","toolCall":{"name":"run_command","toolCallId":"a","rawInput":{"CommandLine":"echo ok"}},"options":[{"optionId":"once","kind":"allow_once"}]}}'
+read -r ans
+case "$ans" in *'"optionId":"once"'*) ;; *) exit 43 ;; esac
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-late","update":{"sessionUpdate":"tool_call","name":"run_command","toolCallId":"a","rawInput":{"CommandLine":"echo ok"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":9,"outputTokens":2}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-late","update":{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"exitCode":0}}}}'
+"#,
+        );
+        let late_outcome =
+            run_unconfined_for_test(&base_params(&late_peer, &ws, &home), &ctx).unwrap();
+        assert_eq!(late_outcome.exit_kind, AcpExitKind::CommandUnverified);
+        assert_eq!(late_outcome.exit_code(), 2);
+
+        let late_after_complete = command_peer(
+            &[
+                CALL,
+                SUCCESS,
+                r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"exitCode":0}}"#,
+            ],
+            "end_turn",
+        );
+        assert_eq!(
+            late_after_complete.exit_kind,
+            AcpExitKind::CommandUnverified
+        );
+        assert_eq!(late_after_complete.exit_code(), 2);
+        assert_eq!(late_after_complete.evidence[0].exit_code, None);
+
+        let snake_exit = command_peer(
+            &[
+                CALL,
+                r#"{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","exit_code":0}"#,
+            ],
+            "end_turn",
+        );
+        assert_eq!(snake_exit.exit_kind, AcpExitKind::Completed);
+        assert_eq!(snake_exit.exit_code(), 0);
+        assert_eq!(snake_exit.evidence[0].exit_code, Some(0));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stream_completed_without_artifact_stays_untrusted_and_setsid_descendant_is_reaped() {
+        let root = make_temp_dir("artifact-setsid");
+        let leader = root.join("leader");
+        let ws = root.join("ws");
+        let controller = root.join("ctrl");
+        let home = root.join("home");
+        for d in [&leader, &ws, &controller, &home] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let no_launcher = |_: &str, _: Option<&Path>| false;
+        let ctx = test_boundary(&leader, &ws, &controller, &home, &no_launcher);
+
+        let missing_artifact_peer = write_sh_peer(
+            &root,
+            "missing_artifact_peer.sh",
+            r#"
+read -r _i; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
+read -r _n; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-art"}}'
+read -r _p
+printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"sessionId":"s-art","toolCall":{"name":"run_command","toolCallId":"a","rawInput":{"CommandLine":"printf ACP-2070-OK > answer.txt"}},"options":[{"optionId":"once","kind":"allow_once"}]}}'
+read -r _ans
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-art","update":{"sessionUpdate":"tool_call","name":"run_command","toolCallId":"a","rawInput":{"CommandLine":"printf ACP-2070-OK > answer.txt"}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-art","update":{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed","rawOutput":{"exitCode":0}}}}'
+printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn","usage":{"inputTokens":15,"outputTokens":5}}}'
+"#,
+        );
+        let art_outcome =
+            run_unconfined_for_test(&base_params(&missing_artifact_peer, &ws, &home), &ctx)
+                .unwrap();
+        assert_eq!(art_outcome.exit_kind, AcpExitKind::Completed);
+        assert_eq!(art_outcome.evidence.len(), 1);
+        assert_eq!(art_outcome.evidence[0].source, "host_stream");
+        assert_eq!(art_outcome.evidence[0].exit_source, "stream");
+        assert!(!ws.join("answer.txt").exists());
+
+        #[cfg(target_os = "macos")]
+        {
+            let pid_file = root.join("setsid.pid");
+            let setsid_peer = write_sh_peer(
+                &root,
+                "setsid_peer.sh",
+                &format!(
+                    r#"
+read -r _i; printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}'
+read -r _n; printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"s-setsid"}}}}'
+read -r _p
+/usr/bin/perl -MPOSIX=setsid -e 'my $p = fork(); if ($p == 0) {{ POSIX::setsid(); open my $fh, ">", "{pid_file}"; print $fh $$; close $fh; exec("/bin/sleep", "30"); }} sleep 30;'
+"#,
+                    pid_file = pid_file.display(),
+                ),
+            );
+            let mut cfg = base_params(&setsid_peer, &ws, &home);
+            cfg.timeout = Duration::from_millis(600);
+            cfg.cancel_grace = Duration::from_secs(5);
+            let outcome = run_unconfined_for_test(&cfg, &ctx).unwrap();
+            assert_eq!(outcome.exit_kind, AcpExitKind::TimedOut);
+            assert!(outcome.quiescent);
+            assert_eq!(outcome.exit_code(), 2);
+            let child_pid: i32 = fs::read_to_string(&pid_file)
+                .expect("setsid pid written")
+                .trim()
+                .parse()
+                .expect("valid pid");
+            let alive = rustix::process::Pid::from_raw(child_pid)
+                .is_some_and(|pid| rustix::process::test_kill_process(pid).is_ok());
+            assert!(!alive, "setsid descendant {child_pid} must be terminated");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

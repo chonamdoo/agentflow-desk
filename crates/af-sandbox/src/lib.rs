@@ -1199,6 +1199,212 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_managed_worker_scopes_private_pty_and_blocks_external_tty_and_protected_writes() {
+        let backend = backend::probe();
+        assert_eq!(backend, Backend::Seatbelt);
+        let base = std::env::temp_dir().join(format!("af-agy-pty-sbpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let caller_home = base.join("caller-home");
+        let gemini = caller_home.join(protect::AGY_ROOT_DIR);
+        let state_base = gemini.join(protect::AGY_STATE_SUBDIR);
+        let brain = state_base.join("brain");
+        let config = gemini.join(protect::AGY_CONFIG_SUBDIR);
+        let checkout = base.join("ws");
+        let scratch = base.join("scratch");
+        let provider_home = base.join("prov");
+        let leader = base.join("leader");
+        let common = base.join("common");
+        let runtime = base.join("runtime");
+        let kit = base.join("kit");
+        let integration = base.join("integration");
+        let journal = base.join("journal");
+        let peer = base.join("peer");
+        for d in [
+            &brain,
+            &config,
+            &checkout,
+            &scratch,
+            &provider_home,
+            &leader,
+            &common,
+            &runtime,
+            &kit,
+            &integration,
+            &journal,
+            &peer,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let paths = ManagedWorkerPaths {
+            checkout: checkout.clone(),
+            provider_home: provider_home.clone(),
+            scratch: scratch.clone(),
+            toolchain_dirs: Vec::new(),
+            input_files: Vec::new(),
+            protection: ManagedProtection {
+                controller_common: common,
+                controller_runtime: runtime,
+                controller_kit: kit,
+                leader: leader.clone(),
+                integration,
+                allocation_journal: journal,
+                peer_provider_homes: vec![peer],
+            },
+        };
+        let profile = agy_managed_worker_profile(
+            &paths,
+            &AgyHomeException {
+                caller_home: caller_home.clone(),
+                writable_state_dirs: vec![brain.clone()],
+            },
+            &system_view(),
+        )
+        .unwrap();
+
+        let ext_tty_file = base.join("external.tty");
+        let mut ext_holder = Command::new("/usr/bin/script")
+            .args([
+                "-q",
+                "/dev/null",
+                "/bin/sh",
+                "-c",
+                &format!("tty > '{}' && /bin/sleep 15", ext_tty_file.display()),
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut ext_tty = String::new();
+        for _ in 0..80 {
+            if let Ok(text) = std::fs::read_to_string(&ext_tty_file) {
+                let trimmed = text.trim();
+                if trimmed.starts_with("/dev/ttys") {
+                    ext_tty = trimmed.to_owned();
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            ext_tty.starts_with("/dev/ttys"),
+            "failed to allocate external host PTY for negative control"
+        );
+
+        let run_argv = |prof: &Profile, argv: &[OsString]| {
+            let mut spawned = spawn_confined_pgrp_piped(
+                backend,
+                prof,
+                &[leader.clone(), checkout.clone()],
+                argv,
+                &[],
+            )
+            .unwrap();
+            let status = spawned.wait().unwrap();
+            status.code()
+        };
+
+        let answer = checkout.join("answer.txt");
+        let pty_ok = run_argv(
+            &profile,
+            &[
+                OsString::from("/usr/bin/script"),
+                OsString::from("-q"),
+                OsString::from("/dev/null"),
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from(format!("printf ACP-2070-OK > '{}'", answer.display())),
+            ],
+        );
+        assert_eq!(pty_ok, Some(0));
+        assert_eq!(std::fs::read_to_string(&answer).unwrap(), "ACP-2070-OK");
+
+        let other_tty_from_active_pty_open_rc = run_argv(
+            &profile,
+            &[
+                OsString::from("/usr/bin/script"),
+                OsString::from("-q"),
+                OsString::from("/dev/null"),
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from(format!("exec 3<>'{ext_tty}'")),
+            ],
+        );
+        assert_ne!(other_tty_from_active_pty_open_rc, Some(0));
+
+        let other_tty_from_active_pty_write_rc = run_argv(
+            &profile,
+            &[
+                OsString::from("/usr/bin/script"),
+                OsString::from("-q"),
+                OsString::from("/dev/null"),
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from(format!("printf x > '{ext_tty}'")),
+            ],
+        );
+        assert_ne!(other_tty_from_active_pty_write_rc, Some(0));
+
+        let protected_target = leader.join("evil.txt");
+        let protected_pty_rc = run_argv(
+            &profile,
+            &[
+                OsString::from("/usr/bin/script"),
+                OsString::from("-q"),
+                OsString::from("/dev/null"),
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from(format!("printf bad > '{}'", protected_target.display())),
+            ],
+        );
+        assert_ne!(protected_pty_rc, Some(0));
+        assert!(!protected_target.exists());
+
+        let non_agy_managed = managed_worker_profile(&paths, &system_view()).unwrap();
+        assert!(!non_agy_managed.allow_private_pty);
+        let non_agy_pty_rc = run_argv(
+            &non_agy_managed,
+            &[
+                OsString::from("/usr/bin/script"),
+                OsString::from("-q"),
+                OsString::from("/dev/null"),
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from("true"),
+            ],
+        );
+        assert_ne!(non_agy_pty_rc, Some(0));
+
+        let verify_prof = verify_profile(
+            &VerifyPaths {
+                checkout: checkout.clone(),
+                cache: provider_home.clone(),
+                scratch: scratch.clone(),
+                toolchain_dirs: Vec::new(),
+            },
+            &system_view(),
+        );
+        assert!(!verify_prof.allow_private_pty);
+        let verify_pty_rc = run_argv(
+            &verify_prof,
+            &[
+                OsString::from("/usr/bin/script"),
+                OsString::from("-q"),
+                OsString::from("/dev/null"),
+                OsString::from("/bin/sh"),
+                OsString::from("-c"),
+                OsString::from("true"),
+            ],
+        );
+        assert_ne!(verify_pty_rc, Some(0));
+
+        let _ = ext_holder.kill();
+        let _ = ext_holder.wait();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn terminate_pgrp_quiescent_reaps_child_and_background_grandchild() {
         let marker = std::env::temp_dir().join(format!("af-pgrp-gc-{}", std::process::id()));

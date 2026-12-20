@@ -88,6 +88,7 @@ pub struct Profile {
     /// the actual writable rule descriptors before starting any child.
     pub protected_roots: Vec<PathBuf>,
     pub optional_deny_writes: Vec<PathBuf>,
+    pub allow_private_pty: bool,
 }
 
 /// Top-level names that exist under `/` and `/etc` on this host.
@@ -265,6 +266,7 @@ pub fn verify_profile(paths: &VerifyPaths, view: &SystemView) -> Profile {
         network: crate::network::Network::Inherit,
         protected_roots: Vec::new(),
         optional_deny_writes: Vec::new(),
+        allow_private_pty: false,
     }
 }
 
@@ -332,6 +334,7 @@ pub fn reviewer_profile(paths: &ReviewerPaths, view: &SystemView) -> Profile {
         network: crate::network::Network::Inherit,
         protected_roots: Vec::new(),
         optional_deny_writes: Vec::new(),
+        allow_private_pty: false,
     }
 }
 
@@ -427,6 +430,7 @@ pub fn managed_worker_profile(
     }
     profile.kind = ProfileKind::ManagedWorker;
     profile.inherit_env = false;
+    profile.allow_private_pty = false;
     profile.env = vec![
         ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
         ("HOME".into(), paths.provider_home.display().to_string()),
@@ -484,6 +488,7 @@ pub fn agy_managed_worker_profile(
         )?);
     }
     let mut profile = managed_worker_profile(paths, view)?;
+    profile.allow_private_pty = true;
     profile
         .env
         .retain(|(k, _)| k != "HOME" && k != "DBUS_SESSION_BUS_ADDRESS");
