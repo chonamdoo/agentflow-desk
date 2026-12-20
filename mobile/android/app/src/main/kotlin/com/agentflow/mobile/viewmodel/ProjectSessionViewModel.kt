@@ -669,6 +669,7 @@ class ProjectSessionViewModel internal constructor(
                     }
                     is DeskRealtimeEvent.Disconnected, is DeskRealtimeEvent.PersonalAccessRevoked -> {
                         hasSeenRealtimeDisconnect = true
+                        loadGeneration += 1L
                         cancelSubagentStopJobs()
                         val cleared = subagentCoordinator.clearAllControlIds()
                         mutableState.value = mutableState.value.copy(subagents = cleared)

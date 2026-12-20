@@ -105,9 +105,8 @@ class ActiveHostRegistry @Inject constructor() {
 class RealtimeConnectionIdStore @Inject constructor() {
     private data class Entry(
         val owner: Any,
-        val binding: HostBinding?,
+        val binding: HostBinding,
         val connectionId: String,
-        val preferred: Boolean,
     )
 
     private val lock = Any()
@@ -117,18 +116,16 @@ class RealtimeConnectionIdStore @Inject constructor() {
         owner: Any,
         binding: HostBinding?,
         rawConnectionId: String?,
-        preferred: Boolean = false,
     ): Boolean {
-        val sanitized = sanitizeConnectionId(rawConnectionId)
+        val sanitized = if (binding != null) sanitizeConnectionId(rawConnectionId) else null
         synchronized(lock) {
             entries.removeAll { it.owner === owner }
-            if (sanitized != null) {
+            if (binding != null && sanitized != null) {
                 entries.add(
                     Entry(
                         owner = owner,
                         binding = binding,
                         connectionId = sanitized,
-                        preferred = preferred,
                     ),
                 )
             }
@@ -147,7 +144,7 @@ class RealtimeConnectionIdStore @Inject constructor() {
             if (binding == null) {
                 entries.clear()
             } else {
-                entries.removeAll { it.binding == null || it.binding === binding }
+                entries.removeAll { it.binding === binding }
             }
         }
     }
@@ -158,14 +155,11 @@ class RealtimeConnectionIdStore @Inject constructor() {
         }
     }
 
-    fun current(binding: HostBinding?): String? = synchronized(lock) {
-        val matching = if (binding == null) {
-            entries
-        } else {
-            entries.filter { it.binding == null || it.binding === binding }
+    fun current(binding: HostBinding?): String? {
+        if (binding == null) return null
+        return synchronized(lock) {
+            entries.lastOrNull { it.binding === binding }?.connectionId
         }
-        matching.lastOrNull { it.preferred }?.connectionId
-            ?: matching.lastOrNull()?.connectionId
     }
 
     override fun toString(): String =
@@ -281,7 +275,7 @@ class DynamicHostInterceptor @Inject constructor(
     }
 
     private fun isAuthOrSessionPath(encodedPath: String): Boolean =
-        encodedPath.startsWith("/api/auth/") || encodedPath.startsWith("/api/sessions/")
+        encodedPath.startsWith("/api/auth/") || encodedPath.endsWith("/subagents/stop")
 
     companion object {
         const val PLACEHOLDER_HOST = "agentflow.local"

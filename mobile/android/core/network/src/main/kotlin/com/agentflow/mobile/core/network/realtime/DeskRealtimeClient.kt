@@ -513,7 +513,7 @@ class DeskRealtimeClient(
         binding = binding,
         onUnauthorized = onUnauthorized,
         includeConnectionLifecycle = false,
-        preferConnectionId = false,
+        publishConnectionId = false,
         allowConnectionId = allowConnectionId,
     )
 
@@ -529,7 +529,7 @@ class DeskRealtimeClient(
         binding = binding,
         onUnauthorized = onUnauthorized,
         includeConnectionLifecycle = true,
-        preferConnectionId = false,
+        publishConnectionId = false,
         allowConnectionId = allowConnectionId,
     ).buffer(Channel.UNLIMITED)
 
@@ -545,7 +545,7 @@ class DeskRealtimeClient(
         binding = binding,
         onUnauthorized = onUnauthorized,
         includeConnectionLifecycle = true,
-        preferConnectionId = true,
+        publishConnectionId = true,
         allowConnectionId = allowConnectionId,
     ).buffer(Channel.UNLIMITED)
 
@@ -555,7 +555,7 @@ class DeskRealtimeClient(
         binding: HostBinding?,
         onUnauthorized: () -> Unit,
         includeConnectionLifecycle: Boolean,
-        preferConnectionId: Boolean,
+        publishConnectionId: Boolean,
         allowConnectionId: Boolean,
     ): Flow<DeskRealtimeEvent> = channelFlow {
         val wsUrl = buildWebSocketUrl(baseUrl) ?: return@channelFlow
@@ -596,19 +596,24 @@ class DeskRealtimeClient(
                         if (socketClosed.get()) return
                         val hello = DeskRealtimeEventParser.parseHello(text)
                         if (hello != null) {
-                            val effectiveConnectionId = if (allowConnectionId) hello.connectionId else null
-                            val hasConnectionId = if (!socketClosed.get()) {
+                            val effectiveConnectionId = if (publishConnectionId && allowConnectionId) {
+                                hello.connectionId
+                            } else {
+                                null
+                            }
+                            val hasConnectionId = if (publishConnectionId && !socketClosed.get()) {
                                 connectionIdStore?.update(
                                     owner = socketOwner,
                                     binding = binding,
                                     rawConnectionId = effectiveConnectionId,
-                                    preferred = preferConnectionId,
                                 ) ?: (effectiveConnectionId != null)
                             } else {
                                 false
                             }
                             if (socketClosed.get()) {
-                                connectionIdStore?.clearForOwner(socketOwner)
+                                if (publishConnectionId) {
+                                    connectionIdStore?.clearForOwner(socketOwner)
+                                }
                                 return
                             }
                             val previousSeq = lastSeenSeq.get()

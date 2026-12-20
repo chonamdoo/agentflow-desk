@@ -382,7 +382,7 @@ class SubagentRealtimeEventParserTest {
             }
 
             val owner403 = Any()
-            store.update(owner403, bindingA, "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", preferred = true)
+            store.update(owner403, bindingA, "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
             assertEquals("wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", store.current(bindingA))
             httpClient.newCall(
                 Request.Builder()
@@ -393,7 +393,7 @@ class SubagentRealtimeEventParserTest {
             assertNull(store.current(bindingA))
 
             val owner401 = Any()
-            store.update(owner401, bindingA, "wsc_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", preferred = true)
+            store.update(owner401, bindingA, "wsc_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
             httpClient.newCall(
                 Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/sessions/s1/unauth").build(),
             ).execute().use { assertEquals(401, it.code) }
@@ -402,7 +402,8 @@ class SubagentRealtimeEventParserTest {
             registry.update(baseA, "cds_a_fresh", hostId = "a", pairedAtEpochMs = 2L)
             val freshBindingA = requireNotNull(registry.snapshot()).binding
             val ownerSwitch = Any()
-            store.update(ownerSwitch, freshBindingA, "wsc_cccccccccccccccccccccccccccccccc", preferred = true)
+            store.update(ownerSwitch, freshBindingA, "wsc_cccccccccccccccccccccccccccccccc")
+            assertFalse(store.update(Any(), null, "wsc_dddddddddddddddddddddddddddddddd"))
             httpClient.newCall(
                 Request.Builder().url(serverB.url("/api/sessions/other-host")).build(),
             ).execute().use { assertEquals(200, it.code) }
@@ -417,6 +418,84 @@ class SubagentRealtimeEventParserTest {
         } finally {
             serverA.shutdown()
             serverB.shutdown()
+        }
+    }
+
+    @Test
+    fun doesNotBorrowNonSessionWsConnectionIdAndEnforcesReadonlyGate() = runBlocking {
+        val personalConnected = CompletableDeferred<DeskRealtimeEvent.Reconnected>()
+        val readonlySessionConnected = CompletableDeferred<DeskRealtimeEvent.Reconnected>()
+        val capturedHeadersByPath = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    if (path == "/ws") {
+                        return MockResponse().withWebSocketUpgrade(
+                            object : WebSocketListener() {
+                                override fun onOpen(webSocket: WebSocket, response: Response) {
+                                    webSocket.send(
+                                        """{"type":"hello","protocolVersion":1,"seq":1,"connectionId":"wsc_99999999999999999999999999999999"}""",
+                                    )
+                                }
+                            },
+                        )
+                    }
+                    capturedHeadersByPath[path] = request.headers.values(RealtimeConnectionIdStore.HEADER_NAME)
+                    return MockResponse().setResponseCode(200).setBody("""{"ok":true}""")
+                }
+            }
+            server.start()
+
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val registry = ActiveHostRegistry()
+            registry.update(baseUrl, "cds_token", hostId = "h1", pairedAtEpochMs = 10L)
+            val binding = requireNotNull(registry.snapshot()).binding
+            val store = RealtimeConnectionIdStore()
+            val interceptor = DynamicHostInterceptor(registry, store)
+            val httpClient = OkHttpClient.Builder().addInterceptor(interceptor).build()
+            val realtimeClient = DeskRealtimeClient(httpClient = httpClient, connectionIdStore = store)
+
+            val personalJob = launch {
+                realtimeClient.observePersonalEvents(
+                    baseUrl = baseUrl,
+                    bearerToken = "cds_token",
+                    binding = binding,
+                    allowConnectionId = true,
+                ).collect { ev ->
+                    if (ev is DeskRealtimeEvent.Reconnected && !personalConnected.isCompleted) {
+                        personalConnected.complete(ev)
+                    }
+                }
+            }
+            val readonlySessionJob = launch {
+                realtimeClient.observeSessionEvents(
+                    baseUrl = baseUrl,
+                    bearerToken = "cds_token",
+                    binding = binding,
+                    allowConnectionId = false,
+                ).collect { ev ->
+                    if (ev is DeskRealtimeEvent.Reconnected && !readonlySessionConnected.isCompleted) {
+                        readonlySessionConnected.complete(ev)
+                    }
+                }
+            }
+            try {
+                val personalEv = withTimeout(5_000L) { personalConnected.await() }
+                val readonlyEv = withTimeout(5_000L) { readonlySessionConnected.await() }
+                assertFalse(personalEv.hasConnectionId)
+                assertFalse(readonlyEv.hasConnectionId)
+                assertNull(store.current(binding))
+
+                httpClient.newCall(
+                    Request.Builder().url("${DynamicHostInterceptor.PLACEHOLDER_BASE_URL}api/sessions/no-borrow").build(),
+                ).execute().use { assertEquals(200, it.code) }
+                assertEquals(emptyList<String>(), capturedHeadersByPath["/api/sessions/no-borrow"])
+            } finally {
+                personalJob.cancelAndJoin()
+                readonlySessionJob.cancelAndJoin()
+            }
         }
     }
 }
