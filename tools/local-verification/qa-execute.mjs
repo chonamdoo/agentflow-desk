@@ -190,6 +190,46 @@ function contractProbes({root,scratch}, {file,test,observe,valid,invalid,corrupt
   }
 }
 
+const receiptFiles = ['tools/local-verification/verify.mjs','tools/local-verification/integrity.test.mjs',
+  'docs/qa/factory-readiness.md']
+
+function receiptProbes(context) {
+  const [file,test,guide]=receiptFiles
+  const example=readFileSync(join(context.root,guide),'utf8').split('\n')
+    .find(line=>line.startsWith('git af-verify check '))
+  check(example==='git af-verify check "$PR_NUMBER" "$RUN_ID"','missing_receipt_example')
+  const args=example.split(' ').slice(2).map(word=>({'"$PR_NUMBER"':'7','"$RUN_ID"':'run-a'})[word] ?? word)
+  const base='b'.repeat(40), envelope={payload:'fixture',signature:'first'}
+  const item={outcome:'passed',receiptBase:base,
+    receipts:{[digest('run-a')]:digest(JSON.stringify([envelope.payload,envelope.signature]))}}
+  return contractProbes(context,{file,test,kind:'receipt_binding',valid:'current',
+    invalid:['reissued','revoked','other_run','other_base','failure'],
+    corrupt:text=>text.replace('return receipts[id]===receiptId(envelope)','return true'),
+    observe:(path,value)=>{
+      const folder=mkdtempSync(join(context.scratch,'receipt-'))
+      try {
+        const probe=join(folder,'probe.mjs')
+        writeFileSync(probe,readFileSync(path,'utf8')+'\nexport { matchesReceipt }\n')
+        const input={
+          args:value==='other_run' ? args.with(2,'run-b') : args,
+          item:value==='revoked' ? {...item,receipts:{}} : value==='failure' ? {...item,outcome:'verification_failed'} : item,
+          base:value==='other_base' ? 'a'.repeat(40) : base,
+          envelope:value==='reissued' ? {...envelope,signature:'second'} : envelope
+        }
+        const script=`
+          import {readFileSync} from 'node:fs'
+          import {matchesReceipt,request} from './probe.mjs'
+          const {args,item,base,envelope}=JSON.parse(readFileSync(0,'utf8'))
+          const current=request(args,{},'fixture')
+          if(current.action!=='check' || current.number!==7) throw new Error('invalid_receipt_command')
+          console.log(JSON.stringify(matchesReceipt(item,base,current.task,envelope)))
+        `
+        return JSON.parse(execFileSync(process.execPath,['--permission','--allow-fs-read='+probe,'--input-type=module','-e',script],
+          {cwd:folder,env:{HOME:folder,TMPDIR:folder},encoding:'utf8',timeout:10000,input:JSON.stringify(input)}))
+      } finally { rmSync(folder,{recursive:true,force:true}) }
+    }})
+}
+
 function adapterProbes(context) {
   const {root,scratch}=context
   const env={HOME:scratch,PATH:process.env.PATH,AF_VERIFY_PROJECT:'desk',AF_VERIFY_TASK:'probe'}
@@ -305,6 +345,8 @@ const catalog = [{
   id:'stop',files:[hook,smoke,'.claude/settings.json'],checks:every,probes:completionProbes
 },{
   id:'managed',files:managedFiles,checks:every,probes:managedProbes
+},{
+  id:'receipts',files:receiptFiles,checks:every,probes:receiptProbes
 },{
   id:'adapter',files:[completion,adapterTest],checks:every,probes:adapterProbes
 },{
