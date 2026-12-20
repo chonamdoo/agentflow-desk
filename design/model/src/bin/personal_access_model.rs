@@ -109,16 +109,21 @@ fn transition(mut s: State, event: Event, omit: Guard) -> State {
             s.visible = false;
             s.cached = false;
             s.control = Control::Locked;
+            s.observed = false;
         }
         Regrant if !enabled => s.grant = Grant::Renewed,
         ClaimA | ClaimB if current && (s.claims == 0 || omit == Guard::Claim) => {
             s.claims |= if event == ClaimA { 1 } else { 2 };
         }
-        Dispatch if s.claims != 0 && s.sends == 0 && (current || omit == Guard::Send) => {
-            s.sends = 1;
+        Dispatch | Retry
+            if s.claims != 0
+                && (current || omit == Guard::Send)
+                && (event == Dispatch || s.unknown)
+                && (s.sends == 0 || omit == Guard::Retry) =>
+        {
+            s.sends += 1;
         }
         LostResponse if s.sends == 1 => s.unknown = true,
-        Retry if s.unknown && current && omit == Guard::Retry => s.sends = 2,
         Handoff if current && s.control == Control::Bot => {
             s.control = Control::Owner;
             s.observed = false;
@@ -152,7 +157,7 @@ fn violation(old: State, new: State) -> Option<&'static str> {
         Some("stale_dispatch")
     } else if new.control == Control::Bot && (stale || new.redirected) {
         Some("wrong_session")
-    } else if new.observed && !old.observed && old.control != Control::Bot {
+    } else if new.observed && new.control != Control::Bot {
         Some("private_frame")
     } else {
         None
@@ -233,6 +238,18 @@ mod tests {
     }
 
     #[test]
+    fn lock_ends_observation_and_blocks_late_frames() {
+        for event in [Revoke, SwitchAccount] {
+            let watching = transition(State::default(), Observe, Guard::All);
+            assert!(watching.observed);
+            let locked = transition(watching, event, Guard::All);
+            assert_eq!(locked.control, Control::Locked);
+            assert!(!locked.observed);
+            assert!(!transition(locked, Observe, Guard::All).observed);
+        }
+    }
+
+    #[test]
     fn owner_is_exclusive_until_verified_resume() {
         let mut s = transition(State::default(), Handoff, Guard::All);
         assert_eq!(s.control, Control::Owner);
@@ -258,6 +275,17 @@ mod tests {
         }
         assert_eq!(s.grant, Grant::Renewed);
         assert!(!s.pending && !s.cached && !s.visible);
+    }
+
+    #[test]
+    fn response_loss_never_permits_retry() {
+        let mut s = State::default();
+        for event in [ClaimB, Dispatch, LostResponse, Retry, Dispatch] {
+            s = transition(s, event, Guard::All);
+        }
+        assert!(s.unknown);
+        assert_eq!(s.sends, 1);
+        assert_eq!(transition(s, Retry, Guard::Retry).sends, 2);
     }
 
     #[test]
