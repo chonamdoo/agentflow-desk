@@ -174,6 +174,8 @@ function About() {
 
 type SettingsGroupId = "personal" | "workspace" | "system" | "more";
 
+type ProviderSettingsTab = "accounts" | "cli-updates";
+
 interface SettingsSectionDef {
   id: string;
   group: SettingsGroupId;
@@ -182,7 +184,7 @@ interface SettingsSectionDef {
   descKey: MessageKey;
   keywords: string;
   icon: LucideIcon;
-  render: (section: string, providerTab?: "accounts" | "cli-updates") => ReactNode;
+  render: (section: string, providerTab?: ProviderSettingsTab) => ReactNode;
 }
 
 interface SettingsCrossLink {
@@ -263,7 +265,7 @@ const SECTIONS: SettingsSectionDef[] = [
     labelKey: "settings.nav.providers",
     descKey: "settings.desc.providers",
     keywords:
-      "프로바이더 모델 계정 claude codex antigravity providers models accounts cli 업데이트",
+      "프로바이더 모델 계정 CLI 업데이트 자동 업데이트 claude codex antigravity providers models accounts cli updates",
     icon: Bot,
     render: (_section, providerTab) => <ProviderSettings initialTab={providerTab} />,
   },
@@ -538,7 +540,7 @@ export function SettingsPage({
   providerTab,
 }: {
   section: string;
-  providerTab?: "accounts" | "cli-updates";
+  providerTab?: ProviderSettingsTab;
 }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");

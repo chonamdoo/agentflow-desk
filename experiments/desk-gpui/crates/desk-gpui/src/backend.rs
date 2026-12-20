@@ -749,12 +749,27 @@ pub enum BackendMsg {
         Result<desk_protocol::ProviderAccountImpactResponse, String>,
     ),
     DismissAccountImpactDialog,
+    ProviderCliUpdateTriggering {
+        generation: u64,
+        provider_id: String,
+    },
     ProviderCliUpdateLoaded {
         generation: u64,
         provider_id: String,
         result: Result<desk_protocol::ProviderCliUpdateStatus, String>,
         clear_error: bool,
     },
+    ProviderCliAutoUpdateSaving {
+        generation: u64,
+        provider_id: String,
+    },
+    ProviderCliAutoUpdateSaved {
+        generation: u64,
+        provider_id: String,
+        result: Result<desk_protocol::ProviderCliAutoUpdateSaveOutcome, String>,
+    },
+    RequestProviderCliAutoUpdateConsent(String),
+    CancelProviderCliAutoUpdateConsent,
     ProviderCliReinstallStarted {
         generation: u64,
         root: String,
@@ -1024,7 +1039,10 @@ impl BackendMsg {
             | Self::ProviderAccountImpactStarted(generation, ..)
             | Self::ProviderAccountImpactSubmitting(generation, ..)
             | Self::ProviderAccountImpactLoaded(generation, ..)
+            | Self::ProviderCliUpdateTriggering { generation, .. }
             | Self::ProviderCliUpdateLoaded { generation, .. }
+            | Self::ProviderCliAutoUpdateSaving { generation, .. }
+            | Self::ProviderCliAutoUpdateSaved { generation, .. }
             | Self::ProviderCliReinstallStarted { generation, .. }
             | Self::ProviderCliReinstallResult { generation, .. }
             | Self::ProviderFailoverToast(generation, _)
@@ -1854,6 +1872,8 @@ pub struct BackendController {
     bot_patch_queues: Arc<Mutex<HashMap<String, BotPatchQueueEntry>>>,
     active_bot_patches: Arc<Mutex<HashMap<String, usize>>>,
     active_cli_update_pollers: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
+    active_cli_update_triggers: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
+    active_cli_auto_update_saves: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
     active_bot_model_patches: Arc<Mutex<HashMap<String, usize>>>,
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
@@ -2127,6 +2147,8 @@ impl BackendController {
             active_bot_conversations,
             active_qa_scope,
             active_cli_update_pollers: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            active_cli_update_triggers: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            active_cli_auto_update_saves: Arc::new(Mutex::new(std::collections::HashSet::new())),
             bot_patch_queues,
             active_bot_patches,
             active_bot_model_patches,
@@ -4571,10 +4593,24 @@ impl BackendController {
         let Some(client) = self.client_for_view(generation) else {
             return;
         };
+        let Some(trigger_guard) = CliUpdatePollerGuard::try_acquire(
+            self.active_cli_update_triggers.clone(),
+            generation,
+            provider_id.clone(),
+        ) else {
+            return;
+        };
+        let _ = self
+            .ui_tx
+            .try_send(BackendMsg::ProviderCliUpdateTriggering {
+                generation,
+                provider_id: provider_id.clone(),
+            });
         let tx = self.ui_tx.clone();
         let active_gen = self.realtime_gen.clone();
         let active_pollers = self.active_cli_update_pollers.clone();
         self.runtime.spawn(async move {
+            let _trigger_guard = trigger_guard;
             let result = client
                 .trigger_provider_cli_update(&provider_id)
                 .await
@@ -4602,6 +4638,45 @@ impl BackendController {
                 )
                 .await;
             }
+        });
+    }
+
+    pub fn set_provider_cli_auto_update(
+        &self,
+        generation: u64,
+        provider_id: String,
+        enabled: bool,
+    ) {
+        let Some(client) = self.client_for_view(generation) else {
+            return;
+        };
+        let Some(save_guard) = CliUpdatePollerGuard::try_acquire(
+            self.active_cli_auto_update_saves.clone(),
+            generation,
+            provider_id.clone(),
+        ) else {
+            return;
+        };
+        let _ = self
+            .ui_tx
+            .try_send(BackendMsg::ProviderCliAutoUpdateSaving {
+                generation,
+                provider_id: provider_id.clone(),
+            });
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _save_guard = save_guard;
+            let result = client
+                .set_provider_cli_auto_update(&provider_id, enabled)
+                .await
+                .map_err(|e| desk_protocol::format_provider_cli_update_error(&e));
+            let _ = tx
+                .send(BackendMsg::ProviderCliAutoUpdateSaved {
+                    generation,
+                    provider_id,
+                    result,
+                })
+                .await;
         });
     }
 

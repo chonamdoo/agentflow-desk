@@ -11,9 +11,8 @@ use std::time::{Duration, Instant};
 use desk_protocol::{
     AccountAuthState, AccountLoginCommandResponse, AccountVerificationState, CapabilityId,
     HostDeploymentKind, ProviderAccountAuthMode, ProviderAccountImpactResponse,
-    ProviderAccountWithStatus, ProviderCliUpdateOutcome, ProviderCliUpdateState,
-    ProviderCliUpdateStatus, ProviderInfo, ProviderRegistry, RateLimitWindow, Snapshot,
-    is_capability_available,
+    ProviderAccountWithStatus, ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderInfo,
+    ProviderRegistry, RateLimitWindow, Snapshot, is_capability_available,
 };
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*,
@@ -539,6 +538,12 @@ pub enum ProviderSettingsAction {
         root: String,
     },
     ReloadProviderCliUpdate(String),
+    RequestProviderCliAutoUpdateConsent(String),
+    CancelProviderCliAutoUpdateConsent,
+    SetProviderCliAutoUpdate {
+        provider_id: String,
+        enabled: bool,
+    },
 }
 
 pub const ACCOUNT_FAILOVER_PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
@@ -693,6 +698,11 @@ pub struct ProviderAccountsViewState {
     pub active_project_default_accounts: BTreeMap<String, String>,
     pub multi_account_login_available: bool,
     pub cli_update_available: bool,
+    pub cli_auto_update_available: bool,
+    pub cli_auto_update_settings: BTreeMap<String, bool>,
+    pub cli_auto_update_pending_consent: Option<String>,
+    pub cli_auto_update_saving: HashSet<String>,
+    pub cli_update_triggering: HashSet<String>,
     pub cli_updates: BTreeMap<String, ProviderCliUpdateStatus>,
     pub cli_update_fetched_generation: Option<u64>,
     pub cli_update_fetched_providers: HashSet<String>,
@@ -730,6 +740,11 @@ impl Default for ProviderAccountsViewState {
             active_project_default_accounts: BTreeMap::new(),
             multi_account_login_available: false,
             cli_update_available: false,
+            cli_auto_update_available: false,
+            cli_auto_update_settings: BTreeMap::new(),
+            cli_auto_update_pending_consent: None,
+            cli_auto_update_saving: HashSet::new(),
+            cli_update_triggering: HashSet::new(),
             cli_updates: BTreeMap::new(),
             cli_update_errors: BTreeMap::new(),
             cli_reinstalling_root: None,
@@ -809,6 +824,10 @@ impl ProviderAccountsViewState {
         );
         self.cli_update_available =
             is_capability_available(snap.capabilities.as_ref(), CapabilityId::ProvidersCliUpdate);
+        self.cli_auto_update_available = is_capability_available(
+            snap.capabilities.as_ref(),
+            CapabilityId::ProvidersCliAutoUpdate,
+        );
         if !self.cli_update_available {
             self.cli_update_fetched_generation = None;
             self.cli_update_fetched_providers.clear();
@@ -821,7 +840,11 @@ impl ProviderAccountsViewState {
         projects: &[desk_protocol::Project],
     ) {
         let selected = preferred_project_id
-            .and_then(|pid| projects.iter().find(|p| p.id == pid && p.archived_at.is_none()))
+            .and_then(|pid| {
+                projects
+                    .iter()
+                    .find(|p| p.id == pid && p.archived_at.is_none())
+            })
             .or_else(|| projects.iter().find(|p| p.archived_at.is_none()));
         if let Some(proj) = selected {
             self.active_project_id = Some(proj.id.clone());
@@ -843,6 +866,9 @@ impl ProviderAccountsViewState {
         if self.cli_update_fetched_generation != Some(generation) {
             self.cli_update_fetched_generation = Some(generation);
             self.cli_update_fetched_providers.clear();
+            self.cli_auto_update_saving.clear();
+            self.cli_auto_update_pending_consent = None;
+            self.cli_update_triggering.clear();
         }
         let mut pending = Vec::new();
         for provider in &self.installed_providers {
@@ -862,6 +888,7 @@ impl ProviderAccountsViewState {
         result: Result<ProviderCliUpdateStatus, String>,
         clear_error: bool,
     ) {
+        self.cli_update_triggering.remove(&provider_id);
         match result {
             Ok(status) => {
                 if clear_error {
@@ -878,6 +905,19 @@ impl ProviderAccountsViewState {
     pub fn sync_from_settings(&mut self, settings: &Value) {
         self.disabled_providers = extract_disabled_providers_from_settings(settings);
         self.account_failover = AccountFailoverSettings::from_settings_value(settings);
+        self.cli_auto_update_settings = settings
+            .get("providers")
+            .and_then(|p| p.get("cliAutoUpdate"))
+            .and_then(Value::as_object)
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(key, val)| {
+                        let enabled = val.get("enabled").and_then(Value::as_bool)?;
+                        Some((key.trim().to_ascii_lowercase(), enabled))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     }
 
     pub fn is_provider_disabled(&self, provider_id: &str) -> bool {
@@ -2412,11 +2452,15 @@ fn render_provider_accounts_settings_observed_internal(
                                     ProviderAccountRecoveryKind::LoginExpired
                                     | ProviderAccountRecoveryKind::AccountMismatch
                                     | ProviderAccountRecoveryKind::DeviceRevoked
-                                    | ProviderAccountRecoveryKind::PermissionDenied => palette.failed,
+                                    | ProviderAccountRecoveryKind::PermissionDenied => {
+                                        palette.failed
+                                    }
                                     ProviderAccountRecoveryKind::LimitExhausted
                                     | ProviderAccountRecoveryKind::Transient
                                     | ProviderAccountRecoveryKind::UsageFailed => palette.needs,
-                                    ProviderAccountRecoveryKind::Unsupported => palette.text_tertiary,
+                                    ProviderAccountRecoveryKind::Unsupported => {
+                                        palette.text_tertiary
+                                    }
                                 };
                                 col.child(
                                     div()
@@ -3198,15 +3242,17 @@ fn render_provider_accounts_settings_observed_internal(
         }
         providers_card = providers_card.child(row);
         if let Some(cli_status) = cli_status.filter(|_| inline_update.is_none()) {
-            providers_card = providers_card.child(render_provider_cli_update_row(
-                idx,
-                &item.id,
-                cli_status,
-                state.cli_update_errors.get(&item.id).map(String::as_str),
-                state.cli_reinstalling_root.as_deref(),
-                palette,
-                on_action.clone(),
-            ));
+            providers_card = providers_card.child(
+                crate::provider_cli_update_view::render_provider_cli_update_row(
+                    idx,
+                    &item.id,
+                    None,
+                    cli_status,
+                    state,
+                    palette,
+                    on_action.clone(),
+                ),
+            );
         }
     }
 
@@ -3242,7 +3288,8 @@ fn render_provider_accounts_settings_observed_internal(
             },
         ));
 
-    let cli_updates_tab = render_cli_updates_tab(state, palette, on_action.clone());
+    let cli_updates_tab =
+        crate::provider_cli_update_view::render_cli_updates_panel(state, palette, on_action);
 
     div()
         .w_full()
@@ -3260,47 +3307,6 @@ fn render_provider_accounts_settings_observed_internal(
         })
 }
 
-fn render_cli_updates_tab(
-    state: &ProviderAccountsViewState,
-    palette: &'static ThemePalette,
-    on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
-) -> Div {
-    let mut card = render_raised_settings_card(palette).child(
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S1U))
-            .child(
-                div()
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.text_primary))
-                    .child("CLI 업데이트"),
-            )
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child("자동 업데이트는 기본 꺼짐이며 공식 안정판 배포 24시간 뒤 유휴 시간에만 실행됩니다."),
-            ),
-    );
-    for (idx, item) in state.provider_toggle_rows().into_iter().enumerate() {
-        if let Some(cli_status) = visible_provider_cli_update(state, &item.id) {
-            card = card.child(render_provider_cli_update_row(
-                idx,
-                &item.id,
-                cli_status,
-                state.cli_update_errors.get(&item.id).map(String::as_str),
-                state.cli_reinstalling_root.as_deref(),
-                palette,
-                on_action.clone(),
-            ));
-        }
-    }
-    card
-}
-
 pub fn visible_provider_cli_update<'a>(
     state: &'a ProviderAccountsViewState,
     provider_id: &str,
@@ -3313,207 +3319,6 @@ pub fn visible_provider_cli_update<'a>(
         return None;
     }
     Some(status)
-}
-
-fn cli_update_outcome_label(outcome: ProviderCliUpdateOutcome) -> (&'static str, StatusTone) {
-    match outcome {
-        ProviderCliUpdateOutcome::Updated => ("업데이트됨", StatusTone::Done),
-        ProviderCliUpdateOutcome::Unchanged => ("최신 상태", StatusTone::Idle),
-        ProviderCliUpdateOutcome::Failed => ("업데이트 실패", StatusTone::Failed),
-        ProviderCliUpdateOutcome::Unknown => ("결과 확인 불가", StatusTone::Needs),
-    }
-}
-
-fn render_provider_cli_update_row(
-    idx: usize,
-    provider_id: &str,
-    status: &ProviderCliUpdateStatus,
-    error_text: Option<&str>,
-    reinstalling_root: Option<&str>,
-    palette: &'static ThemePalette,
-    on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
-) -> Div {
-    let is_updating = status.state == ProviderCliUpdateState::Updating;
-    let mut header = render_wrap_row_between_clamped().child({
-        let mut info = div()
-            .min_w_0()
-            .flex_1()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_secondary))
-                    .child("CLI 업데이트"),
-            );
-        if let Some(ref ver) = status.current_version {
-            info = info.child(
-                div()
-                    .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child(ver.clone()),
-            );
-        }
-        if status.latest_version.is_none() {
-            info = info.child(
-                div()
-                    .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child("새 판 확인 불가"),
-            );
-        } else if let Some(ref latest) = status.latest_version {
-            info = info.child(
-                div()
-                    .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child(format!("최신: {latest}")),
-            );
-        }
-        if is_updating {
-            info = info.child(status_pill(palette, "●", "업데이트 중…", StatusTone::Idle));
-        } else if let Some(ref last) = status.last_update {
-            let (label, tone) = cli_update_outcome_label(last.outcome);
-            info = info.child(status_pill(palette, "●", label, tone));
-        }
-        info
-    });
-
-    if !is_updating {
-        let cb = on_action.clone();
-        let pid = provider_id.to_string();
-        header = header.child(small_btn(
-            palette,
-            ("provider-cli-update-btn", idx),
-            "CLI 업데이트",
-            move || {
-                cb(ProviderSettingsAction::TriggerProviderCliUpdate(
-                    pid.clone(),
-                ))
-            },
-        ));
-    }
-
-    let mut container = div()
-        .w_full()
-        .min_w_0()
-        .px(px(space::S3U))
-        .py(px(space::S2U))
-        .rounded(px(radius::MD))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .flex()
-        .flex_col()
-        .gap(px(space::S1_5U))
-        .child(header);
-
-    if let Some(last) = &status.last_update {
-        if last.before_version.is_some() || last.after_version.is_some() {
-            let before = last.before_version.as_deref().unwrap_or("?");
-            let after = last.after_version.as_deref().unwrap_or("?");
-            container = container.child(
-                div()
-                    .text_size(px(type_scale::XS3))
-                    .text_color(rgb(palette.text_tertiary))
-                    .child(format!("{before} → {after}")),
-            );
-        }
-        if last.outcome == ProviderCliUpdateOutcome::Failed && !last.detail.trim().is_empty() {
-            let (danger_fg, _, _) = danger_pill_colors(palette);
-            container = container.child(
-                div()
-                    .text_size(px(type_scale::XS3))
-                    .text_color(danger_fg)
-                    .child(last.detail.trim().to_string()),
-            );
-        }
-    }
-
-    if let Some(err) = error_text {
-        let (danger_fg, _, _) = danger_pill_colors(palette);
-        container = container.child(
-            div()
-                .text_size(px(type_scale::XS2))
-                .text_color(danger_fg)
-                .child(err.to_string()),
-        );
-    }
-
-    if status.af_reinstall_needed {
-        let mut banner = div()
-            .w_full()
-            .min_w_0()
-            .p(px(space::S2U))
-            .rounded(px(radius::SM))
-            .bg(rgb(palette.s2))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .flex()
-            .flex_col()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.text_primary))
-                    .child("이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다"),
-            );
-        match &status.af_reinstall_roots {
-            None => {
-                let cb = on_action.clone();
-                let pid = provider_id.to_string();
-                banner = banner.child(small_btn(
-                    palette,
-                    ("provider-cli-reinstall-reload-btn", idx),
-                    "목록 다시 불러오기",
-                    move || cb(ProviderSettingsAction::ReloadProviderCliUpdate(pid.clone())),
-                ));
-            }
-            Some(roots) => {
-                for (root_idx, root) in roots.iter().enumerate() {
-                    let cb = on_action.clone();
-                    let pid = provider_id.to_string();
-                    let root_path = root.clone();
-                    let busy = reinstalling_root == Some(root.as_str());
-                    let btn_label = if busy {
-                        "재설치 중…"
-                    } else {
-                        "재설치"
-                    };
-                    banner = banner.child(
-                        render_wrap_row_between_clamped()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .text_size(px(type_scale::XS3))
-                                    .text_color(rgb(palette.text_secondary))
-                                    .child(root.clone()),
-                            )
-                            .child(small_btn(
-                                palette,
-                                ("provider-cli-reinstall-btn", idx * 64 + root_idx),
-                                btn_label,
-                                move || {
-                                    if !busy {
-                                        cb(ProviderSettingsAction::ReinstallAfRoot {
-                                            provider_id: pid.clone(),
-                                            root: root_path.clone(),
-                                        });
-                                    }
-                                },
-                            )),
-                    );
-                }
-            }
-        }
-        container = container.child(banner);
-    }
-
-    container
 }
 
 fn small_btn(

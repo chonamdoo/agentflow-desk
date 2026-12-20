@@ -45,6 +45,7 @@ fun UpdateStatusSection(
     updatesState: UpdatesUiState,
     onRefreshUpdates: () -> Unit,
     onRequestProviderCliUpdate: (CliProviderId) -> Unit = {},
+    onOpenCliUpdatesSettings: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -100,59 +101,21 @@ fun UpdateStatusSection(
 
         if (host != null) {
             SectionLabel("원격 서버 CLI 도구 상태")
-            overview.setupError?.let { setupError ->
-                NoticeBox(
-                    title = if (overview.hasProviderHealthyCache) {
-                        "CLI 설치 진단을 다시 불러오지 못했습니다 (이전 정상 관측 별도 표시)"
-                    } else {
-                        "CLI 설치 진단을 불러오지 못했습니다"
-                    },
-                    body = setupError,
-                    tone = NoticeTone.WARN,
-                    modifier = Modifier.testTag("update-setup-error-notice"),
+            if (onOpenCliUpdatesSettings != null) {
+                SecondaryActionButton(
+                    label = "도구별 버전 보기",
+                    onClick = onOpenCliUpdatesSettings,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("devices-open-cli-updates-btn"),
                 )
             }
-            overview.setupWarnings.forEach { warning ->
-                NoticeBox(
-                    title = "CLI 진단 경고",
-                    body = warning,
-                    tone = NoticeTone.WARN,
-                )
-            }
-            if (updatesState.isLoading && overview.providerCliTools.isEmpty()) {
-                Text(
-                    text = "서버 CLI 상태를 불러오는 중입니다.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg3,
-                )
-            } else {
-                val tools = if (overview.providerCliTools.isNotEmpty()) {
-                    overview.providerCliTools
-                } else {
-                    CliProviderId.entries.map { provider ->
-                        val (access, msg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
-                            scope = effectiveScope,
-                            capability = overview.providersCliUpdateCapability,
-                            probeAccess = if (readOnly) RemoteUpdateAccess.READ_ONLY_BLOCKED else RemoteUpdateAccess.CAPABILITY_UNKNOWN,
-                        )
-                        ProviderCliToolStatus(
-                            provider = provider,
-                            installState = CliInstallState.UNKNOWN,
-                            remoteUpdateAccess = access,
-                            remoteBlockMessage = msg,
-                        )
-                    }
-                }
-                tools.forEach { tool ->
-                    ProviderCliUpdateCard(
-                        tool = tool,
-                        scope = effectiveScope,
-                        cliUpdateCapability = overview.providersCliUpdateCapability,
-                        isMutating = updatesState.isMutating,
-                        onRequestUpdate = { onRequestProviderCliUpdate(tool.provider) },
-                    )
-                }
-            }
+            ProviderCliUpdatesReadOnlySection(
+                host = host,
+                updatesState = updatesState,
+                onRefreshUpdates = onRefreshUpdates,
+                showRefreshButton = false,
+            )
             if (overview.systemCliTools.isNotEmpty()) {
                 DsCard(modifier = Modifier.testTag("update-system-cli-card")) {
                     Text(
@@ -373,8 +336,6 @@ private fun ProviderCliUpdateCard(
     tool: ProviderCliToolStatus,
     scope: String?,
     cliUpdateCapability: CapabilityDecision,
-    isMutating: Boolean,
-    onRequestUpdate: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
     val (resolvedAccess, policyBlockMsg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
@@ -426,8 +387,53 @@ private fun ProviderCliUpdateCard(
         }
         KeyValueRow(
             "새 판 확인",
-            tool.latestVersion?.takeIf { it.isNotBlank() } ?: "새 판 확인 불가",
+            when (tool.checkStatus) {
+                com.agentflow.mobile.core.model.CliUpdateCheckStatus.UPDATE_AVAILABLE ->
+                    tool.latestVersion?.takeIf { it.isNotBlank() }?.let { "새 버전 있음 ($it)" } ?: "새 버전 있음"
+                com.agentflow.mobile.core.model.CliUpdateCheckStatus.UP_TO_DATE ->
+                    tool.latestVersion?.takeIf { it.isNotBlank() }?.let { "최신 ($it)" } ?: "최신"
+                com.agentflow.mobile.core.model.CliUpdateCheckStatus.UNSUPPORTED_INSTALL_METHOD ->
+                    "지원하지 않는 설치 방식"
+                com.agentflow.mobile.core.model.CliUpdateCheckStatus.UNAVAILABLE ->
+                    tool.latestVersion?.takeIf { it.isNotBlank() } ?: "새 판 확인 불가"
+                com.agentflow.mobile.core.model.CliUpdateCheckStatus.CHECK_ON_HOST ->
+                    "컴퓨터에서 확인"
+            },
         )
+        UpdateAccessPolicy.installMethodLabelKo(tool.installMethod)?.let { methodLabel ->
+            KeyValueRow("설치 방식", methodLabel)
+        }
+        tool.checkedAt?.let { checkedAt ->
+            KeyValueRow("확인 시각", checkedAt)
+        }
+        tool.autoUpdate?.let { auto ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "자동 업데이트 (읽기 전용)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg2,
+                )
+                StatusPill(auto.badgeLabelKo, auto.badgeTone)
+            }
+            UpdateAccessPolicy.deferReasonLabelKo(auto.deferReason)?.let { deferLabel ->
+                KeyValueRow(
+                    "대기 사유",
+                    if (auto.nextEligibleAt != null) "$deferLabel · ${auto.nextEligibleAt}" else deferLabel,
+                )
+            }
+            auto.autoPausedReason?.let { pausedReason ->
+                NoticeBox(
+                    title = "자동 업데이트 일시 중지",
+                    body = "데스크톱에서 원인을 확인한 뒤 수동 갱신 또는 설정 재적용으로 해제하세요 ($pausedReason).",
+                    tone = NoticeTone.WARN,
+                    modifier = Modifier.testTag("update-cli-auto-paused-${tool.provider.wire}"),
+                )
+            }
+        }
         KeyValueRow("원격 갱신 경계", resolvedAccess.labelKo)
         tool.probeError?.let { probeErr ->
             val probeTitle = if (tool.probeHttpStatus == 409) {
@@ -465,6 +471,9 @@ private fun ProviderCliUpdateCard(
                         "버전 변화",
                         "${record.beforeVersion ?: "?"} → ${record.afterVersion ?: "?"}",
                     )
+                }
+                UpdateAccessPolicy.outcomeDetailLabelKo(record.outcomeDetail)?.let { detailLabel ->
+                    KeyValueRow("판정 세부", detailLabel)
                 }
                 if (record.outcome == CliUpdateOutcome.FAILED) {
                     val kept = tool.preservedVersionAfterFailure
@@ -511,11 +520,35 @@ private fun ProviderCliUpdateCard(
             )
         }
 
+        tool.postUpdateCheck?.let { postCheck ->
+            HorizontalDivider(color = tokens.line)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "설치 후 기능 확인",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = tokens.fg2,
+                )
+                StatusPill(postCheck.status.labelKo, postCheck.status.tone)
+            }
+            if (postCheck.issues.isNotEmpty()) {
+                NoticeBox(
+                    title = "확인 필요 항목",
+                    body = postCheck.issues.joinToString("\n"),
+                    tone = NoticeTone.WARN,
+                    modifier = Modifier.testTag("update-cli-post-check-${tool.provider.wire}"),
+                )
+            }
+        }
+
         if (tool.afReinstallNeeded) {
             val reinstallRoots = tool.afReinstallRoots
             val rootsText = when {
                 reinstallRoots == null -> "등록된 af 저장소 목록을 데스크톱에서 다시 확인하세요."
-                reinstallRoots.isEmpty() -> "남은 저장소가 없습니다."
+                reinstallRoots.isEmpty() -> "데스크톱에서 af 프로젝트 재설치를 진행하세요."
                 else -> reinstallRoots.joinToString("\n")
             }
             NoticeBox(
@@ -526,34 +559,110 @@ private fun ProviderCliUpdateCard(
             )
         }
 
-        if (UpdateAccessPolicy.canRequestProviderCliUpdate(
-                scope = scope,
-                capability = cliUpdateCapability,
-                tool = tool.copy(remoteUpdateAccess = resolvedAccess),
+        val blockText = when {
+            tool.isConfirmedUnrunnable ->
+                "설치되지 않았거나 깨진 CLI는 원격으로 설치하지 않습니다. 데스크톱에서 직접 설치하세요."
+            tool.isUnknownState && resolvedAccess == RemoteUpdateAccess.AVAILABLE ->
+                "CLI 설치 상태를 확인하지 못해 원격 업데이트를 허용하지 않습니다."
+            else ->
+                policyBlockMsg
+                    ?: tool.remoteBlockMessage
+                    ?: "설치와 자동 업데이트 설정은 연결된 컴퓨터(웹 · Mac)에서만 관리합니다."
+        }
+        Text(
+            text = blockText,
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg3,
+            modifier = Modifier.testTag("update-cli-blocked-copy-${tool.provider.wire}"),
+        )
+    }
+}
+
+@Composable
+fun ProviderCliUpdatesReadOnlySection(
+    host: HostProfile?,
+    updatesState: UpdatesUiState,
+    onRefreshUpdates: () -> Unit,
+    showRefreshButton: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    val effectiveScope = host?.scope ?: updatesState.activeScope
+    val readOnly = UpdateAccessPolicy.isReadOnlyScope(effectiveScope)
+    val overview = updatesState.overview
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("provider-cli-updates-readonly-section"),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+    ) {
+        Text(
+            text = "설치와 자동 업데이트 설정은 연결된 컴퓨터(웹 · Mac)에서만 관리합니다. 모바일에서는 연결된 컴퓨터의 CLI 버전과 상태를 읽기 전용으로 확인합니다.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.fg3,
+            modifier = Modifier.testTag("provider-cli-readonly-banner"),
+        )
+        overview.setupError?.let { setupError ->
+            NoticeBox(
+                title = if (overview.hasProviderHealthyCache) {
+                    "CLI 설치 진단을 다시 불러오지 못했습니다 (이전 정상 관측 별도 표시)"
+                } else {
+                    "CLI 설치 진단을 불러오지 못했습니다"
+                },
+                body = setupError,
+                tone = NoticeTone.WARN,
+                modifier = Modifier.testTag("update-setup-error-notice"),
             )
-        ) {
-            SecondaryActionButton(
-                label = if (isMutating) "요청 중" else "${tool.label} 업데이트",
-                onClick = onRequestUpdate,
-                enabled = !isMutating,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("update-cli-trigger-${tool.provider.wire}"),
+        }
+        overview.setupWarnings.forEach { warning ->
+            NoticeBox(
+                title = "CLI 진단 경고",
+                body = warning,
+                tone = NoticeTone.WARN,
             )
-        } else {
-            val blockText = when {
-                tool.isConfirmedUnrunnable ->
-                    "설치되지 않았거나 깨진 CLI는 원격으로 설치하지 않습니다. 데스크톱에서 직접 설치하세요."
-                tool.isUnknownState && resolvedAccess == RemoteUpdateAccess.AVAILABLE ->
-                    "CLI 설치 상태를 확인하지 못해 원격 업데이트를 허용하지 않습니다."
-                else ->
-                    policyBlockMsg ?: tool.remoteBlockMessage ?: UpdateRemoteBlockReason.CAPABILITY_UNKNOWN.detailKo
-            }
+        }
+        if (updatesState.isLoading && overview.providerCliTools.isEmpty()) {
             Text(
-                text = blockText,
+                text = "서버 CLI 상태를 불러오는 중입니다.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = tokens.fg3,
-                modifier = Modifier.testTag("update-cli-blocked-copy-${tool.provider.wire}"),
+            )
+        } else {
+            val tools = if (overview.providerCliTools.isNotEmpty()) {
+                overview.providerCliTools
+            } else {
+                CliProviderId.entries.map { provider ->
+                    val (access, msg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
+                        scope = effectiveScope,
+                        capability = overview.providersCliUpdateCapability,
+                        probeAccess = if (readOnly) RemoteUpdateAccess.READ_ONLY_BLOCKED else RemoteUpdateAccess.CAPABILITY_UNKNOWN,
+                    )
+                    ProviderCliToolStatus(
+                        provider = provider,
+                        installState = CliInstallState.UNKNOWN,
+                        remoteUpdateAccess = access,
+                        remoteBlockMessage = msg,
+                    )
+                }
+            }
+            tools.forEach { tool ->
+                ProviderCliUpdateCard(
+                    tool = tool,
+                    scope = effectiveScope,
+                    cliUpdateCapability = overview.providersCliUpdateCapability,
+                )
+            }
+        }
+        if (showRefreshButton && !UpdateAccessPolicy.isMobileScope(effectiveScope)) {
+            SecondaryActionButton(
+                label = if (updatesState.isRefreshing) "상태 확인 중" else "CLI 상태 다시 확인",
+                onClick = onRefreshUpdates,
+                enabled = !updatesState.isRefreshing,
+                icon = DsIcons.Retry,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("provider-cli-readonly-refresh-btn"),
             )
         }
     }

@@ -7,6 +7,7 @@ import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
 import { providerAvailability } from "@/components/composer/model-picker/logic";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
+import { ProviderCliUpdatePanel } from "@/components/setup/provider-cli-update-panel";
 import { AUTONOMY } from "@/components/thread/autonomy";
 import { Button, Input } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
@@ -394,7 +395,11 @@ export function ProviderSettings({
       >
         {roles.filter((item) => item.role !== "agent").map(roleRow)}
       </SettingsSection>
-      <ProviderAccountsSettings disabledProviders={disabledSet} initialTab={initialTab}>
+      <ProviderAccountsSettings
+        disabledProviders={disabledSet}
+        initialTab={initialTab}
+        cliUpdatesSlot={<ProviderCliUpdatePanel />}
+      >
         <SettingsSection rows title={ko ? "설치된 프로바이더" : "Installed providers"}>
           {providers.map((p) => {
             const availability = providerAvailability(p.id, checks);

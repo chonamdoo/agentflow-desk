@@ -280,6 +280,14 @@ const SettingsObject = z.object({
         .default([])
         .transform((ids) => [...new Set(ids)]),
       httpEndpointHosts: z.array(HttpEndpointHostSchema).default([]),
+      cliAutoUpdate: z
+        .record(
+          z.string(),
+          z.object({
+            enabled: z.boolean().default(false),
+          }),
+        )
+        .default({}),
     })
     .prefault({}),
   /** Small, cheap model for side jobs (§7.4). */

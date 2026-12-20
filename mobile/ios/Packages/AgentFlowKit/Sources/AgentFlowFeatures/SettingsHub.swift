@@ -222,7 +222,12 @@ struct SettingsHub: View {
         .navigationBarBackButtonHidden()
         .toolbar { SettingsCloseAction(close: router.closeSettings) }
         .navigationDestination(item: $page) { detail in
-            settings.focused(on: detail, router: router, images: images, onSelectPage: { page = $0 })
+            settings.focused(
+                on: detail,
+                router: router,
+                images: images,
+                onSelectPage: { page = $0 }
+            )
                 .navigationBarBackButtonHidden(false)
                 .toolbar { SettingsCloseAction(close: router.closeSettings) }
                 .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
@@ -287,12 +292,7 @@ struct PreferenceControls: View {
             .pickerStyle(.segmented)
             .accessibilityIdentifier("ios-models-subtab-picker")
             if accountsSubTab == "cli-updates" {
-                InlineNotice(
-                    tone: .idle,
-                    icon: "info.circle",
-                    title: "CLI 업데이트 (조회 전용)",
-                    detail: "설치와 자동 업데이트는 연결된 컴퓨터에서 관리합니다. 모바일에서는 요약 상태만 확인합니다."
-                )
+                ProviderCliUpdateReadOnlySection(connection: connection)
             } else {
                 SectionHeading(text: "역할별 기본 모델")
                 if let roles = images.settings?.roles {
@@ -336,7 +336,7 @@ struct PreferenceControls: View {
                 onSelectPage?(.accounts)
             } label: {
                 NavRowLabel(
-                    title: "CLI 업데이트",
+                    title: "CLI 업데이트 · 도구별 버전 보기",
                     subtitle: "설정 → 모델 · 계정 → CLI 업데이트에서 도구별 버전을 확인합니다"
                 )
                 .agentFlowCard()

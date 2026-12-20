@@ -49,6 +49,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.components.StatusPill
@@ -162,11 +163,11 @@ fun SettingsScreen(
         )
     }
     var query by rememberSaveable { mutableStateOf("") }
-    var modelsTab by rememberSaveable { mutableStateOf("accounts") }
     var quiet by rememberSaveable { mutableStateOf(false) }
     var account by remember(host?.id) { mutableStateOf(false) }
     var images by remember(host?.id) { mutableStateOf(false) }
     var accountCreated by remember(host?.id) { mutableStateOf(false) }
+    var modelsTab by rememberSaveable(host?.id) { mutableStateOf("accounts") }
     var workspacePage by remember(host, page) { mutableStateOf<String?>(null) }
     val configuration = LocalConfiguration.current
     val current = page
@@ -338,7 +339,7 @@ fun SettingsScreen(
         if (host != null) item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
         item {
             SettingsRow(
-                title = "CLI 업데이트",
+                title = "CLI 업데이트 · 도구별 버전 보기",
                 subtitle = "설정 → 모델 · 계정 → CLI 업데이트에서 도구별 버전을 확인합니다",
                 onClick = {
                     modelsTab = "cli-updates"
@@ -354,6 +355,7 @@ fun SettingsScreen(
                 updatesState = effectiveUpdatesState,
                 onRefreshUpdates = effectiveOnRefreshUpdates,
                 onRequestProviderCliUpdate = effectiveOnRequestProviderCliUpdate,
+                onOpenCliUpdatesSettings = null,
             )
         }
         item { SettingsRow("기기 페어링", onClick = onOpenPairing) }
@@ -380,11 +382,10 @@ fun SettingsScreen(
             }
             if (modelsTab == "cli-updates") {
                 item(key = "models-cli-updates-slot") {
-                    NoticeBox(
-                        title = "CLI 업데이트 (조회 전용)",
-                        body = "설치와 자동 업데이트는 연결된 컴퓨터에서 관리합니다. 모바일에서는 도구별 버전과 상태만 확인합니다.",
-                        icon = DsIcons.Info,
-                        emphasized = false,
+                    ProviderCliUpdatesReadOnlySection(
+                        host = host,
+                        updatesState = effectiveUpdatesState,
+                        onRefreshUpdates = effectiveOnRefreshUpdates,
                     )
                 }
             } else {
