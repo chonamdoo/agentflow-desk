@@ -434,7 +434,7 @@ class DeskRealtimeClient(
         bearerToken: String?,
         binding: HostBinding? = null,
         onUnauthorized: () -> Unit = {},
-        onDisconnected: (String) -> Unit = {},
+        onDisconnected: ((String) -> Unit)? = null,
     ): Flow<DeskRealtimeEvent> = channelFlow {
         val wsUrl = buildWebSocketUrl(baseUrl) ?: return@channelFlow
         if (!bearerToken.isNullOrBlank() && !TailscaleHostValidator.isSecureForBearer(baseUrl)) {
@@ -449,6 +449,7 @@ class DeskRealtimeClient(
         val attempt = AtomicInteger(0)
         val lastSeenSeq = AtomicReference<Long?>(null)
         val hasCompletedHandshake = AtomicBoolean(false)
+        val needsReconnectResync = AtomicBoolean(false)
         val stopReconnect = AtomicBoolean(false)
         while (currentCoroutineContext().isActive && !stopReconnect.get()) {
             val closedSignal = Channel<Unit>(Channel.CONFLATED)
@@ -483,7 +484,9 @@ class DeskRealtimeClient(
                                 lastSeenSeq.set(helloSeq)
                             }
                             webSocket.send("""{"type":"subscribe","fromSeq":$subscribeFromSeq}""")
-                            if (hasCompletedHandshake.getAndSet(true)) {
+                            val hadHandshake = hasCompletedHandshake.getAndSet(true)
+                            val hadDisconnect = needsReconnectResync.getAndSet(false)
+                            if (hadHandshake || hadDisconnect) {
                                 trySend(
                                     DeskRealtimeEvent.Reconnected(
                                         reason = "ws_reconnected",
@@ -520,7 +523,10 @@ class DeskRealtimeClient(
                                 stopReconnect.set(true)
                                 onUnauthorized()
                             }
-                            onDisconnected("ws_closing")
+                            if (onDisconnected != null) {
+                                needsReconnectResync.set(true)
+                                onDisconnected("ws_closing")
+                            }
                             closedSignal.trySend(Unit)
                         }
                     }
@@ -531,7 +537,10 @@ class DeskRealtimeClient(
                                 stopReconnect.set(true)
                                 onUnauthorized()
                             }
-                            onDisconnected("ws_closed")
+                            if (onDisconnected != null) {
+                                needsReconnectResync.set(true)
+                                onDisconnected("ws_closed")
+                            }
                             closedSignal.trySend(Unit)
                         }
                     }
@@ -544,7 +553,10 @@ class DeskRealtimeClient(
                             } else if (t.message == DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE) {
                                 stopReconnect.set(true)
                             }
-                            onDisconnected("ws_failure")
+                            if (onDisconnected != null) {
+                                needsReconnectResync.set(true)
+                                onDisconnected("ws_failure")
+                            }
                             closedSignal.trySend(Unit)
                         }
                     }

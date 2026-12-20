@@ -281,6 +281,39 @@ class ReplyStyleBoundaryTest {
     }
 
     @Test
+    fun personalRealtimeStreamRecoversWithReconnectedAfterInitialHandshakeFailure() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(MockResponse().setResponseCode(503).setBody("unavailable"))
+            server.enqueue(
+                MockResponse().withWebSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            webSocket.send("""{"type":"hello","seq":1}""")
+                        }
+                    },
+                ),
+            )
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val hostRepository = FakeHostRepository()
+            val host = requireNotNull(hostRepository.activeProfile.value).copy(baseUrl = baseUrl)
+            hostRepository.activeProfile.value = host
+            val registry = ActiveHostRegistry()
+            registry.update(baseUrl, null, host.id, host.pairedAtEpochMs)
+            val client = DeskRealtimeClient(
+                httpClient = OkHttpClient(),
+                initialReconnectDelayMs = 20L,
+                maxReconnectDelayMs = 40L,
+            )
+            val repo = DeskRealtimeRepositoryImpl(hostRepository, client, registry, SessionExpiry())
+            val collected = withTimeout(5_000L) {
+                async { repo.observePersonalEvents().take(2).toList() }.await()
+            }
+            assertTrue(collected[0] is DeskRealtimeEvent.Disconnected)
+            assertTrue(collected[1] is DeskRealtimeEvent.Reconnected)
+        }
+    }
+
+    @Test
     fun contextRequiresVerifiedAccountAndDevice() {
         val id = Json.decodeFromString<ReplyStyleIdentity>("""{"accountId":"user:1","deviceId":"android.2"}""")
         assertTrue(id.valid)

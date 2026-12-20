@@ -112,10 +112,12 @@ class DeskRealtimeRepositoryImpl @Inject constructor(
                                 sessionExpiry.expire(profile)
                             }
                         },
-                        onDisconnected = { reason ->
-                            if (includeDisconnects) {
+                        onDisconnected = if (includeDisconnects) {
+                            { reason ->
                                 trySend(DeskRealtimeEvent.Disconnected(reason, System.currentTimeMillis()))
                             }
+                        } else {
+                            null
                         },
                     ).collect { event ->
                         send(event)
