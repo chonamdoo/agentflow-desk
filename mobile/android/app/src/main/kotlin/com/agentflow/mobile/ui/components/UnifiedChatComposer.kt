@@ -352,7 +352,11 @@ internal fun UnifiedChatComposer(
                         .padding(horizontal = AgentFlowLegacySpacing.dp13)
                         .padding(top = AgentFlowSpacing.s2_5u),
                 ) {
-                    val chipWidth = if (attachments.size == 2) maxWidth * 0.47f else maxWidth
+                    val chipWidth = if (attachments.size == 2) {
+                        minOf(maxWidth * 0.47f, (maxWidth - AgentFlowSpacing.s3u) / 2)
+                    } else {
+                        maxWidth - AgentFlowSpacing.s1u
+                    }.coerceAtLeast(AgentFlowComponentSize.controlMd)
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
