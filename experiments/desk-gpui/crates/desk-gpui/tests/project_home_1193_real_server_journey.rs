@@ -800,6 +800,52 @@ fn real_server_home_bot_home_and_same_project_session_switches_restore_owned_dra
     assert_eq!(final_ids.len(), 2, "{final_ids:?}");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn real_server_mac_existing_avatar_presets_persist_without_role_changes() {
+    let server = spawn_real_server();
+    let config = DeskConfig::new(server.url.clone(), server.token.clone()).expect("desk config");
+    let client = DeskClient::new(config).expect("desk client");
+    let request = |name: &str| CreateBotRequest {
+        slug: name.to_owned(),
+        display_name: name.to_owned(),
+        kind: "specialist".into(),
+        role: "coding".into(),
+        autonomy_level: 1,
+        write_mode: Some("read_only".into()),
+        exec_host_id: Some("local".into()),
+        ..Default::default()
+    };
+    let bot = client
+        .create_bot(&request("mac-profile"))
+        .await
+        .expect("create existing bot");
+    for index in 0..16 {
+        let seed = format!("preset:{index}");
+        let updated = client
+            .patch_bot(
+                &bot.bot_id,
+                &desk_protocol::BotPatchRequest {
+                    avatar_seed: Some(seed.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("confirm avatar");
+        assert_eq!(updated.avatar_seed.as_deref(), Some(seed.as_str()));
+        let reopened = client
+            .list_bots()
+            .await
+            .expect("reopen bots")
+            .into_iter()
+            .find(|row| row.bot_id == bot.bot_id)
+            .expect("target");
+        assert_eq!(reopened.avatar_seed.as_deref(), Some(seed.as_str()));
+        assert_eq!(reopened.role, bot.role);
+        assert_eq!(reopened.state, bot.state);
+        assert_eq!(reopened.display_name, bot.display_name);
+    }
+}
+
 fn pane_origin(server: &str, chat: Chat) -> Origin {
     Origin {
         server: std::sync::Arc::from(server),

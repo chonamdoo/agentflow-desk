@@ -10,9 +10,28 @@ pub(super) struct Profile {
     error: Option<String>,
 }
 
+fn approved_selection<'a>(
+    selection: Option<&'a str>,
+    current: Option<&str>,
+    pending: bool,
+    confirmed: bool,
+) -> Option<&'a str> {
+    selection.filter(|seed| confirmed && !pending && Some(*seed) != current)
+}
+
+fn preset_seed(index: usize) -> Option<String> {
+    PRESET_NAMES.get(index).map(|_| format!("preset:{index}"))
+}
+
 impl Profile {
     fn can_apply(&self) -> bool {
-        !self.pending && self.selection.is_some() && self.selection != self.target.avatar_seed
+        approved_selection(
+            self.selection.as_deref(),
+            self.target.avatar_seed.as_deref(),
+            self.pending,
+            true,
+        )
+        .is_some()
     }
 }
 
@@ -53,12 +72,15 @@ impl BotsPane {
         };
         if p.focus.is_focused(window) {
             self.focus_handle.focus(window);
-            if confirm
-                && p.can_apply()
-                && self.profile_available(&p.target)
-                && let Some(seed) = p.selection
+            if self.profile_available(&p.target)
+                && let Some(seed) = approved_selection(
+                    p.selection.as_deref(),
+                    p.target.avatar_seed.as_deref(),
+                    p.pending,
+                    confirm,
+                )
             {
-                (self.callbacks.on_update_bot_avatar)(p.target.bot_id, seed);
+                (self.callbacks.on_update_bot_avatar)(p.target.bot_id, seed.to_owned());
             }
         }
         cx.notify();
@@ -66,7 +88,7 @@ impl BotsPane {
 
     fn choose_preset(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(p) = self.profile.as_mut().filter(|p| !p.pending) {
-            p.selection = Some(format!("preset:{index}"));
+            p.selection = preset_seed(index);
             p.error = None;
             cx.notify();
         }
@@ -275,5 +297,37 @@ impl BotsPane {
             .render(content, &p.focus, palette, Self::finish_profile, window, cx)
             .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_existing_bot_preset_requires_confirmation_and_reopens_selected() {
+        assert_eq!(PRESET_COUNT, 16);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let palette = ThemePalette::for_mode(mode);
+            for index in 0..PRESET_COUNT {
+                let selection = preset_seed(index).unwrap();
+                for (pending, confirm) in [(true, false), (true, true), (false, false)] {
+                    assert_eq!(
+                        approved_selection(Some(&selection), None, pending, confirm),
+                        None
+                    );
+                }
+                let applied = approved_selection(Some(&selection), None, false, true).unwrap();
+                assert!(
+                    matches!(resolve_bot_avatar(Some(applied),"bot",palette.agents.len()),ResolvedBotAvatar::Preset(value) if value == index)
+                );
+                assert_eq!(
+                    approved_selection(Some(&selection), Some(applied), false, true),
+                    None
+                );
+            }
+        }
+        assert_eq!(approved_selection(None, None, false, true), None);
+        assert_eq!(preset_seed(PRESET_COUNT), None);
     }
 }
