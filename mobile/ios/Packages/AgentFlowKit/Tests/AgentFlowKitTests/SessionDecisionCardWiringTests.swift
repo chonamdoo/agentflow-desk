@@ -6,6 +6,54 @@ import Foundation
 import XCTest
 
 final class SessionDecisionCardWiringTests: XCTestCase {
+    private let expressChoice = #"""
+        [{"blockId":"item:0","fenceIndex":0,"block":{"catalogId":"agentflow.a2ui.v1","dataModel":{"selected":""},"root":"root","surfaceId":"express-0","version":"1.0","components":[
+        {"child":"c1","component":"Card","id":"root"},
+        {"children":["c2","c3","c4","c5"],"component":"Column","id":"c1"},
+        {"component":"Text","id":"c2","text":"배포 전략 선택","variant":"h2"},
+        {"component":"Text","id":"c3","text":"주의: 프로덕션 트래픽에 즉시 반영됩니다."},
+        {"component":"ChoicePicker","id":"c4","options":[{"id":"canary","label":"카나리 배포"},{"id":"bluegreen","label":"블루그린 배포"}],"value":{"@path":"/selected"}},
+        {"action":{"event":{"context":{"selected":{"@path":"/selected"}},"name":"choice.submit"}},"child":"c6","component":"Button","id":"c5"},
+        {"component":"Text","id":"c6","text":"계속"}
+        ]}}]
+        """#
+
+    private let expressForm = #"""
+        [{"blockId":"item:0","fenceIndex":0,"block":{"catalogId":"agentflow.a2ui.v1","dataModel":{"env":""},"root":"root","surfaceId":"express-0","version":"1.0","components":[
+        {"child":"c1","component":"Card","id":"root"},
+        {"children":["c2","c3","c4"],"component":"Column","id":"c1"},
+        {"component":"Text","id":"c2","text":"배포 정보 입력"},
+        {"component":"TextField","id":"c3","label":"대상 환경","value":{"@path":"/env"}},
+        {"action":{"event":{"name":"form.submit"}},"child":"c5","component":"Button","id":"c4"},
+        {"component":"Text","id":"c5","text":"보내기"}
+        ]}}]
+        """#
+
+    func testCompactPickerRequiresExplicitSelectionAndPreservesTheWarning() throws {
+        let card = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: expressChoice, agentName: "봇").first)
+        XCTAssertEqual(card.block.title, "배포 전략 선택\n주의: 프로덕션 트래픽에 즉시 반영됩니다.")
+        XCTAssertEqual(card.block.submitLabel, "계속")
+        XCTAssertEqual(card.selectableOption(id: "canary")?.title, "카나리 배포")
+        XCTAssertNil(card.selectableOption(id: "unknown"))
+    }
+
+    func testFormSuppliesOnePlainMessageAndRejectsUnrecognizedOrStaleActions() throws {
+        let card = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: expressForm, agentName: "봇").first)
+        XCTAssertNil(card.formMessage(values: [:]))
+        XCTAssertEqual(card.formMessage(values: ["c3": "staging-e2e"]), "배포 정보 입력\n대상 환경: staging-e2e")
+        for source in [
+            expressChoice.replacingOccurrences(of: "bluegreen", with: "canary"),
+            expressChoice.replacingOccurrences(of: "계속", with: "승인"),
+            expressForm.replacingOccurrences(of: "form.submit", with: "other"),
+            expressForm.replacingOccurrences(of: "대상 환경", with: "비밀번호"),
+            expressForm.replacingOccurrences(of: #""version":"1.0""#, with: #""version":"1.0","status":"submitted""#)
+        ] {
+            let rejected = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: source, agentName: "봇").first)
+            XCTAssertFalse(rejected.canSubmitForm)
+            XCTAssertFalse(rejected.isSelectable)
+        }
+    }
+
     func testStoredTagsOnlyReplaceRenderedCards() {
         let rejected = #"<a2ui>root = Card(Modal(Text("blocked")))</a2ui>"#
         let accepted = #"<a2ui>root = Card(Text("안전한 요약"))</a2ui>"#

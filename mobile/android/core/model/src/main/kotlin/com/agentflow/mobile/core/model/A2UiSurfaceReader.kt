@@ -114,18 +114,18 @@ object A2UiSurfaceReader {
             A2UiReadResult.Invalid
         }
 
-    fun check(content: JsonObject, submissionId: String?): A2UiSurfaceCheck? {
+    fun check(content: JsonObject, submissionId: String?, session: Boolean = false): A2UiSurfaceCheck? {
         val ready = when (val read = read(content, submissionId.orEmpty())) {
             A2UiReadResult.Absent -> return null
             A2UiReadResult.Invalid, A2UiReadResult.Deleted -> null
             is A2UiReadResult.Ready -> read.takeIf { submissionId != null }
         } ?: return A2UiSurfaceCheck(unreadable, replayed = false)
-        val validated = A2UiSurfaceValidator.validate(ready.surface)
+        val validated = A2UiSurfaceValidator.validate(ready.surface, session)
         if (validated !is A2UiValidationResult.Valid) return A2UiSurfaceCheck(validated, ready.replayed)
         val declared = ready.surface.kindHint
         val result = when {
             declared != null && GenUiAllowedKind.fromWire(declared) != validated.kind -> unreadable
-            ready.replayed -> validated
+            ready.replayed || validated.payload.sessionInput -> validated
             else -> A2UiSurfaceValidator.relabel(validated, text(content["title"]), text(content["submitLabel"]))
         }
         return A2UiSurfaceCheck(result, ready.replayed)
