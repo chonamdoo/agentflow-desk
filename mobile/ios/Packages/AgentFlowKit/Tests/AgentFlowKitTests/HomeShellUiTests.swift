@@ -7,6 +7,32 @@ import XCTest
 @testable import AgentFlowFeatures
 
 final class HomeShellUiTests: XCTestCase {
+    func testBoardFiltersOnlyChangeVisibleCardsForEveryWaitingKindCombination() {
+        let kinds = WaitingKind.filterOrder
+        let reducer = BoardReducer()
+        for mask in 0..<(1 << kinds.count) {
+            let cards = kinds.enumerated().compactMap { index, kind -> BoardCard? in
+                guard mask & (1 << index) != 0 else { return nil }
+                let id = String(index)
+                return BoardCard(
+                    id: id, title: id, cardState: .needsYou, waitingKind: kind,
+                    origin: .afRun(project: "example", run: id), characterSeed: id
+                )
+            }
+            let state = BoardState(cards: cards)
+            for filter in state.visibleFilters {
+                let selected = reducer.reduce(state: state, intent: .select(filter))
+                XCTAssertTrue(selected.effects.isEmpty)
+                XCTAssertEqual(selected.state.filter, filter)
+                XCTAssertEqual(selected.state.cards, cards)
+                XCTAssertEqual(selected.state.titleCount, state.titleCount)
+                let visible = selected.state.visibleAttention + selected.state.visibleNotFailure
+                let expected = cards.filter { filter == .all || filter == .kind($0.waitingKind) }
+                XCTAssertEqual(Set(visible.map(\.id)), Set(expected.map(\.id)))
+            }
+        }
+    }
+
     private func homeMentionRoster() throws -> BotsState {
         let response = """
         {"bots":[
