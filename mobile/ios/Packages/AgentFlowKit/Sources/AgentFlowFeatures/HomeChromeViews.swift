@@ -45,7 +45,6 @@ struct HomeTopChrome: View {
     var onChooseProject: (() -> Void)?
     var projectFocus: AccessibilityFocusState<Bool>.Binding?
     var targetDisabled = false
-    var scoped = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
@@ -56,24 +55,24 @@ struct HomeTopChrome: View {
             if let onChooseProject, let projectFocus {
                 Button(action: onChooseProject) {
                     HStack(spacing: AgentFlowSpace.u1) {
-                        Text(scoped ? "AgentFlow" : title)
-                            .font(scoped ? AgentFlowFont.title.weight(.bold) : AgentFlowFont.ui.weight(.semibold))
+                        Text(title)
+                            .font(AgentFlowFont.ui.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        if !scoped {
-                            Image(systemName: "chevron.down")
-                                .font(AgentFlowFont.xxs)
-                                .accessibilityHidden(true)
-                        }
+                        Image(systemName: "chevron.down")
+                            .font(AgentFlowFont.xxs)
+                            .fixedSize()
+                            .accessibilityHidden(true)
                     }
                     .foregroundStyle(palette.fg)
-                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton, alignment: scoped ? .leading : .center)
+                    .frame(maxWidth: .infinity, minHeight: AgentFlowComponentSize.composerButton)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(targetDisabled)
                 .accessibilityFocused(projectFocus)
-                .accessibilityLabel("프로젝트 선택 · " + title)
+                .accessibilityLabel(Text(title))
+                .accessibilityHint("프로젝트 선택 목록을 엽니다.")
                 .accessibilityIdentifier("home-project-target")
             } else {
                 Text(title)

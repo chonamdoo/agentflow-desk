@@ -7,6 +7,25 @@ import XCTest
 @testable import AgentFlowFeatures
 
 final class HomeShellUiTests: XCTestCase {
+    func testHomeRecipientFollowsProjectSelectionAndLostAccessWithoutDroppingDraft() {
+        let reducer = OrchestratorReducer()
+        let home = OrchestratorState()
+        XCTAssertEqual(HomeStartCopy.recipientTitle(home), "받는 곳 · 프로젝트 선택")
+        for name in ["atlas-web", "atlas-api", String(repeating: "긴 프로젝트 이름 ", count: 12) + "서울"] {
+            let pick = OrchestratorIntent.selectProjectTarget(id: "p", name: name)
+            let selected = reducer.reduce(state: home, intent: pick).state
+            XCTAssertEqual(HomeStartCopy.recipientTitle(selected), "받는 곳 · " + name)
+            let edit = reducer.reduce(state: selected, intent: .updateComposer("초안")).state
+            let missing = reducer.reduce(state: edit, intent: .syncAvailableProjects([])).state
+            XCTAssertEqual(HomeStartCopy.recipientTitle(missing), "받는 곳 · 다시 선택")
+            let clear = reducer.reduce(state: missing, intent: .selectProjectTarget(id: nil, name: nil)).state
+            XCTAssertEqual(HomeStartCopy.recipientTitle(clear), HomeStartCopy.recipientTitle(home))
+            let restored = reducer.reduce(state: clear, intent: pick).state
+            XCTAssertEqual(HomeStartCopy.recipientTitle(restored), "받는 곳 · " + name)
+            XCTAssertEqual(restored.composerText, "초안")
+        }
+    }
+
     func testBoardFiltersOnlyChangeVisibleCardsForEveryWaitingKindCombination() {
         let kinds = WaitingKind.filterOrder
         let reducer = BoardReducer()

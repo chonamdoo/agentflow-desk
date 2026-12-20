@@ -167,7 +167,7 @@ public struct BriefingView: View {
         .screenBackground(palette, surface: palette.homeCanvas, regions: .all)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
-                title: isConnected && projects != nil ? state.selectedProjectName ?? "프로젝트 선택" : "AgentFlow",
+                title: isConnected && projects != nil ? HomeStartCopy.recipientTitle(state) : "AgentFlow",
                 pillState: topPill,
                 hasAttentionDot: unreadCount > 0 || qaPendingCount > 0,
                 estopActive: estopActive,
@@ -182,8 +182,7 @@ public struct BriefingView: View {
                     choosingTarget = true
                 } : nil,
                 projectFocus: $targetButtonFocused,
-                targetDisabled: state.isSending,
-                scoped: state.selectedProjectId != nil
+                targetDisabled: state.isSending
             )
             .background(palette.homeCanvas)
         }
