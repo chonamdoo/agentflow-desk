@@ -151,6 +151,7 @@ import {
   tonePillStyle,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
+import { BotMessageSearch } from "./bot-message-search";
 import { BotDecisionCards, type FindBotMessage } from "./bot-original-message";
 import { resolveLocalizedPackCopy } from "./bot-pack-copy";
 import { useBotPauseConfirmation } from "./bot-pause-dialog";
@@ -3379,7 +3380,7 @@ export function BotWorkspace({
           <section data-testid="bot-thread-view" className="flex flex-col gap-3 pb-6">
             <div className="flex flex-col gap-2 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] px-3.5 py-3 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex min-w-0 items-center gap-3">
+                <div className="mr-auto flex min-w-0 items-center gap-3">
                   <BotCharacter
                     seed={activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
                     state={deriveBotCharacterState(activeBot.status, activeBot.computerState)}
@@ -3406,7 +3407,7 @@ export function BotWorkspace({
                     </p>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5 has-[search]:contents">
                   <span data-testid="m4-guarantee-grade">
                     <ToneBadge tone="idle" glyph="shield">
                       {activeBot.guaranteeGrade?.labelKo ??
@@ -3421,6 +3422,14 @@ export function BotWorkspace({
                     {AUTONOMY_MODE_MAP[activeBot.autonomyLevel].short} ·{" "}
                     {formatBotStatusKo(activeBot.status)}
                   </ToneBadge>
+                  <BotMessageSearch
+                    key={JSON.stringify([activeBot.botId, activeBotConversationId])}
+                    botId={activeBot.botId}
+                    conversationId={activeBotConversationId}
+                    messages={chronologicalMessages}
+                    feed={botRunsListRef}
+                    hasOlder={Boolean(hasOlderMessages)}
+                  />
                   <button
                     type="button"
                     data-testid="toggle-inspector-btn"
@@ -3836,7 +3845,7 @@ export function BotWorkspace({
                       </button>
                     </div>
                   ) : null}
-                  <ul className="flex flex-col gap-3.5 pb-3">
+                  <ul className="flex flex-col gap-3.5 pb-3 [&>li:focus]:outline [&>li:focus]:outline-primary">
                     {chronologicalMessages.map((msg) => {
                       const speaker = resolveBotChatSpeaker(msg, activeBot, orderedBots);
                       const isCtxOpen = msgContextMenu?.messageId === msg.messageId;
