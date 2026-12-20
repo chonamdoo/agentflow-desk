@@ -312,7 +312,7 @@
       "id": "r3-room-seed-guest-message",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "R3-13 룸 게스트 메시지를 심는다",
+      "intent": "R3-13 룸 발신자 역할 보정(#1743)으로 오염(taint=1)된 게스트 주장 메시지를 심는다",
       "api": {
         "method": "POST",
         "path": "/api/bots/rooms/r3-room-guest/messages",
@@ -322,7 +322,8 @@
           "content": "게스트 전용 문장 룸 배포 유예 요청"
         },
         "expectJson": {
-          "/message/originClass": "guest"
+          "/message/originClass": "owner",
+          "/message/taint": 1
         },
         "expectJsonContains": {
           "/message/content": [

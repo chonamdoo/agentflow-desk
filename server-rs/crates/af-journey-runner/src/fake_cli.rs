@@ -947,10 +947,55 @@ fn rpc_to<W: Write>(out: &mut W, id: &Value, key: &str, val: Value) -> Result<()
     out.flush().map_err(s)
 }
 
+fn codex_home_is_authenticated_at(home: Option<&str>) -> bool {
+    let Some(trimmed) = home.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let dir = Path::new(trimmed);
+    dir.join("auth.json").is_file() || dir.join("credentials.json").is_file()
+}
+
+fn read_codex_credentials_store(home: Option<&str>) -> String {
+    let Some(trimmed) = home.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "auto".to_string();
+    };
+    let Ok(raw) = fs::read_to_string(Path::new(trimmed).join("config.toml")) else {
+        return "auto".to_string();
+    };
+    for line in raw.lines() {
+        let cleaned = line.split('#').next().unwrap_or("").trim();
+        let Some((key, val)) = cleaned.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "cli_auth_credentials_store" {
+            let parsed = val.trim().trim_matches('"').trim_matches('\'').trim();
+            if !parsed.is_empty() {
+                return parsed.to_string();
+            }
+        }
+    }
+    "auto".to_string()
+}
+
+fn codex_home_is_authenticated() -> bool {
+    let env_home = std::env::var("CODEX_HOME").ok();
+    codex_home_is_authenticated_at(env_home.as_deref())
+}
+
 fn run_codex_app_server_io<R: BufRead, W: Write>(
     ctx: &CliCtx<'_>,
     stdin: R,
     out: &mut W,
+) -> Result<i32, String> {
+    let env_home = std::env::var("CODEX_HOME").ok();
+    run_codex_app_server_io_with_home(ctx, stdin, out, env_home.as_deref())
+}
+
+fn run_codex_app_server_io_with_home<R: BufRead, W: Write>(
+    ctx: &CliCtx<'_>,
+    stdin: R,
+    out: &mut W,
+    codex_home: Option<&str>,
 ) -> Result<i32, String> {
     for line in stdin.lines() {
         let Ok(msg) = serde_json::from_str::<Value>(line.map_err(s)?.trim()) else {
@@ -965,8 +1010,44 @@ fn run_codex_app_server_io<R: BufRead, W: Write>(
             continue;
         }
         let res = match m {
-            "initialize" => json!({ "userAgent": "codex-fake/1.0" }),
-            "account/read" => json!({ "account": { "type": "chatgpt", "planType": "pro" } }),
+            "initialize" => {
+                let mut map = serde_json::Map::new();
+                map.insert("userAgent".into(), json!("codex-fake/1.0"));
+                if let Some(home) = codex_home.map(str::trim).filter(|s| !s.is_empty()) {
+                    map.insert("codexHome".into(), json!(home));
+                }
+                Value::Object(map)
+            }
+            "config/read" => json!({
+                "config": { "cli_auth_credentials_store": read_codex_credentials_store(codex_home) }
+            }),
+            "account/read" => {
+                if codex_home_is_authenticated_at(codex_home) {
+                    let acct = codex_home
+                        .map(str::trim)
+                        .and_then(|h| {
+                            Path::new(h)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "default".to_string());
+                    json!({
+                        "account": {
+                            "type": "chatgpt",
+                            "planType": "pro",
+                            "email": format!("{acct}@fake.local"),
+                            "userId": format!("uid-{acct}")
+                        },
+                        "requiresOpenaiAuth": true
+                    })
+                } else {
+                    json!({
+                        "account": Value::Null,
+                        "requiresOpenaiAuth": true
+                    })
+                }
+            }
             "account/rateLimits/read" => json!({
                 "rateLimitsByLimitId": {
                     "codex": { "limitId": "codex", "primary": { "used_percent": 30.0 } }
@@ -1062,7 +1143,12 @@ fn run_codex(ctx: &CliCtx<'_>, args: &[String]) -> Result<i32, String> {
             {
                 println!("codex-cli 1.0.0-fake");
             } else if args.first().map(String::as_str) == Some("login") {
-                println!("Logged in");
+                if codex_home_is_authenticated() {
+                    println!("Logged in using ChatGPT");
+                    return Ok(0);
+                }
+                println!("Not logged in");
+                return Ok(1);
             }
             return Ok(0);
         }
@@ -2855,6 +2941,106 @@ mod tests {
             read_invocations_strict(&state_dir.join("invocations.jsonl")).expect("read bad inv");
         assert_eq!(recs_after_bad.len(), 2);
         assert!(recs_after_bad[1].prompt_text.contains("unknown-subcommand"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_app_server_reports_codex_home_and_isolates_canary_dirs() {
+        let root = temp_root("codex-home-isolation");
+        let state_dir = root.join("fake");
+        let seeded_home = root.join("profiles/acc-x1");
+        let canary_home = root.join("canary");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        fs::create_dir_all(&seeded_home).expect("mkdir seeded");
+        fs::create_dir_all(&canary_home).expect("mkdir canary");
+        fs::write(seeded_home.join("credentials.json"), br#"{"token":"ok"}"#).expect("seed creds");
+        fs::write(
+            canary_home.join("config.toml"),
+            b"cli_auth_credentials_store = \"keyring\"\n",
+        )
+        .expect("canary config");
+
+        assert!(codex_home_is_authenticated_at(None));
+        assert!(codex_home_is_authenticated_at(seeded_home.to_str()));
+        assert!(!codex_home_is_authenticated_at(canary_home.to_str()));
+
+        let cfg = FakeCliStateConfig {
+            sandbox_root: root.display().to_string(),
+            providers: BTreeMap::new(),
+            audit_env: false,
+        };
+        let ctx = CliCtx {
+            dir: &state_dir,
+            cfg: &cfg,
+            rules: &[],
+        };
+        let rpc_input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"config/read","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"account/read","params":{}}"#,
+            "\n"
+        );
+
+        let mut seeded_out = Vec::new();
+        assert_eq!(
+            run_codex_app_server_io_with_home(
+                &ctx,
+                std::io::Cursor::new(rpc_input),
+                &mut seeded_out,
+                seeded_home.to_str()
+            )
+            .expect("seeded rpc"),
+            0
+        );
+        let seeded_lines: Vec<Value> = String::from_utf8(seeded_out)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert_eq!(
+            seeded_lines[0]["result"]["codexHome"].as_str(),
+            seeded_home.to_str()
+        );
+        assert_eq!(
+            seeded_lines[1]["result"]["config"]["cli_auth_credentials_store"],
+            "auto"
+        );
+        assert_eq!(
+            seeded_lines[2]["result"]["account"]["email"],
+            "acc-x1@fake.local"
+        );
+        assert_eq!(seeded_lines[2]["result"]["account"]["userId"], "uid-acc-x1");
+        assert_eq!(seeded_lines[2]["result"]["requiresOpenaiAuth"], true);
+
+        let mut canary_out = Vec::new();
+        assert_eq!(
+            run_codex_app_server_io_with_home(
+                &ctx,
+                std::io::Cursor::new(rpc_input),
+                &mut canary_out,
+                canary_home.to_str()
+            )
+            .expect("canary rpc"),
+            0
+        );
+        let canary_lines: Vec<Value> = String::from_utf8(canary_out)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json"))
+            .collect();
+        assert_eq!(
+            canary_lines[0]["result"]["codexHome"].as_str(),
+            canary_home.to_str()
+        );
+        assert_eq!(
+            canary_lines[1]["result"]["config"]["cli_auth_credentials_store"],
+            "keyring"
+        );
+        assert!(canary_lines[2]["result"]["account"].is_null());
+        assert_eq!(canary_lines[2]["result"]["requiresOpenaiAuth"], true);
 
         let _ = fs::remove_dir_all(&root);
     }

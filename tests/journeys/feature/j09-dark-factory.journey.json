@@ -829,31 +829,49 @@
       "id": "j9-f4-tick-stopped-by-estop",
       "tier": "T0",
       "actor": "clientA",
-      "intent": "F4: E-STOP 상태에서 tick을 실행하면 루프가 중단됨을 확인한다",
+      "intent": "F4: E-STOP 상태에서 factory/tick이 403 estop_active로 즉시 차단되고 추가 af start가 없음을 확인한다",
       "api": {
         "method": "POST",
         "path": "/api/projects/$VAR_PID/factory/tick",
-        "expectStatus": 200,
-        "waitTerminal": "factory",
-        "body": {}
-      }
-    },
-    {
-      "id": "j9-f4-verify-loop-stopped-by-estop",
-      "tier": "T0",
-      "actor": "clientA",
-      "intent": "F4: E-STOP으로 팩토리 루프가 reason=estop으로 정지하고 추가 af start가 없음을 검증한다",
-      "api": {
-        "method": "GET",
-        "path": "/api/projects/$VAR_PID/factory",
-        "expectStatus": 200,
+        "expectStatus": 403,
+        "body": {},
         "expectJson": {
-          "/loop/state": "stopped",
-          "/loop/loop/reason": "estop"
+          "/error/code": "estop_active"
         }
       },
       "fakeAssert": {
         "afRecording": { "command": "start", "count": 4 }
+      }
+    },
+    {
+      "id": "j9-f4-admit-blocked-by-estop",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F4: E-STOP 상태에서 factory/admit도 403 estop_active로 차단됨을 확인한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/projects/$VAR_PID/factory/admit",
+        "expectStatus": 403,
+        "body": { "workKey": "issue:acme/demo#105" },
+        "expectJson": {
+          "/error/code": "estop_active"
+        }
+      },
+      "fakeAssert": {
+        "afRecording": { "command": "start", "count": 4 }
+      }
+    },
+    {
+      "id": "j9-f4-estop-deactivate-for-f3",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "F3 킬 스위치 독립 검증을 위해 E-STOP을 해제한다",
+      "api": {
+        "method": "POST",
+        "path": "/api/bots/estop",
+        "expectStatus": 200,
+        "body": { "active": false },
+        "expectJson": { "/estop": false }
       }
     },
     {
