@@ -439,6 +439,7 @@ impl ProviderUpdateManager {
                     after_version: None,
                     exit_code: None,
                     detail: "server_restarted".to_string(),
+                    ..Default::default()
                 });
                 changed = true;
             }
@@ -562,6 +563,7 @@ impl ProviderUpdateManager {
             last_update: entry.last_update,
             af_reinstall_needed,
             af_reinstall_roots: entry.af_reinstall_roots,
+            ..Default::default()
         }
     }
 
@@ -749,6 +751,7 @@ impl ProviderUpdateManager {
             last_update: entry_snapshot.last_update,
             af_reinstall_needed,
             af_reinstall_roots: entry_snapshot.af_reinstall_roots,
+            ..Default::default()
         };
         json_response_opts(StatusCode::ACCEPTED, &payload, req.csp_host, req.skip_csp)
     }
@@ -783,6 +786,7 @@ impl ProviderUpdateManager {
                     after_version: None,
                     exit_code: None,
                     detail: "estop_active".to_string(),
+                    ..Default::default()
                 };
                 self.finish_persisted_update(&params.data_dir, params.provider, record, None);
             }
@@ -801,6 +805,7 @@ impl ProviderUpdateManager {
                     after_version: None,
                     exit_code: None,
                     detail,
+                    ..Default::default()
                 };
                 self.finish_persisted_update(&params.data_dir, params.provider, record, None);
             }
@@ -813,6 +818,7 @@ impl ProviderUpdateManager {
                     after_version: None,
                     exit_code: None,
                     detail: format_redacted_tail_detail(&message),
+                    ..Default::default()
                 };
                 self.finish_persisted_update(&params.data_dir, params.provider, record, None);
             }
@@ -849,6 +855,7 @@ impl ProviderUpdateManager {
                     after_version,
                     exit_code,
                     detail: format_redacted_tail_detail(&raw_tail),
+                    ..Default::default()
                 };
                 self.finish_persisted_update(
                     &params.data_dir,

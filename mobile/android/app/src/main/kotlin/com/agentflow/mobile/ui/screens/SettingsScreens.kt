@@ -49,6 +49,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.ScreenTitle
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.SettingsRow
 import com.agentflow.mobile.core.designsystem.components.StatusPill
@@ -168,6 +169,7 @@ fun SettingsScreen(
     var account by remember(host?.id) { mutableStateOf(false) }
     var images by remember(host?.id) { mutableStateOf(false) }
     var accountCreated by remember(host?.id) { mutableStateOf(false) }
+    var modelsTab by rememberSaveable(host?.id) { mutableStateOf("accounts") }
     var workspacePage by remember(host, page) { mutableStateOf<String?>(null) }
     val configuration = LocalConfiguration.current
     val current = page
@@ -344,6 +346,14 @@ fun SettingsScreen(
                 updatesState = effectiveUpdatesState,
                 onRefreshUpdates = effectiveOnRefreshUpdates,
                 onRequestProviderCliUpdate = effectiveOnRequestProviderCliUpdate,
+                onOpenCliUpdatesSettings = if (host != null) {
+                    {
+                        modelsTab = "cli-updates"
+                        page = SettingsPage.MODELS
+                    }
+                } else {
+                    null
+                },
             )
         }
         item { SettingsRow("기기 페어링", onClick = onOpenPairing) }
@@ -353,6 +363,36 @@ fun SettingsScreen(
             item { SettingsRow("기기 연결", subtitle = "연결한 뒤 작업 공간 설정을 확인하세요.", onClick = onOpenPairing) }
         }
         if (host != null && current == SettingsPage.MODELS) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                ) {
+                    SecondaryActionButton(
+                        label = if (modelsTab == "accounts") "연결 계정 (선택됨)" else "연결 계정",
+                        onClick = { modelsTab = "accounts" },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("models-tab-accounts"),
+                    )
+                    SecondaryActionButton(
+                        label = if (modelsTab == "cli-updates") "CLI 업데이트 (선택됨)" else "CLI 업데이트",
+                        onClick = { modelsTab = "cli-updates" },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("models-tab-cli-updates"),
+                    )
+                }
+            }
+            if (modelsTab == "cli-updates") {
+                item {
+                    ProviderCliUpdatesReadOnlySection(
+                        host = host,
+                        updatesState = effectiveUpdatesState,
+                        onRefreshUpdates = effectiveOnRefreshUpdates,
+                    )
+                }
+            } else {
             item {
                 SectionLabel("역할별 기본 모델")
                 SettingsRow("총괄", subtitle = "홈에서 여러 프로젝트의 요청을 조율합니다.", locked = true)
@@ -381,6 +421,7 @@ fun SettingsScreen(
                     onAddBackup = onAddBackupAccount,
                     onRemoveBackup = onRemoveBackupAccount,
                 )
+            }
             }
         }
         if (current == SettingsPage.FLOW) {

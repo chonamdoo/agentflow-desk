@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use desk_protocol::{
     AccountAuthState, AccountQuotaSnapshot, HostCompatibility, HostDeploymentKind,
     ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
-    ProviderAccountWithStatus, ProviderCliUpdateOutcome, ProviderCliUpdateRecord,
-    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderDescriptorDto, ProviderInfo,
-    ProviderRegistry, RateLimitWindow,
+    ProviderAccountWithStatus, ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck,
+    ProviderCliPostUpdateCheckStatus, ProviderCliUpdateCheckStatus, ProviderCliUpdateOutcome,
+    ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord, ProviderCliUpdateState,
+    ProviderCliUpdateStatus, ProviderDescriptorDto, ProviderInfo, ProviderRegistry,
+    RateLimitWindow,
 };
 use gpui::{IntoElement, ParentElement, ScrollHandle, Styled, div, px};
 
@@ -16,7 +18,11 @@ use crate::provider_accounts_view::{
 };
 use crate::theme::ThemePalette;
 
-const SOURCES: &[&str] = &["provider_accounts_view.rs", "subscription_rail.rs"];
+const SOURCES: &[&str] = &[
+    "provider_accounts_view.rs",
+    "provider_cli_update_view.rs",
+    "subscription_rail.rs",
+];
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOURCES;
     "typical", Typical, typical, || sv(&["Claude 업무", "Codex CLI"]), None;
@@ -27,6 +33,7 @@ pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ProviderAccountsView, SOUR
     "long-text", LongText, long_text, || sv(&["매우긴프로바이더계정별칭-사내호환게이트웨이운영자용-01"]), None;
     "subscription-rail", Dense, subscription_rail, || sv(&["73%", "0%", "—"]), None;
     "cli-update", Typical, cli_update, || sv(&["CLI 업데이트", "새 판 확인 불가", "이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다"]), None;
+    "cli-update-tab", Typical, cli_update_tab, || sv(&["제공자 CLI 업데이트", "자동 업데이트", "설치 후 기능 확인 (버전 판정과 분리)"]), None;
 );
 
 fn typical(fx: &mut FixtureCx) -> GalleryView {
@@ -102,15 +109,72 @@ fn cli_update(fx: &mut FixtureCx) -> GalleryView {
                 after_version: Some("2.0.0".to_string()),
                 exit_code: Some(0),
                 detail: String::new(),
+                ..Default::default()
             }),
             af_reinstall_needed: true,
             af_reinstall_roots: Some(vec!["/tmp/demo-repo".to_string()]),
+            ..Default::default()
         },
     );
     let state = ProviderAccountsViewState {
         registry: sample_registry(),
         installed_providers: installed(),
         cli_update_available: true,
+        cli_updates,
+        ..Default::default()
+    };
+    view_from_state(fx, state, "")
+}
+
+fn cli_update_tab(fx: &mut FixtureCx) -> GalleryView {
+    let mut cli_updates = BTreeMap::new();
+    cli_updates.insert(
+        "codex".to_string(),
+        ProviderCliUpdateStatus {
+            provider: "codex".to_string(),
+            installed: true,
+            current_version: Some("0.179.0".to_string()),
+            latest_version: Some("0.180.0".to_string()),
+            new_version_available: Some(true),
+            check_status: Some(ProviderCliUpdateCheckStatus::UpdateAvailable),
+            checked_at: Some("2026-12-20T01:00:00Z".to_string()),
+            install_method: Some("native".to_string()),
+            executable_path: Some("/usr/local/bin/codex".to_string()),
+            state: ProviderCliUpdateState::Idle,
+            last_update: Some(ProviderCliUpdateRecord {
+                started_at: "2026-12-19T00:00:00Z".to_string(),
+                finished_at: "2026-12-19T00:00:06Z".to_string(),
+                outcome: ProviderCliUpdateOutcome::Updated,
+                outcome_detail: Some(ProviderCliUpdateOutcomeDetail::Upgraded),
+                before_version: Some("0.178.0".to_string()),
+                after_version: Some("0.179.0".to_string()),
+                exit_code: Some(0),
+                detail: String::new(),
+                ..Default::default()
+            }),
+            auto_update: Some(ProviderCliAutoUpdateStatus {
+                enabled: true,
+                effective_enabled: true,
+                eligible: false,
+                defer_reason: Some("release_soak_pending".to_string()),
+                next_eligible_at: Some("2026-12-20T00:00:00Z".to_string()),
+                retry_count: 0,
+                max_retries: 1,
+                auto_paused_reason: None,
+            }),
+            post_update_check: Some(ProviderCliPostUpdateCheck {
+                status: ProviderCliPostUpdateCheckStatus::Degraded,
+                issues: vec!["mcp: reconnect required".to_string()],
+            }),
+            ..Default::default()
+        },
+    );
+    let state = ProviderAccountsViewState {
+        registry: sample_registry(),
+        installed_providers: installed(),
+        active_tab: crate::provider_cli_update_view::ProviderSettingsTab::CliUpdates,
+        cli_update_available: true,
+        cli_auto_update_available: true,
         cli_updates,
         ..Default::default()
     };

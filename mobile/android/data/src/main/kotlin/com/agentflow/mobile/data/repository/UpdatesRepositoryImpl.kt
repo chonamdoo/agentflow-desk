@@ -4,11 +4,15 @@ import com.agentflow.mobile.core.model.BrokenCliExecutable
 import com.agentflow.mobile.core.model.CapabilityAvailability
 import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
+import com.agentflow.mobile.core.model.CliPostUpdateCheckStatus
 import com.agentflow.mobile.core.model.CliProviderId
+import com.agentflow.mobile.core.model.CliUpdateCheckStatus
 import com.agentflow.mobile.core.model.CliUpdateOutcome
 import com.agentflow.mobile.core.model.CliUpdatePhase
 import com.agentflow.mobile.core.model.HostUpdatesOverview
+import com.agentflow.mobile.core.model.ProviderCliAutoUpdateReadOnly
 import com.agentflow.mobile.core.model.ProviderCliLastUpdate
+import com.agentflow.mobile.core.model.ProviderCliPostUpdateCheckSummary
 import com.agentflow.mobile.core.model.ProviderCliToolStatus
 import com.agentflow.mobile.core.model.RemoteUpdateAccess
 import com.agentflow.mobile.core.model.ServerDeskUpdateStatus
@@ -25,6 +29,7 @@ import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.dto.ApiErrorDetailDto
 import com.agentflow.mobile.core.network.dto.BrokenExecutableDto
 import com.agentflow.mobile.core.network.dto.CapabilitiesSnapshotDto
+import com.agentflow.mobile.core.network.dto.MobileCliUpdateSummaryItemDto
 import com.agentflow.mobile.core.network.dto.ProviderCliUpdateRecordDto
 import com.agentflow.mobile.core.network.dto.ProviderCliUpdateStatusDto
 import com.agentflow.mobile.core.network.dto.ServerUpdateInstallRequestDto
@@ -147,7 +152,11 @@ internal object UpdatesMapper {
             beforeVersion = dto.beforeVersion?.trim()?.takeIf { it.isNotEmpty() },
             afterVersion = dto.afterVersion?.trim()?.takeIf { it.isNotEmpty() },
             exitCode = dto.exitCode,
-            detail = dto.detail.trim(),
+            detail = dto.detail?.trim().orEmpty(),
+            trigger = dto.trigger?.trim()?.takeIf { it.isNotEmpty() },
+            targetVersion = dto.targetVersion?.trim()?.takeIf { it.isNotEmpty() },
+            outcomeDetail = dto.outcomeDetail?.trim()?.takeIf { it.isNotEmpty() },
+            failureClass = dto.failureClass?.trim()?.takeIf { it.isNotEmpty() },
         )
     }
 
@@ -225,6 +234,32 @@ internal object UpdatesMapper {
             brokenExecutables = broken,
             latestVersion = updateDto?.latestVersion?.trim()?.takeIf { it.isNotEmpty() },
             newVersionAvailable = if (runnable) updateDto?.newVersionAvailable else false,
+            checkStatus = CliUpdateCheckStatus.fromWire(
+                raw = updateDto?.checkStatus,
+                newVersionAvailable = if (runnable) updateDto?.newVersionAvailable else false,
+                latestVersion = updateDto?.latestVersion,
+            ),
+            latestPublishedAt = updateDto?.latestPublishedAt?.trim()?.takeIf { it.isNotEmpty() },
+            checkedAt = updateDto?.checkedAt?.trim()?.takeIf { it.isNotEmpty() },
+            installMethod = updateDto?.installMethod?.trim()?.takeIf { it.isNotEmpty() },
+            autoUpdate = updateDto?.autoUpdate?.let { auto ->
+                ProviderCliAutoUpdateReadOnly(
+                    enabled = auto.enabled,
+                    effectiveEnabled = auto.effectiveEnabled,
+                    eligible = auto.eligible,
+                    deferReason = auto.deferReason?.trim()?.takeIf { it.isNotEmpty() },
+                    nextEligibleAt = auto.nextEligibleAt?.trim()?.takeIf { it.isNotEmpty() },
+                    retryCount = auto.retryCount,
+                    maxRetries = auto.maxRetries,
+                    autoPausedReason = auto.autoPausedReason?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            },
+            postUpdateCheck = updateDto?.postUpdateCheck?.let { check ->
+                ProviderCliPostUpdateCheckSummary(
+                    status = CliPostUpdateCheckStatus.fromWire(check.status),
+                    issues = check.issues.map(String::trim).filter(String::isNotEmpty).toImmutableList(),
+                )
+            },
             updatePhase = CliUpdatePhase.fromWire(updateDto?.state),
             lastUpdate = lastUpdate,
             afReinstallNeeded = updateDto?.afReinstallNeeded ?: false,
@@ -413,6 +448,7 @@ class UpdatesRepositoryImpl @Inject constructor(
         }
 
         var serverUpdate: ServerDeskUpdateStatus? = null
+        var serverCliSummary: List<MobileCliUpdateSummaryItemDto>? = null
         var serverUpdateError: String? = null
         var serverUpdateErrorStatus: Int? = null
         var updatesSucceeded = false
@@ -422,6 +458,7 @@ class UpdatesRepositoryImpl @Inject constructor(
             val body = updatesResponse.body()
             if (updatesResponse.isSuccessful && body != null) {
                 updatesSucceeded = true
+                serverCliSummary = body.cliUpdateSummary
                 serverUpdate = UpdatesMapper.mapServerUpdateStatus(
                     dto = body,
                     scope = scope,
@@ -513,15 +550,87 @@ class UpdatesRepositoryImpl @Inject constructor(
             )
         }
 
+        val summaryByProvider = serverCliSummary
+            ?.mapNotNull { item ->
+                val provider = CliProviderId.fromWire(item.provider) ?: return@mapNotNull null
+                provider to item
+            }
+            ?.toMap()
+            .orEmpty()
+
+        val isMobile = UpdateAccessPolicy.isMobileScope(scope)
         val providerTools = CliProviderId.entries.map { provider ->
-            fetchProviderToolStatus(
-                provider = provider,
-                scope = scope,
-                cliUpdateCapability = providersCliUpdateCap,
-                setupCheck = setupByProvider[provider],
-                setupFailed = setupError != null,
-                setupCheckedAt = setupCheckedAt,
-            )
+            val summaryItem = summaryByProvider[provider]
+            if (summaryItem != null) {
+                val cleanCurrent = summaryItem.currentVersion?.trim()?.takeIf { it.isNotEmpty() }
+                val cleanLatest = summaryItem.latestVersion?.trim()?.takeIf { it.isNotEmpty() }
+                val rawState = summaryItem.displayState?.trim()?.lowercase()
+                val isUpdating = rawState == "updating"
+                val checkStatus = CliUpdateCheckStatus.fromMobileSummaryDisplayState(
+                    raw = rawState,
+                    currentVersion = cleanCurrent,
+                    latestVersion = cleanLatest,
+                )
+                val (resolvedAccess, policyMsg) = UpdateAccessPolicy.resolveProviderCliRemoteAccess(
+                    scope = scope,
+                    capability = providersCliUpdateCap,
+                    probeAccess = if (UpdateAccessPolicy.isReadOnlyScope(scope)) {
+                        RemoteUpdateAccess.READ_ONLY_BLOCKED
+                    } else {
+                        RemoteUpdateAccess.MOBILE_POLICY_BLOCKED
+                    },
+                )
+                ProviderCliToolStatus(
+                    provider = provider,
+                    label = setupByProvider[provider]?.label?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: provider.displayName,
+                    installState = if (cleanCurrent != null) CliInstallState.READY else CliInstallState.UNKNOWN,
+                    installed = cleanCurrent != null,
+                    currentVersion = cleanCurrent,
+                    latestVersion = cleanLatest,
+                    newVersionAvailable = when (checkStatus) {
+                        CliUpdateCheckStatus.UPDATE_AVAILABLE -> true
+                        CliUpdateCheckStatus.UP_TO_DATE -> false
+                        else -> null
+                    },
+                    checkStatus = checkStatus,
+                    checkedAt = summaryItem.checkedAt?.trim()?.takeIf { it.isNotEmpty() },
+                    updatePhase = if (isUpdating) CliUpdatePhase.UPDATING else CliUpdatePhase.IDLE,
+                    remoteUpdateAccess = resolvedAccess,
+                    remoteBlockMessage = policyMsg,
+                )
+            } else if (isMobile) {
+                val base = UpdatesMapper.mapProviderCliTool(
+                    provider = provider,
+                    scope = scope,
+                    cliUpdateCapability = providersCliUpdateCap,
+                    setupCheck = setupByProvider[provider],
+                    updateDto = null,
+                    probeAccess = if (UpdateAccessPolicy.isReadOnlyScope(scope)) {
+                        RemoteUpdateAccess.READ_ONLY_BLOCKED
+                    } else {
+                        RemoteUpdateAccess.MOBILE_POLICY_BLOCKED
+                    },
+                    probeMessage = null,
+                    probeHttpStatus = null,
+                    probeError = null,
+                    setupFailed = setupError != null,
+                    setupCheckedAt = setupCheckedAt,
+                )
+                base.copy(
+                    executablePath = null,
+                    checkStatus = CliUpdateCheckStatus.CHECK_ON_HOST,
+                )
+            } else {
+                fetchProviderToolStatus(
+                    provider = provider,
+                    scope = scope,
+                    cliUpdateCapability = providersCliUpdateCap,
+                    setupCheck = setupByProvider[provider],
+                    setupFailed = setupError != null,
+                    setupCheckedAt = setupCheckedAt,
+                )
+            }
         }.toImmutableList()
 
         HostUpdatesOverview(
@@ -586,6 +695,14 @@ class UpdatesRepositoryImpl @Inject constructor(
         provider: CliProviderId,
     ): Result<ProviderCliToolStatus> = executeGuarded { host ->
         guardWritableScope(host.scope)
+        if (UpdateAccessPolicy.isMobileScope(host.scope)) {
+            throw UpdateActionException(
+                kind = UpdateActionFailureKind.FORBIDDEN_MOBILE_SCOPE,
+                code = "forbidden",
+                httpStatus = 403,
+                message = "모바일에서는 제공자 CLI 업데이트를 실행할 수 없습니다. 데스크톱에서 진행하세요.",
+            )
+        }
         val response = api.triggerProviderCliUpdate(provider.wire)
         val body = requireSuccessBody(response, "${provider.displayName} 원격 업데이트를 시작하지 못했습니다")
         UpdatesMapper.mapProviderCliTool(

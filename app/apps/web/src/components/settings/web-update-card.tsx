@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
 import { useSettings } from "@/components/settings/settings-ui";
+import { CliUpdateSettingsCrossLink } from "@/components/setup/provider-cli-update-panel";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
@@ -447,6 +448,7 @@ export function WebUpdateSection() {
           onCheckedChange={handleNoticeToggle}
         />
       </div>
+      <CliUpdateSettingsCrossLink />
     </div>
   );
 }

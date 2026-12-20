@@ -1,24 +1,62 @@
-import type { ProviderCliUpdateOutcome, ProviderCliUpdateStatus } from "@codeden/contracts";
+import type { ProviderCliUpdateStatus } from "@codeden/contracts";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUpCircle, Check, Loader2, RefreshCw, TriangleAlert, X } from "lucide-react";
-import { useState } from "react";
+import {
+  ArrowUpCircle,
+  Check,
+  Clock,
+  Loader2,
+  PauseCircle,
+  RefreshCw,
+  ShieldCheck,
+  TriangleAlert,
+  X,
+} from "lucide-react";
+import { useRef, useState } from "react";
 import { Badge, Button } from "@/components/ui/design-system";
-import { ApiRequestError, useClient } from "@/lib/api";
-import { isCapabilityAvailable } from "@/lib/capabilities";
-import { useOptionalSnapshotData } from "@/lib/queries";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Switch } from "@/components/ui/switch";
+import { useClient } from "@/lib/api";
+import { isCapabilityAvailable, isCapabilityKeyAvailable } from "@/lib/capabilities";
+import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
+import {
+  AUTO_UPDATE_CONSENT_RETRY_NOTE,
+  AUTO_UPDATE_CONSENT_SUMMARY,
+  autoPausedReasonLabel,
+  buildPostUpdateCheckItems,
+  buildRecoveryGuidance,
+  checkStatusLabel,
+  checkStatusTone,
+  deferReasonLabel,
+  formatCliUpdateError,
+  formatIsoTimestamp,
+  installMethodLabel,
+  outcomeDetailLabel,
+  outcomeLabel,
+  outcomeTone,
+  postUpdateCheckStatusLabel,
+  resolveCheckStatus,
+} from "./provider-cli-update-model";
 
-function providerCliUpdateKey(providerId: string) {
+export function providerCliUpdateKey(providerId: string) {
   return ["setup", "provider-cli-update", providerId] as const;
 }
 
-function useProviderCliUpdate(providerId: string, enabled: boolean) {
+export function useProviderCliUpdate(providerId: string, enabled: boolean) {
   const client = useClient();
   return useQuery({
     queryKey: providerCliUpdateKey(providerId),
     queryFn: () => client.getProviderCliUpdate(providerId),
     enabled,
     refetchInterval: (query) => (query.state.data?.state === "updating" ? 700 : false),
+    refetchOnWindowFocus: false,
   });
 }
 
@@ -33,7 +71,31 @@ function useTriggerProviderCliUpdate(providerId: string) {
   });
 }
 
-function useReinstallAfRoot(_providerId: string) {
+function useSaveProviderAutoUpdate(providerId: string) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (enabled: boolean) => {
+      await client.updateSettings({
+        providers: {
+          cliAutoUpdate: {
+            [providerId]: { enabled },
+          },
+        },
+      });
+      return client.getProviderCliUpdate(providerId);
+    },
+    onSuccess: (refreshed) => {
+      queryClient.setQueryData<ProviderCliUpdateStatus>(
+        providerCliUpdateKey(providerId),
+        refreshed,
+      );
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+    },
+  });
+}
+
+function useReinstallAfRoot() {
   const client = useClient();
   const queryClient = useQueryClient();
   return useMutation({
@@ -44,90 +106,100 @@ function useReinstallAfRoot(_providerId: string) {
   });
 }
 
-function outcomeLabel(outcome: ProviderCliUpdateOutcome): string {
-  switch (outcome) {
-    case "updated":
-      return "업데이트됨";
-    case "unchanged":
-      return "최신 상태";
-    case "failed":
-      return "업데이트 실패";
-    case "unknown":
-      return "결과 확인 불가";
-  }
-}
-
-function outcomeTone(outcome: ProviderCliUpdateOutcome): "done" | "idle" | "failed" | "needs" {
-  switch (outcome) {
-    case "updated":
-      return "done";
-    case "unchanged":
-      return "idle";
-    case "failed":
-      return "failed";
-    case "unknown":
-      return "needs";
-  }
-}
-
-function formatTriggerError(error: unknown): string {
-  if (error instanceof ApiRequestError) {
-    if (error.deferReason === "af_run_active") {
-      return "진행 중인 af 작업이 있어 업데이트를 미뤘습니다 (af_run_active)";
-    }
-    if (error.deferReason === "provider_turn_running") {
-      return "이 프로바이더의 실행 중인 턴이 있어 업데이트를 미뤘습니다 (provider_turn_running)";
-    }
-    if (error.exitCode === 78) {
-      return "진행 중인 af 작업이 있어 재설치할 수 없습니다. 작업을 마친 뒤 다시 시도해 주세요.";
-    }
-    switch (error.code) {
-      case "host_boot_hold":
-        return "호스트가 보류 상태여서 업데이트를 시작할 수 없습니다.";
-      case "estop_active":
-        return "전체 정지가 켜져 있어 업데이트를 시작할 수 없습니다.";
-      case "provider_disabled":
-        return "이 프로바이더가 꺼져 있어 업데이트할 수 없습니다.";
-      case "provider_not_installed":
-        return "프로바이더 CLI가 설치되어 있지 않습니다.";
-      case "provider_update_in_progress":
-        return "이미 이 프로바이더의 CLI 업데이트가 진행 중입니다.";
-      case "kit_upgrade_blocked":
-        return "진행 중인 af 작업이 있어 재설치가 차단되었습니다 (kit_upgrade_blocked).";
-      default:
-        return error.message;
-    }
-  }
-  return error instanceof Error ? error.message : String(error);
-}
-
 export function ProviderCliUpdateRow({
   providerId,
+  providerLabel,
   installed,
+  showHeaderTitle = false,
 }: {
   providerId: string;
+  providerLabel?: string;
   installed: boolean;
+  showHeaderTitle?: boolean;
 }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const savedAutoSetting = useOptionalSnapshotData(
+    (s) => s.settings?.providers?.cliAutoUpdate?.[providerId]?.enabled ?? false,
+    false,
+  );
   const cliUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_update");
+  const autoUpdateAvailable = isCapabilityKeyAvailable(capabilities, "providers.cli_auto_update");
   const enabled = cliUpdateAvailable && installed;
 
-  const { data, refetch, isFetching } = useProviderCliUpdate(providerId, enabled);
+  const { data, refetch, isFetching, error: loadError } = useProviderCliUpdate(providerId, enabled);
   const triggerMutation = useTriggerProviderCliUpdate(providerId);
-  const reinstallMutation = useReinstallAfRoot(providerId);
+  const autoUpdateMutation = useSaveProviderAutoUpdate(providerId);
+  const reinstallMutation = useReinstallAfRoot();
   const [reinstallingRoot, setReinstallingRoot] = useState<string | null>(null);
+  const [consentOpen, setConsentOpen] = useState(false);
+  const [recheckingDomain, setRecheckingDomain] = useState<string | null>(null);
+  const triggerLockRef = useRef(false);
+  const toggleLockRef = useRef(false);
 
   if (!enabled || data?.installed === false) return null;
 
   const isUpdating = data?.state === "updating" || triggerMutation.isPending;
   const lastUpdate = data?.lastUpdate ?? null;
+  const checkStatus = resolveCheckStatus(data);
+  const isUnsupportedMethod = checkStatus === "unsupported_install_method";
+  const autoUpdate = data?.autoUpdate ?? null;
+  const autoEnabled = autoUpdate ? autoUpdate.enabled : savedAutoSetting;
+  const deferText = deferReasonLabel(autoUpdate?.deferReason);
+  const pausedText = autoPausedReasonLabel(autoUpdate?.autoPausedReason);
+  const nextEligibleText = formatIsoTimestamp(autoUpdate?.nextEligibleAt);
+  const checkedAtText = formatIsoTimestamp(data?.checkedAt);
+  const methodText = installMethodLabel(data?.installMethod);
+  const detailLabel = outcomeDetailLabel(lastUpdate?.outcomeDetail);
+  const recoveryGuidance = buildRecoveryGuidance(lastUpdate, autoUpdate, checkStatus);
+  const postUpdateCheck = data?.postUpdateCheck ?? null;
+  const postCheckItems = buildPostUpdateCheckItems(postUpdateCheck);
+  const postCheckMeta = postUpdateCheck ? postUpdateCheckStatusLabel(postUpdateCheck.status) : null;
+  const hasLoginPostCheckFailure = postCheckItems.some(
+    (item) => item.domain === "login" && !item.ok,
+  );
+
   const markState = isUpdating
     ? "idle"
-    : lastUpdate?.outcome === "failed"
+    : lastUpdate?.outcome === "failed" || isUnsupportedMethod
       ? "no"
       : lastUpdate?.outcome === "updated"
         ? "ok"
         : "skip";
+
+  const handleManualUpdate = () => {
+    if (isUpdating || isUnsupportedMethod || triggerLockRef.current) return;
+    triggerLockRef.current = true;
+    triggerMutation.mutate(undefined, {
+      onSettled: () => {
+        triggerLockRef.current = false;
+      },
+    });
+  };
+
+  const handleAutoToggleChange = (nextChecked: boolean) => {
+    if (autoUpdateMutation.isPending || toggleLockRef.current) return;
+    if (nextChecked) {
+      setConsentOpen(true);
+      return;
+    }
+    toggleLockRef.current = true;
+    autoUpdateMutation.mutate(false, {
+      onSettled: () => {
+        toggleLockRef.current = false;
+      },
+    });
+  };
+
+  const handleConfirmAutoEnable = () => {
+    if (autoUpdateMutation.isPending || toggleLockRef.current) return;
+    setConsentOpen(false);
+    toggleLockRef.current = true;
+    autoUpdateMutation.mutate(true, {
+      onSettled: () => {
+        toggleLockRef.current = false;
+      },
+    });
+  };
 
   const handleReinstall = (root: string) => {
     setReinstallingRoot(root);
@@ -136,16 +208,30 @@ export function ProviderCliUpdateRow({
     });
   };
 
+  const handleRecheckDomain = (domain: string) => {
+    if (isFetching) return;
+    setRecheckingDomain(domain);
+    void refetch().finally(() => {
+      setRecheckingDomain((prev) => (prev === domain ? null : prev));
+    });
+  };
+
+  const displayName = providerLabel ?? providerId;
+
   return (
     <div
-      className="wrow sub flex-wrap gap-y-2"
+      className={cn(
+        showHeaderTitle
+          ? "flex flex-wrap items-start gap-[var(--s3u)] py-[var(--s3u)]"
+          : "wrow sub flex-wrap gap-y-[var(--s2u)]",
+      )}
       data-check={`${providerId}-cli-update`}
       data-testid={`provider-cli-update-row-${providerId}`}
     >
       <span className="mk shrink-0 transition-all duration-300" data-r={markState}>
         {isUpdating ? (
           <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-        ) : lastUpdate?.outcome === "failed" ? (
+        ) : lastUpdate?.outcome === "failed" || isUnsupportedMethod ? (
           <X className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
         ) : lastUpdate?.outcome === "updated" ? (
           <Check className="size-3.5" strokeWidth={2.75} aria-hidden="true" />
@@ -153,9 +239,11 @@ export function ProviderCliUpdateRow({
           <ArrowUpCircle className="size-3.5" aria-hidden="true" />
         )}
       </span>
-      <div className="min-w-0 flex-1">
-        <div className="t-2xs flex flex-wrap items-center gap-2 text-foreground">
-          <span className="font-medium">CLI 업데이트</span>
+      <div className="min-w-0 flex-1 space-y-[var(--s1_5u)]">
+        <div className="t-2xs flex flex-wrap items-center gap-[var(--s2u)] text-foreground">
+          <span className="font-medium">
+            {showHeaderTitle ? `${displayName} CLI` : "CLI 업데이트"}
+          </span>
           {data?.currentVersion ? (
             <span
               className="font-mono text-muted-foreground"
@@ -164,12 +252,19 @@ export function ProviderCliUpdateRow({
               {data.currentVersion}
             </span>
           ) : null}
-          {data && data.latestVersion === null ? (
-            <span className="ink3" data-testid={`provider-cli-latest-unknown-${providerId}`}>
-              새 판 확인 불가
-            </span>
-          ) : data?.latestVersion ? (
-            <span className="ink3 font-mono">최신: {data.latestVersion}</span>
+          {data ? (
+            checkStatus === "unavailable" ? (
+              <span className="ink3" data-testid={`provider-cli-latest-unknown-${providerId}`}>
+                {checkStatusLabel(checkStatus, data.latestVersion)}
+              </span>
+            ) : (
+              <Badge
+                tone={checkStatusTone(checkStatus)}
+                data-testid={`provider-cli-check-status-${providerId}`}
+              >
+                {checkStatusLabel(checkStatus, data.latestVersion)}
+              </Badge>
+            )
           ) : null}
           {isUpdating ? (
             <Badge tone="idle" data-testid={`provider-cli-updating-badge-${providerId}`}>
@@ -184,33 +279,198 @@ export function ProviderCliUpdateRow({
             </Badge>
           ) : null}
         </div>
+
+        {methodText || checkedAtText || data?.executablePath ? (
+          <div
+            className="t-3xs ink3 flex flex-wrap items-center gap-x-[var(--s3u)] gap-y-[var(--s1u)]"
+            data-testid={`provider-cli-meta-${providerId}`}
+          >
+            {methodText ? <span>설치 방식: {methodText}</span> : null}
+            {checkedAtText ? <span>확인 시각: {checkedAtText}</span> : null}
+            {data?.executablePath ? (
+              <code className="break-all font-mono text-muted-foreground">
+                {data.executablePath}
+              </code>
+            ) : null}
+          </div>
+        ) : null}
+
         {lastUpdate && (lastUpdate.beforeVersion || lastUpdate.afterVersion) ? (
           <div
-            className="t-3xs ink3 mt-0.5 font-mono"
+            className="t-3xs ink3 font-mono"
             data-testid={`provider-cli-version-transition-${providerId}`}
           >
             {lastUpdate.beforeVersion ?? "?"} → {lastUpdate.afterVersion ?? "?"}
+            {detailLabel ? <span className="ml-[var(--s2u)] font-sans">{detailLabel}</span> : null}
+          </div>
+        ) : detailLabel ? (
+          <div className="t-3xs ink3" data-testid={`provider-cli-outcome-detail-${providerId}`}>
+            {detailLabel}
           </div>
         ) : null}
+
+        {deferText ? (
+          <div
+            className="t-2xs flex flex-wrap items-center gap-[var(--s1_5u)] text-muted-foreground"
+            data-testid={`provider-cli-defer-reason-${providerId}`}
+          >
+            <Clock className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>{deferText}</span>
+            {nextEligibleText ? (
+              <span className="font-mono text-muted-foreground">· 예정: {nextEligibleText}</span>
+            ) : null}
+          </div>
+        ) : null}
+
+        {pausedText ? (
+          <div
+            className="rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_8%,transparent)] px-[var(--s2_5u)] py-[var(--s2u)]"
+            data-testid={`provider-cli-auto-paused-${providerId}`}
+          >
+            <div className="t-2xs flex items-center gap-[var(--s1_5u)] font-medium text-foreground">
+              <PauseCircle className="size-3.5 shrink-0 text-[var(--needs)]" aria-hidden="true" />
+              <span>{pausedText}</span>
+            </div>
+          </div>
+        ) : null}
+
+        {recoveryGuidance ? (
+          <div
+            className="t-2xs rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s2_5u)] py-[var(--s2u)] text-foreground"
+            data-testid={`provider-cli-recovery-guide-${providerId}`}
+          >
+            {recoveryGuidance}
+          </div>
+        ) : null}
+
+        {loadError ? (
+          <div
+            className="t-2xs text-status-failed/90"
+            data-testid={`provider-cli-load-error-${providerId}`}
+          >
+            {formatCliUpdateError(loadError)}
+          </div>
+        ) : null}
+
         {triggerMutation.isError ? (
           <div
-            className="t-2xs mt-1 text-status-failed/90"
+            className="t-2xs text-status-failed/90"
             data-testid={`provider-cli-update-error-${providerId}`}
           >
-            {formatTriggerError(triggerMutation.error)}
+            {formatCliUpdateError(triggerMutation.error)}
           </div>
         ) : null}
+
+        {autoUpdateMutation.isError ? (
+          <div
+            className="t-2xs text-status-failed/90"
+            data-testid={`provider-cli-auto-error-${providerId}`}
+          >
+            {formatCliUpdateError(autoUpdateMutation.error)}
+          </div>
+        ) : null}
+
+        {autoUpdateAvailable ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-[var(--s2u)] rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] px-[var(--s3u)] py-[var(--s2u)]"
+            data-testid={`provider-cli-auto-row-${providerId}`}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="t-2xs font-medium text-foreground">자동 업데이트</div>
+              <div className="t-3xs ink3 mt-[var(--s0_5u)]">
+                {isUnsupportedMethod
+                  ? "지원하지 않는 설치 방식에서는 자동 업데이트를 켤 수 없습니다."
+                  : autoEnabled
+                    ? autoUpdate && !autoUpdate.effectiveEnabled
+                      ? "동의가 저장되었지만 현재 자동 설치가 비활성 상태입니다."
+                      : "배포 24시간 뒤 작업·승인 대기가 없을 때 설치하며 일시 오류만 하루 뒤 1회 재시도합니다."
+                    : "기본값은 꺼짐입니다. 켜면 공식 안정판 배포 24시간 뒤 유휴 상태에서 설치합니다."}
+              </div>
+            </div>
+            <Switch
+              aria-label={`${displayName} 자동 업데이트`}
+              data-testid={`provider-cli-auto-toggle-${providerId}`}
+              checked={autoEnabled}
+              disabled={autoUpdateMutation.isPending || isUnsupportedMethod}
+              onCheckedChange={handleAutoToggleChange}
+            />
+          </div>
+        ) : null}
+
+        {postUpdateCheck && postCheckMeta ? (
+          <div
+            className="rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--s1)] p-[var(--s2_5u)]"
+            data-testid={`provider-cli-post-check-${providerId}`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+              <div className="t-2xs flex items-center gap-[var(--s1_5u)] font-medium text-foreground">
+                <ShieldCheck className="size-3.5 shrink-0" aria-hidden="true" />
+                <span>설치 후 기능 확인 (버전 판정과 분리)</span>
+              </div>
+              <Badge
+                tone={postCheckMeta.tone}
+                data-testid={`provider-cli-post-check-status-${providerId}`}
+              >
+                {postCheckMeta.label}
+              </Badge>
+            </div>
+            <div className="mt-[var(--s2u)] grid grid-cols-1 gap-[var(--s1_5u)] sm:grid-cols-2">
+              {postCheckItems.map((item) => (
+                <div
+                  key={item.domain}
+                  className="flex items-center justify-between gap-[var(--s2u)] rounded-[var(--r-sm)] border border-[var(--line)] px-[var(--s2u)] py-[var(--s1_5u)]"
+                  data-testid={`provider-cli-post-check-item-${providerId}-${item.domain}`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="t-3xs font-medium text-foreground">{item.label}</div>
+                    {item.detail ? (
+                      <div className="t-3xs text-status-failed/90 break-words">{item.detail}</div>
+                    ) : null}
+                  </div>
+                  {item.ok ? (
+                    <Badge tone="done">정상</Badge>
+                  ) : (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={isFetching}
+                      data-testid={`provider-cli-post-check-recheck-${providerId}-${item.domain}`}
+                      onClick={() => handleRecheckDomain(item.domain)}
+                    >
+                      <RefreshCw
+                        className={cn(
+                          "size-3",
+                          recheckingDomain === item.domain && isFetching && "animate-spin",
+                        )}
+                      />
+                      다시 확인
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
+            {hasLoginPostCheckFailure ? (
+              <p
+                className="t-3xs ink3 mt-[var(--s2u)]"
+                data-testid={`provider-cli-login-isolated-note-${providerId}`}
+              >
+                로그인 확인 실패 때문에 앱 전체나 다른 계정을 로그아웃하지 않습니다.
+              </p>
+            ) : null}
+          </div>
+        ) : null}
+
         {data?.afReinstallNeeded ? (
           <div
-            className="mt-2 rounded-md border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_8%,transparent)] p-2"
+            className="rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--needs)_40%,transparent)] bg-[color-mix(in_oklch,var(--needs)_8%,transparent)] p-[var(--s2u)]"
             data-testid={`provider-cli-reinstall-notice-${providerId}`}
           >
-            <div className="t-2xs flex items-center gap-1.5 font-medium text-foreground">
+            <div className="t-2xs flex items-center gap-[var(--s1_5u)] font-medium text-foreground">
               <TriangleAlert className="size-3.5 shrink-0 text-[var(--needs)]" aria-hidden="true" />
               <span>이 프로바이더를 쓰는 af 프로젝트는 재설치가 필요합니다</span>
             </div>
             {data.afReinstallRoots === null ? (
-              <div className="mt-1.5">
+              <div className="mt-[var(--s1_5u)]">
                 <Button
                   size="xs"
                   variant="outline"
@@ -223,13 +483,13 @@ export function ProviderCliUpdateRow({
                 </Button>
               </div>
             ) : data.afReinstallRoots.length > 0 ? (
-              <ul className="mt-1.5 space-y-1">
+              <ul className="mt-[var(--s1_5u)] space-y-[var(--s1u)]">
                 {data.afReinstallRoots.map((root, idx) => {
                   const busy = reinstallingRoot === root && reinstallMutation.isPending;
                   return (
                     <li
                       key={root}
-                      className="flex flex-wrap items-center justify-between gap-2"
+                      className="flex flex-wrap items-center justify-between gap-[var(--s2u)]"
                       data-testid={`provider-cli-reinstall-root-${providerId}-${idx}`}
                     >
                       <code className="t-3xs break-all font-mono text-muted-foreground">
@@ -252,31 +512,74 @@ export function ProviderCliUpdateRow({
             ) : null}
             {reinstallMutation.isError ? (
               <div
-                className="t-3xs mt-1 text-status-failed/90"
+                className="t-3xs mt-[var(--s1u)] text-status-failed/90"
                 data-testid={`provider-cli-reinstall-error-${providerId}`}
               >
-                {formatTriggerError(reinstallMutation.error)}
+                {formatCliUpdateError(reinstallMutation.error)}
               </div>
             ) : null}
           </div>
         ) : null}
       </div>
-      <div className="flex shrink-0 items-center gap-2">
+
+      <div className="flex shrink-0 items-center gap-[var(--s2u)]">
         <Button
           size="xs"
-          variant="outline"
-          disabled={isUpdating}
-          data-testid={`provider-cli-update-btn-${providerId}`}
-          onClick={() => triggerMutation.mutate()}
+          variant="ghost"
+          disabled={isFetching || isUpdating}
+          aria-label={`${displayName} 상태 새로고침`}
+          data-testid={`provider-cli-refresh-btn-${providerId}`}
+          onClick={() => void refetch()}
         >
-          {isUpdating ? (
-            <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-          ) : (
-            <ArrowUpCircle className="size-3.5" aria-hidden="true" />
-          )}
-          CLI 업데이트
+          <RefreshCw className={cn("size-3.5", isFetching && "animate-spin")} aria-hidden="true" />
         </Button>
+        {!isUnsupportedMethod ? (
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={isUpdating}
+            data-testid={`provider-cli-update-btn-${providerId}`}
+            onClick={handleManualUpdate}
+          >
+            {isUpdating ? (
+              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <ArrowUpCircle className="size-3.5" aria-hidden="true" />
+            )}
+            CLI 업데이트
+          </Button>
+        ) : null}
       </div>
+
+      <Dialog open={consentOpen} onOpenChange={setConsentOpen}>
+        <DialogContent data-testid={`provider-cli-auto-consent-dialog-${providerId}`}>
+          <DialogHeader>
+            <DialogTitle>{displayName} 자동 업데이트 켜기</DialogTitle>
+            <DialogDescription>{AUTO_UPDATE_CONSENT_SUMMARY}</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-[var(--s2u)] text-[length:var(--t-ui)] text-muted-foreground">
+            <p>{AUTO_UPDATE_CONSENT_RETRY_NOTE}</p>
+            <p>같은 설치 경로를 사용하는 모든 계정에 하나의 설정으로 적용됩니다.</p>
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              data-testid={`provider-cli-auto-consent-cancel-${providerId}`}
+              onClick={() => setConsentOpen(false)}
+            >
+              취소
+            </Button>
+            <Button
+              type="button"
+              data-testid={`provider-cli-auto-consent-confirm-${providerId}`}
+              onClick={handleConfirmAutoEnable}
+            >
+              켜기
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

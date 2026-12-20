@@ -222,7 +222,9 @@ public struct SettingsView: View {
         on page: DeskPreference,
         router: AppRouter,
         images: ImagePreferences,
-        onSelectPage: ((DeskPreference) -> Void)? = nil
+        accountsTab: Binding<DeskAccountsSubTab>,
+        onSelectPage: ((DeskPreference) -> Void)? = nil,
+        onOpenCliUpdates: (() -> Void)? = nil
     ) -> Self {
         var detail = self
         detail.controls = PreferenceControls(
@@ -231,7 +233,9 @@ public struct SettingsView: View {
             failover: accountFailover,
             router: router,
             images: images,
-            onSelectPage: onSelectPage
+            accountsTab: accountsTab,
+            onSelectPage: onSelectPage,
+            onOpenCliUpdates: onOpenCliUpdates
         )
         return detail
     }

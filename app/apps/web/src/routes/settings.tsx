@@ -173,6 +173,8 @@ function About() {
 
 type SettingsGroupId = "personal" | "workspace" | "system" | "more";
 
+type ProviderSettingsTab = "accounts" | "cli-updates";
+
 interface SettingsSectionDef {
   id: string;
   group: SettingsGroupId;
@@ -181,7 +183,7 @@ interface SettingsSectionDef {
   descKey: MessageKey;
   keywords: string;
   icon: LucideIcon;
-  render: (section: string) => ReactNode;
+  render: (section: string, tab?: ProviderSettingsTab) => ReactNode;
 }
 
 interface SettingsCrossLink {
@@ -261,9 +263,10 @@ const SECTIONS: SettingsSectionDef[] = [
     group: "workspace",
     labelKey: "settings.nav.providers",
     descKey: "settings.desc.providers",
-    keywords: "프로바이더 모델 계정 claude codex antigravity providers models accounts",
+    keywords:
+      "프로바이더 모델 계정 CLI 업데이트 자동 업데이트 claude codex antigravity providers models accounts cli updates",
     icon: Bot,
-    render: () => <ProviderSettings />,
+    render: (_section, tab) => <ProviderSettings initialTab={tab} />,
   },
   {
     id: "autonomy",
@@ -505,7 +508,7 @@ function SettingsFooter() {
   );
 }
 
-export function SettingsPage({ section }: { section: string }) {
+export function SettingsPage({ section, tab }: { section: string; tab?: ProviderSettingsTab }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
   const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
@@ -724,7 +727,7 @@ export function SettingsPage({ section }: { section: string }) {
                 </p>
               </>
             ) : null}
-            {active?.render(section)}
+            {active?.render(section, tab)}
           </div>
         </div>
       </div>

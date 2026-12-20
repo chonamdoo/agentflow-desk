@@ -733,6 +733,16 @@ pub enum BackendMsg {
         result: Result<desk_protocol::ProviderCliUpdateStatus, String>,
         clear_error: bool,
     },
+    ProviderCliAutoUpdateSaving(String),
+    ProviderCliAutoUpdateSaved {
+        generation: u64,
+        provider_id: String,
+        result: Result<desk_protocol::ProviderCliUpdateStatus, String>,
+    },
+    SelectProviderSettingsTab(crate::provider_cli_update_view::ProviderSettingsTab),
+    RequestProviderCliAutoUpdateConsent(String),
+    CancelProviderCliAutoUpdateConsent,
+    OpenCliUpdatesFromSettings,
     ProviderCliReinstallStarted {
         generation: u64,
         root: String,
@@ -4384,6 +4394,34 @@ impl BackendController {
                 )
                 .await;
             }
+        });
+    }
+
+    pub fn set_provider_cli_auto_update(
+        &self,
+        generation: u64,
+        provider_id: String,
+        enabled: bool,
+    ) {
+        let Some(client) = self.client_for_view(generation) else {
+            return;
+        };
+        let _ = self
+            .ui_tx
+            .try_send(BackendMsg::ProviderCliAutoUpdateSaving(provider_id.clone()));
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let result = client
+                .set_provider_cli_auto_update(&provider_id, enabled)
+                .await
+                .map_err(|e| desk_protocol::format_provider_cli_update_error(&e));
+            let _ = tx
+                .send(BackendMsg::ProviderCliAutoUpdateSaved {
+                    generation,
+                    provider_id,
+                    result,
+                })
+                .await;
         });
     }
 

@@ -100,4 +100,33 @@ test.describe("provider CLI manual update (§32)", () => {
     const callsAfter = readFileSync(callLogFile, "utf8");
     expect(callsAfter.split("\n").filter((l) => l.trim() === "update")).toHaveLength(1);
   });
+
+  test("routes from updates settings to unified model-account CLI updates tab with zero unsolicited installs", async ({
+    page,
+  }) => {
+    const callsBefore = readFileSync(callLogFile, "utf8")
+      .split("\n")
+      .filter((l) => l.trim() === "update").length;
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/settings/updates`);
+    await expect(page.getByTestId("updates-cli-crosslink-card")).toBeVisible({ timeout: 30_000 });
+    await page.getByTestId("updates-open-cli-updates-link").click();
+
+    await expect(page).toHaveURL(/\/settings\/providers\?tab=cli-updates$/);
+    await expect(page.getByTestId("provider-settings-tab-cli-updates")).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByTestId("provider-cli-updates-panel")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId("provider-cli-update-row-claude")).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(page.getByTestId("provider-cli-current-version-claude")).toContainText("2.0.0");
+
+    const callsAfter = readFileSync(callLogFile, "utf8")
+      .split("\n")
+      .filter((l) => l.trim() === "update").length;
+    expect(callsAfter).toBe(callsBefore);
+  });
 });

@@ -251,6 +251,14 @@ async fn real_server_provider_cli_update_polls_to_idle_and_reinstall_surfaces_ex
     assert!(initial.installed);
     assert_eq!(initial.current_version.as_deref(), Some("1.0.0"));
     assert_eq!(initial.state, ProviderCliUpdateState::Idle);
+    assert!(initial.auto_update.is_none() || !initial.auto_update.as_ref().unwrap().enabled);
+
+    let repeated = client
+        .get_provider_cli_update("claude")
+        .await
+        .expect("repeated GET /api/providers/claude/update");
+    assert_eq!(repeated.current_version.as_deref(), Some("1.0.0"));
+    assert_eq!(repeated.state, ProviderCliUpdateState::Idle);
 
     let triggered = client
         .trigger_provider_cli_update("claude")

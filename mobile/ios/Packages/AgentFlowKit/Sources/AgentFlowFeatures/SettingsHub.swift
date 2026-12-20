@@ -164,11 +164,19 @@ private struct SettingsCloseAction: ToolbarContent {
     }
 }
 
+enum DeskAccountsSubTab: String, CaseIterable, Identifiable {
+    case accounts = "연결 계정"
+    case cliUpdates = "CLI 업데이트"
+
+    var id: Self { self }
+}
+
 struct SettingsHub: View {
     let settings: SettingsView
     let router: AppRouter
     @State private var query = ""
     @State private var page: DeskPreference?
+    @State private var accountsTab: DeskAccountsSubTab = .accounts
     @State private var loader = SettingsModelLoader()
     @State private var retry = 0
     @Environment(\.colorScheme) private var scheme
@@ -222,7 +230,17 @@ struct SettingsHub: View {
         .navigationBarBackButtonHidden()
         .toolbar { SettingsCloseAction(close: router.closeSettings) }
         .navigationDestination(item: $page) { detail in
-            settings.focused(on: detail, router: router, images: images, onSelectPage: { page = $0 })
+            settings.focused(
+                on: detail,
+                router: router,
+                images: images,
+                accountsTab: $accountsTab,
+                onSelectPage: { page = $0 },
+                onOpenCliUpdates: {
+                    accountsTab = .cliUpdates
+                    page = .accounts
+                }
+            )
                 .navigationBarBackButtonHidden(false)
                 .toolbar { SettingsCloseAction(close: router.closeSettings) }
                 .onChange(of: request, initial: true) { _, next in loadModels(for: next) }
@@ -254,7 +272,9 @@ struct PreferenceControls: View {
     let failover: AccountFailoverStore?
     let router: AppRouter
     let images: ImagePreferences
+    @Binding var accountsTab: DeskAccountsSubTab
     let onSelectPage: ((DeskPreference) -> Void)?
+    let onOpenCliUpdates: (() -> Void)?
     var title: String { page.title(utilityModelAvailable: images.utilityModelAvailable) }
     @AppStorage("desk.appearance") private var appearance = "system"
     @AppStorage("home.showSuggestions") private var suggestions = true
@@ -280,6 +300,17 @@ struct PreferenceControls: View {
                 Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
             }.padding().agentFlowCard()
         case .accounts:
+            Picker("모델과 계정 하위 탭", selection: $accountsTab) {
+                ForEach(DeskAccountsSubTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("settings-accounts-subtab-picker")
+
+            if accountsTab == .cliUpdates {
+                ProviderCliUpdateReadOnlySection(connection: connection)
+            } else {
             SectionHeading(text: "역할별 기본 모델")
             if let roles = images.settings?.roles {
                 KeyValueCard(rows: [
@@ -313,6 +344,7 @@ struct PreferenceControls: View {
                     .sheet(isPresented: $adding) { AddAccountSheet(connection: connection, store: failover) }
             }
             if !connection.state.canEditWorkspace { Text("계정 추가에는 쓰기 권한이 있는 연결이 필요합니다.") }
+            }
         case .notifications:
             Button("알림 내역") { router.push(.notifications) }
             Text("음성 입력은 대화 입력창의 마이크에서 시작합니다. 마이크와 음성 인식 권한은 기기 설정에서 바꿀 수 있습니다.").font(.footnote)
@@ -340,6 +372,17 @@ struct PreferenceControls: View {
             .buttonStyle(TactileCardButtonStyle())
             .accessibilityIdentifier("settings-device-app-updates")
             Text("앱 업데이트는 이 기기에 설치한 배포 경로(\(installed.channel.displayName))에서 확인하세요.").font(.footnote)
+            if let onOpenCliUpdates {
+                Button(action: onOpenCliUpdates) {
+                    NavRowLabel(
+                        title: "도구별 버전 보기",
+                        subtitle: "CLI 업데이트 · 연결된 컴퓨터의 도구 버전 확인 (읽기 전용)"
+                    )
+                    .agentFlowCard()
+                }
+                .buttonStyle(TactileCardButtonStyle())
+                .accessibilityIdentifier("settings-device-cli-updates")
+            }
         case .flow, .diagnostics, .usage, .connectors, .about, .codeReview, .approvedMemory:
             EmptyView()
         }

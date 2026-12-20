@@ -55,6 +55,7 @@ pub mod project_home_starters;
 pub(crate) mod project_home_starters;
 #[allow(dead_code)]
 pub(crate) mod provider_accounts_view;
+pub(crate) mod provider_cli_update_view;
 #[cfg(test)]
 mod realtime_sync_regressions;
 pub(crate) mod remote_attach;
@@ -12416,6 +12417,54 @@ impl DeskApp {
                 );
                 cx.notify();
             }
+            BackendMsg::ProviderCliAutoUpdateSaving(provider_id) => {
+                self.provider_accounts_state
+                    .cli_auto_update_saving
+                    .insert(provider_id);
+                cx.notify();
+            }
+            BackendMsg::ProviderCliAutoUpdateSaved {
+                provider_id,
+                result,
+                ..
+            } => {
+                self.provider_accounts_state
+                    .cli_auto_update_saving
+                    .remove(&provider_id);
+                self.provider_accounts_state
+                    .cli_auto_update_pending_consent = None;
+                if let Ok(ref status) = result
+                    && let Some(ref auto) = status.auto_update
+                {
+                    self.provider_accounts_state
+                        .cli_auto_update_settings
+                        .insert(provider_id.clone(), auto.enabled);
+                }
+                self.provider_accounts_state
+                    .apply_cli_update_loaded(provider_id, result, true);
+                cx.notify();
+            }
+            BackendMsg::SelectProviderSettingsTab(tab) => {
+                self.provider_accounts_state.active_tab = tab;
+                self.provider_accounts_state
+                    .cli_auto_update_pending_consent = None;
+                cx.notify();
+            }
+            BackendMsg::RequestProviderCliAutoUpdateConsent(provider_id) => {
+                self.provider_accounts_state
+                    .cli_auto_update_pending_consent = Some(provider_id);
+                cx.notify();
+            }
+            BackendMsg::CancelProviderCliAutoUpdateConsent => {
+                self.provider_accounts_state
+                    .cli_auto_update_pending_consent = None;
+                cx.notify();
+            }
+            BackendMsg::OpenCliUpdatesFromSettings => {
+                self.provider_accounts_state.active_tab =
+                    crate::provider_cli_update_view::ProviderSettingsTab::CliUpdates;
+                self.navigate_to_settings(Some(SettingsTab::Models), cx);
+            }
             BackendMsg::ProviderCliReinstallStarted { root, .. } => {
                 self.provider_accounts_state.cli_reinstalling_root = Some(root);
                 cx.notify();
@@ -18954,6 +19003,27 @@ impl DeskApp {
                         ProviderSettingsAction::ReloadProviderCliUpdate(id) => {
                             backend.reload_provider_cli_update(view_generation, id);
                         }
+                        ProviderSettingsAction::SelectSubTab(tab) => {
+                            let _ = ui_tx.try_send(BackendMsg::SelectProviderSettingsTab(tab));
+                        }
+                        ProviderSettingsAction::RequestProviderCliAutoUpdateConsent(id) => {
+                            let _ = ui_tx.try_send(
+                                BackendMsg::RequestProviderCliAutoUpdateConsent(id),
+                            );
+                        }
+                        ProviderSettingsAction::CancelProviderCliAutoUpdateConsent => {
+                            let _ = ui_tx.try_send(BackendMsg::CancelProviderCliAutoUpdateConsent);
+                        }
+                        ProviderSettingsAction::SetProviderCliAutoUpdate {
+                            provider_id,
+                            enabled,
+                        } => {
+                            backend.set_provider_cli_auto_update(
+                                view_generation,
+                                provider_id,
+                                enabled,
+                            );
+                        }
                     },
                     move |search_action| {
                         let _ =
@@ -19674,6 +19744,20 @@ impl DeskApp {
             .when(matches!(page, SettingsPage::Native(_)), |body| {
                 body.child(self.settings_pane.clone())
             })
+            .when(
+                page == SettingsPage::Native(SettingsTab::UpdatesNetwork),
+                |body| {
+                    let ui_tx = self.backend.ui_tx.clone();
+                    body.child(
+                        crate::provider_cli_update_view::render_updates_network_cli_link_card(
+                            palette,
+                            move || {
+                                let _ = ui_tx.try_send(BackendMsg::OpenCliUpdatesFromSettings);
+                            },
+                        ),
+                    )
+                },
+            )
             .when(page == SettingsPage::Connections, |body| {
                 body.child(self.mcp_marketplace_pane.clone())
             })

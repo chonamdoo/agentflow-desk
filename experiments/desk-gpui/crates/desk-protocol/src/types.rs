@@ -75,6 +75,16 @@ pub fn is_capability_available(caps: Option<&Capabilities>, id: CapabilityId) ->
     )
 }
 
+pub fn is_capability_key_available(caps: Option<&Capabilities>, key: &str) -> bool {
+    let Some(caps) = caps else {
+        return false;
+    };
+    if caps.schema != CAPABILITIES_SCHEMA {
+        return false;
+    }
+    matches!(caps.items.get(key), Some(CapabilityState::Available))
+}
+
 pub fn filter_af_efforts(efforts: Vec<String>, allow_max: bool) -> Vec<String> {
     if allow_max {
         return efforts;

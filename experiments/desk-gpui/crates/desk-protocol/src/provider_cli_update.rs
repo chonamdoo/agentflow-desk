@@ -1,6 +1,8 @@
 pub use af_protocol::provider_cli_update::{
-    ProviderCliUpdateOutcome, ProviderCliUpdateRecord, ProviderCliUpdateState,
-    ProviderCliUpdateStatus,
+    ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
+    ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason, ProviderCliUpdateFailureClass,
+    ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
+    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateTrigger,
 };
 use reqwest::Method;
 use serde_json::json;
@@ -29,6 +31,11 @@ pub fn format_provider_cli_update_error_body(raw: &str) -> String {
         if let Some(mapped) = map_known_error_code(code, defer_reason) {
             return mapped.to_string();
         }
+        if let Some(reason) = defer_reason
+            && !reason.trim().is_empty()
+        {
+            return format!("업데이트를 미뤘습니다 ({})", reason.trim());
+        }
         if let Some(msg) = err_obj
             .and_then(|o| o.get("message"))
             .and_then(serde_json::Value::as_str)
@@ -52,6 +59,21 @@ fn map_known_error_code(code: Option<&str>, defer_reason: Option<&str>) -> Optio
             "provider_turn_running" => Some(
                 "이 프로바이더의 실행 중인 턴이 있어 업데이트를 미뤘습니다 (provider_turn_running)",
             ),
+            "approval_pending" => {
+                Some("승인 대기 중인 작업이 있어 업데이트를 미뤘습니다 (approval_pending)")
+            }
+            "auth_in_progress" => {
+                Some("공식 CLI 인증이 진행 중이어서 업데이트를 미뤘습니다 (auth_in_progress)")
+            }
+            "state_unknown" => {
+                Some("작업 상태를 확인할 수 없어 업데이트를 미뤘습니다 (state_unknown)")
+            }
+            "release_soak_pending" => {
+                Some("공식 배포 후 24시간 출시 대기 중입니다 (release_soak_pending)")
+            }
+            "retry_backoff" => {
+                Some("일시 오류로 24시간 뒤 재시도를 기다리고 있습니다 (retry_backoff)")
+            }
             _ => None,
         };
     }
@@ -60,8 +82,14 @@ fn map_known_error_code(code: Option<&str>, defer_reason: Option<&str>) -> Optio
         Some("estop_active") => Some("전체 정지가 켜져 있어 업데이트를 시작할 수 없습니다."),
         Some("provider_disabled") => Some("이 프로바이더가 꺼져 있어 업데이트할 수 없습니다."),
         Some("provider_not_installed") => Some("프로바이더 CLI가 설치되어 있지 않습니다."),
+        Some("provider_update_unsupported") => {
+            Some("지원하지 않는 설치 방식이어서 업데이트를 시작할 수 없습니다.")
+        }
         Some("provider_update_in_progress") => {
             Some("이미 이 프로바이더의 CLI 업데이트가 진행 중입니다.")
+        }
+        Some("owner_required") | Some("forbidden") => {
+            Some("소유자 권한이 있는 데스크톱 세션에서만 변경할 수 있습니다.")
         }
         Some("kit_upgrade_blocked") => {
             Some("진행 중인 af 작업이 있어 재설치가 차단되었습니다 (kit_upgrade_blocked).")
@@ -111,6 +139,31 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    pub async fn set_provider_cli_auto_update(
+        &self,
+        provider_id: &str,
+        enabled: bool,
+    ) -> Result<ProviderCliUpdateStatus, DeskError> {
+        let settings_url = self.config().http_url("api/settings")?;
+        let patch = json!({
+            "providers": {
+                "cliAutoUpdate": {
+                    provider_id: {
+                        "enabled": enabled
+                    }
+                }
+            }
+        });
+        let response = self
+            .authorized_request(Method::PATCH, settings_url)?
+            .json(&patch)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        let _saved: serde_json::Value = decode_json_response(response).await?;
+        self.get_provider_cli_update(provider_id).await
+    }
+
     pub async fn reinstall_af_root(&self, root_path: &str) -> Result<(), DeskError> {
         let url = self.config().http_url("api/af/install")?;
         let response = self
@@ -152,58 +205,112 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deserializes_provider_cli_update_status_with_reinstall_roots() {
+    fn deserializes_provider_cli_update_status_with_reinstall_roots_and_v2_fields() {
         let raw = json!({
             "provider": "claude",
             "installed": true,
             "currentVersion": "2.0.0",
-            "latestVersion": null,
-            "newVersionAvailable": null,
+            "latestVersion": "2.1.0",
+            "newVersionAvailable": true,
+            "checkStatus": "update_available",
+            "latestPublishedAt": "2026-12-19T00:00:00Z",
+            "checkedAt": "2026-12-20T01:00:00Z",
+            "installMethod": "native",
+            "executablePath": "/usr/local/bin/claude",
             "state": "idle",
             "lastUpdate": {
                 "startedAt": "2026-12-12T00:00:00Z",
                 "finishedAt": "2026-12-12T00:00:05Z",
                 "outcome": "updated",
+                "outcomeDetail": "upgraded",
+                "failureClass": null,
+                "trigger": "auto",
+                "targetVersion": "2.0.0",
                 "beforeVersion": "1.0.0",
                 "afterVersion": "2.0.0",
                 "exitCode": 0,
-                "detail": ""
+                "detail": null
             },
             "afReinstallNeeded": true,
-            "afReinstallRoots": ["/tmp/repo-a", "/tmp/repo-b"]
+            "afReinstallRoots": ["/tmp/repo-a", "/tmp/repo-b"],
+            "autoUpdate": {
+                "enabled": true,
+                "effectiveEnabled": true,
+                "eligible": false,
+                "deferReason": "release_soak_pending",
+                "nextEligibleAt": "2026-12-20T00:00:00Z",
+                "retryCount": 0,
+                "maxRetries": 1,
+                "autoPausedReason": null
+            },
+            "postUpdateCheck": {
+                "status": "degraded",
+                "issues": ["mcp: reconnect required"]
+            }
         });
         let status: ProviderCliUpdateStatus =
             serde_json::from_value(raw).expect("valid ProviderCliUpdateStatus");
         assert_eq!(status.provider, "claude");
         assert!(status.installed);
         assert_eq!(status.current_version.as_deref(), Some("2.0.0"));
-        assert_eq!(status.latest_version, None);
+        assert_eq!(status.latest_version.as_deref(), Some("2.1.0"));
+        assert_eq!(
+            status.check_status,
+            Some(ProviderCliUpdateCheckStatus::UpdateAvailable)
+        );
+        assert_eq!(status.install_method.as_deref(), Some("native"));
         assert_eq!(status.state, ProviderCliUpdateState::Idle);
         let record = status.last_update.expect("lastUpdate present");
         assert_eq!(record.outcome, ProviderCliUpdateOutcome::Updated);
-        assert_eq!(record.before_version.as_deref(), Some("1.0.0"));
-        assert_eq!(record.after_version.as_deref(), Some("2.0.0"));
+        assert_eq!(
+            record.outcome_detail,
+            Some(ProviderCliUpdateOutcomeDetail::Upgraded)
+        );
+        assert_eq!(record.trigger, Some(ProviderCliUpdateTrigger::Auto));
+        assert_eq!(record.detail, "");
         assert!(status.af_reinstall_needed);
         assert_eq!(
             status.af_reinstall_roots,
             Some(vec!["/tmp/repo-a".to_string(), "/tmp/repo-b".to_string()])
         );
+        let auto = status.auto_update.expect("autoUpdate present");
+        assert!(auto.enabled);
+        assert_eq!(auto.defer_reason.as_deref(), Some("release_soak_pending"));
+        let post = status.post_update_check.expect("postUpdateCheck present");
+        assert_eq!(post.status, ProviderCliPostUpdateCheckStatus::Degraded);
+        assert_eq!(post.issues.len(), 1);
+    }
+
+    #[test]
+    fn deserializes_unknown_defer_reason_forward_compatibly() {
+        let parsed: ProviderCliUpdateDeferReason =
+            serde_json::from_value(json!("some_future_defer_reason")).expect("parse defer reason");
+        assert_eq!(parsed, ProviderCliUpdateDeferReason::Unknown);
     }
 
     #[test]
     fn formats_structured_korean_errors() {
-        let deferred = json!({
-            "error": {
-                "code": "provider_update_deferred",
-                "message": "deferred",
-                "deferReason": "af_run_active"
-            }
-        })
-        .to_string();
-        assert_eq!(
-            format_provider_cli_update_error_body(&deferred),
-            "진행 중인 af 작업이 있어 업데이트를 미뤘습니다 (af_run_active)"
-        );
+        for (reason, expected_fragment) in [
+            ("af_run_active", "af_run_active"),
+            ("provider_turn_running", "provider_turn_running"),
+            ("approval_pending", "approval_pending"),
+            ("auth_in_progress", "auth_in_progress"),
+            ("state_unknown", "state_unknown"),
+            ("future_unknown_defer", "future_unknown_defer"),
+        ] {
+            let deferred = json!({
+                "error": {
+                    "code": "provider_update_deferred",
+                    "message": "deferred",
+                    "deferReason": reason
+                }
+            })
+            .to_string();
+            assert!(
+                format_provider_cli_update_error_body(&deferred).contains(expected_fragment),
+                "expected {expected_fragment} in formatted error"
+            );
+        }
 
         let estop = json!({
             "error": {
@@ -216,6 +323,15 @@ mod tests {
             format_provider_cli_update_error_body(&estop),
             "전체 정지가 켜져 있어 업데이트를 시작할 수 없습니다."
         );
+
+        let owner_req = json!({
+            "error": {
+                "code": "owner_required",
+                "message": "owner required"
+            }
+        })
+        .to_string();
+        assert!(format_provider_cli_update_error_body(&owner_req).contains("소유자 권한"));
 
         let protocol_err = DeskError::Protocol(
             "진행 중인 af 작업이 있어 재설치가 차단되었습니다 (kit_upgrade_blocked).".to_string(),

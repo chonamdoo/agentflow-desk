@@ -10,6 +10,15 @@ data class ServerInstalledVersionDto(
 )
 
 @Serializable
+data class MobileCliUpdateSummaryItemDto(
+    val provider: String = "",
+    val currentVersion: String? = null,
+    val latestVersion: String? = null,
+    val displayState: String? = null,
+    val checkedAt: String? = null,
+)
+
+@Serializable
 data class ServerUpdateStatusDto(
     val current: String = "",
     val currentVersion: String? = null,
@@ -32,6 +41,7 @@ data class ServerUpdateStatusDto(
     val rollbackTo: String? = null,
     val canRollback: Boolean = false,
     val warning: String? = null,
+    val cliUpdateSummary: List<MobileCliUpdateSummaryItemDto>? = null,
 )
 
 @Serializable
@@ -91,6 +101,24 @@ data class SetupStatusResponseDto(
 )
 
 @Serializable
+data class ProviderCliAutoUpdateDto(
+    val enabled: Boolean = false,
+    val effectiveEnabled: Boolean = false,
+    val eligible: Boolean = false,
+    val deferReason: String? = null,
+    val nextEligibleAt: String? = null,
+    val retryCount: Int = 0,
+    val maxRetries: Int = 1,
+    val autoPausedReason: String? = null,
+)
+
+@Serializable
+data class ProviderCliPostUpdateCheckDto(
+    val status: String = "unverified",
+    val issues: List<String> = emptyList(),
+)
+
+@Serializable
 data class ProviderCliUpdateRecordDto(
     val startedAt: String = "",
     val finishedAt: String = "",
@@ -98,7 +126,11 @@ data class ProviderCliUpdateRecordDto(
     val beforeVersion: String? = null,
     val afterVersion: String? = null,
     val exitCode: Int? = null,
-    val detail: String = "",
+    val detail: String? = null,
+    val trigger: String? = null,
+    val targetVersion: String? = null,
+    val outcomeDetail: String? = null,
+    val failureClass: String? = null,
 )
 
 @Serializable
@@ -112,4 +144,11 @@ data class ProviderCliUpdateStatusDto(
     val lastUpdate: ProviderCliUpdateRecordDto? = null,
     val afReinstallNeeded: Boolean = false,
     val afReinstallRoots: List<String>? = null,
+    val checkStatus: String? = null,
+    val latestPublishedAt: String? = null,
+    val checkedAt: String? = null,
+    val installMethod: String? = null,
+    val executablePath: String? = null,
+    val autoUpdate: ProviderCliAutoUpdateDto? = null,
+    val postUpdateCheck: ProviderCliPostUpdateCheckDto? = null,
 )
