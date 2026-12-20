@@ -19220,10 +19220,6 @@ impl DeskApp {
                 row.child(self.settings_find_button(palette, cx))
             });
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let theme_label = match self.theme_mode {
-            ThemeMode::Dark => "다크 모드",
-            ThemeMode::Light => "라이트 모드",
-        };
         let estop_active = self.bots_estop;
         let (can_toggle, estop_label) = settings_estop_control(&self.surface_state, estop_active);
         let estop_badge = if estop_active {
@@ -19923,53 +19919,6 @@ impl DeskApp {
             .children(provider_accounts_section)
             .children(connections_card)
             .children(mobile_pairing_card)
-            .when(page == SettingsPage::Native(SettingsTab::General), |body| {
-                body.child(
-                    render_settings_summary_card(palette)
-                        .child(
-                            render_fill_column_dense()
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::legacy::T13))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.text_primary))
-                                        .child("화면 테마"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::legacy::T11_5))
-                                        .text_color(rgb(palette.text_tertiary))
-                                        .child(format!("현재 적용: {theme_label}")),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("settings-toggle-theme")
-                                .relative()
-                                .px(px(space::S3U))
-                                .py(px(space::S1_5U))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.surface_elevated))
-                                .hover(|s| {
-                                    s.bg(rgb(palette.surface_popover)).shadow(palette.lift_2())
-                                })
-                                .active(|s| {
-                                    s.bg(rgb(palette.surface_elevated)).shadow(palette.lift_1())
-                                })
-                                .border_1()
-                                .border_color(rgba(palette.border_strong))
-                                .shadow(palette.lift_1())
-                                .text_size(px(type_scale::legacy::T11_5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(palette.text_primary))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_theme(cx);
-                                }))
-                                .child("테마 전환"),
-                        ),
-                )
-            })
             .when(page == SettingsPage::Bots, |body| {
                 body.child(
                     ui_components::render_secondary_button(
