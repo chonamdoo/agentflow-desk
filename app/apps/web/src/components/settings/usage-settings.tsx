@@ -117,7 +117,13 @@ function SubscriptionUsage() {
   const { data, isError, isPending } = useRateLimits();
   if (isError) return <p role="alert">{t("subscriptions.failed")}</p>;
   if (isPending) return <p role="status">{t("settings.usage.loading")}</p>;
-  const services = summaryServices(data, session?.accountId, now, t("subscriptions.host"));
+  const services = summaryServices(
+    data,
+    session?.accountId,
+    now,
+    t("subscriptions.host"),
+    "periods",
+  );
   if (!services.length) return <p>{t("settings.usage.unavailable")}</p>;
   const current = services.find(
     (s) => s.provider === session?.provider && s.accounts.some((a) => a.active),

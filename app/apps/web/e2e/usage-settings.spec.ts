@@ -1,9 +1,10 @@
 import { expect, test } from "@playwright/test";
 import { startE2eServer } from "./support/server";
 
-function readings() {
+function readings(expired = false) {
   const observedAt = new Date().toISOString();
   const resetsAt = new Date(Date.now() + 3600000).toISOString();
+  const firstReset = expired ? "2020-01-01T01:00:00Z" : resetsAt;
   const entry = (provider: string, accountId: string, accountLabel: string) => ({
     provider,
     accountId,
@@ -34,13 +35,13 @@ function readings() {
     summary: {
       refreshAfterSeconds: 60,
       entries: [
-        entry("codex", "first", "개인 계정"),
+        { ...entry("codex", "first", "개인 계정"), resetsAt: firstReset },
         entry("codex", "second", "업무 계정"),
         { ...entry("claude", "outside", "다른 서비스"), state: "unknown" },
       ],
     },
     windows: [
-      period("first", 25),
+      { ...period("first", 25), resetsAt: firstReset },
       period("first", 52, "weekly"),
       period("second", 88),
       { ...period("second", null, "weekly"), resetsAt: null },
@@ -86,13 +87,14 @@ test("settings expand remaining limits by service and account without changing r
     await expect(body).toContainText("한도 정보 미제공");
     await expect(body.getByRole("progressbar")).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("server-unknown.png") });
+    let expired = false;
     let failure = false;
     let calls = 0;
     await page.route("**/api/usage/limits", (r) => {
       calls++;
       return failure
         ? r.fulfill({ status: 503, json: { error: "offline" } })
-        : r.fulfill({ json: readings() });
+        : r.fulfill({ json: readings(expired) });
     });
     for (const theme of ["light", "dark"]) {
       await api("PATCH", "settings", { appearance: { theme, language: "ko" } });
@@ -146,9 +148,20 @@ test("settings expand remaining limits by service and account without changing r
         expect(calls).toBe(before);
       }
     }
+    expired = true;
+    await page.reload();
+    const weekly = body.getByRole("progressbar");
+    await expect(weekly).toHaveCount(1);
+    await expect(weekly).toHaveAccessibleName("개인 계정 · 주간");
+    await expect(weekly).toHaveAttribute("aria-valuenow", "48");
+    await page.screenshot({ path: info.outputPath("weekly-after-expiry.png") });
+    expired = false;
+    await page.reload();
     await body.getByRole("link", { name: "예산 및 알림" }).click();
     await expect(page.getByTestId("budgets-panel")).toBeInViewport();
     await page.getByRole("button", { name: "Add budget" }).click();
+    await expect(page.getByLabel("Limit in USD")).toBeEditable();
+    await expect(page.getByLabel("Alert at percent")).toBeEditable();
     await page.goto(`${server.url}/settings/usage`);
     await body.getByRole("link", { name: "전체 사용량 리포트" }).click();
     await expect(page).toHaveURL(`${server.url}/reports`);

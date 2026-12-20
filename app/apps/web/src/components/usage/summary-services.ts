@@ -19,6 +19,7 @@ export function summaryServices(
   activeId: string | null | undefined,
   now: number,
   hostLabel: string,
+  scope: "summary" | "periods" = "summary",
 ) {
   const services = new Map<string, Service>();
   for (const entry of data.summary?.entries ?? []) {
@@ -26,9 +27,13 @@ export function summaryServices(
     const service: Service = services.get(provider) ?? { provider, displayName, accounts: [] };
     const expired = entry.resetsAt !== null && !(Date.parse(entry.resetsAt) > now);
     const windows =
-      entry.state === "available" && !expired
+      entry.state === "available" && (!expired || scope === "periods")
         ? data.windows.filter(
-            (w) => w.provider === provider && w.accountId === accountId && currentLimit(w, now),
+            (w) =>
+              w.provider === provider &&
+              w.accountId === accountId &&
+              (!expired || w.windowId !== entry.windowId) &&
+              currentLimit(w, now),
           )
         : [];
     const row: Account = {
