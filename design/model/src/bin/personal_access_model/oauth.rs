@@ -6,6 +6,8 @@ enum Fault {
     None,
     NoReceiver,
     WrongState,
+    CloseOnForgery,
+    RevokeDuringRotation,
     Replay,
     WrongSession,
     NoExpiry,
@@ -19,6 +21,8 @@ enum Fault {
 enum Event {
     Return,
     Forged,
+    FakeError,
+    Cancel,
     Complete,
     Stranger,
     Expire,
@@ -60,6 +64,11 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
             s.login = Received;
             s.receipts += 1;
         }
+        Cancel | FakeError
+            if s.login == Listening && (e == Cancel || f == Fault::CloseOnForgery) =>
+        {
+            s.login = Closed
+        }
         Complete | Stranger
             if s.login == Received && (e == Complete || f == Fault::WrongSession) =>
         {
@@ -90,7 +99,9 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
                     || (s.preview.is_some() && f == Fault::StaleImpact)) =>
         {
             s.login = Closed;
-            s.calls += 1;
+            if !s.refresh || f == Fault::RevokeDuringRotation {
+                s.calls += 1;
+            }
         }
         _ => {}
     }
@@ -101,6 +112,15 @@ fn violation(b: State, e: Event, a: State) -> Option<&'static str> {
     use Login::*;
     match e {
         Return if b.login == Listening && a.login != Received => Some("lost_callback"),
+        FakeError if b.login != a.login => Some("forged_error"),
+        Confirm if b.refresh && a.calls > b.calls && b.preview == Some(b.sibling) => {
+            Some("stale_token")
+        }
+        Confirm
+            if b.login == Login::Active && b.preview == Some(b.sibling) && a.login != Closed =>
+        {
+            Some("access_still_open")
+        }
         Forged if a.receipts > b.receipts => Some("wrong_state"),
         Return if a.receipts > 1 => Some("consumed_twice"),
         Stranger if a.login != b.login => Some("wrong_session"),
@@ -117,6 +137,8 @@ pub(super) fn verify() -> bool {
     for (fault, expected) in [
         (Fault::None, None),
         (Fault::NoReceiver, Some("lost_callback")),
+        (Fault::CloseOnForgery, Some("forged_error")),
+        (Fault::RevokeDuringRotation, Some("stale_token")),
         (Fault::WrongState, Some("wrong_state")),
         (Fault::Replay, Some("consumed_twice")),
         (Fault::WrongSession, Some("wrong_session")),
@@ -132,8 +154,8 @@ pub(super) fn verify() -> bool {
             true,
             |&before, &fault| {
                 [
-                    Return, Forged, Complete, Stranger, Expire, Refresh, Reply, Local, Preview,
-                    AddSibling, Confirm,
+                    Return, Forged, FakeError, Cancel, Complete, Stranger, Expire, Refresh, Reply,
+                    Local, Preview, AddSibling, Confirm,
                 ]
                 .into_iter()
                 .filter_map(|event| {
@@ -178,7 +200,10 @@ fn authorized_login_and_confirmed_cancellation_are_reachable() {
     }
     assert_eq!(s.login, Login::Active);
     assert_eq!(s.calls, 0);
-    for e in [Preview, Confirm, Reply, Confirm] {
+    let blocked = step(step(s, Preview, Fault::None), Confirm, Fault::None);
+    assert_eq!(blocked.login, Login::Closed);
+    assert_eq!(blocked.calls, 0);
+    for e in [Reply, Preview, Confirm, Confirm] {
         s = step(s, e, Fault::None);
     }
     assert_eq!(s.login, Login::Closed);
