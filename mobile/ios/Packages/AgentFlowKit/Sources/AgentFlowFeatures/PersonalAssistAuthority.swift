@@ -133,6 +133,21 @@ final class PersonalAssistAuthority {
         refresh()
     }
 
+    func handle(_ notice: PersonalAssistNotice) {
+        switch notice {
+        case .accessRevoked, .disconnected: revokeAccess()
+        case .capabilityChanged, .reconnected: capabilityChanged()
+        case .styleChanged: stylesChanged()
+        }
+    }
+
+    func capabilityChanged() {
+        stop()
+        gate.advance()
+        wipe(acceptingFrom: gate.generation)
+        pump()
+    }
+
     func revokeAccess() {
         stop()
         gate.advance()

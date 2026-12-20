@@ -4,10 +4,10 @@ import XCTest
 final class ReplyStyleBoundaryTests: XCTestCase {
     func testOnlyRejectedSavesCanRetainInput() {
         for saving in [false, true] {
-            for code in [401, 403] {
+            for code in [401, 403, 503] {
                 XCTAssertEqual(ReplyStyleFailure(status: code, saving: saving), .denied)
             }
-            for code in [409, 500, 503] {
+            for code in [409, 500] {
                 XCTAssertEqual(ReplyStyleFailure(status: code, saving: saving), .retry)
             }
         }

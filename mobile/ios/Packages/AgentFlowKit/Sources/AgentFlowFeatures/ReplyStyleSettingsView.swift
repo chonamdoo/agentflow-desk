@@ -16,7 +16,7 @@ struct ReplyStyleSettingsView: View {
                 PersonalDraftSection(authority: authority, grant: grant)
             } else if let failure = authority.failure {
                 Text(failure).font(.footnote)
-                Button("다시 확인") { authority.retry() }
+                Button { authority.retry() } label: { Text("다시 확인").frame(minHeight: 44) }
             }
         }
         .onAppear { authority.attach(client, suspended: scenePhase == .background) }
@@ -35,11 +35,10 @@ struct ReplyStyleSettingsView: View {
         .task {
             for await notice in client.personalAssistNotices() {
                 guard !Task.isCancelled else { return }
-                switch notice {
-                case .accessRevoked: authority.revokeAccess()
-                case .styleChanged: authority.stylesChanged()
-                case .reconnected: authority.refresh()
-                }
+                authority.handle(notice)
+            }
+            if !Task.isCancelled {
+                authority.revokeAccess()
             }
         }
     }
@@ -55,11 +54,11 @@ struct ReplyStyleSettingsView: View {
             )
             .textFieldStyle(.roundedBorder)
             if let notice = authority.exampleNotice { Text(notice).font(.footnote) }
-            Button("예문 저장") { authority.save(grant) }
+            Button { authority.save(grant) } label: { Text("예문 저장").frame(minHeight: 44) }
                 .buttonStyle(.borderedProminent)
                 .disabled(!grant.settings.canSave(authority.exampleText))
             if grant.settings.count > 0 {
-                Button("모두 삭제하고 철회", role: .destructive) { confirming = true }
+                Button(role: .destructive) { confirming = true } label: { Text("모두 삭제하고 철회").frame(minHeight: 44) }
                     .confirmationDialog("연결된 내 모든 기기에서 예문을 삭제할까요?", isPresented: $confirming, titleVisibility: .visible) {
                         Button("모두 삭제하고 철회", role: .destructive) { authority.revokeExamples(grant) }
                     }

@@ -71,7 +71,7 @@ package enum ReplyStyleFailure: Error, Equatable {
 
     init(status: Int, saving: Bool) {
         switch status {
-        case 401, 403: self = .denied
+        case 401, 403, 503: self = .denied
         case 400, 422: self = saving ? .rejected : .retry
         default: self = .retry
         }
@@ -105,8 +105,7 @@ extension WorkspaceClient {
             let url = session.profile.baseURL
             let snapshot: ReplyStyleSnapshot = try await api.get(baseURL: url, path: "/api/snapshot", bearerToken: session.token, classifyReplyStyle: true)
             guard snapshot.available else {
-                if case .load = action { throw ReplyStyleFailure.denied }
-                throw ReplyStyleFailure.retry
+                throw ReplyStyleFailure.denied
             }
             try Task.checkCancellation()
             try await profiles.verifyContextActive(session)
