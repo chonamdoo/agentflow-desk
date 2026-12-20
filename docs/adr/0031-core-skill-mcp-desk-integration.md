@@ -12,7 +12,7 @@ scope: agentflow-desk (server-rs/crates/af-desk-server)
 
 1. **단일 코어 `af` 동사 재사용 (별도 lazy 서버 금지)**: Desk는 별도 스킬 lazy 서버를 두지 않고 `features/af_cli/cli.rs::resolve_af_executable`로 잠긴 `af` 실행 파일만 사용한다. `<af> skill mcp --help`가 `--pin-manifest`를 지원하는 경우에만 연결한다.
 2. **필수 스킬 전체 인라인 + 비필수 온디맨드 인덱스**:
-   - 필수 스킬(`coding-and-review-principles`, `is_mandatory_skill_for_task == true`) 본문은 프롬프트에 **항상 전체 인라인**한다.
+   - Desk 세션에서 사용자가 `coding-and-review-principles`를 선택하고 `is_mandatory_skill_for_task == true`이면 MCP를 연결할 때 본문 전체를 프롬프트에 넣는다. 선택 기준은 ADR-0032 §5를 따른다.
    - 비필수 스킬과 봇 고정 스킬은 `<<<skill-mcp <name> <sha12> <bytes>>>>` 요약 인덱스로 치환하고, `af_skills` 읽기 전용 stdio MCP 도구(`skills_list`, `skills_get`)로 필요할 때만 조회한다(동반 파일은 MCP `resources/read` 사용; 2026-12-09 `HD-CM1`에서 미존재 `skill_resources_read` 정리).
    - 설명 문자열은 `af_redact::redact_sensitive_text_untruncated`로 비밀 형태를 차단하고 `<`·`>`·제어·양방향 문자를 제거한 뒤 512 B UTF-8 안전 상한으로 절단한다.
 3. **Fail-Closed 폴백과 `AF_B_OFF=1` vs `AFDESK_B_OFF=1` 분리**:
