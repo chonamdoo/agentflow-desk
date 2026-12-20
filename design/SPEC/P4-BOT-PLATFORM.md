@@ -123,6 +123,8 @@
 - **`InputArbiter` fail-closed 부팅 (`F-17`):** 부팅 기본 소유자는 `"none"`, `TakeoverController` 부팅 기본은 잠금/복구 대기 상태로 시작해 크래시 재기동 직후 봇이 무잠금 입력권을 갖는 일을 막는다.
 - **Bot-Wall 사다리 (`W0`–`W5`):** `wall-signatures.json`(버전·해시 고정)으로 탐지 즉시 입력 잠금 → 15s settle → interstitial 30s 대기 → 등록 커넥터 대체 → `TakeoverCard`(`UNIQUE(bot_run_id, site_etld1)`) → 30m 만료 시 `blocked_wall` + `NEEDS_YOU`. 솔버·스텔스·UA 위장 금지(`scripts/lint-bot-walls.mjs` 0건).
 
+개인 계정의 웹 로그인은 [계약 §26.10](CONTRACTS.md)을 따른다. 사용자가 직접 인증할 동안 봇의 입력과 관찰을 모두 중단한다. 보호된 인계가 불가능하면 작업을 멈춘다. 아래 자동 입력 절차는 계속 보류한다.
+
 ### 3.3 15단계 Opaque Credential Fill (`F-09`, `M-12`)
 - **Vault 키 보관·정적 AAD·Electron Main 단일 신뢰 경계 (`F-09`):** (보류, 2026-12-05: Electron 셸은 `c23a631e8`에서 제거됐다. 봇 브라우저와 Opaque Fill은 1차에 기능 표지로 닫고 `credential_fill`은 계속 거절하며, 경계는 옮길 때 설계 변경 절차로 다시 정한다. `CONTRACTS.md` §26.5, `design/SPEC/notes/ts-retirement-gap-closure.md` U6.) AES-256-GCM 암호·복호 순수 라이브러리(`vault-crypto.ts`; 초기 P3-2 경로는 `apps/server/src/security/vault-crypto.ts`이며 Wave 7 배선 시 `lint-electron-boundaries` 준수를 위해 공유 워크스페이스 패키지 `packages/security/src/vault-crypto.ts`로 승격)의 저장 시점 복호화 AAD는 정적 `VaultAadBinding`만 사용한다. 1회성 `(botId, botRunId, origin, urlSha256, elementSha256, policyEpoch, useId)` 결속은 `bot_approvals` CAS와 `VaultUses.claim(useId, ctx)`로 원자적 검증한다. `PolicyPort.getPolicyEpoch(botId)`는 `botId`를 명시 전달한다. Vault 마스터 키 보관(OS 키체인 언래핑)·암호화/복호화·CDP `Input.insertText` 및 직후 평문 `Buffer` 0-초기화는 Electron Main 단일 신뢰 실행기가 전담하며, Server는 암호문과 `VaultAadBinding` 메타데이터만 넘긴다(IPC 평문·키 직렬화 0; Electron Main 부재 시 fail-closed 거부).
 - **필수 프레임별 마스킹 (`M-12`):** 민감 필드가 활성화된 페이지에서 `redactScreenshot()`은 프레임별 `liveBoxes`와 `dpr`을 필수 요구하며, 둘 중 하나라도 누락되면 프레임을 전달하지 않고 fail-closed 차단한다.
@@ -153,6 +155,10 @@
 - **암호화 백업·복원 (`M-05`, `F-26`):** `VACUUM INTO` 온라인 스냅샷, `!includeVault` 기본 시 `vault/` 및 Chromium 쿠키·세션·`*-wal`/`*-shm` 제외, 암호문구 `>= 12` Unicode 코드포인트, 1 MiB 청크 AES-256-GCM + 고정 폭 바이너리 AAD(`bundle_id(8B) || chunk_index(4B BE) || is_final(1B)`). Desk 서버는 수명 내내 `<home>/desk.server.lock` 배타 잠금(POSIX `flock`, Windows `LockFileEx`)을 보유하며, 복원은 같은 잠금을 획득해 **서버 종료·열린 연결 0을 증명한 상태**에서 운영 DB 선행 `PRAGMA wal_checkpoint(TRUNCATE)` 후 동일 파일시스템의 스테이징 `<home>/desk.db`에 `CONTRACTS.md` §26.4의 5항목(`estop` 보존·`COALESCE` `policy_epoch` 상향·미결 승인/티켓 `void`·진행 중 credential/부작용 스텝 `uncertain`+`NEEDS_YOU`·루틴 `paused`)을 커밋·`wal_checkpoint(TRUNCATE)`·재열람 검증·스테이징 `-wal`/`-shm` 정리 후 기존 운영 `-wal`/`-shm` 제거 + 원자적 `rename()` + 디렉터리 `fsync`로 교체한다.
 
 ---
+
+### 4.4 개인 계정 연동 변경 기록
+
+2026-12-20 · #1999. PA01에서 조회·기기 자료·발송의 권한과 철회 조건을 분리했다. PA02~PA20은 계약 §26.10과 §28을 따른다. 기존 연결 성공만으로 봇 조회나 변경을 허용하지 않는다.
 
 ## 5. 패키지 범위, 아키텍처 결정 (`D1`–`D5`) 및 통합 검증 게이트 (`F-10`, `M-11`)
 

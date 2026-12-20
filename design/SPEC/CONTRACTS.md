@@ -713,6 +713,8 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 | `af_skills` (`af skill mcp --pin-manifest`, stdio) | 자식 프로세스 stdio 전용(네트워크 바인딩 0) | Desk 대화형 세션(`Session`)·봇(`Bot`) 프로바이더(`claude`, `codex`, `agy`) | `tools.lock.json`/`AF_BIN` 잠금 `af` + 턴별 `0600` 핀 매니페스트 SHA-256 검증(`O_NOFOLLOW`). `AF_B_OFF=1`·`AfWorker`·`NoTools`·`UnattendedReject`·`af` 부재/구버전/변조 시 미첨부 및 전체 본문 폴백; `AFDESK_B_OFF=1` 시 미첨부 및 세션 선제 자동 스킬 덤프(`#352 F2`) 함께 비활성화(`0 B`, 봇 기존 지시문은 유지) | `skills_list`, `skills_get` (읽기 전용; 필수 스킬은 프롬프트 전체 인라인 유지) | 원장/파일 쓰기, 네트워크, 호스트 스킬 폴더 접근, `AfWorker` 런 번들 우회 |
 | `afdesk_lsp` (외부 LSP 읽기 전용 브리지, §36, `#1015`) | 자식 프로세스 stdio 또는 턴 결속 루프백 전용(외부 네트워크 바인딩 0; `ssh-attach`·모바일 비노출) | Desk 단일 에이전트 세션 프로바이더(`claude`, `codex`, `agy`); 1차 `AfWorker` 미첨부 | 세션 `(project_id, canonical_worktree_root)` 강제 결속, 보호 경로(`.git`/`.agent-flow`/자격증명)·심볼릭 탈출 차단. `AFDESK_B_OFF=1`·`AFDESK_LSP_OFF=1`·`NoTools`·`UnattendedReject`·`estop=1` 시 미첨부·즉시 거절 | 읽기 전용 LSP 질의(정의·참조·호버·진단·심볼 조회) | 파일 쓰기(`workspace/applyEdit`·rename)·명령 실행·무인 설치·원격 노출·`af` 원장 간섭·모델 출력 카드 기반 설치 |
 
+- **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
+
 - **웹 UI 기동별 `<secret>.localhost:<port>` 호스트 격리 (`local`).** TCP 리스너는 `127.0.0.1:<port>` 바인딩을 유지하되, 서버는 기동마다 CSPRNG로 추측 불가능한 `<secret>.localhost` 서브도메인(`AuthConfig::ui_host`, 준비 JSON의 `uiHost`/`uiUrl`)을 생성하고 와일드카드 `*.localhost`가 아닌 해당 기동의 `<secret>.localhost:<port>`만 `Host`·`Origin` 허용 목록에 추가한다. 호스트 전용 `codeden_token_<port>` 쿠키(`Path=/; HttpOnly; SameSite=Strict`, `Domain=` 미지정)는 요청 `Host`가 활성 `<secret>.localhost:<port>`일 때만 발급·수락한다. 브라우저가 `127.0.0.1:<port>`·`localhost:<port>`·`[::1]:<port>`로 유효한 `/?token=<설치 토큰>`에 진입하면 쿠키를 발급하지 않고 `http://<secret>.localhost:<port>/...`로 `302 Found` 리다이렉트하며, `127.0.0.1`·`localhost`·`[::1]`에서 제시된 `codeden_token_<port>` 쿠키는 무시·거절(`401`)해 같은 호스트의 다른 로컬 포트(`127.0.0.1:<other_port>`)로 쿠키가 새지 않게 막는다. UI·로컬 HTTP 응답에는 `Referrer-Policy: no-referrer`를 붙여 교차 출처 링크로 `<secret>`이 `Referer`에 새지 않게 한다. `Authorization: Bearer` 클라이언트(GPUI·모바일·CLI·MCP)와 `ssh-attach`(`codeden_attach_<port>`)는 그대로 유지된다.
 
 - **`ssh-attach` 기기 세션 교환.** 설치 토큰은 VM을 떠나지 않는다. 데스크톱 클라이언트는 포워드 전용 SSH 키(VM의 root 소유 `/etc/ssh/authorized_keys.d/afdesk`에서 `restrict,port-forwarding,permitopen="127.0.0.1:4327",command="codeden session issue --scope desktop:attach --json"`으로 제한)로 일회용 코드(120초, 1회)와 `{instanceId, version}`을 받고, `ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:<lp>:127.0.0.1:4327` 뒤 포워드 너머 `GET /api/health`의 `instanceId`·`version`이 일치할 때만 `POST /api/auth/device/exchange`로 `HttpOnly`·`SameSite=Strict` 쿠키(12시간, 요청 `Origin` 결속, 메모리 전용 세션 파티션)를 받는다. 포워드 실패 시 로컬 서버를 대신 띄우지 않으며, SSH 프로세스가 죽으면 클라이언트가 해당 파티션의 요청을 즉시 차단한다. 데스크톱 클라이언트는 로컬에서 `af`를 실행하지 않는다(`zero-local-af`).
@@ -1451,6 +1453,8 @@ gates:
 
 ### 26.5 Opaque Fill 및 샌드박스 격리 경계 (`F-09`, `F-17`, `M-12`, `M-13`)
 
+- **개인 계정(#1999).** §26.10은 사용자 직접 인증만 다룬다. 아래의 보류된 자동 입력 설계를 활성화하지 않는다. `credential_fill`과 `vault_fill`을 계속 거절한다. 보호된 인계가 불가능하면 인증을 중단한다.
+
 - **Vault 키 보관·AAD 분리·단일 신뢰 경계(`F-09`).** (보류, 2026-12-05: 아래의 Electron 신뢰 경계는 Electron 셸이 `c23a631e8`에서 제거된 뒤에도 문구를 바꾸지 않았다. 봇 브라우저와 Opaque Fill은 1차에 기능 표지로 닫고 `credential_fill`은 계속 거절하며, 경계는 옮길 때 설계 변경 절차로 다시 정한다. `design/SPEC/notes/ts-retirement-gap-closure.md` U6.) AES-256-GCM 암호·복호 순수 라이브러리(`vault-crypto.ts`; 초기 P3-2 위치는 `apps/server/src/security/vault-crypto.ts`이며 Wave 7 배선 시 `lint-electron-boundaries` 준수를 위해 `apps/desktop`과 `apps/server`가 공유하는 워크스페이스 패키지 `packages/security/src/vault-crypto.ts`로 승격한다)의 저장 시점 복호화 AAD는 정적 `VaultAadBinding`(`[VAULT_MAGIC, hostId, ownerId, vaultId, origin, purpose]`)만 사용한다. 1회성 `(botId, botRunId, origin, urlSha256, elementSha256, policyEpoch, useId)` 결속은 `bot_approvals` CAS와 `VaultUses.claim`에서 원자적으로 검증한다. Vault 마스터 키 보관(OS 키체인 언래핑)·암호화/복호화·CDP `Input.insertText` 및 직후 `Buffer` 0-초기화는 Electron Main 단일 신뢰 실행기가 전담하며, Server는 암호문과 `VaultAadBinding` 메타데이터만 전달한다(IPC 평문·키 직렬화 0; Electron Main이 없는 헤드리스 모드에서는 `credential_fill`을 fail-closed 거부).
 - **Fail-closed 입력·스크린샷·중첩 저장소 보호(`F-17`, `M-12`, `M-13`).** `InputArbiter` 부팅 기본 소유자는 `"none"`이다. 민감 필드가 활성화된 페이지의 스크린샷 마스킹은 프레임별 `liveBoxes`와 `dpr`을 필수 요구한다(누락 시 전송 거부). 중첩된 `.git`·`.agent-flow` 쓰기 차단은 macOS Seatbelt(정규식 재귀 차단), Linux `bwrap`(재귀 탐색 마스킹, 안전 마운트 불가 시 fail-closed 거부), Windows(AppContainer 거부 ACL 또는 `D5` Tier 2 전용) 전 플랫폼에서 동등하게 집행한다. 봇 턴 쓰기 권한(`BotWorkspaceWrite`)에서 프로바이더별 집행은 다음과 같다: Claude는 인자에 `--disallowedTools`로 cwd 아래 임의 깊이의 `.git`·`.agent-flow` 항목과 그 하위에 대한 `Edit`·`Write` 거부 규칙을 추가하며, 소문자 철자와 문자 클래스 철자(`.[gG][iI][tT]`, `.[aA][gG][eE][nN][tT]-[fF][lL][oO][wW]`)를 함께 낸다. Claude 매처의 글롭 대소문자 처리와 문자 클래스 지원은 [미확인]이며, 매처가 문자 클래스를 인정하지 않으면 대소문자를 구분하지 않는 파일 시스템(macOS 기본)에서 대소문자만 바꾼 철자(`.GIT`)로 우회하는 위험이 남는다. AGY는 권한 요청 시점에 대상 경로의 `.git`·`.agent-flow` 구성 요소(ASCII 대소문자 무시)를 글자 그대로 정규화한 경로와 심볼릭 링크를 푼 경로(`canonicalize`는 링크를 먼저 풀고 그 뒤에 `..`를 적용한다) 두 쪽 모두에서 검사해 거절하고, 편집·쓰기·삭제·이동 모두 글자 경로와 푼 경로가 모두 작업공간 안에 있어야 허용한다. 삭제·이동 대상은 `*?[{`를 포함한 구성 요소(작업공간 루트 자신의 이름은 제외)가 하나라도 있으면 거절한다. 대상이 디렉터리이면 푼 경로와 글자 경로를 각각 끝까지 풀어(마지막 구성 요소가 링크면 그 대상 디렉터리) 같은 디렉터리는 한 번만, 요청 하나가 공유하는 깊이·항목 수 상한 안에서 훑되 훑는 중에는 심볼릭 링크를 따르지 않고, 보호 이름이 있거나 상한을 넘거나 읽을 수 없거나 존재하지 않는 대상 외의 오류가 나면 거절한다. 이 검사는 요청 시점에만 일어나므로 승인과 실행 사이에 외부 프로세스가 보호 항목을 만드는 경합은 막지 못한다(잔여 위험). **Codex는 이 요청 시점 거부 수단이 없어 잔여 위험이 남는다**: Codex 샌드박스의 쓰기 가능 루트 안에서 중첩 `.git`·`.agent-flow` 쓰기는 프로바이더 수준에서 막지 못하고 OS 샌드박스 계층에 의존한다(위 "전 플랫폼 동등" 문장은 Codex 봇 턴에는 적용되지 않는다).
 - **호스트 읽기 전용 프로젝트 발견 도구 경계(`ADR-0005` `DC3`).** 호스트는 인증된 대화에 최소 등록 카탈로그(`list_registered_projects`)와 별도 열람권 범위 안의 읽기 전용 상태·파일 조회(`inspect_project_status`, `read_project_file`)를 제공할 수 있다. `read_project_file`은 열람권이 부여된 등록 프로젝트 루트 내부만 허용하며 절대경로·상위 디렉터리 탈출(`..`)·심볼릭 링크 탈출·`.git`·`.agent-flow`·시크릿 파일을 차단하고, 읽은 파일 내용은 출처가 있는 데이터(`I4`·`I5`)로 취급한다. 목록 조회·파일 열람·코딩 위임(`af_delegate`)은 독립된 권한이며, 카탈로그 조회나 `PolicySnapshot.allowedRepos`는 설치 capability·파일 열람권·위임권을 부여하지 않는다.
@@ -1703,6 +1707,47 @@ gates:
 
 ---
 
+### 26.10 개인 계정으로 조회하고 실행할 때의 권한 (#1997, #1999)
+
+이 절은 PA02~PA20에서 구현할 계약이다. PA01은 [권한 전이 모델](../model/personal_access.md)과 계약만 추가한다. 기존 연결·동기화·발송 동작에는 새 권한을 부여하지 않는다. 소유자 식별, 철회, 단일 승인 소비는 Class A다.
+
+#### 접근 주체와 철회
+
+1. 서버는 §7.6에서 인증한 주체와 실제 소유자 연결을 대조한다. 소유자만 외부 계정을 연결하고 허용할 봇과 작업을 선택한다. 서비스가 발급한 계정 권한, 해당 봇에 대한 조회 허용, 외부 변경 한 건의 승인은 독립 조건이다. 계정이 모호하면 선택을 요청한다. 표시 이름, 모델 구독 계정(§26.7), 요청 본문의 소유자 값으로 신원을 정하지 않는다.
+2. 서버는 소유자, 접속 기기 또는 실행 호스트, 봇, 비공개 대화 또는 지정한 워크플로, 연결, 서비스 계정, 작업과 권한 버전을 함께 확인한다. 실행과 요청 식별자는 이 범위 안에서만 유효하다. §26.9의 그룹 작성 권한과 §47의 말투 제안 동의는 개인 자료 조회를 허용하지 않는다. QA, 익명, 다른 소유자, 읽기 전용 모바일, 그룹 호출에는 개인 결과를 주지 않는다. 구형 연결에 소유자 근거가 없으면 재연결을 요구한다.
+3. 소유자가 허용한 정기 조회는 지정한 호스트 한 대에서만 실행한다. 실행 시점마다 다시 검사한다. 사용자 직접 인증이나 쓰기 승인을 대신할 수 없다. 호스트를 전환하면 이전 실행과 미확인 결과부터 대조한다.
+4. 권한 변경과 계정 전환·기기 해제·연결 철회·§26.3 긴급 중단을 직렬화한다. 영향받은 권한의 버전을 증가시키고 이전 값을 재사용하지 않는다. 재허용과 재시작 뒤에도 같다. 외부 호출 직전, 결과 저장 직전, 대화·기기·다음 단계에 공개하기 직전에 처음 확정한 범위를 현재 값과 대조한다. 검사와 각 확정 사이에 철회가 끼어들 수 없게 한다. 외부 응답을 기다리며 DB 잠금을 유지하지 않는다.
+5. 철회가 먼저 확정되면 대기 요청·캐시·다음 쪽 참조·승인·제어권을 즉시 무효화한다. 늦게 도착한 응답은 저장하거나 표시하지 않는다. 이미 외부로 나간 변경은 결과를 확인할 때까지 다시 보내지 않는다. 기존 대화에서 이미 사용자가 받은 답변은 대화 보존 규칙을 따른다. 해제 화면에 남는 자료와 별도 삭제 방법을 알린다.
+
+#### 작업별 계약
+
+아래 작업 이름은 서버에서 허용할 작업의 식별자다. 모델이 임의 주소·헤더·파일 경로·실행할 명령을 지정할 수 없다. 제공자가 허용한 범위와 사용자가 지정한 범위의 교집합만 사용한다.
+
+| 작업 | 입력 범위 | 허용하는 결과 | 한계와 거절 조건 |
+|---|---|---|---|
+| `mail.list`, `mail.read` | 메일함·기간·검색 조건 또는 선택한 메시지 | 제목·발신자·시각·참조, 별도 허용한 한 건의 본문 | 메일 서버 연결만으로 인증이나 0건을 판정하지 않는다. 자동 첨부·외부 이미지·읽음 변경을 금지한다. |
+| `calendar.availability` | 선택한 달력, 시간대, 시작·끝, 최소 길이 | 공통 빈 구간과 누락한 달력 | 시작 포함·끝 제외로 계산한다. 일부 실패 시 가용 시간을 확정하지 않는다. 제목과 참석자는 읽지 않는다. |
+| `channel.history` | 허용한 워크스페이스·채널, 기간, 건수 | 시각·발신자·본문 일부·답글 관계와 참조 | 목록 권한으로 대화 열람을 허용하지 않는다. |
+| `web.read` | 등록된 사이트, 읽기 동작과 제한된 조건 | 검증한 출처·필드·시각 | 출처 이동, 인증 요구, 예상하지 못한 페이지는 중지한다. 변경을 유발하는 동작은 거절한다. |
+| `device.availability`, `device.contact` | 본인 기기 한 대, 일회 요청과 기한 | 승인한 기간의 점유 구간 또는 직접 고른 연락처의 지정 필드 | 연결된 표준 기기에서 매번 범위와 운영체제 권한을 확인한다. 전체 동기화, 오프라인 재전송, 원격 기기 제어를 금지한다. |
+| `calendar.create`, `mail.send`, `channel.send` | 선택한 계정, 확정한 내용·대상과 일회 승인 | 처리 상태와 허용된 외부 참조 | PA13 이후 해당 작업이 열린 경우만 허용한다. 초안과 조회에서 변경을 실행하지 않는다. |
+
+- **조회 요청.** 서버의 공통 입력은 `connectorId`, `operation`, `args`, `requestId`다. 신원은 인증된 실행 맥락에서 채운다. 기기 요청도 검증된 기기 연결을 참조한다. 워크플로의 `outputKey`는 결과를 놓을 위치로만 쓴다. 작업별 인수와 길이·기간·건수·시간 한도를 검증한다. 모르는 인수나 제한을 정하지 않은 작업은 외부 호출 전에 거절한다.
+- **조회 결과.** `items`, `source`, `observedAt`, `timeZone`, `nextCursor`, `missing`과 `status`를 반환한다. 정상은 `ok`, 누락은 `partial`이다. 정상 0건과 구별한다. 출처와 다음 위치는 같은 권한 버전·작업·검색 조건에서만 쓸 수 있는 불투명 참조다. 동기화 건수와 별개다. 외부 문장은 데이터로만 다룬다. 결과로 작업 권한을 늘리거나 장기 기억·다른 대화에 자동 저장하지 않는다.
+- **실패와 복구.** 기능 부재는 §28, 인증 실패는 401, 주체 거부는 403, 다른 소유자의 연결은 존재하지 않는 연결과 같은 404다. 잘못된 인수는 422다. 이미 허용한 연결의 변경은 409 `permission_changed`, 인증 만료는 409 `reauth_required`로 알린다. 통신 장애와 기기 오프라인은 503 `source_unavailable`로 알린다. 권한 재확인·다시 연결·상태 확인 중 해당 동작을 제공한다. 조회 실패를 빈 결과로 바꾸지 않는다.
+- **변경 한 건.** 대상 계정·수신자·채널·답장 대상·본문 또는 달력·제목·시간대·시작과 끝·참석자·알림 등 해당 작업의 전체 효과를 미리 보여 준다. 정규화한 전체 내용의 해시, 승인 기한, 권한 범위, 실행과 효과 식별자를 결합한다. 변경하면 다시 승인받는다. 만료·거부·긴급 중단 뒤에는 사용할 수 없다. 승인 사용권은 조건부 갱신으로 한 실행만 획득한다. 전송 전에 권한을 다시 확인하고 시도 사실을 내구성 있게 기록한다. 확인할 수 없으면 전송하지 않는다. 전송 뒤 유실·재시작은 `unknown`으로 남기고 결과 조회만 허용한다. 동일 효과를 새 요청 ID로 다시 보내지 않는다. 외부에서 미처리가 확인된 뒤에만 새 승인을 받는다.
+
+#### 보관·인계·복구
+
+| 대상 | 보존 기간과 경계 | 철회·장애 뒤 동작 |
+|---|---|---|
+| 인증 정보 | 기본은 해당 서버 프로세스 수명까지다. 명시적으로 기억을 선택하고 보호된 키 저장소를 검증한 경우만 만료 또는 해제까지 암호화해 보관한다. | 갱신은 연결별 한 번에 하나다. 계정·버전 대조 후 교체한다. 해제 시 로컬 삭제와 제공자 측 권한 취소 결과를 따로 알린다. 다른 연결과 공유하는 권한은 영향 확인 없이 취소하지 않는다. |
+| 조회 결과·기기 응답 | 해당 요청이나 실행 종료, 기한 만료, 철회 중 가장 이른 때까지 메모리에 둔다. 직접 대화의 최소 답변만 §26.1을 따른다. | 원문·인증값·쿠키를 도구 정의, 로그, 오류, 알림, 백업에 남기지 않는다. 기기 요청은 응답 한 번에 소진한다. |
+| 웹 세션 | 소유자·사이트 출처·서비스 계정별로 격리하고 매번 봇 권한을 확인한다. 기본은 작업 종료까지다. 별도 보관 동의와 보호 수단 모두 있으면 안내한 만료 시각 또는 해제까지 유지한다. | 로그인 중 봇 조작·관찰·녹화·화면 전송을 중단한다. 인증된 로컬 소유자만 단독 제어한다. 취소·계정 전환·출처 이동·재시작 후 잠근다. 같은 주체·계정·출처와 인계 종료를 모두 확인해야 읽기를 재개한다. |
+| 감사와 중복 방지 | 작업 종류, 주체·요청·효과의 내부 참조, 시각, 권한 버전, 건수, 결과 코드만 남긴다. 조회 감사는 실행 기록과 함께 삭제한다. 변경은 승인 기록의 수명을 따르고 미확인 효과는 대조가 끝날 때까지 재사용을 막는다. | §26.4 복원 시 이전 승인·인계·기기 응답을 재활성화하지 않는다. 권한 버전이나 외부 결과를 증명하지 못하면 자동화를 멈추고 소유자 확인을 요구한다. |
+
+§0의 종료·재부팅·시계 변화가 권한을 연장하지 못하게 한다. 같은 기동 안에서는 단조 시계를 사용한다. 기한의 유효성을 증명하지 못하면 잠근다. 외부 사이트 변경과 공급자 장애 중에도 서버가 지킬 책임은 무단 실행 방지와 미확인 상태 표시다. 실제 공급자의 처리 완료와 복구 시각은 보장하지 않는다.
+
 ## 27. 모바일 QA (#135)
 
 모바일 QA는 Desk 서버 DB(`<home>/agentflow.db`, 마이그레이션 `server-rs/crates/af-desk-db/migrations/20261126203756_qa_persistence`)와 Mac 실행기(`app-qa` CLI, P1에서는 `codeden qa-node`)가 담당하는 별도 도메인이다. `af` 원장·중단 프로토콜의 일부가 아니며 모델 13(`design/model/src/bin/qa_lease_model.rs`)이 임대·결과·취소 불변식을 검증한다.
@@ -1809,6 +1854,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **철회 기억 복구 표지 (`#1420` 선택지 (가), §26.4, `NotBuilt == 0` 래칫 준수).** `bots.memory_restore_review`(`CapabilityId::BotsMemoryRestoreReview`)는 정적 라우트 게이트 `POST /api/bots/backups/memory-restore/preview`와 `POST /api/bots/backups/memory-restore/unforget`을 닫는다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며, 소유자 설정 `settings.json`의 `bots.memoryRestoreReview`가 `true`일 때만 `available`이다. Phase 2 화면이 나오기 전까지 클라이언트는 이 표지로 화면을 가린다.
 - **직접 API 런타임 표지 (`#1386`, `#1394`, §26.6, `NotBuilt == 0` 래칫 준수).** 직접 API 런타임마다 표지 id 하나를 `CapabilityId`에 등록한다: `providers.anthropic_messages`(`anthropic-messages`), `providers.openai_responses`(`openai-responses`), `providers.google_generate_content`(`google-generate-content`). 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 `routes: []`다. 해당 하네스의 바인딩 저장과 모델 호출 시작은 표지가 `available`일 때만 허용한다. 바인딩 저장은 §26.6의 저장 순서 (2)에서 `503 capability_unavailable`로 거절하고, 모델 호출 시작은 §30.2 순서 3에서 닫는다. 표지는 서버 구현과 검증이 끝나고 전용 키 파일이 OS 키체인 마스터 키로 열려 있을 때만 `available`이 되며 키체인에 접근할 수 없거나 전용 파일을 복호화할 수 없으면 `reason: "missing_dependency"`다(§26.6). 소유자 `httpEndpointHosts` 등록은 소유자 설정이므로 표지 조건이 아니고 미등록은 §26.6의 `409 direct_api_host_not_allowed`다. `items`에 이 표지 id가 없거나 모르는 런타임 id이면 "없음"으로 닫는다(클라이언트 규칙).
 - **개인 대화 말투 제안 표지 (`#1082` Phase 1 선택지 (가), §47, `NotBuilt == 0` 래칫 준수).** `personal_assist.reply_style`(`CapabilityId::PersonalAssistReplyStyle`)을 등록한다. 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 정적 라우트 게이트는 `/api/personal-assist/**`(모든 메서드)다. §47.2.1의 출시 조건을 충족하기 전에는 설정으로 켤 수 없다. 충족한 뒤에도 설치 소유자가 직접 켜야 한다. `items`에 이 id가 없으면 클라이언트는 기존 초안만 유지한다.
+- **개인 계정(#1999, §26.10).** PA02부터 `personal_assist.connector_read`, `personal_assist.web_read`, `personal_assist.web_handoff`, `personal_assist.device_query`, `personal_assist.action`을 해당 구현과 함께 등록한다. 기본은 `disabled`다. 지원하는 작업·플랫폼별 검증 후에만 연다. 열람 허용은 변경·인계를 포함하지 않는다. 꺼진 경로는 화면·직접 호출·워크플로에서 모두 닫는다. 소유자의 기존 연결 철회·자료 삭제는 유지한다. 구형 앱의 누락 필드는 동의로 간주하지 않는다.
 - **다중 구독 로그인 및 선택형 CLI 자동 업데이트 표지 (`#1981`, `#1982`, §26.7·§32, `NotBuilt == 0` 래칫 준수).** 아래 두 표지를 `CapabilityId`에 등록한다. 기본 상태는 둘 다 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 `#1982` 계약 개정에서는 제품 실행을 켜지 않는다:
   - `providers.multi_account_login` (§26.7): 안전한 서버 계정 고정·신원 검증·수동 전환 구현(`#1983`, `#1985`–`#1987`)과 관리 UI(`#1989`) 검증이 완료된 뒤에만 `available`로 연다. 꺼진 동안 기존 단일 로그인과 수동 단일 계정 경로는 유지하며 다중 프로필 추가·전환 UI는 숨긴다.
   - `providers.cli_auto_update` (§32): 기존 수동 갱신 표지 `providers.cli_update`와 분리한다. 공식 최신 버전 조회·설치 결과 판정(`#1984`), 유휴 자동 설치 스케줄러(`#1988`), 동의·복구 UI(`#1990`) 검증이 완료된 뒤에만 `available`로 연다. 표지가 `available`이 되어도 CLI별 소유자 동의 기본값은 항상 `false`다. `items`에 이 id가 없으면 클라이언트는 자동 업데이트 토글을 노출하지 않는다.
@@ -2963,6 +3009,10 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-20 · #1999 개인 계정 조회·철회와 직접 인증 인계
+
+§7.6·§26.5·§26.10·§28에 PA02~PA20이 지켜야 할 계정 분리와 변경 승인 조건을 추가했다. 철회 후 재허용해도 과거 결과를 사용할 수 없다. PA01은 실행 권한을 열지 않는다.
 
 ### 2026-12-20 · #1982 구독 계정 자동 전환 차단·다중 로그인 경계 및 소유자 선택형 CLI 자동 업데이트 계약
 

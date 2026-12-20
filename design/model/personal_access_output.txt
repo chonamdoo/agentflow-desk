@@ -1,0 +1,17 @@
+All states=427 transitions=1180 violations=0
+Save states=427 transitions=1180 violations=1
+  stale_save BeginRead -> Revoke -> Regrant -> Reply
+Show states=427 transitions=1201 violations=1
+  stale_display BeginRead -> Reply -> Revoke -> Regrant -> Publish
+Claim states=427 transitions=1276 violations=1
+  double_claim ClaimA -> ClaimB
+Send states=427 transitions=1270 violations=1
+  stale_dispatch ClaimA -> Revoke -> Dispatch
+Retry states=427 transitions=1212 violations=1
+  duplicate_effect ClaimA -> Dispatch -> LostResponse -> Retry
+Origin states=427 transitions=1208 violations=1
+  wrong_session Handoff -> Redirect -> Resume
+ResumeOwner states=427 transitions=1306 violations=1
+  wrong_session SwitchAccount -> Resume
+Lock states=427 transitions=1446 violations=1
+  private_frame Revoke -> Observe
