@@ -10,6 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use af_desk_db::DeskDb;
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::features::browser_core::policy::validate_ssrf_url;
+use af_desk_server::features::browser_core::public_read::{
+    ExtractedFieldSchema, ExtractedFieldSpec, ExtractionOutcome, PublicReadAction,
+    PublicSitePolicy, RawDomExtraction, SiteRateLimit, classify_extraction_outcome,
+    detect_block_screen, matches_allowed_path, validate_public_site_policy,
+};
 use af_desk_server::features::browser_core::redaction::{
     RedactionError, validate_screenshot_redaction,
 };
@@ -219,6 +224,29 @@ fetch('http://127.0.0.1:{other_port}/beacon').catch(() => {{}});
                             r#"<section id="new-layout"><div class="card">Changed DOM</div></section>"#
                                 .to_string(),
                         ),
+                        "/catalog/drift-items" => (
+                            "Broken Item Selector",
+                            r#"<main id="catalog"><div class="renamed-card"><span>Gamma</span></div></main>"#
+                                .to_string(),
+                        ),
+                        "/catalog/with-iframe" => (
+                            "Catalog With External Embed",
+                            format!(
+                                r#"<main id="catalog">
+<iframe src="http://127.0.0.1:{other_port}/embed"></iframe>
+<div class="item"><h2 class="title">Embed Safe</h2><span class="price">$12</span></div>
+</main>"#
+                            ),
+                        ),
+                        "/catalog/popup" => (
+                            "Popup Attempt",
+                            format!(
+                                r#"<main id="catalog">
+<div class="item"><h2 class="title">Popup Item</h2><span class="price">$9</span></div>
+</main>
+<script>window.open('http://127.0.0.1:{other_port}/popup-steal', '_blank');</script>"#
+                            ),
+                        ),
                         "/catalog/login" => (
                             "Sign in to your account",
                             r#"<form><input type="password" autocomplete="current-password" /></form>"#
@@ -423,6 +451,7 @@ async fn personal_browser_read_end_to_end_and_policy_guards() {
     }
 
     let has_chrome = snap["capabilities"]["items"]["bots.browser"]["state"] == "available";
+    assert!(has_chrome, "headless Chrome is required for PA11 E2E test");
     harness.server.allow_test_bot_fixture_port(fixture.port);
 
     let bot_id = "bot-pa11-web";
@@ -470,6 +499,7 @@ async fn personal_browser_read_end_to_end_and_policy_guards() {
             "extractedFieldSchema": {
                 "containerSelector": "#catalog",
                 "itemSelector": ".item",
+                "emptyStateSelector": ".empty-state",
                 "maxItems": 10,
                 "fields": [
                     { "name": "title", "selector": ".title", "required": true, "maxLen": 200 }
@@ -585,7 +615,7 @@ async fn personal_browser_read_end_to_end_and_policy_guards() {
         RedactionError::MissingLiveBoxes
     );
 
-    if has_chrome {
+    {
         let (st, list_body) = harness
             .req(
                 Method::POST,
@@ -706,6 +736,55 @@ async fn personal_browser_read_end_to_end_and_policy_guards() {
         assert_eq!(drift_body["error"]["code"], "schema_drift");
         assert_eq!(drift_body["outcome"], "schema_drift");
 
+        let (st, drift_items_body) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/web",
+                Some(json!({
+                    "botId": bot_id,
+                    "siteId": "public-catalog",
+                    "action": "list",
+                    "url": fixture.url("/catalog/drift-items")
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{drift_items_body}");
+        assert_eq!(drift_items_body["error"]["code"], "schema_drift");
+        assert_eq!(drift_items_body["outcome"], "schema_drift");
+
+        let (st, iframe_body) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/web",
+                Some(json!({
+                    "botId": bot_id,
+                    "siteId": "public-catalog",
+                    "action": "list",
+                    "url": fixture.url("/catalog/with-iframe")
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{iframe_body}");
+        assert_eq!(iframe_body["outcome"], "ok");
+        assert_eq!(iframe_body["items"][0]["title"], "Embed Safe");
+        assert_eq!(other_origin.hits.load(Ordering::SeqCst), 0);
+
+        let (st, popup_body) = harness
+            .req(
+                Method::POST,
+                "/api/personal-connections/web",
+                Some(json!({
+                    "botId": bot_id,
+                    "siteId": "public-catalog",
+                    "action": "list",
+                    "url": fixture.url("/catalog/popup")
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{popup_body}");
+        assert_eq!(popup_body["error"]["code"], "tab_navigation_blocked");
+        assert_eq!(other_origin.hits.load(Ordering::SeqCst), 0);
+
         let (st, auth_body) = harness
             .req(
                 Method::POST,
@@ -816,22 +895,20 @@ async fn personal_browser_read_end_to_end_and_policy_guards() {
     db.set_estop(true).expect("enable estop");
     drop(db);
 
-    if has_chrome {
-        let (estop_st, estop_body) = harness
-            .req(
-                Method::POST,
-                "/api/personal-connections/web",
-                Some(json!({
-                    "botId": bot_id,
-                    "siteId": "public-catalog",
-                    "action": "list",
-                    "url": fixture.url("/catalog")
-                })),
-            )
-            .await;
-        assert_eq!(estop_st, StatusCode::CONFLICT, "{estop_body}");
-        assert_eq!(estop_body["error"]["code"], "estop_active");
-    }
+    let (estop_st, estop_body) = harness
+        .req(
+            Method::POST,
+            "/api/personal-connections/web",
+            Some(json!({
+                "botId": bot_id,
+                "siteId": "public-catalog",
+                "action": "list",
+                "url": fixture.url("/catalog")
+            })),
+        )
+        .await;
+    assert_eq!(estop_st, StatusCode::CONFLICT, "{estop_body}");
+    assert_eq!(estop_body["error"]["code"], "estop_active");
 
     let db = DeskDb::open(&harness.data_dir.join("agentflow.db"), None).expect("open db");
     db.set_estop(false).expect("disable estop");
@@ -859,4 +936,95 @@ async fn personal_browser_read_end_to_end_and_policy_guards() {
     assert_eq!(missing_body["error"]["reason"], "missing_dependency");
 
     harness.shutdown().await;
+}
+
+#[test]
+fn public_read_policy_unit_invariants() {
+    let mut site = PublicSitePolicy {
+        site_id: "docs-site".to_string(),
+        origin: "https://docs.example.com".to_string(),
+        allowed_path_patterns: vec!["/catalog".to_string(), "/items/*".to_string()],
+        allowed_read_actions: vec![PublicReadAction::List],
+        extracted_field_schema: ExtractedFieldSchema {
+            container_selector: "#catalog".to_string(),
+            item_selector: Some(".item".to_string()),
+            empty_state_selector: None,
+            fields: vec![ExtractedFieldSpec {
+                name: "title".to_string(),
+                selector: ".title".to_string(),
+                required: true,
+                max_len: 120,
+            }],
+            max_items: 10,
+        },
+        rate_limit: SiteRateLimit {
+            max_calls: 10,
+            window_secs: 60,
+        },
+        automation_allowed: true,
+    };
+    assert!(validate_public_site_policy(&site, false).is_err());
+    site.extracted_field_schema.empty_state_selector = Some(".empty".to_string());
+    assert_eq!(
+        validate_public_site_policy(&site, false).expect("valid site"),
+        "https://docs.example.com"
+    );
+
+    assert!(matches_allowed_path(
+        "/catalog",
+        &site.allowed_path_patterns
+    ));
+    assert!(matches_allowed_path(
+        "/items/42",
+        &site.allowed_path_patterns
+    ));
+    assert!(!matches_allowed_path(
+        "/items/../admin",
+        &site.allowed_path_patterns
+    ));
+    assert!(!matches_allowed_path(
+        "/items/%2e%2e/admin",
+        &site.allowed_path_patterns
+    ));
+
+    let fields: Vec<_> = site.extracted_field_schema.fields.iter().collect();
+    assert!(matches!(
+        classify_extraction_outcome(
+            PublicReadAction::List,
+            &site.extracted_field_schema,
+            &fields,
+            RawDomExtraction {
+                container_found: true,
+                empty_state_found: false,
+                items: Vec::new(),
+            },
+        ),
+        ExtractionOutcome::SchemaDrift { .. }
+    ));
+    assert_eq!(
+        classify_extraction_outcome(
+            PublicReadAction::List,
+            &site.extracted_field_schema,
+            &fields,
+            RawDomExtraction {
+                container_found: true,
+                empty_state_found: true,
+                items: Vec::new(),
+            },
+        ),
+        ExtractionOutcome::Empty
+    );
+
+    let long_article = format!(
+        "{} access denied troubleshooting guide",
+        "word ".repeat(300)
+    );
+    assert_eq!(
+        detect_block_screen(Some(200), "Troubleshooting Guide", &long_article),
+        None
+    );
+    assert_eq!(
+        detect_block_screen(Some(403), "Forbidden", "Access denied"),
+        Some("http:403-forbidden")
+    );
 }

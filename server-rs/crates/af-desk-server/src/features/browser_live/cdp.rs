@@ -143,10 +143,13 @@ pub(super) struct ReadOnlyGuardStats {
     pub blocked_path_count: u64,
     pub blocked_document_cross_origin: Option<String>,
     pub blocked_document_path: Option<String>,
+    pub blocked_new_tab: Option<String>,
     pub last_document_status: Option<u16>,
 }
 
 struct ReadOnlyNetworkGuard {
+    primary_target_id: String,
+    main_frame_id: Option<String>,
     allowed_origin: String,
     allowed_path_patterns: Vec<String>,
     stats: ReadOnlyGuardStats,
@@ -1043,9 +1046,29 @@ impl LiveCdpClient {
         allowed_path_patterns: Vec<String>,
     ) -> LiveBrowserResult<()> {
         let (_, session_id) = self.resolve_tab_session(None).await?;
+        let primary_target_id = {
+            let state = self.shared.lock().await;
+            state
+                .tabs
+                .iter()
+                .find(|t| t.session_id == session_id)
+                .map(|t| t.target_id.clone())
+                .unwrap_or_default()
+        };
+        let main_frame_id = self
+            .send("Page.getFrameTree", json!({}), Some(session_id.clone()))
+            .await
+            .ok()
+            .and_then(|v| {
+                v["frameTree"]["frame"]["id"]
+                    .as_str()
+                    .map(ToString::to_string)
+            });
         {
             let mut state = self.shared.lock().await;
             state.read_only_guard = Some(ReadOnlyNetworkGuard {
+                primary_target_id,
+                main_frame_id,
                 allowed_origin,
                 allowed_path_patterns,
                 stats: ReadOnlyGuardStats::default(),
@@ -1058,14 +1081,39 @@ impl LiveCdpClient {
                 None,
             )
             .await;
-        self.send("Network.enable", json!({}), Some(session_id.clone()))
-            .await?;
-        self.send(
-            "Fetch.enable",
-            json!({ "patterns": [{ "urlPattern": "*" }] }),
-            Some(session_id),
-        )
-        .await?;
+        if let Err(err) = self
+            .send(
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": true,
+                    "flatten": true,
+                }),
+                None,
+            )
+            .await
+        {
+            self.shared.lock().await.read_only_guard = None;
+            return Err(err);
+        }
+        if let Err(err) = self
+            .send("Network.enable", json!({}), Some(session_id.clone()))
+            .await
+        {
+            self.disable_read_only_guard().await;
+            return Err(err);
+        }
+        if let Err(err) = self
+            .send(
+                "Fetch.enable",
+                json!({ "patterns": [{ "urlPattern": "*" }] }),
+                Some(session_id),
+            )
+            .await
+        {
+            self.disable_read_only_guard().await;
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -1081,6 +1129,17 @@ impl LiveCdpClient {
 
     pub(super) async fn disable_read_only_guard(&self) {
         self.shared.lock().await.read_only_guard = None;
+        let _ = self
+            .send(
+                "Target.setAutoAttach",
+                json!({
+                    "autoAttach": false,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true,
+                }),
+                None,
+            )
+            .await;
         if let Ok((_, session_id)) = self.resolve_tab_session(None).await {
             let _ = self
                 .send("Fetch.disable", json!({}), Some(session_id.clone()))
@@ -1107,6 +1166,7 @@ impl LiveCdpClient {
         };
         let targets = self.send("Target.getTargets", json!({}), None).await?;
         let mut disallowed_url = None;
+        let mut closed_ids = Vec::new();
         if let Some(items) = targets["targetInfos"].as_array() {
             for info in items {
                 if info["type"].as_str() != Some("page") {
@@ -1132,7 +1192,12 @@ impl LiveCdpClient {
                 let _ = self
                     .send("Target.closeTarget", json!({ "targetId": target_id }), None)
                     .await;
+                closed_ids.push(target_id.to_string());
             }
+        }
+        if !closed_ids.is_empty() {
+            let mut state = self.shared.lock().await;
+            state.tabs.retain(|t| !closed_ids.contains(&t.target_id));
         }
         Ok(disallowed_url)
     }
@@ -1460,6 +1525,87 @@ impl CdpConnection {
             self.shared.lock().await.decision_epoch += 1;
         }
         match method {
+            "Page.windowOpen" => {
+                let open_url = params.get("url").and_then(Value::as_str).unwrap_or("");
+                let mut state = self.shared.lock().await;
+                if let Some(guard) = state.read_only_guard.as_mut() {
+                    let allowed = open_url == "about:blank"
+                        || (canonicalize_http_origin(open_url)
+                            .ok()
+                            .is_some_and(|o| o == guard.allowed_origin)
+                            && url::Url::parse(open_url).ok().is_some_and(|u| {
+                                matches_allowed_path(u.path(), &guard.allowed_path_patterns)
+                            }));
+                    if !allowed && guard.stats.blocked_new_tab.is_none() {
+                        guard.stats.blocked_new_tab = Some(open_url.to_string());
+                    }
+                }
+            }
+            "Target.attachedToTarget" => {
+                let Some(attached_session) = params.get("sessionId").and_then(Value::as_str) else {
+                    return;
+                };
+                let info = &params["targetInfo"];
+                let target_id = info["targetId"].as_str().unwrap_or("");
+                let target_type = info["type"].as_str().unwrap_or("");
+                let target_url = info["url"].as_str().unwrap_or("about:blank");
+                let action = {
+                    let mut state = self.shared.lock().await;
+                    if let Some(guard) = state.read_only_guard.as_mut() {
+                        if target_id == guard.primary_target_id {
+                            None
+                        } else if target_type == "page" {
+                            if guard.stats.blocked_new_tab.is_none() {
+                                guard.stats.blocked_new_tab = Some(target_url.to_string());
+                            }
+                            Some(false)
+                        } else {
+                            Some(true)
+                        }
+                    } else {
+                        None
+                    }
+                };
+                match action {
+                    Some(false) => {
+                        self.sequence += 1;
+                        let close_cmd = json!({
+                            "id": self.sequence,
+                            "method": "Target.closeTarget",
+                            "params": { "targetId": target_id },
+                        });
+                        let _ = self
+                            .socket
+                            .send(Message::Text(close_cmd.to_string().into()))
+                            .await;
+                    }
+                    Some(true) => {
+                        self.sequence += 1;
+                        let fetch_cmd = json!({
+                            "id": self.sequence,
+                            "method": "Fetch.enable",
+                            "params": { "patterns": [{ "urlPattern": "*" }] },
+                            "sessionId": attached_session,
+                        });
+                        let _ = self
+                            .socket
+                            .send(Message::Text(fetch_cmd.to_string().into()))
+                            .await;
+                        self.sequence += 1;
+                        let resume_cmd = json!({
+                            "id": self.sequence,
+                            "method": "Runtime.runIfWaitingForDebugger",
+                            "params": {},
+                            "sessionId": attached_session,
+                        });
+                        let _ = self
+                            .socket
+                            .send(Message::Text(resume_cmd.to_string().into()))
+                            .await;
+                    }
+                    None => {}
+                }
+            }
             "Fetch.requestPaused" => {
                 let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
                     return;
@@ -1469,14 +1615,18 @@ impl CdpConnection {
                 };
                 let req_method = params["request"]["method"]
                     .as_str()
-                    .unwrap_or("GET")
-                    .to_ascii_uppercase();
+                    .map(str::to_ascii_uppercase);
                 let req_url = params["request"]["url"].as_str().unwrap_or("");
                 let resource_type = params["resourceType"].as_str().unwrap_or("");
+                let frame_id = params.get("frameId").and_then(Value::as_str);
                 let allow = {
                     let mut state = self.shared.lock().await;
                     if let Some(guard) = state.read_only_guard.as_mut() {
-                        if req_method != "GET" && req_method != "HEAD" {
+                        let is_main_frame = match (frame_id, guard.main_frame_id.as_deref()) {
+                            (Some(f), Some(m)) => f == m,
+                            _ => resource_type == "Document",
+                        };
+                        if !matches!(req_method.as_deref(), Some("GET" | "HEAD")) {
                             guard.stats.blocked_mutating_count += 1;
                             false
                         } else if req_url == "about:blank" {
@@ -1488,13 +1638,14 @@ impl CdpConnection {
                             if !origin_ok {
                                 guard.stats.blocked_cross_origin_count += 1;
                                 if resource_type == "Document"
+                                    && is_main_frame
                                     && guard.stats.blocked_document_cross_origin.is_none()
                                 {
                                     guard.stats.blocked_document_cross_origin =
                                         Some(req_url.to_string());
                                 }
                                 false
-                            } else if resource_type == "Document" {
+                            } else if resource_type == "Document" && is_main_frame {
                                 let path_ok = url::Url::parse(req_url).ok().is_some_and(|u| {
                                     matches_allowed_path(u.path(), &guard.allowed_path_patterns)
                                 });

@@ -325,6 +325,13 @@ pub fn validate_public_site_policy(
             reason: "list_action_requires_item_selector",
         });
     }
+    if site.allowed_read_actions.contains(&PublicReadAction::List)
+        && schema.empty_state_selector.is_none()
+    {
+        return Err(PublicReadPolicyError::InvalidSitePolicy {
+            reason: "list_action_requires_empty_state_selector",
+        });
+    }
     if schema.max_items == 0 || schema.max_items > MAX_EXTRACTED_ITEMS {
         return Err(PublicReadPolicyError::InvalidSitePolicy {
             reason: "invalid_max_items",
@@ -423,7 +430,13 @@ pub fn detect_block_screen(
         }
     }
     let title_lower = title.to_ascii_lowercase();
-    let text_lower = text.to_ascii_lowercase();
+    let text_trimmed = text.trim();
+    let short_body = text_trimmed.len() <= 1024;
+    let text_lower = if short_body {
+        text_trimmed.to_ascii_lowercase()
+    } else {
+        String::new()
+    };
     for (needle, signal) in [
         ("access denied", "text:access-denied"),
         ("you have been blocked", "text:blocked"),
@@ -431,7 +444,7 @@ pub fn detect_block_screen(
         ("too many requests", "text:rate-limited"),
         ("automated access", "text:automated-access-blocked"),
     ] {
-        if title_lower.contains(needle) || text_lower.contains(needle) {
+        if title_lower.contains(needle) || (short_body && text_lower.contains(needle)) {
             return Some(signal);
         }
     }
@@ -469,6 +482,15 @@ pub fn classify_extraction_outcome(
         };
     }
     if raw.items.is_empty() {
+        if action == PublicReadAction::List {
+            if schema.empty_state_selector.is_some() && raw.empty_state_found {
+                return ExtractionOutcome::Empty;
+            }
+            return ExtractionOutcome::SchemaDrift {
+                reason: "empty_state_marker_missing",
+                missing_fields: Vec::new(),
+            };
+        }
         if schema.empty_state_selector.is_some() && !raw.empty_state_found {
             return ExtractionOutcome::SchemaDrift {
                 reason: "empty_state_marker_missing",

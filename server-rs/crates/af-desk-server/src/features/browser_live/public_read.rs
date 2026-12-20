@@ -233,12 +233,6 @@ pub async fn handle_public_web_read(ctx: &Batch3Context<'_>) -> Response<Full<By
         );
     }
 
-    if let Err(err) =
-        manager.check_and_record_public_read_call(&policy.bot_id, &site.site_id, &site.rate_limit)
-    {
-        return live_error_response(err, ctx.csp_host, ctx.skip_csp);
-    }
-
     if !manager.has_browser_binary() {
         return live_error_response(
             LiveBrowserError::unavailable(
@@ -280,6 +274,12 @@ pub async fn handle_public_web_read(ctx: &Batch3Context<'_>) -> Response<Full<By
         }
     }
 
+    if let Err(err) =
+        manager.check_and_record_public_read_call(&policy.bot_id, &site.site_id, &site.rate_limit)
+    {
+        return live_error_response(err, ctx.csp_host, ctx.skip_csp);
+    }
+
     let exec_ctx = PublicReadExec {
         manager: &manager,
         bot_id: &policy.bot_id,
@@ -293,19 +293,48 @@ pub async fn handle_public_web_read(ctx: &Batch3Context<'_>) -> Response<Full<By
     };
     let exec_result = execute_public_read(&exec_ctx).await;
 
-    let estop_after = run_db(ctx.db, |db| db.get_estop_state().map(|(e, _, _)| e))
-        .await
-        .unwrap_or(true);
-    if estop_after {
-        manager.close_bot_session(&policy.bot_id).await;
-        return structured_error(
-            ctx,
-            StatusCode::CONFLICT,
-            "estop_active",
-            "estop_active",
-            "Emergency stop became active during public browser read",
-            json!({}),
-        );
+    let bid_after = policy.bot_id.clone();
+    let after_policy = run_db(ctx.db, move |db| db.bot_browser_policy(&bid_after)).await;
+    match after_policy {
+        Ok(current) => {
+            if current.estop {
+                manager.close_bot_session(&policy.bot_id).await;
+                return structured_error(
+                    ctx,
+                    StatusCode::CONFLICT,
+                    "estop_active",
+                    "estop_active",
+                    "Emergency stop became active during public browser read",
+                    json!({}),
+                );
+            }
+            let still_allowed = current.has_read_capability
+                && parse_public_sites_from_scope_json(current.read_scope_json.as_deref())
+                    .into_iter()
+                    .any(|s| s == site);
+            if !still_allowed {
+                manager.close_bot_session(&policy.bot_id).await;
+                return structured_error(
+                    ctx,
+                    StatusCode::CONFLICT,
+                    "permission_changed",
+                    "permission_changed",
+                    "Bot public web read permission changed during read",
+                    json!({}),
+                );
+            }
+        }
+        Err(_) => {
+            manager.close_bot_session(&policy.bot_id).await;
+            return structured_error(
+                ctx,
+                StatusCode::CONFLICT,
+                "permission_changed",
+                "permission_changed",
+                "Could not re-verify bot public web read permission before returning",
+                json!({}),
+            );
+        }
     }
 
     match exec_result {
@@ -332,6 +361,16 @@ async fn execute_public_read(
     let slot = exec.manager.bot_slot(exec.bot_id).await;
     let mut guard = slot.lock().await;
     let sess = exec.manager.ensure_bot_session(&mut guard).await?;
+    if let Err(err) = guard_browser_interaction("RUNNING", sess.active_wall.as_ref()) {
+        return Ok(structured_error(
+            exec.ctx,
+            StatusCode::CONFLICT,
+            "blocked_by_human_wall",
+            "blocked_by_human_wall",
+            &err.to_string(),
+            json!({}),
+        ));
+    }
 
     sess.cdp
         .enable_read_only_guard(
@@ -342,6 +381,9 @@ async fn execute_public_read(
 
     let outcome = execute_guarded_read(exec, sess).await;
 
+    if outcome.is_err() {
+        let _ = sess.cdp.navigate(None, "about:blank").await;
+    }
     sess.cdp.disable_read_only_guard().await;
     outcome
 }
@@ -362,6 +404,17 @@ async fn execute_guarded_read(
     let nav_res = sess.cdp.navigate(None, validated_url).await;
     let stats = sess.cdp.read_only_guard_stats().await;
 
+    if let Some(blocked_tab) = stats.blocked_new_tab {
+        let _ = sess.cdp.navigate(None, "about:blank").await;
+        return Ok(structured_error(
+            ctx,
+            StatusCode::FORBIDDEN,
+            "tab_navigation_blocked",
+            "blocked_tab",
+            "New tab opened during public browser read was blocked before loading",
+            json!({ "blockedUrl": blocked_tab }),
+        ));
+    }
     if let Some(blocked_url) = stats.blocked_document_cross_origin {
         let _ = sess.cdp.navigate(None, "about:blank").await;
         return Ok(structured_error(

@@ -44,6 +44,23 @@ impl DeskDb {
                     .is_some_and(|sites| {
                         sites.iter().any(|site| {
                             site.get("automationAllowed").and_then(Value::as_bool) == Some(true)
+                                && site
+                                    .get("siteId")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                && site
+                                    .get("origin")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                && site
+                                    .get("allowedPathPatterns")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                                && site
+                                    .get("allowedReadActions")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                                && site.get("extractedFieldSchema").is_some()
                         })
                     });
                 if has_verified {
