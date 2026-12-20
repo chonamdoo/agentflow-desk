@@ -1,5 +1,5 @@
 import type { UiLanguage } from "@codeden/contracts";
-import { Link } from "@tanstack/react-router";
+import { Link, useParams } from "@tanstack/react-router";
 import {
   ChartPie,
   Ellipsis,
@@ -174,6 +174,7 @@ export function SidebarFooter({
 }) {
   const [open, setOpen] = useState(false);
 
+  const { sessionId } = useParams({ strict: false });
   const { trigger, dialog, openSearch } = useTranscriptDialog();
   const runner = useConnectionStore((s) => s.runner);
   const socket = useConnectionStore((s) => s.socket);
@@ -333,7 +334,11 @@ export function SidebarFooter({
               aria-label={t("footer.settings")}
               asChild
             >
-              <Link to="/settings/$section" params={{ section: "general" }}>
+              <Link
+                to="/settings/$section"
+                params={{ section: "general" }}
+                state={{ settingsSessionId: sessionId }}
+              >
                 <Settings />
               </Link>
             </Button>

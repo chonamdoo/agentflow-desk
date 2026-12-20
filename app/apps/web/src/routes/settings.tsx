@@ -46,6 +46,7 @@ import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation";
 import { UpdateCheck } from "@/components/settings/update-check";
+import { UsageSettings } from "@/components/settings/usage-settings";
 import { WebUpdateSection } from "@/components/settings/web-update-card";
 import { Logo } from "@/components/shell/logo";
 import { Button } from "@/components/ui/button";
@@ -177,7 +178,7 @@ interface SettingsSectionDef {
 }
 
 interface SettingsCrossLink {
-  to: "/bots" | "/channels" | "/agents" | "/reports" | "/incidents" | "/setup";
+  to: "/bots" | "/channels" | "/agents" | "/incidents" | "/setup";
   group: SettingsGroupId;
   labelKey: MessageKey;
   keywords: string;
@@ -367,6 +368,15 @@ const SECTIONS: SettingsSectionDef[] = [
     icon: Info,
     render: () => <About />,
   },
+  {
+    id: "usage",
+    descKey: "settings.desc.usage",
+    group: "system",
+    labelKey: "settings.nav.usage",
+    keywords: "사용량 리포트 비용 예산 잔여 한도 usage reports cost budget limits",
+    icon: ChartColumnBig,
+    render: () => <UsageSettings />,
+  },
 ];
 
 const CROSS_LINKS: SettingsCrossLink[] = [
@@ -390,13 +400,6 @@ const CROSS_LINKS: SettingsCrossLink[] = [
     labelKey: "settings.nav.devConfig",
     keywords: "개발 설정 에이전트 구성 mcp 훅 스킬 agents config",
     icon: SlidersHorizontal,
-  },
-  {
-    to: "/reports",
-    group: "system",
-    labelKey: "settings.nav.usage",
-    keywords: "사용량 리포트 비용 예산 usage reports cost budget",
-    icon: ChartColumnBig,
   },
   {
     to: "/incidents",
@@ -439,12 +442,6 @@ function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label:
     case "/agents":
       return (
         <Link to="/agents" data-testid="settings-nav-dev-config" className={cls}>
-          {body}
-        </Link>
-      );
-    case "/reports":
-      return (
-        <Link to="/reports" data-testid="settings-nav-usage" className={cls}>
           {body}
         </Link>
       );
@@ -590,6 +587,8 @@ export function SettingsPage({
                         ref={current ? selectedRef : undefined}
                         to="/settings/$section"
                         params={{ section: s.id }}
+                        state={true}
+                        data-testid={s.id === "usage" ? "settings-nav-usage" : undefined}
                         replace
                         aria-current={current ? "page" : undefined}
                         onClick={(event) => {
