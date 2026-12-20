@@ -1973,7 +1973,7 @@ fn bot_avatar_palette_index(bot: &BotListItemView, palette_len: usize) -> usize 
     }
     let fallback_key = format!("{}{}", bot.bot_id, bot.role);
     match resolve_bot_avatar(bot.avatar_seed.as_deref(), &fallback_key, palette_len) {
-        ResolvedBotAvatar::Preset(idx) => idx,
+        ResolvedBotAvatar::Preset(idx) => idx % palette_len,
         ResolvedBotAvatar::Custom(_) => {
             let mut hash: u64 = 0xcbf29ce484222325;
             for byte in fallback_key.as_bytes() {
@@ -22842,6 +22842,12 @@ mod tests {
         let idx = bot_avatar_palette_index(&bot, 7);
         assert!(idx < 7);
         assert_eq!(idx, bot_avatar_palette_index(&bot, 7));
+        let mut bot = bot;
+        for i in 0..16 {
+            bot.avatar_seed = Some(format!("preset:{i}"));
+            assert_eq!(bot_avatar_palette_index(&bot, 7), i % 7);
+            assert_eq!(bot_avatar_palette_index(&bot, 0), 0);
+        }
     }
 
     #[test]
