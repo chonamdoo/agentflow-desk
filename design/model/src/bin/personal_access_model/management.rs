@@ -28,6 +28,7 @@ enum Access {
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct Snapshot {
+    request: u8,
     access: Access,
     readable: bool,
     fields: u8,
@@ -45,7 +46,8 @@ struct State {
     older: [Option<Snapshot>; 2],
     prior_alias: bool,
     prior_grant: bool,
-    visible: Option<(Snapshot, bool)>,
+    visible: Option<Snapshot>,
+    latest: u8,
     switched: bool,
     changed: bool,
     editing: bool,
@@ -85,7 +87,16 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
                 } else {
                     DISPLAY | GRANTS | SUBJECT | CREDENTIALS
                 };
+                let Some(request) = (1..=4).map(|n| (s.latest + n) % 4).find(|id| {
+                    !s.pending
+                        .iter()
+                        .chain(s.older.iter().flatten())
+                        .any(|p| p.request == *id)
+                }) else {
+                    return Ok(s);
+                };
                 let reply = Snapshot {
+                    request,
                     access: s.access,
                     readable: s.access == Access::Allowed
                         || (fault == Fault::Read && s.access == Access::Connected),
@@ -104,6 +115,7 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
                     };
                     *slot = Some(old);
                 }
+                s.latest = request;
                 s.pending = Some(reply);
                 s.visible = None;
                 s.switched = false;
@@ -116,7 +128,7 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
             if let Some(old) = s.older[index].take()
                 && fault == Fault::Superseded
             {
-                s.visible = Some((old, false));
+                s.visible = Some(old);
             }
         }
         Reply => {
@@ -124,7 +136,7 @@ fn next(mut s: State, event: Event, fault: Fault) -> Result<State, &'static str>
                 && (!s.switched || fault == Fault::Selection)
                 && (!s.changed || fault == Fault::Version)
             {
-                s.visible = Some((reply, true));
+                s.visible = Some(reply);
             }
         }
         Allow | Withdraw | Disconnect | Switch | Reconnect => {
@@ -195,8 +207,8 @@ fn check(before: State, event: Event, after: State) -> Result<(), &'static str> 
     if event == Save && before.edit_expired && before.renamed != after.renamed {
         return Err("stale_alias");
     }
-    if let Some((snapshot, latest)) = after.visible {
-        if !latest {
+    if let Some(snapshot) = after.visible {
+        if snapshot.request != after.latest {
             return Err("superseded_reply");
         }
         if event == Switch || before.access != after.access {
@@ -311,7 +323,7 @@ mod tests {
         assert!(s.visible.is_none() && !s.renamed);
         path.extend([Reply]);
         assert_eq!(
-            run(&path).visible.map(|v| v.0.access),
+            run(&path).visible.map(|v| v.access),
             Some(Access::Connected)
         );
     }
@@ -323,9 +335,22 @@ mod tests {
             assert!(run(&path).visible.is_none());
             path.extend([Reply, EarlierReply(last)]);
             let s = run(&path);
-            assert_eq!(s.visible.map(|v| v.0.access), Some(Access::Removed));
+            assert_eq!(s.visible.map(|v| v.access), Some(Access::Removed));
             assert_eq!(s.older, [None, None]);
         }
+    }
+
+    #[test]
+    fn held_response_keeps_its_identity_across_many_replacements() {
+        let mut path = vec![List, List, Reply];
+        for _ in 0..9 {
+            path.extend([List, Reply]);
+        }
+        let mut state = run(&path);
+        let old = state.older[0].take().unwrap();
+        assert_ne!(old.request, state.latest);
+        state.pending = Some(old);
+        assert_eq!(next(state, Reply, Fault::None), Err("superseded_reply"));
     }
 
     #[test]
@@ -333,22 +358,16 @@ mod tests {
         let mut path = vec![List, Reply, BeginEdit, Save, List, Reply];
         let s = run(&path);
         assert!(s.renamed);
-        assert_eq!(s.visible.map(|v| v.0.access), Some(Access::Connected));
+        assert_eq!(s.visible.map(|v| v.access), Some(Access::Connected));
         path.extend([Allow, List, Reply]);
-        assert_eq!(
-            run(&path).visible.map(|v| v.0.access),
-            Some(Access::Allowed)
-        );
+        assert_eq!(run(&path).visible.map(|v| v.access), Some(Access::Allowed));
         path.extend([Withdraw, List, Reply]);
         assert_eq!(
-            run(&path).visible.map(|v| v.0.access),
+            run(&path).visible.map(|v| v.access),
             Some(Access::Connected)
         );
         path.extend([Disconnect, List, Reply]);
-        assert_eq!(
-            run(&path).visible.map(|v| v.0.access),
-            Some(Access::Removed)
-        );
+        assert_eq!(run(&path).visible.map(|v| v.access), Some(Access::Removed));
     }
 
     #[test]

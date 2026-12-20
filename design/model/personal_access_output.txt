@@ -124,30 +124,30 @@ Calendar Partial states=300 transitions=1339 violations=1
   false_free LinkCalendar -> AllowCalendar -> Ask -> DispatchRead -> Reply(0, false) -> Show
 Calendar Write states=324 transitions=1387 violations=1
   calendar_write LinkCalendar -> AllowCalendar -> Ask -> DispatchRead -> Reply(0, true) -> Show -> Create
-Management None states=3200 transitions=16748 violations=0
-Management ReadGate states=448 transitions=2110 violations=1
+Management None states=58400 transitions=312848 violations=0
+Management ReadGate states=5824 transitions=29472 violations=1
   management_blocked List
-Management Remote states=3200 transitions=19948 violations=1
+Management Remote states=58400 transitions=371248 violations=1
   wrong_owner RemoteList
-Management Scope states=3200 transitions=19948 violations=1
+Management Scope states=58400 transitions=371248 violations=1
   wrong_owner ForeignList
-Management Secret states=120 transitions=480 violations=1
+Management Secret states=1560 transitions=6752 violations=1
   private_fields List
-Management Read states=3072 transitions=15870 violations=1
+Management Read states=56064 transitions=296400 violations=1
   false_permission List -> Reply
-Management Selection states=2944 transitions=15596 violations=1
+Management Selection states=53728 transitions=290768 violations=1
   old_reply List -> Switch -> Reply
-Management Version states=2944 transitions=15596 violations=1
+Management Version states=53728 transitions=290768 violations=1
   old_reply List -> Allow -> Reply
-Management Clear states=3072 transitions=16108 violations=1
+Management Clear states=56064 transitions=300640 violations=1
   stale_view List -> Reply -> Allow
-Management Alias states=3200 transitions=16748 violations=1
+Management Alias states=58400 transitions=312848 violations=1
   stale_alias List -> Reply -> BeginEdit -> Allow -> Save
-Management Restore states=3200 transitions=16748 violations=1
+Management Restore states=58400 transitions=312848 violations=1
   grant_restored Allow -> Disconnect -> Reconnect
-Management RestoreAlias states=3200 transitions=16748 violations=1
+Management RestoreAlias states=58400 transitions=312848 violations=1
   alias_restored List -> Reply -> BeginEdit -> Save -> Disconnect -> Reconnect
-Management Superseded states=2600 transitions=13712 violations=1
+Management Superseded states=51200 transitions=276416 violations=1
   superseded_reply List -> List -> EarlierReply(0)
 All states=322 transitions=968 violations=0
 Save states=322 transitions=968 violations=1
