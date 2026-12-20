@@ -350,7 +350,7 @@ internal fun UnifiedChatComposer(
                         .padding(horizontal = AgentFlowLegacySpacing.dp13)
                         .padding(top = AgentFlowSpacing.s3u),
                 ) {
-                    val chipWidth = maxWidth * 0.47f
+                    val chipWidth = if (attachments.size == 2) maxWidth * 0.47f else maxWidth
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -705,7 +705,7 @@ private fun ComposerAttachmentChip(
             color = colors.fg,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
+            modifier = Modifier.weight(1f, fill = false).widthIn(max = 160.dp),
         )
         if (onRemove != null) {
             val removeInteraction = remember { MutableInteractionSource() }

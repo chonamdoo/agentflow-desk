@@ -881,6 +881,25 @@ final class AppUpdateAndComposerTests: XCTestCase {
     }
 
     @MainActor
+    func testComposerVoiceToolbarMakesRoomForLargeStatusAndStopText() {
+        for finishing in [false, true] {
+            let toolbar = ComposerVoiceToolbar(
+                finishing: finishing,
+                running: true,
+                stopping: false,
+                onCancel: {},
+                onFinish: { _ in },
+                onStop: {}
+            )
+            .frame(width: 280)
+            let normal = NSHostingView(rootView: toolbar.environment(\.dynamicTypeSize, .large)).fittingSize
+            let enlarged = NSHostingView(rootView: toolbar.environment(\.dynamicTypeSize, .accessibility5)).fittingSize
+            XCTAssertEqual(normal.height, ComposerLayoutMetrics.buttonTouchTarget, accuracy: 1)
+            XCTAssertGreaterThan(enlarged.height, normal.height)
+        }
+    }
+
+    @MainActor
     func testShellSymbolsStayInsideTouchTargetsAtAccessibilitySizes() {
         let maximumSide = AgentFlowComponentSize.composerButton - AgentFlowSpace.u2_5 * 2
         let symbols = [

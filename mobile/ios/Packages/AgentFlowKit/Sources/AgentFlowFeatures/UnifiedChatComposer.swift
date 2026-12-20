@@ -413,7 +413,7 @@ struct UnifiedChatComposer: View {
         let currentAttachments = attachments?.wrappedValue ?? []
         let hasFiles = !inRoom && !currentAttachments.isEmpty
         let dictating = voiceController.state.isListening || voiceController.pendingSend != nil
-        let colors = dictating || hasFiles ? ComposerVoicePalette(scheme: colorScheme) : nil
+        let colors = hasFiles ? ComposerVoicePalette(scheme: colorScheme) : nil
         let radius = colors == nil ? ComposerLayoutMetrics.radius : AgentFlowLegacyRadius.v24
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         let cardFill = colors?.panel ?? palette.composerColors.surface
@@ -600,7 +600,9 @@ struct UnifiedChatComposer: View {
             .overlay(TopHighlightOverlay(cornerRadius: radius, color: colors == nil ? palette.hl : .clear))
             .overlay(
                 shape.strokeBorder(
-                    colors?.line ?? palette.fieldBorder(focused: isFocused.wrappedValue),
+                    isFocused.wrappedValue
+                        ? palette.fieldBorder(focused: true)
+                        : colors?.line ?? palette.fieldBorder(focused: false),
                     lineWidth: isFocused.wrappedValue ? AgentFlowBorder.focus : AgentFlowBorder.hairline
                 )
             )

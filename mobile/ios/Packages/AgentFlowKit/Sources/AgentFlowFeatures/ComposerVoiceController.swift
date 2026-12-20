@@ -1168,6 +1168,9 @@ struct VoiceMicButton: View {
 struct ComposerVoiceToolbar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .footnote) private var statusSize = AgentFlowLegacyTypeSize.v14
+    @ScaledMetric(relativeTo: .caption) private var stopSize = AgentFlowTypeSize.xxxs
     let finishing: Bool
     let running: Bool
     let stopping: Bool
@@ -1177,6 +1180,53 @@ struct ComposerVoiceToolbar: View {
 
     var body: some View {
         let palette = ComposerVoicePalette(scheme: colorScheme)
+        VStack(spacing: AgentFlowSpace.u1) {
+            if typeSize.isAccessibilitySize {
+                status(palette)
+            }
+            controls(palette)
+        }
+        .foregroundStyle(palette.fg)
+        .buttonStyle(TactilePillButtonStyle())
+    }
+
+    @ViewBuilder
+    private func status(_ palette: ComposerVoicePalette) -> some View {
+        if finishing {
+            Text("글자로 바꾸는 중…")
+                .font(.system(size: statusSize))
+                .foregroundStyle(palette.sub)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowSpace.u5 + AgentFlowSpace.u0_5)
+                .accessibilityIdentifier("composer-voice-finishing")
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 15, paused: reduceMotion)) { timeline in
+                Canvas { context, size in
+                    let phase = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate * 4
+                    let thickness: CGFloat = 2.5
+                    let stride = thickness + 3
+                    for i in 0..<Int(size.width / stride) {
+                        let height = 3 + 20 * abs(sin(Double(i) * 0.45 + phase) * cos(Double(i) * 0.17))
+                        let bar = CGRect(x: CGFloat(i) * stride, y: (size.height - height) / 2, width: thickness, height: height)
+                        context.fill(Path(roundedRect: bar, cornerRadius: AgentFlowLegacyRadius.v3), with: .color(palette.wave))
+                    }
+                }
+            }
+            .frame(height: AgentFlowSpace.u7 + AgentFlowSpace.u0_5)
+            .mask(LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .primary, location: 0.06),
+                .init(color: .primary, location: 0.94),
+                .init(color: .clear, location: 1)
+            ], startPoint: .leading, endPoint: .trailing))
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("음성 받아쓰기 중")
+        }
+    }
+
+    private func controls(_ palette: ComposerVoicePalette) -> some View {
         HStack(spacing: AgentFlowSpace.u1) {
             Button(action: onCancel) {
                 ComposerCircleFace(fill: .clear) {
@@ -1186,35 +1236,12 @@ struct ComposerVoiceToolbar: View {
             }
             .accessibilityLabel("받아쓰기 취소")
             .accessibilityIdentifier("composer-voice-cancel")
-            if finishing {
-                Text("글자로 바꾸는 중…")
-                    .font(.system(size: AgentFlowLegacyTypeSize.v14))
-                    .foregroundStyle(palette.sub)
-                    .frame(maxWidth: .infinity, minHeight: AgentFlowSpace.u5 + AgentFlowSpace.u0_5)
-                    .accessibilityIdentifier("composer-voice-finishing")
+            if typeSize.isAccessibilitySize {
+                Spacer(minLength: 0)
             } else {
-                TimelineView(.animation(minimumInterval: 1.0 / 15, paused: reduceMotion)) { timeline in
-                    Canvas { context, size in
-                        let phase = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate * 4
-                        let thickness: CGFloat = 2.5
-                        let stride = thickness + 3
-                        for i in 0..<Int(size.width / stride) {
-                            let height = 3 + 20 * abs(sin(Double(i) * 0.45 + phase) * cos(Double(i) * 0.17))
-                            let bar = CGRect(x: CGFloat(i) * stride, y: (size.height - height) / 2, width: thickness, height: height)
-                            context.fill(Path(roundedRect: bar, cornerRadius: AgentFlowLegacyRadius.v3), with: .color(palette.wave))
-                        }
-                    }
-                }
-                .frame(height: AgentFlowSpace.u7 + AgentFlowSpace.u0_5)
-                .mask(LinearGradient(stops: [
-                    .init(color: .clear, location: 0),
-                    .init(color: .primary, location: 0.06),
-                    .init(color: .primary, location: 0.94),
-                    .init(color: .clear, location: 1)
-                ], startPoint: .leading, endPoint: .trailing))
-                .padding(.horizontal, AgentFlowSpace.u3)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("음성 받아쓰기 중")
+                status(palette)
+            }
+            if !finishing {
                 Button { onFinish(false) } label: {
                     ComposerCircleFace(fill: .clear) {
                         ShellActionSymbol("stop.fill", size: AgentFlowTypeSize.xxxs, weight: .semibold)
@@ -1227,8 +1254,8 @@ struct ComposerVoiceToolbar: View {
             if running {
                 Button { onStop?() } label: {
                     Text("작업 중지")
-                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
-                        .fixedSize()
+                        .font(.system(size: stopSize, weight: .semibold))
+                        .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
                         .padding(.horizontal, AgentFlowSpace.u2)
                         .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                         .overlay(Capsule().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
@@ -1248,8 +1275,6 @@ struct ComposerVoiceToolbar: View {
                 .accessibilityIdentifier("composer-voice-send")
             }
         }
-        .foregroundStyle(palette.fg)
-        .buttonStyle(TactilePillButtonStyle())
     }
 }
 
