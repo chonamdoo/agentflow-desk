@@ -90,112 +90,109 @@ async function authenticateAndCompleteSetup(page: Page): Promise<void> {
   await api(page, "POST", "/setup/complete", {});
 }
 
-const korean = test.extend({ locale: "ko-KR" });
+const koQA = test.extend({ locale: "ko-KR" });
 
-korean(
-  "S-01: first-run setup checklist and full navigation across core routes",
-  async ({ page }) => {
-    const errors = trackErrors(page);
+koQA("S-01: first-run setup checklist and full navigation across core routes", async ({ page }) => {
+  const errors = trackErrors(page);
 
-    await test.step("verify setup checklist and skip setup into orchestrator home", async () => {
-      await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
-      if (!page.url().endsWith("/setup")) {
-        await page.goto(`${env("CODEDEN_E2E_URL")}/setup`);
-      }
-      const checklist = page.getByTestId("setup-checklist");
-      await expect(checklist).toBeVisible();
-      await expect(checklist.getByText(/확인 중…|Checking…/)).toHaveCount(0, { timeout: 60_000 });
-      for (const id of ["claude", "codex", "agy", "gh", "git", "node"]) {
-        await expect(checklist.locator(`[data-check=${id}]`)).toBeVisible();
-      }
-      await page.getByRole("button", { name: /설정 건너뛰기|Skip setup/ }).click();
-      await expect(page).toHaveURL(/\/$/);
-      await expect(page.getByText("무엇을 도와드릴까요?")).toBeVisible();
-    });
+  await test.step("verify setup checklist and skip setup into orchestrator home", async () => {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    if (!page.url().endsWith("/setup")) {
+      await page.goto(`${env("CODEDEN_E2E_URL")}/setup`);
+    }
+    const checklist = page.getByTestId("setup-checklist");
+    await expect(checklist).toBeVisible();
+    await expect(checklist.getByText(/확인 중…|Checking…/)).toHaveCount(0, { timeout: 60_000 });
+    for (const id of ["claude", "codex", "agy", "gh", "git", "node"]) {
+      await expect(checklist.locator(`[data-check=${id}]`)).toBeVisible();
+    }
+    await page.getByRole("button", { name: /설정 건너뛰기|Skip setup/ }).click();
+    await expect(page).toHaveURL(/\/$/);
+    await expect(page.getByText("무엇을 도와드릴까요?")).toBeVisible();
+  });
 
-    const routes: ReadonlyArray<{ path: string; verify: () => Promise<Locator> }> = [
-      {
-        path: "/",
-        verify: async () => {
-          const el = page.locator("main").first();
-          await expect(page.getByLabel("메시지", { exact: true })).toBeVisible();
-          return el;
-        },
+  const routes: ReadonlyArray<{ path: string; verify: () => Promise<Locator> }> = [
+    {
+      path: "/",
+      verify: async () => {
+        const el = page.locator("main").first();
+        await expect(page.getByLabel("메시지", { exact: true })).toBeVisible();
+        return el;
       },
-      {
-        path: "/inbox",
-        verify: async () => {
-          const el = page.getByTestId("inbox-filter-bar");
-          await expect(el).toBeVisible();
-          return el;
-        },
+    },
+    {
+      path: "/inbox",
+      verify: async () => {
+        const el = page.getByTestId("inbox-filter-bar");
+        await expect(el).toBeVisible();
+        return el;
       },
-      {
-        path: "/bots",
-        verify: async () => {
-          const el = page.getByTestId("bot-workspace");
-          await expect(el).toBeVisible();
-          return el;
-        },
+    },
+    {
+      path: "/bots",
+      verify: async () => {
+        const el = page.getByTestId("bot-workspace");
+        await expect(el).toBeVisible();
+        return el;
       },
-      {
-        path: "/channels",
-        verify: async () => {
-          const el = page.getByTestId("channels-page");
-          await expect(el).toBeVisible();
-          return el;
-        },
+    },
+    {
+      path: "/channels",
+      verify: async () => {
+        const el = page.getByTestId("channels-page");
+        await expect(el).toBeVisible();
+        return el;
       },
-      {
-        path: "/reports",
-        verify: async () => {
-          const el = page.getByTestId("reports-page");
-          await expect(el).toBeVisible();
-          return el;
-        },
+    },
+    {
+      path: "/reports",
+      verify: async () => {
+        const el = page.getByTestId("reports-page");
+        await expect(el).toBeVisible();
+        return el;
       },
-      {
-        path: "/incidents",
-        verify: async () => {
-          const el = page.getByTestId("incidents-page");
-          await expect(el).toBeVisible();
-          await expect(page.getByTestId("incidents-policy-notice")).toBeVisible();
-          await expect(page.getByText(/초안 \d+건 · 민감 \d+건/)).toBeVisible();
-          await expect(page.getByTestId("incidents-shareable-list")).toBeVisible();
-          await expect(el).not.toContainText("Invalid input");
-          return el;
-        },
+    },
+    {
+      path: "/incidents",
+      verify: async () => {
+        const el = page.getByTestId("incidents-page");
+        await expect(el).toBeVisible();
+        await expect(page.getByTestId("incidents-policy-notice")).toBeVisible();
+        await expect(page.getByText(/초안 \d+건 · 민감 \d+건/)).toBeVisible();
+        await expect(page.getByTestId("incidents-shareable-list")).toBeVisible();
+        await expect(el).not.toContainText("Invalid input");
+        return el;
       },
-      {
-        path: "/think",
-        verify: async () => {
-          const el = page.getByTestId("think-studio-page");
-          await expect(el).toBeVisible();
-          return el;
-        },
+    },
+    {
+      path: "/think",
+      verify: async () => {
+        const el = page.getByTestId("think-studio-page");
+        await expect(el).toBeVisible();
+        return el;
       },
-      {
-        path: "/settings/general",
-        verify: async () => {
-          const heading = page.getByRole("heading", { name: "설정" });
-          await expect(heading).toBeVisible();
-          await expect(page.getByText("화면 표시")).toBeVisible();
-          return page.locator("main").first();
-        },
+    },
+    {
+      path: "/settings/general",
+      verify: async () => {
+        const heading = page.getByRole("heading", { name: "설정" });
+        await expect(heading).toBeVisible();
+        await expect(page.getByText("화면 표시")).toBeVisible();
+        return page.locator("main").first();
       },
-    ];
+    },
+  ];
 
-    await test.step("navigate all 8 core routes with zero errors and positive layout boxes", async () => {
-      for (const entry of routes) {
-        await page.goto(`${env("CODEDEN_E2E_URL")}${entry.path}`);
-        const target = await entry.verify();
-        const box = await requireBox(target, entry.path);
-        expect(box.height, `${entry.path} height`).toBeGreaterThan(0);
-      }
-      expect(errors).toEqual([]);
-    });
-  },
-);
+  await test.step("navigate all 8 core routes with zero errors and positive layout boxes", async () => {
+    for (const entry of routes) {
+      await page.goto(`${env("CODEDEN_E2E_URL")}${entry.path}`);
+      const target = await entry.verify();
+      const box = await requireBox(target, entry.path);
+      expect(box.height, `${entry.path} height`).toBeGreaterThan(0);
+    }
+    expect(errors).toEqual([]);
+  });
+});
 
 test("S-02: left sidebar resize (220px, 272px, 360px) keeps zero overflow and zero overlap with child task rows", async ({
   page,
@@ -522,135 +519,127 @@ test("S-04: custom bot creation, pause/resume, and archive lifecycle", async ({ 
   expect(errors).toEqual([]);
 });
 
-korean(
-  "S-06: Channels tabs and Inbox filter pills render cleanly without console/page errors",
-  async ({ page }) => {
-    const errors = trackErrors(page);
-    await authenticateAndCompleteSetup(page);
+koQA("S-06: Channels and Inbox filters have no console or page errors", async ({ page }) => {
+  const errors = trackErrors(page);
+  await authenticateAndCompleteSetup(page);
 
-    await test.step("exercise all 5 tabs on /channels", async () => {
-      await page.goto(`${env("CODEDEN_E2E_URL")}/channels`);
-      await expect(page.getByTestId("channels-page")).toBeVisible();
-      await page.getByTestId("channels-tab-connectors").click();
-      await expect(page.getByTestId("channels-connectors-section")).toBeVisible();
-      await expect(page.getByTestId("connector-card-telegram")).toBeVisible();
-      await expect(page.getByTestId("email-social-section")).toBeVisible();
-      await expect(page.getByTestId("channels-open-wizard-btn")).toBeVisible();
-      await page.getByTestId("channels-tab-pairings").click();
-      await expect(page.getByTestId("pairing-request-submit")).toBeVisible();
-      await page.getByTestId("channels-tab-tickets").click();
-      await expect(page.getByTestId("ticket-issue-submit")).toBeVisible();
-      await page.getByTestId("channels-tab-inbound").click();
-      await expect(page.getByTestId("channels-inbound-section")).toBeVisible();
-      const posts: string[] = [];
-      page.on("request", (request) => {
-        const path = new URL(request.url()).pathname;
-        if (request.method() === "POST" && path.startsWith("/api/channels/")) posts.push(path);
-      });
-      await page.getByTestId("inbound-test-sender").fill("unpaired-web-check");
-      await page.getByTestId("inbound-test-text").fill("/board");
-      await page.getByTestId("inbound-preview").click();
-      await expect(page.getByTestId("inbound-preview-text")).toHaveText("/board");
-      expect(posts).toEqual([]);
-      await page.getByTestId("inbound-test-run-btn").click();
-      await expect(page.getByTestId("inbound-test-verdict")).toHaveText(/^(차단|Blocked)$/);
-      await page.getByTestId("inbound-test-provider").selectOption("email");
-      await expect(page.getByTestId("inbound-test-result")).toHaveCount(0);
-      await expect(page.getByTestId("inbound-test-run-btn")).toHaveCount(0);
-      await page.getByTestId("inbound-open-email").click();
-      await expect(page.getByTestId("catalog-email-from-input")).toBeFocused();
-      expect(posts).toEqual(["/api/channels/inbound/test"]);
-      await page.getByTestId("channels-tab-catalog").click();
-      await expect(page.getByTestId("channels-catalog-section")).toBeVisible();
-      const overflow = await page.evaluate(
-        () => document.documentElement.scrollWidth - window.innerWidth,
-      );
-      expect(overflow).toBeLessThanOrEqual(0);
+  await test.step("exercise all 5 tabs on /channels", async () => {
+    await page.goto(`${env("CODEDEN_E2E_URL")}/channels`);
+    await expect(page.getByTestId("channels-page")).toBeVisible();
+    await page.getByTestId("channels-tab-connectors").click();
+    await expect(page.getByTestId("channels-connectors-section")).toBeVisible();
+    await expect(page.getByTestId("connector-card-telegram")).toBeVisible();
+    await expect(page.getByTestId("email-social-section")).toBeVisible();
+    await expect(page.getByTestId("channels-open-wizard-btn")).toBeVisible();
+    await page.getByTestId("channels-tab-pairings").click();
+    await expect(page.getByTestId("pairing-request-submit")).toBeVisible();
+    await page.getByTestId("channels-tab-tickets").click();
+    await expect(page.getByTestId("ticket-issue-submit")).toBeVisible();
+    await page.getByTestId("channels-tab-inbound").click();
+    await expect(page.getByTestId("channels-inbound-section")).toBeVisible();
+    const posts: string[] = [];
+    page.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+      if (request.method() === "POST" && path.startsWith("/api/channels/")) posts.push(path);
     });
+    await page.getByTestId("inbound-test-sender").fill("unpaired-web-check");
+    await page.getByTestId("inbound-test-text").fill("/board");
+    await page.getByTestId("inbound-preview").click();
+    await expect(page.getByTestId("inbound-preview-text")).toHaveText("/board");
+    expect(posts).toEqual([]);
+    await page.getByTestId("inbound-test-run-btn").click();
+    await expect(page.getByTestId("inbound-test-verdict")).toHaveText(/^(차단|Blocked)$/);
+    await page.getByTestId("inbound-test-provider").selectOption("email");
+    await expect(page.getByTestId("inbound-test-result")).toHaveCount(0);
+    await expect(page.getByTestId("inbound-test-run-btn")).toHaveCount(0);
+    await page.getByTestId("inbound-open-email").click();
+    await expect(page.getByTestId("catalog-email-from-input")).toBeFocused();
+    expect(posts).toEqual(["/api/channels/inbound/test"]);
+    await page.getByTestId("channels-tab-catalog").click();
+    await expect(page.getByTestId("channels-catalog-section")).toBeVisible();
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    expect(overflow).toBeLessThanOrEqual(0);
+  });
 
-    await test.step("exercise all 4 filter pills on /inbox", async () => {
-      await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
-      const filterBar = page.getByTestId("inbox-filter-bar");
-      await expect(filterBar).toBeVisible();
-      for (const label of ["전체", "응답 필요", "리뷰", "문제"]) {
-        const btn = filterBar.getByRole("button", { name: new RegExp(`^${label}`) });
-        await btn.click();
-        await expect(btn).toHaveAttribute("aria-pressed", "true");
-      }
+  await test.step("exercise all 4 filter pills on /inbox", async () => {
+    await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
+    const filterBar = page.getByTestId("inbox-filter-bar");
+    await expect(filterBar).toBeVisible();
+    for (const label of ["전체", "응답 필요", "리뷰", "문제"]) {
+      const btn = filterBar.getByRole("button", { name: new RegExp(`^${label}`) });
+      await btn.click();
+      await expect(btn).toHaveAttribute("aria-pressed", "true");
+    }
+  });
+
+  expect(errors).toEqual([]);
+});
+
+koQA("S-07: incident contract and deterministic codex session", async ({ page }) => {
+  const errors = trackErrors(page);
+  await authenticateAndCompleteSetup(page);
+  await api(page, "PATCH", "/settings", {
+    providers: {
+      orchestrator: { provider: "codex", model: "gpt-5.4" },
+      pm: { provider: "codex", model: "gpt-5.4" },
+      agent: { provider: "codex", model: "gpt-5.4" },
+    },
+  });
+  const project = await ensureProject(page);
+
+  await test.step("verify real-server /incidents overview and tracking contract without route mocks", async () => {
+    const overview = await api<Record<string, unknown>>(page, "GET", "/af/incidents");
+    expect(Array.isArray(overview.drafts), "GET /af/incidents drafts must be an array").toBe(true);
+    expect(
+      Array.isArray(overview.privateDrafts),
+      "GET /af/incidents privateDrafts must be an array",
+    ).toBe(true);
+    expect(typeof overview.publishSupported).toBe("boolean");
+    expect(overview.tracking && typeof overview.tracking === "object").toBe(true);
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/incidents`);
+    const incidentsPage = page.getByTestId("incidents-page");
+    await expect(incidentsPage).toBeVisible();
+    await expect(page.getByText(/초안 \d+건 · 민감 \d+건/)).toBeVisible();
+    await expect(page.getByTestId("incidents-shareable-list")).toBeVisible();
+    await expect(incidentsPage).not.toContainText("Invalid input");
+  });
+
+  await test.step("resolve work on CODEDEN_E2E_REPO with real server codex session", async () => {
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}/new`);
+    const draft = page.getByTestId("new-session");
+    await expect(draft).toBeVisible();
+    await expect(
+      draft.getByRole("button", { name: /^(제공자와 모델|Provider and model):/ }),
+    ).toBeVisible();
+    const resolutionPrompt = "Resolve synthetic incident inc-e2e-001 on demo-repo";
+    await draft.getByLabel("메시지", { exact: true }).fill(resolutionPrompt);
+    await draft.getByLabel("메시지", { exact: true }).press("Enter");
+    await expect(page).toHaveURL(/\/sessions\/([^/?]+)/);
+    const sessionId = page.url().match(/\/sessions\/([^/?]+)/)?.[1] ?? "";
+    expect(sessionId.length).toBeGreaterThan(0);
+
+    const threadBody = page.locator(
+      'main [data-testid="first-message"], main [data-testid="transcript-scroll"]',
+    );
+    await expect(threadBody.getByText(resolutionPrompt)).toBeVisible({
+      timeout: 30_000,
     });
-
+    await expect(
+      page.getByTestId("transcript-scroll").getByText("ok", { exact: true }),
+    ).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(page.getByRole("button", { name: "답변 멈추기", exact: true })).toHaveCount(0, {
+      timeout: 30_000,
+    });
     expect(errors).toEqual([]);
-  },
-);
-
-korean(
-  "S-07: real-server incidents overview/tracking contract and deterministic codex session resolution",
-  async ({ page }) => {
-    const errors = trackErrors(page);
-    await authenticateAndCompleteSetup(page);
-    await api(page, "PATCH", "/settings", {
-      providers: {
-        orchestrator: { provider: "codex", model: "gpt-5.4" },
-        pm: { provider: "codex", model: "gpt-5.4" },
-        agent: { provider: "codex", model: "gpt-5.4" },
-      },
-    });
-    const project = await ensureProject(page);
-
-    await test.step("verify real-server /incidents overview and tracking contract without route mocks", async () => {
-      const overview = await api<Record<string, unknown>>(page, "GET", "/af/incidents");
-      expect(Array.isArray(overview.drafts), "GET /af/incidents drafts must be an array").toBe(
-        true,
-      );
-      expect(
-        Array.isArray(overview.privateDrafts),
-        "GET /af/incidents privateDrafts must be an array",
-      ).toBe(true);
-      expect(typeof overview.publishSupported).toBe("boolean");
-      expect(overview.tracking && typeof overview.tracking === "object").toBe(true);
-
-      await page.goto(`${env("CODEDEN_E2E_URL")}/incidents`);
-      const incidentsPage = page.getByTestId("incidents-page");
-      await expect(incidentsPage).toBeVisible();
-      await expect(page.getByText(/초안 \d+건 · 민감 \d+건/)).toBeVisible();
-      await expect(page.getByTestId("incidents-shareable-list")).toBeVisible();
-      await expect(incidentsPage).not.toContainText("Invalid input");
-    });
-
-    await test.step("resolve work on CODEDEN_E2E_REPO with real server codex session", async () => {
-      await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${project}/new`);
-      const draft = page.getByTestId("new-session");
-      await expect(draft).toBeVisible();
-      await expect(
-        draft.getByRole("button", { name: /^(제공자와 모델|Provider and model):/ }),
-      ).toBeVisible();
-      const resolutionPrompt = "Resolve synthetic incident inc-e2e-001 on demo-repo";
-      await draft.getByLabel("메시지", { exact: true }).fill(resolutionPrompt);
-      await draft.getByLabel("메시지", { exact: true }).press("Enter");
-      await expect(page).toHaveURL(/\/sessions\/([^/?]+)/);
-      const sessionId = page.url().match(/\/sessions\/([^/?]+)/)?.[1] ?? "";
-      expect(sessionId.length).toBeGreaterThan(0);
-
-      const threadBody = page.locator(
-        'main [data-testid="first-message"], main [data-testid="transcript-scroll"]',
-      );
-      await expect(threadBody.getByText(resolutionPrompt)).toBeVisible({
-        timeout: 30_000,
-      });
-      await expect(
-        page.getByTestId("transcript-scroll").getByText("ok", { exact: true }),
-      ).toBeVisible({
-        timeout: 30_000,
-      });
-      await expect(page.getByRole("button", { name: "답변 멈추기", exact: true })).toHaveCount(0, {
-        timeout: 30_000,
-      });
-      expect(errors).toEqual([]);
-      await page.goto(`${env("CODEDEN_E2E_URL")}/`);
-      await api(page, "POST", `/sessions/${sessionId}/stop`, {});
-    });
-  },
-);
+    await page.goto(`${env("CODEDEN_E2E_URL")}/`);
+    await api(page, "POST", `/sessions/${sessionId}/stop`, {});
+  });
+});
 
 test("S-08: multi-viewport layout (1440x900, 1024x768, 390x844), Ctrl/Cmd+K palette, and dark/light theme toggle", async ({
   browser,
