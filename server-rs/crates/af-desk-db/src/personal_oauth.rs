@@ -189,6 +189,7 @@ impl DeskDb {
                 VALUES (?1,?2,?3,?4,?5,'active')
                 ON CONFLICT(connector,account) WHERE status='active' DO NOTHING",params![id,owner.account,owner.binding,connector,subject])?;
             if n!=1{return Err(changed());}
+            tx.execute("INSERT INTO personal_connection_display(connection_id) VALUES (?1)",[&id])?;
             save(&id)?;
             Ok(id)
         })

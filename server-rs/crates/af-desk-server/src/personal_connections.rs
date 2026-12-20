@@ -28,7 +28,10 @@ pub(crate) const WORKFLOW_PERMISSION: &str = "/api/personal-connections/workflow
 pub(crate) const READ: &str = "/api/personal-connections/read";
 const MAX_BODY: usize = 64 * 1024;
 
-fn identifier(s: &str) -> bool {
+pub(crate) const MANAGEMENT: &str = "/api/personal-connections/management";
+pub(crate) const ALIAS: &str = "/api/personal-connections/alias";
+
+pub(crate) fn identifier(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 96
         && s.bytes()
@@ -48,6 +51,7 @@ pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
         && (raw != path
             || !((*method == Method::POST && path == READ)
                 || (*method == Method::PUT && matches!(path, WORKFLOW_PERMISSION | chat::GRANT))
+                || crate::routes_batch3::personal_management::matches(method, path)
                 || revoke_id(method, path).is_some()))
 }
 
@@ -80,6 +84,7 @@ pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<B
             })?;
         if db.revoke_personal_connection(&owner, &id)? {
             state.personal_reads.clear_connection(&id);
+            state.personal_oauth.retire(&id);
             let vault = vault
                 .filter(|vault| vault.personal_cleanup_available())
                 .ok_or(DbError::Poisoned)?;

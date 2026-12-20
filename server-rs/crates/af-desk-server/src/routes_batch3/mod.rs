@@ -13,6 +13,7 @@ pub mod connectors_runtime;
 pub mod derived_sessions;
 pub mod mobile_crypto;
 pub mod mobile_parity;
+pub(crate) mod personal_management;
 pub(crate) mod personal_oauth;
 pub mod qa_summary_turn;
 pub mod room_summary;
@@ -1289,6 +1290,9 @@ pub async fn try_handle_batch3_with_headers(
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
 
+    if personal_management::matches(method, decoded_path) {
+        return Some(personal_management::handle(ctx, decoded_path).await);
+    }
     if *method == Method::PUT && decoded_path == crate::personal_connections::chat::GRANT {
         return Some(crate::personal_connections::chat::permission(ctx).await);
     }

@@ -249,7 +249,8 @@ impl Access<'_> {
     }
 
     async fn get(&self, url: Url) -> Outcome<Value> {
-        let token = self.check(|| personal_oauth::google_access(self.ctx, &self.permit))?;
+        let (token, observation) =
+            self.check(|| personal_oauth::google_access(self.ctx, &self.permit))?;
         let mut denied = None;
         let mut headers = [(
             "Authorization".to_owned(),
@@ -270,7 +271,10 @@ impl Access<'_> {
             .await;
         af_vault::Zeroize::zeroize(&mut headers[0].1);
         let response = result.map_err(|_| denied.unwrap_or(ReadError::Unavailable))?;
-        self.check(|| Ok(()))?;
+        self.check(|| {
+            observation.note(response.status);
+            Ok(())
+        })?;
         match response.status {
             200 => serde_json::from_slice(&response.body).map_err(|_| ReadError::Unavailable),
             401 => Err(ReadError::Reauthenticate),

@@ -5,6 +5,7 @@ use crate::write_bots::{estop_epoch_on_conn, is_estop_on_conn};
 use crate::{DbError, DeskDb};
 
 pub mod chat;
+mod management;
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
     crate::write::with_write_tx(conn, |tx| {
@@ -24,6 +25,11 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<(), DbError> {
                 DROP TABLE personal_oauth_mail_legacy;",
             )?;
         }
+        tx.execute("INSERT INTO personal_connection_display(connection_id)
+            SELECT c.id FROM personal_connections c JOIN personal_oauth_sources s
+            ON s.connector=c.connector AND s.owner=c.owner AND s.binding=c.binding
+            WHERE c.status='active' AND NOT EXISTS(SELECT 1 FROM personal_connection_display d WHERE d.connection_id=c.id)
+            ORDER BY c.rowid;",[])?;
         Ok(())
     })
 }
@@ -46,6 +52,16 @@ fn install_schema(conn: &Connection) -> Result<(), DbError> {
             binding TEXT NOT NULL,
             instance TEXT NOT NULL UNIQUE
         );
+        CREATE TABLE IF NOT EXISTS personal_connection_display (
+            number INTEGER PRIMARY KEY AUTOINCREMENT,
+            connection_id TEXT NOT NULL UNIQUE REFERENCES personal_connections(id) ON DELETE CASCADE,
+            alias TEXT
+        );
+        CREATE TRIGGER IF NOT EXISTS personal_display_clear AFTER UPDATE OF status ON personal_connections
+        WHEN NEW.status<>'active'
+        BEGIN
+            DELETE FROM personal_connection_display WHERE connection_id=NEW.id;
+        END;
         CREATE TRIGGER IF NOT EXISTS personal_source_reserved BEFORE INSERT ON external_connectors
         WHEN EXISTS(SELECT 1 FROM personal_oauth_sources WHERE connector=NEW.id)
         BEGIN
@@ -145,6 +161,12 @@ pub struct ReadPermit {
     pub(crate) version: i64,
     pub(crate) stop_epoch: i64,
     binding: String,
+}
+
+impl ReadPermit {
+    pub fn permission_version(&self) -> i64 {
+        self.version
+    }
 }
 
 fn missing() -> DbError {

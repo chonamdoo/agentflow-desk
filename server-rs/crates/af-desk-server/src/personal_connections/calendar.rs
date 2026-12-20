@@ -162,7 +162,7 @@ pub(super) async fn execute(
 ) -> Result<Value, ReadError> {
     let window: Window = serde_json::from_value(args).map_err(|_| ReadError::Invalid)?;
     let zone = window.zone()?;
-    let (permit, token) = ctx
+    let (permit, (token, observation)) = ctx
         .db
         .with_personal_read(id, who, OP, None, |p: ReadPermit| {
             if p.kind != "google_calendar" {
@@ -204,7 +204,9 @@ pub(super) async fn execute(
         }
     })?;
     ctx.db
-        .with_personal_read(id, who, OP, Some(&permit), |_| ())
+        .with_personal_read(id, who, OP, Some(&permit), |_| {
+            observation.note(response.status)
+        })
         .map_err(|_| ReadError::Changed)?;
     match response.status {
         200 => window.result(zone, &response.body),

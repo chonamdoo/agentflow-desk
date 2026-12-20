@@ -523,3 +523,35 @@ async fn only_local_owner_may_grant_or_execute_and_direct_scope_never_borrows_th
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn incomplete_mail_never_commits_counts_and_reports_the_reason_only_to_the_caller() {
+    for (term, reason) in [
+        ("today", "missing_items"),
+        ("paged", "more_pages"),
+        ("offline", ""),
+    ] {
+        let root = temp_root("workflow-incomplete");
+        let (s, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+        let _provider = gmail::provider(&s).await;
+        let id = setup(&s, term, false).await;
+        assert_eq!(
+            send(&s, Method::PUT, GRANT, permission(&id, true)).await.0,
+            StatusCode::OK
+        );
+        let (code, body) = send(&s, Method::POST, RUN, json!({"workflowRunId":"incomplete"})).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "source_unavailable");
+        assert_eq!(body["error"]["reason"].as_str().unwrap_or_default(), reason);
+        assert!(body.get("outcome").is_none());
+        let db = s.state().db.clone().unwrap();
+        db.with_conn(|tx|{
+            let row=tx.query_row("SELECT status,completed_steps FROM workflow_runs WHERE workflow_run_id='incomplete'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?;
+            assert_eq!(row,("FAILED".to_string(),0));
+            Ok(())
+        }).unwrap();
+        drop(db);
+        s.shutdown().await;
+        fs::remove_dir_all(root).unwrap();
+    }
+}

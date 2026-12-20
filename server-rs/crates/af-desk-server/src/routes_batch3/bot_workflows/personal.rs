@@ -223,11 +223,25 @@ pub(super) async fn execute(ctx: &Batch3Context<'_>, def: Value, body: Value) ->
         body: data.as_bytes(),
         ..*ctx
     };
+    let mut incomplete = None;
     let result = {
         let run = gmail::Run::new(ctx.state);
-        gmail::execute(&run, &read, &who, || owner(ctx), |page| plan.filter(page))
-            .await
-            .and_then(|v| v)
+        gmail::execute(
+            &run,
+            &read,
+            &who,
+            || owner(ctx),
+            |page| {
+                if page["missing"].as_u64().is_some_and(|n| n > 0) {
+                    incomplete = Some("missing_items");
+                } else if !page["nextCursor"].is_null() {
+                    incomplete = Some("more_pages");
+                }
+                plan.filter(page)
+            },
+        )
+        .await
+        .and_then(|v| v)
     };
     let id = plan.id.to_owned();
     let counts = result.as_ref().ok().copied();
@@ -247,6 +261,16 @@ pub(super) async fn execute(ctx: &Batch3Context<'_>, def: Value, body: Value) ->
         Err(e) => db_error_response(e, &ctx.as_batch1()),
         Ok(v) => match result {
             Ok(_) => reply(ctx, StatusCode::CREATED, false, Ok(v)).await,
+            Err(ReadError::Unavailable) if incomplete.is_some() => {
+                crate::routes_batch3::connectors_runtime::with_no_store(
+                    crate::routes_wave0::json_response_opts(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        &json!({"error":{"code":"source_unavailable","reason":incomplete,"message":"Narrow the search and start a new run."}}),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ),
+                )
+            }
             Err(e) => failure(ctx, e),
         },
     }

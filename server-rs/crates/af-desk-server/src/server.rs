@@ -3406,8 +3406,9 @@ async fn handle_http_request(
     let is_qa_artifact_put = !auth_parts.proxy_only
         && is_qa_artifact_upload_route(&parts.method, &auth_parts.resolved_path);
 
-    let ignore_get_head_body_limit =
-        matches!(parts.method, Method::GET | Method::HEAD) && !is_ws_upgrade;
+    let ignore_get_head_body_limit = matches!(parts.method, Method::GET | Method::HEAD)
+        && !is_ws_upgrade
+        && auth_parts.decoded_path != crate::personal_connections::MANAGEMENT;
     if !ignore_get_head_body_limit {
         let cl_over = parse_content_length_header(&parts.headers)
             .is_some_and(|cl| cl > max_body_bytes)

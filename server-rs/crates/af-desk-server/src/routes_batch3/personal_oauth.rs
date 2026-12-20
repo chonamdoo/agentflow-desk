@@ -74,9 +74,54 @@ type PendingRefresh = std::sync::Weak<tokio::sync::watch::Receiver<Option<Result
 
 #[derive(Default)]
 pub(crate) struct State {
+    observations: Mutex<HashMap<String, (i64, Observation)>>,
     refreshes: Mutex<HashMap<Link, PendingRefresh>>,
     logins: Mutex<HashMap<String, Login>>,
     previews: Mutex<HashMap<String, Preview>>,
+}
+#[derive(Clone, Default)]
+pub(crate) struct Observation(Arc<std::sync::atomic::AtomicU8>);
+
+impl Observation {
+    pub(crate) fn note(&self, status: u16) {
+        if status == 401 {
+            self.0.store(2, Ordering::Release);
+        }
+        if status == 200 {
+            let _ = self
+                .0
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self.0.load(Ordering::Acquire) {
+            1 => "verified",
+            2 => "reauth_required",
+            _ => "unknown",
+        }
+    }
+}
+
+impl State {
+    fn observation(&self, id: &str, version: i64) -> ResultOf<Observation> {
+        let mut map = self.observations.lock().map_err(|_| Error::Temporary)?;
+        let record = map
+            .entry(id.to_owned())
+            .or_insert_with(|| (version, Observation::default()));
+        if record.0 > version {
+            return Err(Error::Changed);
+        }
+        if record.0 != version {
+            *record = (version, Observation::default());
+        }
+        Ok(record.1.clone())
+    }
+
+    pub(crate) fn retire(&self, id: &str) {
+        if let Ok(mut map) = self.observations.lock() {
+            map.remove(id);
+        }
+    }
 }
 struct Preview {
     impact: Impact,
@@ -556,10 +601,58 @@ pub(crate) fn quota_limited(body: &[u8]) -> bool {
     })
 }
 
+pub(super) fn connection_status(
+    state: &State,
+    vault: Option<&ServerVault>,
+    link: &Link,
+    suspended: bool,
+) -> Value {
+    let mut v = local_status(vault, link, suspended);
+    let label = state
+        .observations
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(&link.id)
+                .filter(|(version, _)| *version == link.version)
+                .map(|(_, obs)| obs.label())
+        })
+        .unwrap_or("unknown");
+    v["providerStatus"] = json!(label);
+    if label == "reauth_required" {
+        v["status"] = json!(label);
+    }
+    v
+}
+
+fn local_status(vault: Option<&ServerVault>, link: &Link, suspended: bool) -> Value {
+    if suspended {
+        return json!({"status":"insufficient_scope"});
+    }
+    let Some(vault) = vault else {
+        return json!({"status":"source_unavailable"});
+    };
+    match Grant::load(vault, link) {
+        Ok(grant) => {
+            let mut v = grant.public(&link.id);
+            v["status"] = json!(if grant.expires > now_millis() + 30000 {
+                "connected"
+            } else if grant.refresh.is_some() {
+                "refresh_required"
+            } else {
+                "reauth_required"
+            });
+            v
+        }
+        Err(Error::Expired | Error::Changed) => json!({"status":"reauth_required"}),
+        Err(_) => json!({"status":"source_unavailable"}),
+    }
+}
+
 pub(crate) fn google_access(
     ctx: &Batch3Context<'_>,
     permit: &af_desk_db::personal_connections::ReadPermit,
-) -> Result<Zeroizing<String>, crate::personal_connections::ReadError> {
+) -> Result<(Zeroizing<String>, Observation), crate::personal_connections::ReadError> {
     use crate::personal_connections::ReadError;
     let vault = ctx.state.vault().ok_or(ReadError::Unavailable)?;
     let raw = vault
@@ -572,7 +665,12 @@ pub(crate) fn google_access(
     if grant.expires <= now_millis() {
         return Err(ReadError::Reauthenticate);
     }
-    Ok(Zeroizing::new(grant.access.clone()))
+    let observed = ctx
+        .state
+        .personal_oauth
+        .observation(&permit.connection, permit.permission_version())
+        .map_err(|_| ReadError::Unavailable)?;
+    Ok((Zeroizing::new(grant.access.clone()), observed))
 }
 
 async fn complete(
@@ -691,6 +789,7 @@ fn disable(ctx: &Batch3Context<'_>, link: &Link, vault: &ServerVault) -> ResultO
         .map_err(|_| Error::Changed)?
     {
         ctx.state.personal_reads.clear_connection(&link.id);
+        ctx.state.personal_oauth.retire(&link.id);
         if !vault.personal_cleanup_available() {
             return Err(Error::Storage);
         }
@@ -717,7 +816,15 @@ async fn refresh_once(
         .db
         .with_current_oauth(link, || Grant::load(vault, link))
         .map_err(|_| Error::Changed)??;
-    if grant.expires > now_millis() + 30000 {
+    let rejected = ctx
+        .db
+        .with_current_oauth(link, || {
+            ctx.state.personal_oauth.observation(&link.id, link.version)
+        })
+        .map_err(|_| Error::Changed)??
+        .label()
+        == "reauth_required";
+    if !rejected && grant.expires > now_millis() + 30000 {
         return Ok(grant.public(&link.id));
     }
     let refresh = grant.refresh.as_deref().ok_or(Error::NoRefresh)?;
@@ -753,7 +860,11 @@ async fn refresh_once(
         result => result?,
     };
     ctx.db
-        .with_current_oauth(link, || grant.save(vault, &link.id))
+        .with_current_oauth(link, || {
+            grant.save(vault, &link.id)?;
+            ctx.state.personal_oauth.retire(&link.id);
+            Ok::<(), Error>(())
+        })
         .map_err(|_| Error::Changed)??;
     Ok(grant.public(&link.id))
 }
@@ -831,6 +942,7 @@ async fn revoke(
         .confirm_oauth_revoke(&preview.impact)
         .map_err(|_| Error::Changed)?;
     ctx.state.personal_reads.clear_connection(&link.id);
+    ctx.state.personal_oauth.retire(&link.id);
     let grant = lock
         .is_ok()
         .then(|| Grant::load(vault, link).ok())
