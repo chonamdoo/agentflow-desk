@@ -40,7 +40,7 @@ const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
 const CANONICAL_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('orchestrator', 'pm', 'agent', 'worker')";
 const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'worker')";
 
-pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy FROM projects";
+pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy, default_accounts_json FROM projects";
 
 pub(crate) const SESSION_SELECT: &str = "SELECT id, project_id, role, parent_session_id, started_by, purpose, work_key, scope, progress, title, provider, account_id, model, effort, autonomy, plan_mode, checks, status, cwd, worktree_path, branch, base_branch, issue, pr, resume_token, runner_id, automation_run_id, root_thread_id, created_at, updated_at, ended_at, archived_at, worktree_removed_at, forked_from, start_meta, af_run, af_task, af_attempt, result, start_error, mcp_servers FROM sessions";
 
@@ -91,6 +91,10 @@ pub(crate) fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
     let kind: String = row.get(1)?;
     let github = parse_json_opt(row.get(20)?);
     let remote_warning = parse_json_opt(row.get(21)?);
+    let default_accounts: std::collections::BTreeMap<String, String> = row
+        .get::<_, Option<String>>(26)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
     Ok(ProjectRecord {
         id: row.get(0)?,
         kind,
@@ -102,6 +106,7 @@ pub(crate) fn row_to_project(row: &Row<'_>) -> rusqlite::Result<ProjectRecord> {
         default_provider: row.get(7)?,
         default_model: row.get(8)?,
         default_effort: row.get(9)?,
+        default_accounts,
         autonomy: row.get(10)?,
         autonomy_mode: row.get(11)?,
         vision_path: row.get(12)?,

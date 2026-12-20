@@ -120,10 +120,7 @@ pub fn parse_ssh_config_hosts(content: &str) -> Vec<SshHostEntry> {
             if let Some(prev) = current.take() {
                 entries.push(prev);
             }
-            let aliases = value
-                .split_whitespace()
-                .map(ToString::to_string)
-                .collect();
+            let aliases = value.split_whitespace().map(ToString::to_string).collect();
             current = Some(SshHostEntry {
                 aliases,
                 host_name: None,
@@ -275,8 +272,7 @@ pub fn assemble_utf8_safe_filename(
     let sanitized: String = label
         .chars()
         .map(|ch| {
-            if ch.is_control()
-                || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
             {
                 '_'
             } else {

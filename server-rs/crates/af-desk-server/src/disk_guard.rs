@@ -149,7 +149,10 @@ mod tests {
         assert!(guard.ensure_free_space(&dir, 0).is_err());
 
         guard.set_override_free_bytes(Some(above));
-        assert_eq!(guard.ensure_free_space(&dir, 0).expect("2.1 GiB passes"), above);
+        assert_eq!(
+            guard.ensure_free_space(&dir, 0).expect("2.1 GiB passes"),
+            above
+        );
         assert!(guard.ensure_free_space(&dir, 256 * 1024 * 1024).is_err());
     }
 }
