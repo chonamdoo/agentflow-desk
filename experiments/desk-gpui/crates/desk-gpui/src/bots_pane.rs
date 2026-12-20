@@ -1770,6 +1770,21 @@ fn append_bot_handoff(composer: &mut ComposerBuffer, prefill: &str) {
     }
 }
 
+fn pause_candidate<'a>(
+    id: &str,
+    active: Option<&'a BotListItemView>,
+    busy: bool,
+    in_room: bool,
+) -> Option<&'a BotListItemView> {
+    active.filter(|bot| {
+        !busy && !in_room && !id.trim().is_empty() && bot.bot_id == id && !is_bot_paused(bot)
+    })
+}
+
+fn take_pause_request(target: &mut Option<String>, confirmed: bool, valid: bool) -> Option<String> {
+    target.take().filter(|_| confirmed && valid)
+}
+
 fn is_bot_paused(bot: &BotListItemView) -> bool {
     matches!(
         bot.state.trim().to_ascii_lowercase().as_str(),
@@ -2697,6 +2712,8 @@ pub(crate) enum ResolvedBotsComposerTarget<'a> {
 }
 
 pub struct BotsPane {
+    pause_target: Option<String>,
+    pause_focus: crate::ui_components::decision::DecisionFocus,
     pub focus_handle: FocusHandle,
     pub(crate) room_retry_focus: FocusHandle,
     pub(crate) room_discard_focus: FocusHandle,
@@ -2902,6 +2919,8 @@ impl BotsPane {
         Self {
             focus_handle: cx.focus_handle(),
             room_retry_focus: cx.focus_handle().tab_stop(true),
+            pause_target: None,
+            pause_focus: crate::ui_components::decision::DecisionFocus::new(cx, 0),
             room_discard_focus: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
             bots: Vec::new(),
@@ -7139,6 +7158,27 @@ impl BotsPane {
         cx.notify();
     }
 
+    fn pause_available(&self) -> Option<&BotListItemView> {
+        pause_candidate(
+            self.pause_target.as_deref()?,
+            self.active_bot(),
+            self.busy,
+            self.selection.active_room_id().is_some(),
+        )
+    }
+
+    fn finish_pause(&mut self, confirm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let valid = self.pause_focus.is_focused(window) && self.pause_available().is_some();
+        let request = take_pause_request(&mut self.pause_target, confirm, valid);
+        if self.pause_focus.is_focused(window) {
+            self.focus_handle.focus(window);
+        }
+        if let Some(id) = request {
+            (self.callbacks.on_toggle_state)(id, "paused".to_owned());
+        }
+        cx.notify();
+    }
+
     fn open_bot_avatar_picker(&mut self, bot_id: String, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -10108,6 +10148,34 @@ impl Render for BotsPane {
             ));
         }
 
+        if self.pause_target.is_some() {
+            if let Some(bot) = self
+                .pause_available()
+                .filter(|_| self.pause_focus.is_focused(window))
+            {
+                let content = div().py(px(space::legacy::PX3)).child(format!(
+                    "{}에만 적용합니다. 다른 봇과 예약 설정은 그대로 유지됩니다.",
+                    display_bot_title(bot)
+                ));
+                root = root.child(
+                    crate::ui_components::decision::Decision {
+                        title: "이 봇 멈추기",
+                        submit: "멈추기",
+                        enabled: true,
+                    }
+                    .render(
+                        content,
+                        &self.pause_focus,
+                        palette,
+                        Self::finish_pause,
+                        window,
+                        cx,
+                    ),
+                );
+            } else {
+                self.finish_pause(false, window, cx);
+            }
+        }
         root
     }
 }
@@ -10332,14 +10400,14 @@ impl BotsPane {
         };
         let subtitle = format!("{} · {}", bot_role_subtitle(bot), status_text);
         let paused = is_bot_paused(bot);
-        let next_state = if paused { "active" } else { "paused" }.to_string();
+        let toggle_target = bot.bot_id.clone();
         let toggle_label = if paused {
             "다시 켜기"
         } else {
             "이 봇 멈추기"
         };
         let bot_id = bot.bot_id.clone();
-        let on_toggle_state = self.callbacks.on_toggle_state.clone();
+
         let busy = self.busy;
         let inspector_open = self.inspector_open;
         let state_tone = badge_spec.tone;
@@ -10548,11 +10616,27 @@ impl BotsPane {
                     })
                     .whitespace_nowrap()
                     .cursor_pointer()
-                    .on_click(move |_, _, _| {
-                        if !busy {
-                            on_toggle_state(bot_id.clone(), next_state.clone());
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.busy
+                            || toggle_target.trim().is_empty()
+                            || !this.active_bot().is_some_and(|b| {
+                                b.bot_id == toggle_target && is_bot_paused(b) == paused
+                            })
+                            || this.selection.active_room_id().is_some()
+                        {
+                            return;
                         }
-                    })
+                        if paused {
+                            (this.callbacks.on_toggle_state)(
+                                toggle_target.clone(),
+                                "active".to_owned(),
+                            );
+                        } else {
+                            this.pause_target = Some(toggle_target.clone());
+                            this.pause_focus.root.focus(window);
+                            cx.notify();
+                        }
+                    }))
                     .child(toggle_label),
             )
             .when(estop_active, |d| {
@@ -22311,6 +22395,36 @@ mod tests {
             soul_sha256: None,
             instructions_md: None,
             is_primary: false,
+        }
+    }
+
+    #[test]
+    fn pause_rechecks_selection_state_and_consumes_only_one_confirmation() {
+        let mut bot = sample_bot("p", "작업", "관리", None, "active");
+        bot.name.push('1');
+        assert_eq!(pause_candidate("p", Some(&bot), false, false), Some(&bot));
+        for valid in [
+            pause_candidate("q", Some(&bot), false, false),
+            pause_candidate("p", Some(&bot), true, false),
+            pause_candidate("p", Some(&bot), false, true),
+            pause_candidate("p", None, false, false),
+        ] {
+            let mut pending = Some("p".to_owned());
+            assert_eq!(
+                take_pause_request(&mut pending, true, valid.is_some()),
+                None
+            );
+            assert!(pending.is_none());
+        }
+        bot.state = "paused".into();
+        assert_eq!(pause_candidate("p", Some(&bot), false, false), None);
+        for confirmed in [false, true] {
+            let mut pending = Some("p".to_owned());
+            assert_eq!(
+                take_pause_request(&mut pending, confirmed, true).as_deref(),
+                confirmed.then_some("p")
+            );
+            assert_eq!(take_pause_request(&mut pending, true, true), None);
         }
     }
 

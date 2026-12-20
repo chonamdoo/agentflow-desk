@@ -1,5 +1,7 @@
 #[path = "ui_components/choice_menu.rs"]
 pub(crate) mod choice_menu;
+#[path = "ui_components/decision.rs"]
+pub(crate) mod decision;
 #[path = "ui_components/factory_stop.rs"]
 pub(crate) mod factory_stop;
 #[path = "ui_components/home_project_request.rs"]
