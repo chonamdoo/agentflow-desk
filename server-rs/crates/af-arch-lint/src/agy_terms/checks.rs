@@ -815,7 +815,10 @@ impl Walker<'_> {
                     || low == GOOGLE_OAUTH_TOKEN_URL
                     || is_url_prefix(low, FCM_SEND_BASE_URL)
             }
-            PERSONAL_CALENDAR_PATH => matches!(original, CALENDAR_SCOPE | CALENDAR_FREEBUSY),
+            PERSONAL_CALENDAR_PATH => matches!(
+                original,
+                CALENDAR_SCOPE | CALENDAR_WRITE_SCOPE | CALENDAR_FREEBUSY | CALENDAR_API_BASE
+            ),
             PERSONAL_OAUTH_PATH => matches!(original, PERSONAL_USERINFO_URL | PERSONAL_REVOKE_URL),
             CONNECTORS_RUNTIME_PATH => {
                 is_url_prefix(low, GMAIL_API_BASE_URL)

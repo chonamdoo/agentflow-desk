@@ -21,7 +21,9 @@ pub(crate) const MOBILE_PARITY_PATH: &str =
 pub(crate) const PERSONAL_CALENDAR_PATH: &str =
     "server-rs/crates/af-desk-server/src/personal_connections/calendar.rs";
 pub(crate) const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar.freebusy";
+pub(crate) const CALENDAR_WRITE_SCOPE: &str = "https://www.googleapis.com/auth/calendar.events";
 pub(crate) const CALENDAR_FREEBUSY: &str = "https://www.googleapis.com/calendar/v3/freeBusy";
+pub(crate) const CALENDAR_API_BASE: &str = "https://www.googleapis.com";
 pub(crate) const PERSONAL_OAUTH_PATH: &str =
     "server-rs/crates/af-desk-server/src/routes_batch3/personal_oauth.rs";
 pub(crate) const PERSONAL_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";

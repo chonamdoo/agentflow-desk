@@ -2,11 +2,11 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use af_desk_db::personal_connections::actions::{
-    CalendarCreatePayload, ChannelSendPayload, ClaimPersonalActionInput, ClaimedPersonalAction,
-    DecidePersonalActionInput, EditPersonalActionInput, FinalizePersonalActionInput,
-    MailSendPayload, PersonalActionActor, PersonalActionActorKind, PersonalActionKind,
-    PersonalActionOutcome, ProposePersonalActionInput, ReconcileTarget, RejectPersonalActionInput,
-    device_scope_allows,
+    ApplyReconcilePersonalActionInput, CalendarCreatePayload, ChannelSendPayload,
+    ClaimPersonalActionInput, ClaimedPersonalAction, DecidePersonalActionInput,
+    EditPersonalActionInput, FinalizePersonalActionInput, MailSendPayload, PersonalActionActor,
+    PersonalActionActorKind, PersonalActionKind, PersonalActionOutcome, ProposePersonalActionInput,
+    ReconcileTarget, RejectPersonalActionInput, device_scope_allows,
 };
 use af_desk_db::{DbError, DeskDb};
 use bytes::Bytes;
@@ -16,11 +16,11 @@ use hyper::Response;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use super::identifier;
+use super::{calendar, identifier};
 use crate::auth::IngressMode;
 use crate::routes_batch1::{db_error_response, run_db};
-use crate::routes_batch3::Batch3Context;
 use crate::routes_batch3::connectors_runtime::{self as rt, with_no_store};
+use crate::routes_batch3::{Batch3Context, personal_oauth};
 use crate::routes_wave0::json_response_opts;
 
 pub(crate) const ACTION_PERMISSION: &str = "/api/personal-connections/action-permission";
@@ -183,18 +183,14 @@ pub(super) fn resolve_action_actor(
     ))))
 }
 
-fn validate_timezone_if_calendar(kind: PersonalActionKind, payload: &Value) -> Result<(), String> {
+fn validate_and_normalize_if_calendar(
+    kind: PersonalActionKind,
+    payload: &mut Value,
+) -> Result<(), calendar::CalendarValidationError> {
     if kind != PersonalActionKind::CalendarCreate {
         return Ok(());
     }
-    let tz = payload
-        .get("timeZone")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    tz.parse::<chrono_tz::Tz>()
-        .map(|_| ())
-        .map_err(|_| "timeZone must be a valid IANA time zone".to_string())
+    calendar::validate_and_normalize_create_payload(payload)
 }
 
 struct ActiveLeaseGuard {
@@ -516,7 +512,7 @@ async fn handle_propose(
             "Only owner host session can propose personal actions",
         );
     }
-    let Ok(body) = serde_json::from_slice::<ProposeBody>(ctx.body) else {
+    let Ok(mut body) = serde_json::from_slice::<ProposeBody>(ctx.body) else {
         return ctx.err(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_action_payload",
@@ -540,12 +536,35 @@ async fn handle_propose(
             "Invalid identifier",
         );
     }
-    if let Err(msg) = validate_timezone_if_calendar(action_kind, &body.payload) {
-        return ctx.err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_action_payload",
-            &msg,
-        );
+    if action_kind == PersonalActionKind::CalendarCreate {
+        let cid_check = body.connection_id.clone();
+        let bid_check = body.bot_id.clone();
+        let conv_check = body.conversation_id.clone();
+        let account_id = match run_db(ctx.db, move |db| {
+            let owner = install_owner(db)?;
+            db.verify_personal_action_scope_active(
+                &owner,
+                &cid_check,
+                &bid_check,
+                &conv_check,
+                action_kind,
+            )
+        })
+        .await
+        {
+            Ok(acct) => acct,
+            Err(err) => return action_db_error_response(err, ctx),
+        };
+        if let Err((status, code, msg)) = personal_oauth::google_calendar_write_access(
+            ctx,
+            &body.connection_id,
+            Some(&account_id),
+        ) {
+            return ctx.err(status, code, &msg);
+        }
+    }
+    if let Err(err) = validate_and_normalize_if_calendar(action_kind, &mut body.payload) {
+        return ctx.err(StatusCode::UNPROCESSABLE_ENTITY, err.code, &err.message);
     }
     let res = run_db(ctx.db, move |db| {
         let owner = install_owner(db)?;
@@ -592,7 +611,7 @@ async fn handle_edit(
             "Only owner host session can edit personal actions",
         );
     }
-    let Ok(body) = serde_json::from_slice::<EditBody>(ctx.body) else {
+    let Ok(mut body) = serde_json::from_slice::<EditBody>(ctx.body) else {
         return ctx.err(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_action_payload",
@@ -623,12 +642,8 @@ async fn handle_edit(
         }
         Err(err) => return action_db_error_response(err, ctx),
     };
-    if let Err(msg) = validate_timezone_if_calendar(current_kind, &body.payload) {
-        return ctx.err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_action_payload",
-            &msg,
-        );
+    if let Err(err) = validate_and_normalize_if_calendar(current_kind, &mut body.payload) {
+        return ctx.err(StatusCode::UNPROCESSABLE_ENTITY, err.code, &err.message);
     }
     if let Some(ref conn_id) = body.connection_id
         && !identifier(conn_id)
@@ -821,10 +836,28 @@ async fn resolve_provider_auth(
     connector_id: &str,
     is_oauth_source: bool,
     service_kind: &str,
+    account_id: &str,
     require_send_scope: bool,
 ) -> Result<ProviderAuth, (StatusCode, &'static str, String)> {
     let vault = rt::resolve_vault(ctx);
     if is_oauth_source {
+        if service_kind == "google_calendar" {
+            let token =
+                personal_oauth::google_calendar_write_access(ctx, connection_id, Some(account_id))?;
+            let base_url = if ctx
+                .state
+                .connector_egress_override("connector.test.example:80")
+                .is_some()
+            {
+                "http://connector.test.example".to_string()
+            } else {
+                calendar::API_BASE.to_string()
+            };
+            return Ok(ProviderAuth {
+                base_url,
+                bearer: token.as_str().to_string(),
+            });
+        }
         let raw = vault
             .get_secret(&format!("personal.{connection_id}"))
             .ok_or_else(|| {
@@ -1035,16 +1068,28 @@ fn build_dispatch_request(
                 .map_err(|_| "Invalid canonical calendar.create payload".to_string())?;
             let encoded_cal: String =
                 url::form_urlencoded::byte_serialize(p.calendar_id.as_bytes()).collect();
-            let send_updates = if p.send_invites { "all" } else { "none" };
+            let send_updates = if p.send_invites && !p.attendees.is_empty() {
+                "all"
+            } else {
+                "none"
+            };
             let attendees: Vec<Value> = p
                 .attendees
                 .iter()
                 .map(|email| json!({ "email": email }))
                 .collect();
+            let (start_obj, end_obj) = if p.all_day {
+                (json!({ "date": p.start }), json!({ "date": p.end }))
+            } else {
+                (
+                    json!({ "dateTime": p.start, "timeZone": p.time_zone }),
+                    json!({ "dateTime": p.end, "timeZone": p.time_zone }),
+                )
+            };
             let mut body = json!({
                 "summary": p.title,
-                "start": { "dateTime": p.start, "timeZone": p.time_zone },
-                "end": { "dateTime": p.end, "timeZone": p.time_zone },
+                "start": start_obj,
+                "end": end_obj,
                 "attendees": attendees,
                 "extendedProperties": {
                     "private": { "afEffectId": claimed.effect_id }
@@ -1135,8 +1180,15 @@ fn build_reconcile_request(
     }
 }
 
+struct ReconcileFound {
+    external_ref: String,
+    external_link: Option<String>,
+    confirmed_start: Option<String>,
+    confirmed_end: Option<String>,
+}
+
 enum ReconcileVerdict {
-    Found(String),
+    Found(ReconcileFound),
     ConfirmedAbsent,
     Inconclusive,
 }
@@ -1173,7 +1225,12 @@ fn interpret_reconcile_response(
                 if body.get("id").and_then(Value::as_str) == Some(pid)
                     && gmail_metadata_matches_effect(body, &target.effect_id)
                 {
-                    return ReconcileVerdict::Found(pid.to_string());
+                    return ReconcileVerdict::Found(ReconcileFound {
+                        external_ref: pid.to_string(),
+                        external_link: None,
+                        confirmed_start: None,
+                        confirmed_end: None,
+                    });
                 }
                 return ReconcileVerdict::Inconclusive;
             }
@@ -1184,7 +1241,12 @@ fn interpret_reconcile_response(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
             {
-                return ReconcileVerdict::Found(id.to_string());
+                return ReconcileVerdict::Found(ReconcileFound {
+                    external_ref: id.to_string(),
+                    external_link: None,
+                    confirmed_start: None,
+                    confirmed_end: None,
+                });
             }
             ReconcileVerdict::Inconclusive
         }
@@ -1204,7 +1266,12 @@ fn interpret_reconcile_response(
                     && let Some(ts) = msg.get("ts").and_then(Value::as_str)
                     && !ts.is_empty()
                 {
-                    return ReconcileVerdict::Found(ts.to_string());
+                    return ReconcileVerdict::Found(ReconcileFound {
+                        external_ref: ts.to_string(),
+                        external_link: None,
+                        confirmed_start: None,
+                        confirmed_end: None,
+                    });
                 }
             }
             if provider_result_id.is_none()
@@ -1225,10 +1292,15 @@ fn interpret_reconcile_response(
                     .and_then(Value::as_str)
                     == Some(target.effect_id.as_str());
                 if matches_effect
-                    && let Some(id) = item.get("id").and_then(Value::as_str)
-                    && !id.is_empty()
+                    && let Some(ev) = calendar::extract_calendar_event_result(item)
+                    && provider_result_id.is_none_or(|pid| pid == ev.external_ref)
                 {
-                    return ReconcileVerdict::Found(id.to_string());
+                    return ReconcileVerdict::Found(ReconcileFound {
+                        external_ref: ev.external_ref,
+                        external_link: ev.external_link,
+                        confirmed_start: ev.confirmed_start,
+                        confirmed_end: ev.confirmed_end,
+                    });
                 }
             }
             if provider_result_id.is_none()
@@ -1239,6 +1311,96 @@ fn interpret_reconcile_response(
             }
             ReconcileVerdict::Inconclusive
         }
+    }
+}
+
+async fn check_calendar_conflict_before_create(
+    ctx: &Batch3Context<'_>,
+    claimed: &ClaimedPersonalAction,
+    auth: &ProviderAuth,
+) -> Result<(), (StatusCode, &'static str, String)> {
+    let payload: CalendarCreatePayload =
+        serde_json::from_value(claimed.payload.clone()).map_err(|_| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_action_payload",
+                "Invalid canonical calendar.create payload".to_string(),
+            )
+        })?;
+    let (time_min, time_max) = calendar::calendar_create_window_utc(&payload).map_err(|msg| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_action_payload",
+            msg,
+        )
+    })?;
+    let base = auth.base_url.trim_end_matches('/');
+    let url = format!("{base}/calendar/v3/freeBusy");
+    let headers = [
+        (
+            "Authorization".to_string(),
+            format!("Bearer {}", auth.bearer),
+        ),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ];
+    let body = json!({
+        "timeMin": time_min,
+        "timeMax": time_max,
+        "timeZone": "UTC",
+        "items": [{ "id": payload.calendar_id }],
+        "calendarExpansionMax": 1,
+    })
+    .to_string();
+    let resp = rt::safe_connector_http_request("POST", &url, &headers, Some(&body), ctx)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "source_unavailable",
+                "Unable to verify calendar availability before event creation".to_string(),
+            )
+        })?;
+    match resp.status {
+        200 => match calendar::parse_freebusy_conflict(
+            &payload.calendar_id,
+            time_min,
+            time_max,
+            &resp.body,
+        ) {
+            Ok(false) => Ok(()),
+            Ok(true) if payload.allow_conflicts => Ok(()),
+            Ok(true) => Err((
+                StatusCode::CONFLICT,
+                "calendar_conflict_reconfirm_required",
+                "Target calendar has a conflicting event; re-confirm with allowConflicts or choose another time"
+                    .to_string(),
+            )),
+            Err(()) => Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "source_unavailable",
+                "Calendar availability response was invalid or incomplete".to_string(),
+            )),
+        },
+        401 => Err((
+            StatusCode::CONFLICT,
+            "reauth_required",
+            "Calendar authorization expired before event creation".to_string(),
+        )),
+        403 if personal_oauth::quota_limited(&resp.body) => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "source_unavailable",
+            "Calendar availability check is temporarily rate limited".to_string(),
+        )),
+        403 => Err((
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            "Calendar permission denied during pre-execution conflict check".to_string(),
+        )),
+        _ => Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "source_unavailable",
+            "Unable to verify calendar availability before event creation".to_string(),
+        )),
     }
 }
 
@@ -1304,6 +1466,7 @@ async fn handle_execute(
         &claimed.connector_id,
         claimed.is_oauth_source,
         &claimed.service_kind,
+        &claimed.account_id,
         true,
     )
     .await
@@ -1323,6 +1486,9 @@ async fn handle_execute(
                     outcome: PersonalActionOutcome::FailedConfirmed,
                     outcome_code: code,
                     external_ref: None,
+                    external_link: None,
+                    confirmed_start: None,
+                    confirmed_end: None,
                 })
             })
             .await
@@ -1349,6 +1515,9 @@ async fn handle_execute(
                     outcome: PersonalActionOutcome::FailedConfirmed,
                     outcome_code: "invalid_action_payload",
                     external_ref: None,
+                    external_link: None,
+                    confirmed_start: None,
+                    confirmed_end: None,
                 })
             })
             .await
@@ -1362,6 +1531,35 @@ async fn handle_execute(
             );
         }
     };
+
+    if claimed.action_kind == PersonalActionKind::CalendarCreate
+        && let Err((status, code, msg)) =
+            check_calendar_conflict_before_create(ctx, &claimed, &auth).await
+    {
+        let o = owner.clone();
+        let a = actor.clone();
+        let aid = claimed.action_id.clone();
+        let lid = claimed.lease_id.clone();
+        if let Err(err) = run_db(ctx.db, move |db| {
+            db.finalize_personal_action_outcome(FinalizePersonalActionInput {
+                owner: &o,
+                actor: &a,
+                action_id: &aid,
+                lease_id: &lid,
+                outcome: PersonalActionOutcome::FailedConfirmed,
+                outcome_code: code,
+                external_ref: None,
+                external_link: None,
+                confirmed_start: None,
+                confirmed_end: None,
+            })
+        })
+        .await
+        {
+            return action_db_error_response(err, ctx);
+        }
+        return ctx.err(status, code, &msg);
+    }
 
     match rt::build_connector_gate_state(ctx).await {
         Ok(gate) if gate.get("blocked").and_then(Value::as_bool) == Some(true) => {
@@ -1388,6 +1586,9 @@ async fn handle_execute(
                     outcome: PersonalActionOutcome::FailedConfirmed,
                     outcome_code: code,
                     external_ref: None,
+                    external_link: None,
+                    confirmed_start: None,
+                    confirmed_end: None,
                 })
             })
             .await
@@ -1410,6 +1611,9 @@ async fn handle_execute(
                     outcome: PersonalActionOutcome::FailedConfirmed,
                     outcome_code: "db_error",
                     external_ref: None,
+                    external_link: None,
+                    confirmed_start: None,
+                    confirmed_end: None,
                 })
             })
             .await;
@@ -1442,10 +1646,21 @@ async fn handle_execute(
     )
     .await;
 
-    let (outcome, outcome_code, external_ref, http_status) = match dispatch_result {
+    let (
+        outcome,
+        outcome_code,
+        external_ref,
+        external_link,
+        confirmed_start,
+        confirmed_end,
+        http_status,
+    ) = match dispatch_result {
         Err(_) => (
             PersonalActionOutcome::OutcomeUncertain,
             "response_lost".to_string(),
+            None,
+            None,
+            None,
             None,
             StatusCode::BAD_GATEWAY,
         ),
@@ -1462,8 +1677,33 @@ async fn handle_execute(
                             PersonalActionOutcome::FailedConfirmed,
                             "provider_rejected".to_string(),
                             None,
+                            None,
+                            None,
+                            None,
                             StatusCode::BAD_GATEWAY,
                         )
+                    }
+                    Some(ref val) if claimed.action_kind == PersonalActionKind::CalendarCreate => {
+                        match calendar::extract_calendar_event_result(val) {
+                            Some(ev) => (
+                                PersonalActionOutcome::Succeeded,
+                                "ok".to_string(),
+                                Some(ev.external_ref),
+                                ev.external_link,
+                                ev.confirmed_start,
+                                ev.confirmed_end,
+                                StatusCode::OK,
+                            ),
+                            None => (
+                                PersonalActionOutcome::OutcomeUncertain,
+                                "provider_response_missing_id".to_string(),
+                                None,
+                                None,
+                                None,
+                                None,
+                                StatusCode::BAD_GATEWAY,
+                            ),
+                        }
                     }
                     Some(ref val) => {
                         let ext = rt::extract_external_message_id(val);
@@ -1471,12 +1711,18 @@ async fn handle_execute(
                             PersonalActionOutcome::Succeeded,
                             "ok".to_string(),
                             ext,
+                            None,
+                            None,
+                            None,
                             StatusCode::OK,
                         )
                     }
                     None => (
                         PersonalActionOutcome::OutcomeUncertain,
                         "provider_response_unparseable".to_string(),
+                        None,
+                        None,
+                        None,
                         None,
                         StatusCode::BAD_GATEWAY,
                     ),
@@ -1486,12 +1732,18 @@ async fn handle_execute(
                     PersonalActionOutcome::FailedConfirmed,
                     format!("provider_http_{status_u16}"),
                     None,
+                    None,
+                    None,
+                    None,
                     StatusCode::BAD_GATEWAY,
                 )
             } else {
                 (
                     PersonalActionOutcome::OutcomeUncertain,
                     format!("provider_http_{status_u16}"),
+                    None,
+                    None,
+                    None,
                     None,
                     StatusCode::BAD_GATEWAY,
                 )
@@ -1505,6 +1757,9 @@ async fn handle_execute(
     let lid_fin = claimed.lease_id.clone();
     let code_fin = outcome_code.clone();
     let ext_fin = external_ref.clone();
+    let link_fin = external_link.clone();
+    let start_fin = confirmed_start.clone();
+    let end_fin = confirmed_end.clone();
     let summary = match run_db(ctx.db, move |db| {
         db.finalize_personal_action_outcome(FinalizePersonalActionInput {
             owner: &o_fin,
@@ -1514,6 +1769,9 @@ async fn handle_execute(
             outcome,
             outcome_code: &code_fin,
             external_ref: ext_fin.as_deref(),
+            external_link: link_fin.as_deref(),
+            confirmed_start: start_fin.as_deref(),
+            confirmed_end: end_fin.as_deref(),
         })
     })
     .await
@@ -1530,6 +1788,9 @@ async fn handle_execute(
             "actionId": summary.action_id,
             "effectId": summary.effect_id,
             "externalRef": summary.external_ref,
+            "externalLink": summary.external_link,
+            "confirmedStart": summary.confirmed_start,
+            "confirmedEnd": summary.confirmed_end,
             "outcomeCode": summary.outcome_code,
             "reconcileRequired": outcome == PersonalActionOutcome::OutcomeUncertain,
             "action": summary,
@@ -1609,6 +1870,7 @@ async fn handle_reconcile(
         &target.connector_id,
         target.is_oauth_source,
         &target.service_kind,
+        &target.account_id,
         false,
     )
     .await
@@ -1636,22 +1898,39 @@ async fn handle_reconcile(
         Err(_) => ReconcileVerdict::Inconclusive,
     };
 
-    let (outcome, outcome_code, external_ref, status) = match verdict {
-        ReconcileVerdict::Found(ext_id) => (
+    let (
+        outcome,
+        outcome_code,
+        external_ref,
+        external_link,
+        confirmed_start,
+        confirmed_end,
+        status,
+    ) = match verdict {
+        ReconcileVerdict::Found(found) => (
             PersonalActionOutcome::Succeeded,
             "reconciled_from_provider",
-            Some(ext_id),
+            Some(found.external_ref),
+            found.external_link,
+            found.confirmed_start,
+            found.confirmed_end,
             StatusCode::OK,
         ),
         ReconcileVerdict::ConfirmedAbsent => (
             PersonalActionOutcome::FailedConfirmed,
             "confirmed_absent_at_provider",
             None,
+            None,
+            None,
+            None,
             StatusCode::OK,
         ),
         ReconcileVerdict::Inconclusive => (
             PersonalActionOutcome::OutcomeUncertain,
             "reconcile_inconclusive",
+            None,
+            None,
+            None,
             None,
             StatusCode::SERVICE_UNAVAILABLE,
         ),
@@ -1661,15 +1940,21 @@ async fn handle_reconcile(
     let a_apply = actor.clone();
     let aid_apply = target.action_id.clone();
     let ext_apply = external_ref.clone();
+    let link_apply = external_link.clone();
+    let start_apply = confirmed_start.clone();
+    let end_apply = confirmed_end.clone();
     let summary = match run_db(ctx.db, move |db| {
-        db.apply_personal_action_reconcile(
-            &o_apply,
-            &a_apply,
-            &aid_apply,
+        db.apply_personal_action_reconcile(ApplyReconcilePersonalActionInput {
+            owner: &o_apply,
+            actor: &a_apply,
+            action_id: &aid_apply,
             outcome,
             outcome_code,
-            ext_apply.as_deref(),
-        )
+            external_ref: ext_apply.as_deref(),
+            external_link: link_apply.as_deref(),
+            confirmed_start: start_apply.as_deref(),
+            confirmed_end: end_apply.as_deref(),
+        })
     })
     .await
     {
@@ -1685,6 +1970,9 @@ async fn handle_reconcile(
             "actionId": summary.action_id,
             "effectId": summary.effect_id,
             "externalRef": summary.external_ref,
+            "externalLink": summary.external_link,
+            "confirmedStart": summary.confirmed_start,
+            "confirmedEnd": summary.confirmed_end,
             "outcomeCode": summary.outcome_code,
             "action": summary,
         }),
