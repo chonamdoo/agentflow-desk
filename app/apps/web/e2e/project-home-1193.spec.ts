@@ -404,6 +404,16 @@ test("#1042 short project screen keeps file and slash suggestions reachable", as
       const header = page.locator('[data-slot="page-header"]');
       const list = page.getByRole("listbox");
       await expect(field).toBeVisible();
+      const dock = page.getByTestId("project-chat-view").locator(".message-dock");
+      for (const [height, padding] of [
+        [540, "0px"],
+        [541, "4px"],
+        [410, "0px"],
+      ] as const) {
+        await page.setViewportSize({ width: 320, height });
+        await expect(dock).toHaveCSS("padding-top", padding);
+        await expect(dock).toHaveCSS("padding-bottom", padding);
+      }
       const initial = await visibleBox(header);
       for (const action of ["touch", "mouse", "keyboard", "escape"]) {
         await header.hover();

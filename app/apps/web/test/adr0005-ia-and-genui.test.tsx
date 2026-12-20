@@ -108,6 +108,7 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
     });
 
     const client = createMockClient();
+    await client.updateSettings({ appearance: { language: "ko" } });
     const router = createAppRouter(createMemoryHistory({ initialEntries: ["/bots/bot-conv-1"] }));
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
@@ -204,10 +205,18 @@ describe("ADR-0005 Unified 4-Noun IA, Conversational Bot Chat & GenUI Alignment"
                 key: "c2",
                 origin: "c2",
                 title: "Merge PR",
+                run: "run-merge",
                 card_state: "READY_TO_MERGE",
               },
             ],
-            runs: [],
+            runs: [
+              {
+                run: "run-merge",
+                project: "p-merge",
+                desired: "done",
+                card_state: "READY_TO_MERGE",
+              },
+            ],
           },
           {
             id: "p-hold",

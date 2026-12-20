@@ -79,6 +79,15 @@ test("settings expand remaining limits by service and account without changing r
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/settings/general`);
     const rail = page.getByTestId("settings-rail");
+    const usageLink = rail.getByTestId("settings-nav-usage");
+    await expect(page.getByTestId("settings-nav-usage")).toHaveCount(1);
+    await expect(usageLink).toHaveAttribute("data-section", "usage");
+    await expect(usageLink).toHaveAttribute("href", "/settings/usage");
+    await expect(rail.locator('a[data-section="usage"]')).toHaveCount(1);
+    await expect(rail.locator('a[data-section="general"]')).toHaveAttribute(
+      "href",
+      "/settings/general",
+    );
     await rail.getByTestId("settings-search-input").fill("예산");
     await rail.getByTestId("settings-nav-usage").click();
     await expect(page).toHaveURL(`${server.url}/settings/usage`);

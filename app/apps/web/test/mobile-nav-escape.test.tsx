@@ -14,6 +14,7 @@ import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { useThemeStore } from "@/stores/theme";
 import { useUiStore } from "@/stores/ui";
+import { renderWithClient } from "./utils";
 
 function renderDrawer() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -73,17 +74,8 @@ describe("MobileNavDrawer Escape dismissal with SidebarFooter actions", () => {
   });
 
   it("keeps desktop SidebarFooter tooltip available when mounted outside MobileNavDrawer", async () => {
-    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(
-      <QueryClientProvider client={queryClient}>
-        <ClientProvider client={createMockClient()}>
-          <TooltipProvider>
-            <SidebarFooter />
-          </TooltipProvider>
-        </ClientProvider>
-      </QueryClientProvider>,
-    );
-    const themeBtn = screen.getByRole("button", { name: /라이트 테마|Light theme/i });
+    renderWithClient(<SidebarFooter />, createMockClient(), { withRouter: true });
+    const themeBtn = await screen.findByRole("button", { name: /라이트 테마|Light theme/i });
     fireEvent.focus(themeBtn);
     await waitFor(() => {
       expect(document.querySelector('[data-slot="tooltip-content"]')).toBeTruthy();
