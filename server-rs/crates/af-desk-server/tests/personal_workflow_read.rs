@@ -56,6 +56,11 @@ async fn only_approved_read_and_filter_can_complete_without_persisting_mail() {
     let run = json!({"workflowRunId":"run-pa05"});
     let denied = send(&s, Method::POST, RUN, run.clone()).await;
     assert_eq!(denied.0, StatusCode::SERVICE_UNAVAILABLE, "{}", denied.1);
+    assert_eq!(
+        denied.1["error"]["capability"],
+        "personal_assist.connector_read"
+    );
+    assert_eq!(denied.1["error"]["reason"], "disabled");
     assert!(provider.calls.lock().unwrap().is_empty());
     let mut wrong = permission(&id, true);
     wrong["operation"] = json!("mail.send");
@@ -352,6 +357,123 @@ async fn remote_execution_host_cannot_receive_local_permission() {
     assert_eq!(capability(&s).await, "unavailable");
     assert!(provider.calls.lock().unwrap().is_empty());
     drop(db);
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn only_local_owner_may_grant_or_execute_and_direct_scope_never_borrows_the_run() {
+    use af_desk_db::{
+        bot_workflows::personal::device,
+        personal_connections::{ReadContext, ReadPrincipal},
+    };
+    use af_desk_server::{
+        auth::IngressMode,
+        routes_batch3::{
+            Batch3Context, bot_workflows::handle_bot_workflows_subroute, try_handle_batch3,
+        },
+    };
+    let root = temp_root("workflow-owner");
+    let (s, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+    let provider = gmail::provider(&s).await;
+    let id = setup(&s, "workflow", false).await;
+    let state = s.state();
+    let db = state.db.as_ref().unwrap();
+    let mut who = ReadPrincipal {
+        owner: db.oauth_owner(false).unwrap().account,
+        device: "local".into(),
+        bot: "bot-mail".into(),
+        context: ReadContext::Direct("private".into()),
+    };
+    db.set_personal_read_permission(&id, &who, "mail.list", true)
+        .unwrap();
+    assert_eq!(capability(&s).await, "unavailable");
+    assert_eq!(
+        send(&s, Method::PUT, GRANT, permission(&id, true)).await.0,
+        StatusCode::OK
+    );
+    assert!(
+        db.with_personal_read(&id, &who, "mail.list", None, |_| ())
+            .is_ok()
+    );
+    assert_eq!(
+        send(
+            &s,
+            Method::POST,
+            "/api/personal-connections/read",
+            gmail::search(&id)
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    who.context = ReadContext::Workflow("mail-filter".into());
+    who.device = device(
+        &db.get_bot_workflow_definition("bot-mail", "mail-filter")
+            .unwrap(),
+    );
+    assert!(
+        db.with_personal_read(&id, &who, "mail.list", None, |_| ())
+            .is_err()
+    );
+    let (status, issued) = send(
+        &s,
+        Method::POST,
+        "/api/network/mobile-pair",
+        json!({"allowLoopback":true,"scope":"mobile:standard"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status,exchanged)=send(&s,Method::POST,"/api/auth/pair/exchange",json!({"code":issued["code"],"env":issued["environmentId"],"deviceId":format!("dev-{}",uuid::Uuid::new_v4()),"deviceName":"Test","platform":"ios"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let token = exchanged["sessionToken"].as_str().unwrap();
+    for (method, path, payload) in [
+        (Method::PUT, GRANT, permission(&id, false)),
+        (Method::POST, RUN, json!({})),
+    ] {
+        let mobile = support::http_req_with_bearer(
+            s.port(),
+            method.clone(),
+            path,
+            token,
+            Some(payload.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mobile.0, StatusCode::FORBIDDEN, "{path} {}", mobile.1);
+        let data = serde_json::to_vec(&payload).unwrap();
+        let ctx = Batch3Context {
+            model_discovery: &state.model_discovery,
+            db,
+            b2: &state.batch2_state,
+            state: &state.batch3_state,
+            realtime: &state.batch4_state,
+            data_dir: &root,
+            host_state: &state.host_state,
+            ingress_mode: &IngressMode::TailscaleServe {
+                host: "test.invalid".into(),
+            },
+            actor: "desktop_owner:local-human",
+            bearer_token: None,
+            install_token: TOKEN,
+            version: "0.1.0",
+            port: s.port(),
+            csp_host: None,
+            skip_csp: true,
+            raw_query: None,
+            body: &data,
+        };
+        let remote = if path == RUN {
+            handle_bot_workflows_subroute(&method, "bot-mail", "workflows/mail-filter/run", &ctx)
+                .await
+        } else {
+            try_handle_batch3(&method, path, &ctx).await
+        };
+        assert_eq!(remote.unwrap().status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(capability(&s).await, "available");
+    assert!(provider.calls.lock().unwrap().is_empty());
+    drop(state);
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }

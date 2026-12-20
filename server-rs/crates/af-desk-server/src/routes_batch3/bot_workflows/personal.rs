@@ -93,11 +93,15 @@ fn unsupported(ctx: &Batch3Context<'_>) -> Reply {
 
 fn failure(ctx: &Batch3Context<'_>, e: ReadError) -> Reply {
     let (status, code, message) = match e {
-        ReadError::Disabled => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "capability_unavailable",
-            "Allow the connection, bot, workflow and mail.list first.",
-        ),
+        ReadError::Disabled => {
+            return crate::capability::unavailable_response_with_message(
+                crate::capability::Capability::PersonalConnectorRead,
+                crate::capability::Reason::Disabled,
+                "Allow the connection, bot, workflow and mail.list first.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
         ReadError::Invalid => return unsupported(ctx),
         ReadError::Denied => (
             StatusCode::FORBIDDEN,
@@ -139,9 +143,11 @@ pub(in crate::routes_batch3) async fn permission(ctx: &Batch3Context<'_>) -> Rep
         return unsupported(ctx);
     }
     let device = if p.allow {
-        let def = match ctx
-            .db
-            .get_bot_workflow_definition(&p.bot_id, &p.workflow_id)
+        let (bot, workflow) = (p.bot_id.clone(), p.workflow_id.clone());
+        let def = match run_db(ctx.db, move |db| {
+            db.get_bot_workflow_definition(&bot, &workflow)
+        })
+        .await
         {
             Ok(def) => def,
             Err(e) => return db_error_response(e, &ctx.as_batch1()),
@@ -188,26 +194,30 @@ pub(super) async fn execute(ctx: &Batch3Context<'_>, def: Value, body: Value) ->
     let Some(server) = ctx.state.personal_workflow_server.as_ref() else {
         return failure(ctx, ReadError::Disabled);
     };
-    if !ctx.db.personal_workflow_available(server).unwrap_or(false) {
-        return failure(ctx, ReadError::Disabled);
-    }
-    let Ok(owner_id) = ctx.db.oauth_owner(false) else {
-        return failure(ctx, ReadError::Denied);
-    };
-    let who = ReadPrincipal {
-        owner: owner_id.account,
-        device: device(&def),
-        bot: def["botId"].as_str().unwrap_or_default().into(),
-        context: ReadContext::Workflow(def["workflowId"].as_str().unwrap_or_default().into()),
-    };
-    let who =
-        match ctx
-            .db
-            .begin_personal_workflow(server, plan.id, who, body["workflowRunId"].as_str())
-        {
-            Ok(w) => w,
-            Err(e) => return db_error_response(e, &ctx.as_batch1()),
+    let server = server.clone();
+    let bot = def["botId"].as_str().unwrap_or_default().to_owned();
+    let workflow = def["workflowId"].as_str().unwrap_or_default().to_owned();
+    let device = device(&def);
+    let id = plan.id.to_owned();
+    let started = run_db(ctx.db, move |db| {
+        if !db.personal_workflow_available(&server)? {
+            return Ok(None);
+        }
+        let who = ReadPrincipal {
+            owner: db.oauth_owner(false)?.account,
+            device,
+            bot,
+            context: ReadContext::Workflow(workflow),
         };
+        db.begin_personal_workflow(&server, &id, who, body["workflowRunId"].as_str())
+            .map(Some)
+    })
+    .await;
+    let who = match started {
+        Ok(Some(who)) => who,
+        Ok(None) => return failure(ctx, ReadError::Disabled),
+        Err(e) => return db_error_response(e, &ctx.as_batch1()),
+    };
     let data = json!({"operation":"mail.list","args":plan.args,"connectorId":plan.id,"requestId":uuid::Uuid::new_v4().to_string()}).to_string();
     let read = Batch3Context {
         body: data.as_bytes(),
@@ -219,24 +229,25 @@ pub(super) async fn execute(ctx: &Batch3Context<'_>, def: Value, body: Value) ->
             .await
             .and_then(|v| v)
     };
-    let counts = match result {
-        Ok(counts) => counts,
-        Err(e) => {
-            if ctx
-                .db
-                .finish_personal_workflow(plan.id, &who, None)
-                .is_err()
-            {
-                return failure(ctx, ReadError::Changed);
-            }
-            return failure(ctx, e);
+    let id = plan.id.to_owned();
+    let counts = result.as_ref().ok().copied();
+    let saved = run_db(ctx.db, move |db| {
+        let saved = db.finish_personal_workflow(&id, &who, counts);
+        if counts.is_some() && saved.is_err() {
+            let _ = db.finish_personal_workflow(&id, &who, None);
         }
-    };
-    match ctx.db.finish_personal_workflow(plan.id, &who, Some(counts)) {
-        Ok(v) => reply(ctx, StatusCode::CREATED, true, Ok(v)).await,
-        Err(_) => {
-            let _ = ctx.db.finish_personal_workflow(plan.id, &who, None);
+        saved
+    })
+    .await;
+    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+    match saved {
+        Err(DbError::Conflict { .. } | DbError::Forbidden { .. } | DbError::NotFound { .. }) => {
             failure(ctx, ReadError::Changed)
         }
+        Err(e) => db_error_response(e, &ctx.as_batch1()),
+        Ok(v) => match result {
+            Ok(_) => reply(ctx, StatusCode::CREATED, false, Ok(v)).await,
+            Err(e) => failure(ctx, e),
+        },
     }
 }

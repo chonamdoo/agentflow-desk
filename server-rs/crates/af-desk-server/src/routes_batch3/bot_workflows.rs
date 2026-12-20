@@ -264,7 +264,12 @@ pub async fn handle_bot_workflows_subroute(
                 },
             );
         });
-        let def = match ctx.db.get_bot_workflow_definition(&bid, &wf_id) {
+        let (bot, workflow) = (bid.clone(), wf_id.clone());
+        let def = match run_db(ctx.db, move |db| {
+            db.get_bot_workflow_definition(&bot, &workflow)
+        })
+        .await
+        {
             Ok(def) => def,
             Err(e) => return Some(db_error_response(e, &ctx.as_batch1())),
         };

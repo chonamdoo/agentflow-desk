@@ -234,6 +234,9 @@ impl DeskDb {
         expected: Option<&ReadPermit>,
         commit: impl FnOnce(ReadPermit) -> T,
     ) -> Result<T, DbError> {
+        if matches!(who.context, ReadContext::Workflow(_)) && who.device.starts_with("local:") {
+            return Err(denied());
+        }
         self.with_write_tx(|tx| read_permit(tx, id, who, operation, expected).map(commit))
     }
 

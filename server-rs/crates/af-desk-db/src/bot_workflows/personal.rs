@@ -14,7 +14,7 @@ pub struct Attempt {
 
 fn changed() -> DbError {
     cf(
-        "workflow_state_conflict",
+        "permission_changed",
         "Workflow or permission changed. Check the definition and start a new run.".into(),
     )
 }
@@ -209,6 +209,7 @@ impl DeskDb {
             let now = now_millis();
             let Some((read, filtered)) = counts else {
                 state.save(tx, "FAILED", 0, 0, now)?;
+                append_event_on_conn(tx,None,"workflow.run.failed",&json!({"workflowRunId":a.run,"workflowId":a.workflow,"botId":state.bot_id,"status":"FAILED"}))?;
                 return Ok(Value::Null);
             };
             read_permit(tx, id, who, "mail.list", None)?;
@@ -216,6 +217,7 @@ impl DeskDb {
                 state.rec(tx, i, kind, "succeeded", &json!({"count":count,"untrusted":true}), (0, now, now))?;
             }
             state.save(tx, "SUCCEEDED", 2, 2, now)?;
+            append_event_on_conn(tx,None,"workflow.run.completed",&json!({"workflowRunId":a.run,"workflowId":a.workflow,"botId":state.bot_id,"status":"SUCCEEDED"}))?;
             let result = RunState::load(tx, &a.run)?.0;
             Ok(json!({"workflowRun":result,"outcome":{"run":result,"totalLlmCalls":0,"readCount":read,"filteredCount":filtered,"untrusted":true}}))
         })
