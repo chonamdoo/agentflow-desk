@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -119,12 +118,11 @@ internal fun ScheduleCalendar(nowMs: Long, queryZone: String, upcoming: Immutabl
             val offset = dates.first().dayOfWeek.value - 1
             BoxWithConstraints(Modifier.fillMaxWidth()) {
                 val minimum = AgentFlowComponentSize.controlMd
-                val compact = maxWidth + AgentFlowSpacing.s4u < minimum * 7
+                val compact = maxWidth < minimum * 7
                 val columns = if (compact) 4 else 7
                 val start = if (compact) 0 else offset
-                val width = if (compact) maxWidth else maxOf(maxWidth, minimum * columns)
-                val cell = width / columns
-                Column(Modifier.requiredWidth(width)) {
+                val cell = maxWidth / columns
+                Column(Modifier.fillMaxWidth()) {
                     if (!compact) {
                         Row {
                             "월화수목금토일".forEach {
@@ -145,9 +143,10 @@ internal fun ScheduleCalendar(nowMs: Long, queryZone: String, upcoming: Immutabl
                                     val count = scheduled[date]?.size ?: 0
                                     Column(
                                         Modifier.width(cell).heightIn(min = AgentFlowComponentSize.controlLg)
-                                            .background(if (active) colors.accentTint else colors.s1, MaterialTheme.shapes.medium)
                                             .semantics { contentDescription = "${date.format(dateLabel)} 예정 ${count}건" }
-                                            .selectable(active, role = Role.Button) { savedDay = date.toEpochDay() },
+                                            .selectable(active, role = Role.Button) { savedDay = date.toEpochDay() }
+                                            .padding(AgentFlowSpacing.s0_5u)
+                                            .background(if (active) colors.accentTint else colors.s1, MaterialTheme.shapes.medium),
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.Center,
                                     ) {

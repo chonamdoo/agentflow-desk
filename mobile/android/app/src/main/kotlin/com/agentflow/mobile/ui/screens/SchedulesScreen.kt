@@ -108,7 +108,7 @@ fun SchedulesScreen(
     var pendingDelete by remember { mutableStateOf<BotRoutineSummary?>(null) }
     var pendingRun by remember { mutableStateOf<BotRoutineSummary?>(null) }
 
-    ScreenList(modifier = modifier.testTag("schedules-screen")) {
+    ScreenList(modifier = modifier.testTag("schedules-screen"), horizontalPadding = AgentFlowSpacing.s2u) {
         item(key = "back", contentType = "header") {
             BackHeader(
                 onBack = onBack,

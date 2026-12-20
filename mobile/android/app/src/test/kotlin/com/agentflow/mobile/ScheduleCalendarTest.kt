@@ -1,5 +1,9 @@
 package com.agentflow.mobile
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.unit.dp
@@ -56,9 +60,12 @@ class ScheduleCalendarTest {
         val now = LocalDate.of(2026, 12, 12).atTime(16, 30).atZone(ZoneId.systemDefault())
         val epoch = now.toInstant().toEpochMilli()
         val entry = ScheduleUpcomingItem("r", "b", "딥 드릴", "주간 요약", epoch, "queued", "")
+        val width = mutableStateOf(360)
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
-                ScheduleCalendar(epoch, "UTC+09:00", persistentListOf(entry))
+                Box(Modifier.width(width.value.dp)) {
+                    ScheduleCalendar(epoch, "UTC+09:00", persistentListOf(entry))
+                }
             }
         }
         val controls = CalendarRange.entries.map { compose.onNodeWithText(it.label).getUnclippedBoundsInRoot() }
@@ -80,6 +87,15 @@ class ScheduleCalendarTest {
         tap("2026년 12월 12일 (토) 예정 1건")
         compose.onNodeWithText("주간 요약").assertIsDisplayed()
         view("월간")
+        for (size in listOf(304, 320, 328, 335, 336, 344, 360)) {
+            compose.runOnIdle { width.value = size }
+            for (label in listOf("7일 (월)", "13일 (일)")) {
+                val cell = compose.onNodeWithContentDescription("2026년 12월 $label 예정 0건")
+                    .assertIsDisplayed().getUnclippedBoundsInRoot()
+                assertTrue(cell.left >= 0.dp && cell.right <= size.dp)
+                assertTrue(cell.right - cell.left >= 48.dp && cell.bottom - cell.top >= 48.dp)
+            }
+        }
         tap("2026년 12월 13일 (일) 예정 0건")
         tap("2026년 12월 12일 (토) 예정 1건")
         tap("다음 기간")
