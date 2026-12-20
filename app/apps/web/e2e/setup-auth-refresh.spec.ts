@@ -42,7 +42,11 @@ function writeFakeProviderClis(
       `  echo '{"type":"result","subtype":"success","is_error":false,"result":"resumed","session_id":"cl-auth-refresh-1"}'`,
       "  exit 0",
       "fi",
+      'if [ "$state" = "ambiguous" ]; then',
       `echo '{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login","session_id":"cl-auth-refresh-1","api_error_status":401}'`,
+      "  exit 1",
+      "fi",
+      `echo '{"type":"result","subtype":"success","is_error":true,"result":"OAuth token has expired, please log in","session_id":"cl-auth-refresh-1","api_error_status":401}'`,
       "exit 1",
       "",
     ].join("\n"),
@@ -99,8 +103,8 @@ interface SnapshotRow {
   item: { kind: string; error?: { code: string; message: string } };
 }
 
-test.describe("provider login status refresh after auth_required turn", () => {
-  test.beforeAll(async () => {
+test.describe("provider login status after OAuth 401", () => {
+  test.beforeEach(async () => {
     test.setTimeout(120_000);
     server = await startE2eServer({
       pinPath: true,
@@ -130,7 +134,7 @@ test.describe("provider login status refresh after auth_required turn", () => {
     });
   });
 
-  test.afterAll(async () => {
+  test.afterEach(async () => {
     await server?.stop();
   });
 
@@ -233,7 +237,7 @@ test.describe("provider login status refresh after auth_required turn", () => {
     const login = page.getByRole("button", { name: "다시 로그인", exact: true });
     const retry = page.getByRole("button", { name: "이 요청만 다시 시도", exact: true });
     await expect(login).toBeVisible();
-    await expect(page.getByText(/Invalid API key/)).toHaveCount(1);
+    await expect(page.getByText(/OAuth token has expired/)).toHaveCount(1);
     await expect(page.getByText(/Turn failed/)).toHaveCount(0);
     const draft = page.getByRole("combobox", { name: "메시지", exact: true });
     await page.screenshot({ path: test.info().outputPath("expired.png") });
@@ -273,5 +277,43 @@ test.describe("provider login status refresh after auth_required turn", () => {
     expect(sends).toEqual([`/api/sessions/${created.sessionId}/messages`]);
     await expect(draft).toHaveValue("다음 요청은 초안으로 보존");
     await expect(retry).toHaveCount(0);
+  });
+
+  test("keeps an ambiguous 401 distinct from an expired login", async ({ page }) => {
+    await api(page, "PATCH", "/settings", { appearance: { language: "ko" } });
+    await api(page, "POST", "/setup/complete", {});
+    const project = await api<{ project: { id: string } }>(page, "POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const initial = await api<SetupStatusResponse>(page, "GET", "/setup/status");
+    expect(initial.checks.find((check) => check.id === "claude")?.loggedIn).toBe(true);
+    await page.goto(server.launchUrl);
+    writeFileSync(claudeStateFile, "ambiguous\n", "utf8");
+    const created = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
+      projectId: project.project.id,
+      provider: "claude",
+      purpose: "Ambiguous provider response",
+      input: { text: "hello" },
+    });
+    expect(created.status).toBe("started");
+    const path = `/sessions/${created.sessionId}/snapshot`;
+    await expect
+      .poll(
+        async () => {
+          const snap = await api<{ items: SnapshotRow[] }>(page, "GET", path);
+          return snap.items.find((row) => row.item.kind === "error")?.item.error?.code;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe("auth_check_delayed");
+    await page.goto(`${server.url}/sessions/${created.sessionId}`);
+    await expect(page.getByText(/Invalid API key/).first()).toBeVisible();
+    await expect(page.getByRole("button", { name: "다시 로그인", exact: true })).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "이 요청만 다시 시도", exact: true }),
+    ).toHaveCount(0);
+    const snap = await api<{ turns: { status: string }[] }>(page, "GET", path);
+    expect(snap.turns.map((turn) => turn.status)).toEqual(["failed"]);
+    await page.screenshot({ path: test.info().outputPath("ambiguous.png") });
   });
 });
