@@ -111,6 +111,7 @@ fun SettingsScreen(
     onOpenUsage: () -> Unit,
     onOpenIncidents: () -> Unit,
     onOpenHealthStudio: () -> Unit = {},
+    onOpenPersonalAssistant: () -> Unit = {},
     onOpenReference: (String) -> Unit,
     onOpenPairing: () -> Unit,
     onSignOut: () -> Unit,
@@ -243,6 +244,11 @@ fun SettingsScreen(
         if (current == SettingsPage.ACCESS) {
             item {
                 SettingsRow("권한 범위", subtitle = host?.scope?.let { PrimaryUiLabels.mobileScopeLabelKo(it) }, onClick = onOpenScope)
+                SettingsRow(
+                    title = "기기 조회 · 외부 작업 확인",
+                    subtitle = "일정 바쁨 구간·선택 연락처 공유, 외부 작업 승인 및 웹 인계 상태",
+                    onClick = onOpenPersonalAssistant,
+                )
                 SettingsRow("프로젝트 관리", onClick = onProjects)
                 SettingsRow("확인 기준", subtitle = PrimaryUiLabels.APPROVAL_MODES_SUMMARY, leading = DsIcons.Shield, locked = true)
                 SettingsRow("네트워크 접근", leading = DsIcons.QrGrid, locked = true)
