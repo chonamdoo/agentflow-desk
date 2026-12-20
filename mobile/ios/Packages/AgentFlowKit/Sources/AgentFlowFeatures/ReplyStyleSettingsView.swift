@@ -7,7 +7,7 @@ struct ReplyStyleSettingsView: View {
     let client: WorkspaceClient
     @Environment(\.scenePhase) private var scenePhase
     @State private var confirming = false
-    @State private var authority = PersonalAssistAuthority()
+    @State private var authority = PersonalAssistAuthority(requiresConnection: true)
 
     var body: some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
@@ -38,7 +38,7 @@ struct ReplyStyleSettingsView: View {
                 authority.handle(notice)
             }
             if !Task.isCancelled {
-                authority.revokeAccess()
+                authority.handle(.disconnected)
             }
         }
     }

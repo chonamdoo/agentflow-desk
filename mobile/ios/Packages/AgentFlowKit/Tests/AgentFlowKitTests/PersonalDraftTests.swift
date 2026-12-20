@@ -722,9 +722,12 @@ final class PersonalDraftTests: XCTestCase {
         var received: [PersonalAssistNotice] = []
         for await notice in realtime.streamPersonalAssistNotices() {
             received.append(notice)
-            if received.count == 5 { break }
+            if received.count == 6 { break }
         }
-        XCTAssertEqual(received, [.capabilityChanged, .accessRevoked, .disconnected, .reconnected, .styleChanged])
+        XCTAssertEqual(
+            received,
+            [.reconnected, .capabilityChanged, .accessRevoked, .disconnected, .reconnected, .styleChanged]
+        )
     }
 
     private static let snapshotPath = "/api/snapshot"
@@ -1031,5 +1034,86 @@ final class PersonalDraftTests: XCTestCase {
         XCTAssertFalse(detachedAuthority.editor.opened)
         XCTAssertNil(detachedAuthority.editor.state)
         XCTAssertEqual(detachedAuthority.exampleText, "")
+    }
+
+    @MainActor
+    func testDisconnectedBlocksResumeAndRefreshUntilReconnected() async throws {
+        let client = try await Self.makeClient()
+        let (authority, _, _) = try await openStyledAuthority(client)
+        authority.handle(.disconnected)
+        XCTAssertNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .denied)
+        XCTAssertFalse(authority.editor.opened)
+        XCTAssertNil(authority.editor.state)
+        XCTAssertEqual(authority.exampleText, "")
+
+        DraftServer.reset(Self.writeReplies())
+        authority.suspend()
+        authority.resume()
+        authority.refresh()
+        authority.retry()
+        authority.handle(.styleChanged)
+        await finishWork(authority)
+        XCTAssertNil(authority.work)
+        XCTAssertNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .denied)
+        XCTAssertFalse(authority.editor.opened)
+
+        authority.handle(.reconnected)
+        await finishWork(authority)
+        XCTAssertNotNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .open)
+        XCTAssertFalse(authority.editor.opened)
+        XCTAssertNil(authority.editor.state)
+
+        authority.handle(.disconnected)
+        authority.suspend()
+        authority.handle(.reconnected)
+        await finishWork(authority)
+        XCTAssertNil(authority.work)
+        XCTAssertNil(authority.grant)
+        authority.resume()
+        await finishWork(authority)
+        XCTAssertNotNil(authority.grant)
+        XCTAssertEqual(authority.gate.stage, .open)
+    }
+
+    @MainActor
+    func testConnectionGatedAuthorityWaitsForInitialRealtimeConnectRegardlessOfAttachOrder() async throws {
+        let client = try await Self.makeClient()
+        DraftServer.reset(Self.writeReplies())
+
+        let attachFirst = PersonalAssistAuthority(requiresConnection: true)
+        attachFirst.attach(client, suspended: false)
+        await finishWork(attachFirst)
+        XCTAssertNil(attachFirst.work)
+        XCTAssertNil(attachFirst.grant)
+        XCTAssertEqual(attachFirst.gate.stage, .denied)
+
+        attachFirst.handle(.reconnected)
+        await finishWork(attachFirst)
+        XCTAssertNotNil(attachFirst.grant)
+        XCTAssertEqual(attachFirst.gate.stage, .open)
+
+        attachFirst.detach()
+        attachFirst.attach(client, suspended: false)
+        await finishWork(attachFirst)
+        XCTAssertNil(attachFirst.work)
+        XCTAssertNil(attachFirst.grant)
+        XCTAssertEqual(attachFirst.gate.stage, .denied)
+
+        attachFirst.handle(.reconnected)
+        await finishWork(attachFirst)
+        XCTAssertNotNil(attachFirst.grant)
+
+        let connectFirst = PersonalAssistAuthority(requiresConnection: true)
+        connectFirst.handle(.reconnected)
+        await finishWork(connectFirst)
+        XCTAssertNil(connectFirst.work)
+        XCTAssertNil(connectFirst.grant)
+        connectFirst.attach(client, suspended: false)
+        await finishWork(connectFirst)
+        XCTAssertNotNil(connectFirst.grant)
+        XCTAssertEqual(connectFirst.gate.stage, .open)
     }
 }

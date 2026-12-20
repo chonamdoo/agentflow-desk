@@ -635,7 +635,11 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     }
 
     package func streamPersonalAssistNotices() -> AsyncStream<PersonalAssistNotice> {
-        streamWebSocketFrames(onResync: { .reconnected }, onDisconnect: { .disconnected }) { data, _ in
+        streamWebSocketFrames(
+            onResync: { .reconnected },
+            onDisconnect: { .disconnected },
+            emitResyncOnInitialHello: true
+        ) { data, _ in
             DeskRealtimeFrameParser.parsePersonalAssistNotices(from: data)
         }
     }
@@ -704,6 +708,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     private func streamWebSocketFrames<Element: Sendable>(
         onResync: (@Sendable () -> Element)? = nil,
         onDisconnect: (@Sendable () -> Element)? = nil,
+        emitResyncOnInitialHello: Bool = false,
         decode: @escaping @Sendable (Data, inout DeskRealtimeFrameParser.SessionCursor) -> [Element]
     ) -> AsyncStream<Element> {
         let profileStore = self.profileStore
@@ -748,11 +753,15 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                             if let headSeq = DeskRealtimeFrameParser.helloSequence(from: data) {
                                 let previous = reconnectState.lastSeenSeq
                                 let decision = reconnectState.handleHello(headSeq: headSeq)
-                                let shouldResync = decision.shouldResync || needsReconnectResync
-                                needsReconnectResync = false
+                                let shouldResync = emitResyncOnInitialHello || decision.shouldResync || needsReconnectResync
                                 cursor.resume(from: headSeq, subscribingFrom: decision.subscribeFromSeq, previous: previous)
                                 let subscribePayload = #"{"type":"subscribe","fromSeq":\#(decision.subscribeFromSeq)}"#
-                                try? await socket.send(.string(subscribePayload))
+                                if emitResyncOnInitialHello {
+                                    try await socket.send(.string(subscribePayload))
+                                } else {
+                                    try? await socket.send(.string(subscribePayload))
+                                }
+                                needsReconnectResync = false
                                 if shouldResync, let resyncItem = onResync?() {
                                     continuation.yield(resyncItem)
                                 }
