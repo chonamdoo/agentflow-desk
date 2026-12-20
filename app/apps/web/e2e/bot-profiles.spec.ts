@@ -1,4 +1,5 @@
 import { expect, type Locator, test } from "@playwright/test";
+import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
 
 async function expectPresetImage(container: Locator, index: number, theme: "light" | "dark") {
@@ -121,5 +122,128 @@ test("all 16 bot presets persist across real server reads, theme changes and com
     }
   } finally {
     await server.stop();
+  }
+});
+
+test("PATCH avatarSeed updates only existing synthetic bot", async ({ page }, info) => {
+  const s = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });
+  try {
+    const req = async (method: string, path: string, data?: object) => {
+      const r = await page.request.fetch(`${s.url}/api/${path}`, {
+        method,
+        data,
+        headers: { authorization: `Bearer ${s.token}` },
+      });
+      console.log({ method, path, status: r.status() });
+      expect(r.ok()).toBe(true);
+      return r.json();
+    };
+    await req("POST", "setup/complete", {});
+    await req("PATCH", "settings", {
+      providers: {
+        allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
+      },
+      appearance: { language: "ko", theme: "light" },
+    });
+    const seed = "preset:1";
+    const botId = "profile";
+    await req("POST", "bots", {
+      botId,
+      slug: botId,
+      displayName: "딥 드릴",
+      role: "assistant",
+      agentHarness: "claude",
+      model: discoveredModel,
+      avatarSeed: seed,
+    });
+    await page.goto(s.launchUrl);
+
+    const writes: unknown[] = [];
+    page.on("request", (r) => {
+      if (r.method() === "PATCH" && r.url().endsWith("/api/bots/profile"))
+        writes.push(r.postDataJSON());
+    });
+    const inspect = page.getByTestId("toggle-inspector-btn");
+    const edit = page.getByTestId("edit-bot-avatar");
+    const modal = page.getByRole("dialog", { name: "봇 프로필 편집" });
+    const options = modal.locator('button[aria-label^="아바타 "]');
+    const apply = modal.getByRole("button", { name: "적용", exact: true });
+    const current = async () => {
+      const row = (await req("GET", "bots")).bots.find((x: { botId: string }) => x.botId === botId);
+      expect(row).toMatchObject({ displayName: "딥 드릴", role: "assistant" });
+      return row.avatarSeed;
+    };
+    for (const theme of ["light", "dark"] as const) {
+      await req("PATCH", "settings", { appearance: { theme, language: "ko" } });
+      for (const [width, height] of [
+        [360, 740],
+        [390, 844],
+        [1280, 800],
+        [1440, 900],
+      ] as const) {
+        await page.setViewportSize({ width, height });
+        await page.goto(`${s.url}/bots/profile`);
+        await expectPresetImage(page.getByTestId("bot-header-avatar-profile"), 1, theme);
+        await inspect.click();
+        await edit.click();
+        await expect(options).toHaveCount(16);
+        const sizes = await options.evaluateAll((nodes) =>
+          nodes.map((node) => {
+            const r = node.getBoundingClientRect();
+            return [r.width, r.height, r.left, r.right];
+          }),
+        );
+        for (const [w, h, x, r] of sizes) {
+          expect(w).toBeGreaterThanOrEqual(44);
+          expect(h).toBeGreaterThanOrEqual(44);
+          expect(x).toBeGreaterThanOrEqual(0);
+          expect(r).toBeLessThanOrEqual(width);
+        }
+        await expect(options.nth(1)).toHaveAttribute("aria-pressed", "true");
+        await expect(apply).toBeDisabled();
+        await options.nth(0).click();
+        await expect(apply).toBeEnabled();
+        await page.screenshot({
+          path: info.outputPath(`edit-${theme}-${width}.png`),
+          animations: "disabled",
+        });
+        await modal.getByRole("button", { name: "취소", exact: true }).click();
+        await expect(edit).toBeFocused();
+      }
+    }
+    expect(writes).toEqual([]);
+    expect(await current()).toBe(seed);
+    await edit.click();
+    await options.nth(0).click();
+    await page.route("**/api/bots/profile", (r) =>
+      r.request().method() === "PATCH"
+        ? r.fulfill({ status: 503, json: { error: "Unavailable" } })
+        : r.continue(),
+    );
+    await apply.click();
+    await expect(modal.getByRole("alert")).toBeVisible();
+    expect(await current()).toBe(seed);
+    await page.unroute("**/api/bots/profile");
+    await apply.click();
+    await expect(modal).toHaveCount(0);
+    await expect(
+      page.getByTestId("bot-header-avatar-profile").locator("image:visible"),
+    ).toHaveAttribute("href", /\/preset-0-dark-/);
+    await expectPresetImage(page.getByTestId("bot-header-avatar-profile"), 0, "dark");
+    await expectPresetImage(page.getByTestId("inspector-bot-avatar"), 0, "dark");
+    await expect(page.locator('a[href="/bots/profile"] image:visible').first()).toHaveAttribute(
+      "href",
+      /\/preset-0-dark-/,
+    );
+    expect(await current()).toBe("preset:0");
+    expect(writes).toEqual([{ avatarSeed: "preset:0" }, { avatarSeed: "preset:0" }]);
+    await page.reload();
+    await expectPresetImage(page.getByTestId("bot-header-avatar-profile"), 0, "dark");
+    await inspect.click();
+    await edit.click();
+    await expect(options.nth(0)).toHaveAttribute("aria-pressed", "true");
+    await page.screenshot({ path: info.outputPath("reopened.png"), animations: "disabled" });
+  } finally {
+    await s.stop();
   }
 });

@@ -112,6 +112,7 @@ import {
   suggestionStatus,
 } from "../composer/suggestion-menu";
 import { applyTrigger, detectTrigger, rankCommands } from "../composer/trigger";
+import { BotAvatarEditor } from "./bot-avatar-editor";
 import {
   applyWorkBoardSnapshot,
   applyWorkBoardStreamMessage,
@@ -5972,6 +5973,20 @@ export function BotWorkspace({
                       역할: {sanitizeBotSummaryDisplay(activeBot.role)}
                     </div>
                   </div>
+                  <BotAvatarEditor
+                    key={JSON.stringify([activeBot.botId, draftEpoch, activeBot.avatarSeed])}
+                    botId={activeBot.botId}
+                    name={activeBot.name}
+                    seed={activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
+                    locked={
+                      changesLocked ||
+                      bootHold ||
+                      isUnauthorized ||
+                      disconnected ||
+                      Boolean(controlledBotId && controlledBotId !== activeBot.botId)
+                    }
+                    onSaved={onRefreshWorkspace}
+                  />
                 </div>
 
                 <BotC10PersonaPanel
