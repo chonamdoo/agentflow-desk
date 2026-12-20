@@ -32,6 +32,7 @@ try {
       assert.equal(await action("rename:ag1").count(), mobile ? 0 : 1);
       await click("close");
       if (mobile) {
+        assert.equal(await view.locator('#acProject').count(), 0);
         await click("add:Claude");
         assert.match(await dialog.innerText(), /Studio Mac/);
         assert.equal(await action("login").count(), 0);
@@ -50,17 +51,27 @@ try {
         await input.fill("계정 1");
         await click("renameSave:cx2");
         assert.match(await dialog.locator("#acError").innerText(), /겹치지/);
+        await input.fill("계정  1");
+        await click("renameSave:cx2");
+        assert.match(await dialog.locator("#acError").innerText(), /겹치지/);
         await input.fill("노을");
         await click("renameSave:cx2");
         assert.match(await view.locator(".ac-context").innerText(), /Codex · 노을/);
         const expected = structuredClone(before);
         expected.accounts.find(a => a.id === "cx2").alias = "노을";
         assert.deepEqual(await state(), expected);
+        await click("usage");
+        await frame.locator("[data-aq-manage]").first().click();
+        await frame.locator('[data-aq-detail="cx2"]').first().click();
+        await frame.locator('[data-aq-action="accounts"]').first().click();
+        await view.waitFor();
+        assert.match(await action("info:cx2").innerText(), /노을/);
         await click("info:cx2");
         await click("rename:cx2");
         await input.fill("");
         await click("renameSave:cx2");
-        assert.deepEqual(await state(), before);
+        assert.deepEqual((await state()).accounts, before.accounts);
+        assert.match(await view.locator(".ac-context").innerText(), /Codex · 계정 2/);
         await click("add:Codex");
         await click("login");
         await click("verified");
@@ -86,9 +97,13 @@ try {
       assert.match(await dialog.innerText(), /직접 전송/);
       await click("close");
       await click("help");
+      await view.evaluate(() => { window.afQuota.get("cx2").status = "exhausted"; });
+      const exhausted = await state();
       await click("helpstep:expired");
-      assert.equal(await action("add:Codex:cx2").count(), mobile ? 0 : 1);
+      assert.equal(await action("demoLogin").count(), mobile ? 0 : 1);
+      if (!mobile) await click("demoLogin");
       await click("close");
+      assert.deepEqual(await state(), exhausted);
       await click("tab:updates");
       if (mobile) {
         assert.equal(await view.locator('[role="switch"]').count(), 0);
