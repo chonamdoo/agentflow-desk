@@ -75,6 +75,7 @@ pub mod session_genui;
 pub mod session_runner;
 pub mod setup_status;
 pub mod shadow_log;
+mod skill_evaluation;
 pub mod skill_mcp;
 #[cfg(feature = "skills-sync")]
 pub mod skills_sync;

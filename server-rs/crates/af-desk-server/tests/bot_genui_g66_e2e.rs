@@ -449,3 +449,335 @@ printf '%s\n' '{{"type":"item.completed","item":{{"id":"m1","type":"agent_messag
         assert_eq!(after_deny["status"], "cancelled", "{after_deny}");
     }
 }
+
+#[tokio::test]
+async fn bot_genui_routes_through_express_and_fails_closed_on_invalid_payloads() {
+    let fx = ChildServerFixture::start("ax-bot-express").await;
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "bot-ax-1026",
+                "slug": "bot-ax-1026",
+                "displayName": "Express GenUI Bot",
+                "agentHarness": "codex"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let (st, express_created) = fx
+        .api(
+            Method::POST,
+            "/api/bots/bot-ax-1026/genui",
+            Some(json!({
+                "blockId": "blk-express-1",
+                "express": "<a2ui>\n$/title = \"점검 메모\"\n$/fields/note = \"\"\nroot = Card(Column([Text($/title), TextField(\"메모\", $/fields/note, required=true), Button(Text(\"저장\"), action=Event(\"form.submit\", { note: $/fields/note }))]))\n</a2ui>"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{express_created}");
+    assert_eq!(
+        express_created["content"]["a2ui"]["version"],
+        af_protocol::a2ui_express::A2UI_WIRE_VERSION
+    );
+    assert_eq!(
+        express_created["content"]["a2ui"]["surfaceId"],
+        "blk-express-1"
+    );
+    assert_eq!(
+        express_created["content"]["a2ui"]["catalogId"],
+        af_protocol::a2ui_express::A2UI_CATALOG_ID
+    );
+    assert!(express_created.get("express").is_none());
+
+    let (st, flat_form) = fx
+        .api(
+            Method::POST,
+            "/api/bots/bot-ax-1026/genui",
+            Some(json!({
+                "blockId": "blk-flat-form-1",
+                "kind": "form",
+                "title": "배포 대상",
+                "fields": [{ "id": "target", "label": "대상 환경", "required": true }]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{flat_form}");
+    assert_eq!(flat_form["a2ui"]["surfaceId"], "blk-flat-form-1");
+    assert_eq!(
+        flat_form["a2ui"]["catalogId"],
+        af_protocol::a2ui_express::A2UI_CATALOG_ID
+    );
+
+    let (st, flat_choice) = fx
+        .api(
+            Method::POST,
+            "/api/bots/bot-ax-1026/genui",
+            Some(json!({
+                "blockId": "blk-flat-choice-1",
+                "kind": "choice_list",
+                "title": "배포 방식",
+                "content": {
+                    "options": [
+                        { "id": "canary", "title": "카나리" },
+                        { "id": "full", "title": "전체" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{flat_choice}");
+    assert_eq!(
+        flat_choice["content"]["a2ui"]["surfaceId"],
+        "blk-flat-choice-1"
+    );
+    assert!(flat_choice.get("a2ui").is_none());
+
+    let (st, payload_express) = fx
+        .api(
+            Method::POST,
+            "/api/bots/bot-ax-1026/genui",
+            Some(json!({
+                "blockId": "blk-payload-express-1",
+                "payload": {
+                    "express": "<a2ui>\nroot = Card(Text(\"중첩 Express\"))\n</a2ui>"
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{payload_express}");
+    assert_eq!(
+        payload_express["content"]["a2ui"]["surfaceId"],
+        "blk-payload-express-1"
+    );
+    assert!(payload_express["payload"].get("express").is_none());
+
+    let hostile_cases = [
+        (
+            "blk-bad-mixed-surface-and-secret-fields",
+            json!({
+                "blockId": "blk-bad-mixed-surface-and-secret-fields",
+                "content": {
+                    "kind": "form",
+                    "fields": [{ "id": "pw", "label": "비밀번호" }],
+                    "a2ui": {
+                        "surfaceId": "blk-bad-mixed-surface-and-secret-fields",
+                        "catalogId": "agentflow.a2ui.v1",
+                        "root": "root",
+                        "components": [
+                            { "id": "root", "component": "Card", "child": "t" },
+                            { "id": "t", "component": "Text", "text": "ok" }
+                        ],
+                        "dataModel": {}
+                    }
+                }
+            }),
+        ),
+        (
+            "blk-bad-empty-prefix-secret",
+            json!({
+                "blockId": "blk-bad-empty-prefix-secret",
+                "content": {
+                    "kind": "form",
+                    "payload": { "fields": [] },
+                    "fields": [{ "id": "pw", "label": "비밀번호" }]
+                }
+            }),
+        ),
+        (
+            "blk-bad-mixed-express-and-fields",
+            json!({
+                "blockId": "blk-bad-mixed-express-and-fields",
+                "kind": "form",
+                "express": "<a2ui>\nroot = Card(Text(\"ok\"))\n</a2ui>",
+                "fields": [{ "id": "pw", "label": "비밀번호" }]
+            }),
+        ),
+        (
+            "blk-bad-modal",
+            json!({
+                "blockId": "blk-bad-modal",
+                "express": "<a2ui>\nroot = Card(Modal(Text(\"blocked\")))\n</a2ui>"
+            }),
+        ),
+        (
+            "blk-bad-priv",
+            json!({
+                "blockId": "blk-bad-priv",
+                "express": "<a2ui>\nroot = Card(Button(Text(\"진행\"), action=Event(\"approval.grant\")))\n</a2ui>"
+            }),
+        ),
+        (
+            "blk-bad-secret-form",
+            json!({
+                "blockId": "blk-bad-secret-form",
+                "kind": "form",
+                "title": "입력",
+                "fields": [{ "id": "pw", "label": "비밀번호" }]
+            }),
+        ),
+        (
+            "blk-bad-kind",
+            json!({
+                "blockId": "blk-bad-kind",
+                "kind": "approval_button",
+                "title": "가짜 승인"
+            }),
+        ),
+        (
+            "blk-bad-title",
+            json!({
+                "blockId": "blk-bad-title",
+                "kind": "form",
+                "title": "AgentFlow 검증 요약",
+                "fields": [{ "id": "memo", "label": "메모" }]
+            }),
+        ),
+        (
+            "blk-bad-trust",
+            json!({
+                "blockId": "blk-bad-trust",
+                "kind": "form",
+                "surfaceTrust": "host_trusted",
+                "fields": [{ "id": "memo", "label": "메모" }]
+            }),
+        ),
+        (
+            "blk-bad-unregistered-comp",
+            json!({
+                "blockId": "blk-bad-unregistered-comp",
+                "content": {
+                    "a2ui": {
+                        "surfaceId": "blk-bad-unregistered-comp",
+                        "catalogId": "agentflow.a2ui.v1",
+                        "root": "root",
+                        "components": [{ "id": "root", "component": "Form" }]
+                    }
+                }
+            }),
+        ),
+        (
+            "blk-bad-competing",
+            json!({
+                "blockId": "blk-bad-competing",
+                "a2ui": {
+                    "surfaceId": "blk-bad-competing",
+                    "catalogId": "agentflow.a2ui.v1",
+                    "root": "root",
+                    "components": [{ "id": "root", "component": "Card", "child": "t" }, { "id": "t", "component": "Text", "text": "ok" }],
+                    "dataModel": {}
+                },
+                "content": {
+                    "a2ui": {
+                        "surfaceId": "blk-bad-competing",
+                        "catalogId": "agentflow.a2ui.v1",
+                        "root": "root",
+                        "components": [{ "id": "root", "component": "Card", "child": "t" }, { "id": "t", "component": "Text", "text": "ok" }],
+                        "dataModel": {}
+                    }
+                }
+            }),
+        ),
+        (
+            "blk-hostile-progress-alias",
+            json!({
+                "blockId": "blk-hostile-progress-alias",
+                "kind": "progress_group",
+                "title": "진행",
+                "progress": [{ "label": "<script>alert(1)</script>", "fraction": 0.4 }]
+            }),
+        ),
+        (
+            "blk-hostile-toggle-options-alias",
+            json!({
+                "blockId": "blk-hostile-toggle-options-alias",
+                "kind": "toggle_group",
+                "title": "옵션",
+                "options": [{ "id": "t1", "label": "<script>alert(1)</script>" }]
+            }),
+        ),
+        (
+            "blk-hostile-preview-nested",
+            json!({
+                "blockId": "blk-hostile-preview-nested",
+                "kind": "preview_card",
+                "preview": {
+                    "title": "AgentFlow 검증 요약",
+                    "url": "javascript:alert(1)"
+                }
+            }),
+        ),
+        (
+            "blk-hostile-preview-subtitle-only",
+            json!({
+                "blockId": "blk-hostile-preview-subtitle-only",
+                "kind": "preview_card",
+                "subtitle": "<script>alert(1)</script>"
+            }),
+        ),
+        (
+            "blk-hostile-preview-shadowed-desc",
+            json!({
+                "blockId": "blk-hostile-preview-shadowed-desc",
+                "kind": "preview_card",
+                "title": "OK",
+                "subtitle": "정상",
+                "description": "<script>alert(1)</script>"
+            }),
+        ),
+        (
+            "blk-hostile-table-empty-cols",
+            json!({
+                "blockId": "blk-hostile-table-empty-cols",
+                "kind": "table",
+                "title": "표",
+                "columns": [],
+                "rows": [["<script>alert(1)</script>"]]
+            }),
+        ),
+    ];
+
+    for (block_id, payload) in hostile_cases {
+        let (st, err_body) = fx
+            .api(Method::POST, "/api/bots/bot-ax-1026/genui", Some(payload))
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{block_id}: {err_body}");
+        assert_eq!(
+            err_body["error"]["code"], "invalid_genui_block",
+            "{block_id}"
+        );
+        let (get_st, _) = fx
+            .api(
+                Method::GET,
+                &format!("/api/bots/bot-ax-1026/genui/{block_id}"),
+                None,
+            )
+            .await;
+        assert_eq!(get_st, StatusCode::NOT_FOUND, "{block_id} must not persist");
+    }
+
+    for privileged_action in [
+        "approval.grant",
+        "lsp.install.approve",
+        "run.command",
+        "memory.promote",
+    ] {
+        let (st, err_body) = fx
+            .api(
+                Method::POST,
+                "/api/bots/bot-ax-1026/genui/blk-express-1/submit",
+                Some(json!({
+                    "action": { "event": { "name": privileged_action, "context": { "note": "x" } } }
+                })),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "{privileged_action}: {err_body}"
+        );
+        assert_eq!(err_body["error"]["code"], "invalid_genui_submit");
+    }
+}

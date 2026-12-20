@@ -145,9 +145,13 @@ impl ProviderAdapter for AgyAdapter {
             live_subagent_stream: crate::providers::StructuredProgressSupport::Unsupported,
         },
         cli_update: CliUpdateSpec {
+            managed_local_cli: true,
+            latest_version_check: false,
+            opt_in_auto_update: false,
             update_argv: &["update"],
             disable_auto_update_env: Some(("AGY_CLI_DISABLE_AUTO_UPDATE", "true")),
             latest_version_source: None,
+            install_methods: crate::provider_update::AGY_INSTALL_METHODS,
         },
     };
 }

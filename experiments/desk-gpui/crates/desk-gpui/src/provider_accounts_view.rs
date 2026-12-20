@@ -4694,11 +4694,17 @@ exit 1
                 current_version: Some("1.0.0".to_string()),
                 latest_version: None,
                 new_version_available: None,
+                check_status: None,
+                latest_published_at: None,
+                checked_at: None,
+                install_method: None,
+                executable_path: None,
                 state: ProviderCliUpdateState::Idle,
                 last_update: None,
                 af_reinstall_needed: false,
                 af_reinstall_roots: Some(Vec::new()),
-                ..Default::default()
+                auto_update: None,
+                post_update_check: None,
             },
         );
         assert!(visible_provider_cli_update(&state, "claude").is_none());
@@ -4758,11 +4764,17 @@ exit 1
             current_version: Some("1.0.0".to_string()),
             latest_version: None,
             new_version_available: None,
+            check_status: None,
+            latest_published_at: None,
+            checked_at: None,
+            install_method: None,
+            executable_path: None,
             state: ProviderCliUpdateState::Idle,
             last_update: None,
             af_reinstall_needed: false,
             af_reinstall_roots: Some(Vec::new()),
-            ..Default::default()
+            auto_update: None,
+            post_update_check: None,
         };
         state.apply_cli_update_loaded("claude".to_string(), Ok(status.clone()), false);
         assert!(state.cli_update_errors.contains_key("claude"));

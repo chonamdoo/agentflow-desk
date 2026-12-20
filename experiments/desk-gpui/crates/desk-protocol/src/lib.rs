@@ -291,8 +291,9 @@ pub use provider_cli_update::{
     ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
     ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason, ProviderCliUpdateFailureClass,
     ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
-    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateTrigger,
-    format_provider_cli_update_error, format_provider_cli_update_error_body,
+    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateSummaryDisplayState,
+    ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger, format_provider_cli_update_error,
+    format_provider_cli_update_error_body,
 };
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,

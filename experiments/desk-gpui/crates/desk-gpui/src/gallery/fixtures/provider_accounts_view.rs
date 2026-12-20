@@ -100,20 +100,29 @@ fn cli_update(fx: &mut FixtureCx) -> GalleryView {
             current_version: Some("2.0.0".to_string()),
             latest_version: None,
             new_version_available: None,
+            check_status: None,
+            latest_published_at: None,
+            checked_at: None,
+            install_method: None,
+            executable_path: None,
             state: ProviderCliUpdateState::Idle,
             last_update: Some(ProviderCliUpdateRecord {
                 started_at: "2026-12-12T00:00:00Z".to_string(),
                 finished_at: "2026-12-12T00:00:05Z".to_string(),
+                trigger: None,
+                target_version: None,
                 outcome: ProviderCliUpdateOutcome::Updated,
+                outcome_detail: None,
+                failure_class: None,
                 before_version: Some("1.0.0".to_string()),
                 after_version: Some("2.0.0".to_string()),
                 exit_code: Some(0),
                 detail: String::new(),
-                ..Default::default()
             }),
             af_reinstall_needed: true,
             af_reinstall_roots: Some(vec!["/tmp/demo-repo".to_string()]),
-            ..Default::default()
+            auto_update: None,
+            post_update_check: None,
         },
     );
     let state = ProviderAccountsViewState {
@@ -137,6 +146,7 @@ fn cli_update_tab(fx: &mut FixtureCx) -> GalleryView {
             latest_version: Some("0.180.0".to_string()),
             new_version_available: Some(true),
             check_status: Some(ProviderCliUpdateCheckStatus::UpdateAvailable),
+            latest_published_at: Some("2026-12-19T00:00:00Z".to_string()),
             checked_at: Some("2026-12-20T01:00:00Z".to_string()),
             install_method: Some("native".to_string()),
             executable_path: Some("/usr/local/bin/codex".to_string()),
@@ -144,14 +154,18 @@ fn cli_update_tab(fx: &mut FixtureCx) -> GalleryView {
             last_update: Some(ProviderCliUpdateRecord {
                 started_at: "2026-12-19T00:00:00Z".to_string(),
                 finished_at: "2026-12-19T00:00:06Z".to_string(),
+                trigger: Some(desk_protocol::ProviderCliUpdateTrigger::Manual),
+                target_version: Some("0.179.0".to_string()),
                 outcome: ProviderCliUpdateOutcome::Updated,
                 outcome_detail: Some(ProviderCliUpdateOutcomeDetail::Upgraded),
+                failure_class: None,
                 before_version: Some("0.178.0".to_string()),
                 after_version: Some("0.179.0".to_string()),
                 exit_code: Some(0),
                 detail: String::new(),
-                ..Default::default()
             }),
+            af_reinstall_needed: false,
+            af_reinstall_roots: Some(Vec::new()),
             auto_update: Some(ProviderCliAutoUpdateStatus {
                 enabled: true,
                 effective_enabled: true,
@@ -166,7 +180,6 @@ fn cli_update_tab(fx: &mut FixtureCx) -> GalleryView {
                 status: ProviderCliPostUpdateCheckStatus::Degraded,
                 issues: vec!["mcp: reconnect required".to_string()],
             }),
-            ..Default::default()
         },
     );
     let state = ProviderAccountsViewState {

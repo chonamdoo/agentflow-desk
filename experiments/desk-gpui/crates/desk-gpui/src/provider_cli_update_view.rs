@@ -85,7 +85,7 @@ pub fn check_status_label_and_tone(
         ProviderCliUpdateCheckStatus::UnsupportedInstallMethod => {
             ("지원하지 않는 설치 방식".to_string(), StatusTone::Failed)
         }
-        ProviderCliUpdateCheckStatus::Unavailable => {
+        ProviderCliUpdateCheckStatus::Unavailable | ProviderCliUpdateCheckStatus::Unknown => {
             ("새 판 확인 불가".to_string(), StatusTone::Idle)
         }
     }
@@ -290,7 +290,8 @@ pub fn post_update_check_status_label(
     match status {
         ProviderCliPostUpdateCheckStatus::Passed => ("설치 후 확인 완료", StatusTone::Done),
         ProviderCliPostUpdateCheckStatus::Degraded => ("일부 항목 확인 필요", StatusTone::Needs),
-        ProviderCliPostUpdateCheckStatus::Unverified => ("설치 후 확인 미완료", StatusTone::Idle),
+        ProviderCliPostUpdateCheckStatus::Unverified
+        | ProviderCliPostUpdateCheckStatus::Unknown => ("설치 후 확인 미완료", StatusTone::Idle),
     }
 }
 
@@ -542,7 +543,10 @@ pub fn render_provider_cli_update_row(
         );
     }
 
-    if check_status == ProviderCliUpdateCheckStatus::Unavailable {
+    if matches!(
+        check_status,
+        ProviderCliUpdateCheckStatus::Unavailable | ProviderCliUpdateCheckStatus::Unknown
+    ) {
         title_group = title_group.child(
             div()
                 .text_size(px(type_scale::XS3))
@@ -1134,16 +1138,35 @@ mod tests {
 
     use super::*;
 
+    fn sample_status(provider: &str) -> ProviderCliUpdateStatus {
+        ProviderCliUpdateStatus {
+            provider: provider.into(),
+            installed: true,
+            current_version: None,
+            latest_version: None,
+            new_version_available: None,
+            check_status: None,
+            latest_published_at: None,
+            checked_at: None,
+            install_method: None,
+            executable_path: None,
+            state: ProviderCliUpdateState::Idle,
+            last_update: None,
+            af_reinstall_needed: false,
+            af_reinstall_roots: None,
+            auto_update: None,
+            post_update_check: None,
+        }
+    }
+
     #[test]
     fn check_status_distinguishes_all_four_states() {
         let up_to_date = ProviderCliUpdateStatus {
-            provider: "claude".into(),
-            installed: true,
             current_version: Some("2.1.353".into()),
             latest_version: Some("2.1.353".into()),
             new_version_available: Some(false),
             check_status: Some(ProviderCliUpdateCheckStatus::UpToDate),
-            ..Default::default()
+            ..sample_status("claude")
         };
         assert_eq!(
             resolve_check_status(&up_to_date),
@@ -1178,11 +1201,7 @@ mod tests {
         );
         assert!(recovery_guidance(None, None, resolve_check_status(&unsupported)).is_some());
 
-        let unavailable = ProviderCliUpdateStatus {
-            provider: "agy".into(),
-            installed: true,
-            ..Default::default()
-        };
+        let unavailable = sample_status("agy");
         assert_eq!(
             resolve_check_status(&unavailable),
             ProviderCliUpdateCheckStatus::Unavailable
@@ -1224,19 +1243,15 @@ mod tests {
         state.cli_updates.insert(
             "claude".into(),
             ProviderCliUpdateStatus {
-                provider: "claude".into(),
-                installed: true,
                 executable_path: Some("/usr/local/bin/shared-cli".into()),
-                ..Default::default()
+                ..sample_status("claude")
             },
         );
         state.cli_updates.insert(
             "codex".into(),
             ProviderCliUpdateStatus {
-                provider: "codex".into(),
-                installed: true,
                 executable_path: Some("/usr/local/bin/shared-cli".into()),
-                ..Default::default()
+                ..sample_status("codex")
             },
         );
         let deduped = deduplicate_cli_update_provider_ids(&state);

@@ -87,6 +87,15 @@ final class StoredHistorySelectionTests: XCTestCase {
             )
             return try height(message, true) - height(message, false)
         }
+        func rendered(_ source: String) throws -> CGFloat {
+            let message = ProjectSessionMessage(
+                id: "m-1", role: .assistant, content: "골라 주세요.\n\n" + source, genuiBlocksJson: stored([history])
+            )
+            return try height(message, false)
+        }
+        let legacy = try rendered("```a2ui\n{}\n```")
+        let express = try rendered(#"<a2ui>root = Card(Text("다시 열기"))</a2ui>"#)
+        XCTAssertEqual(express, legacy, accuracy: 0.5)
         let current = try added([flat])
         XCTAssertGreaterThan(current, 0)
         let replayed = try added([history])

@@ -920,9 +920,33 @@ fn effective_card_status(status: &str, expires_at: Option<i64>, now_ms: i64) -> 
     }
 }
 
+fn project_owner_card_a2ui(rec: &OwnerCardRecord, effective_status: &str) -> Option<Value> {
+    if rec.kind != "action_proposal" || effective_status != "pending" {
+        return None;
+    }
+    let options: Vec<Value> = rec
+        .options_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.as_array().cloned())?;
+    let evidence = rec
+        .evidence_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    af_protocol::a2ui_templates::compile_room_action_proposal_a2ui_express(
+        &rec.card_id,
+        &rec.reason,
+        rec.prompt.as_deref(),
+        &options,
+        evidence.as_ref(),
+    )
+    .ok()
+    .flatten()
+}
+
 fn serialize_owner_card(rec: &OwnerCardRecord, now_ms: i64) -> Value {
     let status = effective_card_status(&rec.status, rec.expires_at, now_ms);
-    json!({
+    let mut card = json!({
         "cardId": rec.card_id,
         "kind": rec.kind,
         "roomId": rec.room_id,
@@ -938,7 +962,13 @@ fn serialize_owner_card(rec: &OwnerCardRecord, now_ms: i64) -> Value {
         "committedRef": rec.committed_ref,
         "createdAt": rec.created_at,
         "seqOrder": rec.seq_order,
-    })
+    });
+    if let Some(surface) = project_owner_card_a2ui(rec, &status)
+        && let Some(obj) = card.as_object_mut()
+    {
+        obj.insert("a2ui".to_string(), surface);
+    }
+    card
 }
 
 fn map_owner_card_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OwnerCardRecord> {
@@ -5159,6 +5189,12 @@ mod tests {
         assert_eq!(card["kind"], "action_proposal");
         assert_eq!(card["status"], "pending");
         assert_eq!(card["evidenceJson"], Value::Null);
+        assert_eq!(card["a2ui"]["surfaceId"], card_id);
+        assert_eq!(
+            card["a2ui"]["catalogId"],
+            af_protocol::a2ui_express::A2UI_CATALOG_ID
+        );
+        assert_eq!(card["a2ui"]["root"], "root");
 
         let settled = db
             .settle_p4_room_owner_card(
@@ -5175,6 +5211,7 @@ mod tests {
             settled.card["committedRef"],
             "rooms/room-cards-1/artifacts/report.md"
         );
+        assert!(settled.card.get("a2ui").is_none());
 
         let double_commit = db.settle_p4_room_owner_card(
             "room-cards-1",
@@ -5209,6 +5246,26 @@ mod tests {
             .as_str()
             .expect("expired id")
             .to_string();
+        assert!(expired_card.get("a2ui").is_none());
+
+        let expired_with_options = db
+            .create_p4_room_action_proposal_card(
+                "room-cards-1",
+                Some(&chain_id),
+                Some("bot-a"),
+                &RoomActionProposalInsert {
+                    reason: "Expired proposal with options".to_string(),
+                    prompt: None,
+                    options_json:
+                        r#"[{"optionId":"opt-exp","actionKind":"dismiss","label":"Close"}]"#
+                            .to_string(),
+                    evidence_json: None,
+                    expires_at: Some(now_millis() - 1_000),
+                },
+            )
+            .expect("create expired card with options");
+        assert_eq!(expired_with_options["status"], "expired");
+        assert!(expired_with_options.get("a2ui").is_none());
         let expired_err =
             db.settle_p4_room_owner_card("room-cards-1", &expired_id, "committed", "dismiss", None);
         assert!(matches!(
