@@ -109,11 +109,14 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
     }
 }
 
-async fn send_http_full(
+const CONNECTION_ID_HEADER: &str = "x-af-connection-id";
+
+async fn send_http_with_conn_full(
     port: u16,
     method: &str,
     path: &str,
     bearer: Option<&str>,
+    connection_id: Option<&str>,
     json_body: Option<&Value>,
 ) -> (StatusCode, HeaderMap, Value) {
     let stream = TcpStream::connect(("127.0.0.1", port))
@@ -139,6 +142,12 @@ async fn send_http_full(
             HeaderValue::from_str(&format!("Bearer {tok}")).expect("auth header"),
         );
     }
+    if let Some(cid) = connection_id {
+        builder = builder.header(
+            CONNECTION_ID_HEADER,
+            HeaderValue::from_str(cid).expect("connection id header"),
+        );
+    }
     if json_body.is_some() {
         builder = builder.header(CONTENT_TYPE, "application/json");
     }
@@ -154,6 +163,29 @@ async fn send_http_full(
         .to_bytes();
     let val = serde_json::from_slice(&body).unwrap_or(Value::Null);
     (status, headers, val)
+}
+
+async fn send_http_full(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    json_body: Option<&Value>,
+) -> (StatusCode, HeaderMap, Value) {
+    send_http_with_conn_full(port, method, path, bearer, None, json_body).await
+}
+
+async fn send_http_with_conn(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    connection_id: Option<&str>,
+    json_body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let (st, _, val) =
+        send_http_with_conn_full(port, method, path, bearer, connection_id, json_body).await;
+    (st, val)
 }
 
 async fn send_http(
@@ -204,10 +236,13 @@ async fn pair_device(port: u16, device_id: &str, scope: &str) -> PairedDevice {
     }
 }
 
-async fn connect_ws(
+async fn connect_ws_raw(
     port: u16,
     bearer: &str,
-) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    Option<String>,
+) {
     let url = format!("ws://127.0.0.1:{port}/ws");
     let mut req = url.into_client_request().expect("ws req");
     req.headers_mut().insert(
@@ -224,7 +259,27 @@ async fn connect_ws(
         .expect("hello ok");
     let hello_json: Value = serde_json::from_str(hello.to_text().expect("text")).expect("json");
     assert_eq!(hello_json["type"], "hello");
-    ws
+    let conn_id = hello_json
+        .get("connectionId")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    (ws, conn_id)
+}
+
+async fn connect_ws(
+    port: u16,
+    bearer: &str,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    String,
+) {
+    let (ws, conn_id) = connect_ws_raw(port, bearer).await;
+    let conn_id = conn_id.expect("writable ws hello must carry connectionId");
+    assert!(
+        conn_id.starts_with("wsc_"),
+        "unexpected connectionId: {conn_id}"
+    );
+    (ws, conn_id)
 }
 
 fn write_executable(path: &Path, body: &str) {
@@ -261,20 +316,22 @@ fn find_child<'a>(snap: &'a Value, child_thread_id: &str) -> Option<&'a Value> {
         .find(|item| item["kind"] == "subagent" && item["childThreadId"] == child_thread_id)
 }
 
-async fn wait_for_children(
+async fn wait_for_children_with_conn(
     port: u16,
     session_id: &str,
     bearer: &str,
+    connection_id: Option<&str>,
     expected: &[(&str, &str)],
     require_idle: bool,
 ) -> (HeaderMap, Value) {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let (st, headers, snap) = send_http_full(
+            let (st, headers, snap) = send_http_with_conn_full(
                 port,
                 "GET",
                 &format!("/api/sessions/{session_id}/snapshot"),
                 Some(bearer),
+                connection_id,
                 None,
             )
             .await;
@@ -293,19 +350,31 @@ async fn wait_for_children(
     .expect("wait_for_children timed out")
 }
 
+async fn wait_for_children(
+    port: u16,
+    session_id: &str,
+    bearer: &str,
+    expected: &[(&str, &str)],
+    require_idle: bool,
+) -> (HeaderMap, Value) {
+    wait_for_children_with_conn(port, session_id, bearer, None, expected, require_idle).await
+}
+
 async fn wait_for_controllable(
     port: u16,
     session_id: &str,
     bearer: &str,
+    connection_id: &str,
     child_ids: &[&str],
 ) -> (HeaderMap, Value) {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            let (st, headers, snap) = send_http_full(
+            let (st, headers, snap) = send_http_with_conn_full(
                 port,
                 "GET",
                 &format!("/api/sessions/{session_id}/snapshot"),
                 Some(bearer),
+                Some(connection_id),
                 None,
             )
             .await;
@@ -445,11 +514,13 @@ async fn claude_2_1_353_stops_only_target_child_preserves_sibling_and_parent_and
     server.srv.set_test_provider_bin(Some(cli));
 
     let readonly = pair_device(port, "viewer-1", "mobile:readonly").await;
-    let mut live_ws = connect_ws(port, TEST_TOKEN).await;
+    let (ro_ws, ro_conn_id) = connect_ws_raw(port, &readonly.token).await;
+    assert!(ro_conn_id.is_none());
+    let (mut live_ws, live_conn_id) = connect_ws(port, TEST_TOKEN).await;
 
     let sid = create_claude_session(&server, "supervised", "Run two subagents").await;
     let (headers, snap_before) =
-        wait_for_controllable(port, &sid, TEST_TOKEN, &["child1", "child2"]).await;
+        wait_for_controllable(port, &sid, TEST_TOKEN, &live_conn_id, &["child1", "child2"]).await;
     assert_eq!(
         headers.get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
         Some("no-store")
@@ -536,9 +607,9 @@ async fn claude_2_1_353_stops_only_target_child_preserves_sibling_and_parent_and
             }
         }
     }
-    assert!(saw_ws_live_control_id.is_some());
+    assert_eq!(saw_ws_live_control_id.as_deref(), c1["controlId"].as_str());
 
-    let mut replay_ws = connect_ws(port, TEST_TOKEN).await;
+    let (mut replay_ws, _replay_conn_id) = connect_ws(port, TEST_TOKEN).await;
     replay_ws
         .send(Message::Text(
             json!({"type": "subscribe", "fromSeq": 0})
@@ -556,11 +627,12 @@ async fn claude_2_1_353_stops_only_target_child_preserves_sibling_and_parent_and
     assert!(!replay_text.contains("controlId"));
     assert!(!replay_text.contains("\"controllable\""));
 
-    let (st, stop_reply) = send_http(
+    let (st, stop_reply) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&live_conn_id),
         Some(&json!({
             "itemId": c1["id"],
             "controlId": c1["controlId"],
@@ -602,11 +674,12 @@ async fn claude_2_1_353_stops_only_target_child_preserves_sibling_and_parent_and
     assert_eq!(stop_lines.len(), 1);
     assert_eq!(stop_lines[0]["task_id"], "task-child1");
 
-    let (st, stale_after_done) = send_http(
+    let (st, stale_after_done) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&live_conn_id),
         Some(&json!({
             "itemId": c1["id"],
             "controlId": c1["controlId"],
@@ -616,6 +689,7 @@ async fn claude_2_1_353_stops_only_target_child_preserves_sibling_and_parent_and
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(stale_after_done["error"]["code"], "subagent_stale");
 
+    drop(ro_ws);
     drop(live_ws);
     drop(replay_ws);
     server.stop().await;
@@ -637,9 +711,13 @@ async fn claude_duplicate_same_connection_idempotent_and_concurrent_other_connec
     server.srv.set_test_provider_bin(Some(cli));
 
     let mobile = pair_device(port, "writer-1", "mobile:standard").await;
+    let (owner_ws, owner_conn_id) = connect_ws(port, TEST_TOKEN).await;
+    let (mobile_ws, mobile_conn_id) = connect_ws(port, &mobile.token).await;
     let sid = create_claude_session(&server, "supervised", "Race test").await;
-    let (_, owner_snap) = wait_for_controllable(port, &sid, TEST_TOKEN, &["child1"]).await;
-    let (_, mobile_snap) = wait_for_controllable(port, &sid, &mobile.token, &["child1"]).await;
+    let (_, owner_snap) =
+        wait_for_controllable(port, &sid, TEST_TOKEN, &owner_conn_id, &["child1"]).await;
+    let (_, mobile_snap) =
+        wait_for_controllable(port, &sid, &mobile.token, &mobile_conn_id, &["child1"]).await;
 
     let owner_c1 = find_child(&owner_snap, "child1").expect("owner child1");
     let mobile_c1 = find_child(&mobile_snap, "child1").expect("mobile child1");
@@ -656,11 +734,12 @@ async fn claude_duplicate_same_connection_idempotent_and_concurrent_other_connec
 
     let stop_path = format!("/api/sessions/{sid}/subagents/stop");
 
-    let (st, stolen) = send_http(
+    let (st, stolen) = send_http_with_conn(
         port,
         "POST",
         &stop_path,
         Some(&mobile.token),
+        Some(&mobile_conn_id),
         Some(&json!({"itemId": item_id, "controlId": owner_cid})),
     )
     .await;
@@ -671,12 +750,14 @@ async fn claude_duplicate_same_connection_idempotent_and_concurrent_other_connec
     let p1 = stop_path.clone();
     let i1 = item_id.clone();
     let c1 = owner_cid.clone();
+    let oc1 = owner_conn_id.clone();
     let first_req = tokio::spawn(async move {
-        send_http(
+        send_http_with_conn(
             port,
             "POST",
             &p1,
             Some(TEST_TOKEN),
+            Some(&oc1),
             Some(&json!({"itemId": i1, "controlId": c1})),
         )
         .await
@@ -687,12 +768,20 @@ async fn claude_duplicate_same_connection_idempotent_and_concurrent_other_connec
     let dup_body = json!({"itemId": item_id, "controlId": owner_cid});
     let other_body = json!({"itemId": item_id, "controlId": mobile_cid});
     let (dup_res, other_res) = tokio::join!(
-        send_http(port, "POST", &stop_path, Some(TEST_TOKEN), Some(&dup_body)),
-        send_http(
+        send_http_with_conn(
+            port,
+            "POST",
+            &stop_path,
+            Some(TEST_TOKEN),
+            Some(&owner_conn_id),
+            Some(&dup_body),
+        ),
+        send_http_with_conn(
             port,
             "POST",
             &stop_path,
             Some(&mobile.token),
+            Some(&mobile_conn_id),
             Some(&other_body),
         )
     );
@@ -708,11 +797,12 @@ async fn claude_duplicate_same_connection_idempotent_and_concurrent_other_connec
     let log = fs::read_to_string(server.root.join("stop_requests.jsonl")).expect("stop log");
     assert_eq!(log.lines().count(), 1);
 
-    let (_, after_snap) = send_http(
+    let (_, after_snap) = send_http_with_conn(
         port,
         "GET",
         &format!("/api/sessions/{sid}/snapshot"),
         Some(TEST_TOKEN),
+        Some(&owner_conn_id),
         None,
     )
     .await;
@@ -732,11 +822,12 @@ async fn claude_duplicate_same_connection_idempotent_and_concurrent_other_connec
             .subagent_control()
             .test_disconnect_runner(&sid, &item_id)
     );
-    let (st, replay_after_disconnect) = send_http(
+    let (st, replay_after_disconnect) = send_http_with_conn(
         port,
         "POST",
         &stop_path,
         Some(TEST_TOKEN),
+        Some(&owner_conn_id),
         Some(&json!({"itemId": item_id, "controlId": owner_cid})),
     )
     .await;
@@ -760,17 +851,20 @@ async fn claude_duplicate_same_connection_idempotent_and_concurrent_other_connec
     )
     .await;
 
-    let (st, after_complete) = send_http(
+    let (st, after_complete) = send_http_with_conn(
         port,
         "POST",
         &stop_path,
         Some(TEST_TOKEN),
+        Some(&owner_conn_id),
         Some(&json!({"itemId": item_id, "controlId": owner_cid})),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{after_complete}");
     assert_eq!(after_complete["error"]["code"], "subagent_stale");
 
+    drop(owner_ws);
+    drop(mobile_ws);
     server.stop().await;
 }
 
@@ -785,9 +879,10 @@ async fn claude_control_error_ws_reconnect_and_server_restart_durability() {
     );
     server.srv.set_test_provider_bin(Some(cli));
 
-    let ws1 = connect_ws(port, TEST_TOKEN).await;
+    let (ws1, conn_err) = connect_ws(port, TEST_TOKEN).await;
     let sid_err = create_claude_session(&server, "supervised", "Error response test").await;
-    let (_, snap_err) = wait_for_controllable(port, &sid_err, TEST_TOKEN, &["child1"]).await;
+    let (_, snap_err) =
+        wait_for_controllable(port, &sid_err, TEST_TOKEN, &conn_err, &["child1"]).await;
     let err_item_id = find_child(&snap_err, "child1").unwrap()["id"]
         .as_str()
         .unwrap()
@@ -798,22 +893,24 @@ async fn claude_control_error_ws_reconnect_and_server_restart_durability() {
         .to_string();
     let err_path = format!("/api/sessions/{sid_err}/subagents/stop");
 
-    let (st, unknown_reply) = send_http(
+    let (st, unknown_reply) = send_http_with_conn(
         port,
         "POST",
         &err_path,
         Some(TEST_TOKEN),
+        Some(&conn_err),
         Some(&json!({"itemId": err_item_id, "controlId": err_cid})),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{unknown_reply}");
     assert_eq!(unknown_reply, json!({"status": "unknown"}));
 
-    let (st, dup_unknown) = send_http(
+    let (st, dup_unknown) = send_http_with_conn(
         port,
         "POST",
         &err_path,
         Some(TEST_TOKEN),
+        Some(&conn_err),
         Some(&json!({"itemId": err_item_id, "controlId": err_cid})),
     )
     .await;
@@ -830,11 +927,12 @@ async fn claude_control_error_ws_reconnect_and_server_restart_durability() {
     drop(ws1);
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    let (st, after_ws_drop) = send_http(
+    let (st, after_ws_drop) = send_http_with_conn(
         port,
         "POST",
         &err_path,
         Some(TEST_TOKEN),
+        Some(&conn_err),
         Some(&json!({"itemId": err_item_id, "controlId": err_cid})),
     )
     .await;
@@ -872,7 +970,9 @@ async fn claude_control_error_ws_reconnect_and_server_restart_durability() {
     server.srv.set_test_provider_bin(Some(cli_hold));
 
     let sid_restart = create_claude_session(&server, "supervised", "Restart durability test").await;
-    let (_, snap_r) = wait_for_controllable(port, &sid_restart, TEST_TOKEN, &["child1"]).await;
+    let (ws_restart, conn_restart) = connect_ws(port, TEST_TOKEN).await;
+    let (_, snap_r) =
+        wait_for_controllable(port, &sid_restart, TEST_TOKEN, &conn_restart, &["child1"]).await;
     let restart_item_id = find_child(&snap_r, "child1").unwrap()["id"]
         .as_str()
         .unwrap()
@@ -882,16 +982,18 @@ async fn claude_control_error_ws_reconnect_and_server_restart_durability() {
         .unwrap()
         .to_string();
 
-    let (st, req_reply) = send_http(
+    let (st, req_reply) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid_restart}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&conn_restart),
         Some(&json!({"itemId": restart_item_id, "controlId": restart_cid})),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{req_reply}");
     assert_eq!(req_reply, json!({"status": "requested"}));
+    drop(ws_restart);
 
     let server = server.restart().await;
     let new_port = server.port();
@@ -946,8 +1048,15 @@ async fn claude_pre_send_handle_lost_409_runner_unavailable_503_persist_fail_500
     server.srv.set_test_provider_bin(Some(cli));
 
     let sid = create_claude_session(&server, "supervised", "Pre-send failure checks").await;
-    let (_, snap) =
-        wait_for_controllable(port, &sid, TEST_TOKEN, &["child1", "child2", "child3"]).await;
+    let (pre_ws, pre_conn) = connect_ws(port, TEST_TOKEN).await;
+    let (_, snap) = wait_for_controllable(
+        port,
+        &sid,
+        TEST_TOKEN,
+        &pre_conn,
+        &["child1", "child2", "child3"],
+    )
+    .await;
     let c1 = find_child(&snap, "child1").expect("c1");
     let c2 = find_child(&snap, "child2").expect("c2");
     let c3 = find_child(&snap, "child3").expect("c3");
@@ -959,11 +1068,12 @@ async fn claude_pre_send_handle_lost_409_runner_unavailable_503_persist_fail_500
             .subagent_control()
             .test_lose_handle(&sid, c1["id"].as_str().unwrap())
     );
-    let (st, lost_reply) = send_http(
+    let (st, lost_reply) = send_http_with_conn(
         port,
         "POST",
         &path,
         Some(TEST_TOKEN),
+        Some(&pre_conn),
         Some(&json!({"itemId": c1["id"], "controlId": c1["controlId"]})),
     )
     .await;
@@ -974,11 +1084,12 @@ async fn claude_pre_send_handle_lost_409_runner_unavailable_503_persist_fail_500
         .srv
         .subagent_control()
         .test_set_force_persist_failure(true);
-    let (st, db_err_reply) = send_http(
+    let (st, db_err_reply) = send_http_with_conn(
         port,
         "POST",
         &path,
         Some(TEST_TOKEN),
+        Some(&pre_conn),
         Some(&json!({"itemId": c3["id"], "controlId": c3["controlId"]})),
     )
     .await;
@@ -995,16 +1106,18 @@ async fn claude_pre_send_handle_lost_409_runner_unavailable_503_persist_fail_500
             .subagent_control()
             .test_disconnect_runner(&sid, c2["id"].as_str().unwrap())
     );
-    let (st, unavail_reply) = send_http(
+    let (st, unavail_reply) = send_http_with_conn(
         port,
         "POST",
         &path,
         Some(TEST_TOKEN),
+        Some(&pre_conn),
         Some(&json!({"itemId": c2["id"], "controlId": c2["controlId"]})),
     )
     .await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{unavail_reply}");
     assert_eq!(unavail_reply["error"]["code"], "runner_unavailable");
+    drop(pre_ws);
 
     assert!(!server.root.join("stop_requests.jsonl").exists());
 
@@ -1041,6 +1154,7 @@ async fn claude_pre_send_handle_lost_409_runner_unavailable_503_persist_fail_500
 async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_only() {
     let server = IsolatedServer::start("observe-only-gates").await;
     let port = server.port();
+    let (obs_ws, obs_conn) = connect_ws(port, TEST_TOKEN).await;
 
     let old_cli = server.root.join("fake-claude-old");
     write_executable(
@@ -1049,21 +1163,23 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
     );
     server.srv.set_test_provider_bin(Some(old_cli));
     let sid_old = create_claude_session(&server, "supervised", "Old version").await;
-    let (_, snap_old) = wait_for_children(
+    let (_, snap_old) = wait_for_children_with_conn(
         port,
         &sid_old,
         TEST_TOKEN,
+        Some(&obs_conn),
         &[("child1", "in_progress")],
         false,
     )
     .await;
     let c1_old = find_child(&snap_old, "child1").expect("old child1");
     assert!(c1_old.get("controllable").is_none() && c1_old.get("controlId").is_none());
-    let (st, old_reply) = send_http(
+    let (st, old_reply) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid_old}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&obs_conn),
         Some(&json!({"itemId": c1_old["id"], "controlId": "unissued"})),
     )
     .await;
@@ -1080,21 +1196,23 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
     );
     server.srv.set_test_provider_bin(Some(remote_cli));
     let sid_remote = create_claude_session(&server, "supervised", "Remote agent task").await;
-    let (_, snap_remote) = wait_for_children(
+    let (_, snap_remote) = wait_for_children_with_conn(
         port,
         &sid_remote,
         TEST_TOKEN,
+        Some(&obs_conn),
         &[("child1", "in_progress")],
         false,
     )
     .await;
     let c1_remote = find_child(&snap_remote, "child1").expect("remote child1");
     assert!(c1_remote.get("controllable").is_none() && c1_remote.get("controlId").is_none());
-    let (st, remote_reply) = send_http(
+    let (st, remote_reply) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid_remote}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&obs_conn),
         Some(&json!({"itemId": c1_remote["id"], "controlId": "unissued"})),
     )
     .await;
@@ -1118,21 +1236,23 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
     );
     server.srv.set_test_provider_bin(Some(auto_cli));
     let sid_auto = create_claude_session(&server, "auto", "Auto mode no stdin").await;
-    let (_, snap_auto) = wait_for_children(
+    let (_, snap_auto) = wait_for_children_with_conn(
         port,
         &sid_auto,
         TEST_TOKEN,
+        Some(&obs_conn),
         &[("child1", "in_progress")],
         false,
     )
     .await;
     let c1_auto = find_child(&snap_auto, "child1").expect("auto child1");
     assert!(c1_auto.get("controllable").is_none() && c1_auto.get("controlId").is_none());
-    let (st, auto_reply) = send_http(
+    let (st, auto_reply) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid_auto}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&obs_conn),
         Some(&json!({"itemId": c1_auto["id"], "controlId": "unissued"})),
     )
     .await;
@@ -1150,6 +1270,7 @@ async fn claude_below_min_version_non_local_agent_and_non_stdio_stay_observe_onl
     )
     .await;
 
+    drop(obs_ws);
     server.stop().await;
 }
 
@@ -1173,20 +1294,24 @@ async fn claude_missing_control_response_times_out_to_unknown_without_hanging_pa
         .test_set_response_timeout(Some(Duration::from_millis(300)));
 
     let sid = create_claude_session(&server, "supervised", "Missing control response").await;
-    let (_, snap) = wait_for_controllable(port, &sid, TEST_TOKEN, &["child1", "child2"]).await;
+    let (silent_ws, silent_conn) = connect_ws(port, TEST_TOKEN).await;
+    let (_, snap) =
+        wait_for_controllable(port, &sid, TEST_TOKEN, &silent_conn, &["child1", "child2"]).await;
     let c1 = find_child(&snap, "child1").expect("child1");
     let item_id = c1["id"].as_str().unwrap().to_string();
 
-    let (st, stop_reply) = send_http(
+    let (st, stop_reply) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&silent_conn),
         Some(&json!({"itemId": item_id, "controlId": c1["controlId"]})),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "{stop_reply}");
     assert_eq!(stop_reply, json!({"status": "unknown"}));
+    drop(silent_ws);
 
     let (_, settled) = wait_for_children(
         port,
@@ -1229,8 +1354,10 @@ async fn two_local_http_clients_get_distinct_control_ids_and_race_to_one_accepte
     server.srv.set_test_provider_bin(Some(cli));
 
     let sid = create_claude_session(&server, "supervised", "Two local clients race").await;
-    let (_, snap_a) = wait_for_controllable(port, &sid, TEST_TOKEN, &["child1"]).await;
-    let (_, snap_b) = wait_for_controllable(port, &sid, TEST_TOKEN, &["child1"]).await;
+    let (ws_a, conn_a) = connect_ws(port, TEST_TOKEN).await;
+    let (ws_b, conn_b) = connect_ws(port, TEST_TOKEN).await;
+    let (_, snap_a) = wait_for_controllable(port, &sid, TEST_TOKEN, &conn_a, &["child1"]).await;
+    let (_, snap_b) = wait_for_controllable(port, &sid, TEST_TOKEN, &conn_b, &["child1"]).await;
 
     let c1_a = find_child(&snap_a, "child1").expect("child1 a");
     let c1_b = find_child(&snap_b, "child1").expect("child1 b");
@@ -1243,9 +1370,25 @@ async fn two_local_http_clients_get_distinct_control_ids_and_race_to_one_accepte
     let body_a = json!({"itemId": item_id, "controlId": cid_a});
     let body_b = json!({"itemId": item_id, "controlId": cid_b});
     let (res_a, res_b) = tokio::join!(
-        send_http(port, "POST", &stop_path, Some(TEST_TOKEN), Some(&body_a)),
-        send_http(port, "POST", &stop_path, Some(TEST_TOKEN), Some(&body_b)),
+        send_http_with_conn(
+            port,
+            "POST",
+            &stop_path,
+            Some(TEST_TOKEN),
+            Some(&conn_a),
+            Some(&body_a),
+        ),
+        send_http_with_conn(
+            port,
+            "POST",
+            &stop_path,
+            Some(TEST_TOKEN),
+            Some(&conn_b),
+            Some(&body_b),
+        ),
     );
+    drop(ws_a);
+    drop(ws_b);
 
     let accepted_count = [res_a.0, res_b.0]
         .iter()
@@ -1329,8 +1472,8 @@ async fn multi_ws_local_disconnect_invalidates_http_and_dropped_ws_grants_while_
     server.srv.set_test_provider_bin(Some(cli));
 
     let sid = create_claude_session(&server, "supervised", "Multi WS disconnect test").await;
-    let mut ws1 = connect_ws(port, TEST_TOKEN).await;
-    let mut ws2 = connect_ws(port, TEST_TOKEN).await;
+    let (mut ws1, conn_ws1) = connect_ws(port, TEST_TOKEN).await;
+    let (mut ws2, conn_ws2) = connect_ws(port, TEST_TOKEN).await;
     let sub_msg = json!({"type": "subscribe", "sessionId": sid}).to_string();
     ws1.send(Message::Text(sub_msg.clone().into()))
         .await
@@ -1347,46 +1490,55 @@ async fn multi_ws_local_disconnect_invalidates_http_and_dropped_ws_grants_while_
     assert_eq!(item_id_1, item_id_2);
     assert_ne!(cid_ws1, cid_ws2);
 
-    let (_, snap) = wait_for_controllable(port, &sid, TEST_TOKEN, &["child1"]).await;
-    let cid_http = find_child(&snap, "child1").unwrap()["controlId"]
+    let (_, snap_ws1) = wait_for_controllable(port, &sid, TEST_TOKEN, &conn_ws1, &["child1"]).await;
+    let cid_http_ws1 = find_child(&snap_ws1, "child1").unwrap()["controlId"]
         .as_str()
         .unwrap()
         .to_string();
-    assert_ne!(cid_http, cid_ws1);
-    assert_ne!(cid_http, cid_ws2);
+    assert_eq!(cid_http_ws1, cid_ws1);
+
+    let (_, snap_ws2) = wait_for_controllable(port, &sid, TEST_TOKEN, &conn_ws2, &["child1"]).await;
+    let cid_http_ws2 = find_child(&snap_ws2, "child1").unwrap()["controlId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(cid_http_ws2, cid_ws2);
 
     drop(ws1);
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     let stop_path = format!("/api/sessions/{sid}/subagents/stop");
-    let (st_http, body_http) = send_http(
+    let (st_ws1, body_ws1) = send_http_with_conn(
         port,
         "POST",
         &stop_path,
         Some(TEST_TOKEN),
-        Some(&json!({"itemId": item_id_1, "controlId": cid_http})),
-    )
-    .await;
-    assert_eq!(st_http, StatusCode::CONFLICT, "{body_http}");
-    assert_eq!(body_http["error"]["code"], "subagent_stale");
-
-    let (st_ws1, body_ws1) = send_http(
-        port,
-        "POST",
-        &stop_path,
-        Some(TEST_TOKEN),
+        Some(&conn_ws1),
         Some(&json!({"itemId": item_id_1, "controlId": cid_ws1})),
     )
     .await;
     assert_eq!(st_ws1, StatusCode::CONFLICT, "{body_ws1}");
     assert_eq!(body_ws1["error"]["code"], "subagent_stale");
-    assert!(!server.root.join("stop_requests.jsonl").exists());
 
-    let (st_ws2, body_ws2) = send_http(
+    let (st_ws1_via_ws2, body_ws1_via_ws2) = send_http_with_conn(
         port,
         "POST",
         &stop_path,
         Some(TEST_TOKEN),
+        Some(&conn_ws2),
+        Some(&json!({"itemId": item_id_1, "controlId": cid_ws1})),
+    )
+    .await;
+    assert_eq!(st_ws1_via_ws2, StatusCode::CONFLICT, "{body_ws1_via_ws2}");
+    assert_eq!(body_ws1_via_ws2["error"]["code"], "subagent_stale");
+    assert!(!server.root.join("stop_requests.jsonl").exists());
+
+    let (st_ws2, body_ws2) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some(&conn_ws2),
         Some(&json!({"itemId": item_id_1, "controlId": cid_ws2})),
     )
     .await;
@@ -1422,7 +1574,8 @@ async fn client_disconnect_mid_stop_request_still_dispatches_and_settles_db_row(
     server.srv.set_test_provider_bin(Some(cli));
 
     let sid = create_claude_session(&server, "supervised", "HTTP disconnect M1").await;
-    let (_, snap) = wait_for_controllable(port, &sid, TEST_TOKEN, &["child1"]).await;
+    let (ws, conn_id) = connect_ws(port, TEST_TOKEN).await;
+    let (_, snap) = wait_for_controllable(port, &sid, TEST_TOKEN, &conn_id, &["child1"]).await;
     let c1 = find_child(&snap, "child1").expect("child1");
     let item_id = c1["id"].as_str().unwrap().to_string();
     let cid = c1["controlId"].as_str().unwrap().to_string();
@@ -1432,6 +1585,7 @@ async fn client_disconnect_mid_stop_request_still_dispatches_and_settles_db_row(
         "POST /api/sessions/{sid}/subagents/stop HTTP/1.1\r\n\
          Host: 127.0.0.1:{port}\r\n\
          Authorization: Bearer {TEST_TOKEN}\r\n\
+         X-AF-Connection-Id: {conn_id}\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n\
@@ -1445,6 +1599,7 @@ async fn client_disconnect_mid_stop_request_still_dispatches_and_settles_db_row(
     stream.flush().await.expect("flush");
     tokio::time::sleep(Duration::from_millis(60)).await;
     drop(stream);
+    drop(ws);
 
     let db_path = server.db_path();
     let settled_state = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1501,8 +1656,10 @@ async fn mobile_device_revocation_between_admission_and_execution_returns_401_wi
     server.srv.set_test_provider_bin(Some(cli));
 
     let mobile = pair_device(port, "dev-m4", "mobile:standard").await;
+    let (mobile_ws, mobile_conn_id) = connect_ws(port, &mobile.token).await;
     let sid = create_claude_session(&server, "supervised", "Mobile revoke M4").await;
-    let (_, snap) = wait_for_controllable(port, &sid, &mobile.token, &["child1"]).await;
+    let (_, snap) =
+        wait_for_controllable(port, &sid, &mobile.token, &mobile_conn_id, &["child1"]).await;
     let c1 = find_child(&snap, "child1").expect("child1");
     let item_id = c1["id"].as_str().unwrap().to_string();
     let cid = c1["controlId"].as_str().unwrap().to_string();
@@ -1516,12 +1673,14 @@ async fn mobile_device_revocation_between_admission_and_execution_returns_401_wi
     let stop_path = format!("/api/sessions/{sid}/subagents/stop");
     let stop_body = json!({"itemId": item_id, "controlId": cid});
     let mobile_tok = mobile.token.clone();
+    let mconn = mobile_conn_id.clone();
     let stop_task = tokio::spawn(async move {
-        send_http(
+        send_http_with_conn(
             port,
             "POST",
             &stop_path,
             Some(&mobile_tok),
+            Some(&mconn),
             Some(&stop_body),
         )
         .await
@@ -1541,6 +1700,7 @@ async fn mobile_device_revocation_between_admission_and_execution_returns_401_wi
     drop(held_guard);
     let (stop_st, stop_reply) = stop_task.await.expect("stop join");
     assert_eq!(stop_st, StatusCode::UNAUTHORIZED, "{stop_reply}");
+    drop(mobile_ws);
     assert!(!server.root.join("stop_requests.jsonl").exists());
 
     let conn = Connection::open_with_flags(server.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -1571,6 +1731,7 @@ async fn mobile_device_revocation_between_admission_and_execution_returns_401_wi
 async fn post_spawn_binary_swap_keeps_turn_observe_only_without_control_ids() {
     let server = IsolatedServer::start("binary-swap-m4").await;
     let port = server.port();
+    let (swap_ws, swap_conn) = connect_ws(port, TEST_TOKEN).await;
     let cli = server.root.join("fake-claude-swap");
     write_executable(
         &cli,
@@ -1583,10 +1744,11 @@ async fn post_spawn_binary_swap_keeps_turn_observe_only_without_control_ids() {
     server.srv.set_test_provider_bin(Some(cli));
 
     let sid = create_claude_session(&server, "supervised", "Binary swap m4").await;
-    let (_, snap) = wait_for_children(
+    let (_, snap) = wait_for_children_with_conn(
         port,
         &sid,
         TEST_TOKEN,
+        Some(&swap_conn),
         &[("child1", "in_progress"), ("child2", "in_progress")],
         false,
     )
@@ -1595,11 +1757,12 @@ async fn post_spawn_binary_swap_keeps_turn_observe_only_without_control_ids() {
     assert!(c1.get("controllable").is_none());
     assert!(c1.get("controlId").is_none());
 
-    let (st, err) = send_http(
+    let (st, err) = send_http_with_conn(
         port,
         "POST",
         &format!("/api/sessions/{sid}/subagents/stop"),
         Some(TEST_TOKEN),
+        Some(&swap_conn),
         Some(&json!({"itemId": c1["id"], "controlId": "forged-swap"})),
     )
     .await;
@@ -1616,5 +1779,306 @@ async fn post_spawn_binary_swap_keeps_turn_observe_only_without_control_ids() {
         true,
     )
     .await;
+    drop(swap_ws);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ws_connection_id_binding_blocks_cross_client_theft_missing_header_and_ws_teardown_across_pooled_http()
+ {
+    let server = IsolatedServer::start("conn-binding-option-b").await;
+    let port = server.port();
+    let cli = server.root.join("fake-claude-conn-binding");
+    write_executable(
+        &cli,
+        &fake_claude_script("2.1.353 (Claude Code)", "success_then_hold", "local_agent"),
+    );
+    server.srv.set_test_provider_bin(Some(cli));
+
+    let mobile = pair_device(port, "writer-shared-session", "mobile:standard").await;
+    let readonly = pair_device(port, "viewer-readonly", "mobile:readonly").await;
+    let (ro_ws, ro_conn_id) = connect_ws_raw(port, &readonly.token).await;
+    assert!(ro_conn_id.is_none());
+
+    let (local_ws_a, local_conn_a) = connect_ws(port, TEST_TOKEN).await;
+    let (local_ws_b, local_conn_b) = connect_ws(port, TEST_TOKEN).await;
+    let (mobile_ws_a, mobile_conn_a) = connect_ws(port, &mobile.token).await;
+    let (mobile_ws_b, mobile_conn_b) = connect_ws(port, &mobile.token).await;
+    assert_ne!(local_conn_a, local_conn_b);
+    assert_ne!(mobile_conn_a, mobile_conn_b);
+
+    let sid =
+        create_claude_session(&server, "supervised", "Connection binding counterexample").await;
+    let stop_path = format!("/api/sessions/{sid}/subagents/stop");
+
+    let (_, snap_local_a) =
+        wait_for_controllable(port, &sid, TEST_TOKEN, &local_conn_a, &["child1", "child2"]).await;
+    let local_c1 = find_child(&snap_local_a, "child1").expect("local child1");
+    let item1 = local_c1["id"].as_str().unwrap().to_string();
+    let local_cid_a = local_c1["controlId"].as_str().unwrap().to_string();
+
+    let (st_no_hdr_snap, snap_no_hdr) = send_http(
+        port,
+        "GET",
+        &format!("/api/sessions/{sid}/snapshot"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_no_hdr_snap, StatusCode::OK);
+    let no_hdr_c1 = find_child(&snap_no_hdr, "child1").expect("no header child1");
+    assert!(no_hdr_c1.get("controllable").is_none() && no_hdr_c1.get("controlId").is_none());
+
+    let (st_wrong_principal_snap, snap_wrong_principal) = send_http_with_conn(
+        port,
+        "GET",
+        &format!("/api/sessions/{sid}/snapshot"),
+        Some(TEST_TOKEN),
+        Some(&mobile_conn_a),
+        None,
+    )
+    .await;
+    assert_eq!(st_wrong_principal_snap, StatusCode::OK);
+    let wrong_principal_c1 = find_child(&snap_wrong_principal, "child1").expect("wrong principal");
+    assert!(
+        wrong_principal_c1.get("controllable").is_none()
+            && wrong_principal_c1.get("controlId").is_none()
+    );
+
+    let (st_missing_hdr, body_missing_hdr) = send_http(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some(&json!({"itemId": item1, "controlId": local_cid_a})),
+    )
+    .await;
+    assert_eq!(st_missing_hdr, StatusCode::CONFLICT, "{body_missing_hdr}");
+    assert_eq!(body_missing_hdr["error"]["code"], "subagent_stale");
+
+    let (st_forged_hdr, body_forged_hdr) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some("wsc_forged000000000000000000000000"),
+        Some(&json!({"itemId": item1, "controlId": local_cid_a})),
+    )
+    .await;
+    assert_eq!(st_forged_hdr, StatusCode::CONFLICT, "{body_forged_hdr}");
+    assert_eq!(body_forged_hdr["error"]["code"], "subagent_stale");
+
+    let (st_local_b_steal, body_local_b_steal) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some(&local_conn_b),
+        Some(&json!({"itemId": item1, "controlId": local_cid_a})),
+    )
+    .await;
+    assert_eq!(
+        st_local_b_steal,
+        StatusCode::CONFLICT,
+        "local client B must not use local client A's controlId: {body_local_b_steal}"
+    );
+    assert_eq!(body_local_b_steal["error"]["code"], "subagent_stale");
+
+    let (_, snap_mobile_a) = wait_for_controllable(
+        port,
+        &sid,
+        &mobile.token,
+        &mobile_conn_a,
+        &["child1", "child2"],
+    )
+    .await;
+    let mobile_c1 = find_child(&snap_mobile_a, "child1").expect("mobile child1");
+    let mobile_cid_a = mobile_c1["controlId"].as_str().unwrap().to_string();
+    assert_ne!(mobile_cid_a, local_cid_a);
+
+    let (st_mobile_b_steal, body_mobile_b_steal) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(&mobile.token),
+        Some(&mobile_conn_b),
+        Some(&json!({"itemId": item1, "controlId": mobile_cid_a})),
+    )
+    .await;
+    assert_eq!(
+        st_mobile_b_steal,
+        StatusCode::CONFLICT,
+        "mobile conn B on same session must not use mobile conn A's controlId: {body_mobile_b_steal}"
+    );
+    assert_eq!(body_mobile_b_steal["error"]["code"], "subagent_stale");
+
+    let (transient_ws, transient_conn) = connect_ws(port, TEST_TOKEN).await;
+    let (_, snap_transient) =
+        wait_for_controllable(port, &sid, TEST_TOKEN, &transient_conn, &["child1"]).await;
+    let transient_cid = find_child(&snap_transient, "child1").unwrap()["controlId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    drop(transient_ws);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (reopened_ws, reopened_conn) = connect_ws(port, TEST_TOKEN).await;
+    let (st_closed_hdr, body_closed_hdr) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some(&transient_conn),
+        Some(&json!({"itemId": item1, "controlId": transient_cid})),
+    )
+    .await;
+    assert_eq!(st_closed_hdr, StatusCode::CONFLICT, "{body_closed_hdr}");
+    assert_eq!(body_closed_hdr["error"]["code"], "subagent_stale");
+
+    let (st_reopened, body_reopened) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some(&reopened_conn),
+        Some(&json!({"itemId": item1, "controlId": transient_cid})),
+    )
+    .await;
+    assert_eq!(
+        st_reopened,
+        StatusCode::CONFLICT,
+        "reopened WS conn must not use closed WS conn's controlId: {body_reopened}"
+    );
+    assert_eq!(body_reopened["error"]["code"], "subagent_stale");
+    assert!(!server.root.join("stop_requests.jsonl").exists());
+
+    let (st_win, body_win) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some(&local_conn_a),
+        Some(&json!({"itemId": item1, "controlId": local_cid_a})),
+    )
+    .await;
+    assert_eq!(st_win, StatusCode::ACCEPTED, "{body_win}");
+    assert_eq!(body_win, json!({"status": "requested"}));
+
+    let (st_same_dup, body_same_dup) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some(&local_conn_a),
+        Some(&json!({"itemId": item1, "controlId": local_cid_a})),
+    )
+    .await;
+    assert_eq!(st_same_dup, StatusCode::ACCEPTED, "{body_same_dup}");
+    assert_eq!(body_same_dup, json!({"status": "requested"}));
+
+    let (st_other_dup, body_other_dup) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some(&local_conn_b),
+        Some(&json!({"itemId": item1, "controlId": local_cid_a})),
+    )
+    .await;
+    assert_eq!(
+        st_other_dup,
+        StatusCode::CONFLICT,
+        "local client B must not replay winning controlId on duplicate path: {body_other_dup}"
+    );
+    assert_eq!(body_other_dup["error"]["code"], "subagent_stale");
+
+    let (st_missing_dup, body_missing_dup) = send_http(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some(&json!({"itemId": item1, "controlId": local_cid_a})),
+    )
+    .await;
+    assert_eq!(st_missing_dup, StatusCode::CONFLICT, "{body_missing_dup}");
+    assert_eq!(body_missing_dup["error"]["code"], "subagent_stale");
+
+    drop(local_ws_a);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let (st_closed_dup, body_closed_dup) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(TEST_TOKEN),
+        Some(&local_conn_a),
+        Some(&json!({"itemId": item1, "controlId": local_cid_a})),
+    )
+    .await;
+    assert_eq!(st_closed_dup, StatusCode::CONFLICT, "{body_closed_dup}");
+    assert_eq!(body_closed_dup["error"]["code"], "subagent_stale");
+
+    let mobile_c2 = find_child(&snap_mobile_a, "child2").expect("mobile child2");
+    let item2 = mobile_c2["id"].as_str().unwrap().to_string();
+    let mobile_cid2_a = mobile_c2["controlId"].as_str().unwrap().to_string();
+
+    let (st_mobile_win, body_mobile_win) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(&mobile.token),
+        Some(&mobile_conn_a),
+        Some(&json!({"itemId": item2, "controlId": mobile_cid2_a})),
+    )
+    .await;
+    assert_eq!(st_mobile_win, StatusCode::ACCEPTED, "{body_mobile_win}");
+    assert_eq!(body_mobile_win, json!({"status": "requested"}));
+
+    let (st_mobile_dup_b, body_mobile_dup_b) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(&mobile.token),
+        Some(&mobile_conn_b),
+        Some(&json!({"itemId": item2, "controlId": mobile_cid2_a})),
+    )
+    .await;
+    assert_eq!(
+        st_mobile_dup_b,
+        StatusCode::CONFLICT,
+        "mobile conn B on same session must not replay winning controlId: {body_mobile_dup_b}"
+    );
+    assert_eq!(body_mobile_dup_b["error"]["code"], "subagent_stale");
+
+    let (st_mobile_dup_a, body_mobile_dup_a) = send_http_with_conn(
+        port,
+        "POST",
+        &stop_path,
+        Some(&mobile.token),
+        Some(&mobile_conn_a),
+        Some(&json!({"itemId": item2, "controlId": mobile_cid2_a})),
+    )
+    .await;
+    assert_eq!(st_mobile_dup_a, StatusCode::ACCEPTED, "{body_mobile_dup_a}");
+    assert_eq!(body_mobile_dup_a, json!({"status": "requested"}));
+
+    let log = fs::read_to_string(server.root.join("stop_requests.jsonl")).expect("stop log");
+    assert_eq!(log.lines().count(), 2);
+
+    fs::write(server.root.join("release"), "go").expect("release");
+    wait_for_children(
+        port,
+        &sid,
+        TEST_TOKEN,
+        &[("child1", "completed"), ("child2", "completed")],
+        true,
+    )
+    .await;
+
+    drop(ro_ws);
+    drop(local_ws_b);
+    drop(reopened_ws);
+    drop(mobile_ws_a);
+    drop(mobile_ws_b);
     server.stop().await;
 }
