@@ -6,6 +6,7 @@ pub mod gmail;
 pub mod personal;
 
 use af_desk_server::vault::InMemoryKeyStore;
+use std::io::BufRead;
 use std::{fs, io, path::Path, sync::Arc};
 
 #[tokio::main]
@@ -20,16 +21,34 @@ async fn main() {
         token.clone(),
     )
     .await;
-    let _provider = gmail::provider(&s).await;
+    let provider = gmail::provider(&s).await;
+    let entered_provider = Arc::clone(&provider);
+    let pause_task = tokio::spawn(async move {
+        loop {
+            entered_provider.entered.notified().await;
+            println!("PERSONAL_PAUSED");
+        }
+    });
     let url = format!("http://127.0.0.1:{}", s.port());
     println!(
         "PERSONAL_READY {}",
         serde_json::json!({"url":url,"token":token})
     );
-    tokio::task::spawn_blocking(|| io::stdin().read_line(&mut String::new()))
-        .await
-        .unwrap()
-        .unwrap();
+    let resume_provider = Arc::clone(&provider);
+    tokio::task::spawn_blocking(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(cmd) if cmd.trim() == "resume" => resume_provider.resume.notify_one(),
+                Ok(cmd) if cmd.trim().is_empty() => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    pause_task.abort();
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }

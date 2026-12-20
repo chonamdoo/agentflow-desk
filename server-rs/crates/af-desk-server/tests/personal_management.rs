@@ -282,3 +282,49 @@ async fn unauthorized_provider_state_is_scoped_and_never_survives_a_restart() {
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn alias_change_preserves_provider_401_reauth_required_and_refresh_behavior() {
+    let root = temp_root("management-401-alias");
+    let keys = Arc::new(InMemoryKeyStore::new());
+    let (s, _, _) = spawn_test_server(&root, keys).await;
+    let _provider = gmail::provider(&s).await;
+    let mail = link(&s, "inbox", "private-alpha", true).await;
+    let id = mail["connectionId"].as_str().unwrap();
+    s.state().db.clone().unwrap().create_bot(&json!({"botId":"bot-alias","slug":"bot-alias","displayName":"Alias","agentHarness":"codex","subagentConfig":{"mode":"off"}})).unwrap();
+    let grant = json!({"botId":"bot-alias","connectorId":id,"conversationId":"conv-bot-alias","operation":"mail.list","allow":true});
+    assert_eq!(
+        request(&s, Method::PUT, GRANT, Some(grant)).await.0,
+        StatusCode::OK
+    );
+    let mut read = gmail::search(id);
+    read["args"]["search"] = json!("expired");
+    let body = json!({"conversationId":"conv-bot-alias","content":"list","personalRead":read});
+    let response = request(&s, Method::POST, "/api/bots/bot-alias/messages", Some(body)).await;
+    assert_eq!(response.1["error"]["code"], "reauth_required");
+    let before = list(&s).await;
+    let version = find(&before, id)["version"].as_i64().unwrap();
+    assert_eq!(find(&before, id)["providerStatus"], "reauth_required");
+    assert_eq!(find(&before, id)["status"], "reauth_required");
+    let rename = json!({"connectionId":id,"version":version,"alias":"업무"});
+    assert_eq!(
+        request(&s, Method::PUT, ALIAS, Some(rename)).await.0,
+        StatusCode::OK
+    );
+    let after = list(&s).await;
+    assert_eq!(find(&after, id)["alias"], "업무");
+    assert_eq!(find(&after, id)["version"].as_i64().unwrap(), version + 1);
+    assert_eq!(find(&after, id)["providerStatus"], "reauth_required");
+    assert_eq!(find(&after, id)["status"], "reauth_required");
+    let (refresh_status, refresh_body) = request(
+        &s,
+        Method::POST,
+        "/api/connectors/inbox/oauth/refresh",
+        Some(json!({"connectionId":id})),
+    )
+    .await;
+    assert_eq!(refresh_status, StatusCode::CONFLICT);
+    assert_eq!(refresh_body["error"]["code"], "refresh_missing");
+    s.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}

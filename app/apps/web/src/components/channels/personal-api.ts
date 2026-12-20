@@ -119,7 +119,7 @@ export async function login(
   remember: boolean,
   open: (url: string) => void,
 ) {
-  const provider = `/connectors/personal-${service.kind}-${crypto.randomUUID()}/oauth/`;
+  const provider = `/connectors/personal-${service.kind}/oauth/`;
   const start = await call(signal, `${provider}start`, PersonalLoginSchema, "POST", {
     kind: service.kind,
     personal: true,
@@ -169,14 +169,33 @@ export function setGrant(
     },
   );
 }
-export function current(page: PersonalManagement, a: PersonalConnection) {
+export function current(
+  page: PersonalManagement,
+  a: PersonalConnection,
+  expected?: Pick<
+    PersonalConnection["grants"][number],
+    "botId" | "contextKind" | "contextId" | "operation"
+  >,
+) {
   const latest = page.connections.find((row) => row.connectionId === a.connectionId);
-  return (
-    latest &&
-    latest.status !== "cleanup_pending" &&
-    latest.version === a.version &&
-    latest.status === a.status &&
-    JSON.stringify(latest.grants) === JSON.stringify(a.grants)
+  if (
+    !latest ||
+    latest.status === "cleanup_pending" ||
+    latest.version !== a.version ||
+    latest.status !== a.status ||
+    latest.providerStatus === "reauth_required" ||
+    JSON.stringify(latest.grants) !== JSON.stringify(a.grants)
+  ) {
+    return false;
+  }
+  if (!expected) return true;
+  return latest.grants.some(
+    (row) =>
+      row.valid &&
+      row.botId === expected.botId &&
+      row.contextKind === expected.contextKind &&
+      row.contextId === expected.contextId &&
+      row.operation === expected.operation,
   );
 }
 export async function ask(

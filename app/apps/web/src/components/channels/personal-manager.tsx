@@ -40,7 +40,7 @@ const reasons: Record<string, string> = {
 };
 const control = "min-w-0 w-full rounded-md border border-line bg-sunk p-2 text-sm";
 const card = "flex min-w-0 flex-col gap-3 rounded-lg border border-line bg-s1 p-4";
-type Action = (signal: AbortSignal) => Promise<string | undefined>;
+type Action = (signal: AbortSignal, reqSeq: number) => Promise<string | undefined>;
 type Preview = Awaited<ReturnType<typeof api.preview>>;
 type Grant = PersonalConnection["grants"][number];
 
@@ -62,8 +62,11 @@ function AccountPanel() {
   const [service, setService] = useState<api.Service>();
   const [url, setUrl] = useState("");
   const ticket = useRef<AbortController | null>(null);
+  const seq = useRef(0);
   const [epoch, advance] = useState(0);
+  const isCurrentSeq = useCallback((reqSeq: number) => seq.current === reqSeq, []);
   const cancel = useCallback(() => {
+    seq.current += 1;
     ticket.current?.abort();
     ticket.current = null;
     setBusy(false);
@@ -72,6 +75,7 @@ function AccountPanel() {
     advance((v) => v + 1);
   }, []);
   const sync = useCallback(async (action?: Action) => {
+    const mySeq = ++seq.current;
     ticket.current?.abort();
     const next = new AbortController();
     ticket.current = next;
@@ -79,23 +83,23 @@ function AccountPanel() {
     setBusy(true);
     setNotice("");
     try {
-      const message = await action?.(signal);
-      signal.throwIfAborted();
+      const message = await action?.(signal, mySeq);
+      if (signal.aborted || seq.current !== mySeq) return;
       const view = await api.loadAccounts(signal);
-      signal.throwIfAborted();
+      if (signal.aborted || seq.current !== mySeq) return;
       setPage(view);
       if (message) setNotice(message);
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted || seq.current !== mySeq) return;
       const code = error instanceof api.PersonalFailure ? error.message : "";
       setNotice(reasons[code] ?? "상태를 확인하지 못했습니다. 새로고침 후 다시 시도하세요.");
       setPage(undefined);
       if (action) {
         const current = await api.loadAccounts(signal).catch(() => undefined);
-        if (!signal.aborted) setPage(current);
+        if (!signal.aborted && seq.current === mySeq) setPage(current);
       }
     } finally {
-      if (!signal.aborted) {
+      if (!signal.aborted && seq.current === mySeq) {
         setBusy(false);
         setUrl("");
         ticket.current = null;
@@ -106,7 +110,10 @@ function AccountPanel() {
     (node: HTMLElement | null) => {
       if (!node) return;
       void sync();
-      return () => ticket.current?.abort();
+      return () => {
+        seq.current += 1;
+        ticket.current?.abort();
+      };
     },
     [sync],
   );
@@ -117,17 +124,25 @@ function AccountPanel() {
       let active = true;
       const refresh = async () => {
         if (ticket.current || document.hidden) return;
+        const mySeq = seq.current;
         const next = new AbortController();
         ticket.current = next;
         try {
           const fresh = await api.loadAccounts(next.signal);
-          if (active && !next.signal.aborted && JSON.stringify(page) !== JSON.stringify(fresh)) {
+          if (
+            active &&
+            !next.signal.aborted &&
+            seq.current === mySeq &&
+            JSON.stringify(page) !== JSON.stringify(fresh)
+          ) {
+            seq.current += 1;
             advance((v) => v + 1);
             setPage(fresh);
             setNotice("연결 상태가 바뀌었습니다. 다시 확인하세요.");
           }
         } catch {
-          if (active && !next.signal.aborted) {
+          if (active && !next.signal.aborted && seq.current === mySeq) {
+            seq.current += 1;
             setPage(undefined);
             setNotice("접근 상태를 확인할 수 없습니다. 새로고침하세요.");
           }
@@ -280,6 +295,7 @@ function AccountPanel() {
               cancel();
               setService(undefined);
               setId(row.connectionId);
+              void sync();
             }}
           >
             <strong>
@@ -292,10 +308,11 @@ function AccountPanel() {
       )}
       {page && selected && selected.status !== "cleanup_pending" && (
         <Account
-          key={[id, epoch].join("-")}
+          key={[selected.connectionId, epoch].join("-")}
           account={selected}
           page={page}
           busy={busy}
+          isCurrentSeq={isCurrentSeq}
           sync={sync}
           replace={() => {
             setId("");
@@ -311,14 +328,24 @@ type Props = {
   account: PersonalConnection;
   page: PersonalManagement;
   busy: boolean;
+  isCurrentSeq: (reqSeq: number) => boolean;
   sync: (action: Action) => Promise<void>;
   replace: () => void;
 };
 
-function Account({ account: a, page, busy, sync, replace }: Props) {
+function Account({ account: a, page, busy, isCurrentSeq, sync, replace }: Props) {
   const [bots, setBots] = useState<Awaited<ReturnType<typeof api.loadBots>>>([]);
   const [scope, setScope] = useState<api.Scope>();
-  const [answer, setAnswer] = useState<PersonalAnswer>();
+  const [answer, setAnswer] = useState<{
+    data: PersonalAnswer;
+    operation: Grant["operation"];
+    version: number;
+  }>();
+  const [workflowSummary, setWorkflowSummary] = useState<{
+    text: string;
+    grant: Grant;
+    version: number;
+  }>();
   const [preview, setPreview] = useState<Preview>();
   const [confirm, setConfirm] = useState(false);
   const [query, setQuery] = useState<Record<string, unknown>>();
@@ -326,6 +353,7 @@ function Account({ account: a, page, busy, sync, replace }: Props) {
   const service = page.services.find((s) => s.kind === a.kind);
   const clear = () => {
     setAnswer(undefined);
+    setWorkflowSummary(undefined);
     setTarget(undefined);
     setQuery(undefined);
   };
@@ -357,22 +385,41 @@ function Account({ account: a, page, busy, sync, replace }: Props) {
     operation,
     valid: false,
   });
-  const ready = a.status === "readable" || a.status === "connected";
-  const check = async (signal: AbortSignal) => {
-    if (!api.current(await api.loadAccounts(signal), a))
-      throw new api.PersonalFailure("permission_changed");
-    signal.throwIfAborted();
+  const ready =
+    (a.status === "readable" || a.status === "connected") && a.providerStatus !== "reauth_required";
+  const check = async (
+    signal: AbortSignal,
+    reqSeq: number,
+    expected?: Pick<Grant, "botId" | "contextKind" | "contextId" | "operation">,
+  ) => {
+    if (signal.aborted || !isCurrentSeq(reqSeq)) return false;
+    const fresh = await api.loadAccounts(signal);
+    if (signal.aborted || !isCurrentSeq(reqSeq)) return false;
+    if (!api.current(fresh, a, expected)) throw new api.PersonalFailure("permission_changed");
+    return true;
   };
   const read = (args: Record<string, unknown>, message?: PersonalTarget) => {
     if (!scope) return;
-    change(async (signal) => {
+    const operation: Grant["operation"] =
+      a.kind === "google_calendar" ? "calendar.availability" : message ? "mail.read" : "mail.list";
+    const expected = {
+      botId: scope.botId,
+      contextKind: "direct" as const,
+      contextId: scope.conversationId,
+      operation,
+    };
+    change(async (signal, reqSeq) => {
       const result = await api.ask(signal, a, scope, args, message);
-      await check(signal);
+      if (!(await check(signal, reqSeq, expected))) return undefined;
       setQuery(args);
-      setAnswer(result);
+      setAnswer({ data: result, operation, version: a.version });
       return undefined;
     });
   };
+  const affectedBots = new Set(a.grants.map((g) => g.botId)).size;
+  const affectedWorkflows = new Set(
+    a.grants.filter((g) => g.contextKind === "workflow").map((g) => g.contextId),
+  ).size;
   return (
     <div className={card}>
       <p>
@@ -517,25 +564,29 @@ function Account({ account: a, page, busy, sync, replace }: Props) {
                         size="sm"
                         disabled={busy}
                         onClick={() =>
-                          change(async (signal) => {
+                          change(async (signal, reqSeq) => {
                             const { outcome } = await api.runWorkflow(
                               signal,
                               scope.botId,
                               w.workflowId,
                             );
-                            await check(signal);
-                            return (
-                              names[a.kind] +
-                              " #" +
-                              a.number +
-                              " · " +
-                              w.definition.steps[0]?.args?.timeZone +
-                              " · 조회 " +
-                              outcome.readCount +
-                              "건 · 필터 통과 " +
-                              outcome.filteredCount +
-                              "건"
-                            );
+                            if (!(await check(signal, reqSeq, grant))) return undefined;
+                            setWorkflowSummary({
+                              grant,
+                              version: a.version,
+                              text:
+                                names[a.kind] +
+                                " #" +
+                                a.number +
+                                " · " +
+                                w.definition.steps[0]?.args?.timeZone +
+                                " · 조회 " +
+                                outcome.readCount +
+                                "건 · 필터 통과 " +
+                                outcome.filteredCount +
+                                "건",
+                            });
+                            return undefined;
                           })
                         }
                       >
@@ -556,20 +607,38 @@ function Account({ account: a, page, busy, sync, replace }: Props) {
           )}
         </>
       )}
-      {answer && query && (
+      {workflowSummary &&
+        workflowSummary.version === a.version &&
+        ready &&
+        allowed(workflowSummary.grant) && (
+        <section className={card} aria-label="워크플로 조회 결과">
+          <p>{workflowSummary.text}</p>
+          <Button variant="outline" disabled={busy} onClick={() => setWorkflowSummary(undefined)}>
+            결과 닫기
+          </Button>
+        </section>
+      )}
+      {answer &&
+        answer.version === a.version &&
+        query &&
+        ready &&
+        scope &&
+        allowed(chat(answer.operation)) && (
         <section className={card} aria-label="조회 결과">
-          <p>{answer.summary}</p>
+          <p>{answer.data.summary}</p>
           <p className="text-xs text-muted-foreground">
-            {names[a.kind]} #{a.number} · {answer.result.timeZone} ·{" "}
-            {new Date(answer.result.observedAt).toLocaleString("ko-KR", {
-              timeZone: answer.result.timeZone,
+            {names[a.kind]} #{a.number} · {answer.data.result.timeZone} ·{" "}
+            {new Date(answer.data.result.observedAt).toLocaleString("ko-KR", {
+              timeZone: answer.data.result.timeZone,
             })}
           </p>
-          {answer.result.status === "partial" && <p>일부 누락 · {answer.result.missing}건</p>}
-          {answer.result.nextCursor && <p>다음 페이지가 있습니다. 조건을 좁혀 주세요.</p>}
-          {answer.result.items.map((row) =>
+          {answer.data.result.status === "partial" && (
+            <p>일부 누락 · {answer.data.result.missing}건</p>
+          )}
+          {answer.data.result.nextCursor && <p>다음 페이지가 있습니다. 조건을 좁혀 주세요.</p>}
+          {answer.data.result.items.map((row) =>
             "text" in row ? (
-              <p key={answer.requestId} className="whitespace-pre-wrap break-all">
+              <p key={answer.data.requestId} className="whitespace-pre-wrap break-all">
                 {row.text}
               </p>
             ) : "start" in row ? (
@@ -580,8 +649,8 @@ function Account({ account: a, page, busy, sync, replace }: Props) {
               <div key={row.receivedAt + row.sender + row.subject} className="break-all">
                 <bdi>{row.subject}</bdi> · <bdi>{row.sender}</bdi> · {row.receivedAt}
                 {allowed(chat("mail.read")) &&
-                  answer.result.status === "ok" &&
-                  !answer.result.nextCursor && (
+                  answer.data.result.status === "ok" &&
+                  !answer.data.result.nextCursor && (
                     <Button
                       disabled={busy}
                       size="sm"
@@ -619,8 +688,9 @@ function Account({ account: a, page, busy, sync, replace }: Props) {
       {confirm && (
         <div className={card}>
           <p>
-            위 작업 {a.grants.length}개의 허용이 사라집니다. 기존 대화는 남습니다. 삭제하려면 해당
-            대화의 삭제 메뉴를 사용하세요.
+            영향받는 봇 {affectedBots}개 · 자동화 {affectedWorkflows}개 · 작업 허용{" "}
+            {a.grants.length}개가 사라집니다. 기존 대화는 남습니다. 삭제하려면 해당 대화의 삭제
+            메뉴를 사용하세요.
           </p>
           <p>
             로컬 해제와 재인증은 제공자 권한을 취소하지 않습니다. 다시 연결하면 작업을 새로 허용해야

@@ -43,6 +43,7 @@ pub mod network;
 pub mod ops_studios;
 pub mod orchestration;
 pub mod personal_assist;
+pub mod personal_connections;
 pub mod provider_accounts;
 pub mod provider_cli_update;
 pub mod pty;
@@ -278,6 +279,17 @@ pub use ops_studios::{
 pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,
     HomeProjectRequestResponse,
+};
+pub use personal_connections::{
+    PersonalAffectedLink, PersonalBotSummary, PersonalChatAnswer, PersonalChatItem,
+    PersonalChatResult, PersonalCleanupPending, PersonalConnection, PersonalConnectionRow,
+    PersonalGrant, PersonalGrantKey, PersonalMailTarget, PersonalManagementResponse,
+    PersonalOAuthCompleteResponse, PersonalOAuthStartResponse, PersonalRequestGuard,
+    PersonalRevokePreviewResponse, PersonalRevokeResponse, PersonalService,
+    PersonalWorkflowDefinition, PersonalWorkflowOutcome, PersonalWorkflowRunResponse,
+    PersonalWorkflowStep, PersonalWorkflowSummary, personal_connection_is_current,
+    personal_connector_id, personal_error_label_ko, personal_error_reason,
+    validate_google_authorize_url, validate_personal_alias,
 };
 pub use provider_accounts::{
     AccountAuthState, AccountLoginCommandResponse, AccountQuotaSnapshot, AutoFailoverScopes,

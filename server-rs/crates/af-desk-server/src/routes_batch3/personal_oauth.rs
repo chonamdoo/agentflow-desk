@@ -111,8 +111,8 @@ impl State {
         if record.0 > version {
             return Err(Error::Changed);
         }
-        if record.0 != version {
-            *record = (version, Observation::default());
+        if record.0 < version {
+            record.0 = version;
         }
         Ok(record.1.clone())
     }
@@ -614,7 +614,7 @@ pub(super) fn connection_status(
         .ok()
         .and_then(|map| {
             map.get(&link.id)
-                .filter(|(version, _)| *version == link.version)
+                .filter(|(version, _)| *version <= link.version)
                 .map(|(_, obs)| obs.label())
         })
         .unwrap_or("unknown");
