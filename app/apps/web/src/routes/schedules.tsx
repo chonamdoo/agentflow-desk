@@ -1,15 +1,15 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { AlertCircle, Calendar, Clock, FolderKanban, RefreshCw, SkipForward } from "lucide-react";
+import { AlertCircle, Calendar, FolderKanban, RefreshCw } from "lucide-react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { automationKeys } from "@/lib/automations";
-import { until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { useSnapshot } from "@/lib/queries";
 import { PageHeader } from "./page-header";
+import { ScheduleCalendar } from "./schedule-calendar";
 
 export function SchedulesPage() {
   const client = useClient();
@@ -45,10 +45,9 @@ export function SchedulesPage() {
         title={t("nav.schedules")}
         meta={headerMeta}
       />
-      <div className="min-h-0 flex-1 overflow-y-auto px-[var(--s6u)] py-[var(--s5u)]">
-        <div className="mx-auto flex max-w-4xl flex-col gap-[var(--s6u)]">
+      <div className="min-h-0 flex-1 overflow-y-auto px-[var(--s4u)] py-[var(--s3u)] sm:px-[var(--s6u)] sm:py-[var(--s5u)]">
+        <div className="mx-auto flex max-w-7xl flex-col gap-[var(--s6u)]">
           <section className="flex flex-col gap-[var(--s2_5u)]">
-            <SectionLabel>{isKo ? "다가오는 예약 실행" : "Upcoming scheduled runs"}</SectionLabel>
             {upcomingQuery.isLoading ? (
               <p className="text-[length:var(--t-body)] text-muted-foreground">
                 {isKo ? "일정을 불러오는 중…" : "Loading schedules…"}
@@ -86,53 +85,17 @@ export function SchedulesPage() {
                   {isKo ? "다시 시도" : "Retry"}
                 </Button>
               </div>
-            ) : upcoming.length === 0 ? (
-              <EmptyState
-                icon={<Calendar className="size-5" />}
-                title={isKo ? "예정된 자동화 일정이 없습니다" : "No upcoming scheduled runs"}
-              >
-                {isKo
-                  ? "프로젝트별 자동화에서 반복 일정이나 작업을 설정하면 여기에 표시됩니다."
-                  : "Configure recurring automations in any project to see upcoming runs here."}
-              </EmptyState>
             ) : (
-              <ul className="divide-y divide-border rounded-[var(--r-lg)] border border-border bg-card">
-                {upcoming.map((run) => {
-                  const proj = run.projectId ? projectById.get(run.projectId) : null;
-                  return (
-                    <li
-                      key={`${run.automationId}:${run.projectId ?? "_"}:${run.at}`}
-                      className="flex flex-wrap items-center justify-between gap-[var(--s3u)] px-[var(--s4u)] py-[var(--s3u)] text-[length:var(--t-body)]"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-[var(--s2u)] font-medium text-foreground">
-                          <Clock className="size-3.5 shrink-0 text-muted-foreground" />
-                          <span className="truncate">{run.name}</span>
-                          {run.skipped && (
-                            <span className="inline-flex items-center gap-[var(--s1u)] rounded-[var(--r-pill)] bg-muted px-[var(--s2u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] text-muted-foreground">
-                              <SkipForward className="size-3" />
-                              {isKo ? "건너뜀" : "Skipped"}
-                            </span>
-                          )}
-                        </div>
-                        <div className="mt-[var(--s0_5u)] text-[length:var(--t-2xs)] text-muted-foreground">
-                          {proj ? proj.name : isKo ? "전체 프로젝트" : "All projects"} ·{" "}
-                          {until(run.at)}
-                        </div>
-                      </div>
-                      {proj ? (
-                        <Link
-                          to="/projects/$projectId/automations"
-                          params={{ projectId: proj.id }}
-                          className="text-[length:var(--t-2xs)] font-medium text-primary hover:underline"
-                        >
-                          {isKo ? "일정 관리" : "Manage"}
-                        </Link>
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
+              <ScheduleCalendar runs={upcoming} projects={projectById}>
+                <EmptyState
+                  icon={<Calendar className="size-5" />}
+                  title={isKo ? "예정된 자동화 일정이 없습니다" : "No upcoming scheduled runs"}
+                >
+                  {isKo
+                    ? "프로젝트별 자동화에서 반복 일정이나 작업을 설정하면 여기에 표시됩니다."
+                    : "Configure recurring automations in any project to see upcoming runs here."}
+                </EmptyState>
+              </ScheduleCalendar>
             )}
           </section>
 
