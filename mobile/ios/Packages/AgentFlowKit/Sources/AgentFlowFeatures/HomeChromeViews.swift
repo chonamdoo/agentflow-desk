@@ -72,6 +72,7 @@ struct HomeTopChrome: View {
                 .disabled(targetDisabled)
                 .accessibilityFocused(projectFocus)
                 .accessibilityLabel(Text(title))
+                .accessibilityHint("프로젝트 선택 목록을 엽니다.")
                 .accessibilityIdentifier("home-project-target")
             } else {
                 Text(title)
