@@ -257,6 +257,11 @@ fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     crate::work_items::ensure_work_items_schema(conn)?;
     crate::factory::ensure_factory_spot_check_schema(conn)?;
     crate::subagent_stop::ensure_subagent_stop_schema(conn)?;
+    if has_table(conn, "external_connectors")? {
+        crate::personal_connections::ensure_schema(conn)?;
+        crate::personal_host::ensure_schema(conn)?;
+    }
+    crate::personal_web_sessions::ensure_schema(conn)?;
 
     let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check;")?;
     let mut fk_rows = fk_stmt.query([])?;

@@ -256,6 +256,7 @@ public struct BriefingView: View {
                         get: { state.composerText },
                         set: { orchestrator.send(.updateComposer($0)) }
                     ),
+                    voiceContext: [state.sessionId, state.selectedProjectId, state.pickedHomeBot?.botId, connection.state.activeProfile?.id],
                     placeholder: HomeComposerStateHelper.placeholder,
                     compactPlaceholder: "메시지 입력",
                     isSending: state.isSending,

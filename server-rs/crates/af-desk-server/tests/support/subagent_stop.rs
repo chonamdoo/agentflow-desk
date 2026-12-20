@@ -3,11 +3,77 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use std::time::Duration;
 
-use http::StatusCode;
+use bytes::Bytes;
+use futures_util::StreamExt;
+use http::header::{AUTHORIZATION, HOST};
+use http::{HeaderValue, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use super::{TEST_TOKEN, TestServer, pair_device_with_scope, send_http};
+
+async fn connect_ws_conn_id(
+    port: u16,
+    bearer: &str,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    String,
+) {
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let mut req = url.into_client_request().expect("ws req");
+    req.headers_mut().insert(
+        AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {bearer}")).expect("ws auth"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect ws");
+    let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("hello timeout")
+        .expect("hello item")
+        .expect("hello ok");
+    let hello_json: Value = serde_json::from_str(hello.to_text().expect("text")).expect("json");
+    assert_eq!(hello_json["type"], "hello");
+    let conn_id = hello_json["connectionId"]
+        .as_str()
+        .expect("hello.connectionId")
+        .to_string();
+    (ws, conn_id)
+}
+
+async fn snapshot_with_conn(port: u16, id: &str, connection_id: &str) -> Value {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/api/sessions/{id}/snapshot"))
+        .header(HOST, format!("127.0.0.1:{port}"))
+        .header(AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+        .header("x-af-connection-id", connection_id)
+        .body(Full::new(Bytes::new()))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    serde_json::from_slice(&body).unwrap_or(Value::Null)
+}
 
 async fn rejection(port: u16, path: &str, bearer: Option<&str>, body: Value) -> (u16, String) {
     let (status, reply) = send_http(port, "POST", path, bearer, Some(&body)).await;
@@ -72,10 +138,10 @@ fn child_started_as(snapshot: &Value, id: &str, state: &str) -> bool {
     })
 }
 
-async fn wait_for(port: u16, id: &str, first: &str, sibling: &str) -> Value {
+async fn wait_for(port: u16, id: &str, connection_id: &str, first: &str, sibling: &str) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let current = snapshot(port, id).await;
+            let current = snapshot_with_conn(port, id, connection_id).await;
             if child_started_as(&current, "first", first)
                 && child_started_as(&current, "sibling", sibling)
                 && (first == "in_progress" || current["session"]["status"] == "idle")
@@ -142,9 +208,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
         .await,
         (403, "forbidden".to_owned())
     );
+    let (ws, conn_id) = connect_ws_conn_id(port, TEST_TOKEN).await;
     let id = create_parent(&server, json!({"text":"start"})).await;
     let path = format!("/api/sessions/{id}/subagents/stop");
-    let before = wait_for(port, &id, "in_progress", "in_progress").await;
+    let before = wait_for(port, &id, &conn_id, "in_progress", "in_progress").await;
     let first = child(&before, "first").unwrap();
     assert!(first.get("controlId").is_none() && first.get("controllable").is_none());
     let body = json!({"itemId": first["id"], "controlId":"unissued"});
@@ -189,12 +256,12 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
             (409, "subagent_not_controllable".to_owned())
         );
     }
-    let after = snapshot(port, &id).await;
+    let after = snapshot_with_conn(port, &id, &conn_id).await;
     for key in ["items", "threads", "turns"] {
         assert_eq!(after[key], before[key]);
     }
     fs::write(gate, "").unwrap();
-    let settled = wait_for(port, &id, "completed", "in_progress").await;
+    let settled = wait_for(port, &id, &conn_id, "completed", "in_progress").await;
     let sibling = child(&settled, "sibling").unwrap();
     assert_eq!(
         rejection(
@@ -227,6 +294,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
         fs::read_to_string(cli.with_extension("calls")).unwrap(),
         "invoked\n"
     );
+    drop(ws);
     server.stop().await;
 }
 
@@ -330,10 +398,11 @@ async fn supervised_claude_siblings_stay_observe_only_without_stdin_control() {
     let other = create_parent(&server, claude.clone()).await;
     let mut started = claude;
     started["text"] = json!("start");
+    let (ws, conn_id) = connect_ws_conn_id(port, TEST_TOKEN).await;
     let id = create_parent(&server, started).await;
     let path = format!("/api/sessions/{id}/subagents/stop");
     let other_path = format!("/api/sessions/{other}/subagents/stop");
-    let before = wait_for(port, &id, "in_progress", "in_progress").await;
+    let before = wait_for(port, &id, &conn_id, "in_progress", "in_progress").await;
     let requests = ["first", "sibling"].map(|name| {
         let item = child(&before, name).unwrap();
         assert_eq!(item["description"], format!("started {name}"));
@@ -381,7 +450,7 @@ async fn supervised_claude_siblings_stay_observe_only_without_stdin_control() {
             (401, "unauthorized".to_owned())
         );
     }
-    let after = snapshot(port, &id).await;
+    let after = snapshot_with_conn(port, &id, &conn_id).await;
     for key in ["items", "threads", "turns"] {
         assert_eq!(after[key], before[key]);
     }
@@ -395,14 +464,17 @@ async fn supervised_claude_siblings_stay_observe_only_without_stdin_control() {
     };
     assert_eq!(launches(), ["turn"]);
     fs::write(server.root.join("release"), "").unwrap();
-    let settled = wait_for(port, &id, "cancelled", "completed").await;
+    let settled = wait_for(port, &id, &conn_id, "cancelled", "completed").await;
     for request in &requests {
         assert_eq!(
             rejection(port, &path, Some(&writer.token), request.clone()).await,
             (409, "subagent_stale".to_owned())
         );
     }
-    assert_eq!(snapshot(port, &id).await["items"], settled["items"]);
+    assert_eq!(
+        snapshot_with_conn(port, &id, &conn_id).await["items"],
+        settled["items"]
+    );
     assert_eq!(
         fs::read_to_string(cli.with_extension("capture")).unwrap(),
         "closed 0\n"
@@ -414,6 +486,7 @@ async fn supervised_claude_siblings_stay_observe_only_without_stdin_control() {
         .collect();
     assert_eq!(kinds, [json!("user")]);
     assert_eq!(launches(), ["turn"]);
+    drop(ws);
     server.stop().await;
 }
 

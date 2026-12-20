@@ -1,0 +1,736 @@
+package com.agentflow.mobile.ui.screens
+
+import android.Manifest
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import com.agentflow.mobile.core.designsystem.components.BackHeader
+import com.agentflow.mobile.core.designsystem.components.DangerActionButton
+import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
+import com.agentflow.mobile.core.designsystem.components.KeyValueRow
+import com.agentflow.mobile.core.designsystem.components.NoticeBox
+import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
+import com.agentflow.mobile.core.designsystem.components.SectionLabel
+import com.agentflow.mobile.core.designsystem.components.StatusPill
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.model.DevicePermissionStatus
+import com.agentflow.mobile.core.model.PendingDeviceQueryRequest
+import com.agentflow.mobile.core.model.PersonalActionState
+import com.agentflow.mobile.core.model.PersonalActionSummaryModel
+import com.agentflow.mobile.core.model.PersonalDeviceScope
+import com.agentflow.mobile.core.model.PersonalQueryKind
+import com.agentflow.mobile.core.model.PersonalWebHandoffState
+import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.ui.components.ScreenList
+import com.agentflow.mobile.viewmodel.DeviceConsentPreview
+import com.agentflow.mobile.viewmodel.PersonalAssistantUiState
+
+@Composable
+fun PersonalAssistantScreen(
+    state: PersonalAssistantUiState,
+    onRefresh: () -> Unit,
+    onCalendarPermissionResult: (Boolean) -> Unit,
+    onToggleCalendar: (Long) -> Unit,
+    onPrepareCalendarPreview: (PendingDeviceQueryRequest) -> Unit,
+    onPrepareContactPreview: (PendingDeviceQueryRequest, Uri?) -> Unit,
+    onConfirmShareConsent: () -> Unit,
+    onCancelConsentPreview: () -> Unit,
+    onDenyDeviceQuery: (PendingDeviceQueryRequest) -> Unit,
+    onRequestBiometricForAction: (PersonalActionSummaryModel) -> Unit,
+    onRejectAction: (PersonalActionSummaryModel) -> Unit,
+    onWebHandoffSessionInputChange: (String) -> Unit,
+    onRefreshWebHandoffStatus: () -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val tokens = AgentFlowTokens.colors
+    var pendingContactRequest by remember { mutableStateOf<PendingDeviceQueryRequest?>(null) }
+
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        onCalendarPermissionResult(granted)
+    }
+
+    val contactPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickContact(),
+    ) { uri ->
+        val req = pendingContactRequest
+        pendingContactRequest = null
+        if (req != null) {
+            onPrepareContactPreview(req, uri)
+        }
+    }
+
+    ScreenList(modifier = modifier.testTag("personal_assistant_screen")) {
+        item {
+            BackHeader(
+                title = "기기 조회 · 외부 작업 확인",
+                onBack = onBack,
+            )
+        }
+
+        item {
+            SecondaryActionButton(
+                label = if (state.loading) "상태 확인 중..." else "최신 상태 새로 고침",
+                onClick = onRefresh,
+                enabled = !state.loading,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("personal_refresh_button"),
+                icon = DsIcons.Retry,
+            )
+        }
+
+        state.scopeBlockReason?.let { reason ->
+            item {
+                NoticeBox(
+                    title = "조작 차단됨",
+                    body = reason,
+                    icon = DsIcons.Lock,
+                    tone = NoticeTone.DANGER,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_scope_lock_notice"),
+                )
+            }
+        }
+
+        state.notice?.let { notice ->
+            item {
+                NoticeBox(
+                    title = "처리 안내",
+                    body = notice,
+                    icon = DsIcons.Info,
+                    tone = NoticeTone.INFO,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_notice_box"),
+                )
+            }
+        }
+
+        state.error?.let { err ->
+            item {
+                NoticeBox(
+                    title = "확인 필요",
+                    body = err,
+                    icon = DsIcons.Warning,
+                    tone = NoticeTone.WARN,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_error_box"),
+                )
+            }
+        }
+
+        item {
+            SectionLabel("연결별 읽기 · 승인 상태")
+        }
+
+        item {
+            DsCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("personal_connections_card"),
+                contentPadding = 16,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                    KeyValueRow("기기 범위", state.activeScope)
+                    KeyValueRow(
+                        "기기 조회 표지",
+                        if (state.capabilities.verified && state.capabilities.deviceQuery) "사용 가능" else "닫힘",
+                    )
+                    KeyValueRow(
+                        "외부 작업 승인 표지",
+                        if (state.capabilities.verified && state.capabilities.action) "사용 가능" else "닫힘",
+                    )
+                    if (state.connections.isEmpty()) {
+                        Text(
+                            text = "표시할 외부 계정 연결이 없습니다.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg3,
+                        )
+                    } else {
+                        state.connections.forEach { conn ->
+                            HorizontalDivider(color = tokens.line)
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                                modifier = Modifier.semantics(mergeDescendants = true) {
+                                    contentDescription = "${conn.label} 읽기 ${if (conn.canRead) "허용" else "차단"} 승인 ${if (conn.canApprove) "허용" else "차단"}"
+                                },
+                            ) {
+                                Text(
+                                    text = "${conn.label} (${conn.kind})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = tokens.fg,
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    StatusPill(
+                                        text = if (conn.canRead) "읽기 가능" else "읽기 차단",
+                                        tone = if (conn.canRead) StatusTone.DONE else StatusTone.NEEDS,
+                                    )
+                                    StatusPill(
+                                        text = if (conn.canApprove) "승인 가능" else "승인 차단",
+                                        tone = if (conn.canApprove) StatusTone.DONE else StatusTone.FAILED,
+                                    )
+                                }
+                                conn.blockReason?.let { block ->
+                                    Text(
+                                        text = block,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = tokens.fg3,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        state.consentPreview?.let { preview ->
+            item {
+                SectionLabel("공유 전 최종 확인")
+            }
+            item {
+                ConsentPreviewCard(
+                    preview = preview,
+                    canShare = state.canShareDeviceData,
+                    busy = preview.request.requestId in state.busyQueryRequestIds,
+                    onConfirm = onConfirmShareConsent,
+                    onCancel = onCancelConsentPreview,
+                )
+            }
+        }
+
+        item {
+            SectionLabel("기기 일정 · 선택 연락처 조회 요청")
+        }
+
+        item {
+            DsCard(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("personal_permissions_card"),
+                contentPadding = 16,
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "일정 권한 상태",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg2,
+                        )
+                        StatusPill(
+                            text = state.calendarPermissionStatus.labelKo,
+                            tone = permissionTone(state.calendarPermissionStatus),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "연락처 선택 상태",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = tokens.fg2,
+                        )
+                        StatusPill(
+                            text = state.contactPermissionStatus.labelKo,
+                            tone = permissionTone(state.contactPermissionStatus),
+                        )
+                    }
+                    Text(
+                        text = "일정은 제목 없이 바쁨 시간 구간만 읽으며, 연락처는 전체 열람 권한 없이 시스템 선택기로 고른 한 명의 허용 항목만 공유합니다.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.fg3,
+                    )
+                    if (state.calendarPermissionStatus != DevicePermissionStatus.GRANTED &&
+                        state.calendarPermissionStatus != DevicePermissionStatus.OFFLINE
+                    ) {
+                        SecondaryActionButton(
+                            label = "일정 읽기 권한 요청",
+                            onClick = {
+                                calendarPermissionLauncher.launch(Manifest.permission.READ_CALENDAR)
+                            },
+                            enabled = state.canShareDeviceData,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("personal_request_calendar_permission"),
+                            icon = DsIcons.Schedule,
+                        )
+                    }
+                    if (state.availableCalendars.isNotEmpty()) {
+                        HorizontalDivider(color = tokens.line)
+                        Text(
+                            text = "조회할 캘린더 선택",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = tokens.fg,
+                        )
+                        state.availableCalendars.forEach { cal ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = cal.calendarId in state.selectedCalendarIds,
+                                    onCheckedChange = { onToggleCalendar(cal.calendarId) },
+                                    enabled = state.canShareDeviceData,
+                                )
+                                Column(modifier = Modifier.padding(start = AgentFlowSpacing.s1u)) {
+                                    Text(
+                                        text = cal.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = tokens.fg,
+                                    )
+                                    if (cal.accountName.isNotBlank()) {
+                                        Text(
+                                            text = cal.accountName,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = tokens.fg3,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (state.pendingDeviceQueries.isEmpty()) {
+            item {
+                EmptyStateCard(
+                    title = "대기 중인 기기 조회 요청 없음",
+                    body = "봇이 일정 바쁨 구간이나 선택한 연락처 공유를 요청하면 여기에서 범위 확인 후 승인할 수 있습니다.",
+                )
+            }
+        } else {
+            items(
+                count = state.pendingDeviceQueries.size,
+                key = { idx -> state.pendingDeviceQueries[idx].requestId },
+            ) { idx ->
+                val req = state.pendingDeviceQueries[idx]
+                PendingDeviceQueryCard(
+                    request = req,
+                    canShare = state.canShareDeviceData,
+                    hasSelectedCalendar = state.selectedCalendarIds.isNotEmpty(),
+                    busy = req.requestId in state.busyQueryRequestIds,
+                    onPrepareCalendar = { onPrepareCalendarPreview(req) },
+                    onPickContact = {
+                        pendingContactRequest = req
+                        contactPickerLauncher.launch(null)
+                    },
+                    onDeny = { onDenyDeviceQuery(req) },
+                )
+            }
+        }
+
+        item {
+            SectionLabel("외부 작업 승인 (PA13)")
+        }
+
+        if (state.actions.isEmpty()) {
+            item {
+                EmptyStateCard(
+                    title = "표시할 외부 작업 없음",
+                    body = "메일 발송·메시지 발송·일정 등록 승인이 생성되면 이 화면에서 생체 확인 후 처리합니다.",
+                )
+            }
+        } else {
+            items(
+                count = state.actions.size,
+                key = { idx -> state.actions[idx].actionId },
+            ) { idx ->
+                val action = state.actions[idx]
+                PersonalActionCard(
+                    action = action,
+                    canDecide = state.canDecideAction(action),
+                    busy = action.actionId in state.busyActionIds,
+                    onApprove = { onRequestBiometricForAction(action) },
+                    onReject = { onRejectAction(action) },
+                )
+            }
+        }
+
+        item {
+            SectionLabel("웹 로그인 인계 상태 (PA12)")
+        }
+
+        item {
+            WebHandoffStatusCard(
+                state = state,
+                onSessionInputChange = onWebHandoffSessionInputChange,
+                onCheckStatus = onRefreshWebHandoffStatus,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConsentPreviewCard(
+    preview: DeviceConsentPreview,
+    canShare: Boolean,
+    busy: Boolean,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("personal_consent_preview_card"),
+        contentPadding = 16,
+        borderColorOverride = tokens.needs.copy(alpha = 0.5f),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            Text(
+                text = "전송 전 동의 확인",
+                style = MaterialTheme.typography.titleMedium,
+                color = tokens.fg,
+            )
+            KeyValueRow("대상 봇", preview.request.botId)
+            KeyValueRow("요청 종류", preview.request.queryKind.labelKo)
+            when (preview) {
+                is DeviceConsentPreview.CalendarBusy -> {
+                    val scope = preview.request.scope as PersonalDeviceScope.CalendarBusy
+                    KeyValueRow("조회 구간", "${scope.startIso} ~ ${scope.endIso}")
+                    KeyValueRow("시간대", scope.timeZone)
+                    KeyValueRow("전달 항목", "바쁨 시간 구간 ${preview.intervals.size}건 (일정 제목·메모 미전송)")
+                    if (preview.selectedCalendars.isNotEmpty()) {
+                        KeyValueRow(
+                            "선택 캘린더",
+                            preview.selectedCalendars.joinToString(", ") { it.displayName },
+                        )
+                    }
+                }
+                is DeviceConsentPreview.ContactSelected -> {
+                    KeyValueRow(
+                        "전달 필드",
+                        preview.selectedContact.fields.keys.joinToString(", ") { it.labelKo },
+                    )
+                    preview.selectedContact.fields.forEach { (field, value) ->
+                        KeyValueRow(field.labelKo, value)
+                    }
+                }
+            }
+            PrimaryActionButton(
+                label = if (busy) "공유 전송 중..." else "위 범위만 공유 승인",
+                onClick = onConfirm,
+                enabled = canShare && !busy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("personal_confirm_share_button"),
+                icon = DsIcons.Check,
+            )
+            SecondaryActionButton(
+                label = "공유 취소",
+                onClick = onCancel,
+                enabled = !busy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("personal_cancel_share_button"),
+                icon = DsIcons.Close,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PendingDeviceQueryCard(
+    request: PendingDeviceQueryRequest,
+    canShare: Boolean,
+    hasSelectedCalendar: Boolean,
+    busy: Boolean,
+    onPrepareCalendar: () -> Unit,
+    onPickContact: () -> Unit,
+    onDeny: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("personal_query_card_${request.requestId}"),
+        contentPadding = 16,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = request.queryKind.labelKo,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = tokens.fg,
+                )
+                StatusPill(text = "동의 대기", tone = StatusTone.NEEDS)
+            }
+            KeyValueRow("요청 봇", request.botId)
+            when (val scope = request.scope) {
+                is PersonalDeviceScope.CalendarBusy -> {
+                    KeyValueRow("기간", "${scope.startIso} ~ ${scope.endIso}")
+                    KeyValueRow("시간대", scope.timeZone)
+                }
+                is PersonalDeviceScope.ContactSelected -> {
+                    KeyValueRow(
+                        "요청 필드",
+                        scope.allowedFields.joinToString(", ") { it.labelKo },
+                    )
+                }
+            }
+            KeyValueRow("만료 시각", request.expiresAtIso)
+            if (request.queryKind == PersonalQueryKind.CALENDAR_BUSY) {
+                PrimaryActionButton(
+                    label = "일정 바쁨 구간 미리보기",
+                    onClick = onPrepareCalendar,
+                    enabled = canShare && hasSelectedCalendar && !busy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_preview_calendar_${request.requestId}"),
+                    icon = DsIcons.Schedule,
+                )
+            } else {
+                PrimaryActionButton(
+                    label = "시스템 선택기로 연락처 1명 고르기",
+                    onClick = onPickContact,
+                    enabled = canShare && !busy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_pick_contact_${request.requestId}"),
+                    icon = DsIcons.Person,
+                )
+            }
+            DangerActionButton(
+                label = "조회 거절",
+                onClick = onDeny,
+                enabled = canShare && !busy,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("personal_deny_query_${request.requestId}"),
+                icon = DsIcons.Close,
+            )
+        }
+    }
+}
+
+@Composable
+private fun PersonalActionCard(
+    action: PersonalActionSummaryModel,
+    canDecide: Boolean,
+    busy: Boolean,
+    onApprove: () -> Unit,
+    onReject: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    DsCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("personal_action_card_${action.actionId}"),
+        contentPadding = 16,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = action.actionKind.labelKo,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = tokens.fg,
+                )
+                StatusPill(
+                    text = action.effectiveState.labelKo,
+                    tone = actionTone(action.effectiveState),
+                )
+            }
+            KeyValueRow("대상 봇", action.botId)
+            KeyValueRow("계정", action.accountId.ifBlank { action.connectionId })
+            KeyValueRow("대상", action.previewSummary)
+            if (action.isResolved) {
+                val resolvedDetail = buildString {
+                    append("처리 상태: ${action.effectiveState.labelKo}")
+                    action.approvedDevice?.takeIf { it.isNotBlank() }?.let {
+                        append(" · 처리 기기: $it")
+                    }
+                    action.outcomeCode?.takeIf { it.isNotBlank() }?.let {
+                        append(" ($it)")
+                    }
+                }
+                NoticeBox(
+                    title = "처리 완료",
+                    body = resolvedDetail,
+                    icon = DsIcons.CheckCircle,
+                    tone = NoticeTone.INFO,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_action_resolved_${action.actionId}"),
+                )
+            } else {
+                PrimaryActionButton(
+                    label = if (busy) "상태 재조회 · 승인 중..." else "생체 확인 후 승인",
+                    onClick = onApprove,
+                    enabled = canDecide && !busy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_approve_action_${action.actionId}"),
+                    icon = DsIcons.Fingerprint,
+                )
+                DangerActionButton(
+                    label = "거절",
+                    onClick = onReject,
+                    enabled = canDecide && !busy,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_reject_action_${action.actionId}"),
+                    icon = DsIcons.Close,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WebHandoffStatusCard(
+    state: PersonalAssistantUiState,
+    onSessionInputChange: (String) -> Unit,
+    onCheckStatus: () -> Unit,
+) {
+    val tokens = AgentFlowTokens.colors
+    val handoff = state.webHandoffStatus
+    DsCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("personal_web_handoff_card"),
+        contentPadding = 16,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "보호된 직접 웹 로그인",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = tokens.fg,
+                )
+                StatusPill(
+                    text = handoff.state.labelKo,
+                    tone = handoffTone(handoff.state),
+                )
+            }
+            if (!handoff.supportsDirectHandoffOnDevice) {
+                NoticeBox(
+                    title = "소유자 컴퓨터 화면에서 계속",
+                    body = handoff.guidance,
+                    icon = DsIcons.Lock,
+                    tone = NoticeTone.WARN,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("personal_web_handoff_guidance"),
+                )
+            }
+            if (handoff.siteId.isNotBlank()) {
+                KeyValueRow("사이트", handoff.siteId)
+            }
+            if (handoff.accountId.isNotBlank()) {
+                KeyValueRow("계정", handoff.accountId)
+            }
+            OutlinedTextField(
+                value = state.webHandoffSessionInput,
+                onValueChange = onSessionInputChange,
+                label = { Text("웹 세션 식별자 (선택)") },
+                singleLine = true,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("personal_web_handoff_session_input"),
+            )
+            SecondaryActionButton(
+                label = "서버 인계 상태 다시 확인",
+                onClick = onCheckStatus,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("personal_web_handoff_refresh_button"),
+                icon = DsIcons.Retry,
+            )
+        }
+    }
+}
+
+private fun permissionTone(status: DevicePermissionStatus): StatusTone = when (status) {
+    DevicePermissionStatus.GRANTED -> StatusTone.DONE
+    DevicePermissionStatus.EMPTY_NO_TARGET -> StatusTone.IDLE
+    DevicePermissionStatus.RESTRICTED_LIMITED -> StatusTone.NEEDS
+    DevicePermissionStatus.DENIED,
+    DevicePermissionStatus.GRANTED_THEN_REVOKED,
+    DevicePermissionStatus.OFFLINE,
+    -> StatusTone.FAILED
+}
+
+private fun actionTone(state: PersonalActionState): StatusTone = when (state) {
+    PersonalActionState.SUCCEEDED,
+    PersonalActionState.APPROVED_AWAITING_EXECUTE,
+    -> StatusTone.DONE
+    PersonalActionState.PENDING_APPROVAL,
+    PersonalActionState.PROPOSED,
+    PersonalActionState.CLAIMED,
+    PersonalActionState.OUTCOME_UNCERTAIN,
+    -> StatusTone.NEEDS
+    PersonalActionState.FAILED_CONFIRMED,
+    PersonalActionState.REJECTED,
+    PersonalActionState.EXPIRED,
+    PersonalActionState.REVOKED,
+    -> StatusTone.FAILED
+    PersonalActionState.UNKNOWN -> StatusTone.IDLE
+}
+
+private fun handoffTone(state: PersonalWebHandoffState): StatusTone = when (state) {
+    PersonalWebHandoffState.AUTHENTICATED -> StatusTone.DONE
+    PersonalWebHandoffState.HANDOFF_PENDING,
+    PersonalWebHandoffState.OWNER_EXCLUSIVE_CONTROL,
+    PersonalWebHandoffState.OWNER_HOST_REQUIRED,
+    -> StatusTone.NEEDS
+    PersonalWebHandoffState.REAUTH_REQUIRED,
+    PersonalWebHandoffState.MFA_REQUIRED,
+    PersonalWebHandoffState.EXPIRED,
+    PersonalWebHandoffState.REVOKED,
+    PersonalWebHandoffState.UNAVAILABLE,
+    -> StatusTone.FAILED
+    PersonalWebHandoffState.UNKNOWN -> StatusTone.IDLE
+}

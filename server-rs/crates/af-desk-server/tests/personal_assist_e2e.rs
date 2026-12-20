@@ -323,3 +323,34 @@ async fn failed_receipt_transition_blocks_only_personal_assist_until_reopen() {
         })
         .unwrap();
 }
+
+#[tokio::test]
+async fn personal_host_status_and_claim_e2e() {
+    let root = temp_root();
+    let server = start(&root.0).await;
+    let port = server.local_addr.port();
+
+    let (status, host_status) = request(
+        port,
+        &Method::GET,
+        "/api/personal-connections/host/status",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{host_status}");
+    assert_eq!(host_status["lease"]["restorePaused"], false);
+    assert!(host_status["boundaries"]["network"]["available"].is_boolean());
+
+    let (status, claimed) = request(
+        port,
+        &Method::POST,
+        "/api/personal-connections/host/claim",
+        &json!({ "hostId": "vm-e2e-1", "hostKind": "dedicated_vm" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["lease"]["activeHostId"], "vm-e2e-1");
+    assert_eq!(claimed["lease"]["hostEpoch"], 1);
+
+    server.shutdown().await;
+}

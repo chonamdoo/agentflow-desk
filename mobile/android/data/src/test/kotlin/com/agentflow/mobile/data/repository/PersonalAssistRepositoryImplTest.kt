@@ -1,0 +1,413 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.BusyInterval
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PendingDeviceQueryRequest
+import com.agentflow.mobile.core.model.PersonalActionKind
+import com.agentflow.mobile.core.model.PersonalActionState
+import com.agentflow.mobile.core.model.PersonalActionSummaryModel
+import com.agentflow.mobile.core.model.PersonalContactField
+import com.agentflow.mobile.core.model.PersonalDeviceScope
+import com.agentflow.mobile.core.model.PersonalQueryKind
+import com.agentflow.mobile.core.model.SelectedContactShare
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.di.NetworkModule
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.domain.repository.PersonalAssistResult
+import com.agentflow.mobile.domain.repository.SessionExpiry
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PersonalAssistRepositoryImplTest {
+
+    private fun buildRepo(
+        server: MockWebServer,
+        scope: String,
+    ): Pair<PersonalAssistRepositoryImpl, ActiveHostRegistry> {
+        val baseUrl = server.url("/").toString().trimEnd('/')
+        val profile = HostProfile(
+            id = "host-1",
+            displayName = "desk.local",
+            baseUrl = baseUrl,
+            transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+            scope = scope,
+            isActive = true,
+        )
+        val hosts = FakeHostRepository().apply {
+            activeProfile.value = profile
+        }
+        val registry = ActiveHostRegistry()
+        registry.update(profile.baseUrl, "cds_test_token", profile.id, profile.pairedAtEpochMs)
+        val retrofit = NetworkModule.provideRetrofit(OkHttpClient(), NetworkModule.provideJson())
+            .newBuilder()
+            .baseUrl(server.url("/"))
+            .build()
+        val api = NetworkModule.providePersonalAssistApi(retrofit)
+        return PersonalAssistRepositoryImpl(hosts, registry, SessionExpiry(), api) to registry
+    }
+
+    private fun sampleAction(
+        state: String = "pending_approval",
+        approvedAt: Long? = null,
+        sha: String = "sha-v1",
+        permVer: Long = 2L,
+    ) = PersonalActionSummaryModel(
+        actionId = "act-1",
+        approvalId = "apr-1",
+        owner = "owner-1",
+        deviceScope = "any_owner_device",
+        botId = "bot-pa",
+        conversationId = "conv-1",
+        connectionId = "conn-1",
+        connectorId = "ext-1",
+        serviceKind = "gmail",
+        accountId = "alice@example.com",
+        actionKind = PersonalActionKind.MAIL_SEND,
+        rawState = state,
+        effectiveState = PersonalActionState.resolve(state, approvedAt),
+        canonicalPayloadSha256 = sha,
+        effectFingerprint = "fp-1",
+        effectId = "eff-1",
+        permissionVersion = permVer,
+        policyEpoch = 1L,
+        expiresAtEpochMs = 1900000000000L,
+        confirmRepeat = false,
+        targetRef = "bob@example.com",
+        previewSummary = "받는 사람: bob@example.com",
+        approvedAt = approvedAt,
+        approvedBy = null,
+        approvedDevice = null,
+        completedAt = null,
+        outcomeCode = null,
+        externalRef = null,
+        createdAt = 1800000000000L,
+        updatedAt = 1800000000000L,
+    )
+
+    @Test
+    fun readOnlyScopeSendsZeroSharesAndZeroApprovals() = runBlocking {
+        MockWebServer().use { server ->
+            val recordedPaths = CopyOnWriteArrayList<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    recordedPaths += "${request.method} ${request.path}"
+                    return MockResponse().setResponseCode(200).setBody("{}")
+                }
+            }
+            val (repo, _) = buildRepo(server, MobileScope.MOBILE_READONLY.wire)
+
+            val presenceRes = repo.updateDevicePresence(true, listOf(PersonalQueryKind.CALENDAR_BUSY))
+            assertTrue(presenceRes is PersonalAssistResult.Forbidden)
+
+            val req = PendingDeviceQueryRequest(
+                requestId = "req-1",
+                deviceId = "dev-1",
+                botId = "bot-pa",
+                conversationId = "conv-1",
+                queryKind = PersonalQueryKind.CALENDAR_BUSY,
+                scope = PersonalDeviceScope.CalendarBusy(
+                    timeZone = "Asia/Seoul",
+                    startIso = "2026-12-20T09:00:00+09:00",
+                    endIso = "2026-12-20T18:00:00+09:00",
+                ),
+                expiresAtIso = "2026-12-20T12:00:00Z",
+                permissionVersion = 1L,
+            )
+            val respondRes = repo.respondToDeviceQuery(
+                request = req,
+                accepted = true,
+                busyIntervals = listOf(BusyInterval("2026-12-20T01:00:00Z", "2026-12-20T02:00:00Z")),
+            )
+            assertTrue(respondRes is PersonalAssistResult.Forbidden)
+
+            val approveRes = repo.approvePersonalAction(sampleAction())
+            assertTrue(approveRes is PersonalAssistResult.Forbidden)
+
+            val rejectRes = repo.rejectPersonalAction("act-1", "no")
+            assertTrue(rejectRes is PersonalAssistResult.Forbidden)
+
+            assertEquals(0, recordedPaths.size)
+        }
+    }
+
+    @Test
+    fun contactRespondTransmitsOnlyAllowedFieldsOfSelectedContact() = runBlocking {
+        MockWebServer().use { server ->
+            val capturedBodies = CopyOnWriteArrayList<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    capturedBodies += request.body.readUtf8()
+                    return MockResponse().setBody("""{"recorded":true,"requestId":"req-c1","status":"accepted"}""")
+                }
+            }
+            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
+            val req = PendingDeviceQueryRequest(
+                requestId = "req-c1",
+                deviceId = "dev-1",
+                botId = "bot-pa",
+                conversationId = "conv-1",
+                queryKind = PersonalQueryKind.CONTACT_SELECTED,
+                scope = PersonalDeviceScope.ContactSelected(
+                    allowedFields = listOf(PersonalContactField.DISPLAY_NAME, PersonalContactField.PHONE),
+                ),
+                expiresAtIso = "2026-12-20T12:00:00Z",
+                permissionVersion = 2L,
+            )
+            val res = repo.respondToDeviceQuery(
+                request = req,
+                accepted = true,
+                selectedContact = SelectedContactShare(
+                    fields = mapOf(
+                        PersonalContactField.DISPLAY_NAME to "홍길동",
+                        PersonalContactField.PHONE to "010-1234-5678",
+                        PersonalContactField.EMAIL to "secret@example.com",
+                        PersonalContactField.ORGANIZATION to "비공개조직",
+                    ),
+                ),
+            )
+            assertTrue(res is PersonalAssistResult.Success)
+            assertEquals(1, capturedBodies.size)
+            val root = Json.parseToJsonElement(capturedBodies[0]).jsonObject
+            val contact = root["payload"]!!.jsonObject["contact"]!!.jsonObject
+            assertEquals(setOf("displayName", "phone"), contact.keys)
+            assertEquals("홍길동", contact["displayName"]!!.jsonPrimitive.content)
+            assertEquals("010-1234-5678", contact["phone"]!!.jsonPrimitive.content)
+            assertFalse(capturedBodies[0].contains("secret@example.com"))
+            assertFalse(capturedBodies[0].contains("비공개조직"))
+        }
+    }
+
+    @Test
+    fun calendarRespondTransmitsOnlyBusyIntervalsWithZeroTitles() = runBlocking {
+        MockWebServer().use { server ->
+            val capturedBodies = CopyOnWriteArrayList<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    capturedBodies += request.body.readUtf8()
+                    return MockResponse().setBody("""{"recorded":true,"requestId":"req-cal","status":"accepted"}""")
+                }
+            }
+            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
+            val req = PendingDeviceQueryRequest(
+                requestId = "req-cal",
+                deviceId = "dev-1",
+                botId = "bot-pa",
+                conversationId = "conv-1",
+                queryKind = PersonalQueryKind.CALENDAR_BUSY,
+                scope = PersonalDeviceScope.CalendarBusy(
+                    timeZone = "Asia/Seoul",
+                    startIso = "2026-12-20T09:00:00+09:00",
+                    endIso = "2026-12-20T18:00:00+09:00",
+                ),
+                expiresAtIso = "2026-12-20T12:00:00Z",
+                permissionVersion = 2L,
+            )
+            val res = repo.respondToDeviceQuery(
+                request = req,
+                accepted = true,
+                busyIntervals = listOf(BusyInterval("2026-12-20T01:00:00Z", "2026-12-20T02:00:00Z")),
+            )
+            assertTrue(res is PersonalAssistResult.Success)
+            val root = Json.parseToJsonElement(capturedBodies[0]).jsonObject
+            val busy = root["payload"]!!.jsonObject["busy"]!!.jsonArray
+            assertEquals(1, busy.size)
+            assertEquals(setOf("start", "end"), busy[0].jsonObject.keys)
+        }
+    }
+
+    @Test
+    fun twoDeviceConvergenceRefetchesBeforeApproveAndSkipsDuplicatePost() = runBlocking {
+        MockWebServer().use { server ->
+            val paths = CopyOnWriteArrayList<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    paths += "${request.method} $path"
+                    return when {
+                        path == "/api/snapshot" -> MockResponse().setBody(
+                            """{"hostMode":"normal","capabilities":{"schema":1,"items":{"personal_assist.action":{"state":"available"}}}}""",
+                        )
+                        path == "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
+                        path == "/api/personal-connections/actions/act-1" -> MockResponse().setBody(
+                            """
+                            {
+                              "action": {
+                                "actionId": "act-1",
+                                "approvalId": "apr-1",
+                                "actionKind": "mail.send",
+                                "state": "pending_approval",
+                                "canonicalPayloadSha256": "sha-v1",
+                                "effectId": "eff-1",
+                                "permissionVersion": 2,
+                                "approvedAt": 1800000009000,
+                                "approvedDevice": "mobile:other-device"
+                              }
+                            }
+                            """.trimIndent(),
+                        )
+                        else -> MockResponse().setResponseCode(500)
+                    }
+                }
+            }
+            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
+            val res = repo.approvePersonalAction(sampleAction())
+            assertTrue(res is PersonalAssistResult.AlreadyDecided)
+            val decided = res as PersonalAssistResult.AlreadyDecided
+            assertEquals(PersonalActionState.APPROVED_AWAITING_EXECUTE, decided.latestAction?.effectiveState)
+            assertEquals("mobile:other-device", decided.latestAction?.approvedDevice)
+            assertFalse(paths.any { it.contains("/approve") })
+        }
+    }
+
+    @Test
+    fun webHandoffOwnerRequiredGuidesUserToOwnerHostWithoutMarkingVerified() = runBlocking {
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse =
+                    MockResponse()
+                        .setResponseCode(403)
+                        .setBody("""{"ok":false,"outcome":"owner_required","error":{"code":"owner_required","message":"Local owner required"}}""")
+            }
+            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
+            val res = repo.fetchWebHandoffSessionStatus("ws-1")
+            assertTrue(res is PersonalAssistResult.OwnerHostRequired)
+            assertTrue((res as PersonalAssistResult.OwnerHostRequired).guidance.contains("소유자 컴퓨터 화면"))
+        }
+    }
+
+    @Test
+    fun hostInvalidationDuringInFlightRequestDiscardsLateResponse() = runBlocking {
+        MockWebServer().use { server ->
+            val entered = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    entered.complete(Unit)
+                    release.await(5, TimeUnit.SECONDS)
+                    return MockResponse().setBody("""{"deviceId":"dev-1","requests":[]}""")
+                }
+            }
+            val (repo, registry) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
+            val job = async { repo.fetchPendingDeviceQueries() }
+            entered.await()
+            registry.update(null, null)
+            release.countDown()
+            val result = job.await()
+            assertTrue(result is PersonalAssistResult.Offline)
+        }
+    }
+
+    @Test
+    fun concurrentApprove409RaceRefetchesAndReturnsLatestResolvedAction() = runBlocking {
+        MockWebServer().use { server ->
+            var getActionCalls = 0
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    return when {
+                        path == "/api/snapshot" -> MockResponse().setBody(
+                            """{"hostMode":"normal","capabilities":{"schema":1,"items":{"personal_assist.action":{"state":"available"}}}}""",
+                        )
+                        path == "/api/bots/status" -> MockResponse().setBody("""{"estop":false}""")
+                        path == "/api/personal-connections/actions/act-1" && request.method == "GET" -> {
+                            getActionCalls += 1
+                            if (getActionCalls == 1) {
+                                MockResponse().setBody(
+                                    """
+                                    {
+                                      "action": {
+                                        "actionId": "act-1",
+                                        "approvalId": "apr-1",
+                                        "actionKind": "mail.send",
+                                        "state": "pending_approval",
+                                        "canonicalPayloadSha256": "sha-v1",
+                                        "effectId": "eff-1",
+                                        "permissionVersion": 2,
+                                        "approvedAt": null
+                                      }
+                                    }
+                                    """.trimIndent(),
+                                )
+                            } else {
+                                MockResponse().setBody(
+                                    """
+                                    {
+                                      "action": {
+                                        "actionId": "act-1",
+                                        "approvalId": "apr-1",
+                                        "actionKind": "mail.send",
+                                        "state": "pending_approval",
+                                        "canonicalPayloadSha256": "sha-v1",
+                                        "effectId": "eff-1",
+                                        "permissionVersion": 2,
+                                        "approvedAt": 1800000012000,
+                                        "approvedDevice": "mobile:winner-device"
+                                      }
+                                    }
+                                    """.trimIndent(),
+                                )
+                            }
+                        }
+                        path == "/api/personal-connections/actions/act-1/approve" -> MockResponse()
+                            .setResponseCode(409)
+                            .setBody("""{"error":{"code":"approval_already_decided","message":"Already decided"}}""")
+                        else -> MockResponse().setResponseCode(500)
+                    }
+                }
+            }
+            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
+            val res = repo.approvePersonalAction(sampleAction())
+            assertTrue(res is PersonalAssistResult.AlreadyDecided)
+            val decided = res as PersonalAssistResult.AlreadyDecided
+            assertEquals(PersonalActionState.APPROVED_AWAITING_EXECUTE, decided.latestAction?.effectiveState)
+            assertEquals("mobile:winner-device", decided.latestAction?.approvedDevice)
+            assertEquals(2, getActionCalls)
+        }
+    }
+
+    @Test
+    fun utf8MultibyteContactFieldExceeding256BytesIsFilteredOut() = runBlocking {
+        MockWebServer().use { server ->
+            val (repo, _) = buildRepo(server, MobileScope.MOBILE_STANDARD.wire)
+            val req = PendingDeviceQueryRequest(
+                requestId = "req-utf8",
+                deviceId = "dev-1",
+                botId = "bot-pa",
+                conversationId = "conv-1",
+                queryKind = PersonalQueryKind.CONTACT_SELECTED,
+                scope = PersonalDeviceScope.ContactSelected(
+                    allowedFields = listOf(PersonalContactField.DISPLAY_NAME),
+                ),
+                expiresAtIso = "2026-12-20T12:00:00Z",
+                permissionVersion = 1L,
+            )
+            val overLimitKorean = "가".repeat(90)
+            val res = repo.respondToDeviceQuery(
+                request = req,
+                accepted = true,
+                selectedContact = SelectedContactShare(
+                    fields = mapOf(PersonalContactField.DISPLAY_NAME to overLimitKorean),
+                ),
+            )
+            assertTrue(res is PersonalAssistResult.InvalidPayload)
+        }
+    }
+}

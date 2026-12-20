@@ -75,6 +75,14 @@ export const ProviderCapabilities = z.object({
   oneShot: z.boolean().optional(),
   liveTodoStream: z.boolean().optional(),
   liveSubagentStream: z.boolean().optional(),
+  officialLogin: z.boolean().optional(),
+  identityVerification: z.boolean().optional(),
+  isolatedMultiProfile: z.boolean().optional(),
+  individualLogout: z.boolean().optional(),
+  concurrentMultiAccount: z.boolean().optional(),
+  perAccountUsageSource: z.boolean().optional(),
+  latestVersionCheck: z.boolean().optional(),
+  optInAutoUpdate: z.boolean().optional(),
 });
 export type ProviderCapabilities = z.infer<typeof ProviderCapabilities>;
 

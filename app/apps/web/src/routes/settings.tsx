@@ -174,6 +174,8 @@ function About() {
 
 type SettingsGroupId = "personal" | "workspace" | "system" | "more";
 
+type ProviderSettingsTab = "accounts" | "cli-updates";
+
 interface SettingsSectionDef {
   id: string;
   group: SettingsGroupId;
@@ -182,7 +184,7 @@ interface SettingsSectionDef {
   descKey: MessageKey;
   keywords: string;
   icon: LucideIcon;
-  render: (section: string) => ReactNode;
+  render: (section: string, providerTab?: ProviderSettingsTab) => ReactNode;
 }
 
 interface SettingsCrossLink {
@@ -262,9 +264,10 @@ const SECTIONS: SettingsSectionDef[] = [
     group: "workspace",
     labelKey: "settings.nav.providers",
     descKey: "settings.desc.providers",
-    keywords: "프로바이더 모델 계정 claude codex antigravity providers models accounts",
+    keywords:
+      "프로바이더 모델 계정 CLI 업데이트 자동 업데이트 claude codex antigravity providers models accounts cli updates",
     icon: Bot,
-    render: () => <ProviderSettings />,
+    render: (_section, providerTab) => <ProviderSettings initialTab={providerTab} />,
   },
   {
     id: "autonomy",
@@ -323,10 +326,30 @@ const SECTIONS: SettingsSectionDef[] = [
     labelKey: "settings.nav.updates",
     descKey: "settings.desc.updates",
     keywords:
-      "기기 업데이트 네트워크 페어링 모바일 원격 tailscale 버전 릴리스 노트 새로고침 devices updates network pairing remote version release notes refresh",
+      "기기 업데이트 네트워크 페어링 모바일 원격 tailscale 버전 릴리스 노트 새로고침 cli devices updates network pairing remote version release notes refresh",
     icon: RefreshCw,
     render: () => (
       <>
+        <SettingsSection
+          rows
+          title="CLI 업데이트"
+          description="공식 CLI 버전과 자동 업데이트 설정은 모델 · 계정 화면에서 통합 관리합니다."
+        >
+          <SettingRow
+            label="도구별 CLI 업데이트"
+            help="설정 → 모델 · 계정 → CLI 업데이트 화면으로 바로 이동합니다."
+          >
+            <Button asChild variant="field" size="sm" data-testid="updates-to-cli-updates-link">
+              <Link
+                to="/settings/$section"
+                params={{ section: "providers" }}
+                search={{ tab: "cli-updates" }}
+              >
+                도구별 버전 보기
+              </Link>
+            </Button>
+          </SettingRow>
+        </SettingsSection>
         <WebUpdateSection />
         <NetworkSettings />
       </>
@@ -512,7 +535,13 @@ function SettingsFooter() {
   );
 }
 
-export function SettingsPage({ section }: { section: string }) {
+export function SettingsPage({
+  section,
+  providerTab,
+}: {
+  section: string;
+  providerTab?: ProviderSettingsTab;
+}) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
   const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
@@ -731,7 +760,7 @@ export function SettingsPage({ section }: { section: string }) {
                 </p>
               </>
             ) : null}
-            {active?.render(section)}
+            {active?.render(section, providerTab)}
           </div>
         </div>
       </div>

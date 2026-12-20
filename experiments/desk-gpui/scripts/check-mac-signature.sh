@@ -212,6 +212,9 @@ verify_macho_file() {
     MAIN_EXE_VERIFIED=1
   else
     case "$macho_path" in
+      "$APP_PATH_NORM/Contents/Resources/bin/af-dictation")
+        macho_role="dictation"
+        ;;
       "$APP_PATH_NORM/Contents/Helpers/AgentFlowComputerUse.app/"*)
         macho_role="helper"
         HELPER_EXE_VERIFIED=1
@@ -232,6 +235,10 @@ verify_macho_file() {
     done <<EOF
 $actual_ent_keys
 EOF
+  fi
+  if [ "$macho_role" = "dictation" ] && ! dictation_entitlements_valid "$ent_file"; then
+    printf 'Error: dictation entitlements mismatch on %s\n' "$macho_path" >&2
+    return 1
   fi
   if [ "$macho_role" = "app" ] && [ -n "$APP_ENTITLEMENTS" ]; then
     if [ "$actual_ent_keys" != "$EXPECTED_APP_ENT_KEYS" ]; then

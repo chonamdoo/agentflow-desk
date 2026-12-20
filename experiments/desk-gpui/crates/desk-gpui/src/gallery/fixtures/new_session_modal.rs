@@ -97,7 +97,7 @@ fn expected_typical() -> Vec<String> {
         NEW_SESSION_SUBTITLE_KO.to_string(),
         "프로젝트: 데모 프로젝트".to_string(),
         "프로바이더: claude".to_string(),
-        "계정: 자동(우선순위)".to_string(),
+        "계정: 프로젝트 기본 계정".to_string(),
         "작업 시작".to_string(),
     ]
 }
@@ -374,6 +374,9 @@ fn sample_account() -> ProviderAccountWithStatus {
             id: "acc-claude-1".to_string(),
             provider_kind: "claude".to_string(),
             label: "기본 계정".to_string(),
+            default_display_number: None,
+            display_alias: None,
+            auth_generation: None,
             auth_mode: ProviderAccountAuthMode::SubscriptionCli,
             profile_isolation: ProfileIsolation::HostDefault,
             profile_dir: None,
@@ -390,6 +393,14 @@ fn sample_account() -> ProviderAccountWithStatus {
         status: ProviderAccountStatus {
             account_id: "acc-claude-1".to_string(),
             auth_state: AccountAuthState::Ready,
+            verification_state: None,
+            isolation_status: None,
+            identity_source: None,
+            identity_subject: None,
+            identity_org: None,
+            auth_generation: None,
+            failure_class: None,
+            usage: None,
             account_email: None,
             login_expires_at: None,
             quota_snapshot: AccountQuotaSnapshot {

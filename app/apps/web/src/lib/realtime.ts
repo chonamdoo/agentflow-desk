@@ -37,7 +37,7 @@ import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { recordAfSnapshotCards } from "./af-diagnostics";
 import type { CodeDenClient } from "./api/client";
-import { ApiRequestError } from "./api/http";
+import { ApiRequestError, normalizeConnectionId } from "./api/http";
 import { providerAccountsKey } from "./api/provider-accounts-api";
 import { syncSessionQueries } from "./archived-sessions";
 import { invalidateAutomations } from "./automations";
@@ -287,6 +287,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   let previousSocketState: string = "connecting";
   let hasOpenedOnce = false;
+  let lastHelloConnectionId: string | null = null;
+  let justReconnected = false;
+  const clearLiveControls = () => {
+    lastHelloConnectionId = null;
+    client.clearConnectionId?.();
+    useTranscriptsStore.getState().clearSubagentControls();
+  };
   const refreshPersonalAssistCapability = (refetchEpoch: number) => {
     if (stopped || restartInProgress) return;
     const authEpoch = getComposerDraftAuthEpoch();
@@ -337,10 +344,12 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (
       (prev.auth === "ok" && next.auth !== "ok") ||
       (!prev.disconnected && next.disconnected) ||
+      (!prev.viewOnly && next.viewOnly) ||
       prev.accountScope !== next.accountScope ||
-      hostInstanceChanged ||
       prev.connectionPeriod !== next.connectionPeriod
     ) {
+      clearLiveControls();
+    } else if (hostInstanceChanged) {
       useTranscriptsStore.getState().clearSubagentControls();
     }
     if (prev.auth === "ok" && next.auth !== "ok") {
@@ -375,7 +384,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     previousSocketState = state;
     conn().setSocket(state);
     if (disconnectedFromLive && !stopped) {
-      useTranscriptsStore.getState().clearSubagentControls();
+      clearLiveControls();
       blockPersonalAssistCapability();
     }
     if (reconnected && !stopped) {
@@ -385,6 +394,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
       refreshPersonalAssistCapability(refetchEpoch);
       invalidateOtherQueries();
+      justReconnected = true;
     } else if (state === "open" && !stopped) {
       refreshActiveSwarmBatches(queryClient);
     }
@@ -661,6 +671,19 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     const previousSubscription = unsubscribe;
     unsubscribe = client.subscribe(fromSeq, (msg) => {
       switch (msg.type) {
+        case "hello": {
+          const nextConnectionId = normalizeConnectionId(msg.connectionId);
+          const shouldRefetch =
+            nextConnectionId !== null &&
+            nextConnectionId !== lastHelloConnectionId &&
+            !justReconnected;
+          lastHelloConnectionId = nextConnectionId;
+          justReconnected = false;
+          if (shouldRefetch) {
+            void queryClient.invalidateQueries({ queryKey: ["session"] });
+          }
+          break;
+        }
         case "runner":
           conn().setRunner(msg.runner, msg.runners);
           // Pickers read providers and their models from the snapshot: keep it current.
@@ -752,7 +775,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     offSwarmBatch();
     offState();
     unsubscribe?.();
-    useTranscriptsStore.getState().clearSubagentControls();
+    clearLiveControls();
     resetBotChatProgressStore();
   };
 }

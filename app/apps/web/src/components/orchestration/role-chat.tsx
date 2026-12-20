@@ -393,6 +393,7 @@ export function StartComposer({
         </div>
       ) : null}
       <ComposerBox
+        voiceSend={isBusy || sendLocked ? undefined : () => void submit()}
         draftKey={key}
         placeholder={t(
           focusedStart

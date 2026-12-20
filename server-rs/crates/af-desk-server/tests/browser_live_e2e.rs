@@ -1015,6 +1015,42 @@ async fn bots_browser_live_w14_redaction_wall_and_fail_closed_e2e() {
         "run_state_not_waiting_human_wall"
     );
 
+    let (st_web_closed, web_closed) = h
+        .json_req(
+            Method::POST,
+            "/api/personal-connections/web",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(
+        st_web_closed,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{web_closed}"
+    );
+    assert_eq!(
+        web_closed["error"]["capability"],
+        "personal_assist.web_read"
+    );
+    assert_eq!(web_closed["error"]["reason"], "disabled");
+
+    let (st_handoff_closed, handoff_closed) = h
+        .json_req(
+            Method::POST,
+            "/api/personal-connections/handoff/start",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(
+        st_handoff_closed,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{handoff_closed}"
+    );
+    assert_eq!(
+        handoff_closed["error"]["capability"],
+        "personal_assist.web_handoff"
+    );
+    assert_eq!(handoff_closed["error"]["reason"], "disabled");
+
     let (st, next) = h
         .json_req(
             Method::POST,

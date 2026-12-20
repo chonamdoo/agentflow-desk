@@ -8,7 +8,8 @@ use zeroize::Zeroizing;
 
 use crate::aead::{EncryptedVaultEnvelope, decrypt_envelope, encrypt_envelope};
 use crate::keystore::{
-    EnvLookup, KeySource, MasterKeyResolver, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
+    EnvLookup, KeySource, KeystoreProbeStatus, MasterKeyResolver, MasterKeyStore, ProcessEnvLookup,
+    UnavailableKeyStore,
 };
 use crate::os_keystore::OsKeyringMasterKeyStore;
 use crate::storage::{read_file_no_symlink, refuse_symlink, write_file_atomic_0600};
@@ -253,6 +254,62 @@ impl SecretVault {
         }
     }
 
+    pub fn replace_protected(
+        &self,
+        key: &str,
+        value: &str,
+        remember: bool,
+    ) -> Result<(), VaultError> {
+        if !is_valid_secret_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        if value.trim().is_empty() {
+            return Err(VaultError::EmptySecretValue);
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let value = Zeroizing::new(value.to_owned());
+        if remember {
+            let path = self.vault_path.as_ref().ok_or_else(|| {
+                VaultError::ProtectedStorageUnavailable("Missing directory".into())
+            })?;
+            let (master, backend) = if path
+                .try_exists()
+                .map_err(|e| VaultError::IoFailure(e.to_string()))?
+            {
+                let existing = self.resolver.load_existing()?;
+                let raw = read_file_no_symlink(path)?.ok_or(VaultError::DecryptionFailed)?;
+                let envelope: EncryptedVaultEnvelope =
+                    serde_json::from_slice(&raw).map_err(|_| VaultError::DecryptionFailed)?;
+                let decrypted = decrypt_envelope(&existing.0, VAULT_FILE_AAD_CONTEXT, &envelope)?;
+                let stored: BTreeMap<String, String> =
+                    serde_json::from_slice(&decrypted).map_err(|_| VaultError::DecryptionFailed)?;
+                let stored = stored
+                    .into_iter()
+                    .map(|(key, value)| (key, Zeroizing::new(value)))
+                    .collect::<BTreeMap<_, _>>();
+                if stored != guard.persisted {
+                    return Err(VaultError::DecryptionFailed);
+                }
+                existing
+            } else {
+                self.resolver.acquire_or_create()?
+            };
+            if backend != KeySource::OsProtectedStorage {
+                return Err(VaultError::ProtectedStorageUnavailable(
+                    "Protected storage required".into(),
+                ));
+            }
+            let mut next = guard.persisted.clone();
+            next.insert(key.to_owned(), value.clone());
+            write_encrypted_map(path, &master, &next)?;
+            guard.persisted = next;
+        } else if guard.persisted.contains_key(key) {
+            return Err(VaultError::InvalidSecretKey);
+        }
+        guard.memory.insert(key.to_owned(), value);
+        Ok(())
+    }
+
     /// Retrieves a secret value by key from the vault.
     pub fn get_secret(&self, key: &str) -> Option<Zeroizing<String>> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -266,11 +323,16 @@ impl SecretVault {
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let removed_mem = guard.memory.remove(key).is_some();
-        let removed_disk = guard.persisted.remove(key).is_some();
-        if removed_disk && let Some(ref path) = self.vault_path {
-            self.flush_persisted_map(path, &guard.persisted)?;
+        let Some(value) = guard.persisted.remove(key) else {
+            return Ok(removed_mem);
+        };
+        if let Some(ref path) = self.vault_path
+            && let Err(error) = self.flush_persisted_map(path, &guard.persisted)
+        {
+            guard.persisted.insert(key.to_owned(), value);
+            return Err(error);
         }
-        Ok(removed_mem || removed_disk)
+        Ok(true)
     }
 
     /// Lists configured secret keys and whether each is persisted in encrypted storage.
@@ -286,6 +348,10 @@ impl SecretVault {
             .collect()
     }
 
+    pub fn probe_os_keystore(&self) -> KeystoreProbeStatus {
+        self.resolver.probe_os_keystore()
+    }
+
     fn flush_persisted_map(
         &self,
         path: &Path,
@@ -299,7 +365,7 @@ impl SecretVault {
                 Err(err) => Err(VaultError::IoFailure(err.to_string())),
             }
         } else {
-            let (master_key, _) = self.resolver.acquire_or_create()?;
+            let (master_key, _) = self.resolver.load_existing()?;
             write_encrypted_map(path, &master_key, persisted)
         }
     }

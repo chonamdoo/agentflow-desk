@@ -34,10 +34,11 @@ export interface SpeechToText {
     onLevel?: (level: number) => void;
     /** How many segments are being transcribed. */
     onPending?: (count: number) => void;
-    onEnd: () => void;
+    onEnd: (unconfirmed?: string) => void;
     onError: (message: string) => void;
   }): void;
   stop(): void;
+  cancel?(): void;
 }
 
 export interface TextToSpeech {
@@ -61,6 +62,7 @@ interface Recognition {
   onend: (() => void) | null;
   start(): void;
   stop(): void;
+  abort?(): void;
 }
 type RecognitionCtor = new () => Recognition;
 
@@ -88,28 +90,24 @@ const SERVICE_ERRORS = new Set(["network", "service-not-allowed"]);
 export function browserSttAvailability(): "available" | "unsupported" | "failed" {
   if (!recognitionCtor()) return "unsupported";
   try {
-    if (window.localStorage.getItem(UNAVAILABLE_KEY) === "1") return "failed";
+    return window.localStorage.getItem(UNAVAILABLE_KEY) === "1" ? "failed" : "available";
   } catch {
-    // storage blocked: assume it works
-  }
-  return "available";
-}
-
-/** Forget a remembered failure (the user picked the browser engine again). */
-export function resetBrowserSttAvailability(): void {
-  try {
-    window.localStorage.removeItem(UNAVAILABLE_KEY);
-  } catch {
-    // storage blocked
+    return "available";
   }
 }
 
-function markBrowserSttFailed(): void {
+function storeBrowserSttFailure(failed: boolean): boolean {
   try {
-    window.localStorage.setItem(UNAVAILABLE_KEY, "1");
+    if (failed) window.localStorage.setItem(UNAVAILABLE_KEY, "1");
+    else window.localStorage.removeItem(UNAVAILABLE_KEY);
+    return true;
   } catch {
-    // storage blocked
+    return false;
   }
+}
+
+export function resetBrowserSttAvailability(): boolean {
+  return storeBrowserSttFailure(false);
 }
 
 export const BROWSER_STT_UNAVAILABLE =
@@ -123,13 +121,15 @@ export function createBrowserStt(): SpeechToText {
       return browserSttAvailability() === "available";
     },
     live: "interim",
-    finishesAfterStop: false,
+    finishesAfterStop: true,
     start({ language, onText, onEnd, onError }) {
       if (!Ctor) {
         onError(BROWSER_STT_UNAVAILABLE);
+        onEnd();
         return;
       }
-      rec = new Ctor();
+      const current = new Ctor();
+      rec = current;
       rec.lang = language ?? navigator.language;
       rec.continuous = true;
       rec.interimResults = true;
@@ -147,20 +147,28 @@ export function createBrowserStt(): SpeechToText {
       };
       rec.onerror = (e) => {
         if (SERVICE_ERRORS.has(e.error)) {
-          markBrowserSttFailed();
+          storeBrowserSttFailure(true);
           onError(BROWSER_STT_UNAVAILABLE);
           return;
         }
         onError(e.error === "not-allowed" ? "Microphone access was blocked." : e.error);
       };
       rec.onend = () => {
-        rec = null;
-        // Interim words the service never finalised are kept, not lost.
-        if (interim.trim()) onText({ final: (finalText + interim).trim(), draft: "" });
-        interim = "";
-        onEnd();
+        if (rec === current) rec = null;
+        if (interim.trim()) onEnd((finalText + interim).trim());
+        else onEnd();
       };
       rec.start();
+    },
+    cancel() {
+      const current = rec;
+      rec = null;
+      if (!current) return;
+      current.onresult = null;
+      current.onend = null;
+      current.onerror = null;
+      if (current.abort) current.abort();
+      else current.stop();
     },
     stop() {
       rec?.stop();

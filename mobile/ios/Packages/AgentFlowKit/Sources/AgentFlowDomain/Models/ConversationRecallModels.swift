@@ -865,7 +865,7 @@ public enum ConversationRecallPolicy {
                 return .requestFailed(message)
             case .actionForbiddenOnMobile:
                 return .readonly
-            case .biometricRequired, .biometricFailed, .approvalExpired:
+            case .biometricRequired, .biometricFailed, .approvalExpired, .keychainLocked:
                 return .requestFailed(domainError.userFacingMessageKo)
             }
         }

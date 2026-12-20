@@ -157,6 +157,28 @@ if [ "$(uname -s)" = "Darwin" ]; then
   cc -o "$TMP_ROOT/stub-bin" "$TMP_ROOT/stub.c"
   codesign --remove-signature "$TMP_ROOT/stub-bin"
 
+  VOICE_APP="$TMP_ROOT/Dictation.app"
+  build_synthetic_bundle "$VOICE_APP" "$TMP_ROOT/stub-bin"
+  VOICE_BIN="$VOICE_APP/Contents/Resources/bin/af-dictation"
+  cp "$TMP_ROOT/stub-bin" "$VOICE_BIN"
+  run_capture env SIGN_REQUIRE_DEVELOPER_ID=0 CODESIGN_IDENTITY=- sh "$SCRIPT_DIR/sign-macos-app.sh" --app "$VOICE_APP"
+  assert_eq "$RUN_STATUS" "0" "signing succeeds with dictation"
+  assert_contains "$RUN_OUT" "PASS: verified 5 Mach-O binaries" "verifies dictation helper too"
+  VOICE_ENT="$(codesign -d --entitlements - --xml "$VOICE_BIN" 2>/dev/null)"
+  assert_contains "$VOICE_ENT" "com.apple.security.device.audio-input" "dictation requests microphone"
+  assert_not_contains "$VOICE_ENT" "com.apple.security.automation.apple-events" "dictation cannot automate other apps"
+  PARENT_ENT="$(codesign -d --entitlements - --xml "$VOICE_APP" 2>/dev/null)"
+  assert_not_contains "$PARENT_ENT" "com.apple.security.device.audio-input" "parent has no microphone entitlement"
+  for wrong_value in '<false/>' '<string>true</string>' '<integer>1</integer>'; do
+    sed "s|<true/>|$wrong_value|" "$ROOT_DIR/signing/AgentFlowDictation.entitlements" > "$TMP_ROOT/invalid-audio.plist"
+    codesign --force --sign - --entitlements "$TMP_ROOT/invalid-audio.plist" "$VOICE_BIN" 2>/dev/null
+    codesign --force --sign - --entitlements "$APP_ENT" "$VOICE_APP" 2>/dev/null
+    codesign --verify --deep --strict "$VOICE_APP"
+    run_capture sh "$SCRIPT_DIR/check-mac-signature.sh" --mode adhoc "$VOICE_APP"
+    assert_eq "$RUN_STATUS" "1" "rejects signed microphone entitlement $wrong_value"
+    assert_contains "$RUN_ALL" "dictation entitlements mismatch" "rejects the value itself"
+  done
+
   TEST_APP="$TMP_ROOT/AgentFlow.app"
   build_synthetic_bundle "$TEST_APP" "$TMP_ROOT/stub-bin"
 

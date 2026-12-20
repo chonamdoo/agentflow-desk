@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::process::Stdio;
@@ -19,7 +19,6 @@ use hyper::Response;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::process::Command;
 use url::Url;
 
@@ -32,7 +31,6 @@ use crate::vault::{
 };
 
 const CONNECTOR_HTTP_TIMEOUT_SECS: u64 = 15;
-const CONNECTOR_TCP_TIMEOUT_SECS: u64 = 5;
 const MAX_CONNECTOR_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const OAUTH_SESSION_TTL_MS: i64 = 10 * 60_000;
 const MAX_PENDING_OAUTH_SESSIONS: usize = 64;
@@ -84,6 +82,7 @@ pub struct StoredSecretsMeta {
 
 pub(crate) struct ConnectorHttpResponse {
     pub(crate) status: u16,
+    pub(crate) headers: HashMap<String, String>,
     pub(crate) body: Vec<u8>,
 }
 
@@ -235,9 +234,16 @@ pub fn load_connector_secrets(
 }
 
 pub fn delete_connector_secrets(vault: &ServerVault, connector_id: &str) {
-    if let Ok(vault_key) = connector_vault_key(connector_id) {
-        let _ = vault.delete_secret(&vault_key);
-    }
+    let _ = delete_connector_secrets_checked(vault, connector_id);
+}
+
+pub fn delete_connector_secrets_checked(
+    vault: &ServerVault,
+    connector_id: &str,
+) -> Result<bool, crate::vault::VaultError> {
+    let vault_key = connector_vault_key(connector_id)
+        .map_err(|_| crate::vault::VaultError::DecryptionFailed)?;
+    vault.delete_secret(&vault_key)
 }
 
 pub fn hydrate_connector_status(vault: &ServerVault, rec: &ConnectorRuntimeRecord) -> Value {
@@ -418,7 +424,7 @@ pub fn check_opt_connector_urls(
     Ok(())
 }
 
-async fn resolve_safe_connect_addr(
+pub(crate) async fn resolve_safe_connect_addr(
     host: &str,
     port: u16,
     ctx: &Batch3Context<'_>,
@@ -502,6 +508,7 @@ fn build_safe_curl_args(allow_http: bool, connect_to: &str) -> Vec<String> {
         "--connect-to".to_string(),
         connect_to.to_string(),
         "-sS".to_string(),
+        "-i".to_string(),
         "--write-out".to_string(),
         "\n%{http_code}".to_string(),
         "--config".to_string(),
@@ -515,6 +522,24 @@ pub(crate) async fn safe_connector_http_request(
     headers: &[(String, String)],
     body: Option<&str>,
     ctx: &Batch3Context<'_>,
+) -> Result<ConnectorHttpResponse, ConnectorHttpFailure> {
+    guarded_connector_request(method, url_str, headers, body, ctx, |cmd| {
+        cmd.spawn().map_err(|_| ConnectorHttpFailure {
+            status: StatusCode::BAD_GATEWAY,
+            code: "egress_exec_failed",
+            message: "Failed to start outbound HTTP request".to_string(),
+        })
+    })
+    .await
+}
+
+pub(crate) async fn guarded_connector_request(
+    method: &str,
+    url_str: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    ctx: &Batch3Context<'_>,
+    launch: impl FnOnce(&mut Command) -> Result<tokio::process::Child, ConnectorHttpFailure>,
 ) -> Result<ConnectorHttpResponse, ConnectorHttpFailure> {
     if has_crlf_or_nul(method) || has_crlf_or_nul(url_str) {
         return Err(ConnectorHttpFailure {
@@ -619,11 +644,7 @@ pub(crate) async fn safe_connector_http_request(
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|_| ConnectorHttpFailure {
-        status: StatusCode::BAD_GATEWAY,
-        code: "egress_exec_failed",
-        message: "Failed to start outbound HTTP request".to_string(),
-    })?;
+    let mut child = launch(&mut cmd)?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(curl_cfg.as_bytes())
@@ -640,7 +661,7 @@ pub(crate) async fn safe_connector_http_request(
         code: "egress_exec_failed",
         message: "Outbound HTTP stream unavailable".to_string(),
     })?;
-    let limit = MAX_CONNECTOR_HTTP_BODY_BYTES + 64;
+    let limit = MAX_CONNECTOR_HTTP_BODY_BYTES + 16 * 1024 + 64;
     let mut raw = Vec::new();
     let read_res = tokio::time::timeout(
         Duration::from_secs(CONNECTOR_HTTP_TIMEOUT_SECS + 2),
@@ -703,10 +724,80 @@ pub(crate) async fn safe_connector_http_request(
         message: "Malformed upstream HTTP status code".to_string(),
     })?;
     raw.truncate(nl_pos);
-    Ok(ConnectorHttpResponse { status, body: raw })
+    let (headers, body) =
+        split_http_response_headers(&raw).ok_or_else(|| ConnectorHttpFailure {
+            status: StatusCode::BAD_GATEWAY,
+            code: "upstream_malformed",
+            message: "Malformed upstream HTTP headers".to_string(),
+        })?;
+    Ok(ConnectorHttpResponse {
+        status,
+        headers,
+        body,
+    })
 }
 
-fn secret_str<'a>(secrets: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+fn split_http_response_headers(raw: &[u8]) -> Option<(HashMap<String, String>, Vec<u8>)> {
+    let mut slice = raw;
+    loop {
+        let crlf = slice.windows(4).position(|w| w == b"\r\n\r\n");
+        let lf = slice.windows(2).position(|w| w == b"\n\n");
+        let (head, rest) = match (crlf, lf) {
+            (Some(c), Some(l)) if c <= l => (&slice[..c], &slice[c + 4..]),
+            (_, Some(l)) => (&slice[..l], &slice[l + 2..]),
+            (Some(c), None) => (&slice[..c], &slice[c + 4..]),
+            (None, None) => return None,
+        };
+        let head_str = std::str::from_utf8(head).ok()?;
+        let mut lines = head_str.lines();
+        let status_line = lines.next()?;
+        let code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok());
+        if matches!(code, Some(100..=199)) {
+            slice = rest;
+            continue;
+        }
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                let key = name.trim().to_ascii_lowercase();
+                if headers.len() >= 256 && !matches!(key.as_str(), "x-oauth-scopes" | "retry-after")
+                {
+                    continue;
+                }
+                let value = val.trim().to_string();
+                headers
+                    .entry(key)
+                    .and_modify(|existing: &mut String| {
+                        existing.push_str(", ");
+                        existing.push_str(&value);
+                    })
+                    .or_insert(value);
+            }
+        }
+        return Some((headers, rest.to_vec()));
+    }
+}
+
+pub(crate) fn connector_api_base(rec: &ConnectorRuntimeRecord) -> String {
+    nonsecret_base_url(rec).unwrap_or_else(|| default_api_base(&rec.kind).to_string())
+}
+
+pub(crate) fn slack_bot_token(
+    vault: &ServerVault,
+    connector_id: &str,
+) -> Option<Zeroizing<String>> {
+    let secrets = load_connector_secrets(vault, connector_id)?;
+    let token = secret_str(&secrets, "botToken")?;
+    if af_redact::is_slack_user_token(token) {
+        return None;
+    }
+    Some(Zeroizing::new(token.to_string()))
+}
+
+pub(crate) fn secret_str<'a>(secrets: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     secrets
         .get(key)
         .and_then(Value::as_str)
@@ -714,7 +805,7 @@ fn secret_str<'a>(secrets: &'a Map<String, Value>, key: &str) -> Option<&'a str>
         .filter(|s| !s.is_empty())
 }
 
-fn nonsecret_base_url(rec: &ConnectorRuntimeRecord) -> Option<String> {
+pub(crate) fn nonsecret_base_url(rec: &ConnectorRuntimeRecord) -> Option<String> {
     rec.config_nonsecret
         .as_object()
         .and_then(|o| {
@@ -728,7 +819,7 @@ fn nonsecret_base_url(rec: &ConnectorRuntimeRecord) -> Option<String> {
         .map(|s| s.trim_end_matches('/').to_string())
 }
 
-fn default_api_base(kind: &str) -> &'static str {
+pub(crate) fn default_api_base(kind: &str) -> &'static str {
     match kind {
         "slack" => "https://slack.com/api",
         "telegram" => "https://api.telegram.org",
@@ -940,7 +1031,7 @@ pub async fn handle_connector_test(
         let username = secret_str(&secrets, "username")
             .or_else(|| rec.config_nonsecret.get("username").and_then(Value::as_str))
             .map(str::to_string);
-        let password = secret_str(&secrets, "password");
+        let password = secret_str(&secrets, "password").map(str::to_string);
         let imap_host = secret_str(&secrets, "imapHost")
             .or_else(|| rec.config_nonsecret.get("imapHost").and_then(Value::as_str))
             .unwrap_or("");
@@ -950,6 +1041,10 @@ pub async fn handle_connector_test(
             .and_then(Value::as_u64)
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(993);
+        let mailbox = secret_str(&secrets, "mailbox")
+            .or_else(|| rec.config_nonsecret.get("mailbox").and_then(Value::as_str))
+            .unwrap_or("INBOX")
+            .to_string();
         if username.is_none() || password.is_none() || imap_host.is_empty() {
             let err_msg = "Missing IMAP username, password, or imapHost".to_string();
             let cid_err = rec.id.clone();
@@ -965,15 +1060,64 @@ pub async fn handle_connector_test(
             .await;
             return json_response_opts(
                 StatusCode::OK,
-                &json!({ "ok": false, "accountLabel": existing_account, "error": err_msg }),
+                &json!({
+                    "ok": false,
+                    "accountLabel": existing_account,
+                    "error": err_msg,
+                    "failedStage": "host_validation"
+                }),
                 ctx.csp_host,
                 ctx.skip_csp,
             );
         }
-        let addr = match resolve_safe_connect_addr(imap_host, imap_port, ctx).await {
-            Ok(a) => a,
+        let creds = crate::personal_connections::imap::ImapCredentials {
+            host: imap_host.to_string(),
+            port: imap_port,
+            username: username.clone().unwrap_or_default(),
+            password: af_vault::Zeroizing::new(password.unwrap_or_default()),
+            mailbox,
+        };
+        return match crate::personal_connections::imap::probe_connection(&creds, ctx).await {
+            Ok(probe) => {
+                let acct = username.or(existing_account);
+                let cid_ok = rec.id.clone();
+                let patch = ConnectorRuntimePatch {
+                    state: Some("connected".to_string()),
+                    last_error: Some(None),
+                    account_label: acct.clone(),
+                    cursor_json: Some(json!({
+                        "mailbox": probe.mailbox,
+                        "uidValidity": probe.uid_validity,
+                        "exists": probe.exists,
+                    })),
+                    event_kind: Some("connector.tested"),
+                    ..Default::default()
+                };
+                let _ = run_db(ctx.db, move |db| {
+                    db.update_connector_runtime(&cid_ok, &patch)
+                })
+                .await;
+                json_response_opts(
+                    StatusCode::OK,
+                    &json!({
+                        "ok": true,
+                        "accountLabel": acct,
+                        "error": null,
+                        "stages": {
+                            "tcpConnect": true,
+                            "tlsAuth": true,
+                            "mailboxSelect": true
+                        },
+                        "mailbox": probe.mailbox,
+                        "uidValidity": probe.uid_validity,
+                        "exists": probe.exists
+                    }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
+            }
             Err(fail) if fail.status == StatusCode::FORBIDDEN => {
-                return ctx.err(fail.status, fail.code, &fail.message);
+                ctx.err(fail.status, fail.code, &fail.message)
             }
             Err(fail) => {
                 let err_msg = af_redact::redact_sensitive_text(&fail.message);
@@ -988,57 +1132,15 @@ pub async fn handle_connector_test(
                     db.update_connector_runtime(&cid_err, &patch)
                 })
                 .await;
-                return json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": false, "accountLabel": username.or(existing_account), "error": err_msg }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                );
-            }
-        };
-        let connect = tokio::time::timeout(
-            Duration::from_secs(CONNECTOR_TCP_TIMEOUT_SECS),
-            TcpStream::connect(addr),
-        )
-        .await;
-        return match connect {
-            Ok(Ok(_)) => {
-                let acct = username.or(existing_account);
-                let cid_ok = rec.id.clone();
-                let patch = ConnectorRuntimePatch {
-                    state: Some("connected".to_string()),
-                    last_error: Some(None),
-                    account_label: acct.clone(),
-                    event_kind: Some("connector.tested"),
-                    ..Default::default()
-                };
-                let _ = run_db(ctx.db, move |db| {
-                    db.update_connector_runtime(&cid_ok, &patch)
-                })
-                .await;
                 json_response_opts(
                     StatusCode::OK,
-                    &json!({ "ok": true, "accountLabel": acct, "error": null }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )
-            }
-            _ => {
-                let err_msg = format!("Could not connect to IMAP host {imap_host}:{imap_port}");
-                let cid_err = rec.id.clone();
-                let patch = ConnectorRuntimePatch {
-                    state: Some("error".to_string()),
-                    last_error: Some(Some(err_msg.clone())),
-                    event_kind: Some("connector.test_failed"),
-                    ..Default::default()
-                };
-                let _ = run_db(ctx.db, move |db| {
-                    db.update_connector_runtime(&cid_err, &patch)
-                })
-                .await;
-                json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": false, "accountLabel": username.or(existing_account), "error": err_msg }),
+                    &json!({
+                        "ok": false,
+                        "accountLabel": username.or(existing_account),
+                        "error": err_msg,
+                        "errorCode": fail.code,
+                        "failedStage": fail.stage.as_str()
+                    }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 )
@@ -1154,7 +1256,7 @@ pub async fn handle_connector_test(
     }
 }
 
-fn random_hex(bytes_len: usize) -> Result<String, &'static str> {
+pub(super) fn random_hex(bytes_len: usize) -> Result<String, &'static str> {
     let mut raw = vec![0u8; bytes_len];
     getrandom::fill(&mut raw).map_err(|_| "os_rng_unavailable")?;
     let mut out = String::with_capacity(bytes_len * 2);
@@ -1164,7 +1266,7 @@ fn random_hex(bytes_len: usize) -> Result<String, &'static str> {
     Ok(out)
 }
 
-fn base64url_no_pad(input: &[u8]) -> String {
+pub(crate) fn base64url_no_pad(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
     let mut i = 0;
@@ -1186,19 +1288,23 @@ fn base64url_no_pad(input: &[u8]) -> String {
     out
 }
 
-fn oauth_provider_defaults(
+pub(super) const GMAIL_READ_SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+pub(crate) const GMAIL_SEND_SCOPE: &str = "https://www.googleapis.com/auth/gmail.send";
+pub(super) const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+pub(super) fn oauth_provider_defaults(
     kind: &str,
     include_send_scope: bool,
 ) -> Option<(&'static str, &'static str, Vec<String>)> {
     match kind {
         "gmail" => {
-            let mut scopes = vec!["https://www.googleapis.com/auth/gmail.readonly".to_string()];
+            let mut scopes = vec![GMAIL_READ_SCOPE.to_string()];
             if include_send_scope {
-                scopes.push("https://www.googleapis.com/auth/gmail.send".to_string());
+                scopes.push(GMAIL_SEND_SCOPE.to_string());
             }
             Some((
                 "https://accounts.google.com/o/oauth2/v2/auth",
-                "https://oauth2.googleapis.com/token",
+                GOOGLE_TOKEN_URL,
                 scopes,
             ))
         }
@@ -1247,7 +1353,7 @@ fn oauth_provider_defaults(
     }
 }
 
-fn env_oauth_client_pair(kind: &str) -> (Option<String>, Option<String>) {
+pub(super) fn env_oauth_client_pair(kind: &str) -> (Option<String>, Option<String>) {
     for (provider, id_env, secret_env) in OAUTH_ENV_PAIRS {
         if provider == kind {
             let cid = std::env::var(id_env)
@@ -1262,6 +1368,14 @@ fn env_oauth_client_pair(kind: &str) -> (Option<String>, Option<String>) {
         }
     }
     (None, None)
+}
+
+pub(super) fn pkce() -> Result<(Zeroizing<String>, String), ()> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| ())?;
+    let verifier = Zeroizing::new(base64url_no_pad(&bytes));
+    let challenge = base64url_no_pad(&Sha256::digest(verifier.as_bytes()));
+    Ok((verifier, challenge))
 }
 
 pub async fn handle_connector_oauth_start(
@@ -1394,17 +1508,13 @@ pub async fn handle_connector_oauth_start(
             );
         }
     };
-    let mut verifier_bytes = [0u8; 32];
-    if getrandom::fill(&mut verifier_bytes).is_err() {
+    let Ok((code_verifier, code_challenge)) = pkce() else {
         return ctx.err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "os_rng_unavailable",
             "Failed to generate PKCE verifier",
         );
-    }
-    let code_verifier = Zeroizing::new(base64url_no_pad(&verifier_bytes));
-    let challenge_digest = Sha256::digest(code_verifier.as_bytes());
-    let code_challenge = base64url_no_pad(&challenge_digest);
+    };
 
     let redirect_uri = if mode == "loopback" {
         format!(
@@ -2006,6 +2116,10 @@ pub async fn handle_connector_sync(
     };
 
     if rec.kind == "imap_smtp" {
+        let username = secret_str(&secrets, "username")
+            .or_else(|| rec.config_nonsecret.get("username").and_then(Value::as_str))
+            .unwrap_or("");
+        let password = secret_str(&secrets, "password").unwrap_or("");
         let imap_host = secret_str(&secrets, "imapHost")
             .or_else(|| rec.config_nonsecret.get("imapHost").and_then(Value::as_str))
             .unwrap_or("");
@@ -2015,29 +2129,71 @@ pub async fn handle_connector_sync(
             .and_then(Value::as_u64)
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(993);
-        let addr = match resolve_safe_connect_addr(imap_host, imap_port, ctx).await {
-            Ok(a) => a,
-            Err(fail) => return ctx.err(fail.status, fail.code, &fail.message),
-        };
-        let connected = tokio::time::timeout(
-            Duration::from_secs(CONNECTOR_TCP_TIMEOUT_SECS),
-            TcpStream::connect(addr),
-        )
-        .await;
-        if !matches!(connected, Ok(Ok(_))) {
+        let mailbox = secret_str(&secrets, "mailbox")
+            .or_else(|| rec.config_nonsecret.get("mailbox").and_then(Value::as_str))
+            .unwrap_or("INBOX");
+        if username.is_empty() || password.is_empty() || imap_host.is_empty() {
             return ctx.err(
-                StatusCode::BAD_GATEWAY,
-                "upstream_unreachable",
-                &format!("Could not connect to IMAP host {imap_host}:{imap_port}"),
+                StatusCode::CONFLICT,
+                "connector_credentials_missing",
+                "Missing IMAP username, password, or imapHost",
             );
         }
+        let creds = crate::personal_connections::imap::ImapCredentials {
+            host: imap_host.to_string(),
+            port: imap_port,
+            username: username.to_string(),
+            password: af_vault::Zeroizing::new(password.to_string()),
+            mailbox: mailbox.to_string(),
+        };
+        let prior_uv = rec
+            .cursor
+            .get("uidValidity")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let prior_last_uid = rec
+            .cursor
+            .get("lastUid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let sync = match crate::personal_connections::imap::sync_mailbox(
+            &creds,
+            prior_uv,
+            prior_last_uid,
+            ctx,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(fail) => {
+                let redacted = af_redact::redact_sensitive_text(&fail.message);
+                let cid_err = rec.id.clone();
+                let patch = ConnectorRuntimePatch {
+                    state: Some("error".to_string()),
+                    last_error: Some(Some(redacted.clone())),
+                    event_kind: Some("connector.sync_failed"),
+                    ..Default::default()
+                };
+                let _ = run_db(ctx.db, move |db| {
+                    db.update_connector_runtime(&cid_err, &patch)
+                })
+                .await;
+                return ctx.err(fail.status, fail.code, &redacted);
+            }
+        };
         let now_iso = millis_to_iso_utc(now_millis());
         let cid_ok = rec.id.clone();
         let patch = ConnectorRuntimePatch {
             state: Some("connected".to_string()),
             last_error: Some(None),
             last_inbound_at: Some(now_iso.clone()),
-            cursor_json: Some(json!({ "lastSyncedAt": now_iso })),
+            cursor_json: Some(json!({
+                "lastSyncedAt": now_iso,
+                "mailbox": sync.mailbox,
+                "uidValidity": sync.uid_validity,
+                "lastUid": sync.last_uid,
+            })),
             event_kind: Some("connector.synced"),
             ..Default::default()
         };
@@ -2047,7 +2203,15 @@ pub async fn handle_connector_sync(
         .await;
         return json_response_opts(
             StatusCode::OK,
-            &json!({ "ok": true, "fetchedCount": 0, "rejectedCount": 0 }),
+            &json!({
+                "ok": true,
+                "fetchedCount": sync.fetched_count,
+                "rejectedCount": 0,
+                "mailbox": sync.mailbox,
+                "uidValidity": sync.uid_validity,
+                "exists": sync.exists,
+                "cursorReset": sync.cursor_reset
+            }),
             ctx.csp_host,
             ctx.skip_csp,
         );
@@ -2222,6 +2386,13 @@ pub async fn handle_connector_send_request(
     connector_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
+    if ctx.actor == "mobile:readonly" {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Read-only mobile session cannot request outbound sends",
+        );
+    }
     if let Err(resp) = require_connector_gate_open(ctx).await {
         return resp;
     }
@@ -2230,6 +2401,18 @@ pub async fn handle_connector_send_request(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    let cid = connector_id.to_string();
+    let is_personal = match run_db(ctx.db, move |db| db.is_personal_connector(&cid)).await {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    if is_personal {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "personal_action_approval_required",
+            "Personal connectors must use the unified /api/personal-connections/actions approval path",
+        );
+    }
     let cid = connector_id.to_string();
     let rec = match run_db(ctx.db, move |db| db.get_connector_runtime_record(&cid)).await {
         Ok(Some(r)) => r,
@@ -2296,6 +2479,15 @@ pub async fn handle_connector_send_request(
             StatusCode::BAD_REQUEST,
             "connector_id_mismatch",
             "preview.connectorId must match path connector id",
+        );
+    }
+    if matches!(rec.kind.as_str(), "gmail" | "slack")
+        && (preview.attachment_count > 0 || !preview.attachment_sha256s.is_empty())
+    {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "attachments_unsupported",
+            "Attachments are not supported for Gmail and Slack outbound sends",
         );
     }
     let ttl_ms = body.get("ttlMs").and_then(Value::as_i64);
@@ -2462,7 +2654,7 @@ fn build_outbound_send_spec(
     })
 }
 
-fn extract_external_message_id(body: &Value) -> Option<String> {
+pub(crate) fn extract_external_message_id(body: &Value) -> Option<String> {
     body.get("id")
         .or_else(|| body.get("ts"))
         .or_else(|| body.get("result").and_then(|r| r.get("message_id")))
@@ -2483,6 +2675,13 @@ pub async fn handle_connector_send_execute(
     connector_id: &str,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
+    if ctx.actor == "mobile:readonly" {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Read-only mobile session cannot execute outbound sends",
+        );
+    }
     if let Err(resp) = require_connector_gate_open(ctx).await {
         return resp;
     }
@@ -2545,6 +2744,25 @@ pub async fn handle_connector_send_execute(
         );
     };
 
+    if approval_id.starts_with("pa_appr_") {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "personal_action_approval_required",
+            "Personal action approvals must be executed via /api/personal-connections/actions",
+        );
+    }
+    let cid_check = connector_id.to_string();
+    let is_personal = match run_db(ctx.db, move |db| db.is_personal_connector(&cid_check)).await {
+        Ok(v) => v,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    if is_personal {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "personal_action_approval_required",
+            "Personal connectors must use the unified /api/personal-connections/actions approval path",
+        );
+    }
     let exec_lock = ctx.state.card_commit_lock("outbound_send", &approval_id);
     let _exec_guard = exec_lock.lock().await;
 
@@ -2574,6 +2792,15 @@ pub async fn handle_connector_send_execute(
             StatusCode::BAD_REQUEST,
             "connector_id_mismatch",
             "preview.connectorId must match path connector id",
+        );
+    }
+    if matches!(rec.kind.as_str(), "gmail" | "slack")
+        && (preview.attachment_count > 0 || !preview.attachment_sha256s.is_empty())
+    {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "attachments_unsupported",
+            "Attachments are not supported for Gmail and Slack outbound sends",
         );
     }
 
@@ -2612,6 +2839,16 @@ pub async fn handle_connector_send_execute(
         Ok(sha) => sha,
         Err(err) => return db_error_response(err, &b1),
     };
+
+    if let Err(resp) = require_connector_gate_open(ctx).await {
+        let aid_void = approval_id.clone();
+        let cid_void = rec.id.clone();
+        let _ = run_db(ctx.db, move |db| {
+            db.void_failed_outbound_send(&aid_void, &cid_void, "gate_closed_before_dispatch")
+        })
+        .await;
+        return resp;
+    }
 
     let resp = match safe_connector_http_request(
         spec.method,

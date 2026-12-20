@@ -19,13 +19,20 @@ extension EnvironmentValues {
 
 struct AccountFailoverSettingsContainer: View {
     let store: AccountFailoverStore
+    var hostName: String? = nil
+    var canEditWorkspace: Bool = false
     var body: some View {
+        let allowSwitch = canEditWorkspace && store.state.settingsSlice.allowConversationAccountSwitch
         AccountFailoverSectionView(
-            state: store.state.settingsSlice, onRetryLoad: { store.send(.load) },
-            onToggleAutoSwitch: { store.send(.setAutoSwitch(provider: $0, enabled: $1)) },
-            onMoveBackup: { store.send(.moveBackup(provider: $0, accountId: $1, delta: $2)) },
-            onAddBackup: { store.send(.addBackup(provider: $0, accountId: $1)) },
-            onRemoveBackup: { store.send(.removeBackup(provider: $0, accountId: $1)) }
+            state: store.state.settingsSlice,
+            hostName: hostName,
+            canSwitchConversationAccount: allowSwitch,
+            onSelectConversationAccount: allowSwitch
+                ? { account in
+                    store.send(.selectConversationAccount(provider: account.provider, accountId: account.id))
+                }
+                : nil,
+            onRetryLoad: { store.send(.load) }
         ).task { store.send(.load) }
     }
 }
@@ -33,143 +40,272 @@ struct AccountFailoverSettingsContainer: View {
 struct AccountFailoverSectionView: View {
     @Environment(\.colorScheme) private var colorScheme
     let state: AccountFailoverSettingsSlice
+    var hostName: String? = nil
+    var canSwitchConversationAccount: Bool = false
+    var onSelectConversationAccount: ((ProviderAccountItem) -> Void)? = nil
     let onRetryLoad: () -> Void
-    let onToggleAutoSwitch: (AccountFailoverProvider, Bool) -> Void
-    let onMoveBackup: (AccountFailoverProvider, String, Int) -> Void
-    let onAddBackup, onRemoveBackup: (AccountFailoverProvider, String) -> Void
+
+    @State private var selectedAccount: ProviderAccountItem?
+    @State private var showTroubleshoot = false
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let displayHost = (hostName?.isEmpty == false ? hostName! : "연결된 컴퓨터")
+        let effectiveSwitchEnabled = canSwitchConversationAccount && onSelectConversationAccount != nil
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            AccountFailoverHeaderView(title: FailoverNoticeCopy.sectionTitle, noticeTitle: FailoverNoticeCopy.autoSwitchLabel, noticeBody: "\(FailoverNoticeCopy.doNotAskAgainNotice)\n\(FailoverNoticeCopy.handoffNotice)")
-                .equatable().id("account-failover-header")
-            if state.isLoading && state.slices.allSatisfy({ $0.backupAccounts.isEmpty && $0.availableAccounts.isEmpty }) {
-                Text("프로바이더 계정 설정을 불러오는 중입니다.").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            AccountFailoverHeaderView(
+                title: FailoverNoticeCopy.sectionTitle,
+                noticeTitle: "\(displayHost) · \(effectiveSwitchEnabled ? "새 대화 계정 선택 허용됨" : "조회 전용")",
+                noticeBody: FailoverNoticeCopy.hostManagedBody,
+                onTroubleshoot: { showTroubleshoot = true }
+            )
+            .equatable()
+            .id("account-failover-header")
+            if state.isLoading && state.slices.allSatisfy({ $0.allAccounts.isEmpty }) {
+                Text("연결된 컴퓨터의 계정 목록을 불러오는 중입니다.").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
             }
             if let errorMessage = state.errorMessage {
-                InlineNotice(tone: .needs, icon: "exclamationmark.triangle", title: "계정 전환 설정을 불러오지 못했습니다", detail: errorMessage)
-                Button("다시 불러오기", action: onRetryLoad).buttonStyle(SurfaceSecondaryButtonStyle()).accessibilityIdentifier("failover-retry")
+                InlineNotice(tone: .needs, icon: "exclamationmark.triangle", title: "연결 계정 정보를 불러오지 못했습니다", detail: errorMessage)
+                Button("다시 확인", action: onRetryLoad).buttonStyle(SurfaceSecondaryButtonStyle()).accessibilityIdentifier("accounts-retry")
             }
             ForEach(state.slices) { slice in
-                ProviderFailoverCardView(
-                    slice: slice, onToggleAutoSwitch: { onToggleAutoSwitch(slice.provider, $0) },
-                    onMoveBackup: { onMoveBackup(slice.provider, $0, $1) },
-                    onAddBackup: { onAddBackup(slice.provider, $0) }, onRemoveBackup: { onRemoveBackup(slice.provider, $0) }
+                ProviderConnectedAccountsCardView(
+                    slice: slice,
+                    selectedAccountId: state.selectedNewChatAccounts[slice.provider],
+                    onSelectAccount: { selectedAccount = $0 }
                 ).equatable()
             }
+        }
+        .sheet(item: $selectedAccount) { account in
+            ConnectedAccountDetailSheet(
+                account: account,
+                hostName: displayHost,
+                isSelectedForNewChat: state.selectedNewChatAccounts[account.provider] == account.id,
+                canSwitch: effectiveSwitchEnabled && account.isVerified,
+                onSelect: {
+                    onSelectConversationAccount?(account)
+                    selectedAccount = nil
+                },
+                onRecheck: {
+                    onRetryLoad()
+                    selectedAccount = nil
+                },
+                onDismiss: { selectedAccount = nil }
+            )
+        }
+        .sheet(isPresented: $showTroubleshoot) {
+            ConnectedAccountsTroubleshootSheet(
+                slices: state.slices,
+                onRecheck: {
+                    onRetryLoad()
+                    showTroubleshoot = false
+                },
+                onDismiss: { showTroubleshoot = false }
+            )
         }
     }
 }
 
 struct AccountFailoverHeaderView: View, Equatable {
     let title, noticeTitle, noticeBody: String
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.title == rhs.title && lhs.noticeTitle == rhs.noticeTitle && lhs.noticeBody == rhs.noticeBody }
-    var body: some View { AccountFailoverHeaderContent(title: title, noticeTitle: noticeTitle, noticeBody: noticeBody) }
-}
-
-private struct AccountFailoverHeaderContent: View {
+    let onTroubleshoot: () -> Void
     @Environment(\.accountFailoverBodyObserver) private var bodyObserver
-    let title, noticeTitle, noticeBody: String
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.title == rhs.title && lhs.noticeTitle == rhs.noticeTitle && lhs.noticeBody == rhs.noticeBody
+    }
     var body: some View {
         let _ = bodyObserver?.onEvaluate("header")
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            SectionHeading(text: title)
+            HStack {
+                SectionHeading(text: title)
+                Spacer(minLength: 0)
+                Button("연결 문제 확인", action: onTroubleshoot)
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .accessibilityIdentifier("mobile-troubleshoot-btn")
+            }
             InlineNotice(tone: .idle, icon: "info.circle", title: noticeTitle, detail: noticeBody)
         }
     }
 }
 
-struct ProviderFailoverCardView: View, Equatable {
-    let slice: ProviderFailoverSlice
-    let onToggleAutoSwitch: (Bool) -> Void
-    let onMoveBackup: (String, Int) -> Void
-    let onAddBackup, onRemoveBackup: (String) -> Void
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool { lhs.slice == rhs.slice }
-    var body: some View { ProviderFailoverCardContent(slice: slice, onToggleAutoSwitch: onToggleAutoSwitch, onMoveBackup: onMoveBackup, onAddBackup: onAddBackup, onRemoveBackup: onRemoveBackup) }
-}
-
-private struct ProviderFailoverCardContent: View {
+private struct ProviderConnectedAccountsCardView: View, Equatable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accountFailoverBodyObserver) private var bodyObserver
     let slice: ProviderFailoverSlice
-    let onToggleAutoSwitch: (Bool) -> Void
-    let onMoveBackup: (String, Int) -> Void
-    let onAddBackup, onRemoveBackup: (String) -> Void
+    let selectedAccountId: String?
+    let onSelectAccount: (ProviderAccountItem) -> Void
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.slice == rhs.slice && lhs.selectedAccountId == rhs.selectedAccountId
+    }
+
+    private func quotaSummaryLine(for account: ProviderAccountItem) -> String {
+        if account.isApiKeyBilling {
+            return "API 키 과금 · 구독 한도와 별도"
+        }
+        if !account.quotaWindows.isEmpty {
+            return account.quotaWindows.map { win in
+                "\(win.label) \(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: win.remainingPercent, isLimited: win.isLimited))"
+            }.joined(separator: " · ")
+        }
+        return FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited)
+    }
 
     var body: some View {
         let _ = bodyObserver?.onEvaluate("provider:\(slice.provider.rawValue)")
         let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let accounts = slice.allAccounts
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            Toggle(isOn: Binding(get: { slice.autoSwitchOnLimit }, set: { onToggleAutoSwitch($0) })) {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                    Text(slice.provider.displayName).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-                    Text(slice.autoSwitchOnLimit ? "자동 전환 켜짐 · 백업 \(slice.backupAccounts.count)개" : "자동 전환 꺼짐 (기본값) · 한도 도달 시 확인")
-                        .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                }
-            }.environment(\.isEnabled, !slice.isSaving).tint(palette.ember).accessibilityIdentifier("failover-toggle-\(slice.provider.rawValue)")
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                Text("\(slice.provider.displayName) (\(accounts.count))").font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
+                Text("호스트 연결 안내 · 모바일에서 등록/로그아웃 불가").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            }
             if let err = slice.errorMessage { Text(err).font(AgentFlowFont.xxs).foregroundStyle(palette.failed) }
             Rectangle().fill(palette.line).frame(height: 1)
-            Text("백업 계정 순서").font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg2)
-            if slice.backupAccounts.isEmpty {
-                Text("설정된 백업 계정이 없습니다.").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+            if accounts.isEmpty {
+                Text("연결된 컴퓨터에 등록된 계정이 없습니다.").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
             } else {
-                ForEach(slice.backupAccounts) { account in
-                    let idx = slice.backupAccounts.firstIndex(where: { $0.id == account.id }) ?? 0
-                    BackupAccountRowView(
-                        account: account, orderNumber: idx + 1,
-                        canMoveUp: idx > 0 && !slice.isSaving, canMoveDown: idx < slice.backupAccounts.count - 1 && !slice.isSaving, canRemove: !slice.isSaving,
-                        onMoveUp: { onMoveBackup(account.id, -1) }, onMoveDown: { onMoveBackup(account.id, 1) }, onRemove: { onRemoveBackup(account.id) }
-                    ).equatable()
-                }
-            }
-            if !slice.availableAccounts.isEmpty {
-                Rectangle().fill(palette.line).frame(height: 1)
-                Text("백업에 추가할 수 있는 계정").font(AgentFlowFont.xxs.weight(.semibold)).foregroundStyle(palette.fg3)
-                ForEach(slice.availableAccounts) { account in
+                ForEach(accounts) { account in
+                    let recovery = AccountRecoveryClassifier.classify(account)
+                    let subtitle = recovery?.title ?? quotaSummaryLine(for: account)
                     HStack(spacing: AgentFlowSpace.u2) {
                         VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                            Text(account.displayLabel).font(AgentFlowFont.ui).foregroundStyle(palette.fg2)
-                            Text(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited)).font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Text(account.displayLabel).font(AgentFlowFont.ui).foregroundStyle(palette.fg).lineLimit(1)
+                                if selectedAccountId == account.id {
+                                    StatusPill(text: "새 대화 선택됨", tone: .done)
+                                }
+                            }
+                            Text(subtitle).font(AgentFlowFont.monoSmall).foregroundStyle((account.isLimited || recovery != nil) ? palette.failed : palette.fg3)
                         }
                         Spacer(minLength: 0)
-                        Button("백업 추가") { onAddBackup(account.id) }.environment(\.isEnabled, !slice.isSaving).buttonStyle(SurfaceSecondaryButtonStyle())
-                            .accessibilityIdentifier("failover-add-\(slice.provider.rawValue)-\(account.id)")
-                    }.frame(minHeight: 40)
+                        Button("상세") { onSelectAccount(account) }
+                            .buttonStyle(SurfaceSecondaryButtonStyle())
+                            .accessibilityIdentifier("connected-account-detail-\(account.provider.rawValue)-\(account.id)")
+                    }
+                    .frame(minHeight: 44)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("connected-account-\(account.provider.rawValue)-\(account.id)")
                 }
             }
         }
-        .padding(AgentFlowSpace.u3).frame(maxWidth: .infinity, alignment: .leading).agentFlowCard()
-        .accessibilityElement(children: .contain).accessibilityIdentifier("failover-card-\(slice.provider.rawValue)")
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("connected-accounts-card-\(slice.provider.rawValue)")
     }
 }
 
-struct BackupAccountRowView: View, Equatable {
+private struct ConnectedAccountDetailSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let account: ProviderAccountItem
-    let orderNumber: Int
-    let canMoveUp, canMoveDown, canRemove: Bool
-    let onMoveUp, onMoveDown, onRemove: () -> Void
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.account == rhs.account && lhs.orderNumber == rhs.orderNumber && lhs.canMoveUp == rhs.canMoveUp && lhs.canMoveDown == rhs.canMoveDown && lhs.canRemove == rhs.canRemove
-    }
+    let hostName: String
+    let isSelectedForNewChat: Bool
+    let canSwitch: Bool
+    let onSelect, onRecheck, onDismiss: () -> Void
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        HStack(spacing: AgentFlowSpace.u2) {
-            Text("\(orderNumber).").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                Text(account.displayLabel).font(AgentFlowFont.ui).foregroundStyle(palette.fg).lineLimit(1)
-                Text(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited))
-                    .font(AgentFlowFont.monoSmall).foregroundStyle(account.isLimited ? palette.failed : palette.fg3)
+        let recovery = AccountRecoveryClassifier.classify(account)
+        NavigationStack {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                Text("\(account.provider.displayName) · \(account.displayLabel)")
+                    .font(AgentFlowFont.title)
+                    .foregroundStyle(palette.fg)
+                if account.isApiKeyBilling {
+                    Text("API 키 과금 방식 · 구독 사용량 한도와 분리되어 집계됩니다.")
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(palette.fg2)
+                } else if !account.quotaWindows.isEmpty {
+                    ForEach(account.quotaWindows) { win in
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
+                            Text("\(win.label): \(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: win.remainingPercent, isLimited: win.isLimited))")
+                                .font(AgentFlowFont.body)
+                                .foregroundStyle(win.isLimited ? palette.failed : palette.fg2)
+                            if let reset = win.resetsAt, !reset.isEmpty {
+                                Text("초기화 예정: \(reset)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                            }
+                        }
+                    }
+                } else {
+                    Text(FailoverNoticeCopy.quotaBadgeLabel(remainingPercent: account.remainingPercent, isLimited: account.isLimited))
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(account.isLimited ? palette.failed : palette.fg2)
+                    if let reset = account.resetsAt, !reset.isEmpty {
+                        Text("초기화 예정: \(reset)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                    }
+                }
+                if let usageChecked = account.usageCheckedAt, !usageChecked.isEmpty {
+                    Text("사용량 마지막 확인: \(usageChecked)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                }
+                if let authChecked = account.lastCheckedAt, !authChecked.isEmpty {
+                    Text("인증 상태 확인: \(authChecked)").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
+                }
+                if let recovery {
+                    InlineNotice(tone: .needs, icon: "exclamationmark.triangle", title: recovery.title, detail: recovery.detail)
+                }
+                Text("\(hostName)의 설정 → 모델 · 계정에서 공식 로그인, 별칭 변경, 로그아웃 및 프로젝트 기본값을 관리합니다. 모바일에는 CLI 자격 증명을 전송하지 않습니다.")
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg3)
+                Spacer(minLength: 0)
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Button(FailoverNoticeCopy.dismissLabel, action: onDismiss).buttonStyle(SurfaceSecondaryButtonStyle())
+                    Spacer(minLength: 0)
+                    if canSwitch {
+                        Button(isSelectedForNewChat ? "새 대화 계정 선택됨" : "이번 새 대화에 선택", action: onSelect)
+                            .buttonStyle(AchromaticPrimaryButtonStyle())
+                            .accessibilityIdentifier("mobile-pick-conversation-account")
+                    } else {
+                        Button("다시 확인", action: onRecheck).buttonStyle(AchromaticPrimaryButtonStyle())
+                    }
+                }
             }
-            Spacer(minLength: 0)
-            rowIconButton("chevron.up", "\(account.displayLabel) 위로 이동", "failover-up-\(account.provider.rawValue)-\(account.id)", canMoveUp, canMoveUp ? palette.fg : palette.fg4, onMoveUp)
-            rowIconButton("chevron.down", "\(account.displayLabel) 아래로 이동", "failover-down-\(account.provider.rawValue)-\(account.id)", canMoveDown, canMoveDown ? palette.fg : palette.fg4, onMoveDown)
-            rowIconButton("xmark", "\(account.displayLabel) 백업에서 빼기", "failover-remove-\(account.provider.rawValue)-\(account.id)", canRemove, canRemove ? palette.fg2 : palette.fg4, onRemove)
-        }.frame(minHeight: 44).accessibilityElement(children: .contain).accessibilityIdentifier("failover-backup-\(account.provider.rawValue)-\(account.id)")
+            .padding(AgentFlowSpace.u4)
+            .navigationTitle("계정 상세")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+        }
     }
-    private func rowIconButton(_ systemName: String, _ label: String, _ identifier: String, _ enabled: Bool, _ tint: Color, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) { Image(systemName: systemName).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }
-            .environment(\.isEnabled, enabled).buttonStyle(.plain).foregroundStyle(tint).accessibilityLabel(label).accessibilityIdentifier(identifier)
+}
+
+private struct ConnectedAccountsTroubleshootSheet: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let slices: [ProviderFailoverSlice]
+    let onRecheck, onDismiss: () -> Void
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let issues: [(ProviderAccountItem, AccountRecoveryBanner)] = slices.flatMap(\.allAccounts).compactMap { acct in
+            AccountRecoveryClassifier.classify(acct).map { (acct, $0) }
+        }
+        NavigationStack {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                if issues.isEmpty {
+                    Text("현재 확인된 계정 연결 문제가 없습니다. 일시 장애 시에는 화면과 초안을 유지하며 자동 재전송하지 않습니다.")
+                        .font(AgentFlowFont.body)
+                        .foregroundStyle(palette.fg2)
+                } else {
+                    ForEach(issues, id: \.0.id) { acct, guide in
+                        InlineNotice(
+                            tone: .needs,
+                            icon: "exclamationmark.triangle",
+                            title: "\(acct.provider.displayName) · \(acct.displayLabel): \(guide.title)",
+                            detail: guide.detail
+                        )
+                    }
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: AgentFlowSpace.u2) {
+                    Button(FailoverNoticeCopy.dismissLabel, action: onDismiss).buttonStyle(SurfaceSecondaryButtonStyle())
+                    Spacer(minLength: 0)
+                    Button("상태 다시 확인", action: onRecheck).buttonStyle(AchromaticPrimaryButtonStyle())
+                }
+            }
+            .padding(AgentFlowSpace.u4)
+            .navigationTitle("연결 문제 확인")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+        }
     }
 }
 
@@ -178,14 +314,23 @@ struct AccountFailoverToastHost: View {
     let onOpenSettings: () -> Void
     var body: some View {
         if let toast = store.state.activeFailoverToast {
-            FailoverToastBannerView(event: toast, onOpenSettings: { store.send(.dismissFailoverToast); onOpenSettings() }, onDismiss: { store.send(.dismissFailoverToast) })
-                .padding(.horizontal, AgentFlowSpace.u4).padding(.vertical, AgentFlowSpace.u2)
+            FailoverToastBannerView(
+                event: toast,
+                onOpenSettings: { store.send(.dismissFailoverToast); onOpenSettings() },
+                onDismiss: { store.send(.dismissFailoverToast) }
+            )
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.vertical, AgentFlowSpace.u2)
         }
         if let err = store.state.shellErrorMessage {
             HStack(spacing: AgentFlowSpace.u2) {
-                InlineNotice(tone: .needs, icon: "exclamationmark.triangle", title: "자동 전환 설정을 저장하지 못했습니다", detail: err)
-                Button(FailoverNoticeCopy.dismissLabel) { store.send(.dismissShellError) }.buttonStyle(SurfaceSecondaryButtonStyle()).accessibilityIdentifier("failover-shell-error-dismiss")
-            }.padding(.horizontal, AgentFlowSpace.u4).padding(.vertical, AgentFlowSpace.u2)
+                InlineNotice(tone: .needs, icon: "exclamationmark.triangle", title: "계정 상태를 확인하지 못했습니다", detail: err)
+                Button(FailoverNoticeCopy.dismissLabel) { store.send(.dismissShellError) }
+                    .buttonStyle(SurfaceSecondaryButtonStyle())
+                    .accessibilityIdentifier("failover-shell-error-dismiss")
+            }
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.vertical, AgentFlowSpace.u2)
         }
     }
 }
@@ -197,7 +342,6 @@ struct AccountFailoverLimitSheetHost: View {
         Color.clear.frame(width: 0, height: 0).sheet(item: Binding(get: { store.state.activeLimitNotice }, set: { if $0 == nil { store.send(.dismissLimitNotice) } })) { notice in
             LimitReachedNoticeSheet(
                 notice: notice,
-                onEnableAutoSwitch: { store.send(.enableAutoSwitchFromLimitNotice(notice)) },
                 onOpenSettings: { store.send(.dismissLimitNotice); onOpenSettings() },
                 onDismiss: { store.send(.dismissLimitNotice) }
             ).id(notice.id)
@@ -212,54 +356,50 @@ struct FailoverToastBannerView: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let providerName = AccountFailoverProvider(wire: event.fromProvider)?.displayName ?? event.fromProvider
-        let fromLabel = event.fromAccountLabel?.isEmpty == false ? event.fromAccountLabel! : providerName
-        let toLabel = event.toAccountLabel?.isEmpty == false ? event.toAccountLabel! : (event.toProvider.flatMap { AccountFailoverProvider(wire: $0)?.displayName ?? $0 } ?? "백업 계정")
-        let bodyText = (event.body?.isEmpty == false ? event.body : nil) ?? FailoverNoticeCopy.failoverToastBody(provider: providerName, fromAccount: fromLabel, toAccount: toLabel, resetsAt: event.resetsAt)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack {
-                Text(event.title?.isEmpty == false ? event.title! : FailoverNoticeCopy.failoverToastTitle).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
-                Spacer(minLength: 0); StatusPill(text: "자동 전환", tone: .running)
+                Text("\(providerName) 계정 상태 안내").font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
+                Spacer(minLength: 0)
+                StatusPill(text: "확인 필요", tone: .needs)
             }
-            Text(bodyText).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
+            Text(FailoverNoticeCopy.limitReachedBody(provider: providerName, resetsAt: event.resetsAt))
+                .font(AgentFlowFont.xxs)
+                .foregroundStyle(palette.fg2)
             HStack(spacing: AgentFlowSpace.u2) {
                 Spacer(minLength: 0)
                 Button(FailoverNoticeCopy.openSettingsLabel, action: onOpenSettings).buttonStyle(SurfaceSecondaryButtonStyle())
                 Button(FailoverNoticeCopy.dismissLabel, action: onDismiss).buttonStyle(SurfaceSecondaryButtonStyle())
             }
-        }.padding(AgentFlowSpace.u3).frame(maxWidth: .infinity, alignment: .leading).agentFlowCard().accessibilityIdentifier("failover-toast-banner")
+        }
+        .padding(AgentFlowSpace.u3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .agentFlowCard()
+        .accessibilityIdentifier("account-limit-notice-banner")
     }
 }
 
 struct LimitReachedNoticeSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     let notice: ProviderLimitReachedNotice
-    let onEnableAutoSwitch, onOpenSettings, onDismiss: () -> Void
-    @State private var doNotAskAgain = false
+    let onOpenSettings, onDismiss: () -> Void
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let providerDisplay = AccountFailoverProvider(wire: notice.provider)?.displayName ?? notice.provider
-        let title = notice.allBackupsLimited ? FailoverNoticeCopy.allBackupsLimitedTitle(provider: providerDisplay) : "\(providerDisplay) 사용 한도에 도달했습니다"
-        let base = notice.message.isEmpty ? "사용 한도에 도달했습니다." : notice.message
-        let bodyText = notice.allBackupsLimited ? FailoverNoticeCopy.allBackupsLimitedBody(provider: providerDisplay, earliestResetsAt: notice.resetsAt) : (notice.resetsAt?.isEmpty == false ? "\(base)\n초기화 예정: \(notice.resetsAt!)" : base)
         NavigationStack {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Text(title).font(AgentFlowFont.title).foregroundStyle(palette.fg)
-                Text(bodyText).font(AgentFlowFont.body).foregroundStyle(palette.fg2)
-                Text(FailoverNoticeCopy.handoffNotice).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                if !notice.allBackupsLimited {
-                    Toggle(isOn: $doNotAskAgain) {
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
-                            Text(FailoverNoticeCopy.doNotAskAgainLabel(provider: providerDisplay)).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
-                            Text(FailoverNoticeCopy.doNotAskAgainNotice).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
-                        }
-                    }.tint(palette.ember).accessibilityIdentifier("limit-modal-do-not-ask")
-                }
+                Text("\(providerDisplay) 구독 한도에 도달했습니다").font(AgentFlowFont.title).foregroundStyle(palette.fg)
+                Text(FailoverNoticeCopy.limitReachedBody(provider: providerDisplay, resetsAt: notice.resetsAt))
+                    .font(AgentFlowFont.body)
+                    .foregroundStyle(palette.fg2)
                 Spacer(minLength: 0)
                 HStack(spacing: AgentFlowSpace.u2) {
                     Button(FailoverNoticeCopy.dismissLabel, action: onDismiss).buttonStyle(SurfaceSecondaryButtonStyle())
-                    Button(!notice.allBackupsLimited && doNotAskAgain ? "자동 전환 켜기" : FailoverNoticeCopy.openSettingsLabel, action: !notice.allBackupsLimited && doNotAskAgain ? onEnableAutoSwitch : onOpenSettings).buttonStyle(AchromaticPrimaryButtonStyle())
+                    Spacer(minLength: 0)
+                    Button(FailoverNoticeCopy.openSettingsLabel, action: onOpenSettings).buttonStyle(AchromaticPrimaryButtonStyle())
                 }
-            }.padding(AgentFlowSpace.u4).screenBackground(palette).navigationTitle("사용 한도 안내").onChange(of: notice) { _, _ in doNotAskAgain = false }
+            }
+            .padding(AgentFlowSpace.u4)
+            .navigationTitle("구독 한도 안내")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

@@ -10,8 +10,12 @@ import {
   useState,
 } from "react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { useProviderAccountsList } from "@/lib/api/provider-accounts-api";
-import { useSetupStatus } from "@/lib/queries";
+import {
+  effectiveAccountDisplayName,
+  useProviderAccountsList,
+} from "@/lib/api/provider-accounts-api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useOptionalSnapshotData, useSetupStatus } from "@/lib/queries";
 import { matchesCombo, shortcut } from "@/lib/shortcuts";
 import { isCustom, withCustomModels } from "./custom";
 import { EffortColumn, focusEffort } from "./effort-column";
@@ -103,6 +107,11 @@ export function ModelPicker({
 }: ModelPickerProps) {
   const navigate = useNavigate();
   const checks = useSetupStatus({ staleTime: 60_000 }).data?.checks;
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const multiAccountLoginAvailable = isCapabilityAvailable(
+    capabilities,
+    "providers.multi_account_login",
+  );
   const accountsQuery = useProviderAccountsList({ enabled: accounts === undefined });
   const effectiveAccounts = accounts ?? accountsQuery.data?.accounts;
   const [open, setOpen] = useState(false);
@@ -306,7 +315,13 @@ export function ModelPicker({
         <PickerTrigger
           triggerVariant={triggerVariant}
           providerId={shown?.provider ?? null}
-          accountLabel={selectedAccount?.account.label ?? (accountId ? "계정 확인 필요" : null)}
+          accountLabel={
+            selectedAccount
+              ? effectiveAccountDisplayName(selectedAccount, providerAccounts)
+              : accountId
+                ? "계정 확인 필요"
+                : null
+          }
           provider={provider}
           resolved={resolved}
           modelId={shown?.model ?? null}
@@ -428,41 +443,60 @@ export function ModelPicker({
         )}
         {(providerAccounts.length > 1 ||
           (sessionAccount && (accountId || providerAccounts.length > 0))) && (
-          <div className="flex items-center gap-2 border-t border-border bg-muted/20 px-3 py-1.5 text-xs">
-            <span className="shrink-0 text-muted-foreground">계정</span>
-            <select
-              aria-label="프로바이더 계정 선택"
-              value={accountId ?? ""}
-              disabled={sessionAccount?.disabled}
-              onChange={(e) => {
-                const nextAccountId = e.target.value || null;
-                if (sessionAccount) {
-                  if (nextAccountId) sessionAccount.select(nextAccountId);
-                  return;
-                }
-                if (shown) {
-                  commit({ ...shown, accountId: nextAccountId });
-                } else if (tab?.kind === "provider") {
-                  commit({ provider: tab.id, accountId: nextAccountId, model: null, effort: null });
-                }
-              }}
-              className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs text-foreground"
-            >
-              {(!sessionAccount || !accountId) && <option value="">자동 (우선순위)</option>}
-              {accountId && !providerAccounts.some((entry) => entry.account.id === accountId) && (
-                <option disabled value={accountId}>
-                  {selectedAccount?.account.label ?? "계정 확인 필요"}
-                </option>
-              )}
-              {providerAccounts.map((entry) => (
-                <option key={entry.account.id} value={entry.account.id}>
-                  {entry.account.label}
-                  {entry.status.quotaSnapshot.worstRemainingPercent !== null
-                    ? ` (${entry.status.quotaSnapshot.worstRemainingPercent}%)`
-                    : ""}
-                </option>
-              ))}
-            </select>
+          <div className="space-y-[var(--s1u)] border-t border-border bg-muted/20 px-[var(--s3u)] py-[var(--s1_5u)] text-xs">
+            <div className="flex items-center gap-[var(--s2u)]">
+              <span className="shrink-0 text-muted-foreground">계정</span>
+              <select
+                aria-label="프로바이더 계정 선택"
+                value={accountId ?? ""}
+                disabled={sessionAccount?.disabled}
+                onChange={(e) => {
+                  const nextAccountId = e.target.value || null;
+                  if (sessionAccount) {
+                    if (nextAccountId) sessionAccount.select(nextAccountId);
+                    return;
+                  }
+                  if (shown) {
+                    commit({ ...shown, accountId: nextAccountId });
+                  } else if (tab?.kind === "provider") {
+                    commit({
+                      provider: tab.id,
+                      accountId: nextAccountId,
+                      model: null,
+                      effort: null,
+                    });
+                  }
+                }}
+                className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-[var(--s2u)] text-xs text-foreground"
+              >
+                {(!sessionAccount || !accountId) && <option value="">프로젝트 기본 계정</option>}
+                {accountId && !providerAccounts.some((entry) => entry.account.id === accountId) && (
+                  <option disabled value={accountId}>
+                    {selectedAccount
+                      ? effectiveAccountDisplayName(selectedAccount, providerAccounts)
+                      : "계정 확인 필요"}
+                  </option>
+                )}
+                {providerAccounts.map((entry) => {
+                  const displayName = effectiveAccountDisplayName(entry, providerAccounts);
+                  const pct = entry.status.quotaSnapshot.worstRemainingPercent;
+                  const limited = entry.status.quotaSnapshot.status === "limited";
+                  return (
+                    <option key={entry.account.id} value={entry.account.id}>
+                      {displayName}
+                      {limited ? " (한도 도달)" : pct !== null ? ` (${pct}%)` : ""}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
+            {sessionAccount && (
+              <p className="text-xs text-muted-foreground">
+                {multiAccountLoginAvailable
+                  ? "계정을 바꾸면 새 대화가 시작되며 이전 초안은 원래 계정에 보존됩니다."
+                  : "현재 대화에 적용할 계정을 바꿉니다."}
+              </p>
+            )}
           </div>
         )}
         {footer && (

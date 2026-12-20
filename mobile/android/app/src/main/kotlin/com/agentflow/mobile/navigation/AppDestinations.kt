@@ -101,6 +101,10 @@ sealed interface AppDestination : NavKey {
 
     @Immutable
     @Serializable
+    data object PersonalAssistant : AppDestination
+
+    @Immutable
+    @Serializable
     data object QaList : AppDestination
 
     @Immutable

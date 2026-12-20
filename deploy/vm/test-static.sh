@@ -111,6 +111,7 @@ assert_not_grep "server unit does not pass legacy --no-open flag" '--no-open' "$
 assert_not_grep "server unit does not pass legacy --tailscale-mobile flag" '--tailscale-mobile' "$SERVER_UNIT"
 assert_grep "server unit Restart=always" '^Restart=always$' "$SERVER_UNIT"
 assert_not_grep "server unit does not enable remoteAccess" 'AFDESK_REMOTE_ACCESS' "$SERVER_UNIT"
+assert_not_grep "server unit has no plaintext AFDESK_VAULT_KEY fallback" 'AFDESK_VAULT_KEY' "$SERVER_UNIT"
 if [ ! -e "$SCRIPT_DIR/systemd/user/afdesk-runner.service" ]; then
   pass "legacy afdesk-runner.service is removed"
 else
@@ -430,6 +431,17 @@ for addr in '100.64.10.5' '[fd7a:115c:a1e0::1]'; do
     pass "check-sockets.sh: rejects unverified PeerAPI listener $addr"
   fi
 done
+
+# 10. PA19 (#2017) dedicated server operations documentation contract.
+VM_README="$SCRIPT_DIR/README.md"
+assert_grep "README.md covers PA19 deployment prerequisites" 'Deployment Prerequisites' "$VM_README"
+assert_grep "README.md covers PA19 always-on cost items" 'Always-On Cost Items' "$VM_README"
+assert_grep "README.md covers PA19 status observability" '/api/personal-connections/host/status' "$VM_README"
+assert_grep "README.md covers PA19 single active host switch" 'Single Active Host Switch' "$VM_README"
+assert_grep "README.md covers PA19 missed-run policy" 'Missed-Run Policy' "$VM_README"
+assert_grep "README.md covers PA19 estop, rollback & data deletion" 'Emergency Stop.*Data Deletion' "$VM_README"
+assert_grep "README.md distinguishes static checks vs live restore measurements" 'Static Checks vs Live Restore Measurements' "$VM_README"
+assert_grep "README.md forbids plaintext AFDESK_VAULT_KEY fallback" 'plaintext_env_fallback_forbidden' "$VM_README"
 
 echo "Summary: passed=$PASS_COUNT failed=$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

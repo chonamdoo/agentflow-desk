@@ -27,7 +27,8 @@
 - `project_materials_output.txt`: `project_materials_model`의 출력이다.
 - [수신자별 답장 모델](room_delivery.md)은 #1744의 역순·부분 답장과 중복·연쇄 종료를 검사한다.
 - [방 발신자 모델](room_sender.md)은 #1743의 발신자 표시, 소유자 자동 실행 분기, 승인 권한을 분리한다.
-- `coverage.tsv`: 전체 15개 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
+- [개인 계정 모델](personal_access.md)은 #1999의 철회 후 응답, 승인 중복 사용과 웹 로그인 인계를 검사한다.
+- `coverage.tsv`: 등록된 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
 ## 실행
@@ -51,6 +52,7 @@ diff /tmp/sb.txt design/model/swarm_board_output.txt && echo SAME
 cargo run --release --manifest-path design/model/Cargo.toml --bin project_materials_model | diff -u - design/model/project_materials_output.txt && echo SAME
 cargo run --locked --release --manifest-path design/model/Cargo.toml --bin room_delivery_model | diff -u - design/model/room_delivery_output.txt
 cargo run --release --manifest-path design/model/Cargo.toml --bin room_sender_model | diff -u - design/model/room_sender_output.txt
+cargo run --release --manifest-path design/model/Cargo.toml --bin personal_access_model | diff -u - design/model/personal_access_output.txt
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
@@ -412,7 +414,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin project_materi
 
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
-`design/model/coverage.tsv`가 저장소의 모든 15개 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
+`design/model/coverage.tsv`가 등록된 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
 
 ```sh
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
@@ -440,6 +442,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `project_materials_model` | `4abb62ac1` | #1687 백업 메모리 복원 요청 추가. 프로젝트 자료 경로는 유지한다. |
 | `room_delivery_model` | `8ebd64997` | #1744 [원문과 수신자별 답장](room_delivery.md). 도착 순서에 의존하거나 접수를 완료로 보는 결함을 변이로 보존한다. |
 | `room_sender_model` | `460a2fa5f` | #1743 [방 발신자](room_sender.md). 현행 본문 판정은 변이로 보존한다. 두 대안은 계약 개정 전이다. |
+| `personal_access_model` | `00e45a5f7` | #1999 [개인 계정 조회와 권한 철회](personal_access.md). `execute_steps`, `claim_outbound_send_approval`, `bot_slot`의 현재 경계와 확장 계약을 구분한다. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 

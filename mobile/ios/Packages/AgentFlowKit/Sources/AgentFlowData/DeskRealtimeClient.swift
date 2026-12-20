@@ -7,6 +7,7 @@ public enum DeskRealtimeFrameParser {
     private struct WsEventsFrame: Decodable {
         let type: String?
         let seq: Int64?
+        let connectionId: String?
         let events: [WsEventEnvelope]?
     }
 
@@ -74,12 +75,30 @@ public enum DeskRealtimeFrameParser {
         let haltReason: String?
     }
 
-    public static func helloSequence(from data: Data) -> Int64? {
+    public struct HelloFrame: Sendable, Equatable {
+        public let seq: Int64
+        public let connectionId: String?
+
+        public init(seq: Int64, connectionId: String?) {
+            self.seq = seq
+            self.connectionId = connectionId
+        }
+    }
+
+    public static func helloFrame(from data: Data) -> HelloFrame? {
         guard let frame = try? JSONDecoder().decode(WsEventsFrame.self, from: data),
-              frame.type == "hello" else {
+              frame.type == "hello",
+              let seq = frame.seq else {
             return nil
         }
-        return frame.seq
+        return HelloFrame(
+            seq: seq,
+            connectionId: RealtimeConnectionIdStore.sanitize(frame.connectionId)
+        )
+    }
+
+    public static func helloSequence(from data: Data) -> Int64? {
+        helloFrame(from: data)?.seq
     }
 
     public static func isResyncRequired(from data: Data) -> Bool {
@@ -592,12 +611,15 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     private let profileStore: RemoteProfileStore
     private let webSocketFactory: @Sendable (URLRequest) -> any DeskWebSocketConnection
     private let retrySleep: @Sendable (Double) async -> Void
+    private let connectionIdStore: RealtimeConnectionIdStore?
 
     public init(
         profileStore: RemoteProfileStore,
-        session: URLSession = URLSessionAgUiStreamClient.makeStreamSession()
+        session: URLSession = URLSessionAgUiStreamClient.makeStreamSession(),
+        connectionIdStore: RealtimeConnectionIdStore? = nil
     ) {
         self.profileStore = profileStore
+        self.connectionIdStore = connectionIdStore
         self.webSocketFactory = { request in
             URLSessionDeskWebSocketConnection(session.webSocketTask(with: request))
         }
@@ -609,11 +631,13 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
     init(
         profileStore: RemoteProfileStore,
         webSocketFactory: @escaping @Sendable (URLRequest) -> any DeskWebSocketConnection,
-        retrySleep: @escaping @Sendable (Double) async -> Void = { _ in }
+        retrySleep: @escaping @Sendable (Double) async -> Void = { _ in },
+        connectionIdStore: RealtimeConnectionIdStore? = nil
     ) {
         self.profileStore = profileStore
         self.webSocketFactory = webSocketFactory
         self.retrySleep = retrySleep
+        self.connectionIdStore = connectionIdStore
     }
 
     public static func webSocketURL(for profile: RemoteHostProfile) -> URL? {
@@ -650,7 +674,8 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
             },
             onDisconnect: {
                 .disconnected(sessionId: sessionId)
-            }
+            },
+            trackConnectionId: true
         ) { data, cursor in
             DeskRealtimeFrameParser.parseSessionEvents(from: data, sessionId: sessionId, cursor: &cursor)
         }
@@ -737,19 +762,28 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         onResync: (@Sendable () -> Element)? = nil,
         onDisconnect: (@Sendable () -> Element)? = nil,
         emitResyncOnInitialHello: Bool = false,
+        trackConnectionId: Bool = false,
         decode: @escaping @Sendable (Data, inout DeskRealtimeFrameParser.SessionCursor) -> [Element]
     ) -> AsyncStream<Element> {
         let profileStore = self.profileStore
         let webSocketFactory = self.webSocketFactory
         let retrySleep = self.retrySleep
+        let connectionIdStore = trackConnectionId ? self.connectionIdStore : nil
+        let streamOwner = UUID()
         return AsyncStream { continuation in
             let task = Task {
+                defer {
+                    connectionIdStore?.clear(owner: streamOwner)
+                }
                 var reconnectState = DeskRealtimeReconnectState()
                 var cursor = DeskRealtimeFrameParser.SessionCursor()
                 var needsReconnectResync = false
+                var lastConnectionId: String?
                 while !Task.isCancelled {
+                    connectionIdStore?.clear(owner: streamOwner)
                     guard let profile = await profileStore.activeProfile(),
                           let wsURL = Self.webSocketURL(for: profile) else {
+                        lastConnectionId = nil
                         if !needsReconnectResync, let disconnectItem = onDisconnect?() {
                             needsReconnectResync = true
                             continuation.yield(disconnectItem)
@@ -778,10 +812,34 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                             @unknown default:
                                 continue
                             }
-                            if let headSeq = DeskRealtimeFrameParser.helloSequence(from: data) {
+                            if let hello = DeskRealtimeFrameParser.helloFrame(from: data) {
+                                let headSeq = hello.seq
                                 let previous = reconnectState.lastSeenSeq
                                 let decision = reconnectState.handleHello(headSeq: headSeq)
-                                let shouldResync = emitResyncOnInitialHello || decision.shouldResync || needsReconnectResync
+                                let nextConnectionId: String?
+                                if trackConnectionId && profile.scope == .standard {
+                                    if let connectionIdStore {
+                                        nextConnectionId = connectionIdStore.set(
+                                            hello.connectionId,
+                                            baseURL: profile.baseURL,
+                                            owner: streamOwner,
+                                            onInvalidate: {
+                                                socket.cancel(with: .goingAway, reason: nil)
+                                            }
+                                        )
+                                    } else {
+                                        nextConnectionId = hello.connectionId
+                                    }
+                                } else {
+                                    connectionIdStore?.clear(owner: streamOwner)
+                                    nextConnectionId = nil
+                                }
+                                let receivedNewConnectionId = nextConnectionId != nil && nextConnectionId != lastConnectionId
+                                lastConnectionId = nextConnectionId
+                                let shouldResync = emitResyncOnInitialHello
+                                    || decision.shouldResync
+                                    || needsReconnectResync
+                                    || receivedNewConnectionId
                                 cursor.resume(from: headSeq, subscribingFrom: decision.subscribeFromSeq, previous: previous)
                                 let subscribePayload = #"{"type":"subscribe","fromSeq":\#(decision.subscribeFromSeq)}"#
                                 if emitResyncOnInitialHello {
@@ -808,6 +866,8 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                             }
                         }
                     } catch {
+                        connectionIdStore?.clear(owner: streamOwner)
+                        lastConnectionId = nil
                         socket.cancel(with: .goingAway, reason: nil)
                         if !Task.isCancelled, !needsReconnectResync, let disconnectItem = onDisconnect?() {
                             needsReconnectResync = true
@@ -815,6 +875,8 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                         }
                     }
 
+                    connectionIdStore?.clear(owner: streamOwner)
+                    lastConnectionId = nil
                     socket.cancel(with: .normalClosure, reason: nil)
                     if Task.isCancelled { break }
                     let delaySeconds = reconnectState.recordFailureDelaySeconds()
@@ -823,6 +885,7 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
                 continuation.finish()
             }
             continuation.onTermination = { _ in
+                connectionIdStore?.clear(owner: streamOwner)
                 task.cancel()
             }
         }

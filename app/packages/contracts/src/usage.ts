@@ -414,6 +414,11 @@ export const RateLimitsResponse = z.object({
           observedAt: z.string().nullable(),
           resetsAt: z.string().nullable(),
           windowId: z.string().nullable(),
+          dataSource: z.string().nullable().optional(),
+          fetchedAt: z.string().nullable().optional(),
+          nextFetchAllowedAt: z.string().nullable().optional(),
+          validity: z.string().nullable().optional(),
+          unavailableReason: z.string().nullable().optional(),
         }),
       ),
     })

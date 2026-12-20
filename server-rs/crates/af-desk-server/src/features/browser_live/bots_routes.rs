@@ -227,6 +227,23 @@ async fn handle_get_state(
         Ok(p) => p,
         Err(err) => return db_error_response(err, b1),
     };
+    if manager.has_active_handoff_for_bot(&policy.bot_id) {
+        return json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "botId": policy.bot_id,
+                "open": false,
+                "handoffActive": true,
+                "url": "",
+                "origin": "",
+                "activeWall": null,
+                "latestArtifactId": null,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
     let slot = manager.bot_slot(&policy.bot_id).await;
     let guard = slot.lock().await;
     let payload = match guard.as_ref() {
@@ -316,6 +333,13 @@ async fn handle_action(
         .map(ToString::to_string);
     let slot = manager.bot_slot(&policy.bot_id).await;
     let mut guard = slot.lock().await;
+    if manager.record_blocked_non_owner_input_if_handoff(&policy.bot_id) {
+        return ctx.err(
+            StatusCode::CONFLICT,
+            "handoff_active",
+            "Bot browser actions are blocked while owner direct login handoff is active",
+        );
+    }
     let run_state = if let Some(ref rid) = run_id {
         let b_clone = policy.bot_id.clone();
         let r_clone = rid.clone();
@@ -798,7 +822,7 @@ async fn handle_detected_wall(
     }))
 }
 
-fn detect_wall_from_inspection(inspection: &PageInspection) -> Option<WallDetection> {
+pub(super) fn detect_wall_from_inspection(inspection: &PageInspection) -> Option<WallDetection> {
     let has_password_field = inspection
         .sensitive_fields
         .iter()
@@ -820,7 +844,7 @@ fn detect_wall_from_inspection(inspection: &PageInspection) -> Option<WallDetect
     })
 }
 
-async fn capture_and_save_redacted_screenshot(
+pub(super) async fn capture_and_save_redacted_screenshot(
     manager: &LiveBrowserManager,
     bot_id: &str,
     sess: &super::BotBrowserSession,

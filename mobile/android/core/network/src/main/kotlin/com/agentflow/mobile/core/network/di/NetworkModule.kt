@@ -2,12 +2,14 @@ package com.agentflow.mobile.core.network.di
 
 import com.agentflow.mobile.core.agui.AgUiSseClient
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
+import com.agentflow.mobile.core.network.api.PersonalAssistApi
 import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
 import com.agentflow.mobile.core.network.api.ReplyStyleApi
 import com.agentflow.mobile.core.network.api.ReviewConfigApi
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import dagger.Module
 import dagger.Provides
@@ -129,11 +131,22 @@ object NetworkModule {
 
     @Provides
     @Singleton
+    fun providePersonalAssistApi(retrofit: Retrofit): PersonalAssistApi =
+        retrofit.create(PersonalAssistApi::class.java)
+
+    @Provides
+    @Singleton
     fun provideAgUiSseClient(okHttpClient: OkHttpClient): AgUiSseClient =
         AgUiSseClient(okHttpClient)
 
     @Provides
     @Singleton
-    fun provideDeskRealtimeClient(okHttpClient: OkHttpClient): DeskRealtimeClient =
-        DeskRealtimeClient(okHttpClient)
+    fun provideDeskRealtimeClient(
+        okHttpClient: OkHttpClient,
+        connectionIdStore: RealtimeConnectionIdStore,
+    ): DeskRealtimeClient =
+        DeskRealtimeClient(
+            httpClient = okHttpClient,
+            connectionIdStore = connectionIdStore,
+        )
 }

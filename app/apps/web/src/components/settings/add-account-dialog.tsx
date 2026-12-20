@@ -1,4 +1,10 @@
-import type { AccountAuthMode, HostDeploymentKind, ProviderKind } from "@codeden/contracts";
+import type {
+  AccountAuthMode,
+  HostDeploymentKind,
+  ProviderAccountWithStatus,
+  ProviderInfo,
+  ProviderKind,
+} from "@codeden/contracts";
 import { useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -12,14 +18,18 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { useClient } from "@/lib/api";
+import {
+  ACCOUNT_ALIAS_MAX_LEN,
+  normalizeAccountFailoverProvider,
+  validateAccountAlias,
+} from "@/lib/api/provider-accounts-api";
 import { formatProviderAccountMutationError } from "./provider-accounts";
 
-const PROVIDER_KIND_OPTIONS: Array<{ readonly value: ProviderKind; readonly label: string }> = [
-  { value: "claude", label: "Claude" },
+const FALLBACK_PROVIDER_OPTIONS: Array<{ readonly value: ProviderKind; readonly label: string }> = [
   { value: "codex", label: "Codex" },
-  { value: "agy", label: "Antigravity (agy)" },
+  { value: "claude", label: "Claude" },
+  { value: "agy", label: "AGY" },
   { value: "opencode", label: "OpenCode" },
-  { value: "cursor", label: "Cursor" },
   { value: "gemini", label: "Gemini CLI" },
   { value: "ollama", label: "Ollama (로컬)" },
   { value: "lmstudio", label: "LM Studio (로컬)" },
@@ -30,16 +40,25 @@ export function AddAccountDialog({
   open,
   onOpenChange,
   hostKind,
+  initialProvider,
+  providers,
+  existingAccounts = [],
+  multiAccountLoginAvailable = true,
   onCreated,
 }: {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly hostKind: HostDeploymentKind;
-  readonly onCreated: () => void;
+  readonly initialProvider?: ProviderKind;
+  readonly providers?: readonly ProviderInfo[];
+  readonly existingAccounts?: readonly ProviderAccountWithStatus[];
+  readonly multiAccountLoginAvailable?: boolean;
+  readonly onCreated: (created?: ProviderAccountWithStatus) => void;
 }) {
   const client = useClient();
-  const [providerKind, setProviderKind] = useState<ProviderKind>("claude");
-  const [label, setLabel] = useState("");
+  const [providerKind, setProviderKind] = useState<ProviderKind>(initialProvider ?? "codex");
+  const [aliasInput, setAliasInput] = useState("");
+  const [aliasError, setAliasError] = useState<string | null>(null);
   const [authMode, setAuthMode] = useState<AccountAuthMode>(
     hostKind === "cloud_vm" ? "api_key" : "subscription_cli",
   );
@@ -47,37 +66,68 @@ export function AddAccountDialog({
   const [endpointUrl, setEndpointUrl] = useState("");
   const [busy, setBusy] = useState(false);
 
-  const isLocalHttp = providerKind === "ollama" || providerKind === "lmstudio";
-  const needsEndpoint = isLocalHttp || providerKind === "openai_compat";
+  const effectiveProvider = initialProvider ?? providerKind;
+  const normalizedProvider = normalizeAccountFailoverProvider(effectiveProvider);
+  const sameProviderAccounts = existingAccounts.filter(
+    (entry) =>
+      entry.account.archivedAt === null &&
+      normalizeAccountFailoverProvider(entry.account.providerKind) === normalizedProvider,
+  );
+  const descriptor = providers?.find(
+    (entry) => normalizeAccountFailoverProvider(entry.id) === normalizedProvider,
+  );
+  const multiProfileSupported =
+    (multiAccountLoginAvailable &&
+      (descriptor === undefined ? true : descriptor.capabilities.isolatedMultiProfile === true)) ||
+    sameProviderAccounts.length === 0;
+  const officialLoginSupported =
+    descriptor === undefined ? true : descriptor.capabilities.officialLogin !== false;
+  const isLocalHttp = effectiveProvider === "ollama" || effectiveProvider === "lmstudio";
+  const needsEndpoint = isLocalHttp || effectiveProvider === "openai_compat";
+  const defaultPlaceholder = `계정 ${sameProviderAccounts.length + 1}`;
+  const providerOptions: Array<{ readonly value: ProviderKind; readonly label: string }> =
+    providers && providers.length > 0
+      ? providers.map((p) => ({ value: p.id, label: p.displayName }))
+      : FALLBACK_PROVIDER_OPTIONS;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedLabel = label.trim();
-    if (!trimmedLabel) {
-      toast.error("계정 이름을 입력하세요.");
+    const validation = validateAccountAlias(aliasInput, null, sameProviderAccounts);
+    if (!validation.ok) {
+      setAliasError(validation.message);
       return;
     }
-    if (authMode === "api_key" && !apiKey.trim()) {
+    setAliasError(null);
+    if (authMode === "api_key" && !isLocalHttp && !apiKey.trim()) {
       toast.error("API 키를 입력하세요.");
+      return;
+    }
+    const resolvedAuthMode: AccountAuthMode = isLocalHttp ? "local_none" : authMode;
+    if (resolvedAuthMode === "subscription_cli" && !multiProfileSupported) {
+      toast.error("이 서비스는 현재 환경에서 다중 프로필 추가를 지원하지 않습니다.");
       return;
     }
     setBusy(true);
     try {
-      const resolvedAuthMode: AccountAuthMode = isLocalHttp ? "local_none" : authMode;
-      await client.providerAccounts.create({
-        providerKind,
-        label: trimmedLabel,
+      const created = await client.providerAccounts.create({
+        providerKind: effectiveProvider,
+        ...(validation.alias ? { label: validation.alias, displayAlias: validation.alias } : {}),
         authMode: resolvedAuthMode,
         ...(resolvedAuthMode === "subscription_cli" ? { profileIsolation: "isolated_dir" } : {}),
-        ...(authMode === "api_key" && !isLocalHttp ? { apiKey: apiKey.trim() } : {}),
+        ...(resolvedAuthMode === "api_key" ? { apiKey: apiKey.trim() } : {}),
         ...(needsEndpoint && endpointUrl.trim() ? { endpointUrl: endpointUrl.trim() } : {}),
       });
       setApiKey("");
-      setLabel("");
+      setAliasInput("");
       setEndpointUrl("");
-      onCreated();
+      setAliasError(null);
+      onCreated(created);
       onOpenChange(false);
-      toast.success("프로바이더 계정이 추가되었습니다.");
+      toast.success(
+        resolvedAuthMode === "subscription_cli"
+          ? "계정 프로필을 만들었습니다. 호스트에서 공식 CLI 로그인을 마친 뒤 상태를 확인하세요."
+          : "프로바이더 계정이 추가되었습니다.",
+      );
     } catch (error) {
       toast.error(formatProviderAccountMutationError(error, "계정을 추가하지 못했습니다."));
     } finally {
@@ -89,70 +139,105 @@ export function AddAccountDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md" data-testid="add-account-dialog">
         <DialogHeader>
-          <DialogTitle>프로바이더 계정 추가</DialogTitle>
+          <DialogTitle>계정 추가</DialogTitle>
           <DialogDescription>
-            새 CLI 로그인 프로필은 격리된 폴더에 저장되며 기존 로그인 상태를 덮어쓰지 않습니다.
+            호스트의 공식 CLI로 로그인하며, 서버가 실제 계정 신원을 확인하기 전에는 연결됨으로
+            표시하지 않습니다.
           </DialogDescription>
         </DialogHeader>
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
+        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-[var(--s3u)]">
           {hostKind === "cloud_vm" && (
-            <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-              클라우드 서버 환경에서는 API 키 방식을 권장합니다. 브라우저 기반 CLI 로그인은 로컬
-              기기에서 사용하세요.
+            <p className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground">
+              원격 호스트 환경에서는 API 키 방식을 우선 권장합니다. 브라우저 기반 공식 CLI 로그인은
+              로컬 호스트에서 실행하세요.
             </p>
           )}
-          <label className="block space-y-1 text-xs">
-            <span className="font-medium text-foreground">프로바이더</span>
-            <select
-              aria-label="프로바이더"
-              value={providerKind}
-              onChange={(e) => {
-                const next = e.target.value as ProviderKind;
-                setProviderKind(next);
-                if (next === "ollama" || next === "lmstudio") {
-                  setAuthMode("local_none");
-                } else if (next === "openai_compat") {
-                  setAuthMode("api_key");
-                } else if (authMode === "local_none") {
-                  setAuthMode(hostKind === "cloud_vm" ? "api_key" : "subscription_cli");
-                }
-              }}
-              className="h-9 w-full rounded-md border border-border bg-background px-2.5 text-sm text-foreground"
-            >
-              {PROVIDER_KIND_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label htmlFor="add-account-label" className="block space-y-1 text-xs">
-            <span className="font-medium text-foreground">계정 이름</span>
+          {!initialProvider && (
+            <label className="block space-y-[var(--s1u)] text-xs">
+              <span className="font-medium text-foreground">서비스</span>
+              <select
+                aria-label="서비스"
+                value={providerKind}
+                onChange={(e) => {
+                  const next = e.target.value as ProviderKind;
+                  setProviderKind(next);
+                  setAliasError(null);
+                  if (next === "ollama" || next === "lmstudio") {
+                    setAuthMode("local_none");
+                  } else if (next === "openai_compat") {
+                    setAuthMode("api_key");
+                  } else if (authMode === "local_none") {
+                    setAuthMode(hostKind === "cloud_vm" ? "api_key" : "subscription_cli");
+                  }
+                }}
+                className="h-9 w-full rounded-md border border-border bg-background px-[var(--s2_5u)] text-sm text-foreground"
+              >
+                {providerOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <label htmlFor="add-account-label" className="block space-y-[var(--s1u)] text-xs">
+            <span className="font-medium text-foreground">별칭 (선택)</span>
             <Input
               id="add-account-label"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              placeholder="예: Claude 회사, Codex 보조"
+              maxLength={ACCOUNT_ALIAS_MAX_LEN}
+              value={aliasInput}
+              onChange={(e) => {
+                setAliasInput(e.target.value);
+                if (aliasError) setAliasError(null);
+              }}
+              placeholder={defaultPlaceholder}
             />
+            <span className="block text-xs text-muted-foreground">
+              비워 두면 ‘{defaultPlaceholder}’으로 표시합니다. 별칭은 표시 전용이며 로그인이나 계정
+              ID에 쓰지 않습니다.
+            </span>
+            {aliasError && (
+              <span role="alert" className="block text-xs text-[var(--failed)]">
+                {aliasError}
+              </span>
+            )}
           </label>
           {!isLocalHttp && (
-            <label className="block space-y-1 text-xs">
+            <label className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">인증 방식</span>
               <select
                 aria-label="인증 방식"
                 value={authMode}
                 onChange={(e) => setAuthMode(e.target.value as AccountAuthMode)}
-                className="h-9 w-full rounded-md border border-border bg-background px-2.5 text-sm text-foreground"
+                className="h-9 w-full rounded-md border border-border bg-background px-[var(--s2_5u)] text-sm text-foreground"
               >
-                <option value="subscription_cli" disabled={hostKind === "cloud_vm"}>
-                  CLI 구독 로그인 {hostKind === "cloud_vm" ? "(로컬 전용)" : "(격리 프로필)"}
+                <option
+                  value="subscription_cli"
+                  disabled={
+                    hostKind === "cloud_vm" || !officialLoginSupported || !multiProfileSupported
+                  }
+                >
+                  공식 CLI 구독 로그인{" "}
+                  {hostKind === "cloud_vm"
+                    ? "(로컬 전용)"
+                    : !multiProfileSupported
+                      ? "(단일 호스트 로그인만 지원)"
+                      : "(격리 프로필)"}
                 </option>
                 <option value="api_key">API 키 (소유자 전용 0600 저장)</option>
               </select>
             </label>
           )}
+          {!isLocalHttp && authMode === "subscription_cli" && !multiProfileSupported && (
+            <p
+              role="status"
+              className="rounded-md border border-border bg-muted/40 px-[var(--s3u)] py-[var(--s2u)] text-xs text-muted-foreground"
+            >
+              공식 CLI에서 독립 다중 프로필 격리가 확인되기 전에는 여러 계정을 등록할 수 없습니다.
+            </p>
+          )}
           {authMode === "api_key" && !isLocalHttp && (
-            <label htmlFor="add-account-apikey" className="block space-y-1 text-xs">
+            <label htmlFor="add-account-apikey" className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">API 키</span>
               <Input
                 id="add-account-apikey"
@@ -165,7 +250,7 @@ export function AddAccountDialog({
             </label>
           )}
           {needsEndpoint && (
-            <label htmlFor="add-account-endpoint" className="block space-y-1 text-xs">
+            <label htmlFor="add-account-endpoint" className="block space-y-[var(--s1u)] text-xs">
               <span className="font-medium text-foreground">엔드포인트 URL</span>
               <Input
                 id="add-account-endpoint"
@@ -179,7 +264,12 @@ export function AddAccountDialog({
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               취소
             </Button>
-            <Button type="submit" disabled={busy}>
+            <Button
+              type="submit"
+              disabled={
+                busy || (authMode === "subscription_cli" && !isLocalHttp && !multiProfileSupported)
+              }
+            >
               {busy ? "추가 중…" : "추가"}
             </Button>
           </DialogFooter>

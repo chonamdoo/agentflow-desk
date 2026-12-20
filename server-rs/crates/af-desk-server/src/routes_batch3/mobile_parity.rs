@@ -1040,6 +1040,7 @@ async fn handle_estop_post(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
         .and_then(Value::as_bool)
         .unwrap_or(true);
     if enabled {
+        ctx.b2.personal_device_queries.revoke_all();
         return match crate::policy_shadow::activate_estop_and_sweep(ctx.db, ctx.state, ctx.realtime)
             .await
         {

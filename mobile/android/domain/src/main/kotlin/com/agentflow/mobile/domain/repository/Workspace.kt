@@ -17,7 +17,12 @@ sealed interface WorkspaceEdit {
     data class Defaults(val project: String, val branch: String, val selection: ChatModelOption?, val changeModel: Boolean) : WorkspaceEdit
     data class Vision(val project: String, val text: String) : WorkspaceEdit
     data class Git(val project: String, val disconnect: Boolean) : WorkspaceEdit
-    data class Start(val project: RegisteredProject, val title: String) : WorkspaceEdit
+    data class Start(
+        val project: RegisteredProject,
+        val title: String,
+        val provider: String? = null,
+        val accountId: String? = null,
+    ) : WorkspaceEdit
     data class Rename(val session: String, val title: String) : WorkspaceEdit
     data class Archive(val session: String, val restore: Boolean) : WorkspaceEdit
     data class DailyAlert(val limit: Double) : WorkspaceEdit

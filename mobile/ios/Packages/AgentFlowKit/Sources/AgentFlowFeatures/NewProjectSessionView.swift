@@ -27,6 +27,16 @@ public protocol NewProjectSessionClient: Sendable {
         quoteRefs: [QuoteRef],
         excludeMemoryIds: [String]
     ) async throws -> ProjectSessionSummary
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String],
+        provider: String?,
+        accountId: String?
+    ) async throws -> ProjectSessionSummary
 }
 
 public extension NewProjectSessionClient {
@@ -43,6 +53,26 @@ public extension NewProjectSessionClient {
             prompt: prompt,
             attachments: attachments,
             requestId: requestId
+        )
+    }
+
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String],
+        provider: String?,
+        accountId: String?
+    ) async throws -> ProjectSessionSummary {
+        try await createGeneralSession(
+            projectId: projectId,
+            prompt: prompt,
+            attachments: attachments,
+            requestId: requestId,
+            quoteRefs: quoteRefs,
+            excludeMemoryIds: excludeMemoryIds
         )
     }
 }
@@ -105,6 +135,28 @@ struct LiveNewProjectSessionClient: NewProjectSessionClient {
             requestId: requestId,
             quoteRefs: quoteRefs,
             excludeMemoryIds: excludeMemoryIds
+        )
+    }
+
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String],
+        provider: String?,
+        accountId: String?
+    ) async throws -> ProjectSessionSummary {
+        try await workspace.createGeneralSession(
+            projectId: projectId,
+            prompt: prompt,
+            attachments: attachments,
+            requestId: requestId,
+            quoteRefs: quoteRefs,
+            excludeMemoryIds: excludeMemoryIds,
+            provider: provider,
+            accountId: accountId
         )
     }
 }
@@ -454,7 +506,9 @@ public final class NewProjectSessionViewModel {
         canCompose: Bool,
         client: (any NewProjectSessionClient)?,
         quoteRefs: [QuoteRef] = [],
-        excludeMemoryIds: [String] = []
+        excludeMemoryIds: [String] = [],
+        provider: String? = nil,
+        accountId: String? = nil
     ) async -> ProjectSessionSummary? {
         guard !isSending else { return nil }
         let submittedRawDraft = draftText
@@ -515,7 +569,9 @@ public final class NewProjectSessionViewModel {
                 attachments: submittedAttachments,
                 requestId: UUID().uuidString,
                 quoteRefs: quoteRefs,
-                excludeMemoryIds: excludeMemoryIds
+                excludeMemoryIds: excludeMemoryIds,
+                provider: provider,
+                accountId: accountId
             )
             if contextGeneration != startContextGeneration {
                 if draftsByScope[submittedScope] == submittedRawDraft {
@@ -576,6 +632,7 @@ public struct NewProjectSessionView: View {
     private let hostMode: HostMode?
     private let customClient: (any NewProjectSessionClient)?
     private let customRecallClient: (any ConversationRecallClientProtocol)?
+    private let selectedNewChatAccounts: [AccountFailoverProvider: String]
     private let onManageMemories: (() -> Void)?
     private let onCreatedSession: (ProjectSessionSummary) -> Void
     private let onOpenExistingSession: (String, String, String, String?) -> Void
@@ -597,6 +654,7 @@ public struct NewProjectSessionView: View {
         hostMode: HostMode? = nil,
         client: (any NewProjectSessionClient)? = nil,
         recallClient: (any ConversationRecallClientProtocol)? = nil,
+        selectedNewChatAccounts: [AccountFailoverProvider: String] = [:],
         onManageMemories: (() -> Void)? = nil,
         onCreatedSession: @escaping (ProjectSessionSummary) -> Void,
         onOpenExistingSession: @escaping (String, String, String, String?) -> Void
@@ -609,6 +667,7 @@ public struct NewProjectSessionView: View {
         self.hostMode = hostMode
         self.customClient = client
         self.customRecallClient = recallClient
+        self.selectedNewChatAccounts = selectedNewChatAccounts
         self.onManageMemories = onManageMemories
         self.onCreatedSession = onCreatedSession
         self.onOpenExistingSession = onOpenExistingSession
@@ -793,6 +852,7 @@ public struct NewProjectSessionView: View {
                         get: { viewModel.draftText },
                         set: { viewModel.draftText = $0 }
                     ),
+                    voiceContext: [projectId, connection.state.activeProfile?.id],
                     placeholder: "프로젝트에서 진행할 일을 입력하세요",
                     compactPlaceholder: "작업 입력",
                     isSending: viewModel.isSending || recallController.isVerifyingQuotes,
@@ -1150,6 +1210,21 @@ public struct NewProjectSessionView: View {
                   projectId == startProjectId else {
                 return
             }
+            let resolvedAccountOverride: (provider: String?, accountId: String?) = {
+                guard connection.state.canEditWorkspace else { return (nil, nil) }
+                let project = projectsStore?.state.projects.first { $0.id == startProjectId }
+                if let rawProvider = project?.defaultProvider,
+                   let provider = AccountFailoverProvider(wire: rawProvider),
+                   let accountId = selectedNewChatAccounts[provider] {
+                    return (rawProvider, accountId)
+                }
+                if project?.defaultProvider == nil,
+                   selectedNewChatAccounts.count == 1,
+                   let only = selectedNewChatAccounts.first {
+                    return (only.key.rawValue, only.value)
+                }
+                return (nil, nil)
+            }()
             if let created = await viewModel.submitExplicitSend(
                 projectId: startProjectId,
                 hostId: startHostId,
@@ -1157,7 +1232,9 @@ public struct NewProjectSessionView: View {
                 canCompose: canCompose,
                 client: activeClient,
                 quoteRefs: verifiedQuoteRefs,
-                excludeMemoryIds: verifiedExcludes
+                excludeMemoryIds: verifiedExcludes,
+                provider: resolvedAccountOverride.provider,
+                accountId: resolvedAccountOverride.accountId
             ) {
                 recallController.clearQuotesAfterSend()
                 onCreatedSession(created)

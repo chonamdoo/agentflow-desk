@@ -295,6 +295,7 @@ pub enum RealtimeNotice {
     RoomProgress(RoomProgressEvent),
     HeartbeatAck,
     HeartbeatMissed,
+    ConnectionBound,
     ConnectionChanged(ConnectionState),
     ServerError {
         code: Option<String>,
@@ -310,6 +311,7 @@ pub struct RealtimeHandle {
     notice_tx: broadcast::Sender<RealtimeNotice>,
     shutdown_tx: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
+    client: DeskClient,
     gate: SessionGate,
     snapshot_epoch: Arc<AtomicU64>,
     applied_capabilities_epoch: Arc<AtomicU64>,
@@ -381,6 +383,7 @@ impl RealtimeHandle {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+        self.client.clear_ws_connection_id();
     }
 }
 
@@ -390,6 +393,7 @@ impl Drop for RealtimeHandle {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        self.client.clear_ws_connection_id();
     }
 }
 
@@ -452,6 +456,7 @@ impl RealtimeClient {
             notice_tx,
             shutdown_tx,
             task: Some(task),
+            client: self.client.clone(),
             gate: self.client.gate().clone(),
             snapshot_epoch,
             applied_capabilities_epoch,
@@ -479,8 +484,10 @@ impl RealtimeLoop {
                 break;
             }
 
+            self.client.clear_ws_connection_id();
             self.set_connection(ConnectionState::Connecting);
             let connected = self.run_single_connection().await;
+            self.client.clear_ws_connection_id();
             if *self.shutdown_rx.borrow() || self.client.gate().is_revoked() {
                 break;
             }
@@ -502,6 +509,7 @@ impl RealtimeLoop {
             attempt = attempt.saturating_add(1);
         }
 
+        self.client.clear_ws_connection_id();
         self.set_connection(ConnectionState::Disconnected);
     }
 
@@ -630,11 +638,23 @@ impl RealtimeLoop {
         S::Error: std::fmt::Display,
     {
         match msg {
-            WsServerMessage::Hello { .. } => {
+            WsServerMessage::Hello { connection_id, .. } => {
+                if *self.shutdown_rx.borrow() || self.client.gate().is_revoked() {
+                    self.client.clear_ws_connection_id();
+                    return Ok(());
+                }
+                let bound = self.client.set_ws_connection_id(connection_id.as_deref());
+                if *self.shutdown_rx.borrow() || self.client.gate().is_revoked() {
+                    self.client.clear_ws_connection_id();
+                    return Ok(());
+                }
                 self.set_connection(ConnectionState::Open);
                 let from_seq = self.state_tx.borrow().last_seq;
                 self.send_subscribe(write, from_seq).await?;
                 *subscribed = true;
+                if bound {
+                    let _ = self.notice_tx.send(RealtimeNotice::ConnectionBound);
+                }
             }
             WsServerMessage::Events { events } => {
                 let count = events.len();
@@ -762,6 +782,18 @@ impl RealtimeLoop {
                     .send(RealtimeNotice::InboxUpdated { open_count });
             }
             WsServerMessage::Error { error } => {
+                if matches!(
+                    error.code.as_deref(),
+                    Some(
+                        "unauthorized"
+                            | "forbidden"
+                            | "readonly_forbidden"
+                            | "forbidden_origin"
+                            | "token_revoked"
+                    )
+                ) {
+                    self.client.clear_ws_connection_id();
+                }
                 self.set_error(error.message.clone());
                 let _ = self.notice_tx.send(RealtimeNotice::ServerError {
                     code: error.code,

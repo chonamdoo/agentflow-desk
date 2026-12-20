@@ -1,3 +1,4 @@
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
@@ -385,6 +386,49 @@ fn validate_safe_path_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str, 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const WS_CONNECTION_ID_HEADER: &str = "X-AF-Connection-Id";
+
+fn normalize_ws_connection_id(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    http::HeaderValue::from_str(trimmed).ok()?;
+    Some(trimmed.to_string())
+}
+
+#[derive(Clone, Default)]
+struct WsConnectionIdSlot(Arc<RwLock<Option<String>>>);
+
+impl std::fmt::Debug for WsConnectionIdSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            f.write_str("WsConnectionIdSlot(<redacted>)")
+        } else {
+            f.write_str("WsConnectionIdSlot(none)")
+        }
+    }
+}
+
+impl WsConnectionIdSlot {
+    fn set(&self, raw: Option<&str>) -> bool {
+        let normalized = normalize_ws_connection_id(raw);
+        let is_set = normalized.is_some();
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        *guard = normalized;
+        is_set
+    }
+
+    fn clear(&self) {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    fn get(&self) -> Option<String> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
 
 /// Authenticated loopback HTTP and WebSocket client for AgentFlow Desk.
 #[derive(Debug, Clone)]
@@ -392,6 +436,29 @@ pub struct DeskClient {
     config: DeskConfig,
     http: Client,
     gate: SessionGate,
+    ws_connection_id: WsConnectionIdSlot,
+}
+
+fn is_auth_loss_forbidden_message(message: &str) -> bool {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(message) {
+        let code = value
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                value
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::trim);
+        if matches!(
+            code,
+            Some("readonly_forbidden" | "forbidden_origin" | "token_revoked")
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 impl DeskClient {
@@ -403,7 +470,51 @@ impl DeskClient {
     /// Creates a new client paired with an explicit [`SessionGate`] kill-switch.
     pub fn new_with_gate(config: DeskConfig, gate: SessionGate) -> Result<Self, DeskError> {
         let http = build_loopback_http_client()?;
-        Ok(Self { config, http, gate })
+        Ok(Self {
+            config,
+            http,
+            gate,
+            ws_connection_id: WsConnectionIdSlot::default(),
+        })
+    }
+
+    pub fn set_ws_connection_id(&self, connection_id: Option<&str>) -> bool {
+        if self.gate.is_revoked() {
+            self.ws_connection_id.clear();
+            return false;
+        }
+        self.ws_connection_id.set(connection_id)
+    }
+
+    pub fn clear_ws_connection_id(&self) {
+        self.ws_connection_id.clear();
+    }
+
+    pub fn ws_connection_id(&self) -> Option<String> {
+        if self.gate.is_revoked() {
+            return None;
+        }
+        self.ws_connection_id.get()
+    }
+
+    fn clear_ws_connection_id_on_auth_loss<T>(
+        &self,
+        result: Result<T, DeskError>,
+        clear_on_any_forbidden: bool,
+    ) -> Result<T, DeskError> {
+        match &result {
+            Err(DeskError::SessionRevoked | DeskError::HttpStatus { status: 401, .. }) => {
+                self.clear_ws_connection_id();
+            }
+            Err(DeskError::HttpStatus {
+                status: 403,
+                message,
+            }) if clear_on_any_forbidden || is_auth_loss_forbidden_message(message) => {
+                self.clear_ws_connection_id();
+            }
+            _ => {}
+        }
+        result
     }
 
     pub fn is_session_revoked(&self) -> bool {
@@ -451,6 +562,10 @@ impl DeskClient {
                 origin,
             } => builder.header(COOKIE, cookie_header).header(ORIGIN, origin),
         };
+        let builder = match self.ws_connection_id() {
+            Some(connection_id) => builder.header(WS_CONNECTION_ID_HEADER, connection_id),
+            None => builder,
+        };
         Ok(builder)
     }
 
@@ -481,6 +596,10 @@ impl DeskClient {
                 cookie_header,
                 origin,
             } => builder.header(COOKIE, cookie_header).header(ORIGIN, origin),
+        };
+        let builder = match self.ws_connection_id() {
+            Some(connection_id) => builder.header(WS_CONNECTION_ID_HEADER, connection_id),
+            None => builder,
         };
         Ok(builder)
     }
@@ -840,7 +959,8 @@ impl DeskClient {
 
     /// Calls `GET /api/snapshot` with the active credential.
     pub async fn get_snapshot(&self) -> Result<Snapshot, DeskError> {
-        self.get_json("api/snapshot").await
+        let res = self.get_json("api/snapshot").await;
+        self.clear_ws_connection_id_on_auth_loss(res, true)
     }
 
     /// Calls `POST /api/sessions/:id/diff` in read-only mode for the given scope.
@@ -938,7 +1058,8 @@ impl DeskClient {
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
 
-        decode_json_response(response).await
+        let res = decode_json_response(response).await;
+        self.clear_ws_connection_id_on_auth_loss(res, false)
     }
 
     /// Calls `GET /api/sessions/:id/export` to export the full thread as Markdown and JSON.
@@ -1088,7 +1209,8 @@ impl DeskClient {
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let status = response.status();
-        let body: serde_json::Value = decode_json_response(response).await?;
+        let body: serde_json::Value =
+            self.clear_ws_connection_id_on_auth_loss(decode_json_response(response).await, false)?;
         if status != reqwest::StatusCode::ACCEPTED
             || !matches!(
                 body.get("status").and_then(serde_json::Value::as_str),
@@ -1852,7 +1974,8 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        decode_json_response(response).await
+        let res = decode_json_response(response).await;
+        self.clear_ws_connection_id_on_auth_loss(res, false)
     }
 
     pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
@@ -1872,7 +1995,8 @@ impl DeskClient {
             .send()
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
-        let bytes = response_bytes(response).await?;
+        let bytes =
+            self.clear_ws_connection_id_on_auth_loss(response_bytes(response).await, false)?;
         Ok(bytes.as_ref().to_vec())
     }
 
@@ -1886,7 +2010,8 @@ impl DeskClient {
             .await
             .map_err(|err| DeskError::Transport(err.to_string()))?;
 
-        decode_json_response(response).await
+        let res = decode_json_response(response).await;
+        self.clear_ws_connection_id_on_auth_loss(res, false)
     }
 }
 
@@ -4028,5 +4153,233 @@ mod tests {
         ));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn ws_hello_parses_optional_connection_id_and_preserves_backwards_compat() {
+        let with_id: crate::types::WsServerMessage = serde_json::from_value(json!({
+            "type": "hello",
+            "protocolVersion": 1,
+            "serverVersion": "0.1.0",
+            "seq": 42,
+            "connectionId": "wsc_0123456789abcdef0123456789abcdef"
+        }))
+        .unwrap();
+        assert!(matches!(
+            with_id,
+            crate::types::WsServerMessage::Hello {
+                protocol_version: 1,
+                seq: 42,
+                connection_id: Some(ref cid),
+                ..
+            } if cid == "wsc_0123456789abcdef0123456789abcdef"
+        ));
+
+        let without_id: crate::types::WsServerMessage = serde_json::from_value(json!({
+            "type": "hello",
+            "protocolVersion": 1,
+            "serverVersion": "0.1.0",
+            "seq": 43
+        }))
+        .unwrap();
+        assert!(matches!(
+            without_id,
+            crate::types::WsServerMessage::Hello {
+                protocol_version: 1,
+                seq: 43,
+                connection_id: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ws_connection_id_normalizes_redacts_debug_and_respects_revoked_gate() {
+        let gate = SessionGate::open();
+        let client = DeskClient::new_with_gate(
+            DeskConfig::new("http://127.0.0.1:4321", "test-token").unwrap(),
+            gate.clone(),
+        )
+        .unwrap();
+        let cloned = client.clone();
+
+        assert!(client.set_ws_connection_id(Some("  wsc_0123456789abcdef0123456789abcdef  ")));
+        assert_eq!(
+            cloned.ws_connection_id().as_deref(),
+            Some("wsc_0123456789abcdef0123456789abcdef")
+        );
+        let debug_repr = format!("{client:?}");
+        assert!(!debug_repr.contains("wsc_0123456789abcdef0123456789abcdef"));
+
+        assert!(!client.set_ws_connection_id(Some("   ")));
+        assert_eq!(cloned.ws_connection_id(), None);
+        assert!(!client.set_ws_connection_id(Some("wsc_bad\r\nheader")));
+        assert_eq!(cloned.ws_connection_id(), None);
+        assert!(!client.set_ws_connection_id(Some("wsc_한글")));
+        assert_eq!(cloned.ws_connection_id(), None);
+
+        assert!(client.set_ws_connection_id(Some("wsc_fedcba9876543210fedcba9876543210")));
+        gate.revoke();
+        assert_eq!(client.ws_connection_id(), None);
+        assert!(!client.set_ws_connection_id(Some("wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")));
+    }
+
+    #[tokio::test]
+    async fn ws_connection_id_header_attached_on_session_gets_and_stop_and_omitted_when_cleared() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "200 OK",
+                    json!({
+                        "seq": 1,
+                        "session": {
+                            "id": "parent",
+                            "projectId": "p1",
+                            "provider": "claude",
+                            "role": "agent",
+                            "status": "running",
+                            "title": "Parent"
+                        },
+                        "threads": [],
+                        "items": []
+                    })
+                    .to_string(),
+                ),
+                ("202 Accepted", json!({"status": "requested"}).to_string()),
+                (
+                    "200 OK",
+                    json!({
+                        "seq": 2,
+                        "session": {
+                            "id": "parent",
+                            "projectId": "p1",
+                            "provider": "claude",
+                            "role": "agent",
+                            "status": "running",
+                            "title": "Parent"
+                        },
+                        "threads": [],
+                        "items": []
+                    })
+                    .to_string(),
+                ),
+                ("202 Accepted", json!({"status": "requested"}).to_string()),
+                (
+                    "401 Unauthorized",
+                    json!({"error": "unauthorized"}).to_string(),
+                ),
+                (
+                    "403 Forbidden",
+                    json!({"code": "session_archived"}).to_string(),
+                ),
+                (
+                    "403 Forbidden",
+                    json!({"error": {"code": "readonly_forbidden"}}).to_string(),
+                ),
+            ];
+            let mut captured = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let req = loop {
+                    assert_ne!(stream.read_buf(&mut buf).await.unwrap(), 0);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                        let content_len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if rest.len() >= content_len {
+                            break text.into_owned();
+                        }
+                    }
+                };
+                captured.push(req);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            captured
+        });
+
+        let client =
+            DeskClient::new(DeskConfig::new(format!("http://{addr}"), "test-token").unwrap())
+                .unwrap();
+        let plan = crate::SubagentStopPlan {
+            session_id: "parent".into(),
+            item_id: "record".into(),
+            control_id: "opaque".into(),
+            child_thread_id: "child".into(),
+            parent_thread_id: "root".into(),
+        };
+
+        let cid = "wsc_0123456789abcdef0123456789abcdef";
+        assert!(client.set_ws_connection_id(Some(cid)));
+        client.get_session_snapshot("parent", None).await.unwrap();
+        client.stop_subagent(&plan).await.unwrap();
+
+        client.clear_ws_connection_id();
+        client.get_session_snapshot("parent", None).await.unwrap();
+        client.stop_subagent(&plan).await.unwrap();
+
+        assert!(client.set_ws_connection_id(Some(cid)));
+        assert!(matches!(
+            client.get_session_snapshot("parent", None).await,
+            Err(DeskError::HttpStatus { status: 401, .. })
+        ));
+        assert_eq!(client.ws_connection_id(), None);
+
+        assert!(client.set_ws_connection_id(Some(cid)));
+        assert!(matches!(
+            client.stop_subagent(&plan).await,
+            Err(DeskError::HttpStatus { status: 403, .. })
+        ));
+        assert_eq!(client.ws_connection_id().as_deref(), Some(cid));
+
+        assert!(matches!(
+            client.stop_subagent(&plan).await,
+            Err(DeskError::HttpStatus { status: 403, .. })
+        ));
+        assert_eq!(client.ws_connection_id(), None);
+
+        let captured = server.await.unwrap();
+        let header_value = |raw: &str| -> Option<String> {
+            let head = raw.split("\r\n\r\n").next()?;
+            head.lines().find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.eq_ignore_ascii_case(WS_CONNECTION_ID_HEADER)
+                    .then(|| v.trim().to_string())
+            })
+        };
+
+        assert!(captured[0].starts_with("GET /api/sessions/parent/snapshot HTTP/1.1"));
+        assert_eq!(header_value(&captured[0]).as_deref(), Some(cid));
+
+        assert!(captured[1].starts_with("POST /api/sessions/parent/subagents/stop HTTP/1.1"));
+        assert_eq!(header_value(&captured[1]).as_deref(), Some(cid));
+        let stop_body: serde_json::Value =
+            serde_json::from_str(captured[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            stop_body,
+            json!({"itemId": "record", "controlId": "opaque"})
+        );
+
+        assert!(captured[2].starts_with("GET /api/sessions/parent/snapshot HTTP/1.1"));
+        assert_eq!(header_value(&captured[2]), None);
+
+        assert!(captured[3].starts_with("POST /api/sessions/parent/subagents/stop HTTP/1.1"));
+        assert_eq!(header_value(&captured[3]), None);
     }
 }

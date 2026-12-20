@@ -34,6 +34,7 @@ import { ConnectorCatalog } from "@/components/channels/connector-catalog";
 import { EmailSocialCards } from "@/components/channels/email-social-cards";
 import { InboundInspectorPanel } from "@/components/channels/inbound-inspector-panel";
 import { PairingsPanel } from "@/components/channels/pairings-panel";
+import { PersonalManager } from "@/components/channels/personal-manager";
 import { Button } from "@/components/ui/button";
 import { type MessageKey, t as translateGlobal, useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -226,6 +227,7 @@ export function ChannelsPage({ initialTab = "connectors" }: ChannelsPageProps = 
 
         {activeTab === "connectors" ? (
           <div className="flex flex-col gap-6">
+            <PersonalManager blocked={gateState?.blocked !== false} />
             <ConnectorCards
               disconnectLocked={disconnectLocked}
               connectors={connectors}

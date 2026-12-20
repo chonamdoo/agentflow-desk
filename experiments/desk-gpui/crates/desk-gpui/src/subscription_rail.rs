@@ -469,7 +469,7 @@ impl DeskApp {
             .child(
                 crate::ui_components::render_settings_detail_with_title(
                     title,
-                    format!("계정 {}개 · 사용량, 별칭과 자동 전환", state.accounts.len()),
+                    format!("계정 {}개 · 수동 선택, 별칭과 사용량", state.accounts.len()),
                     palette,
                 )
                 .child(

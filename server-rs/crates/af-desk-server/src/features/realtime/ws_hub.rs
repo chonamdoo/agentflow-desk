@@ -327,12 +327,20 @@ async fn run_main_ws(
     let mut frame_rx = realtime.subscribe_frames();
     let mut personal_capability_rx = realtime.subscribe_personal_capability_changed();
     let head_seq = run_db(&db, |d| d.head_seq()).await.unwrap_or(0);
-    let welcome = json!({
+    let mut welcome = json!({
         "type": "hello",
         "protocolVersion": 1,
         "serverVersion": server_version,
         "seq": head_seq
     });
+    if let Some(ctrl) = subagent_control.as_ref()
+        && let Some(obj) = welcome.as_object_mut()
+    {
+        obj.insert(
+            "connectionId".to_string(),
+            Value::String(ctrl.connection_id().to_string()),
+        );
+    }
     if ws
         .send(Message::Text(welcome.to_string().into()))
         .await

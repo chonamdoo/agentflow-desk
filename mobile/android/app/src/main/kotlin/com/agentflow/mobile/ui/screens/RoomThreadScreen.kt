@@ -1611,6 +1611,7 @@ private fun RoomComposerBar(
             onOpenPlus = { showAttachmentSheet = true },
             showModelPicker = false,
             usageSessionId = "room:$roomKey",
+            voiceReply = replyTarget,
             attachments = attachments,
             onRemoveAttachment = onRemoveAttachment,
             focusRequester = focusRequester,

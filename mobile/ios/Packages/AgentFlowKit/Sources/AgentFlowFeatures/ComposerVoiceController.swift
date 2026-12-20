@@ -263,6 +263,10 @@ public protocol VoiceAuthorizationProviding: Sendable {
     func requestMicrophoneStatus() async -> VoiceAuthorizationStatus
 }
 
+public protocol VoiceAudioFinishing: Sendable {
+    func finishAsync(expectedToken: UInt64)
+}
+
 public protocol VoiceAudioPipelineProviding: Sendable {
     func startAsync(
         token: UInt64,
@@ -446,7 +450,7 @@ private struct LiveVoiceAuthorizationProvider: VoiceAuthorizationProviding {
     }
 }
 
-private final class SpeechAudioPipeline: VoiceAudioPipelineProviding, @unchecked Sendable {
+private final class SpeechAudioPipeline: VoiceAudioPipelineProviding, VoiceAudioFinishing, @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.agentflow.voice.audio", qos: .userInitiated)
     private var activeToken: UInt64?
     private var speechRecognizer: SFSpeechRecognizer?
@@ -483,6 +487,19 @@ private final class SpeechAudioPipeline: VoiceAudioPipelineProviding, @unchecked
     func stopAsync(expectedToken: UInt64?) {
         queue.async { [self] in
             self.stopOnAudioQueue(expectedToken: expectedToken)
+        }
+    }
+
+    func finishAsync(expectedToken: UInt64) {
+        queue.async { [self] in
+            guard activeToken == expectedToken else { return }
+            audioEngine?.stop()
+            if tapInstalled {
+                audioEngine?.inputNode.removeTap(onBus: 0)
+                tapInstalled = false
+            }
+            recognitionRequest?.endAudio()
+            recognitionRequest = nil
         }
     }
 
@@ -652,6 +669,12 @@ private final class SpeechAudioPipeline: VoiceAudioPipelineProviding, @unchecked
 public final class ComposerVoiceController: ObservableObject {
     @Published public private(set) var state: ComposerVoiceState = .idle()
 
+    @Published private(set) var isFinishing = false
+    @Published private(set) var pendingSend: String?
+    private var destination: VoiceDestination?
+    private var sendWhenReady = false
+    private var includePartialResults = true
+    private var finishTimeout: Task<Void, Never>?
     private var sessionGate = VoiceSessionGate()
     private var permissionTask: Task<Void, Never>?
     private var suppressionGeneration: UInt64?
@@ -745,6 +768,7 @@ public final class ComposerVoiceController: ObservableObject {
 
     public func toggleListening(
         currentText: String,
+        includePartialResults: Bool = true,
         onEdit: @escaping @MainActor (String) -> Void
     ) {
         if state.isActive {
@@ -773,6 +797,8 @@ public final class ComposerVoiceController: ObservableObject {
             break
         }
 
+        clearFinish()
+        self.includePartialResults = includePartialResults
         let activeGeneration = sessionGate.beginSession(baseText: currentText)
         state = .starting
 
@@ -782,7 +808,57 @@ public final class ComposerVoiceController: ObservableObject {
         }
     }
 
+    func startDictation(currentText: String, destination: VoiceDestination, onEdit: @escaping @MainActor (String) -> Void) {
+        self.destination = destination
+        toggleListening(currentText: currentText, includePartialResults: false, onEdit: onEdit)
+    }
+
+    func invalidateIfChanged(_ current: VoiceDestination) {
+        if let destination, current != destination {
+            stopListening()
+        }
+    }
+
+    func finishDictation(send: Bool) {
+        guard state.isListening, !isFinishing else { return }
+        guard let finisher = pipeline as? any VoiceAudioFinishing else {
+            stopListening()
+            state = .error(message: "음성 입력을 마치지 못했어요. 다시 시도해 주세요.")
+            return
+        }
+        let token = sessionGate.generation
+        sendWhenReady = send
+        isFinishing = true
+        finisher.finishAsync(expectedToken: token)
+        finishTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled, let self, self.sessionGate.isCurrent(generation: token) else { return }
+            self.stopListening()
+            self.state = .error(message: "음성 변환 시간이 초과됐어요. 다시 시도해 주세요.")
+        }
+    }
+
+    func consumeSend(currentText: String, destination current: VoiceDestination? = nil) -> Bool {
+        guard let pendingSend, pendingSend == currentText, destination == current else { return false }
+        clearFinish()
+        return true
+    }
+
+    func discardSend() {
+        sendWhenReady = false
+        pendingSend = nil
+    }
+
+    private func clearFinish() {
+        finishTimeout?.cancel()
+        finishTimeout = nil
+        isFinishing = false
+        discardSend()
+    }
+
     public func stopListening() {
+        destination = nil
+        clearFinish()
         permissionTask?.cancel()
         permissionTask = nil
         _ = sessionGate.invalidate()
@@ -794,6 +870,9 @@ public final class ComposerVoiceController: ObservableObject {
     }
 
     public func handleManualEdit(updatedText: String) {
+        if let pendingSend, updatedText != pendingSend {
+            clearFinish()
+        }
         if sessionGate.shouldCancelForManualEdit(updatedText: updatedText, isActive: state.isActive) {
             stopListening()
         }
@@ -830,6 +909,7 @@ public final class ComposerVoiceController: ObservableObject {
 
     public func handleAudioSessionEvent(_ event: VoiceAudioSessionEvent) {
         guard state.isActive else { return }
+        clearFinish()
         permissionTask?.cancel()
         permissionTask = nil
         _ = sessionGate.invalidate()
@@ -979,13 +1059,23 @@ public final class ComposerVoiceController: ObservableObject {
         ) else {
             return
         }
-        if let mergedText = update.mergedText {
+        if let mergedText = update.mergedText, update.isFinal || includePartialResults {
             onEdit(mergedText)
         }
         if update.isFinal {
+            let message = sendWhenReady ? update.mergedText : nil
+            clearFinish()
+            if let message {
+                pendingSend = message
+                finishTimeout = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled else { return }
+                    self?.discardSend()
+                }
+            }
             pipeline.stopAsync(expectedToken: generation)
             releaseRecordingSuppression(expectedGeneration: generation)
-            state = .idle()
+            state = .idle(notice: update.mergedText == nil ? "음성이 들리지 않았어요. 다시 말씀해 주세요." : nil)
         } else {
             state = .listening(partialText: update.partialText)
         }
@@ -993,6 +1083,7 @@ public final class ComposerVoiceController: ObservableObject {
 
     private func handleRecognitionError(domain: String, code: Int, generation: UInt64) {
         guard sessionGate.isCurrent(generation: generation) else { return }
+        clearFinish()
         pipeline.stopAsync(expectedToken: generation)
         _ = sessionGate.invalidate()
         releaseRecordingSuppression(expectedGeneration: generation)
@@ -1074,52 +1165,115 @@ struct VoiceMicButton: View {
     }
 }
 
-struct VoiceListeningStrip: View {
+struct ComposerVoiceToolbar: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let onStop: () -> Void
-    @State private var pulseExpanded = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @ScaledMetric(relativeTo: .footnote) private var statusSize = AgentFlowLegacyTypeSize.v14
+    @ScaledMetric(relativeTo: .caption) private var stopSize = AgentFlowTypeSize.xxxs
+    let finishing: Bool
+    let running: Bool
+    let stopping: Bool
+    let onCancel: () -> Void
+    let onFinish: (Bool) -> Void
+    let onStop: (() -> Void)?
 
     var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-
-        HStack(spacing: AgentFlowSpace.u2) {
-            Circle()
-                .fill(palette.ember)
-                .frame(width: 8, height: 8)
-                .opacity(reduceMotion ? 1.0 : (pulseExpanded ? 0.35 : 1.0))
-                .animation(
-                    reduceMotion
-                        ? nil
-                        : .easeInOut(duration: 0.65).repeatForever(autoreverses: true),
-                    value: pulseExpanded
-                )
-
-            Text("듣고 있어요…")
-                .font(AgentFlowFont.ui)
-                .foregroundStyle(palette.fg2)
-
-            Spacer(minLength: 0)
-
-            Button(action: onStop) {
-                Text("중지")
-                    .font(AgentFlowFont.ui.weight(.semibold))
-                    .foregroundStyle(palette.ember)
-                    .padding(.horizontal, AgentFlowSpace.u2)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+        let palette = ComposerVoicePalette(scheme: colorScheme)
+        VStack(spacing: AgentFlowSpace.u1) {
+            if typeSize.isAccessibilitySize {
+                status(palette)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("음성 입력 중지")
-            .accessibilityIdentifier("composer-voice-stop")
+            controls(palette)
         }
-        .padding(.leading, AgentFlowSpace.u2_5)
-        .padding(.trailing, AgentFlowSpace.u0_5)
-        .background(shape.fill(palette.sunk))
-        .overlay(shape.strokeBorder(palette.ember.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
-        .onAppear {
-            pulseExpanded = !reduceMotion
+        .foregroundStyle(palette.fg)
+        .buttonStyle(TactilePillButtonStyle())
+    }
+
+    @ViewBuilder
+    private func status(_ palette: ComposerVoicePalette) -> some View {
+        if finishing {
+            Text("글자로 바꾸는 중…")
+                .font(.system(size: statusSize))
+                .foregroundStyle(palette.sub)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: AgentFlowSpace.u5 + AgentFlowSpace.u0_5)
+                .accessibilityIdentifier("composer-voice-finishing")
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 15, paused: reduceMotion)) { timeline in
+                Canvas { context, size in
+                    let phase = reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate * 4
+                    let thickness: CGFloat = 2.5
+                    let stride = thickness + 3
+                    for i in 0..<Int(size.width / stride) {
+                        let height = 3 + 20 * abs(sin(Double(i) * 0.45 + phase) * cos(Double(i) * 0.17))
+                        let bar = CGRect(x: CGFloat(i) * stride, y: (size.height - height) / 2, width: thickness, height: height)
+                        context.fill(Path(roundedRect: bar, cornerRadius: AgentFlowLegacyRadius.v3), with: .color(palette.wave))
+                    }
+                }
+            }
+            .frame(height: AgentFlowSpace.u7 + AgentFlowSpace.u0_5)
+            .mask(LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .primary, location: 0.06),
+                .init(color: .primary, location: 0.94),
+                .init(color: .clear, location: 1)
+            ], startPoint: .leading, endPoint: .trailing))
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("음성 받아쓰기 중")
+        }
+    }
+
+    private func controls(_ palette: ComposerVoicePalette) -> some View {
+        HStack(spacing: AgentFlowSpace.u1) {
+            Button(action: onCancel) {
+                ComposerCircleFace(fill: .clear) {
+                    ShellActionSymbol("xmark", size: AgentFlowTypeSize.xxs, weight: .regular)
+                }
+                .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+            }
+            .accessibilityLabel("받아쓰기 취소")
+            .accessibilityIdentifier("composer-voice-cancel")
+            if typeSize.isAccessibilitySize {
+                Spacer(minLength: 0)
+            } else {
+                status(palette)
+            }
+            if !finishing {
+                Button { onFinish(false) } label: {
+                    ComposerCircleFace(fill: .clear) {
+                        ShellActionSymbol("stop.fill", size: AgentFlowTypeSize.xxxs, weight: .semibold)
+                    }
+                    .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                }
+                .accessibilityLabel("녹음 정지 후 초안에 넣기")
+                .accessibilityIdentifier("composer-voice-stop")
+            }
+            if running {
+                Button { onStop?() } label: {
+                    Text("작업 중지")
+                        .font(.system(size: stopSize, weight: .semibold))
+                        .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+                        .overlay(Capsule().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                }
+                .padding(.leading, AgentFlowSpace.u1 - AgentFlowBorder.hairline)
+                .disabled(stopping || onStop == nil)
+                .accessibilityLabel("에이전트 작업 중지")
+                .accessibilityIdentifier("composer-stop-button")
+            } else if !finishing {
+                Button { onFinish(true) } label: {
+                    ComposerCircleFace(fill: palette.fg) {
+                        ShellActionSymbol("arrow.up", size: AgentFlowTypeSize.body, weight: .medium)
+                            .foregroundStyle(palette.panel)
+                    }
+                }
+                .accessibilityLabel("받아쓴 내용과 초안 보내기")
+                .accessibilityIdentifier("composer-voice-send")
+            }
         }
     }
 }

@@ -452,6 +452,8 @@ pub struct Project {
     #[serde(default)]
     pub default_effort: Option<String>,
     #[serde(default)]
+    pub default_accounts: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub autonomy: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub autonomy_mode: String,
@@ -1108,6 +1110,12 @@ pub enum WsServerMessage {
         #[serde(rename = "serverVersion")]
         server_version: String,
         seq: u64,
+        #[serde(
+            default,
+            rename = "connectionId",
+            skip_serializing_if = "Option::is_none"
+        )]
+        connection_id: Option<String>,
     },
     Events {
         events: Vec<RawEventEnvelope>,

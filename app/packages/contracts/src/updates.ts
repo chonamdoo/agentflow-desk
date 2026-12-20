@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { Timestamp } from "./common";
+import { ProviderCliUpdateSummaryItem } from "./provider-cli-update";
 
 export const UpdateMode = z.enum(["off", "notify", "auto"]);
 export type UpdateMode = z.infer<typeof UpdateMode>;
@@ -59,6 +60,7 @@ export const UpdateStatus = z.object({
   canRollback: z.boolean(),
   /** Set when the launcher could not start the pinned version and fell back. */
   warning: z.string().nullable(),
+  cliUpdateSummary: z.array(ProviderCliUpdateSummaryItem).optional(),
 });
 export type UpdateStatus = z.infer<typeof UpdateStatus>;
 

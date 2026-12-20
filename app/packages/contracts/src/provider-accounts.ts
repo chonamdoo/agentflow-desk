@@ -32,10 +32,84 @@ export type AccountAuthState = z.infer<typeof AccountAuthState>;
 export const HostCompatibility = z.enum(["local_and_cloud", "local_only"]);
 export type HostCompatibility = z.infer<typeof HostCompatibility>;
 
+export const AccountVerificationState = z
+  .enum(["verified", "unverified", "needs_login", "unsupported"])
+  .catch("unverified");
+export type AccountVerificationState = z.infer<typeof AccountVerificationState>;
+
+export const AccountIsolationStatus = z
+  .enum(["isolated_verified", "host_shared", "unsupported", "unverified"])
+  .catch("unverified");
+export type AccountIsolationStatus = z.infer<typeof AccountIsolationStatus>;
+
+export const AccountIdentitySource = z
+  .enum(["cli_status", "official_cli", "acp_session", "none"])
+  .catch("none");
+export type AccountIdentitySource = z.infer<typeof AccountIdentitySource>;
+
+export const AccountFailureClass = z.enum([
+  "host_disconnect",
+  "browser_auth_failed",
+  "mobile_unpaired",
+  "cli_auth_expired",
+  "auth_check_delayed",
+  "network_error",
+  "os_keychain_locked",
+  "account_org_mismatch",
+  "model_restricted",
+  "workspace_permission_denied",
+  "subscription_limit_exhausted",
+  "usage_api_failed",
+]);
+export type AccountFailureClass = z.infer<typeof AccountFailureClass>;
+
+export const AccountRecheckBackoff = z.object({
+  attempt: z.int().nonnegative(),
+  maxAttempts: z.int().nonnegative(),
+  nextRetryAt: Timestamp.nullable().optional(),
+  manualRecheckRequired: z.boolean().default(false),
+});
+export type AccountRecheckBackoff = z.infer<typeof AccountRecheckBackoff>;
+
+export const AccountUsageDataSource = z.enum([
+  "official_cli",
+  "rate_limit_header",
+  "local_ledger",
+  "unavailable",
+]);
+export type AccountUsageDataSource = z.infer<typeof AccountUsageDataSource>;
+
+export const AccountUsageValidity = z.enum(["fresh", "stale", "expired", "unavailable"]);
+export type AccountUsageValidity = z.infer<typeof AccountUsageValidity>;
+
+export const AccountUsageUnavailableReason = z.enum([
+  "not_supported",
+  "identity_unverified",
+  "auth_failed",
+  "manual_only",
+  "rate_limited",
+  "fetch_failed",
+]);
+export type AccountUsageUnavailableReason = z.infer<typeof AccountUsageUnavailableReason>;
+
+export const AccountUsageMeta = z.object({
+  dataSource: AccountUsageDataSource,
+  fetchedAt: Timestamp.nullable().optional(),
+  nextFetchAllowedAt: Timestamp.nullable().optional(),
+  resetsAt: Timestamp.nullable().optional(),
+  validity: AccountUsageValidity,
+  unavailableReason: AccountUsageUnavailableReason.nullable().optional(),
+  minIntervalSeconds: z.int().nonnegative().optional(),
+});
+export type AccountUsageMeta = z.infer<typeof AccountUsageMeta>;
+
 export const ProviderAccount = z.object({
   id: ProviderAccountId,
   providerKind: ProviderKind,
   label: z.string().trim().min(1).max(60),
+  defaultDisplayNumber: z.int().positive().optional(),
+  displayAlias: z.string().trim().max(14).nullable().optional(),
+  authGeneration: z.int().nonnegative().optional(),
   authMode: AccountAuthMode,
   profileIsolation: ProfileIsolation,
   profileDir: z.string().min(1).nullable(),
@@ -54,33 +128,23 @@ export type ProviderAccount = z.infer<typeof ProviderAccount>;
 export const AccountQuotaSnapshot = z.object({
   windows: z.array(RateLimitWindow),
   worstRemainingPercent: z.number().min(0).max(100).nullable(),
-  status: z.enum(["ok", "warning", "limited"]),
+  status: z.enum(["ok", "warning", "limited", "unknown", "manual_only"]).catch("unknown"),
   resetsAt: Timestamp.nullable(),
 });
 export type AccountQuotaSnapshot = z.infer<typeof AccountQuotaSnapshot>;
 
-export const AccountVerificationState = z.enum([
-  "verified",
-  "unverified",
-  "needs_login",
-  "unsupported",
-]);
-export type AccountVerificationState = z.infer<typeof AccountVerificationState>;
-
-export const AccountIsolationStatus = z.enum([
-  "isolated_verified",
-  "host_shared",
-  "unsupported",
-  "unverified",
-]);
-export type AccountIsolationStatus = z.infer<typeof AccountIsolationStatus>;
-
-export const AccountIdentitySource = z.enum(["cli_status", "acp_session", "none"]);
-export type AccountIdentitySource = z.infer<typeof AccountIdentitySource>;
-
 export const ProviderAccountStatus = z.object({
   accountId: ProviderAccountId,
   authState: AccountAuthState,
+  verificationState: AccountVerificationState.optional(),
+  isolationStatus: AccountIsolationStatus.optional(),
+  identitySource: AccountIdentitySource.optional(),
+  identitySubject: z.string().nullable().optional(),
+  identityOrg: z.string().nullable().optional(),
+  authGeneration: z.int().nonnegative().optional(),
+  failureClass: z.string().nullable().optional(),
+  recheckBackoff: AccountRecheckBackoff.nullable().optional(),
+  usage: AccountUsageMeta.nullable().optional(),
   accountEmail: z.string().nullable(),
   loginExpiresAt: Timestamp.nullable(),
   quotaSnapshot: AccountQuotaSnapshot,
@@ -88,23 +152,8 @@ export const ProviderAccountStatus = z.object({
   lastCheckedAt: Timestamp.nullable(),
   hostCompatibility: HostCompatibility,
   errorMessage: z.string().nullable().optional(),
-  verificationState: AccountVerificationState.optional(),
-  isolationStatus: AccountIsolationStatus.optional(),
-  identitySource: AccountIdentitySource.optional(),
-  identitySubject: z.string().nullable().optional(),
-  identityOrg: z.string().nullable().optional(),
-  authGeneration: z.number().int().optional(),
-  failureClass: z.string().nullable().optional(),
 });
 export type ProviderAccountStatus = z.infer<typeof ProviderAccountStatus>;
-
-export const ProviderAccountLogoutResponse = z.object({
-  ok: z.literal(true),
-  accountId: ProviderAccountId,
-  authGeneration: z.number().int(),
-  verificationState: AccountVerificationState,
-});
-export type ProviderAccountLogoutResponse = z.infer<typeof ProviderAccountLogoutResponse>;
 
 export const ProviderAccountWithStatus = z.object({
   account: ProviderAccount,
@@ -125,7 +174,8 @@ export type ProviderAccountsListResponse = z.infer<typeof ProviderAccountsListRe
 export const CreateProviderAccountRequest = z
   .object({
     providerKind: ProviderKind,
-    label: z.string().trim().min(1).max(60),
+    label: z.string().trim().min(1).max(60).optional(),
+    displayAlias: z.string().trim().max(14).nullable().optional(),
     authMode: AccountAuthMode,
     apiKey: z.string().trim().min(1).max(4096).optional(),
     endpointUrl: z.string().trim().min(1).max(2048).nullable().optional(),
@@ -153,6 +203,7 @@ export type CreateProviderAccountRequest = z.infer<typeof CreateProviderAccountR
 
 export const UpdateProviderAccountRequest = z.object({
   label: z.string().trim().min(1).max(60).optional(),
+  displayAlias: z.string().trim().max(14).nullable().optional(),
   enabled: z.boolean().optional(),
   defaultModel: z.string().trim().min(1).nullable().optional(),
   defaultEffort: ReasoningEffort.nullable().optional(),
@@ -160,6 +211,57 @@ export const UpdateProviderAccountRequest = z.object({
   apiKey: z.string().trim().min(1).max(4096).optional(),
 });
 export type UpdateProviderAccountRequest = z.infer<typeof UpdateProviderAccountRequest>;
+
+export const ProviderAccountImpactProject = z.object({
+  projectId: z.string().min(1),
+  name: z.string().min(1),
+});
+export type ProviderAccountImpactProject = z.infer<typeof ProviderAccountImpactProject>;
+
+export const ProviderAccountImpactScheduledJob = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  botId: z.string().nullable().optional(),
+  schedule: z.string().nullable().optional(),
+});
+export type ProviderAccountImpactScheduledJob = z.infer<typeof ProviderAccountImpactScheduledJob>;
+
+export const ProviderAccountImpactAutomation = z.object({
+  id: z.string().min(1),
+  kind: z.string().min(1),
+  name: z.string().min(1),
+});
+export type ProviderAccountImpactAutomation = z.infer<typeof ProviderAccountImpactAutomation>;
+
+export const ProviderAccountImpactResponse = z.object({
+  accountId: ProviderAccountId,
+  provider: ProviderKind,
+  affectedProjects: z.array(ProviderAccountImpactProject).default([]),
+  affectedScheduledJobs: z.array(ProviderAccountImpactScheduledJob).default([]),
+  affectedAutomations: z.array(ProviderAccountImpactAutomation).default([]),
+  blockingWork: z.object({
+    runningTurns: z.int().nonnegative().default(0),
+    pendingApprovals: z.int().nonnegative().default(0),
+  }),
+  preservedRecords: z.object({
+    sessionCount: z.int().nonnegative().default(0),
+    usageRecordCount: z.int().nonnegative().optional(),
+    usageRecordsPreserved: z.boolean().default(true),
+  }),
+  capabilities: z.object({
+    individualLogoutSupported: z.boolean().default(false),
+    disconnectSupported: z.boolean().default(true),
+  }),
+});
+export type ProviderAccountImpactResponse = z.infer<typeof ProviderAccountImpactResponse>;
+
+export const ProviderAccountLogoutResponse = z.object({
+  ok: z.boolean(),
+  accountId: ProviderAccountId,
+  authGeneration: z.int().nonnegative().optional(),
+  verificationState: AccountVerificationState.optional(),
+});
+export type ProviderAccountLogoutResponse = z.infer<typeof ProviderAccountLogoutResponse>;
 
 export const ReorderProviderAccountsRequest = z.object({
   orderedIds: z.array(ProviderAccountId).min(1).max(64),

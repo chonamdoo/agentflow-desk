@@ -2346,6 +2346,116 @@ fn render_attachment_badge(palette: &ThemePalette, label: &'static str) -> Div {
         .child(label)
 }
 
+pub(crate) fn render_thread_attachments(
+    attachments: &[ComposerAttachment],
+    palette: &'static ThemePalette,
+    narrow: bool,
+    on_remove: impl Fn(PathBuf, &mut Window, &mut App) + Clone + 'static,
+) -> Option<Div> {
+    use crate::theme::voice_toolbar as voice;
+    use crate::ui_components::build_room_hint_tooltip;
+    if attachments.is_empty() {
+        return None;
+    }
+    let colors = voice::colors(palette.mode);
+    let mut strip = div()
+        .w_full()
+        .px(px(if narrow {
+            space::S3U
+        } else {
+            space::legacy::PX13
+        }))
+        .pt(px(if narrow {
+            space::legacy::PX11
+        } else {
+            space::S3U
+        }))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(space::S2U));
+    for (idx, att) in attachments.iter().enumerate() {
+        let remove = on_remove.clone();
+        let path = att.path.clone();
+        let key_remove = remove.clone();
+        let key_path = path.clone();
+        let detail = format!(
+            "{} · {} · {}",
+            att.name,
+            att.media_type,
+            format_attachment_size(att.size_bytes)
+        );
+        let pill = div()
+            .id(("thread-attach", idx))
+            .max_w(gpui::relative(voice::CHIP_LIMIT))
+            .min_w_0()
+            .whitespace_nowrap()
+            .h(px(voice::CONTROL))
+            .overflow_hidden()
+            .pl(px(if narrow {
+                space::S2U
+            } else {
+                space::legacy::PX11
+            }))
+            .rounded(px(radius::LG))
+            .bg(rgb(colors.chip))
+            .tooltip(build_room_hint_tooltip(detail, palette))
+            .flex()
+            .items_center()
+            .gap(px(if narrow { space::S0_5U } else { space::S1U }))
+            .child(icon_svg(
+                IconName::File,
+                component_size::ICON_MD,
+                rgb(colors.foreground).into(),
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_size(px(type_scale::UI))
+                    .font_family(type_scale::FONT_SANS)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(colors.foreground))
+                    .child(att.name.clone()),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(format!("thread-attach-rm-{idx}").into()))
+                    .w(px(voice::REMOVE_WIDTH))
+                    .h(px(voice::CONTROL))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_index(0)
+                    .tooltip(build_room_hint_tooltip(
+                        format!("{} 삭제", att.name),
+                        palette,
+                    ))
+                    .focus(|s| s.bg(rgb(palette.s3)))
+                    .hover(|s| s.bg(rgb(palette.s3)))
+                    .on_key_down(move |event, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            key_remove(key_path.clone(), window, cx);
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| remove(path.clone(), window, cx))
+                    .child(icon_svg(
+                        IconName::Close,
+                        component_size::ICON_MD,
+                        rgb(colors.secondary).into(),
+                    )),
+            );
+        strip = strip.child(pill);
+    }
+    Some(strip)
+}
+
 pub fn render_attachment_chips(
     id_prefix: &'static str,
     attachments: &[ComposerAttachment],

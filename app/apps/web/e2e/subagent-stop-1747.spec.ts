@@ -202,16 +202,17 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
     await expect(child1Card.getByTestId("subagent-stop-button")).toBeVisible({ timeout: 15_000 });
     await expect(child2Card.getByTestId("subagent-stop-button")).toBeVisible({ timeout: 15_000 });
 
-    const preStopSnapshot = (await api("GET", `/sessions/${session.id}/snapshot`)) as {
-      items: Array<{ item: { kind: string; childThreadId?: string; controlId?: string } }>;
-    };
-    const child1ControlId = preStopSnapshot.items.find(
-      (entry) => entry.item.kind === "subagent" && entry.item.childThreadId === "child1",
-    )?.item.controlId;
-    expect(typeof child1ControlId).toBe("string");
-    expect((child1ControlId ?? "").length).toBeGreaterThan(0);
-
+    const stopRequestPromise = page.waitForRequest(
+      (req) =>
+        req.method() === "POST" && req.url().endsWith(`/api/sessions/${session.id}/subagents/stop`),
+    );
     await child1Card.getByTestId("subagent-stop-button").click();
+    const stopRequest = await stopRequestPromise;
+    const stopBody = stopRequest.postDataJSON() as Record<string, unknown>;
+    expect(Object.keys(stopBody).sort()).toEqual(["controlId", "itemId"]);
+    const child1ControlId = typeof stopBody.controlId === "string" ? stopBody.controlId : "";
+    expect(child1ControlId.length).toBeGreaterThan(0);
+    const stopConnectionId = stopRequest.headers()["x-af-connection-id"] ?? "";
 
     await expect(page.getByText("하위 작업 멈춤을 요청했습니다.")).toBeVisible({ timeout: 10_000 });
     await expect(child1Card).toHaveAttribute("data-status", "cancelled", { timeout: 15_000 });
@@ -227,15 +228,21 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
     }));
     expect(persistedStorage.local).not.toContain("controlId");
     expect(persistedStorage.session).not.toContain("controlId");
-    if (child1ControlId) {
-      expect(persistedStorage.local).not.toContain(child1ControlId);
-      expect(persistedStorage.session).not.toContain(child1ControlId);
+    expect(persistedStorage.local).not.toContain("connectionId");
+    expect(persistedStorage.session).not.toContain("connectionId");
+    expect(persistedStorage.local).not.toContain(child1ControlId);
+    expect(persistedStorage.session).not.toContain(child1ControlId);
+    if (stopConnectionId) {
+      expect(persistedStorage.local).not.toContain(stopConnectionId);
+      expect(persistedStorage.session).not.toContain(stopConnectionId);
     }
 
     const exportPayload = JSON.stringify(await api("GET", `/sessions/${session.id}/export`));
     expect(exportPayload).not.toContain("controlId");
-    if (child1ControlId) {
-      expect(exportPayload).not.toContain(child1ControlId);
+    expect(exportPayload).not.toContain("connectionId");
+    expect(exportPayload).not.toContain(child1ControlId);
+    if (stopConnectionId) {
+      expect(exportPayload).not.toContain(stopConnectionId);
     }
 
     writeFileSync(join(dir, "gate-release"), "");

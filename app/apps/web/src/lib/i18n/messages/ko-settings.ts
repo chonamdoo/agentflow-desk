@@ -14,7 +14,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.nav.bots": "봇 관리",
   "settings.group.system": "시스템",
   "settings.desc.general": "테마, 언어와 대화 방식",
-  "settings.desc.providers": "기본 모델, 프로바이더와 계정 전환",
+  "settings.desc.providers": "기본 모델, 연결 계정과 CLI 업데이트",
   "settings.desc.autonomy": "실행 권한, 승인과 연결된 프로젝트 정책",
   "settings.desc.codeReview": "병렬 리뷰 정책, 계정별 리뷰어 슬롯과 대체 순서",
   "settings.desc.github": "GitHub 저장소와 PR 연동 설정",
