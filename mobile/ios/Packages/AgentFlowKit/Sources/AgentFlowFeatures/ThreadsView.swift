@@ -5,6 +5,8 @@ import AgentFlowDomain
 import SwiftUI
 
 public struct ThreadsView: View {
+    @ScaledMetric(relativeTo: .subheadline) private var botNameSize = AgentFlowTypeSize.ui
+    @ScaledMetric(relativeTo: .footnote) private var botDetailSize = AgentFlowTypeSize.xxs
     @Environment(\.colorScheme) private var colorScheme
     private let bots: BotsStore
     private let connection: ConnectionStore
@@ -75,6 +77,28 @@ public struct ThreadsView: View {
         self.onOpenHealthStudio = onOpenHealthStudio
         self.onDeleteBot = onDeleteBot
         self.onPair = onPair
+    }
+
+    private func botLabel(_ bot: BotSummary, palette: AgentFlowPalette) -> some View {
+        HStack(spacing: AgentFlowSpace.u3) {
+            RemoteAvatarView(
+                url: bot.avatarURL,
+                seed: bot.slug,
+                preset: bot.avatarPreset,
+                state: bot.state,
+                size: 36,
+                groundColor: palette.s1
+            )
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                Text(bot.displayName)
+                    .font(.system(size: botNameSize, weight: .semibold))
+                    .foregroundStyle(palette.fg)
+                Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
+                    .font(.system(size: botDetailSize))
+                    .foregroundStyle(palette.fg3)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     public var body: some View {
@@ -251,15 +275,7 @@ public struct ThreadsView: View {
                                     onOpenBot(bot)
                                 } label: {
                                     HStack(spacing: AgentFlowSpace.u3) {
-                                        RemoteAvatarView(url: bot.avatarURL, seed: bot.slug, state: bot.state, size: 36, groundColor: palette.s1)
-                                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                            Text(bot.displayName)
-                                                .font(AgentFlowFont.ui.weight(.semibold))
-                                                .foregroundStyle(palette.fg)
-                                            Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
-                                                .font(AgentFlowFont.xxs)
-                                                .foregroundStyle(palette.fg3)
-                                        }
+                                        botLabel(bot, palette: palette)
                                         Spacer(minLength: 0)
                                         if bot.pendingApprovals > 0 {
                                             Text("확인 \(bot.pendingApprovals)")
@@ -411,15 +427,7 @@ public struct ThreadsView: View {
                                     onOpenBot(bot)
                                 } label: {
                                     HStack(spacing: AgentFlowSpace.u3) {
-                                        RemoteAvatarView(url: bot.avatarURL, seed: bot.slug, state: bot.state, size: 36, groundColor: palette.s1)
-                                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                                            Text(bot.displayName)
-                                                .font(AgentFlowFont.ui.weight(.semibold))
-                                                .foregroundStyle(palette.fg)
-                                            Text("\(UserFacingCopy.botRoleLabelKo(bot.role)) · \(bot.approvalMode.labelKo)")
-                                                .font(AgentFlowFont.xxs)
-                                                .foregroundStyle(palette.fg3)
-                                        }
+                                        botLabel(bot, palette: palette)
                                         Spacer(minLength: 0)
                                         Image(systemName: "chevron.right")
                                             .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
@@ -965,6 +973,7 @@ public struct BotLiveRunView: View {
                 HStack(spacing: AgentFlowSpace.u3) {
                     BotCharacterView(
                         seed: botId,
+                        preset: botSummary?.avatarPreset,
                         state: header.character,
                         size: 38,
                         groundColor: palette.bg

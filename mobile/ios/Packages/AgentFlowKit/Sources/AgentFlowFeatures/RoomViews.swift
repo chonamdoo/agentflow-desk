@@ -133,6 +133,7 @@ public struct CreateRoomSheetView: View {
                                         RemoteAvatarView(
                                             url: bot.avatarURL,
                                             seed: bot.slug,
+                                            preset: bot.avatarPreset,
                                             state: bot.state,
                                             size: 32,
                                             groundColor: palette.s1
@@ -284,6 +285,7 @@ public struct EditRoomMembersSheetView: View {
                                     RemoteAvatarView(
                                         url: bot.avatarURL,
                                         seed: bot.slug,
+                                        preset: bot.avatarPreset,
                                         state: bot.state,
                                         size: 32,
                                         groundColor: palette.s1
@@ -843,6 +845,7 @@ public struct RoomDetailView: View {
                         HStack(spacing: AgentFlowLegacySpace.v5) {
                             BotCharacterView(
                                 seed: member.slug ?? botById[member.botId]?.slug ?? member.botId,
+                                preset: botById[member.botId]?.avatarPreset,
                                 state: memberCharacterState(for: member, in: room),
                                 size: 16,
                                 groundColor: palette.s2
@@ -930,6 +933,7 @@ public struct RoomDetailView: View {
                 HStack(spacing: AgentFlowSpace.u2) {
                     BotCharacterView(
                         seed: memberDetail?.slug ?? matchedBot?.slug ?? botId,
+                        preset: matchedBot?.avatarPreset,
                         state: message.isFailed ? .blocked : .idle,
                         size: 24,
                         groundColor: palette.s1

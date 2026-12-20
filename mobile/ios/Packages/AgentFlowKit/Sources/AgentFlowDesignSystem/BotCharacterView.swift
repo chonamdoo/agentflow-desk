@@ -4,6 +4,7 @@ import SwiftUI
 public struct BotCharacterView: View {
     @Environment(\.colorScheme) private var colorScheme
     private let identity: BotVisualIdentity
+    private let preset: BotProfilePreset?
     private let state: BotCharacterState
     private let size: CGFloat
     private let groundColor: Color?
@@ -11,12 +12,14 @@ public struct BotCharacterView: View {
 
     public init(
         identity: BotVisualIdentity,
+        preset: BotProfilePreset? = nil,
         state: BotCharacterState = .working,
         size: CGFloat = AgentFlowComponentSize.avatarMd,
         groundColor: Color? = nil,
         showPip: Bool = true
     ) {
         self.identity = identity
+        self.preset = preset
         self.state = state
         self.size = size
         self.groundColor = groundColor
@@ -25,6 +28,7 @@ public struct BotCharacterView: View {
 
     public init(
         seed: String,
+        preset: BotProfilePreset? = nil,
         state: BotCharacterState = .working,
         size: CGFloat = AgentFlowComponentSize.avatarMd,
         groundColor: Color? = nil,
@@ -32,6 +36,7 @@ public struct BotCharacterView: View {
     ) {
         self.init(
             identity: BotVisualIdentity.derived(from: seed),
+            preset: preset,
             state: state,
             size: size,
             groundColor: groundColor,
@@ -43,28 +48,50 @@ public struct BotCharacterView: View {
         size <= AgentFlowComponentSize.avatarOpticalCutoff
     }
 
+    private var presetImage: Image? {
+        #if canImport(UIKit)
+        guard let preset else { return nil }
+        let traits = UITraitCollection(userInterfaceStyle: colorScheme == .dark ? .dark : .light)
+        guard let sheet = UIImage(named: "BotProfiles", in: .main, compatibleWith: traits)?.cgImage else { return nil }
+        let side = 4
+        let tile = sheet.width / side
+        let column = preset.rawValue % side
+        let row = preset.rawValue / side
+        let rect = CGRect(x: column * tile, y: row * tile, width: tile, height: tile)
+        guard let image = sheet.cropping(to: rect) else { return nil }
+        return Image(decorative: image, scale: 1)
+        #else
+        return nil
+        #endif
+    }
+
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let headFill = palette.agentColor(index: identity.hueIndex)
         let ground = groundColor ?? palette.s1
         let pipColor = palette.color(for: state.tone)
 
+        let profile = presetImage
         Canvas { context, canvasSize in
             let s = min(canvasSize.width, canvasSize.height) / 100.0
-            let headPath = buildHeadPath(
-                silhouette: isSmallOpticalMaster ? .circle : identity.silhouette,
-                compact: isSmallOpticalMaster,
-                scale: s
-            )
-            context.fill(headPath, with: .color(headFill))
+            if let profile {
+                context.draw(profile, in: CGRect(origin: .zero, size: canvasSize))
+            } else {
+                let headPath = buildHeadPath(
+                    silhouette: isSmallOpticalMaster ? .circle : identity.silhouette,
+                    compact: isSmallOpticalMaster,
+                    scale: s
+                )
+                context.fill(headPath, with: .color(headFill))
 
-            drawEyes(
-                in: &context,
-                state: state,
-                compact: isSmallOpticalMaster,
-                scale: s,
-                ground: ground
-            )
+                drawEyes(
+                    in: &context,
+                    state: state,
+                    compact: isSmallOpticalMaster,
+                    scale: s,
+                    ground: ground
+                )
+            }
 
             if showPip {
                 let notchRadius: CGFloat = (isSmallOpticalMaster ? 23.0 : 20.0) * s
@@ -89,7 +116,13 @@ public struct BotCharacterView: View {
             }
         }
         .frame(width: size, height: size)
-        .accessibilityLabel("봇 상태 \(state.localizedLabelKo)")
+        .accessibilityLabel(accessibilityTitle)
+    }
+
+    private var accessibilityTitle: String {
+        let status = "봇 상태 \(state.localizedLabelKo)"
+        guard let preset else { return status }
+        return "\(preset.localizedLabelKo), \(status)"
     }
 
     private func buildHeadPath(silhouette: BotSilhouette, compact: Bool, scale s: CGFloat) -> Path {
