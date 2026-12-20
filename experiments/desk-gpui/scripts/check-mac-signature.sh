@@ -236,7 +236,7 @@ verify_macho_file() {
 $actual_ent_keys
 EOF
   fi
-  if [ "$macho_role" = "dictation" ] && [ "$actual_ent_keys" != "com.apple.security.device.audio-input" ]; then
+  if [ "$macho_role" = "dictation" ] && ! dictation_entitlements_valid "$ent_file"; then
     printf 'Error: dictation entitlements mismatch on %s\n' "$macho_path" >&2
     return 1
   fi

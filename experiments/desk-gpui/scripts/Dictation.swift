@@ -22,9 +22,6 @@ final class Dictation {
     }
 
     func start() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
-            if !self.stopping { self.fail("timeout") }
-        }
         AVCaptureDevice.requestAccess(for: .audio) { allowed in
             DispatchQueue.main.async {
                 guard allowed else { self.fail("permission") }
@@ -64,7 +61,7 @@ final class Dictation {
         task = recognizer.recognitionTask(with: request) { result, error in
             DispatchQueue.main.async {
                 if let result = result, result.isFinal {
-                    guard self.stopping else { self.fail("interrupted") }
+                    if !self.stopping { self.stop(asDraft: true) }
                     self.emit(["text": result.bestTranscription.formattedString])
                     exit(0)
                 }
@@ -74,12 +71,16 @@ final class Dictation {
         do {
             try engine.start()
             emit(["ready": true])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+                self.stop(asDraft: true)
+            }
         } catch { fail("device") }
     }
 
-    func stop() {
-        guard engine.isRunning, !stopping else { fail("interrupted") }
+    func stop(asDraft: Bool = false) {
+        guard !stopping else { return }
         stopping = true
+        if asDraft { emit(["draft": true]) }
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
         request.endAudio()

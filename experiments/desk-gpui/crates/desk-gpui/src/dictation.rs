@@ -7,6 +7,7 @@ use std::process::{Child, Command, Stdio};
 #[serde(rename_all = "lowercase")]
 enum Event {
     Ready(bool),
+    Draft(bool),
     Level(u8),
     Text(String),
     Error(String),
@@ -56,7 +57,55 @@ impl Phase {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Scope {
+    mode: crate::CenterMode,
+    project: Option<String>,
+    session: Option<String>,
+    new_task: bool,
+}
+
+impl Scope {
+    fn current(app: &crate::DeskApp) -> Option<Self> {
+        Self::visible(
+            app.center_mode,
+            app.project_tab,
+            app.project_overview
+                .as_ref()
+                .is_some_and(|(id, _)| Some(id) == app.active_project_id.as_ref()),
+            app.root_modal_open(),
+        )
+        .then(|| Self {
+            mode: app.center_mode,
+            project: app.active_project_id.clone(),
+            session: app.active_session_id.clone(),
+            new_task: app.new_task_draft_mode,
+        })
+    }
+
+    fn visible(
+        mode: crate::CenterMode,
+        tab: crate::ProjectTab,
+        overview: bool,
+        modal: bool,
+    ) -> bool {
+        !modal
+            && (mode == crate::CenterMode::Home
+                || (mode == crate::CenterMode::Project
+                    && tab == crate::ProjectTab::Chat
+                    && !overview))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Discarded,
+    Listening,
+    Finished(Result<bool, &'static str>),
+}
+
 pub(super) struct Session {
+    scope: Scope,
     token: Arc<()>,
     child: Child,
     phase: Phase,
@@ -72,13 +121,17 @@ impl Drop for Session {
 }
 
 impl Session {
-    fn launch(command: &mut Command) -> std::io::Result<(Self, async_channel::Receiver<Event>)> {
+    fn launch(
+        command: &mut Command,
+        scope: Scope,
+    ) -> std::io::Result<(Self, async_channel::Receiver<Event>)> {
         let child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
         let mut session = Self {
+            scope,
             token: Arc::new(()),
             child,
             phase: Phase::Starting,
@@ -104,6 +157,55 @@ impl Session {
             })?;
         session.write(b"start\n")?;
         Ok((session, rx))
+    }
+
+    fn receive(
+        active: &mut Option<Self>,
+        token: &Arc<()>,
+        event: Event,
+        scope: Option<&Scope>,
+        composer: &mut ComposerBuffer,
+        files: &[ComposerAttachment],
+        send: bool,
+    ) -> Outcome {
+        let Some(session) = active.as_mut() else {
+            return Outcome::Discarded;
+        };
+        if !Arc::ptr_eq(token, &session.token) {
+            return Outcome::Discarded;
+        }
+        if scope != Some(&session.scope) {
+            *active = None;
+            return Outcome::Discarded;
+        }
+        let result = match event {
+            Event::Ready(true) if matches!(session.phase, Phase::Starting) => {
+                session.phase = Phase::Recording;
+                return Outcome::Listening;
+            }
+            Event::Level(level) => {
+                if matches!(session.phase, Phase::Recording) {
+                    session.levels.rotate_left(1);
+                    session.levels[127] = f32::from(level.min(100)) / 100.;
+                }
+                return Outcome::Listening;
+            }
+            Event::Draft(true) if !matches!(session.phase, Phase::Starting) => {
+                session.phase = Phase::Finishing(None);
+                return Outcome::Listening;
+            }
+            Event::Text(text) => session.phase.apply(&text, composer, files, send),
+            Event::Error(code) => Err(match code.as_str() {
+                "permission" => "시스템 설정에서 마이크와 음성 인식 권한을 확인하세요.",
+                "unsupported" => "이 Mac에서 현재 언어의 기기 내 받아쓰기를 사용할 수 없습니다.",
+                "timeout" => "받아쓰기 시간이 초과됐습니다. 다시 시도하세요.",
+                "device" => "마이크를 확인하고 다시 시도하세요.",
+                _ => "받아쓰기가 중단됐습니다. 다시 시도하세요.",
+            }),
+            _ => Err("받아쓰기가 중단됐습니다."),
+        };
+        *active = None;
+        Outcome::Finished(result)
     }
 
     fn write(&mut self, command: &[u8]) -> std::io::Result<()> {
@@ -148,8 +250,19 @@ pub(super) fn thread_layout(bounds: Option<Bounds<Pixels>>) -> ComposerLayout {
 }
 
 impl ThreadPane {
-    pub(crate) fn cancel_dictation(&mut self) {
-        self.dictation = None;
+    pub(crate) fn sync_dictation_scope(&mut self, app: &crate::DeskApp) {
+        if self
+            .dictation
+            .as_ref()
+            .is_some_and(|session| Scope::current(app).as_ref() != Some(&session.scope))
+        {
+            self.dictation = None;
+        }
+    }
+
+    fn dictation_scope(&self, cx: &App) -> Option<Scope> {
+        let owner = self.dictation_owner.as_ref()?.upgrade()?;
+        Scope::current(owner.read(cx))
     }
 
     pub(super) fn can_dictate(&self) -> bool {
@@ -168,9 +281,13 @@ impl ThreadPane {
             .filter(|dir| dir.ends_with("Contents/MacOS"))
             .and_then(|dir| dir.parent())
             .ok_or_else(|| std::io::Error::other("bundle"))?;
-        let (session, rx) = Session::launch(&mut Command::new(
-            contents.join("Resources/bin/af-dictation"),
-        ))?;
+        let Some(scope) = self.dictation_scope(cx) else {
+            return Ok(());
+        };
+        let (session, rx) = Session::launch(
+            &mut Command::new(contents.join("Resources/bin/af-dictation")),
+            scope,
+        )?;
         self.close_model_picker(cx);
         self.composer_tools_open = false;
         let token = session.token.clone();
@@ -194,57 +311,24 @@ impl ThreadPane {
     }
 
     fn handle_dictation(&mut self, token: &Arc<()>, event: Event, cx: &mut Context<Self>) -> bool {
-        if !self
-            .dictation
-            .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(token, &s.token))
-        {
-            return false;
-        }
-        if !self.can_dictate() {
-            self.dictation = None;
-            cx.notify();
-            return false;
-        }
-        let Some(session) = self.dictation.as_mut() else {
-            return false;
-        };
+        let scope = self.dictation_scope(cx).filter(|_| self.can_dictate());
+        let send = self.can_send() && !self.is_turn_active();
+        let outcome = Session::receive(
+            &mut self.dictation,
+            token,
+            event,
+            scope.as_ref(),
+            &mut self.composer,
+            &self.pending_attachments,
+            send,
+        );
         cx.notify();
-        let result = match event {
-            Event::Ready(true) if matches!(session.phase, Phase::Starting) => {
-                session.phase = Phase::Recording;
-                return true;
-            }
-            Event::Level(level) => {
-                if matches!(session.phase, Phase::Recording) {
-                    session.levels.rotate_left(1);
-                    session.levels[127] = f32::from(level.min(100)) / 100.;
-                }
-                return true;
-            }
-            Event::Text(text) => {
-                let send = self.can_send() && !self.is_turn_active();
-                let Some(session) = self.dictation.take() else {
-                    return false;
-                };
-                session
-                    .phase
-                    .apply(&text, &mut self.composer, &self.pending_attachments, send)
-            }
-            Event::Error(code) => Err(match code.as_str() {
-                "permission" => "시스템 설정에서 마이크와 음성 인식 권한을 확인하세요.",
-                "unsupported" => "이 Mac에서 현재 언어의 기기 내 받아쓰기를 사용할 수 없습니다.",
-                "timeout" => "받아쓰기 시간이 초과됐습니다. 다시 시도하세요.",
-                "device" => "마이크를 확인하고 다시 시도하세요.",
-                _ => "받아쓰기가 중단됐습니다. 다시 시도하세요.",
-            }),
-            _ => Err("받아쓰기가 중단됐습니다."),
-        };
-        self.dictation = None;
-        match result {
-            Ok(true) => self.trigger_send(cx),
-            Ok(false) => CursorBlink::touch(self, |v| &mut v.cursor_blink, cx),
-            Err(message) => self.error_message = Some(message.into()),
+        match outcome {
+            Outcome::Discarded => return false,
+            Outcome::Listening => return true,
+            Outcome::Finished(Ok(true)) => self.trigger_send(cx),
+            Outcome::Finished(Ok(false)) => CursorBlink::touch(self, |v| &mut v.cursor_blink, cx),
+            Outcome::Finished(Err(message)) => self.error_message = Some(message.into()),
         }
         false
     }
@@ -511,16 +595,19 @@ mod tests {
 
     #[test]
     fn helper_protocol_converts_once_after_stop_without_microphone() {
-        let (mut session, rx) = Session::launch(Command::new("/bin/sh").args([
-            "-c",
-            r#"
+        let (mut session, rx) = Session::launch(
+            Command::new("/bin/sh").args([
+                "-c",
+                r#"
             read -r a && [ "$a" = "start" ] || exit 1
             echo '{"ready":true}'
             echo '{"level":74}'
             read -r a && [ "$a" = "stop" ] || exit 1
             echo '{"text":"받아쓰기"}'
         "#,
-        ]))
+            ]),
+            scope(),
+        )
         .unwrap();
         assert!(matches!(rx.recv_blocking(), Ok(Event::Ready(true))));
         session.phase = Phase::Recording;
@@ -539,19 +626,157 @@ mod tests {
         assert!(rx.recv_blocking().is_err());
     }
 
-    #[test]
-    fn cancelled_helper_is_reaped_and_cannot_authorize_next_capture() {
-        let mut fake = Command::new("/bin/sh");
-        fake.args([
-            "-c",
-            r#"read -r a && echo '{"ready":true}' && read -r a && echo '{"text":"late"}'"#,
-        ]);
-        let (old, rx) = Session::launch(&mut fake).unwrap();
+    fn scope() -> Scope {
+        Scope {
+            mode: crate::CenterMode::Project,
+            project: Some("project".into()),
+            session: Some("chat".into()),
+            new_task: false,
+        }
+    }
+
+    fn queued(composer: &ComposerBuffer, text: &str) -> (Session, Event) {
+        let (mut capture, rx) = Session::launch(
+            Command::new("/bin/sh").args([
+                "-c",
+                r#"
+            read -r a && [ "$a" = "start" ] || exit 1
+            echo '{"ready":true}'
+            read -r a && [ "$a" = "stop" ] || exit 1
+            printf '{"text":"%s"}\n' "$1"
+        "#,
+                "fixture",
+                text,
+            ]),
+            scope(),
+        )
+        .unwrap();
         assert!(matches!(rx.recv_blocking(), Ok(Event::Ready(true))));
-        let old_id = old.token.clone();
+        capture.phase = Phase::Recording;
+        capture.finish(true, composer, &[]).unwrap();
+        let event = rx.recv_blocking().unwrap();
+        assert!(matches!(event, Event::Text(_)));
+        (capture, event)
+    }
+
+    #[test]
+    fn queued_transcript_after_cancel_cannot_reach_replacement() {
+        let mut composer = draft("원래");
+        let (old, late) = queued(&composer, "이전");
+        let token = old.token.clone();
         drop(old);
-        assert!(rx.recv_blocking().is_err());
-        let (new, _) = Session::launch(&mut fake).unwrap();
-        assert!(!Arc::ptr_eq(&old_id, &new.token));
+        let (new, now) = queued(&composer, "새 음성");
+        let current = new.token.clone();
+        let mut active = Some(new);
+        assert_eq!(
+            Session::receive(
+                &mut active,
+                &token,
+                late,
+                Some(&scope()),
+                &mut composer,
+                &[],
+                true
+            ),
+            Outcome::Discarded
+        );
+        assert_eq!(composer.text(), "원래");
+        assert_eq!(
+            Session::receive(
+                &mut active,
+                &current,
+                now,
+                Some(&scope()),
+                &mut composer,
+                &[],
+                true
+            ),
+            Outcome::Finished(Ok(true))
+        );
+        assert_eq!(composer.text(), "원래 새 음성");
+        assert!(active.is_none());
+    }
+
+    #[test]
+    fn changed_scope_before_render_rejects_queued_send() {
+        use crate::{CenterMode, ProjectTab};
+        for (mode, tab, overview, modal) in [
+            (CenterMode::Bots, ProjectTab::Chat, false, false),
+            (CenterMode::Project, ProjectTab::Qa, false, false),
+            (CenterMode::Project, ProjectTab::Chat, true, false),
+            (CenterMode::Project, ProjectTab::Chat, false, true),
+            (CenterMode::Home, ProjectTab::Chat, false, true),
+            (CenterMode::Home, ProjectTab::Chat, false, false),
+        ] {
+            let mut composer = draft("초안");
+            let (old, event) = queued(&composer, "전송하면 안 됨");
+            let token = old.token.clone();
+            let mut active = Some(old);
+            let changed =
+                Scope::visible(mode, tab, overview, modal).then(|| Scope { mode, ..scope() });
+            assert_eq!(
+                Session::receive(
+                    &mut active,
+                    &token,
+                    event,
+                    changed.as_ref(),
+                    &mut composer,
+                    &[],
+                    true
+                ),
+                Outcome::Discarded
+            );
+            assert_eq!(composer.text(), "초안");
+            assert!(active.is_none());
+        }
+    }
+
+    #[test]
+    fn timeout_transcript_becomes_a_draft_even_when_send_races() {
+        for race in [false, true] {
+            let (capture, rx) = Session::launch(
+                Command::new("/bin/sh").args([
+                    "-c",
+                    r#"
+                read -r a && [ "$a" = "start" ] || exit 1
+                echo '{"ready":true}'
+                echo '{"draft":true}'
+                echo '{"text":"제한 시간까지 말한 내용"}'
+                read -r a
+            "#,
+                ]),
+                scope(),
+            )
+            .unwrap();
+            let token = capture.token.clone();
+            let mut active = Some(capture);
+            let mut composer = draft("초안");
+            for index in 0..3 {
+                let event = rx.recv_blocking().unwrap();
+                let outcome = Session::receive(
+                    &mut active,
+                    &token,
+                    event,
+                    Some(&scope()),
+                    &mut composer,
+                    &[],
+                    true,
+                );
+                if index == 0 && race {
+                    active
+                        .as_mut()
+                        .unwrap()
+                        .finish(true, &composer, &[])
+                        .unwrap();
+                }
+                if index < 2 {
+                    assert_eq!(outcome, Outcome::Listening)
+                } else {
+                    assert_eq!(outcome, Outcome::Finished(Ok(false)))
+                }
+            }
+            assert_eq!(composer.text(), "초안 제한 시간까지 말한 내용");
+            assert!(active.is_none());
+        }
     }
 }

@@ -3523,6 +3523,7 @@ impl DeskApp {
         let backend_for_compact = backend.clone();
         let backend_for_export = backend.clone();
         let backend_for_subagent_stop = backend.clone();
+        let dictation_owner = cx.weak_entity();
         let thread_pane = cx.new(|cx| {
             let mut pane = ThreadPane::new(
                 cx,
@@ -3865,6 +3866,7 @@ impl DeskApp {
                     let _ = thread_diff_tx.try_send(BackendMsg::ToggleDiffPane);
                 }),
             );
+            pane.dictation_owner = Some(dictation_owner);
             pane
         });
         cx.subscribe(
@@ -5394,7 +5396,11 @@ impl DeskApp {
             cx.observe(&app.thread_pane, |app, _, cx| {
                 app.settle_thread_draft_owner(None, cx);
             }),
-            cx.observe_self(|app, cx| app.settle_thread_draft_owner(None, cx)),
+            cx.observe_self(|app, cx| {
+                app.thread_pane
+                    .update(cx, |pane, _| pane.sync_dictation_scope(app));
+                app.settle_thread_draft_owner(None, cx);
+            }),
         ];
 
         cx.observe(&app.task_pane, |_, _, cx| cx.notify()).detach();
@@ -21451,18 +21457,8 @@ impl Render for DeskApp {
             self.pending_starter_focus_handle.focus(window);
         }
         self.pending_starter_modal_focus = false;
-        let thread_visible = self.center_mode == CenterMode::Home
-            || (self.center_mode == CenterMode::Project
-                && self.project_tab == ProjectTab::Chat
-                && !self
-                    .project_overview
-                    .as_ref()
-                    .is_some_and(|(id, _)| Some(id) == self.active_project_id.as_ref()));
         self.thread_pane.update(cx, |pane, _| {
             pane.send_held_by_modal = starter_modal_open;
-            if !thread_visible || starter_modal_open {
-                pane.cancel_dictation();
-            }
         });
         if self.pending_bot_focus && !starter_modal_open {
             self.pending_bot_focus = false;

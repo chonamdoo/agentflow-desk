@@ -437,6 +437,11 @@ is_approved_s31_entitlement_key() {
   return 1
 }
 
+dictation_entitlements_valid() {
+  audio_json="$(plutil -convert json -o - "$1")" || return 1
+  [ "$audio_json" = '{"com.apple.security.device.audio-input":true}' ]
+}
+
 validate_entitlements_plist() {
   plist_path="${1:-}"
   ent_role="${2:-}"
@@ -464,6 +469,10 @@ validate_entitlements_plist() {
   fi
   if grep -Eq "$FORBIDDEN_ENTITLEMENTS_REGEX" "$plist_path"; then
     printf 'Error: entitlements file contains forbidden release entitlement key: %s\n' "$plist_path" >&2
+    return 1
+  fi
+  if [ "$ent_role" = "dictation" ] && ! dictation_entitlements_valid "$plist_path"; then
+    printf 'Error: dictation entitlements mismatch on %s\n' "$plist_path" >&2
     return 1
   fi
   if [ -n "$ent_role" ]; then
