@@ -1,5 +1,6 @@
 import { type UiClientMessage, UiServerMessage } from "@codeden/contracts";
 import { dispatchSwarmBatchFrame, parseSwarmBatchFrame } from "@/lib/swarm-batch-events";
+import { normalizeConnectionId } from "./http";
 
 export type ConnectionState = "connecting" | "open" | "closed";
 
@@ -41,6 +42,7 @@ export class RealtimeSocket {
   private subscription: Subscription | undefined;
   private readonly stateListeners = new Set<(s: ConnectionState) => void>();
   private state: ConnectionState = "closed";
+  private connectionId: string | null = null;
   private delay = 500;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private onlineCleanup: (() => void) | undefined;
@@ -71,6 +73,14 @@ export class RealtimeSocket {
     return () => this.stateListeners.delete(listener);
   }
 
+  getConnectionId(): string | null {
+    return this.connectionId;
+  }
+
+  clearConnectionId(): void {
+    this.connectionId = null;
+  }
+
   private setState(state: ConnectionState): void {
     if (this.state === state) return;
     this.state = state;
@@ -84,6 +94,7 @@ export class RealtimeSocket {
 
   private connect(): void {
     this.timer = undefined;
+    this.connectionId = null;
     this.setState("connecting");
     const ws = new WebSocket(this.url);
     this.ws = ws;
@@ -97,6 +108,7 @@ export class RealtimeSocket {
     ws.onclose = (event) => {
       if (this.ws !== ws) return;
       this.ws = undefined;
+      this.connectionId = null;
       this.setState("closed");
       if (event.code === WS_CLOSE_SESSION_REVOKED) {
         this.options.onAuthRevoked?.(event.reason || "session_revoked");
@@ -136,6 +148,7 @@ export class RealtimeSocket {
     const msg = parsed.data;
     switch (msg.type) {
       case "hello":
+        this.connectionId = normalizeConnectionId(msg.connectionId);
         this.setState("open");
         break;
       case "events": {
@@ -195,6 +208,7 @@ export class RealtimeSocket {
   private disconnect(): void {
     const ws = this.ws;
     this.ws = undefined;
+    this.connectionId = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     ws?.close();

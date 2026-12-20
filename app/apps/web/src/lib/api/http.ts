@@ -121,11 +121,51 @@ export interface Fetcher {
   ): Promise<Response>;
 }
 
-/**
- * JSON fetch against `<origin>/api`. Auth rides on the HttpOnly cookie set by the launch URL
- * (§15). Lock on the 401 headers, before waiting for an optional error body.
- */
-export function createFetcher(origin: string, onUnauthorized?: (code: string) => void): Fetcher {
+export const CONNECTION_ID_HEADER = "X-AF-Connection-Id";
+
+const VISIBLE_ASCII_RE = /^[\x21-\x7e]+$/;
+
+const AUTH_LOSS_FORBIDDEN_CODES = new Set([
+  "readonly_forbidden",
+  "forbidden_origin",
+  "token_revoked",
+]);
+
+export function normalizeConnectionId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed !== value) return null;
+  if (!VISIBLE_ASCII_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function hasHeaderCaseInsensitive(headers: Record<string, string>, name: string): boolean {
+  const target = name.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === target) return true;
+  }
+  return false;
+}
+
+function isUnauthenticatedApiPath(path: string): boolean {
+  return path === "/health" || path.startsWith("/health?");
+}
+
+export interface CreateFetcherOptions {
+  readonly onUnauthorized?: (code: string) => void;
+  readonly getConnectionId?: () => string | null;
+  readonly onAuthLoss?: (status: 401 | 403) => void;
+}
+
+export function createFetcher(
+  origin: string,
+  onUnauthorizedOrOpts?: ((code: string) => void) | CreateFetcherOptions,
+): Fetcher {
+  const fetcherOpts: CreateFetcherOptions =
+    typeof onUnauthorizedOrOpts === "function"
+      ? { onUnauthorized: onUnauthorizedOrOpts }
+      : (onUnauthorizedOrOpts ?? {});
+  const onUnauthorized = fetcherOpts.onUnauthorized;
   const base = `${origin}/api`;
   async function send(
     method: string,
@@ -137,12 +177,19 @@ export function createFetcher(origin: string, onUnauthorized?: (code: string) =>
     const acceptConflict = opts?.acceptConflict ?? false;
     const signal = opts?.signal;
     const epoch = getComposerDraftAuthEpoch();
+    const connectionId = isUnauthenticatedApiPath(path)
+      ? null
+      : normalizeConnectionId(fetcherOpts.getConnectionId?.());
+    const requestHeaders: Record<string, string> =
+      connectionId !== null && !hasHeaderCaseInsensitive(headers, CONNECTION_ID_HEADER)
+        ? { ...headers, [CONNECTION_ID_HEADER]: connectionId }
+        : headers;
     let res: Response;
     try {
       res = await fetch(`${base}${path}`, {
         method,
         credentials: "include",
-        headers,
+        headers: requestHeaders,
         body,
         ...(signal ? { signal } : {}),
       });
@@ -155,6 +202,7 @@ export function createFetcher(origin: string, onUnauthorized?: (code: string) =>
       if (res.status === 401 && epoch === getComposerDraftAuthEpoch()) {
         useConnectionStore.getState().setAuth("unauthorized");
         lockedEpoch = getComposerDraftAuthEpoch();
+        fetcherOpts.onAuthLoss?.(401);
       }
       const payload = (await res.json().catch(() => null)) as {
         error?: string | { code?: string; message?: string; deferReason?: string; botId?: string };
@@ -192,6 +240,14 @@ export function createFetcher(origin: string, onUnauthorized?: (code: string) =>
           : undefined;
       const conflictBody = res.status === 409 && payload !== null ? payload : undefined;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
+      if (
+        res.status === 403 &&
+        epoch === getComposerDraftAuthEpoch() &&
+        errCode !== undefined &&
+        AUTH_LOSS_FORBIDDEN_CODES.has(errCode)
+      ) {
+        fetcherOpts.onAuthLoss?.(403);
+      }
       const errMessage =
         typeof payload?.error === "string"
           ? payload.error === "feature_disabled" && payload.feature

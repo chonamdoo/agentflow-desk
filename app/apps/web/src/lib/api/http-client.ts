@@ -84,6 +84,7 @@ import {
   parseSetupStatus,
 } from "@/lib/setup-compat";
 import { useConnectionStore } from "@/stores/connection";
+import { useTranscriptsStore } from "@/stores/transcripts";
 import { httpAutomationsApi } from "./automations-api";
 import type { BotRouteStepRecord, CodeDenClient, SendMode } from "./client";
 import { httpFactoryApi } from "./factory-api";
@@ -165,18 +166,33 @@ function readStartReceipt(result: AfOperationResult) {
  * Request and response shapes come from `@codeden/contracts`; responses are validated.
  */
 export function createHttpClient(origin: string, opts: HttpClientOptions = {}): CodeDenClient {
-  const http = createFetcher(origin, opts.onUnauthorized);
+  let socket: RealtimeSocket | undefined;
+  const http = createFetcher(origin, {
+    onUnauthorized: opts.onUnauthorized,
+    getConnectionId: () => socket?.getConnectionId() ?? null,
+    onAuthLoss: () => {
+      socket?.clearConnectionId();
+      useTranscriptsStore.getState().clearSubagentControls();
+    },
+  });
   const { get, post, call } = http;
   const wsBase = origin.replace(/^http/, "ws");
-  const socket = new RealtimeSocket(`${wsBase}/ws`, {
-    onAuthRevoked:
-      opts.onUnauthorized ?? (() => useConnectionStore.getState().setAuth("unauthorized")),
+  socket = new RealtimeSocket(`${wsBase}/ws`, {
+    onAuthRevoked: (reason) => {
+      useTranscriptsStore.getState().clearSubagentControls();
+      if (opts.onUnauthorized) {
+        opts.onUnauthorized(reason);
+      } else {
+        useConnectionStore.getState().setAuth("unauthorized");
+      }
+    },
     checkRevoked: async () => {
       const locked = () => useConnectionStore.getState().auth === "unauthorized";
       if (!locked()) await get("/host/status", HostStatusResponse.parse).catch(() => undefined);
       return locked();
     },
   });
+  const liveSocket = socket;
   const enc = encodeURIComponent;
   const parseFileList = (raw: unknown): SessionFileList => {
     if (raw && typeof raw === "object" && "entries" in raw && Array.isArray(raw.entries)) {
@@ -217,8 +233,9 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       const qs = params.size ? `?${params}` : "";
       return get(`/sessions/${enc(id)}/snapshot${qs}`, (v) => SessionSnapshot.parse(v));
     },
-    subscribe: (fromSeq, onMessage) => socket.subscribe(fromSeq, onMessage),
-    onConnectionChange: (listener) => socket.onState(listener),
+    subscribe: (fromSeq, onMessage) => liveSocket.subscribe(fromSeq, onMessage),
+    onConnectionChange: (listener) => liveSocket.onState(listener),
+    clearConnectionId: () => liveSocket.clearConnectionId(),
 
     getSessionDetail: (id) => get(`/sessions/${enc(id)}`, (v) => SessionDetail.parse(v)),
     getSessions: (ids) =>
