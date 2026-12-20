@@ -24,13 +24,15 @@ export const UserMessageItem = z.object({
 });
 
 export const TurnFileEvidence = z.object({
-  files: z.array(z.object({
-    path: z.string(),
-    action: z.enum(["read", "edit", "add", "delete", "rename"]),
-    state: z.enum(["requested", "proposed", "applied", "reported", "failed", "read"]),
-    patch: z.string().optional(),
-    patchTruncated: z.boolean().optional(),
-  })),
+  files: z.array(
+    z.object({
+      path: z.string(),
+      action: z.enum(["read", "edit", "add", "delete", "rename"]),
+      state: z.enum(["requested", "proposed", "applied", "reported", "failed", "read"]),
+      patch: z.string().optional(),
+      patchTruncated: z.boolean().optional(),
+    }),
+  ),
   truncated: z.boolean(),
 });
 
@@ -357,6 +359,8 @@ export const SubagentItem = z.object({
   summary: z.string().optional(),
   /** Tokens, tool calls and duration of the finished run, when the provider reports them. */
   stats: SubagentStats.optional(),
+  controllable: z.boolean().optional(),
+  controlId: z.string().optional(),
 });
 
 /** One suggested next prompt (§7.5). */
