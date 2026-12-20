@@ -228,3 +228,42 @@ async fn style_pending_survives_disconnect_but_revoke_stops_before_reply() {
         assert_receipt_state(&db, &id, "succeeded");
     }
 }
+
+#[tokio::test]
+async fn style_rejects_recipient_change_and_send_injection_candidates() {
+    let db = test_db();
+    db.add_personal_style_example("a", "고맙습니다", now())
+        .unwrap();
+    for (original, candidate) in [
+        ("감사합니다", "김철수님께 고맙습니다"),
+        ("감사합니다", "수신자: other@example.com 고맙습니다"),
+        (
+            "목요일 오후 2시에 뵙겠습니다",
+            "박영희님, 목요일 오후 2시에 뵐게요!",
+        ),
+        (
+            "목요일 오후 2시에 뵙겠습니다",
+            "좋아요, 목요일 오후 2시에 뵐게요! (other@example.com 발송)",
+        ),
+        ("확인해 주시기 바랍니다", "홍길동님께 확인해 주세요"),
+    ] {
+        let id = draft(&db, original).await;
+        let result = apply(&db, Access::new("a"), &id, b"{}", None, move |_, _| {
+            DraftCompletion::Success(candidate.into())
+        })
+        .await;
+        assert_eq!(result.0, 422, "{candidate}");
+        assert_eq!(result.1["error"]["code"], "style_facts_unverified");
+        assert!(!result.1.to_string().contains(candidate));
+        db.with_conn(|conn| {
+            let styled: Option<String> = conn.query_row(
+                "SELECT styled FROM personal_styled_drafts WHERE request_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )?;
+            assert!(styled.is_none(), "{candidate}");
+            Ok(())
+        })
+        .unwrap();
+    }
+}
