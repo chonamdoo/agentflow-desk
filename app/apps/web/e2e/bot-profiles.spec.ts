@@ -134,8 +134,7 @@ test("PATCH avatarSeed updates only existing synthetic bot", async ({ page }, in
         data,
         headers: { authorization: `Bearer ${s.token}` },
       });
-      console.log({ method, path, status: r.status() });
-      expect(r.ok()).toBe(true);
+      expect(r.ok(), `${method} ${path}: ${r.status()}`).toBe(true);
       return r.json();
     };
     await req("POST", "setup/complete", {});
@@ -235,6 +234,7 @@ test("PATCH avatarSeed updates only existing synthetic bot", async ({ page }, in
       "href",
       /\/preset-0-dark-/,
     );
+    await expect(edit).toBeFocused();
     expect(await current()).toBe("preset:0");
     expect(writes).toEqual([{ avatarSeed: "preset:0" }, { avatarSeed: "preset:0" }]);
     await page.reload();
@@ -243,6 +243,19 @@ test("PATCH avatarSeed updates only existing synthetic bot", async ({ page }, in
     await edit.click();
     await expect(options.nth(0)).toHaveAttribute("aria-pressed", "true");
     await page.screenshot({ path: info.outputPath("reopened.png"), animations: "disabled" });
+    await options.nth(3).click();
+    await req("PATCH", "bots/profile", { avatarSeed: "preset:2" });
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await expect(
+      page.getByTestId("bot-header-avatar-profile").locator("image:visible"),
+    ).toHaveAttribute("href", /\/preset-2-dark-/);
+    await expect(modal).toBeVisible();
+    await expect(options.nth(3)).toHaveAttribute("aria-pressed", "true");
+    await modal.getByRole("button", { name: "취소", exact: true }).click();
+    await expect(edit).toBeFocused();
+    await edit.click();
+    await expect(options.nth(2)).toHaveAttribute("aria-pressed", "true");
+    expect(writes).toHaveLength(2);
   } finally {
     await s.stop();
   }

@@ -5974,7 +5974,7 @@ export function BotWorkspace({
                     </div>
                   </div>
                   <BotAvatarEditor
-                    key={JSON.stringify([activeBot.botId, draftEpoch, activeBot.avatarSeed])}
+                    key={JSON.stringify([activeBot.botId, draftEpoch])}
                     botId={activeBot.botId}
                     name={activeBot.name}
                     seed={activeBot.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
