@@ -696,6 +696,7 @@ impl ServerState {
             ..Default::default()
         });
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
+        batch3_state.set_configured_bind_host(config.host.clone());
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
@@ -1321,6 +1322,17 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn replace_test_vault(&self, vault: Arc<crate::vault::ServerVault>) {
         self.state.batch3_state.set_vault(Some(vault));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_host_boundary_overrides(
+        &self,
+        overrides: crate::personal_host::HostBoundaryOverrides,
+    ) {
+        self.state
+            .batch3_state
+            .personal_host
+            .set_overrides(overrides);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3433,6 +3445,7 @@ async fn handle_http_request(
         && !is_ws_upgrade
         && auth_parts.decoded_path != crate::personal_connections::MANAGEMENT
         && auth_parts.decoded_path != crate::personal_connections::device::PENDING
+        && auth_parts.decoded_path != crate::personal_host::STATUS
         && crate::personal_connections::handoff_session_id(&parts.method, &auth_parts.decoded_path)
             .is_none();
     if !ignore_get_head_body_limit {

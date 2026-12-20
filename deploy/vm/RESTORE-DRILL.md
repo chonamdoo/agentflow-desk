@@ -96,17 +96,32 @@ Take a point-in-time encrypted snapshot of the `/data` volume, record the snapsh
 5. **Start/reboot into `boot-hold` and verify safety:**
    - Confirm 0 workers, 0 scheduled/bot/QA dispatches, 0 GitHub writes.
    - Confirm old `install-token`, old phone bearer session, and old GitHub token are all rejected.
+   - Confirm personal assistant post-restore safety (`PA19`, `#2017`):
+     - `GET /api/personal-connections/host/status` reports `lease.restorePaused == true` and `lease.activeHostId == null`.
+     - **0 active `personal_web_sessions`** (`PA12`) restored (all prior web sessions transitioned to `revoked`).
+     - **0 resurrected revoked connections/tokens** (`PA03`/`PA08`; live revocations carried forward as `removed` with permissions deleted).
+     - **0 unused `personal_action_approvals`** (`PA13`; `proposed`/`pending_approval` voided as `restore_voided`, `claimed` marked `outcome_uncertain`).
+     - **0 unapproved external mutations** and **0 scheduled read dispatches** while `restore_paused` is active.
    - Record how the post-snapshot PR (present on GitHub, absent in the restored ledger) appears in `af status --all --board`.
-6. **Human resume to `normal`:**
-   ```bash
-   af-desk-host host resume
-   ```
-   Confirm server restarts into `normal` mode.
+6. **Reconcile uncertain effects & human resume to `normal`:**
+   - Reconcile any `outcome_uncertain` external actions (`PA13`) and in-flight runs (`POST /api/personal-connections/host/reconcile`).
+   - Resume host mode to `normal`:
+     ```bash
+     af-desk-host host resume
+     ```
+   - Confirm server restarts into `normal` mode (personal scheduled reads remain `restore_paused` until owner explicitly confirms).
+   - Explicitly confirm and resume only selected read-only scheduled jobs:
+     ```bash
+     POST /api/personal-connections/host/resume-after-restore
+     # body: { "hostId": "<vm-id>", "hostKind": "dedicated_vm", "confirmOwner": true, "resumeJobIds": ["<job-id>"] }
+     ```
+     Verify unselected jobs remain `job_restore_paused` and revoked-connection jobs are rejected (`409 connection_revoked`).
 
 ## 6. Evidence Capture Checklist (EV-3)
 
-Record in `docs/evidence/135/`:
-- Elapsed timings: snapshot creation, volume creation, boot to `quarantine`, read-only `cmp`, `adopt --commit` + `resume`.
+Record in `docs/evidence/135/`, keeping **static contract checks** strictly separate from **live restore measurements**:
+- **Static / offline contract checks** (seconds, no cloud I/O): `bash deploy/vm/test-static.sh`, `bash deploy/vm/test-bk1.sh`, `python3 tools/dev-check.py --parallel server -p af-desk-server --test personal_host_recovery`.
+- **Live restore drill elapsed timings** (wall-clock minutes on real VM/EBS): snapshot creation, volume creation, boot to `quarantine`, read-only `cmp`, `adopt --commit`, `host resume`, and `resume-after-restore`.
 - Output of `deploy/vm/backup-status.sh --json` (last successful snapshot timestamp).
 - Output of `sudo /opt/afdesk/backup-status.sh --check-vm-no-aws-creds --check-imds`.
 - First-week actual AWS billing breakdown vs §5.5 estimate (`t4g.xlarge`, 30GB root gp3, 100GB data gp3, incremental snapshot GB).

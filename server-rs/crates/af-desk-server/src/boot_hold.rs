@@ -182,6 +182,7 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
                 "messages" | "start-fresh"
             ]
             | ["providers", _, "update"]
+            | ["personal-connections", "host", "schedules", "run"]
     )
 }
 

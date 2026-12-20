@@ -259,6 +259,7 @@ fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     crate::subagent_stop::ensure_subagent_stop_schema(conn)?;
     if has_table(conn, "external_connectors")? {
         crate::personal_connections::ensure_schema(conn)?;
+        crate::personal_host::ensure_schema(conn)?;
     }
     crate::personal_web_sessions::ensure_schema(conn)?;
 

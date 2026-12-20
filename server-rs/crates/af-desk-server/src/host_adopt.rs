@@ -167,6 +167,16 @@ pub struct SqliteRestoreSanitizationReport {
     pub carried_forward_key_generations: u64,
     #[serde(default)]
     pub reset_restored_key_registrations: u64,
+    #[serde(default)]
+    pub revoked_personal_web_sessions: u64,
+    #[serde(default)]
+    pub voided_personal_action_approvals: u64,
+    #[serde(default)]
+    pub uncertain_personal_actions: u64,
+    #[serde(default)]
+    pub revoked_personal_connections: u64,
+    #[serde(default)]
+    pub personal_restore_paused: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1169,6 +1179,7 @@ pub(crate) struct LiveCredentialSnapshot {
     active_account_ids: HashSet<String>,
     key_generations: BTreeMap<String, (i64, Option<String>)>,
     has_any_account_history: bool,
+    revoked_personal_connections: BTreeMap<String, i64>,
 }
 
 const PROVIDER_ACCOUNT_KEY_GENERATIONS_DDL: &str =
@@ -1236,6 +1247,25 @@ pub(crate) fn read_live_credential_snapshot(
             snapshot
                 .key_generations
                 .insert(account_id, (generation, registration_id));
+        }
+    }
+
+    if tables.contains("personal_connections") {
+        let mut stmt = conn
+            .prepare("SELECT id, version FROM personal_connections WHERE status <> 'active'")
+            .map_err(sqlite_stage_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sqlite_stage_err)?;
+        for row in rows {
+            let (conn_id, version) = row.map_err(sqlite_stage_err)?;
+            snapshot
+                .revoked_personal_connections
+                .entry(conn_id)
+                .and_modify(|v| *v = (*v).max(version))
+                .or_insert(version);
         }
     }
 
@@ -1345,6 +1375,42 @@ fn carry_forward_staged_credentials(
             )
             .map_err(sqlite_stage_err)?;
         report.revoked_restored_mcp_tokens += changed as u64;
+    }
+
+    if let Some(live_ref) = live
+        && tables.contains("personal_connections")
+        && !live_ref.revoked_personal_connections.is_empty()
+    {
+        for (conn_id, live_version) in &live_ref.revoked_personal_connections {
+            let changed = conn
+                .execute(
+                    "UPDATE personal_connections
+                     SET status = 'removed',
+                         account = NULL,
+                         connector = NULL,
+                         version = MAX(version, ?1) + 1
+                     WHERE id = ?2 AND status = 'active'",
+                    params![live_version, conn_id],
+                )
+                .map_err(sqlite_stage_err)?;
+            if changed > 0 {
+                report.revoked_personal_connections += changed as u64;
+                if tables.contains("personal_read_permissions") {
+                    conn.execute(
+                        "DELETE FROM personal_read_permissions WHERE connection_id = ?1",
+                        params![conn_id],
+                    )
+                    .map_err(sqlite_stage_err)?;
+                }
+                if tables.contains("personal_action_permissions") {
+                    conn.execute(
+                        "DELETE FROM personal_action_permissions WHERE connection_id = ?1",
+                        params![conn_id],
+                    )
+                    .map_err(sqlite_stage_err)?;
+                }
+            }
+        }
     }
 
     let has_accounts = tables.contains("provider_accounts");
@@ -1460,6 +1526,27 @@ fn verify_staged_credentials_read_only(
         "SELECT COUNT(*) FROM mcp_tokens WHERE revoked_at IS NULL",
         "Post-restore verification failed closed: restored MCP token remains active",
     )?;
+
+    if let Some(live_ref) = live
+        && tables.contains("personal_connections")
+        && !live_ref.revoked_personal_connections.is_empty()
+    {
+        for conn_id in live_ref.revoked_personal_connections.keys() {
+            let still_active: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM personal_connections
+                     WHERE id = ?1 AND status = 'active'",
+                    params![conn_id],
+                    |r| r.get(0),
+                )
+                .map_err(sqlite_verify_err)?;
+            if still_active != 0 {
+                return Err(credential_verify_failed(format!(
+                    "revoked personal connection {conn_id} was resurrected"
+                )));
+            }
+        }
+    }
 
     let has_accounts = tables.contains("provider_accounts");
     let has_generations = tables.contains("provider_account_key_generations");
@@ -2406,6 +2493,110 @@ fn sanitize_p45_tables(
         }
     }
 
+    if tables.contains("personal_web_sessions") {
+        let changed = conn
+            .execute(
+                "UPDATE personal_web_sessions
+                 SET status = 'revoked', revoked_at_ms = ?1, version = version + 1
+                 WHERE status = 'active'",
+                params![ctx.now_ms],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.revoked_personal_web_sessions += changed as u64;
+    }
+
+    if tables.contains("personal_action_approvals") {
+        let voided = conn
+            .execute(
+                "UPDATE personal_action_approvals
+                 SET state = 'revoked',
+                     outcome_code = 'restore_voided',
+                     payload_json = NULL,
+                     updated_at = ?1
+                 WHERE state IN ('proposed', 'pending_approval')",
+                params![ctx.now_ms],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.voided_personal_action_approvals += voided as u64;
+
+        let uncertain = conn
+            .execute(
+                "UPDATE personal_action_approvals
+                 SET state = 'outcome_uncertain',
+                     outcome_code = 'restore_uncertain',
+                     updated_at = ?1
+                 WHERE state = 'claimed'",
+                params![ctx.now_ms],
+            )
+            .map_err(sqlite_stage_err)?;
+        ctx.report.uncertain_personal_actions += uncertain as u64;
+    }
+
+    if tables.contains("personal_workflow_server") {
+        let boot_id = format!("restore-{}", Uuid::new_v4());
+        conn.execute(
+            "INSERT INTO personal_workflow_server(singleton, boot) VALUES (1, ?1)
+             ON CONFLICT(singleton) DO UPDATE SET boot = excluded.boot",
+            params![boot_id],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+
+    if tables.contains("personal_scheduled_read_runs") {
+        conn.execute(
+            "UPDATE personal_scheduled_read_runs
+             SET status = 'cancelled', completed_at_ms = ?1, error_code = 'restore_paused'
+             WHERE status = 'running'",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+
+    if tables.contains("personal_scheduled_reads") {
+        conn.execute(
+            "UPDATE personal_scheduled_reads
+             SET paused_reason = 'restore_paused', updated_at_ms = ?1",
+            params![ctx.now_ms],
+        )
+        .map_err(sqlite_stage_err)?;
+    }
+
+    if tables.contains("personal_host_lease") {
+        let updated = conn
+            .execute(
+                "UPDATE personal_host_lease
+                 SET active_host_id = NULL,
+                     host_kind = NULL,
+                     host_epoch = host_epoch + 1,
+                     restore_paused = 1,
+                     updated_at_ms = ?1
+                 WHERE singleton = 1",
+                params![ctx.now_ms],
+            )
+            .map_err(sqlite_stage_err)?;
+        if updated == 0 && tables.contains("personal_assist_install_owner") {
+            let owner_row: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT account_id, binding_id FROM personal_assist_install_owner WHERE singleton = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(sqlite_stage_err)?;
+            if let Some((owner, binding)) = owner_row {
+                conn.execute(
+                    "INSERT INTO personal_host_lease(
+                        singleton, owner, owner_binding, active_host_id, host_kind,
+                        host_epoch, restore_paused, updated_at_ms
+                     ) VALUES (1, ?1, ?2, NULL, NULL, 1, 1, ?3)",
+                    params![owner, binding, ctx.now_ms],
+                )
+                .map_err(sqlite_stage_err)?;
+            }
+        }
+        ctx.report.personal_restore_paused = true;
+    }
+
     Ok(())
 }
 
@@ -2776,6 +2967,41 @@ fn verify_p45_tables_read_only(
         "bot_mcp_tasks",
         "SELECT COUNT(*) FROM bot_mcp_tasks WHERE terminal_at IS NULL AND (send_intent_state IS NULL OR send_intent_state != 'reconcile_required')",
         "Post-restore verification failed: unreconciled bot_mcp_tasks remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "personal_web_sessions",
+        "SELECT COUNT(*) FROM personal_web_sessions WHERE status = 'active'",
+        "Post-restore verification failed: active personal_web_sessions remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "personal_action_approvals",
+        "SELECT COUNT(*) FROM personal_action_approvals WHERE state IN ('proposed', 'pending_approval', 'claimed')",
+        "Post-restore verification failed: active personal_action_approvals remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "personal_scheduled_read_runs",
+        "SELECT COUNT(*) FROM personal_scheduled_read_runs WHERE status = 'running'",
+        "Post-restore verification failed: running personal_scheduled_read_runs remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "personal_scheduled_reads",
+        "SELECT COUNT(*) FROM personal_scheduled_reads WHERE paused_reason IS NULL",
+        "Post-restore verification failed: unpaused personal_scheduled_reads remain",
+    )?;
+    assert_zero_rows(
+        conn,
+        tables,
+        "personal_host_lease",
+        "SELECT COUNT(*) FROM personal_host_lease WHERE restore_paused = 0 OR active_host_id IS NOT NULL",
+        "Post-restore verification failed: personal_host_lease not restore_paused",
     )?;
 
     if tables.contains("desk_flags") {
@@ -3517,6 +3743,7 @@ mod tests {
             .into_iter()
             .collect(),
             has_any_account_history: true,
+            revoked_personal_connections: BTreeMap::new(),
         };
         let mut report = SqliteRestoreSanitizationReport::default();
         sanitize_restored_credentials(&staged, Some(&live), 1_000, &mut report)
@@ -3604,6 +3831,7 @@ mod tests {
             active_account_ids: ["acct-kept".to_string()].into_iter().collect(),
             key_generations: BTreeMap::new(),
             has_any_account_history: true,
+            revoked_personal_connections: BTreeMap::new(),
         };
         let conn = Connection::open(&staged).expect("open staged");
         conn.execute("UPDATE mcp_tokens SET revoked_at = 't1'", params![])

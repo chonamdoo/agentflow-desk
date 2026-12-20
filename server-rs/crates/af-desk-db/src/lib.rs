@@ -38,6 +38,7 @@ mod personal_access;
 pub mod personal_assist;
 pub mod personal_connections;
 pub mod personal_drafts;
+pub mod personal_host;
 pub mod personal_oauth;
 pub mod personal_safety;
 pub mod personal_web_sessions;

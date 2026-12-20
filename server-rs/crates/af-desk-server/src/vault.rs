@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use af_vault::keystore::{
-    EnvLookup, InMemoryKeyStore, KeySource, KeyStoreBackendKind, KeyStoreError, MapEnvLookup,
-    MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
+    EnvLookup, InMemoryKeyStore, KeySource, KeyStoreBackendKind, KeyStoreError,
+    KeystoreProbeStatus, MapEnvLookup, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
 };
 pub use af_vault::vault::{
     PersistenceMode, SecretStorageState, SecretVault, SecretWriteOutcome, VaultEntryMeta,
@@ -105,6 +105,10 @@ impl ServerVault {
     /// Lists configured secret keys and persistence flags without exposing secret values.
     pub fn list_entries(&self) -> Vec<VaultEntryMeta> {
         self.inner.list_entries()
+    }
+
+    pub fn probe_os_keystore(&self) -> KeystoreProbeStatus {
+        self.inner.probe_os_keystore()
     }
 }
 
