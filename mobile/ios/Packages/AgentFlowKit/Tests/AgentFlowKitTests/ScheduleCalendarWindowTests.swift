@@ -1,4 +1,5 @@
 import AgentFlowDomain
+@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
@@ -11,6 +12,71 @@ final class ScheduleCalendarWindowTests: XCTestCase {
 
     private func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0, _ minute: Int = 0) -> Date {
         seoul.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
+    }
+
+    func testTimeHelpDistinguishesDeviceQueryAndEachReservationZone() {
+        let snapshot = ScheduleCalendarSnapshot(timezone: "UTC+09:00", routines: [
+            BotRoutineSummary(routineId: "a", botName: "팀", title: "주간 요약", timezone: "America/New_York"),
+            BotRoutineSummary(routineId: "b", botName: "팀", title: "공지", timezone: "UTC"),
+            BotRoutineSummary(routineId: "c", title: "마감", timezone: nil)
+        ], occurrences: [])
+        let text = snapshot.timeBasisDescription(calendar: seoul)
+        XCTAssertTrue(text.contains("달력의 날짜와 실행 시각"))
+        XCTAssertTrue(text.contains("Asia/Seoul"))
+        XCTAssertTrue(text.contains("UTC+09:00"))
+        XCTAssertTrue(text.contains("팀 · 주간 요약 — America/New_York"))
+        XCTAssertTrue(text.contains("팀 · 공지 — UTC"))
+        XCTAssertTrue(text.contains("마감 — 시간대 미확인"))
+    }
+
+    func testTimeHelpWithoutCalendarOrQueryZoneUsesOnlyKnownValues() {
+        let routine = BotRoutineSummary(routineId: "x", title: "요약", timezone: "  ")
+        for queryZone in ["", " \t\n"] {
+            let snapshot = ScheduleCalendarSnapshot(timezone: queryZone, routines: [routine])
+            let text = snapshot.timeBasisDescription(calendar: seoul)
+            XCTAssertTrue(text.contains("다음 실행 시각"))
+            XCTAssertTrue(text.contains("Asia/Seoul"))
+            XCTAssertTrue(text.contains("요약 — 시간대 미확인"))
+            XCTAssertFalse(text.contains("달력"))
+            XCTAssertFalse(text.contains("일정 조회 기준"))
+        }
+    }
+
+    func testSwitchingRangesPreservesDeviceDayAcrossTimeZonesAndClockChanges() throws {
+        for zone in ["Asia/Seoul", "America/New_York", "Pacific/Auckland"] {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = try XCTUnwrap(TimeZone(identifier: zone))
+            for instant in [date(2026, 3, 8, 18), date(2026, 11, 1, 16), date(2027, 1, 1)] {
+                for start in ScheduleCalendarRange.allCases {
+                    let source = ScheduleCalendarWindow(range: start, containing: instant, calendar: calendar)
+                    for end in ScheduleCalendarRange.allCases {
+                        let result = source.switching(to: end, calendar: calendar)
+                        XCTAssertEqual(result.range, end)
+                        XCTAssertEqual(result.selectedDay, calendar.startOfDay(for: instant))
+                        XCTAssertTrue(result.contains(instant))
+                        XCTAssertFalse(result.contains(result.end))
+                    }
+                }
+            }
+        }
+    }
+
+    func testRoutineActionsKeepTheirScopeAndHostRestrictions() {
+        for scope: MobileScope? in [nil, .readonly, .standard] {
+            for mode: HostMode? in [nil, .normal, .bootHold, .quarantine, .adopting] {
+                for stopped in [true, false] {
+                    let allowed = scope == .standard && !stopped
+                    XCTAssertEqual(
+                        MobileBotActionGate.canManageBotRoutines(scope: scope, estopActive: stopped, hostMode: mode),
+                        allowed && (mode == nil || mode == .normal || mode == .bootHold)
+                    )
+                    XCTAssertEqual(
+                        MobileBotActionGate.canRunBotRoutineNow(scope: scope, estopActive: stopped, hostMode: mode),
+                        allowed && (mode == nil || mode == .normal)
+                    )
+                }
+            }
+        }
     }
 
     func testWeekWindowStartsMondayAndSpansSevenDays() {

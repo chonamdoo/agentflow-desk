@@ -2,14 +2,51 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+extension ScheduleCalendarSnapshot {
+    func timeBasisDescription(calendar: Calendar) -> String {
+        let target = calendarOccurrences == nil ? "다음 실행 시각" : "달력의 날짜와 실행 시각"
+        let queryZone = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        var basis = "\(target)은 기기 시간대(\(calendar.timeZone.identifier))로 표시합니다."
+        if !queryZone.isEmpty {
+            basis += " 서버의 일정 조회 기준은 \(queryZone)입니다."
+        }
+        let reservations = routines.map { routine in
+            let zone = routine.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let label = zone.isEmpty ? "시간대 미확인" : zone
+            let name = [routine.botName, routine.displayTitleKo].filter { !$0.isEmpty }.joined(separator: " · ")
+            return "\(name) — \(label)"
+        }
+        if reservations.isEmpty { return basis }
+        return ([basis, "예약 시간대가 다르면 표시 날짜나 시각이 달라질 수 있습니다."] + reservations).joined(separator: "\n")
+    }
+}
+
+struct ScheduleTimeHelpButton: View {
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        AgentFlowCircleIconButton(
+            systemName: "info.circle",
+            accessibilityLabel: isExpanded ? "시간대 안내 닫기" : "시간대 안내",
+            accessibilityIdentifier: "schedule-calendar-time-help"
+        ) {
+            isExpanded.toggle()
+        }
+        .accessibilityHint(isExpanded ? "" : "표시 시각과 예약 시간대의 기준을 확인합니다.")
+        .help("표시 시각과 예약 시간대 확인")
+    }
+}
+
 struct ScheduleCalendarSection: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @Binding var showsTimeBasis: Bool
+    let snapshot: ScheduleCalendarSnapshot
+
     let window: ScheduleCalendarWindow
     let calendar: Calendar
-    let timezone: String
-    let occurrences: [ScheduleCalendarOccurrence]
+    private var occurrences: [ScheduleCalendarOccurrence] { snapshot.occurrences }
     let isLoading: Bool
     let today: Date
     let onChangeWindow: (ScheduleCalendarWindow) -> Void
@@ -20,7 +57,14 @@ struct ScheduleCalendarSection: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             navigationRow(palette: palette)
-            rangeRow(palette: palette)
+            rangeRow
+            if showsTimeBasis {
+                Text(snapshot.timeBasisDescription(calendar: calendar))
+                    .font(AgentFlowFont.xxs)
+                    .foregroundStyle(palette.fg2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("schedule-calendar-time-description")
+            }
             switch window.range {
             case .day:
                 EmptyView()
@@ -43,31 +87,34 @@ struct ScheduleCalendarSection: View {
     }
 
     private func navigationRow(palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-            Text(window.title(calendar: calendar))
-                .font(AgentFlowFont.title)
-                .foregroundStyle(palette.fg)
-                .lineLimit(2)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("schedule-calendar-title")
-            Text("표준시 \(timezone)")
-                .font(AgentFlowFont.xxs)
-                .foregroundStyle(palette.fg3)
-                .lineLimit(1)
+        let title = Text(window.title(calendar: calendar))
+            .font(AgentFlowFont.title.weight(.bold))
+            .foregroundStyle(palette.fg)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("schedule-calendar-title")
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: AgentFlowSpace.u1) {
+                title.fixedSize()
+                Spacer(minLength: 0)
+                stepButtons
+            }
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
+                title.fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: AgentFlowSpace.u1) { stepButtons }
+            }
         }
     }
 
-    private func rangeRow(palette: AgentFlowPalette) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: AgentFlowSpace.u1_5) {
-                stepButtons
-                Spacer(minLength: AgentFlowSpace.u1)
-                rangeChips
-            }
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                HStack(spacing: AgentFlowSpace.u1_5) { stepButtons }
-                HStack(spacing: AgentFlowSpace.u1_5) { rangeChips }
-            }
+    private var rangeRow: some View {
+        HStack(spacing: AgentFlowSpace.u1_5) {
+            AgentFlowSegmentedTabs(
+                ScheduleCalendarRange.allCases,
+                selected: window.range,
+                label: { $0.label },
+                identifier: { "schedule-calendar-range-\($0.rawValue)" },
+                select: { onChangeWindow(window.switching(to: $0, calendar: calendar)) }
+            )
+            ScheduleTimeHelpButton(isExpanded: $showsTimeBasis)
         }
     }
 
@@ -93,17 +140,6 @@ struct ScheduleCalendarSection: View {
             accessibilityIdentifier: "schedule-calendar-next"
         ) {
             onChangeWindow(window.shifted(by: 1, calendar: calendar))
-        }
-    }
-
-    @ViewBuilder
-    private var rangeChips: some View {
-        ForEach(ScheduleCalendarRange.allCases) { range in
-            FilterChip(title: range.label, isSelected: window.range == range) {
-                onChangeWindow(window.switching(to: range, calendar: calendar))
-            }
-            .fixedSize()
-            .accessibilityIdentifier("schedule-calendar-range-\(range.rawValue)")
         }
     }
 
