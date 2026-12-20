@@ -19,7 +19,7 @@ use crate::routes_wave0::{json_error_opts, json_response_opts};
 use crate::ssh_attach::SshAttachManager;
 use crate::subagent_control::{
     ActiveGenerationMeta, PrincipalKey, ReserveStopInput, ReserveStopOutcome, StopTaskWireOutcome,
-    SubagentControlCoordinator, SubagentTargetBinding,
+    SubagentControlCoordinator, SubagentTargetBinding, WinningGrantCheck,
 };
 
 #[derive(Deserialize)]
@@ -206,6 +206,7 @@ struct CallerCredentials {
     ingress_mode: IngressMode,
     actor: String,
     bearer_token: Option<String>,
+    caller_conn_id: Option<uuid::Uuid>,
     csp_host: Option<String>,
     skip_csp: bool,
 }
@@ -415,14 +416,15 @@ async fn execute_stop_critical_section(
             }
 
             if let Some(record) = inspected.persisted_stop {
-                if !atomic_coord.matches_winning_grant(
-                    &atomic_parent,
-                    &inspected.binding.item_id,
-                    &inspected.control_id,
-                    &principal,
-                    &inspected.binding,
-                    &record.control_id_sha256,
-                ) {
+                if !atomic_coord.matches_winning_grant(WinningGrantCheck {
+                    session_id: &atomic_parent,
+                    item_id: &inspected.binding.item_id,
+                    control_id: &inspected.control_id,
+                    principal: &principal,
+                    caller_conn_id: atomic_creds.caller_conn_id,
+                    expected: &inspected.binding,
+                    expected_sha256: &record.control_id_sha256,
+                }) {
                     return AtomicDecision::Immediate(Box::new(error_response(
                         STALE.0,
                         STALE.1,
@@ -449,6 +451,7 @@ async fn execute_stop_critical_section(
             match atomic_coord.reserve_and_persist_stop(ReserveStopInput {
                 db: &atomic_db,
                 principal: &principal,
+                caller_conn_id: atomic_creds.caller_conn_id,
                 control_id: &inspected.control_id,
                 binding: &inspected.binding,
             }) {
@@ -610,6 +613,7 @@ pub(crate) async fn handle(parent: &str, ctx: &Batch3Context<'_>) -> Response<Fu
         ingress_mode: ctx.ingress_mode.clone(),
         actor: ctx.actor.to_string(),
         bearer_token: ctx.bearer_token.map(ToString::to_string),
+        caller_conn_id: crate::subagent_control::current_request_http_conn_id(),
         csp_host: ctx.csp_host.map(ToString::to_string),
         skip_csp: ctx.skip_csp,
     };

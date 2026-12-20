@@ -3744,12 +3744,70 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             .cloned()
     };
 
+    let base = url::Url::parse(&sandbox.base_url).expect("parse sandbox base_url");
+    let host = base.host_str().unwrap_or("127.0.0.1").to_string();
+    let port = base.port_or_known_default().unwrap_or(80);
+    let stream = tokio::net::TcpStream::connect((host.as_str(), port))
+        .await
+        .expect("connect keepalive");
+    let (mut keepalive_sender, keepalive_conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+            .await
+            .expect("keepalive handshake");
+    let keepalive_task = tokio::spawn(async move {
+        let _ = keepalive_conn.await;
+    });
+    let auth_header = format!("Bearer {}", af_journey_runner::sandbox::SANDBOX_TOKEN);
+    let host_header = format!("{host}:{port}");
+    async fn send_keepalive(
+        sender: &mut hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>,
+        host_header: &str,
+        auth_header: &str,
+        method: M,
+        path: String,
+        body: Option<Value>,
+    ) -> (S, Value) {
+        use http_body_util::BodyExt;
+
+        sender.ready().await.expect("sender ready");
+        let payload = match body {
+            Some(v) => bytes::Bytes::from(serde_json::to_vec(&v).expect("encode json")),
+            None => bytes::Bytes::new(),
+        };
+        let mut req = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(http::header::HOST, host_header)
+            .header(http::header::AUTHORIZATION, auth_header);
+        if !payload.is_empty() {
+            req = req.header(http::header::CONTENT_TYPE, "application/json");
+        }
+        let resp = sender
+            .send_request(req.body(http_body_util::Full::new(payload)).expect("req"))
+            .await
+            .expect("send keepalive");
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
     let snap_ready = timeout(Duration::from_secs(12), async {
         loop {
-            let (st, snap) = sandbox
-                .request(M::GET, &format!("/api/sessions/{sid}/snapshot"), None)
-                .await
-                .expect("snapshot");
+            let (st, snap) = send_keepalive(
+                &mut keepalive_sender,
+                &host_header,
+                &auth_header,
+                M::GET,
+                format!("/api/sessions/{sid}/snapshot"),
+                None,
+            )
+            .await;
             assert_eq!(st, S::OK);
             let c1 = find_child(&snap, "child1");
             let c2 = find_child(&snap, "child2");
@@ -3768,7 +3826,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
     .expect("wait controllable");
 
     let c1 = find_child(&snap_ready, "child1").expect("c1");
-    let (st, stop_resp) = sandbox
+    let (st_other_conn, other_conn_resp) = sandbox
         .request(
             M::POST,
             &format!("/api/sessions/{sid}/subagents/stop"),
@@ -3778,9 +3836,26 @@ printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"result":"
             })),
         )
         .await
-        .expect("stop child1");
+        .expect("cross-conn stop rejected");
+    assert_eq!(st_other_conn, S::CONFLICT, "{other_conn_resp}");
+    assert_eq!(other_conn_resp["error"]["code"], "subagent_stale");
+
+    let (st, stop_resp) = send_keepalive(
+        &mut keepalive_sender,
+        &host_header,
+        &auth_header,
+        M::POST,
+        format!("/api/sessions/{sid}/subagents/stop"),
+        Some(json!({
+            "itemId": c1["id"],
+            "controlId": c1["controlId"],
+        })),
+    )
+    .await;
     assert_eq!(st, S::ACCEPTED, "{stop_resp}");
     assert_eq!(stop_resp, json!({"status": "requested"}));
+    drop(keepalive_sender);
+    let _ = keepalive_task.await;
 
     timeout(Duration::from_secs(10), async {
         loop {

@@ -17,6 +17,14 @@ use crate::approved_recall::RecallProjectScope;
 use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 
+tokio::task_local! {
+    pub(crate) static REQUEST_HTTP_CONN_ID: Option<Uuid>;
+}
+
+pub(crate) fn current_request_http_conn_id() -> Option<Uuid> {
+    REQUEST_HTTP_CONN_ID.try_with(|id| *id).ok().flatten()
+}
+
 pub(crate) const STOP_TASK_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TRACKED_TURN_VERSIONS: usize = 4096;
 const MAX_ISSUED_GRANTS: usize = 4096;
@@ -168,6 +176,12 @@ pub(crate) struct IssuedControlGrant {
 }
 
 #[derive(Clone)]
+struct WinningControlGrant {
+    grant: IssuedControlGrant,
+    caller_conn_id: Uuid,
+}
+
+#[derive(Clone)]
 struct LiveSubagentHandle {
     binding: SubagentTargetBinding,
     channel: ClaudeControlChannelSender,
@@ -200,8 +214,19 @@ pub(crate) enum ReserveStopOutcome {
 pub(crate) struct ReserveStopInput<'a> {
     pub(crate) db: &'a DeskDb,
     pub(crate) principal: &'a PrincipalKey,
+    pub(crate) caller_conn_id: Option<Uuid>,
     pub(crate) control_id: &'a str,
     pub(crate) binding: &'a SubagentTargetBinding,
+}
+
+pub(crate) struct WinningGrantCheck<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) item_id: &'a str,
+    pub(crate) control_id: &'a str,
+    pub(crate) principal: &'a PrincipalKey,
+    pub(crate) caller_conn_id: Option<Uuid>,
+    pub(crate) expected: &'a SubagentTargetBinding,
+    pub(crate) expected_sha256: &'a str,
 }
 
 pub(crate) fn control_id_sha256(control_id: &str) -> String {
@@ -227,6 +252,7 @@ fn generate_opaque_control_id() -> String {
 
 #[derive(Default)]
 struct CoordinatorInner {
+    active_http_conns: HashSet<Uuid>,
     active_ws_conns: HashMap<u64, PrincipalKey>,
     principal_disconnect_epochs: HashMap<PrincipalKey, u64>,
     turn_version_supported: HashMap<(String, String), bool>,
@@ -238,7 +264,7 @@ struct CoordinatorInner {
     ever_issued_targets: HashSet<(String, String)>,
     ever_issued_order: VecDeque<(String, String)>,
     child_locks: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
-    winning_grants: HashMap<(String, String), IssuedControlGrant>,
+    winning_grants: HashMap<(String, String), WinningControlGrant>,
     in_flight_outcomes: HashMap<(String, String), watch::Receiver<Option<SubagentStopState>>>,
 }
 
@@ -309,6 +335,17 @@ impl Default for SubagentControlCoordinator {
             #[cfg(any(test, feature = "test-support"))]
             response_timeout_override: Mutex::new(None),
         }
+    }
+}
+
+pub(crate) struct HttpSubagentConnectionGuard {
+    coordinator: Arc<SubagentControlCoordinator>,
+    conn_id: Uuid,
+}
+
+impl Drop for HttpSubagentConnectionGuard {
+    fn drop(&mut self) {
+        self.coordinator.unregister_http_connection(self.conn_id);
     }
 }
 
@@ -401,6 +438,58 @@ impl SubagentControlCoordinator {
         STOP_TASK_RESPONSE_TIMEOUT
     }
 
+    pub(crate) fn register_http_connection(
+        self: &Arc<Self>,
+        conn_id: Uuid,
+    ) -> HttpSubagentConnectionGuard {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.active_http_conns.insert(conn_id);
+        HttpSubagentConnectionGuard {
+            coordinator: Arc::clone(self),
+            conn_id,
+        }
+    }
+
+    fn unregister_http_connection(&self, conn_id: Uuid) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.active_http_conns.remove(&conn_id) {
+            return;
+        }
+        let stale_ids: HashSet<String> = guard
+            .issued_grants
+            .iter()
+            .filter(|(_, grant)| {
+                matches!(
+                    &grant.channel,
+                    BoundChannel::Http { conn_id: bound_id, .. } if *bound_id == conn_id
+                )
+            })
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        if !stale_ids.is_empty() {
+            for cid in &stale_ids {
+                if let Some(grant) = guard.issued_grants.remove(cid) {
+                    guard.grant_by_target_channel.remove(&(
+                        grant.binding.session_id,
+                        grant.binding.item_id,
+                        grant.binding.execution_gen,
+                        grant.principal,
+                        grant.channel,
+                    ));
+                }
+            }
+            guard
+                .issued_grant_order
+                .retain(|cid| !stale_ids.contains(cid));
+        }
+    }
+
     pub(crate) fn register_ws(self: &Arc<Self>, principal: PrincipalKey) -> WsSubagentRegistration {
         let ws_id = self.next_ws_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = self
@@ -466,15 +555,38 @@ impl SubagentControlCoordinator {
         match channel {
             BoundChannel::Ws(ws_id) => inner.active_ws_conns.get(ws_id) == Some(principal),
             BoundChannel::Http {
-                disconnect_epoch, ..
+                conn_id,
+                disconnect_epoch,
             } => {
-                inner
-                    .principal_disconnect_epochs
-                    .get(principal)
-                    .copied()
-                    .unwrap_or(0)
-                    == *disconnect_epoch
+                inner.active_http_conns.contains(conn_id)
+                    && inner
+                        .principal_disconnect_epochs
+                        .get(principal)
+                        .copied()
+                        .unwrap_or(0)
+                        == *disconnect_epoch
             }
+        }
+    }
+
+    fn channel_matches_caller_locked(
+        inner: &CoordinatorInner,
+        principal: &PrincipalKey,
+        channel: &BoundChannel,
+        caller_conn_id: Option<Uuid>,
+    ) -> bool {
+        let Some(caller_conn_id) = caller_conn_id else {
+            return false;
+        };
+        if !inner.active_http_conns.contains(&caller_conn_id) {
+            return false;
+        }
+        if !Self::is_channel_alive_locked(inner, principal, channel) {
+            return false;
+        }
+        match channel {
+            BoundChannel::Http { conn_id, .. } => *conn_id == caller_conn_id,
+            BoundChannel::Ws(_) => true,
         }
     }
 
@@ -602,7 +714,9 @@ impl SubagentControlCoordinator {
             .map(|(k, _)| k.clone())
             .collect();
         for (key, winner) in &guard.winning_grants {
-            if winner.binding.session_id == session_id && winner.binding.turn_id == turn_id {
+            if winner.grant.binding.session_id == session_id
+                && winner.grant.binding.turn_id == turn_id
+            {
                 finished_keys.insert(key.clone());
             }
         }
@@ -722,30 +836,31 @@ impl SubagentControlCoordinator {
         Some(control_id)
     }
 
-    pub(crate) fn matches_winning_grant(
-        &self,
-        session_id: &str,
-        item_id: &str,
-        control_id: &str,
-        principal: &PrincipalKey,
-        expected: &SubagentTargetBinding,
-        expected_sha256: &str,
-    ) -> bool {
+    pub(crate) fn matches_winning_grant(&self, check: WinningGrantCheck<'_>) -> bool {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(winner) = guard
             .winning_grants
-            .get(&(session_id.to_string(), item_id.to_string()))
+            .get(&(check.session_id.to_string(), check.item_id.to_string()))
         else {
             return false;
         };
-        winner.control_id == control_id
-            && winner.principal == *principal
-            && winner.binding == *expected
-            && Self::is_channel_alive_locked(&guard, principal, &winner.channel)
-            && control_id_sha256(control_id) == expected_sha256
+        let Some(caller_conn_id) = check.caller_conn_id else {
+            return false;
+        };
+        winner.grant.control_id == check.control_id
+            && winner.grant.principal == *check.principal
+            && winner.grant.binding == *check.expected
+            && winner.caller_conn_id == caller_conn_id
+            && Self::channel_matches_caller_locked(
+                &guard,
+                check.principal,
+                &winner.grant.channel,
+                Some(caller_conn_id),
+            )
+            && control_id_sha256(check.control_id) == check.expected_sha256
     }
 
     pub(crate) fn in_flight_receiver(
@@ -787,10 +902,18 @@ impl SubagentControlCoordinator {
         };
         if grant.principal != *input.principal
             || grant.binding != *input.binding
-            || !Self::is_channel_alive_locked(&guard, input.principal, &grant.channel)
+            || !Self::channel_matches_caller_locked(
+                &guard,
+                input.principal,
+                &grant.channel,
+                input.caller_conn_id,
+            )
         {
             return ReserveStopOutcome::Stale;
         }
+        let Some(caller_conn_id) = input.caller_conn_id else {
+            return ReserveStopOutcome::Stale;
+        };
         let Some(handle) = guard.live_handles.get(&target_key).cloned() else {
             return ReserveStopOutcome::NotControllable;
         };
@@ -832,7 +955,13 @@ impl SubagentControlCoordinator {
         }
 
         let (outcome_tx, outcome_rx) = watch::channel(None);
-        guard.winning_grants.insert(target_key.clone(), grant);
+        guard.winning_grants.insert(
+            target_key.clone(),
+            WinningControlGrant {
+                grant,
+                caller_conn_id,
+            },
+        );
         guard
             .in_flight_outcomes
             .insert(target_key, outcome_rx.clone());
@@ -1324,6 +1453,8 @@ mod tests {
 
         let conn_app = Uuid::new_v4();
         let conn_web = Uuid::new_v4();
+        let _conn_app_guard = coord.register_http_connection(conn_app);
+        let _conn_web_guard = coord.register_http_connection(conn_web);
         let cid_app = coord
             .issue_control_id_if_eligible(
                 &PrincipalKey::Local,
@@ -1431,5 +1562,321 @@ mod tests {
             assert!(inner.issued_grants.is_empty());
             assert!(inner.issued_grant_order.is_empty());
         }
+    }
+
+    fn seed_active_subagent_on_db(db: &DeskDb, session_id: &str, item_id: &str, child_id: &str) {
+        use af_desk_db::rusqlite::params;
+
+        let now = "2026-12-20T00:00:00Z";
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO sessions (id, role, provider, title, status, created_at, updated_at)
+                 VALUES (?1, 'worker', 'claude', 'Test', 'running', ?2, ?2)",
+                params![session_id, now],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO threads (session_id, id, created_at) VALUES (?1, 'root', ?2)",
+                params![session_id, now],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO turns (session_id, id, thread_id, status, started_at)
+                 VALUES (?1, 'turn-1', 'root', 'running', ?2)",
+                params![session_id, now],
+            )?;
+            let data = json!({
+                "id": item_id,
+                "kind": "subagent",
+                "status": "in_progress",
+                "childThreadId": child_id
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO items (session_id, id, thread_id, turn_id, position, kind, status, data, created_at, updated_at)
+                 VALUES (?1, ?2, 'root', 'turn-1', 1, 'subagent', 'in_progress', ?3, ?4, ?4)",
+                params![session_id, item_id, data, now],
+            )?;
+            conn.execute(
+                "INSERT INTO threads (session_id, id, parent_thread_id, parent_item_id, created_at)
+                 VALUES (?1, ?2, 'root', ?3, ?4)",
+                params![session_id, child_id, item_id, now],
+            )?;
+            Ok(())
+        })
+        .expect("seed active subagent");
+    }
+
+    #[test]
+    fn connection_binding_enforced_on_reserve_duplicate_and_http_teardown() {
+        let db =
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
+        seed_active_subagent_on_db(&db, "sess-1", "item-a", "child-item-a");
+        seed_active_subagent_on_db(&db, "sess-1", "item-b", "child-item-b");
+        seed_active_subagent_on_db(&db, "sess-1", "item-ws", "child-item-ws");
+
+        let coord = Arc::new(SubagentControlCoordinator::default());
+        let (tx, _rx) = claude_control_channel();
+        tx.stdin_alive.store(true, Ordering::Release);
+        coord.record_turn_version_support("sess-1", "turn-1", true);
+
+        assert!(
+            coord.register_local_agent_handle(sample_binding("item-a", "task-a", 0), tx.clone())
+        );
+        assert!(
+            coord.register_local_agent_handle(sample_binding("item-b", "task-b", 0), tx.clone())
+        );
+        assert!(coord.register_local_agent_handle(sample_binding("item-ws", "task-ws", 0), tx));
+
+        let meta_a = coord.current_generation_meta("sess-1", "item-a").unwrap();
+        let binding_a = sample_binding("item-a", &meta_a.task_id, meta_a.execution_gen);
+        let meta_b = coord.current_generation_meta("sess-1", "item-b").unwrap();
+        let binding_b = sample_binding("item-b", &meta_b.task_id, meta_b.execution_gen);
+        let meta_ws = coord.current_generation_meta("sess-1", "item-ws").unwrap();
+        let binding_ws = sample_binding("item-ws", &meta_ws.task_id, meta_ws.execution_gen);
+
+        let unregistered_conn = Uuid::new_v4();
+        assert!(
+            coord
+                .issue_control_id_if_eligible(
+                    &PrincipalKey::Local,
+                    BoundChannel::Http {
+                        conn_id: unregistered_conn,
+                        disconnect_epoch: 0,
+                    },
+                    &binding_a,
+                    false,
+                )
+                .is_none()
+        );
+
+        let conn_local_a = Uuid::new_v4();
+        let conn_local_b = Uuid::new_v4();
+        let guard_local_a = coord.register_http_connection(conn_local_a);
+        let guard_local_b = coord.register_http_connection(conn_local_b);
+
+        let cid_local_a = coord
+            .issue_control_id_if_eligible(
+                &PrincipalKey::Local,
+                BoundChannel::Http {
+                    conn_id: conn_local_a,
+                    disconnect_epoch: 0,
+                },
+                &binding_a,
+                false,
+            )
+            .expect("local A grant");
+
+        assert!(matches!(
+            coord.reserve_and_persist_stop(ReserveStopInput {
+                db: &db,
+                principal: &PrincipalKey::Local,
+                caller_conn_id: Some(conn_local_b),
+                control_id: &cid_local_a,
+                binding: &binding_a,
+            }),
+            ReserveStopOutcome::Stale
+        ));
+        assert!(matches!(
+            coord.reserve_and_persist_stop(ReserveStopInput {
+                db: &db,
+                principal: &PrincipalKey::Local,
+                caller_conn_id: None,
+                control_id: &cid_local_a,
+                binding: &binding_a,
+            }),
+            ReserveStopOutcome::Stale
+        ));
+
+        let mobile_principal = PrincipalKey::Mobile("mob-session-1".to_string());
+        let conn_mob_a = Uuid::new_v4();
+        let conn_mob_b = Uuid::new_v4();
+        let guard_mob_a = coord.register_http_connection(conn_mob_a);
+        let guard_mob_b = coord.register_http_connection(conn_mob_b);
+
+        let cid_mob_a = coord
+            .issue_control_id_if_eligible(
+                &mobile_principal,
+                BoundChannel::Http {
+                    conn_id: conn_mob_a,
+                    disconnect_epoch: 0,
+                },
+                &binding_b,
+                false,
+            )
+            .expect("mobile A grant");
+
+        assert!(matches!(
+            coord.reserve_and_persist_stop(ReserveStopInput {
+                db: &db,
+                principal: &mobile_principal,
+                caller_conn_id: Some(conn_mob_b),
+                control_id: &cid_mob_a,
+                binding: &binding_b,
+            }),
+            ReserveStopOutcome::Stale
+        ));
+
+        drop(guard_mob_a);
+        assert!(
+            !coord
+                .inner
+                .lock()
+                .unwrap()
+                .issued_grants
+                .contains_key(&cid_mob_a)
+        );
+
+        let conn_mob_a2 = Uuid::new_v4();
+        let _guard_mob_a2 = coord.register_http_connection(conn_mob_a2);
+        assert!(matches!(
+            coord.reserve_and_persist_stop(ReserveStopInput {
+                db: &db,
+                principal: &mobile_principal,
+                caller_conn_id: Some(conn_mob_a2),
+                control_id: &cid_mob_a,
+                binding: &binding_b,
+            }),
+            ReserveStopOutcome::Stale
+        ));
+        assert!(matches!(
+            coord.reserve_and_persist_stop(ReserveStopInput {
+                db: &db,
+                principal: &mobile_principal,
+                caller_conn_id: Some(conn_mob_a),
+                control_id: &cid_mob_a,
+                binding: &binding_b,
+            }),
+            ReserveStopOutcome::Stale
+        ));
+
+        assert!(matches!(
+            coord.reserve_and_persist_stop(ReserveStopInput {
+                db: &db,
+                principal: &PrincipalKey::Local,
+                caller_conn_id: Some(conn_local_a),
+                control_id: &cid_local_a,
+                binding: &binding_a,
+            }),
+            ReserveStopOutcome::Reserved(_)
+        ));
+        let hash_local_a = control_id_sha256(&cid_local_a);
+        assert!(coord.matches_winning_grant(WinningGrantCheck {
+            session_id: "sess-1",
+            item_id: "item-a",
+            control_id: &cid_local_a,
+            principal: &PrincipalKey::Local,
+            caller_conn_id: Some(conn_local_a),
+            expected: &binding_a,
+            expected_sha256: &hash_local_a,
+        }));
+        assert!(!coord.matches_winning_grant(WinningGrantCheck {
+            session_id: "sess-1",
+            item_id: "item-a",
+            control_id: &cid_local_a,
+            principal: &PrincipalKey::Local,
+            caller_conn_id: Some(conn_local_b),
+            expected: &binding_a,
+            expected_sha256: &hash_local_a,
+        }));
+        assert!(!coord.matches_winning_grant(WinningGrantCheck {
+            session_id: "sess-1",
+            item_id: "item-a",
+            control_id: &cid_local_a,
+            principal: &PrincipalKey::Local,
+            caller_conn_id: None,
+            expected: &binding_a,
+            expected_sha256: &hash_local_a,
+        }));
+
+        drop(guard_local_a);
+        assert!(!coord.matches_winning_grant(WinningGrantCheck {
+            session_id: "sess-1",
+            item_id: "item-a",
+            control_id: &cid_local_a,
+            principal: &PrincipalKey::Local,
+            caller_conn_id: Some(conn_local_a),
+            expected: &binding_a,
+            expected_sha256: &hash_local_a,
+        }));
+        assert!(!coord.matches_winning_grant(WinningGrantCheck {
+            session_id: "sess-1",
+            item_id: "item-a",
+            control_id: &cid_local_a,
+            principal: &PrincipalKey::Local,
+            caller_conn_id: Some(conn_local_b),
+            expected: &binding_a,
+            expected_sha256: &hash_local_a,
+        }));
+        assert!(
+            coord
+                .issue_control_id_if_eligible(
+                    &PrincipalKey::Local,
+                    BoundChannel::Http {
+                        conn_id: conn_local_b,
+                        disconnect_epoch: 0,
+                    },
+                    &binding_a,
+                    false,
+                )
+                .is_none()
+        );
+
+        let ws = coord.register_ws(PrincipalKey::Local);
+        let cid_ws = coord
+            .issue_control_id_if_eligible(
+                &PrincipalKey::Local,
+                BoundChannel::Ws(ws.ws_id()),
+                &binding_ws,
+                false,
+            )
+            .expect("ws grant");
+        let conn_ws_http_a = Uuid::new_v4();
+        let conn_ws_http_b = Uuid::new_v4();
+        let guard_ws_http_a = coord.register_http_connection(conn_ws_http_a);
+        let _guard_ws_http_b = coord.register_http_connection(conn_ws_http_b);
+
+        assert!(matches!(
+            coord.reserve_and_persist_stop(ReserveStopInput {
+                db: &db,
+                principal: &PrincipalKey::Local,
+                caller_conn_id: Some(conn_ws_http_a),
+                control_id: &cid_ws,
+                binding: &binding_ws,
+            }),
+            ReserveStopOutcome::Reserved(_)
+        ));
+        let hash_ws = control_id_sha256(&cid_ws);
+        assert!(coord.matches_winning_grant(WinningGrantCheck {
+            session_id: "sess-1",
+            item_id: "item-ws",
+            control_id: &cid_ws,
+            principal: &PrincipalKey::Local,
+            caller_conn_id: Some(conn_ws_http_a),
+            expected: &binding_ws,
+            expected_sha256: &hash_ws,
+        }));
+        assert!(!coord.matches_winning_grant(WinningGrantCheck {
+            session_id: "sess-1",
+            item_id: "item-ws",
+            control_id: &cid_ws,
+            principal: &PrincipalKey::Local,
+            caller_conn_id: Some(conn_ws_http_b),
+            expected: &binding_ws,
+            expected_sha256: &hash_ws,
+        }));
+
+        drop(guard_ws_http_a);
+        assert!(!coord.matches_winning_grant(WinningGrantCheck {
+            session_id: "sess-1",
+            item_id: "item-ws",
+            control_id: &cid_ws,
+            principal: &PrincipalKey::Local,
+            caller_conn_id: Some(conn_ws_http_a),
+            expected: &binding_ws,
+            expected_sha256: &hash_ws,
+        }));
+
+        drop(ws);
+        drop(guard_local_b);
+        drop(guard_mob_b);
     }
 }
