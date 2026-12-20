@@ -10,6 +10,18 @@ import UIKit
 import AppKit
 #endif
 
+struct VoiceDestination: Equatable {
+    var hostID: String?
+    var baseURL: URL?
+    var pairedGeneration: UInt64?
+    var scope: MobileScope?
+    var directory: WorkspaceClient.ComposerDestination?
+    var sessionID: String?
+    var roomID: String?
+    var reply: RoomReplyTarget?
+    var context: [String?] = []
+}
+
 struct ComposerActionFramePreferenceKey: PreferenceKey {
     static let defaultValue: [String: CGRect] = [:]
 
@@ -245,6 +257,7 @@ struct UnifiedChatComposer: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     #endif
     @Binding var text: String
+    let voiceContext: [String?]
     let placeholder: String
     let compactPlaceholder: String?
     private var prompt: String { dynamicTypeSize.isAccessibilitySize ? (compactPlaceholder ?? placeholder) : placeholder }
@@ -279,6 +292,7 @@ struct UnifiedChatComposer: View {
 
     init(
         text: Binding<String>,
+        voiceContext: [String?] = [],
         placeholder: String,
         compactPlaceholder: String? = nil,
         isSending: Bool,
@@ -311,6 +325,7 @@ struct UnifiedChatComposer: View {
         onSubmit: @escaping () -> Void
     ) {
         self._text = text
+        self.voiceContext = voiceContext
         self.placeholder = placeholder
         self.compactPlaceholder = compactPlaceholder
         self.isSending = isSending
@@ -344,6 +359,20 @@ struct UnifiedChatComposer: View {
     }
 
     @Environment(\.composerUsageSource) private var usageSource
+
+    private var voiceDestination: VoiceDestination {
+        VoiceDestination(
+            hostID: usageSource?.profile.id,
+            baseURL: usageSource?.profile.baseURL,
+            pairedGeneration: usageSource?.generation,
+            scope: usageSource?.profile.scope,
+            directory: directoryTarget,
+            sessionID: usageID,
+            roomID: roomUsageID,
+            reply: replyTargetConfig?.selection,
+            context: voiceContext
+        )
+    }
 
     private var usageID: String? {
         ComposerUsageSource.sessionID(for: modelConfig?.target, roomID: roomUsageID)
@@ -507,9 +536,9 @@ struct UnifiedChatComposer: View {
                         .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
                 }
 
-                if voiceController.state.isListening {
+                if voiceController.state.isListening || voiceController.pendingSend != nil {
                     ComposerVoiceToolbar(
-                        finishing: voiceController.isFinishing,
+                        finishing: voiceController.isFinishing || voiceController.pendingSend != nil,
                         running: isRunning || isStopping,
                         stopping: isStopping,
                         onCancel: { voiceController.stopListening() },
@@ -619,11 +648,11 @@ struct UnifiedChatComposer: View {
         .composerToolPresentation(isPresented: $showingTools, onDismiss: performTool) {
             inputTools(palette: palette, inRoom: inRoom)
         }
-        .onChange(of: voiceController.pendingSend) { _, pending in
-            guard pending != nil, voiceController.consumeSend(currentText: text),
-                  canSend, canEditDraft, !isRunning, !isStopping, scenePhase == .active else { return }
-            onSubmit()
+        .onChange(of: voiceDestination) { _, current in
+            voiceController.invalidateIfChanged(current)
         }
+        .onChange(of: voiceController.pendingSend) { _, _ in submitFinalDictation() }
+        .onChange(of: text) { _, _ in submitFinalDictation() }
         .onChange(of: canEditDraft) { _, enabled in
             if !enabled { voiceController.stopListening() }
         }
@@ -852,7 +881,7 @@ struct UnifiedChatComposer: View {
             if case .file = pendingTool { showFileImporter = true }
         case .voice:
             guard canUseVoice else { return }
-            voiceController.toggleListening(currentText: text, includePartialResults: false) { text = $0 }
+            voiceController.startDictation(currentText: text, destination: voiceDestination) { text = $0 }
         case .recall:
             guard !isInputDisabled else { return }
             onRecallQuote?()
@@ -1072,8 +1101,15 @@ struct UnifiedChatComposer: View {
             && attachments.isEmpty
     }
 
+    private func submitFinalDictation() {
+        guard canSend, canEditDraft, !isRunning, !isStopping, scenePhase == .active,
+              voiceController.consumeSend(currentText: text, destination: voiceDestination) else { return }
+        onSubmit()
+    }
+
     private func submitWithVoiceStop() {
-        if voiceController.state.isActive {
+        guard voiceController.pendingSend == nil else { return }
+        if voiceController.state.isListening {
             if !isRunning && !isStopping { voiceController.finishDictation(send: true) }
             return
         }

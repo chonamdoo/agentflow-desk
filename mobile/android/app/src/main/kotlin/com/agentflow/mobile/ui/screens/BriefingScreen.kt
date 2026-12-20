@@ -138,7 +138,6 @@ import com.agentflow.mobile.ui.components.MobileDrawerActions
 import com.agentflow.mobile.ui.components.MobileMenuDrawer
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
-import com.agentflow.mobile.ui.components.rememberVoiceInputController
 import com.agentflow.mobile.ui.components.tabTopBarMinHeight
 import kotlinx.coroutines.ensureActive
 
@@ -297,10 +296,6 @@ fun BriefingScreen(
         focusComposerAfterPicker = false
     }
 
-    val voiceController = rememberVoiceInputController(
-        currentText = state.input,
-        onEdit = onEdit,
-    )
     val attachmentPicker = rememberChatAttachmentPicker(
         onAttachmentReady = onAddAttachment,
         onError = onAttachmentError,
@@ -527,7 +522,7 @@ fun BriefingScreen(
             modelEnabled = canSelectModel && !state.isSending && !sessionId.isNullOrBlank(),
             onLoadModels = onLoadModels,
             onSelectModel = onSelectModel,
-            voiceController = voiceController,
+            voiceContext = listOf(sessionId, state.selectedProjectId, pickedBotId, activeScope),
             attachments = state.attachments,
             onRemoveAttachment = onRemoveAttachment,
             focusRequester = composerFocus,

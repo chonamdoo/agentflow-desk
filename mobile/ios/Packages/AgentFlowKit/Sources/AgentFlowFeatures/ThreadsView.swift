@@ -1396,6 +1396,7 @@ public struct BotLiveRunView: View {
                 .padding(.horizontal, AgentFlowSpace.u4)
                 UnifiedChatComposer(
                     text: $draft,
+                    voiceContext: [botId, activeConversationId, hostId, dashboardAuthContextKey],
                     placeholder: "\(botName)에게 말하기",
                     compactPlaceholder: "봇과 대화",
                     isSending: sending,

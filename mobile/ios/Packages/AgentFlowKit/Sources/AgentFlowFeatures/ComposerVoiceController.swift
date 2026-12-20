@@ -263,7 +263,7 @@ public protocol VoiceAuthorizationProviding: Sendable {
     func requestMicrophoneStatus() async -> VoiceAuthorizationStatus
 }
 
-protocol VoiceAudioFinishing {
+public protocol VoiceAudioFinishing: Sendable {
     func finishAsync(expectedToken: UInt64)
 }
 
@@ -671,6 +671,7 @@ public final class ComposerVoiceController: ObservableObject {
 
     @Published private(set) var isFinishing = false
     @Published private(set) var pendingSend: String?
+    private var destination: VoiceDestination?
     private var sendWhenReady = false
     private var includePartialResults = true
     private var finishTimeout: Task<Void, Never>?
@@ -807,6 +808,17 @@ public final class ComposerVoiceController: ObservableObject {
         }
     }
 
+    func startDictation(currentText: String, destination: VoiceDestination, onEdit: @escaping @MainActor (String) -> Void) {
+        self.destination = destination
+        toggleListening(currentText: currentText, includePartialResults: false, onEdit: onEdit)
+    }
+
+    func invalidateIfChanged(_ current: VoiceDestination) {
+        if let destination, current != destination {
+            stopListening()
+        }
+    }
+
     func finishDictation(send: Bool) {
         guard state.isListening, !isFinishing else { return }
         guard let finisher = pipeline as? any VoiceAudioFinishing else {
@@ -826,9 +838,10 @@ public final class ComposerVoiceController: ObservableObject {
         }
     }
 
-    func consumeSend(currentText: String) -> Bool {
-        defer { pendingSend = nil }
-        return pendingSend == currentText
+    func consumeSend(currentText: String, destination current: VoiceDestination? = nil) -> Bool {
+        guard let pendingSend, pendingSend == currentText, destination == current else { return false }
+        clearFinish()
+        return true
     }
 
     func discardSend() {
@@ -844,6 +857,7 @@ public final class ComposerVoiceController: ObservableObject {
     }
 
     public func stopListening() {
+        destination = nil
         clearFinish()
         permissionTask?.cancel()
         permissionTask = nil
@@ -856,6 +870,9 @@ public final class ComposerVoiceController: ObservableObject {
     }
 
     public func handleManualEdit(updatedText: String) {
+        if let pendingSend, updatedText != pendingSend {
+            clearFinish()
+        }
         if sessionGate.shouldCancelForManualEdit(updatedText: updatedText, isActive: state.isActive) {
             stopListening()
         }
@@ -1048,7 +1065,14 @@ public final class ComposerVoiceController: ObservableObject {
         if update.isFinal {
             let message = sendWhenReady ? update.mergedText : nil
             clearFinish()
-            pendingSend = message
+            if let message {
+                pendingSend = message
+                finishTimeout = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled else { return }
+                    self?.discardSend()
+                }
+            }
             pipeline.stopAsync(expectedToken: generation)
             releaseRecordingSuppression(expectedGeneration: generation)
             state = .idle(notice: update.mergedText == nil ? "음성이 들리지 않았어요. 다시 말씀해 주세요." : nil)

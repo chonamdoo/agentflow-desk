@@ -234,6 +234,16 @@ internal fun createSpeechRecognizerIntent(languageTag: String): Intent =
         .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
 
+internal data class VoiceDestination(
+    val hostId: String?,
+    val baseUrl: String?,
+    val pairedAt: Long?,
+    val session: String,
+    val target: String,
+    val context: List<String?>,
+    val reply: com.agentflow.mobile.core.model.RoomReplyTarget?,
+)
+
 @Stable
 internal class VoiceInputController(
     private val context: Context?,
@@ -284,6 +294,7 @@ internal class VoiceInputController(
         private set
     var pendingSend: String? by mutableStateOf(null)
         private set
+    private var destination: VoiceDestination? = null
     private var sendWhenReady = false
     private var activeRecognizer: SpeechRecognizer? = null
     private var shouldShowRationaleBeforeRequest: Boolean = false
@@ -291,6 +302,11 @@ internal class VoiceInputController(
 
     init {
         if (locked) savedPendingIntentToken.longValue = 0L
+    }
+
+    fun bindDestination(value: VoiceDestination) {
+        if (destination != null && value != destination) stopListening()
+        destination = value
     }
 
     fun setLocked(value: Boolean) {
@@ -378,10 +394,10 @@ internal class VoiceInputController(
         if (send) pendingSend = merged
     }
 
-    fun consumeSend(value: String): Boolean {
-        val matched = pendingSend == value
+    fun consumeSend(value: String, current: VoiceDestination): Boolean {
+        if (destination != current || pendingSend != value) return false
         pendingSend = null
-        return matched
+        return true
     }
 
     fun discardSend() {
@@ -632,6 +648,7 @@ internal fun rememberVoiceInputController(
     }
 
     DisposableEffect(controller, lifecycleOwner) {
+        controllerRef[0] = controller
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 controller.onLifecycleStop()
@@ -639,6 +656,7 @@ internal fun rememberVoiceInputController(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            controllerRef[0] = null
             lifecycleOwner.lifecycle.removeObserver(observer)
             controller.release()
         }

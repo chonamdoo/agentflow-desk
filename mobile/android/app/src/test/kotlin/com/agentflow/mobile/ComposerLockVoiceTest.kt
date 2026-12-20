@@ -52,6 +52,7 @@ class ComposerLockVoiceTest {
     private var running by mutableStateOf(false)
     private var taskStops = 0
     private val sent = mutableListOf<String>()
+    private var session by mutableStateOf("room:a")
     private var deferEdit = false
     private val voice = controller()
 
@@ -80,6 +81,7 @@ class ComposerLockVoiceTest {
             AgentFlowTheme(darkTheme = false) {
                 UnifiedChatComposer(
                     value = draft,
+                    usageSessionId = session,
                     placeholder = "",
                     canSend = draft.isNotBlank(),
                     isSending = false,
@@ -149,6 +151,38 @@ class ComposerLockVoiceTest {
     }
 
     @Test
+    fun changingRoomWithTheSameDraftInvalidatesLateRecognition() {
+        draft = "같은 초안"
+        show()
+        compose.runOnIdle { voice.toggleListening() }
+        compose.onNodeWithTag("composer-voice-send").performClick()
+        compose.runOnIdle { session = "room:b" }
+        compose.runOnIdle { voice.onSpeechIntentSpoken(Activity.RESULT_OK, "이전 방") }
+        compose.waitForIdle()
+        assertTrue(sent.isEmpty())
+        assertTrue(emitted.isEmpty())
+        assertEquals("같은 초안", draft)
+    }
+
+    @Test
+    fun pendingEchoCannotAuthorizeAnotherRoomWithTheSameText() {
+        deferEdit = true
+        draft = "초안"
+        show()
+        compose.runOnIdle { voice.toggleListening() }
+        compose.onNodeWithTag("composer-voice-send").performClick()
+        compose.runOnIdle { voice.onSpeechIntentSpoken(Activity.RESULT_OK, "최종") }
+        compose.runOnIdle {
+            session = "room:b"
+            draft = emitted.single()
+        }
+        compose.waitForIdle()
+        assertTrue(sent.isEmpty())
+        compose.onNodeWithTag("composer-primary-action").performClick()
+        assertEquals(listOf("초안 최종"), sent)
+    }
+
+    @Test
     fun delayedDraftEchoNeverSendsTheOldText() {
         deferEdit = true
         draft = "수정 전"
@@ -156,6 +190,7 @@ class ComposerLockVoiceTest {
         compose.runOnIdle { voice.toggleListening() }
         compose.onNodeWithTag("composer-voice-send").performClick()
         compose.runOnIdle { voice.onSpeechIntentSpoken(Activity.RESULT_OK, "최종") }
+        compose.onNodeWithTag("composer-primary-action").assertDoesNotExist()
         compose.runOnIdle {
             assertTrue(sent.isEmpty())
             draft = emitted.single()

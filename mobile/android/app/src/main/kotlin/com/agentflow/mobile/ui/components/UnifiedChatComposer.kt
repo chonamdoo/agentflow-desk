@@ -133,6 +133,8 @@ internal fun UnifiedChatComposer(
     onLoadModels: (suspend (String) -> Result<List<ChatModelOption>>)? = null,
     onSelectModel: ((ChatModelOption?) -> Unit)? = null,
     voiceController: VoiceInputController? = null,
+    voiceContext: List<String?> = emptyList(),
+    voiceReply: com.agentflow.mobile.core.model.RoomReplyTarget? = null,
     attachments: List<ChatAttachmentDraft> = emptyList(),
     onRemoveAttachment: ((String) -> Unit)? = null,
     errorBanner: (@Composable () -> Unit)? = null,
@@ -148,12 +150,15 @@ internal fun UnifiedChatComposer(
     onImeComposingChanged: ((Boolean) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val activeVoice = voiceController ?: rememberVoiceInputController(
-        currentText = value,
-        onEdit = onEdit,
-        enabled = enabled,
+    val host = LocalComposerUsage.current
+    val destination = VoiceDestination(
+        host?.hostId, host?.baseUrl, host?.pairedAt, usageSessionId, modelTargetId, voiceContext, voiceReply,
     )
+    val activeVoice = voiceController ?: androidx.compose.runtime.key(destination) {
+        rememberVoiceInputController(currentText = value, onEdit = onEdit, enabled = enabled && !isSending)
+    }
     SideEffect {
+        activeVoice.bindDestination(destination)
         activeVoice.setLocked(!enabled || isSending)
         if (isRunning || isStopping) activeVoice.discardSend()
     }
@@ -206,7 +211,7 @@ internal fun UnifiedChatComposer(
     LaunchedEffect(isComposingNow) {
         currentImeComposingChanged?.invoke(isComposingNow)
     }
-    val source = LocalComposerUsage.current?.takeIf { usageSessionId.isNotBlank() }
+    val source = host?.takeIf { usageSessionId.isNotBlank() }
     val primaryAction = resolveComposerPrimaryAction(
         value = value,
         attachmentsCount = attachments.size,
@@ -231,20 +236,21 @@ internal fun UnifiedChatComposer(
             activeVoice.expireFinish()
         }
     }
-    LaunchedEffect(activeVoice, activeVoice.pendingSend, value) {
+    LaunchedEffect(activeVoice, destination, activeVoice.pendingSend, value) {
         val expected = activeVoice.pendingSend ?: return@LaunchedEffect
         if (expected != value) {
             kotlinx.coroutines.delay(2_000)
             if (activeVoice.pendingSend == expected) activeVoice.discardSend()
             return@LaunchedEffect
         }
-        if (activeVoice.consumeSend(value) &&
+        if (activeVoice.consumeSend(value, destination) &&
             enabled && canSend && !isRunning && !isStopping && !isSending && !isComposingNow
         ) {
             onSend()
         }
     }
-    val handleSend: () -> Unit = {
+    val handleSend: () -> Unit = send@{
+        if (activeVoice.pendingSend != null) return@send
         if (activeVoice.state.isListening) {
             if (!isRunning && !isStopping) activeVoice.finishDictation(send = true)
         } else {
@@ -431,9 +437,9 @@ internal fun UnifiedChatComposer(
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) toolbar@{
-                        if (activeVoice.state.isListening) {
+                        if (activeVoice.state.isListening || activeVoice.pendingSend != null) {
                             VoiceToolbar(
-                                finishing = activeVoice.finishing,
+                                finishing = activeVoice.finishing || activeVoice.pendingSend != null,
                                 running = isRunning || isStopping,
                                 stopping = isStopping,
                                 onCancel = activeVoice::stopListening,

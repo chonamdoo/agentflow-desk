@@ -852,6 +852,7 @@ public struct NewProjectSessionView: View {
                         get: { viewModel.draftText },
                         set: { viewModel.draftText = $0 }
                     ),
+                    voiceContext: [projectId, connection.state.activeProfile?.id],
                     placeholder: "프로젝트에서 진행할 일을 입력하세요",
                     compactPlaceholder: "작업 입력",
                     isSending: viewModel.isSending || recallController.isVerifyingQuotes,

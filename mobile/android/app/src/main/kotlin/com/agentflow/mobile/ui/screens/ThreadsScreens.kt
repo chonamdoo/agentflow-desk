@@ -711,6 +711,7 @@ fun BotThreadScreen(
                 McpPreSendPreviewTray(servers = live.mcpPreviewServers)
             }
             BotChatComposerSlot(
+                conversationId = live.conversationId,
                 composerStateFlow = composerStateFlow,
                 placeholder = "${bot.displayName}에게 말하기",
                 botId = bot.botId,
@@ -1923,6 +1924,7 @@ private fun genUiLockReason(hold: GenUiHold, form: GenUiGateResult.Allowed): Pro
 
 @Composable
 private fun BotChatComposerSlot(
+    conversationId: String?,
     botId: String,
     botModel: String?,
     lockReason: ProjectSessionComposerLockReason?,
@@ -1983,6 +1985,7 @@ private fun BotChatComposerSlot(
         },
         modelTargetId = botId,
         usageSessionId = "bot:$botId",
+        voiceContext = listOf(conversationId),
         currentModel = botModel,
         selectedModel = composer.selectedModel,
         showModelPicker = canSelectModel || !enabled,

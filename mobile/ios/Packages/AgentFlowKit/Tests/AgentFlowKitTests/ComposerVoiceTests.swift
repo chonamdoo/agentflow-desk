@@ -265,8 +265,43 @@ final class ComposerVoiceTests: XCTestCase {
             for _ in 0..<30 where controller.isFinishing { await Task.yield() }
             XCTAssertEqual(draft, "기존 초안 최종")
             XCTAssertFalse(controller.isFinishing)
+            XCTAssertFalse(controller.consumeSend(currentText: "기존 초안"))
             XCTAssertEqual(controller.consumeSend(currentText: draft), send)
             XCTAssertFalse(controller.consumeSend(currentText: draft))
+        }
+    }
+
+    @MainActor
+    func testDestinationChangeRejectsActiveRecognitionAndPendingSendEvenWithIdenticalDrafts() async {
+        let original = VoiceDestination(hostID: "a", pairedGeneration: 1, roomID: "alpha", reply: .auto)
+        for changed in [
+            VoiceDestination(hostID: "b", pairedGeneration: 1, roomID: "alpha", reply: .auto),
+            VoiceDestination(hostID: "a", pairedGeneration: 2, roomID: "alpha", reply: .auto),
+            VoiceDestination(hostID: "a", pairedGeneration: 1, roomID: "beta", reply: .auto),
+            VoiceDestination(hostID: "a", pairedGeneration: 1, roomID: "alpha", reply: .all),
+            VoiceDestination(hostID: "a", pairedGeneration: 1, roomID: "alpha", reply: .auto, context: ["other"])
+        ] {
+            let auth = StubVoiceAuthorizationProvider(speech: .granted, microphone: .granted)
+            let pipeline = StubVoiceAudioPipeline()
+            let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline)
+            var draft = "동일"
+            controller.startDictation(currentText: draft, destination: original) { draft = $0 }
+            for _ in 0..<50 where !controller.state.isListening { await Task.yield() }
+            controller.finishDictation(send: true)
+            controller.invalidateIfChanged(changed)
+            pipeline.emitTranscript("이전 방", isFinal: true, sequence: 1)
+            await Task.yield()
+            XCTAssertEqual(draft, "동일")
+            XCTAssertNil(controller.pendingSend)
+            controller.startDictation(currentText: draft, destination: original) { draft = $0 }
+            for _ in 0..<50 where !controller.state.isListening { await Task.yield() }
+            controller.finishDictation(send: true)
+            pipeline.emitTranscript("최종", isFinal: true, sequence: 1)
+            for _ in 0..<50 where controller.isFinishing { await Task.yield() }
+            XCTAssertEqual(controller.pendingSend, "동일 최종")
+            XCTAssertFalse(controller.consumeSend(currentText: draft, destination: changed))
+            controller.invalidateIfChanged(changed)
+            XCTAssertFalse(controller.consumeSend(currentText: draft, destination: original))
         }
     }
 
