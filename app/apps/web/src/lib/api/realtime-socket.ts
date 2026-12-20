@@ -151,11 +151,6 @@ export class RealtimeSocket {
         this.connectionId = normalizeConnectionId(msg.connectionId);
         this.setState("open");
         break;
-      case "resync":
-        if (msg.reason === "server_restarted") {
-          this.connectionId = null;
-        }
-        break;
       case "events": {
         const sub = this.subscription;
         if (sub) {

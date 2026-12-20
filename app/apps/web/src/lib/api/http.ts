@@ -125,6 +125,14 @@ export const CONNECTION_ID_HEADER = "X-AF-Connection-Id";
 
 const VISIBLE_ASCII_RE = /^[\x21-\x7e]+$/;
 
+const AUTH_LOSS_FORBIDDEN_CODES = new Set([
+  "readonly_forbidden",
+  "forbidden_origin",
+  "session_revoked",
+  "access_revoked",
+  "token_revoked",
+]);
+
 export function normalizeConnectionId(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -197,8 +205,6 @@ export function createFetcher(
         useConnectionStore.getState().setAuth("unauthorized");
         lockedEpoch = getComposerDraftAuthEpoch();
         fetcherOpts.onAuthLoss?.(401);
-      } else if (res.status === 403) {
-        fetcherOpts.onAuthLoss?.(403);
       }
       const payload = (await res.json().catch(() => null)) as {
         error?: string | { code?: string; message?: string; deferReason?: string; botId?: string };
@@ -236,6 +242,14 @@ export function createFetcher(
           : undefined;
       const conflictBody = res.status === 409 && payload !== null ? payload : undefined;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
+      if (
+        res.status === 403 &&
+        epoch === getComposerDraftAuthEpoch() &&
+        errCode !== undefined &&
+        AUTH_LOSS_FORBIDDEN_CODES.has(errCode)
+      ) {
+        fetcherOpts.onAuthLoss?.(403);
+      }
       const errMessage =
         typeof payload?.error === "string"
           ? payload.error === "feature_disabled" && payload.feature

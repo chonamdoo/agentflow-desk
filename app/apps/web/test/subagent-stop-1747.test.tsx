@@ -7,7 +7,7 @@ import {
   SubagentItem,
   UiServerMessage,
 } from "@codeden/contracts";
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SubagentCard } from "@/components/thread/cards/subagent-card";
@@ -609,7 +609,18 @@ describe("subagent individual stop (#1747)", () => {
 
       useTranscriptsStore.getState().load(snap);
       nextStatus = 403;
-      nextPayload = { error: { code: "forbidden", message: "readonly" } };
+      nextPayload = { error: { code: "ssrf_blocked", message: "blocked url" } };
+      await expect(client.getSessionSnapshot(session.id)).rejects.toMatchObject({ status: 403 });
+      expect(useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item).toHaveProperty(
+        "controlId",
+        "ctrl-live-1",
+      );
+      nextPayload = snap;
+      await client.getSessionSnapshot(session.id);
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBe(connId1);
+
+      nextStatus = 403;
+      nextPayload = { error: { code: "readonly_forbidden", message: "readonly" } };
       await expect(
         client.stopSubagent(session.id, { itemId: "sub-1", controlId: "ctrl-live-1" }),
       ).rejects.toMatchObject({ status: 403 });
@@ -638,9 +649,8 @@ describe("subagent individual stop (#1747)", () => {
       ws?.emitResync("server_restarted");
       nextPayload = snap;
       await client.getSessionSnapshot(session.id);
-      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBeUndefined();
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBe(connId3);
 
-      ws?.emitHello(connId3);
       ws?.emitHello(undefined);
       nextPayload = snap;
       await client.getSessionSnapshot(session.id);
@@ -703,13 +713,15 @@ describe("subagent individual stop (#1747)", () => {
     };
 
     const queryKey = ["session", session.id, 20, null] as const;
-    await queryClient.fetchQuery({
+    const observer = new QueryObserver(queryClient, {
       queryKey,
       queryFn: () => client.getSessionSnapshot(session.id),
+      staleTime: Infinity,
     });
-    const unsubscribeObserver = queryClient.getQueryCache().subscribe(() => {});
-    const observer = queryClient.getQueryCache().find({ queryKey });
-    expect(observer).toBeDefined();
+    const unsubscribeObserver = observer.subscribe(() => {});
+    await waitFor(() => {
+      expect(fetchHeaders).toEqual([null]);
+    });
 
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
     const stopRealtime = startRealtime(client, queryClient);
@@ -728,7 +740,9 @@ describe("subagent individual stop (#1747)", () => {
       connectionId: activeConnectionId,
     });
 
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["session"] });
+    await waitFor(() => {
+      expect(fetchHeaders).toEqual([null, "wsc_11111111111111111111111111111111"]);
+    });
 
     useTranscriptsStore
       .getState()
@@ -771,10 +785,24 @@ describe("subagent individual stop (#1747)", () => {
         (call[0] as { queryKey: unknown[] }).queryKey[0] === "session",
     );
     expect(sessionOnlyInvalidations).toHaveLength(0);
-    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(fetchHeaders.at(-1)).toBe("wsc_22222222222222222222222222222222");
+    });
+
+    clearConnectionId.mockClear();
+    const countBeforeResync = fetchHeaders.length;
+    msgListener?.({
+      type: "resync",
+      reason: "server_restarted",
+      seq: 1,
+    });
+    expect(clearConnectionId).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(fetchHeaders.length).toBeGreaterThan(countBeforeResync);
+    });
+    expect(fetchHeaders.at(-1)).toBe("wsc_22222222222222222222222222222222");
 
     stopRealtime();
     unsubscribeObserver();
-    expect(fetchHeaders[0]).toBeNull();
   });
 });

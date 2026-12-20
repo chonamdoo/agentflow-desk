@@ -344,6 +344,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     if (
       (prev.auth === "ok" && next.auth !== "ok") ||
       (!prev.disconnected && next.disconnected) ||
+      (!prev.viewOnly && next.viewOnly) ||
       prev.accountScope !== next.accountScope ||
       hostInstanceChanged ||
       prev.connectionPeriod !== next.connectionPeriod
@@ -711,11 +712,7 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           }
           break;
         case "resync":
-          if (msg.reason === "server_restarted") {
-            clearLiveControls();
-          } else {
-            useTranscriptsStore.getState().clearSubagentControls();
-          }
+          useTranscriptsStore.getState().clearSubagentControls();
           resetBotChatProgressStore();
           if (msg.reason === "server_restarted") {
             blockPersonalAssistCapability();
