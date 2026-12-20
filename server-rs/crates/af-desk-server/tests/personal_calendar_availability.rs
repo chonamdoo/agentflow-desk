@@ -624,7 +624,7 @@ async fn provider_revoke_can_require_reauthentication_for_related_mail() {
     let (s, p, id) = setup(&root).await;
     let mail = link(&s, "mail", "mail", false).await;
     let gmail = mail["connectionId"].as_str().unwrap();
-    let unrelated = link(&s, "another", "other", false).await;
+    let unrelated = link(&s, "mail", "other", false).await;
     let other = unrelated["connectionId"].as_str().unwrap();
     for conn in [gmail, other] {
         assert_eq!(
@@ -653,9 +653,15 @@ async fn provider_revoke_can_require_reauthentication_for_related_mail() {
     assert_eq!(*p.revocations.lock().unwrap(), [true]);
     let db = s.state().db.clone().unwrap();
     let owner = db.oauth_owner(false).unwrap();
-    assert!(db.oauth_link(&owner, "calendar", &id).is_err());
+    assert!(matches!(
+        db.oauth_link(&owner, "calendar", &id),
+        Err(af_desk_db::DbError::Conflict {
+            code: "permission_changed",
+            ..
+        })
+    ));
     assert!(db.oauth_link(&owner, "mail", gmail).is_ok());
-    assert!(db.oauth_link(&owner, "another", other).is_ok());
+    assert!(db.oauth_link(&owner, "mail", other).is_ok());
     let (code, denied) = send(&s, CHAT, question(&id)).await;
     assert_eq!(code, StatusCode::NOT_FOUND);
     assert_eq!(denied["error"]["code"], "personal_connection_not_found");
