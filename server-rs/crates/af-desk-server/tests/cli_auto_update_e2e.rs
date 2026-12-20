@@ -14,7 +14,9 @@ use af_desk_db::session_tool_approvals::{
 };
 use af_desk_server::capability::State as CapabilityState;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::provider_update::{ActiveUpdateRecord, AutoUpdateTickOutcome};
+use af_desk_server::provider_update::{
+    ActiveUpdateRecord, AutoUpdateTickOutcome, TestRegistryOverride,
+};
 use af_desk_server::provider_update_auto::{
     AUTO_UPDATE_RETRY_BACKOFF_SECS, AUTO_UPDATE_SOAK_WINDOW_SECS, AccountAuthCheckState,
     AutoUpdateCandidateSnapshot, AutoUpdateCandidateSource, DEFAULT_AUTH_FLOW_LEASE_SECS,
@@ -25,7 +27,9 @@ use af_desk_server::providers::SupportedProvider;
 use af_desk_server::providers::drivers::TestProviderExecEnv;
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use af_desk_server::setup_status::SetupProbeEnv;
-use af_desk_server::test_support::set_test_cli_auto_update_capability;
+use af_desk_server::test_support::{
+    set_test_cli_auto_update_capability, set_test_provider_update_registry,
+};
 use af_protocol::provider_cli_update::{
     ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus, ProviderCliUpdateCheckStatus,
     ProviderCliUpdateTrigger,
@@ -224,6 +228,7 @@ struct AutoUpdateFx {
     bin_dir: PathBuf,
     clock: Arc<SyntheticAutoUpdateClock>,
     candidates: Arc<MapCandidateSource>,
+    use_candidate_override: bool,
     probe_hook: Option<Arc<ControlledProbeHook>>,
     enable_capability: bool,
 }
@@ -236,6 +241,18 @@ impl Drop for AutoUpdateFx {
 
 impl AutoUpdateFx {
     async fn start(enable_capability: bool) -> Self {
+        Self::start_with_options(enable_capability, true, BASE_EPOCH).await
+    }
+
+    async fn start_real_lookup(enable_capability: bool, initial_epoch: i64) -> Self {
+        Self::start_with_options(enable_capability, false, initial_epoch).await
+    }
+
+    async fn start_with_options(
+        enable_capability: bool,
+        use_candidate_override: bool,
+        initial_epoch: i64,
+    ) -> Self {
         let root =
             std::env::temp_dir().join(format!("af-cli-auto-update-e2e-{}", uuid::Uuid::new_v4()));
         let data_dir = root.join("data");
@@ -252,8 +269,9 @@ impl AutoUpdateFx {
             lock_dir,
             home_dir,
             bin_dir,
-            clock: Arc::new(SyntheticAutoUpdateClock::new(BASE_EPOCH)),
+            clock: Arc::new(SyntheticAutoUpdateClock::new(initial_epoch)),
             candidates: Arc::new(MapCandidateSource::new()),
+            use_candidate_override,
             probe_hook: None,
             enable_capability,
         };
@@ -310,7 +328,9 @@ impl AutoUpdateFx {
         }));
         let mgr = srv.provider_update_manager();
         mgr.set_auto_update_clock(Arc::clone(&self.clock) as Arc<_>);
-        mgr.set_auto_update_candidate_source(Arc::clone(&self.candidates) as Arc<_>);
+        if self.use_candidate_override {
+            mgr.set_auto_update_candidate_source(Arc::clone(&self.candidates) as Arc<_>);
+        }
         if let Some(hook) = &self.probe_hook {
             mgr.set_post_update_probe_hook(Arc::clone(hook) as Arc<_>);
         }
@@ -1748,4 +1768,146 @@ async fn pre_spawn_consent_revocation_aborts_cleanly_without_retry_or_uncertain_
     assert_eq!(settled["autoUpdate"]["autoPausedReason"], Value::Null);
     assert_eq!(claude.update_count(), 0);
     assert_eq!(claude.turn_count(), 0);
+}
+
+#[tokio::test]
+async fn real_official_lookup_pipeline_drives_24h_soak_auto_update_and_mobile_summary() {
+    let pub_secs = BASE_EPOCH;
+    let pub_iso = format_epoch_rfc3339(pub_secs).expect("pub iso");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock registry");
+    let mock_addr = listener.local_addr().expect("mock addr");
+    let base_url = format!("http://{mock_addr}");
+    let gh_payload = json!({
+        "tag_name": "v1.10.0",
+        "draft": false,
+        "prerelease": false,
+        "published_at": pub_iso,
+        "html_url": "https://github.com/anthropics/claude-code/releases/tag/v1.10.0"
+    })
+    .to_string();
+    let mock_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let body = gh_payload.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let fx = AutoUpdateFx::start_real_lookup(true, pub_secs + 120).await;
+    let claude = fx.install_fake_cli("claude", "1.9.0", "1.10.0");
+    set_test_provider_update_registry(
+        fx.server(),
+        Some(TestRegistryOverride {
+            base_url,
+            enable_unmapped_provider_endpoint: false,
+        }),
+    );
+
+    let (st_on, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "cliAutoUpdate": { "claude": { "enabled": true } } } })),
+        )
+        .await;
+    assert_eq!(st_on, StatusCode::OK);
+
+    let (st_closed, status_closed) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st_closed, StatusCode::OK, "{status_closed}");
+    assert_eq!(status_closed["autoUpdate"]["effectiveEnabled"], false);
+    assert_eq!(status_closed["autoUpdate"]["eligible"], false);
+    let closed_tick = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(
+            closed_tick,
+            AutoUpdateTickOutcome::Skipped { ref reason } if reason == "skip_auto_disabled"
+        ),
+        "{closed_tick:?}"
+    );
+    assert_eq!(claude.update_count(), 0);
+
+    fx.server()
+        .provider_update_manager()
+        .set_opt_in_auto_update_override_for_test(SupportedProvider::Claude, Some(true));
+
+    let (st_get, status_before) = fx
+        .req(Method::GET, "/api/providers/claude/update", None)
+        .await;
+    assert_eq!(st_get, StatusCode::OK, "{status_before}");
+    assert_eq!(status_before["currentVersion"], "1.9.0");
+    assert_eq!(status_before["latestVersion"], "1.10.0");
+    assert_eq!(status_before["newVersionAvailable"], true);
+    assert_eq!(status_before["checkStatus"], "update_available");
+    assert_eq!(
+        status_before["autoUpdate"]["deferReason"],
+        "release_soak_pending"
+    );
+
+    let before_soak = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(
+            before_soak,
+            AutoUpdateTickOutcome::Deferred { ref reason, .. } if reason == "release_soak_pending"
+        ),
+        "{before_soak:?}"
+    );
+    assert_eq!(claude.update_count(), 0);
+
+    fx.clock.advance_secs(AUTO_UPDATE_SOAK_WINDOW_SECS);
+    let after_soak = fx
+        .server()
+        .trigger_provider_auto_update_tick(SupportedProvider::Claude)
+        .await;
+    assert!(
+        matches!(
+            after_soak,
+            AutoUpdateTickOutcome::Started { ref target_version } if target_version == "1.10.0"
+        ),
+        "{after_soak:?}"
+    );
+    let settled = fx.wait_idle("claude").await;
+    assert_eq!(settled["currentVersion"], "1.10.0");
+    assert_eq!(settled["lastUpdate"]["outcome"], "updated");
+    assert_eq!(settled["lastUpdate"]["outcomeDetail"], "upgraded");
+    assert_eq!(settled["lastUpdate"]["trigger"], "auto");
+    assert_eq!(settled["postUpdateCheck"]["status"], "passed");
+    assert_eq!(claude.update_count(), 1);
+    assert_eq!(claude.turn_count(), 0);
+
+    let (upd_st, upd_body) = fx.req(Method::GET, "/api/updates", None).await;
+    assert_eq!(upd_st, StatusCode::OK, "{upd_body}");
+    let summary = upd_body["cliUpdateSummary"]
+        .as_array()
+        .expect("cliUpdateSummary array");
+    assert!(
+        summary
+            .iter()
+            .any(|item| item["provider"] == "claude" && item["currentVersion"] == "1.10.0"),
+        "{summary:?}"
+    );
+
+    mock_task.abort();
 }

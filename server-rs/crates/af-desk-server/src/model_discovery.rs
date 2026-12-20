@@ -306,7 +306,7 @@ impl ModelDiscoveryCache {
         &self.provider_locks[provider.ordinal()]
     }
 
-    fn get_cached(&self, provider: &str) -> Option<CachedProviderModels> {
+    pub(crate) fn get_cached(&self, provider: &str) -> Option<CachedProviderModels> {
         self.entries
             .lock()
             .ok()

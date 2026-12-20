@@ -5,6 +5,16 @@ use std::time::Duration;
 
 use af_desk_db::DeskDb;
 use af_desk_db::write::new_uuid;
+use af_protocol::a2ui_express::{
+    is_forbidden_component_name, is_forbidden_title, is_privileged_action_name,
+    is_rejected_catalog_component,
+};
+use af_protocol::a2ui_templates::{
+    compile_choice_picker_a2ui_express, compile_form_a2ui_express,
+    compile_preview_card_a2ui_express, compile_progress_group_a2ui_express,
+    compile_table_a2ui_express, compile_toggle_group_a2ui_express,
+    has_conflicting_non_empty_body_containers, has_forbidden_trust_field_key_in_value,
+};
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::Full;
@@ -40,7 +50,242 @@ fn is_forbidden_genui_action_name(raw: &str) -> bool {
     matches!(
         lower.as_str(),
         "approve" | "deny" | "reject" | "bypass" | "execute_approval"
-    )
+    ) || is_privileged_action_name(raw)
+}
+
+fn check_bot_genui_metadata(body: &Value) -> Result<(), String> {
+    if !body.is_object() {
+        return Err("GenUI block must be a JSON object".to_string());
+    }
+    if has_forbidden_trust_field_key_in_value(body) {
+        return Err("GenUI block must not contain forged trust fields".to_string());
+    }
+    if crate::session_genui::has_unredacted_secret_object_key(body) {
+        return Err("GenUI block must not contain secret object keys".to_string());
+    }
+    for path in crate::decision_evidence::GENUI_CONTAINER_PATHS {
+        let mut cur = body;
+        let mut found = true;
+        for segment in path {
+            if let Some(next) = cur.as_object().and_then(|m| m.get(*segment)) {
+                cur = next;
+            } else {
+                found = false;
+                break;
+            }
+        }
+        if !found {
+            continue;
+        }
+        let Some(map) = cur.as_object() else {
+            continue;
+        };
+        for key in ["kind", "componentType"] {
+            if let Some(raw_kind) = map.get(key).and_then(Value::as_str) {
+                let trimmed = raw_kind.trim();
+                if !trimmed.is_empty()
+                    && (is_rejected_catalog_component(trimmed)
+                        || is_forbidden_component_name(trimmed))
+                {
+                    return Err(format!("GenUI block kind '{trimmed}' is forbidden"));
+                }
+            }
+        }
+        for key in ["title", "subtitle", "header", "heading"] {
+            if let Some(text) = map.get(key).and_then(Value::as_str)
+                && is_forbidden_title(text)
+            {
+                return Err(
+                    "GenUI block title must not imitate host verification chrome".to_string(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+const BOT_FLAT_BODY_KEYS: [&str; 10] = [
+    "fields",
+    "options",
+    "items",
+    "toggles",
+    "progress",
+    "progressItems",
+    "columns",
+    "tableHeaders",
+    "rows",
+    "tableRows",
+];
+
+const BOT_FLAT_PREVIEW_SCALAR_KEYS: [&str; 6] = [
+    "previewTitle",
+    "previewSubtitle",
+    "previewUrl",
+    "imageUrl",
+    "src",
+    "url",
+];
+
+fn has_flat_legacy_body_in_block(body: &Value) -> bool {
+    for path in crate::decision_evidence::GENUI_CONTAINER_PATHS {
+        let mut cur = body;
+        let mut found = true;
+        for segment in path {
+            if let Some(next) = cur.as_object().and_then(|m| m.get(*segment)) {
+                cur = next;
+            } else {
+                found = false;
+                break;
+            }
+        }
+        if !found {
+            continue;
+        }
+        let Some(map) = cur.as_object() else {
+            continue;
+        };
+        for key in BOT_FLAT_BODY_KEYS {
+            if map
+                .get(key)
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                return true;
+            }
+        }
+        if map
+            .get("preview")
+            .and_then(Value::as_object)
+            .is_some_and(|obj| !obj.is_empty())
+        {
+            return true;
+        }
+        for key in BOT_FLAT_PREVIEW_SCALAR_KEYS {
+            if map
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn take_bot_genui_express_source(body: &mut Value) -> Result<Option<(String, bool)>, String> {
+    let mut found: Option<(String, bool)> = None;
+    let extract_from = |map: &mut serde_json::Map<String, Value>,
+                        in_content: bool,
+                        found: &mut Option<(String, bool)>|
+     -> Result<(), String> {
+        for key in ["express", "a2uiExpress"] {
+            if let Some(val) = map.remove(key) {
+                let Some(src) = val.as_str() else {
+                    return Err(format!("GenUI '{key}' must be an A2UI Express string"));
+                };
+                if found.is_some() {
+                    return Err("GenUI block must not contain multiple Express sources".to_string());
+                }
+                *found = Some((src.to_string(), in_content));
+            }
+        }
+        Ok(())
+    };
+    if let Some(root) = body.as_object_mut() {
+        extract_from(root, false, &mut found)?;
+        if let Some(payload) = root.get_mut("payload").and_then(Value::as_object_mut) {
+            extract_from(payload, false, &mut found)?;
+        }
+        if let Some(content) = root.get_mut("content").and_then(Value::as_object_mut) {
+            extract_from(content, true, &mut found)?;
+            if let Some(payload) = content.get_mut("payload").and_then(Value::as_object_mut) {
+                extract_from(payload, true, &mut found)?;
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn attach_bot_genui_surface(body: &mut Value, surface: Value, prefer_content: bool) {
+    let Some(root) = body.as_object_mut() else {
+        return;
+    };
+    if let Some(content) = root.get_mut("content").and_then(Value::as_object_mut) {
+        content.insert("a2ui".to_string(), surface);
+    } else if prefer_content {
+        root.insert("content".to_string(), json!({ "a2ui": surface }));
+    } else {
+        root.insert("a2ui".to_string(), surface);
+    }
+}
+
+fn compile_and_validate_bot_genui_surface(body: &mut Value, block_id: &str) -> Result<(), String> {
+    check_bot_genui_metadata(body)?;
+    if has_conflicting_non_empty_body_containers(body) {
+        return Err(
+            "GenUI block must not declare conflicting body arrays across nested containers"
+                .to_string(),
+        );
+    }
+    if let Some((source, _in_content)) = take_bot_genui_express_source(body)? {
+        if !matches!(
+            crate::session_genui::inspect_bot_model_surfaces(body),
+            crate::session_genui::BotModelSurfaceCheck::Absent
+        ) {
+            return Err(
+                "GenUI block must not mix Express source with raw A2UI surfaces".to_string(),
+            );
+        }
+        if has_flat_legacy_body_in_block(body) {
+            return Err(
+                "GenUI block must not mix Express source with flat legacy body fields".to_string(),
+            );
+        }
+        let Some(surface) = crate::session_genui::compile_express_source_surface(&source, block_id)
+        else {
+            return Err(
+                "GenUI A2UI Express source failed compilation or policy validation".to_string(),
+            );
+        };
+        attach_bot_genui_surface(body, surface, true);
+        return Ok(());
+    }
+
+    match crate::session_genui::inspect_bot_model_surfaces(body) {
+        crate::session_genui::BotModelSurfaceCheck::Valid => {
+            if has_flat_legacy_body_in_block(body) {
+                return Err(
+                    "GenUI block must not mix an A2UI surface with flat legacy body fields"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
+        crate::session_genui::BotModelSurfaceCheck::Invalid(msg) => return Err(msg.to_string()),
+        crate::session_genui::BotModelSurfaceCheck::Absent => {}
+    }
+
+    let kind = body
+        .as_object()
+        .and_then(crate::decision_evidence::genui_block_kind);
+    let compiled = match kind.as_deref() {
+        Some("choice_list") => compile_choice_picker_a2ui_express(block_id, body),
+        Some("form") => compile_form_a2ui_express(block_id, body),
+        Some("toggle_group") => compile_toggle_group_a2ui_express(block_id, body),
+        Some("table") => compile_table_a2ui_express(block_id, body),
+        Some("preview_card") => compile_preview_card_a2ui_express(block_id, body),
+        Some("progress_group") => compile_progress_group_a2ui_express(block_id, body),
+        _ => Ok(None),
+    };
+    match compiled {
+        Ok(Some(surface)) => {
+            attach_bot_genui_surface(body, surface, false);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(err) => Err(format!("GenUI block failed A2UI Express validation: {err}")),
+    }
 }
 
 fn extract_genui_submit_values(
@@ -136,8 +381,11 @@ pub async fn handle_bot_genui_route(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(new_uuid);
+            if let Err(msg) = check_bot_genui_metadata(&body) {
+                return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_genui_block", &msg));
+            }
             if let Some(obj) = body.as_object_mut() {
-                obj.insert("blockId".into(), Value::String(block_id));
+                obj.insert("blockId".into(), Value::String(block_id.clone()));
                 obj.insert("botId".into(), Value::String(bot_id.clone()));
                 obj.entry("status").or_insert_with(|| json!("open"));
             }
@@ -153,6 +401,10 @@ pub async fn handle_bot_genui_route(
             let grounding =
                 crate::decision_grounding::ground_genui_block_in(root, conversation, &mut body)
                     .await;
+            crate::session_genui::redact_block_strings(&mut body);
+            if let Err(msg) = compile_and_validate_bot_genui_surface(&mut body, &block_id) {
+                return Some(ctx.err(StatusCode::BAD_REQUEST, "invalid_genui_block", &msg));
+            }
             let metrics_enabled = crate::decision_metrics::is_enabled();
             let metrics = metrics_enabled
                 .then(|| {

@@ -6333,9 +6333,13 @@ fn reject_unsafe_object_key(key: &str) -> Result<(), A2UiExpressError> {
     Ok(())
 }
 
-fn reject_forged_trust_key(key: &str) -> Result<(), A2UiExpressError> {
+pub fn is_forbidden_trust_field_key(key: &str) -> bool {
     let normalized = key.trim().to_ascii_lowercase();
-    if FORBIDDEN_TRUST_FIELD_KEYS.contains(&normalized.as_str()) {
+    FORBIDDEN_TRUST_FIELD_KEYS.contains(&normalized.as_str())
+}
+
+fn reject_forged_trust_key(key: &str) -> Result<(), A2UiExpressError> {
+    if is_forbidden_trust_field_key(key) {
         return Err(A2UiExpressError::new(
             A2UiRejectionCode::ForgedTrustField,
             format!(

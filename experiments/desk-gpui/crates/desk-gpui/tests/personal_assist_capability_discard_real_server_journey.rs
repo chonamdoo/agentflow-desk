@@ -400,6 +400,7 @@ pub fn run() {
                         size(px(1280.0), px(800.0)),
                     ))),
                     show: false,
+                    focus: false,
                     ..Default::default()
                 },
                 |_, cx| {
@@ -530,13 +531,31 @@ pub fn run() {
             .expect("verify post-refetch disabled state");
             measure("post-refetch-disabled", cx);
 
+            let context_count = || {
+                relayed_request_lines(&relay_for_task.log)
+                    .iter()
+                    .filter(|line| line.contains("/api/personal-assist/context"))
+                    .count()
+            };
+            let before_503 = context_count();
             pane.update(cx, |p, cx| {
                 p.reset_capabilities_for_connection(cx);
                 p.set_capabilities(Some(available_reply_style_caps()), cx);
-                p.personal_seed_open_state_for_test("503 예문", "503 요청", "503 초안");
-                p.personal_trigger_load_for_test(cx);
+                assert!(!p.personal_style_task_pending());
             })
-            .expect("trigger real-server 503 load");
+            .expect("enable reply style");
+            req_for_task.store(true, Ordering::Release);
+            any_win
+                .update(cx, |_, window, cx| {
+                    window.draw(cx).clear();
+                })
+                .expect("draw enabled personal cards");
+            pane.update(cx, |p, _| {
+                assert!(p.personal_style_task_pending());
+                p.personal_seed_open_state_for_test("503 예문", "503 요청", "503 초안");
+                assert!(p.active_field.is_some());
+            })
+            .expect("seed draft before real-server 503 settles");
 
             let wait_503 = Instant::now();
             loop {
@@ -554,14 +573,7 @@ pub fn run() {
                     .timer(Duration::from_millis(20))
                     .await;
             }
-            let personal_after_503 = relayed_request_lines(&relay_for_task.log)
-                .iter()
-                .filter(|line| line.contains("/api/personal-assist/context"))
-                .count();
-            assert!(
-                personal_after_503 > personal_before,
-                "503 test must hit real GET /api/personal-assist/context"
-            );
+            assert_eq!(context_count(), before_503 + 1);
             pane.read_with(cx, |p, _| {
                 assert!(
                     p.active_field.is_none(),

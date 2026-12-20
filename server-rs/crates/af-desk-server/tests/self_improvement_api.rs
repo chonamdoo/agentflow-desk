@@ -3837,3 +3837,97 @@ async fn r2_patch_invalidates_approval_non_approval_clears_approver_and_replay_c
     drop(srv);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn skill_evaluation_owner_plan_is_revocable_and_versioned() {
+    let root = unique_temp_dir("evaluation");
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    let handle = spawn_server(test_config(&root.join("data"), &root.join("locks")), None)
+        .await
+        .unwrap();
+    let port = handle.port();
+    let (_, created) = http_req(
+        port,
+        Method::POST,
+        "/api/projects",
+        Some(json!({"name":"Evaluation","path":project})),
+    )
+    .await;
+    let pid = created["project"]["id"].as_str().unwrap();
+    let url = format!("/api/projects/{pid}/skill-evaluation");
+    let (status, state) = http_req(port, Method::GET, &url, None).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    assert_eq!(state["config"]["enabled"], false);
+    let mut config = state["config"].clone();
+    config["enabled"] = json!(true);
+    let save = json!({"revision":0,"action":"save","config":config});
+    assert!(
+        !http_req_with_token(port, Method::POST, &url, "invalid", Some(save.clone()))
+            .await
+            .0
+            .is_success()
+    );
+    let (status, saved) = http_req(port, Method::POST, &url, Some(save.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        http_req(port, Method::POST, &url, Some(save)).await.0,
+        StatusCode::CONFLICT
+    );
+    let (_, approved) = http_req(
+        port,
+        Method::POST,
+        &url,
+        Some(json!({"action":"approve","revision":1})),
+    )
+    .await;
+    assert_eq!(approved["plan"]["projectId"], pid, "{approved}");
+    assert_eq!(approved["used"], 0);
+    let (_, restored) = http_req(
+        port,
+        Method::POST,
+        &url,
+        Some(json!({"action":"restore","revision":2})),
+    )
+    .await;
+    assert_eq!(restored["config"], state["config"]);
+    assert!(restored["plan"].is_null());
+    let (status, _) = http_req(
+        port,
+        Method::POST,
+        &url,
+        Some(json!({"action":"evaluate","revision":3})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn skill_evaluation_disabled_rejects_approval() {
+    if std::env::var_os("AFDESK_B_OFF").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("AFDESK_B_OFF", "1")
+            .args(["--exact", "skill_evaluation_disabled_rejects_approval"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = unique_temp_dir("disabled");
+    let handle = spawn_server(test_config(&root.join("data"), &root.join("locks")), None)
+        .await
+        .unwrap();
+    let (status, body) = http_req(
+        handle.port(),
+        Method::POST,
+        "/api/projects/example/skill-evaluation",
+        Some(json!({"revision":0,"action":"approve"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "evaluation_disabled");
+    handle.shutdown().await;
+    fs::remove_dir_all(root).unwrap();
+}

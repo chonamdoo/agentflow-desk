@@ -294,19 +294,6 @@ pub trait AutoUpdateCandidateSource: Send + Sync {
     ) -> AutoUpdateCandidateSnapshot;
 }
 
-pub struct DefaultAutoUpdateCandidateSource;
-
-impl AutoUpdateCandidateSource for DefaultAutoUpdateCandidateSource {
-    fn fetch_candidate(
-        &self,
-        _provider: SupportedProvider,
-        _data_dir: &Path,
-        _current_version: Option<&str>,
-    ) -> AutoUpdateCandidateSnapshot {
-        AutoUpdateCandidateSnapshot::unavailable()
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnifiedUpdateDecisionInput {
     pub trigger: ProviderCliUpdateTrigger,
@@ -419,6 +406,7 @@ pub fn decide_provider_update_v2(input: &UnifiedUpdateDecisionInput) -> UnifiedU
                 Some(
                     ProviderCliUpdateFailureClass::Permanent
                         | ProviderCliUpdateFailureClass::Uncertain
+                        | ProviderCliUpdateFailureClass::Unknown
                 )
             )
             || input.same_target_retry_count >= AUTO_UPDATE_MAX_RETRIES
@@ -749,7 +737,7 @@ pub fn apply_update_finished(
             state.auto_paused_reason =
                 Some(outcome_detail_pause_code(input.outcome_detail).to_string());
         }
-        Some(ProviderCliUpdateFailureClass::Uncertain) => {
+        Some(ProviderCliUpdateFailureClass::Uncertain | ProviderCliUpdateFailureClass::Unknown) => {
             state.next_retry_at = None;
         }
         None => {
@@ -779,7 +767,8 @@ pub fn apply_update_finished(
                     .unwrap_or_else(|| "post_update_check_degraded".to_string());
                 state.auto_paused_reason = Some(reason);
             }
-            ProviderCliPostUpdateCheckStatus::Unverified => {
+            ProviderCliPostUpdateCheckStatus::Unverified
+            | ProviderCliPostUpdateCheckStatus::Unknown => {
                 state.next_retry_at = None;
                 let reason = check
                     .issues
@@ -816,133 +805,8 @@ fn outcome_detail_pause_code(detail: ProviderCliUpdateOutcomeDetail) -> &'static
         ProviderCliUpdateOutcomeDetail::VersionUnparseable => "version_unparseable",
         ProviderCliUpdateOutcomeDetail::Upgraded => "upgraded",
         ProviderCliUpdateOutcomeDetail::Unchanged => "unchanged",
+        ProviderCliUpdateOutcomeDetail::Unknown => "unknown",
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DetailedUpdateVerdict {
-    pub outcome: ProviderCliUpdateOutcome,
-    pub outcome_detail: ProviderCliUpdateOutcomeDetail,
-    pub failure_class: Option<ProviderCliUpdateFailureClass>,
-}
-
-pub fn classify_detailed_update_outcome(
-    exit_code: Option<i32>,
-    before_version: Option<&str>,
-    after_version: Option<&str>,
-    before_executable: &Path,
-    after_executable: Option<&Path>,
-    raw_tail: &str,
-) -> DetailedUpdateVerdict {
-    if let Some(after_path) = after_executable {
-        if canonicalize_exec_path(after_path) != canonicalize_exec_path(before_executable) {
-            return DetailedUpdateVerdict {
-                outcome: ProviderCliUpdateOutcome::Failed,
-                outcome_detail: ProviderCliUpdateOutcomeDetail::BinaryPathChanged,
-                failure_class: Some(ProviderCliUpdateFailureClass::Permanent),
-            };
-        }
-    } else if exit_code == Some(0) {
-        return DetailedUpdateVerdict {
-            outcome: ProviderCliUpdateOutcome::Failed,
-            outcome_detail: ProviderCliUpdateOutcomeDetail::BinaryPathChanged,
-            failure_class: Some(ProviderCliUpdateFailureClass::Permanent),
-        };
-    }
-
-    if exit_code != Some(0) {
-        let lower = raw_tail.to_ascii_lowercase();
-        if is_permanent_auth_or_source_error(&lower) {
-            return DetailedUpdateVerdict {
-                outcome: ProviderCliUpdateOutcome::Failed,
-                outcome_detail: ProviderCliUpdateOutcomeDetail::AuthOrSourceError,
-                failure_class: Some(ProviderCliUpdateFailureClass::Permanent),
-            };
-        }
-        if is_transient_network_error(&lower)
-            && after_executable.is_some()
-            && after_version.is_some()
-        {
-            return DetailedUpdateVerdict {
-                outcome: ProviderCliUpdateOutcome::Failed,
-                outcome_detail: ProviderCliUpdateOutcomeDetail::TransientNetwork,
-                failure_class: Some(ProviderCliUpdateFailureClass::Transient),
-            };
-        }
-        return DetailedUpdateVerdict {
-            outcome: ProviderCliUpdateOutcome::Failed,
-            outcome_detail: ProviderCliUpdateOutcomeDetail::NonzeroExit,
-            failure_class: Some(ProviderCliUpdateFailureClass::Uncertain),
-        };
-    }
-
-    match (before_version, after_version) {
-        (Some(before), Some(after)) => match compare_stable_versions(before, after) {
-            VersionOrder::Upgraded => DetailedUpdateVerdict {
-                outcome: ProviderCliUpdateOutcome::Updated,
-                outcome_detail: ProviderCliUpdateOutcomeDetail::Upgraded,
-                failure_class: None,
-            },
-            VersionOrder::Equal => DetailedUpdateVerdict {
-                outcome: ProviderCliUpdateOutcome::Unchanged,
-                outcome_detail: ProviderCliUpdateOutcomeDetail::Unchanged,
-                failure_class: None,
-            },
-            VersionOrder::Downgraded => DetailedUpdateVerdict {
-                outcome: ProviderCliUpdateOutcome::Failed,
-                outcome_detail: ProviderCliUpdateOutcomeDetail::Downgraded,
-                failure_class: Some(ProviderCliUpdateFailureClass::Permanent),
-            },
-            VersionOrder::Unparseable => DetailedUpdateVerdict {
-                outcome: ProviderCliUpdateOutcome::Unknown,
-                outcome_detail: ProviderCliUpdateOutcomeDetail::VersionUnparseable,
-                failure_class: Some(ProviderCliUpdateFailureClass::Uncertain),
-            },
-        },
-        _ => DetailedUpdateVerdict {
-            outcome: ProviderCliUpdateOutcome::Unknown,
-            outcome_detail: ProviderCliUpdateOutcomeDetail::VersionUnparseable,
-            failure_class: Some(ProviderCliUpdateFailureClass::Uncertain),
-        },
-    }
-}
-
-fn is_permanent_auth_or_source_error(lower: &str) -> bool {
-    lower.contains("eacces")
-        || lower.contains("eperm")
-        || lower.contains("permission denied")
-        || lower.contains("signature verification failed")
-        || lower.contains("checksum mismatch")
-        || lower.contains("401 unauthorized")
-        || lower.contains("http 401")
-        || lower.contains("status 401")
-        || lower.contains("403 forbidden")
-        || lower.contains("http 403")
-        || lower.contains("status 403")
-        || lower.contains("authentication failed")
-        || lower.contains("invalid signature")
-        || lower.contains("incompatible")
-        || lower.contains("unsupported platform")
-}
-
-fn is_transient_network_error(lower: &str) -> bool {
-    lower.contains("econnreset")
-        || lower.contains("econnrefused")
-        || lower.contains("etimedout")
-        || lower.contains("enotfound")
-        || lower.contains("network error")
-        || lower.contains("connection reset")
-        || lower.contains("temporary failure")
-        || lower.contains("http 429")
-        || lower.contains("status 429")
-        || lower.contains("too many requests")
-        || lower.contains("http 500")
-        || lower.contains("http 502")
-        || lower.contains("http 503")
-        || lower.contains("http 504")
-        || lower.contains("502 bad gateway")
-        || lower.contains("503 service unavailable")
-        || lower.contains("504 gateway timeout")
 }
 
 pub fn canonicalize_exec_path(path: &Path) -> PathBuf {
@@ -1847,26 +1711,30 @@ pub fn compare_verification_snapshots(
 
 pub struct ProviderAutoUpdateContext {
     clock: Mutex<Arc<dyn AutoUpdateClock>>,
-    candidate_source: Mutex<Arc<dyn AutoUpdateCandidateSource>>,
+    candidate_source: Mutex<Option<Arc<dyn AutoUpdateCandidateSource>>>,
     probe_hook: Mutex<Arc<dyn PostUpdateProbeHook>>,
     executable_locks: ExecutableLockTable,
     verification_epochs: VerificationEpochTracker,
     last_observed_wall_secs: AtomicI64,
     clock_anchor: Mutex<Option<(i64, u64)>>,
     capability_override: Mutex<Option<crate::capability::State>>,
+    #[cfg(any(test, feature = "test-support"))]
+    opt_in_auto_update_override: Mutex<[Option<bool>; SupportedProvider::ALL.len()]>,
 }
 
 impl Default for ProviderAutoUpdateContext {
     fn default() -> Self {
         Self {
             clock: Mutex::new(Arc::new(SystemAutoUpdateClock::default())),
-            candidate_source: Mutex::new(Arc::new(DefaultAutoUpdateCandidateSource)),
+            candidate_source: Mutex::new(None),
             probe_hook: Mutex::new(Arc::new(DefaultPostUpdateProbeHook)),
             executable_locks: ExecutableLockTable::default(),
             verification_epochs: VerificationEpochTracker::default(),
             last_observed_wall_secs: AtomicI64::new(0),
             clock_anchor: Mutex::new(None),
             capability_override: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            opt_in_auto_update_override: Mutex::new([None; SupportedProvider::ALL.len()]),
         }
     }
 }
@@ -1893,20 +1761,19 @@ impl ProviderAutoUpdateContext {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
-    pub fn candidate_source(&self) -> Arc<dyn AutoUpdateCandidateSource> {
-        Arc::clone(
-            &self
-                .candidate_source
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+    pub fn candidate_source_override(&self) -> Option<Arc<dyn AutoUpdateCandidateSource>> {
+        self.candidate_source
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(Arc::clone)
     }
 
     pub fn set_candidate_source(&self, source: Arc<dyn AutoUpdateCandidateSource>) {
         *self
             .candidate_source
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = source;
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(source);
     }
 
     pub fn probe_hook(&self) -> Arc<dyn PostUpdateProbeHook> {
@@ -2012,6 +1879,29 @@ impl ProviderAutoUpdateContext {
             .capability_override
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_opt_in_auto_update_override(
+        &self,
+        provider: SupportedProvider,
+        supported: Option<bool>,
+    ) {
+        self.opt_in_auto_update_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())[provider.ordinal()] = supported;
+    }
+
+    pub fn opt_in_auto_update_supported(&self, provider: SupportedProvider) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ov) = self
+            .opt_in_auto_update_override
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())[provider.ordinal()]
+        {
+            return ov;
+        }
+        provider.descriptor().cli_update.opt_in_auto_update
     }
 }
 
