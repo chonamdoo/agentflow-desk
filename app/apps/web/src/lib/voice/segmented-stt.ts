@@ -25,7 +25,7 @@ export interface SegmentedSttDeps {
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 export function createSegmentedStt(deps: SegmentedSttDeps): SpeechToText {
-  let session: { stop(): void } | null = null;
+  let session: { stop(): void; cancel(): void } | null = null;
   return {
     supported: deps.supported,
     live: "segments",
@@ -89,7 +89,11 @@ export function createSegmentedStt(deps: SegmentedSttDeps): SpeechToText {
             end();
           },
         );
-      session = { stop: () => finish(true) };
+      session = { stop: () => finish(true), cancel: () => finish(false) };
+    },
+    cancel() {
+      session?.cancel();
+      session = null;
     },
     stop() {
       session?.stop();

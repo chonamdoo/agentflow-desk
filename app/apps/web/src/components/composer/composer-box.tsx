@@ -8,6 +8,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -39,7 +40,7 @@ import {
   toInputAttachments,
 } from "./attachments";
 import { ComposerAttachButton, ComposerFrame, ComposerToolbar } from "./composer-frame";
-import { DictationStrip } from "./dictation-strip";
+import { DictationToolbar } from "./dictation-strip";
 import { useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
 
@@ -73,7 +74,7 @@ export const isSendKey = (e: KeyboardEvent<HTMLTextAreaElement>) =>
  * The composer's input box (§13), shared by session composers and the composer of a role
  * session that does not exist yet: text, image and file paste, drag-and-drop and the attach
  * button, the attachment strip and dictation (button and shortcuts, in the dictation language
- * from Settings, with what it hears shown live under the text). The draft lives in the
+ * from Settings). The draft lives in the
  * composer store under `draftKey`; callers add their own controls and handle keys, including
  * Enter to send.
  */
@@ -96,6 +97,10 @@ export function ComposerBox({
   footer,
   children,
   dictationEngine,
+  voiceSend,
+  voiceBusy,
+  voiceStop,
+  voiceStopping,
 }: {
   draftKey: string;
   placeholder: string;
@@ -115,6 +120,10 @@ export function ComposerBox({
   footer?: ReactNode;
   children: ReactNode;
   dictationEngine?: SpeechToText;
+  voiceSend?: () => void;
+  voiceBusy?: boolean;
+  voiceStop?: () => void;
+  voiceStopping?: boolean;
 }) {
   const { lang, t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
@@ -126,12 +135,46 @@ export function ComposerBox({
   const dictationLanguage = useSnapshotData((s) => s.settings.voice.dictation.language, null);
   const dictation = useDictation({
     baseText: draft.text,
-    onText: (t) => {
-      if (getComposerDraftAuthEpoch() === epoch) setText(draftKey, t);
+    draftKey,
+    epoch,
+    enabled: !locked,
+    onText: (text, previous) => {
+      if (
+        getComposerDraftAuthEpoch() !== epoch ||
+        draftsLocked(useConnectionStore.getState()) ||
+        getDraft(useComposerStore.getState(), draftKey).text !== previous
+      )
+        return false;
+      setText(draftKey, text);
+      return true;
     },
     language: dictationLanguage,
     engine: dictationEngine,
   });
+  const activeVoice = dictation.phase !== "idle";
+  const requested = useRef<{
+    draftKey: string;
+    epoch: number;
+    text: string;
+    attachments: Draft["attachments"];
+  } | null>(null);
+  useLayoutEffect(() => {
+    const request = requested.current;
+    if (!request || activeVoice) return;
+    requested.current = null;
+    if (
+      voiceBusy ||
+      locked ||
+      request.epoch !== epoch ||
+      request.draftKey !== draftKey ||
+      request.attachments !== draft.attachments ||
+      request.text !== draft.text ||
+      getComposerDraftAuthEpoch() !== epoch ||
+      getDraft(useComposerStore.getState(), draftKey) !== draft
+    )
+      return;
+    voiceSend?.();
+  }, [activeVoice, draft, draftKey, epoch, locked, voiceBusy, voiceSend]);
   const ownRef = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? ownRef;
   const initialFocusDoneRef = useRef(false);
@@ -276,7 +319,7 @@ export function ComposerBox({
   return (
     <div className="message-dock">
       <div className="relative">
-        {menu}
+        {!activeVoice && menu}
         {pinnedBanner ? (
           <div
             data-testid="composer-pinned-banner"
@@ -339,7 +382,14 @@ export function ComposerBox({
               onCaret?.(e.target.selectionStart);
             }}
             onSelect={(e) => onCaret?.(e.currentTarget.selectionStart)}
-            onKeyDown={onKeyDown}
+            readOnly={activeVoice}
+            onKeyDown={
+              activeVoice
+                ? (e) => {
+                    if (e.key === "Enter") e.preventDefault();
+                  }
+                : onKeyDown
+            }
             onPaste={onPaste}
             placeholder={placeholder}
             aria-label={t("composer.messageAria")}
@@ -347,15 +397,33 @@ export function ComposerBox({
               ? {
                   role: "combobox" as const,
                   "aria-autocomplete": "list" as const,
-                  "aria-expanded": combobox.open,
-                  "aria-controls": combobox.open ? combobox.listId : undefined,
-                  "aria-activedescendant": combobox.open ? combobox.activeId : undefined,
+                  "aria-expanded": !activeVoice && combobox.open,
+                  "aria-controls": !activeVoice && combobox.open ? combobox.listId : undefined,
+                  "aria-activedescendant":
+                    !activeVoice && combobox.open ? combobox.activeId : undefined,
                 }
               : {})}
             className="message-body keep"
           />
-          <DictationStrip dictation={dictation} />
-          <ComposerToolbar className="message-responsive" data-expanded={more}>
+          <DictationToolbar
+            dictation={dictation}
+            busy={voiceBusy}
+            stopWork={voiceStop}
+            stopping={voiceStopping}
+            send={
+              voiceSend && !voiceBusy
+                ? () =>
+                    dictation.stop((text) => {
+                      requested.current = { draftKey, epoch, text, attachments: draft.attachments };
+                    })
+                : undefined
+            }
+          />
+          <ComposerToolbar
+            style={activeVoice ? { display: "none" } : undefined}
+            className="message-responsive"
+            data-expanded={more}
+          >
             {!projectStart && shortcuts}
             <input
               ref={fileInput}

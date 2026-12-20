@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useSettings } from "@/components/settings/settings-ui";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
 import { isTyping, leavesTypingAlone, matchesCombo, shortcut, shortcutKey } from "@/lib/shortcuts";
 import { createCloudStt } from "@/lib/voice/cloud-stt";
 import { stt as browserStt, type SpeechToText } from "@/lib/voice/engines";
 import { separator } from "@/lib/voice/segment-queue";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 
 /** `listening` while the microphone is on; `finishing` while the last text is still coming. */
 export type DictationPhase = "idle" | "listening" | "finishing";
@@ -35,21 +37,27 @@ function createLevelStore(): LevelStore {
   };
 }
 
+type DictationRun = {
+  text: string;
+  original: string;
+  failed: boolean;
+  ready?: (text: string) => void;
+  end(): void;
+};
+
 export interface Dictation {
   engine: SpeechToText;
   phase: DictationPhase;
-  /** Text in progress, shown muted; not in the draft yet. */
   draft: string;
   /** Segments still being transcribed. */
   pending: number;
-  /** Whether any text arrived in this dictation. */
-  heard: boolean;
   level: LevelStore;
   /** The dictate shortcut and the push-to-talk shortcut (if set). */
   combo: string;
   pushToTalk: string | null;
   start(): void;
-  stop(): void;
+  stop(ready?: (text: string) => void): void;
+  cancel(): void;
   toggle(): void;
 }
 
@@ -76,12 +84,18 @@ function useDictationEngine(override?: SpeechToText): SpeechToText {
  */
 export function useDictation({
   baseText,
+  draftKey,
+  epoch,
+  enabled,
   onText,
   language,
   engine: override,
 }: {
   baseText: string;
-  onText: (text: string) => void;
+  draftKey: string;
+  epoch: number;
+  enabled: boolean;
+  onText: (text: string, previous: string) => boolean;
   language?: string | null;
   engine?: SpeechToText;
 }): Dictation {
@@ -92,7 +106,8 @@ export function useDictation({
   const [phase, setPhase] = useState<DictationPhase>("idle");
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState(0);
-  const [heard, setHeard] = useState(false);
+  const { t } = useI18n();
+  const active = useRef<DictationRun | null>(null);
   const [level] = useState(createLevelStore);
   const phaseRef = useRef<DictationPhase>("idle");
   /** Whether the push-to-talk shortcut started this dictation (so releasing it stops it). */
@@ -102,56 +117,121 @@ export function useDictation({
     setPhase(next);
   };
 
-  const start = () => {
-    if (!engine.supported || phaseRef.current !== "idle") return;
+  const reset = () => {
+    active.current = null;
     held.current = false;
-    // Text goes after what was typed before dictating, into the draft that was open then.
-    const typed = baseText.trimEnd();
-    const write = (dictated: string) =>
-      onText(typed ? typed + separator(typed, dictated) + dictated : dictated);
-    move("listening");
+    move("idle");
     setDraft("");
     setPending(0);
-    setHeard(false);
     level.set(null);
-    engine.start({
-      language,
-      onText: (text) => {
-        setDraft(text.draft);
-        if (text.final || text.draft) setHeard(true);
-        if (text.final) write(text.final);
-      },
-      onLevel: (value) => level.set(value),
-      onPending: setPending,
-      onEnd: () => {
-        move("idle");
-        setDraft("");
-        setPending(0);
-        level.set(null);
-      },
-      onError: (message) => {
-        // The engine still ends after an error; until then the last segments may come back.
-        if (phaseRef.current !== "idle") move(engine.finishesAfterStop ? "finishing" : "idle");
-        toast.error("Dictation stopped", { description: message });
-      },
-    });
   };
-  const stop = () => {
-    if (phaseRef.current !== "listening") return;
-    move(engine.finishesAfterStop ? "finishing" : "idle");
-    engine.stop();
+
+  const release = (source: SpeechToText) => {
+    try {
+      if (source.cancel) source.cancel();
+      else source.stop();
+    } catch (error) {
+      toast.error(t("composer.voice.error"), { description: String(error) });
+    }
+  };
+
+  const start = () => {
+    if (
+      !enabled ||
+      !draftKey ||
+      epoch !== getComposerDraftAuthEpoch() ||
+      !engine.supported ||
+      active.current
+    )
+      return;
+    const run: DictationRun = {
+      original: baseText,
+      text: baseText,
+      failed: false,
+      end() {
+        if (active.current !== run) return;
+        reset();
+        if (!run.failed && run.text !== run.original) run.ready?.(run.text);
+      },
+    };
+    active.current = run;
+    move("listening");
+    const fail = (message: string) => {
+      if (active.current !== run) return;
+      run.failed = true;
+      toast.error(t("composer.voice.error"), { description: message });
+      if (engine.finishesAfterStop) move("finishing");
+      else run.end();
+    };
+    try {
+      engine.start({
+        language,
+        onText: ({ final, draft }) => {
+          if (active.current !== run) return;
+          setDraft(draft);
+          if (!final.trim()) return;
+          const text =
+            baseText +
+            (!baseText || /\s$/.test(baseText) ? "" : separator(baseText, final)) +
+            final;
+          if (onText(text, run.text)) run.text = text;
+          else run.failed = true;
+        },
+        onLevel: (value) => {
+          if (active.current === run) level.set(value);
+        },
+        onPending: (count) => {
+          if (active.current === run) setPending(count);
+        },
+        onEnd: run.end,
+        onError: fail,
+      });
+    } catch (error) {
+      fail(String(error));
+      run.end();
+    }
+  };
+
+  const stop = (ready?: (text: string) => void) => {
+    const run = active.current;
+    if (!run || phaseRef.current !== "listening") return;
+    run.ready = ready;
+    move("finishing");
+    try {
+      engine.stop();
+      if (!engine.finishesAfterStop) run.end();
+    } catch (error) {
+      run.failed = true;
+      run.end();
+      toast.error(t("composer.voice.error"), { description: String(error) });
+    }
+  };
+
+  const cancel = () => {
+    const run = active.current;
+    if (!run) return;
+    const listening = phaseRef.current === "listening";
+    reset();
+    if (run.original !== run.text) onText(run.original, run.text);
+    if (listening) release(engine);
   };
   const toggle = () => (phaseRef.current === "listening" ? stop() : start());
 
-  const handlers = useRef({ toggle, start, stop });
-  handlers.current = { toggle, start, stop };
+  const handlers = useRef({ toggle, start, stop, cancel, reset, release });
+  handlers.current = { toggle, start, stop, cancel, reset, release };
   useEffect(() => {
     // A push-to-talk key without Ctrl/⌘ or Alt (saved before the recorder required one) would
     // swallow that key in the composer and every other text field; there it types instead.
     const typingWins = (e: KeyboardEvent) =>
       pushToTalk !== null && !leavesTypingAlone(pushToTalk) && isTyping(e.target);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!engine.supported || e.defaultPrevented) return;
+      if (e.defaultPrevented) return;
+      if (e.key === "Escape" && active.current && !e.isComposing) {
+        e.preventDefault();
+        handlers.current.cancel();
+        return;
+      }
+      if (!enabled || !engine.supported) return;
       if (pushToTalk && matchesCombo(e, pushToTalk) && !typingWins(e)) {
         e.preventDefault();
         if (!e.repeat && phaseRef.current === "idle") {
@@ -182,23 +262,25 @@ export function useDictation({
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
     };
-  }, [combo, pushToTalk, engine.supported]);
+  }, [combo, pushToTalk, engine.supported, enabled]);
 
-  // Leaving the composer (or switching engines) releases the microphone; text still coming
-  // goes into the draft dictation started in.
-  useEffect(
-    () => () => {
-      if (phaseRef.current === "listening") engine.stop();
-    },
-    [engine],
-  );
+  useLayoutEffect(() => {
+    if (enabled && draftKey && epoch === getComposerDraftAuthEpoch()) {
+      return () => {
+        const listening = phaseRef.current === "listening";
+        if (!active.current) return;
+        handlers.current.reset();
+        if (listening) handlers.current.release(engine);
+      };
+    }
+  }, [engine, draftKey, epoch, enabled]);
 
   return {
     engine,
     phase,
     draft,
     pending,
-    heard,
+    cancel,
     level,
     combo,
     pushToTalk,

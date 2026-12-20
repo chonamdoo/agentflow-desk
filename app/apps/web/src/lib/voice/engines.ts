@@ -38,6 +38,7 @@ export interface SpeechToText {
     onError: (message: string) => void;
   }): void;
   stop(): void;
+  cancel?(): void;
 }
 
 export interface TextToSpeech {
@@ -61,6 +62,7 @@ interface Recognition {
   onend: (() => void) | null;
   start(): void;
   stop(): void;
+  abort?(): void;
 }
 type RecognitionCtor = new () => Recognition;
 
@@ -123,13 +125,15 @@ export function createBrowserStt(): SpeechToText {
       return browserSttAvailability() === "available";
     },
     live: "interim",
-    finishesAfterStop: false,
+    finishesAfterStop: true,
     start({ language, onText, onEnd, onError }) {
       if (!Ctor) {
         onError(BROWSER_STT_UNAVAILABLE);
+        onEnd();
         return;
       }
-      rec = new Ctor();
+      const current = new Ctor();
+      rec = current;
       rec.lang = language ?? navigator.language;
       rec.continuous = true;
       rec.interimResults = true;
@@ -154,13 +158,19 @@ export function createBrowserStt(): SpeechToText {
         onError(e.error === "not-allowed" ? "Microphone access was blocked." : e.error);
       };
       rec.onend = () => {
-        rec = null;
+        if (rec === current) rec = null;
         // Interim words the service never finalised are kept, not lost.
         if (interim.trim()) onText({ final: (finalText + interim).trim(), draft: "" });
         interim = "";
         onEnd();
       };
       rec.start();
+    },
+    cancel() {
+      const current = rec;
+      rec = null;
+      if (current?.abort) current.abort();
+      else current?.stop();
     },
     stop() {
       rec?.stop();
