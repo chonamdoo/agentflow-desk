@@ -107,6 +107,8 @@ pub struct CalendarCreatePayload {
     pub end: String,
     pub time_zone: String,
     #[serde(default)]
+    pub all_day: bool,
+    #[serde(default)]
     pub attendees: Vec<String>,
     #[serde(default)]
     pub send_invites: bool,
@@ -156,6 +158,9 @@ pub struct PersonalActionSummary {
     pub completed_at: Option<i64>,
     pub outcome_code: Option<String>,
     pub external_ref: Option<String>,
+    pub external_link: Option<String>,
+    pub confirmed_start: Option<String>,
+    pub confirmed_end: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -245,6 +250,7 @@ pub struct ClaimedPersonalAction {
     pub connector_id: String,
     pub is_oauth_source: bool,
     pub service_kind: String,
+    pub account_id: String,
     pub action_kind: PersonalActionKind,
     pub effect_id: String,
     pub canonical_payload_sha256: String,
@@ -262,6 +268,7 @@ pub struct ReconcileTarget {
     pub connector_id: String,
     pub is_oauth_source: bool,
     pub service_kind: String,
+    pub account_id: String,
     pub action_kind: PersonalActionKind,
     pub permission_version: i64,
     pub target_ref: String,
@@ -277,6 +284,22 @@ pub struct FinalizePersonalActionInput<'a> {
     pub outcome: PersonalActionOutcome,
     pub outcome_code: &'a str,
     pub external_ref: Option<&'a str>,
+    pub external_link: Option<&'a str>,
+    pub confirmed_start: Option<&'a str>,
+    pub confirmed_end: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyReconcilePersonalActionInput<'a> {
+    pub owner: &'a str,
+    pub actor: &'a PersonalActionActor,
+    pub action_id: &'a str,
+    pub outcome: PersonalActionOutcome,
+    pub outcome_code: &'a str,
+    pub external_ref: Option<&'a str>,
+    pub external_link: Option<&'a str>,
+    pub confirmed_start: Option<&'a str>,
+    pub confirmed_end: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +365,9 @@ CREATE TABLE IF NOT EXISTS personal_action_approvals (
     completed_at INTEGER,
     outcome_code TEXT,
     external_ref TEXT,
+    external_link TEXT,
+    confirmed_start TEXT,
+    confirmed_end TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -398,6 +424,19 @@ pub(super) fn ensure_schema_columns(conn: &Connection) -> Result<(), DbError> {
             "ALTER TABLE personal_action_approvals ADD COLUMN confirm_repeat INTEGER NOT NULL DEFAULT 0 CHECK(confirm_repeat IN (0, 1))",
             [],
         )?;
+    }
+    for col in ["external_link", "confirmed_start", "confirmed_end"] {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('personal_action_approvals') WHERE name = ?1)",
+            [col],
+            |r| r.get(0),
+        )?;
+        if !present {
+            conn.execute(
+                &format!("ALTER TABLE personal_action_approvals ADD COLUMN {col} TEXT"),
+                [],
+            )?;
+        }
     }
     Ok(())
 }
@@ -698,18 +737,40 @@ pub fn normalize_action_payload(
                     "title must be non-empty without control characters",
                 ));
             }
-            let start_dt = DateTime::parse_from_rfc3339(parsed.start.trim()).map_err(|_| {
-                invalid_input("invalid_action_payload", "start must be valid RFC 3339")
-            })?;
-            let end_dt = DateTime::parse_from_rfc3339(parsed.end.trim()).map_err(|_| {
-                invalid_input("invalid_action_payload", "end must be valid RFC 3339")
-            })?;
-            if end_dt <= start_dt {
-                return Err(invalid_input(
-                    "invalid_action_payload",
-                    "end must be after start",
-                ));
-            }
+            let (start_norm, end_norm) = if parsed.all_day {
+                let start_date = chrono::NaiveDate::parse_from_str(parsed.start.trim(), "%Y-%m-%d")
+                    .map_err(|_| {
+                        invalid_input("invalid_action_payload", "all-day start must be YYYY-MM-DD")
+                    })?;
+                let end_date = chrono::NaiveDate::parse_from_str(parsed.end.trim(), "%Y-%m-%d")
+                    .map_err(|_| {
+                        invalid_input("invalid_action_payload", "all-day end must be YYYY-MM-DD")
+                    })?;
+                if end_date <= start_date || (end_date - start_date).num_days() > 31 {
+                    return Err(invalid_input(
+                        "invalid_action_payload",
+                        "all-day end must be after start and within 31 days",
+                    ));
+                }
+                (
+                    start_date.format("%Y-%m-%d").to_string(),
+                    end_date.format("%Y-%m-%d").to_string(),
+                )
+            } else {
+                let start_dt = DateTime::parse_from_rfc3339(parsed.start.trim()).map_err(|_| {
+                    invalid_input("invalid_action_payload", "start must be valid RFC 3339")
+                })?;
+                let end_dt = DateTime::parse_from_rfc3339(parsed.end.trim()).map_err(|_| {
+                    invalid_input("invalid_action_payload", "end must be valid RFC 3339")
+                })?;
+                if end_dt <= start_dt || end_dt - start_dt > chrono::Duration::days(31) {
+                    return Err(invalid_input(
+                        "invalid_action_payload",
+                        "end must be after start and within 31 days",
+                    ));
+                }
+                (start_dt.to_rfc3339(), end_dt.to_rfc3339())
+            };
             let time_zone = parsed.time_zone.trim().to_string();
             if time_zone.is_empty() || time_zone.len() > 64 || has_control_or_crlf(&time_zone) {
                 return Err(invalid_input(
@@ -735,9 +796,10 @@ pub fn normalize_action_payload(
             let normalized = CalendarCreatePayload {
                 calendar_id: calendar_id.clone(),
                 title,
-                start: start_dt.to_rfc3339(),
-                end: end_dt.to_rfc3339(),
+                start: start_norm,
+                end: end_norm,
                 time_zone,
+                all_day: parsed.all_day,
                 attendees,
                 send_invites: parsed.send_invites,
                 description,
@@ -1065,6 +1127,9 @@ struct StoredActionRow {
     completed_at: Option<i64>,
     outcome_code: Option<String>,
     external_ref: Option<String>,
+    external_link: Option<String>,
+    confirmed_start: Option<String>,
+    confirmed_end: Option<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -1109,6 +1174,9 @@ impl StoredActionRow {
             completed_at: self.completed_at,
             outcome_code: self.outcome_code.clone(),
             external_ref: self.external_ref.clone(),
+            external_link: self.external_link.clone(),
+            confirmed_start: self.confirmed_start.clone(),
+            confirmed_end: self.confirmed_end.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -1128,7 +1196,8 @@ fn load_action_row(
                 policy_epoch, binding_generation, estop_epoch, expires_at, confirm_repeat, \
                 target_ref, reconcile_scope, payload_json, approved_at, approved_by, \
                 approved_device, lease_id, lease_boot_id, claimed_at, dispatch_attempted_at, \
-                completed_at, outcome_code, external_ref, created_at, updated_at \
+                completed_at, outcome_code, external_ref, external_link, \
+                confirmed_start, confirmed_end, created_at, updated_at \
          FROM personal_action_approvals \
          WHERE action_id = ?1 AND owner = ?2 AND binding = ?3",
         params![action_id, owner, binding],
@@ -1168,8 +1237,11 @@ fn load_action_row(
                 completed_at: r.get(31)?,
                 outcome_code: r.get(32)?,
                 external_ref: r.get(33)?,
-                created_at: r.get(34)?,
-                updated_at: r.get(35)?,
+                external_link: r.get(34)?,
+                confirmed_start: r.get(35)?,
+                confirmed_end: r.get(36)?,
+                created_at: r.get(37)?,
+                updated_at: r.get(38)?,
             })
         },
     )
@@ -2535,6 +2607,7 @@ impl DeskDb {
                 connector_id: live.connector_id,
                 is_oauth_source: live.is_oauth_source,
                 service_kind: live.service_kind,
+                account_id: rec.account_id,
                 action_kind,
                 effect_id: rec.effect_id,
                 canonical_payload_sha256: rec.canonical_payload_sha256,
@@ -2712,13 +2785,19 @@ impl DeskDb {
             let updated = tx.execute(
                 "UPDATE personal_action_approvals \
                  SET state = ?2, outcome_code = ?3, external_ref = COALESCE(?4, external_ref), \
-                     payload_json = NULL, completed_at = COALESCE(?5, completed_at), updated_at = ?6 \
-                 WHERE action_id = ?1 AND state = 'claimed' AND lease_id = ?7",
+                     external_link = COALESCE(?5, external_link), \
+                     confirmed_start = COALESCE(?6, confirmed_start), \
+                     confirmed_end = COALESCE(?7, confirmed_end), \
+                     payload_json = NULL, completed_at = COALESCE(?8, completed_at), updated_at = ?9 \
+                 WHERE action_id = ?1 AND state = 'claimed' AND lease_id = ?10",
                 params![
                     rec.action_id,
                     next_state,
                     input.outcome_code,
                     input.external_ref,
+                    input.external_link,
+                    input.confirmed_start,
+                    input.confirmed_end,
                     completed_at,
                     now,
                     input.lease_id,
@@ -2825,6 +2904,7 @@ impl DeskDb {
                 connector_id: active_connector_id,
                 is_oauth_source,
                 service_kind: rec.service_kind,
+                account_id: rec.account_id,
                 action_kind,
                 permission_version: rec.permission_version,
                 target_ref: rec.target_ref,
@@ -2835,29 +2915,24 @@ impl DeskDb {
 
     pub fn apply_personal_action_reconcile(
         &self,
-        owner: &str,
-        actor: &PersonalActionActor,
-        action_id: &str,
-        outcome: PersonalActionOutcome,
-        outcome_code: &str,
-        external_ref: Option<&str>,
+        input: ApplyReconcilePersonalActionInput<'_>,
     ) -> Result<PersonalActionSummary, DbError> {
         let now = now_millis();
         self.with_write_tx(|tx| {
-            let rec = load_action_row(tx, owner, action_id)?;
+            let rec = load_action_row(tx, input.owner, input.action_id)?;
             if rec.state != "outcome_uncertain" {
                 return Err(DbError::Conflict {
                     code: "action_not_uncertain",
                     message: format!("Action state '{}' cannot be reconciled", rec.state),
                 });
             }
-            let event_kind = match outcome {
+            let event_kind = match input.outcome {
                 PersonalActionOutcome::Succeeded => "reconciled_succeeded",
                 PersonalActionOutcome::FailedConfirmed => "reconciled_failed_confirmed",
                 PersonalActionOutcome::OutcomeUncertain => "reconcile_inconclusive",
             };
-            let next_state = outcome.as_state();
-            let completed_at = match outcome {
+            let next_state = input.outcome.as_state();
+            let completed_at = match input.outcome {
                 PersonalActionOutcome::Succeeded | PersonalActionOutcome::FailedConfirmed => {
                     Some(now)
                 }
@@ -2866,13 +2941,19 @@ impl DeskDb {
             tx.execute(
                 "UPDATE personal_action_approvals \
                  SET state = ?2, outcome_code = ?3, external_ref = COALESCE(?4, external_ref), \
-                     payload_json = NULL, completed_at = COALESCE(?5, completed_at), updated_at = ?6 \
+                     external_link = COALESCE(?5, external_link), \
+                     confirmed_start = COALESCE(?6, confirmed_start), \
+                     confirmed_end = COALESCE(?7, confirmed_end), \
+                     payload_json = NULL, completed_at = COALESCE(?8, completed_at), updated_at = ?9 \
                  WHERE action_id = ?1 AND state = 'outcome_uncertain'",
                 params![
                     rec.action_id,
                     next_state,
-                    outcome_code,
-                    external_ref,
+                    input.outcome_code,
+                    input.external_ref,
+                    input.external_link,
+                    input.confirmed_start,
+                    input.confirmed_end,
                     completed_at,
                     now,
                 ],
@@ -2883,20 +2964,41 @@ impl DeskDb {
                     action_id: &rec.action_id,
                     effect_id: &rec.effect_id,
                     event_kind,
-                    actor: &actor.actor,
-                    device_id: &actor.device_id,
+                    actor: &input.actor.actor,
+                    device_id: &input.actor.device_id,
                     action_kind: &rec.action_kind,
                     connection_id: &rec.connection_id,
                     target_ref: &rec.target_ref,
                     outcome: next_state,
-                    outcome_code,
-                    external_ref,
+                    outcome_code: input.outcome_code,
+                    external_ref: input.external_ref,
                     permission_version: rec.permission_version,
                     now,
                 },
             )?;
-            let updated = load_action_row(tx, owner, action_id)?;
+            let updated = load_action_row(tx, input.owner, input.action_id)?;
             Ok(updated.to_summary(false))
+        })
+    }
+
+    pub fn verify_personal_action_scope_active(
+        &self,
+        owner: &str,
+        connection_id: &str,
+        bot_id: &str,
+        conversation_id: &str,
+        action_kind: PersonalActionKind,
+    ) -> Result<String, DbError> {
+        self.with_conn(|tx| {
+            let live = check_live_action_permission(
+                tx,
+                owner,
+                connection_id,
+                bot_id,
+                conversation_id,
+                action_kind,
+            )?;
+            Ok(live.account_id)
         })
     }
 

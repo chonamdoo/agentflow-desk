@@ -432,6 +432,36 @@ impl MutableSyntheticProvider {
 
                                     let parsed_req: Value =
                                         serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                                    if path == "/calendar/v3/freeBusy" {
+                                        let mut cals = serde_json::Map::new();
+                                        if let Some(items) =
+                                            parsed_req.get("items").and_then(Value::as_array)
+                                        {
+                                            for item in items {
+                                                if let Some(cid) =
+                                                    item.get("id").and_then(Value::as_str)
+                                                {
+                                                    cals.insert(
+                                                        cid.to_string(),
+                                                        json!({ "busy": [] }),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        let fb_body = json!({
+                                            "kind": "calendar#freeBusy",
+                                            "timeMin": parsed_req["timeMin"],
+                                            "timeMax": parsed_req["timeMax"],
+                                            "calendars": cals
+                                        });
+                                        return Ok::<_, hyper::Error>(
+                                            Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header("content-type", "application/json")
+                                                .body(Full::new(Bytes::from(fb_body.to_string())))
+                                                .expect("freebusy resp"),
+                                        );
+                                    }
                                     let record_write = |ext_id: &str| {
                                         let mut guard = r.lock().expect("lock records");
                                         if path.contains("/gmail/v1/users/me/messages/send") {
@@ -719,7 +749,22 @@ async fn seed_personal_scope(h: &TestHarness, provider_addr: SocketAddr) -> Seed
     h.vault
         .set_secret(
             &format!("personal.{gcal_conn_id}"),
-            &json!({ "accessToken": "synthetic-gcal-token-pa13" }).to_string(),
+            &json!({
+                "kind": "google_calendar",
+                "subject": "gcal-acct-1",
+                "client": "pa13-client",
+                "secret": null,
+                "access": "synthetic-gcal-token-pa13",
+                "refresh": null,
+                "expires": now_millis() + 3_600_000,
+                "scopes": [
+                    "openid",
+                    "https://www.googleapis.com/auth/calendar.freebusy",
+                    "https://www.googleapis.com/auth/calendar.events"
+                ],
+                "remember": false
+            })
+            .to_string(),
             PersistenceMode::MemoryOnly,
         )
         .expect("gcal secret");

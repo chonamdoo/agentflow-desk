@@ -223,6 +223,35 @@ impl DeskDb {
         })
     }
 
+    pub fn upgrade_google_oauth_connection(
+        &self,
+        link: &Link,
+        subject: &str,
+        save: impl FnOnce() -> Result<(), DbError>,
+    ) -> Result<(), DbError> {
+        self.with_write_tx(|tx| {
+            if lookup(tx, &link.owner, &link.connector, &link.id)? != *link
+                || link.subject != subject
+            {
+                return Err(changed());
+            }
+            let blocked: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM personal_oauth_suspended WHERE connection_id=?1)",
+                [&link.id],
+                |r| r.get(0),
+            )?;
+            if blocked {
+                return Err(changed());
+            }
+            tx.execute(
+                "UPDATE personal_connections SET version=version+1 WHERE id=?1",
+                [&link.id],
+            )?;
+            save()?;
+            Ok(())
+        })
+    }
+
     pub fn suspend_personal_oauth(&self, link: &Link) -> Result<(), DbError> {
         self.with_write_tx(|tx| {
             if lookup(tx, &link.owner, &link.connector, &link.id)? != *link {
