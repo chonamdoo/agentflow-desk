@@ -253,7 +253,7 @@ async fn setup_status_login_complete_and_realtime_settings_updated_end_to_end() 
     );
 
     for (tool, expected_cmd, expected_args) in [
-        ("claude", "claude login", json!(["login"])),
+        ("claude", "claude auth login", json!(["auth", "login"])),
         ("codex", "codex login", json!(["login"])),
         ("agy", "agy acp --login", json!(["acp", "--login"])),
         ("gh", "gh auth login", json!(["auth", "login"])),
