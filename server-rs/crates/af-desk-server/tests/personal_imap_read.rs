@@ -232,7 +232,13 @@ def handle_client(raw_conn):
                 msgs = mb["messages"]
                 upper_rest = rest.upper()
                 if upper_rest.startswith("SEARCH"):
-                    uids = " ".join(str(m["uid"]) for m in msgs)
+                    if "UID " in upper_rest:
+                        rng = upper_rest.split("UID ", 1)[1].split(" ", 1)[0]
+                        low = int(rng.split(":", 1)[0]) if rng.split(":", 1)[0].isdigit() else 1
+                        matched = [m["uid"] for m in msgs if m["uid"] >= low]
+                    else:
+                        matched = [m["uid"] for m in msgs]
+                    uids = " ".join(str(u) for u in matched)
                     if uids:
                         send_all(conn, f"* SEARCH {uids}\r\n")
                     else:
@@ -555,7 +561,7 @@ async fn open_port_auth_tls_and_mailbox_failures_never_report_success_or_empty_i
         None,
     )
     .await;
-    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(sync_auth["error"]["code"], "imap_auth_failed");
     assert_no_password_leak(&sync_auth.to_string());
 
@@ -974,6 +980,138 @@ async fn empty_mailbox_korean_subjects_multipart_body_pagination_uidvalidity_and
         logs.iter()
             .all(|l| !l.to_string().contains(TEST_APP_PASSWORD))
     );
+    assert!(logs.iter().any(|l| {
+        l["cmd"] == "UID"
+            && l["args"]
+                .as_str()
+                .is_some_and(|a| a.starts_with("SEARCH SINCE ") && a.contains(" BEFORE "))
+    }));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn interactive_prefix_credentials_and_unsupported_charset_fail_closed() {
+    let root = temp_root("imap-b1-m3");
+    let (s, _, dir) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
+
+    let tricky_user = "kim@example.test";
+    let tricky_pass = "QSecret-kR-99887766";
+    let tricky_box = "Kbox";
+
+    let state_json = json!({
+        "user": tricky_user,
+        "password": tricky_pass,
+        "reject_auth": false,
+        "reject_select": false,
+        "mailboxes": {
+            "Kbox": {
+                "uid_validity": 7007,
+                "messages": [
+                    {
+                        "uid": 51,
+                        "internal_date": "15-Dec-2026 09:00:00 +0900",
+                        "headers": "From: legacy@example.test\r\nSubject: Legacy EUC-KR\r\nDate: Tue, 15 Dec 2026 09:00:00 +0900\r\n\r\n",
+                        "raw_body": "From: legacy@example.test\r\nSubject: Legacy EUC-KR\r\nContent-Type: text/plain; charset=euc-kr\r\n\r\nLegacy body"
+                    }
+                ]
+            }
+        }
+    });
+    let srv = spawn_synthetic_imap(&dir, TEST_HOST, false, state_json);
+    s.set_connector_egress_override(format!("{TEST_HOST}:993"), srv.addr);
+    s.set_imap_test_ca_file(format!("{TEST_HOST}:993"), srv.ca_cert.clone());
+
+    let (st, _) = request(
+        s.port(),
+        Method::POST,
+        "/api/connectors",
+        Some(json!({
+            "id": "imap-tricky",
+            "kind": "imap_smtp",
+            "label": "Kim Mail",
+            "secrets": {
+                "imapHost": TEST_HOST,
+                "imapPort": 993,
+                "username": tricky_user,
+                "password": tricky_pass,
+                "mailbox": tricky_box
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, tested) = request(
+        s.port(),
+        Method::POST,
+        "/api/connectors/imap-tricky/test",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tested["ok"], true);
+    assert_eq!(tested["mailbox"], tricky_box);
+    assert!(!tested.to_string().contains(tricky_pass));
+
+    let db = DeskDb::open(&dir.join("agentflow.db"), None).unwrap();
+    let owner = db.oauth_owner(true).unwrap();
+    let conn_id = db
+        .link_verified_personal_account(&owner.account, "imap-tricky", tricky_user)
+        .unwrap();
+    db.create_bot(&json!({
+        "botId": "bot-tricky",
+        "slug": "bot-tricky",
+        "displayName": "Tricky Bot",
+        "agentHarness": "codex",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .unwrap();
+    let who = ReadPrincipal {
+        owner: owner.account.clone(),
+        device: "local".into(),
+        bot: "bot-tricky".into(),
+        context: ReadContext::Direct("conv-tricky".into()),
+    };
+    db.set_personal_read_permission(&conn_id, &who, "mail.list", true)
+        .unwrap();
+    db.set_personal_read_permission(&conn_id, &who, "mail.read", true)
+        .unwrap();
+
+    let state = s.state();
+    let run = imap::Run::new(&state.batch3_state);
+    let list_res = execute_imap(
+        &run,
+        &s,
+        &dir,
+        &who,
+        imap_search(&conn_id, tricky_box, 5, ""),
+        || true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_res["items"].as_array().unwrap().len(), 1);
+
+    let read_res = execute_imap(
+        &run,
+        &s,
+        &dir,
+        &who,
+        json!({
+            "connectorId": conn_id,
+            "requestId": "req-euckr-read",
+            "operation": "mail.read",
+            "args": {
+                "source": list_res["source"],
+                "messageRef": list_res["items"][0]["messageRef"]
+            }
+        }),
+        || true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(read_res["status"], "partial");
+    assert_eq!(read_res["missing"], 1);
+    assert_eq!(read_res["items"].as_array().unwrap().len(), 0);
     let _ = fs::remove_dir_all(&root);
 }
 

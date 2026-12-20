@@ -29,6 +29,7 @@ const MAX_PAGES: usize = 10;
 const MAX_RAW_BODY_BYTES: usize = 65_536;
 const MAX_BODY_CHARS: usize = 4_096;
 const MAX_LINE_BYTES: usize = 65_536;
+const MAX_SEARCH_LINE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LITERAL_BYTES: usize = 131_072;
 const MAX_RESPONSE_ITEMS: usize = 1_024;
 const IMAP_IO_TIMEOUT_SECS: u64 = 12;
@@ -101,7 +102,7 @@ pub struct ImapSyncResult {
     pub exists: u32,
     pub fetched_count: usize,
     pub cursor_reset: bool,
-    pub seen_uids: Vec<u32>,
+    pub last_uid: u32,
 }
 
 pub fn verified_provider_presets() -> Value {
@@ -507,7 +508,6 @@ impl ImapSession {
         crate::vault::scrub_child_command_env(&mut cmd);
         cmd.arg("s_client")
             .arg("-quiet")
-            .arg("-no_ign_eof")
             .arg("-verify_return_error")
             .arg("-verify_hostname")
             .arg(&creds.host)
@@ -590,7 +590,11 @@ impl ImapSession {
         tag
     }
 
-    async fn read_line_capped(&mut self, stage: ImapStage) -> Result<String, ImapStageError> {
+    async fn read_line_capped(
+        &mut self,
+        stage: ImapStage,
+        max_bytes: usize,
+    ) -> Result<String, ImapStageError> {
         let mut buf = Vec::new();
         let res = tokio::time::timeout(Duration::from_secs(IMAP_IO_TIMEOUT_SECS), async {
             loop {
@@ -603,7 +607,7 @@ impl ImapSession {
                 }
                 if let Some(pos) = available.iter().position(|&b| b == b'\n') {
                     let take = pos + 1;
-                    if buf.len() + take > MAX_LINE_BYTES {
+                    if buf.len() + take > max_bytes {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
                             "imap line too long",
@@ -614,7 +618,7 @@ impl ImapSession {
                     return Ok(());
                 }
                 let take = available.len();
-                if buf.len() + take > MAX_LINE_BYTES {
+                if buf.len() + take > max_bytes {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "imap line too long",
@@ -642,7 +646,15 @@ impl ImapSession {
     }
 
     async fn read_item(&mut self, stage: ImapStage) -> Result<ImapResponseItem, ImapStageError> {
-        let mut line = self.read_line_capped(stage).await?;
+        self.read_item_with_cap(stage, MAX_LINE_BYTES).await
+    }
+
+    async fn read_item_with_cap(
+        &mut self,
+        stage: ImapStage,
+        max_line_bytes: usize,
+    ) -> Result<ImapResponseItem, ImapStageError> {
+        let mut line = self.read_line_capped(stage, max_line_bytes).await?;
         let mut literals = Vec::new();
         while let Some(lit_len) = parse_trailing_literal_len(&line) {
             if lit_len > MAX_LITERAL_BYTES || literals.len() >= 8 {
@@ -668,7 +680,7 @@ impl ImapSession {
                 });
             }
             literals.push(bytes);
-            let cont = self.read_line_capped(stage).await?;
+            let cont = self.read_line_capped(stage, max_line_bytes).await?;
             line.push(' ');
             line.push_str(&cont);
         }
@@ -697,10 +709,20 @@ impl ImapSession {
         tag: &str,
         stage: ImapStage,
     ) -> Result<(String, Vec<ImapResponseItem>), ImapStageError> {
+        self.read_until_tagged_with_cap(tag, stage, MAX_LINE_BYTES)
+            .await
+    }
+
+    async fn read_until_tagged_with_cap(
+        &mut self,
+        tag: &str,
+        stage: ImapStage,
+        max_line_bytes: usize,
+    ) -> Result<(String, Vec<ImapResponseItem>), ImapStageError> {
         let prefix = format!("{tag} ");
         let mut untagged = Vec::new();
         for _ in 0..MAX_RESPONSE_ITEMS {
-            let item = self.read_item(stage).await?;
+            let item = self.read_item_with_cap(stage, max_line_bytes).await?;
             if let Some(rest) = item.line.strip_prefix(&prefix) {
                 return Ok((rest.to_owned(), untagged));
             }
@@ -739,7 +761,7 @@ impl ImapSession {
                         _ => "IMAP command rejected".to_owned(),
                     },
                     status: match stage {
-                        ImapStage::Authentication => http::StatusCode::UNAUTHORIZED,
+                        ImapStage::Authentication => http::StatusCode::CONFLICT,
                         _ => http::StatusCode::BAD_GATEWAY,
                     },
                 });
@@ -782,7 +804,7 @@ impl ImapSession {
                 stage: ImapStage::Authentication,
                 code: "imap_auth_failed",
                 message: "IMAP authentication rejected by server".to_owned(),
-                status: http::StatusCode::UNAUTHORIZED,
+                status: http::StatusCode::CONFLICT,
             });
         }
         Ok(())
@@ -831,12 +853,14 @@ impl ImapSession {
         Ok((uv, exists))
     }
 
-    async fn uid_search_all(&mut self) -> Result<Vec<u32>, ImapStageError> {
+    async fn uid_search_criteria(&mut self, criteria: &str) -> Result<Vec<u32>, ImapStageError> {
         let tag = self.alloc_tag();
-        let cmd = format!("{tag} UID SEARCH ALL\r\n");
+        let cmd = format!("{tag} UID SEARCH {criteria}\r\n");
         self.write_bytes(cmd.as_bytes(), ImapStage::MessageList)
             .await?;
-        let (status_line, untagged) = self.read_until_tagged(&tag, ImapStage::MessageList).await?;
+        let (status_line, untagged) = self
+            .read_until_tagged_with_cap(&tag, ImapStage::MessageList, MAX_SEARCH_LINE_BYTES)
+            .await?;
         if !status_line.to_ascii_uppercase().starts_with("OK") {
             return Err(ImapStageError {
                 stage: ImapStage::MessageList,
@@ -865,6 +889,33 @@ impl ImapSession {
         }
         uids.sort_unstable_by(|a, b| b.cmp(a));
         Ok(uids)
+    }
+
+    async fn uid_search_window(
+        &mut self,
+        start: DateTime<FixedOffset>,
+        end: DateTime<FixedOffset>,
+    ) -> Result<Vec<u32>, ImapStageError> {
+        let since_date = (start.with_timezone(&Utc) - chrono::Duration::days(1))
+            .format("%d-%b-%Y")
+            .to_string();
+        let before_date = (end.with_timezone(&Utc) + chrono::Duration::days(2))
+            .format("%d-%b-%Y")
+            .to_string();
+        self.uid_search_criteria(&format!("SINCE {since_date} BEFORE {before_date}"))
+            .await
+    }
+
+    async fn uid_search_after(&mut self, last_uid: u32) -> Result<Vec<u32>, ImapStageError> {
+        if last_uid == 0 {
+            self.uid_search_criteria("ALL").await
+        } else {
+            let next_uid = last_uid.saturating_add(1);
+            let uids = self
+                .uid_search_criteria(&format!("UID {next_uid}:*"))
+                .await?;
+            Ok(uids.into_iter().filter(|&u| u > last_uid).collect())
+        }
     }
 
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<FetchedHeader>, ImapStageError> {
@@ -1192,7 +1243,11 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-pub(crate) fn extract_plain_text_from_mime(raw: &[u8], depth: usize) -> Option<String> {
+pub(crate) fn extract_plain_text_from_mime(
+    raw: &[u8],
+    depth: usize,
+    allow_trailing_truncation: bool,
+) -> Option<String> {
     if depth > 8 || raw.is_empty() {
         return None;
     }
@@ -1231,13 +1286,26 @@ pub(crate) fn extract_plain_text_from_mime(raw: &[u8], depth: usize) -> Option<S
                 .strip_suffix("\r\n")
                 .or_else(|| trimmed.strip_suffix('\n'))
                 .unwrap_or(trimmed);
-            if let Some(text) = extract_plain_text_from_mime(trimmed.as_bytes(), depth + 1) {
+            if let Some(text) = extract_plain_text_from_mime(
+                trimmed.as_bytes(),
+                depth + 1,
+                allow_trailing_truncation,
+            ) {
                 return Some(text);
             }
         }
         return None;
     }
     if !lower_ct.starts_with("text/plain") {
+        return None;
+    }
+    let charset = extract_charset(content_type)
+        .unwrap_or_else(|| "utf-8".to_owned())
+        .to_ascii_lowercase();
+    if !matches!(
+        charset.as_str(),
+        "utf-8" | "utf8" | "us-ascii" | "ascii" | "iso-8859-1" | "latin1"
+    ) {
         return None;
     }
     let transfer_encoding = headers
@@ -1256,12 +1324,46 @@ pub(crate) fn extract_plain_text_from_mime(raw: &[u8], depth: usize) -> Option<S
         "" | "7bit" | "8bit" | "binary" => body_bytes.to_vec(),
         _ => return None,
     };
-    let text = String::from_utf8_lossy(&decoded_bytes);
+    let text = if matches!(charset.as_str(), "iso-8859-1" | "latin1") {
+        decoded_bytes
+            .into_iter()
+            .map(char::from)
+            .collect::<String>()
+    } else {
+        decode_utf8_strict(&decoded_bytes, allow_trailing_truncation)?
+    };
     Some(
         text.chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
             .collect(),
     )
+}
+
+fn decode_utf8_strict(bytes: &[u8], allow_trailing_truncation: bool) -> Option<String> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some(s.to_owned()),
+        Err(err) if allow_trailing_truncation && err.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()])
+                .ok()
+                .map(str::to_owned)
+        }
+        Err(_) => None,
+    }
+}
+
+fn extract_charset(content_type: &str) -> Option<String> {
+    for param in content_type.split(';').skip(1) {
+        let trimmed = param.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("charset")
+        {
+            let val = v.trim().trim_matches('"').trim();
+            if !val.is_empty() && val.len() <= 64 {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn split_headers_and_body(raw: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -1337,7 +1439,7 @@ pub(crate) async fn probe_connection(
 pub(crate) async fn sync_mailbox(
     creds: &ImapCredentials,
     prior_uid_validity: Option<u32>,
-    prior_seen_uids: &HashSet<u32>,
+    prior_last_uid: u32,
     ctx: &Batch3Context<'_>,
 ) -> Result<ImapSyncResult, ImapStageError> {
     let mut session = ImapSession::connect_tls(creds, ctx).await?;
@@ -1364,27 +1466,18 @@ pub(crate) async fn sync_mailbox(
             exists: 0,
             fetched_count: 0,
             cursor_reset,
-            seen_uids: Vec::new(),
+            last_uid: 0,
         });
     }
-    let uids = match session.uid_search_all().await {
+    let effective_last_uid = if cursor_reset { 0 } else { prior_last_uid };
+    let uids = match session.uid_search_after(effective_last_uid).await {
         Ok(u) => u,
         Err(err) => {
             session.logout().await;
             return Err(err);
         }
     };
-    let effective_seen: HashSet<u32> = if cursor_reset {
-        HashSet::new()
-    } else {
-        prior_seen_uids.clone()
-    };
-    let to_fetch: Vec<u32> = uids
-        .iter()
-        .copied()
-        .filter(|uid| !effective_seen.contains(uid))
-        .take(MAX_ITEMS)
-        .collect();
+    let to_fetch: Vec<u32> = uids.iter().copied().take(MAX_ITEMS).collect();
     let headers = match session.fetch_headers(&to_fetch).await {
         Ok(h) => h,
         Err(err) => {
@@ -1393,20 +1486,19 @@ pub(crate) async fn sync_mailbox(
         }
     };
     session.logout().await;
-    let mut updated_seen = effective_seen;
-    for h in &headers {
-        updated_seen.insert(h.uid);
-    }
-    let mut seen_vec: Vec<u32> = updated_seen.into_iter().collect();
-    seen_vec.sort_unstable_by(|a, b| b.cmp(a));
-    seen_vec.truncate(500);
+    let max_seen = uids
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(effective_last_uid)
+        .max(effective_last_uid);
     Ok(ImapSyncResult {
         mailbox: creds.mailbox.clone(),
         uid_validity,
         exists,
         fetched_count: headers.len(),
         cursor_reset,
-        seen_uids: seen_vec,
+        last_uid: max_seen,
     })
 }
 
@@ -1539,7 +1631,7 @@ impl Access<'_> {
         } else if exists == 0 {
             (Vec::new(), HashSet::new(), 1)
         } else {
-            let uids = match session.uid_search_all().await {
+            let uids = match session.uid_search_window(search.start, search.end).await {
                 Ok(u) => u,
                 Err(err) => {
                     session.logout().await;
@@ -1722,7 +1814,7 @@ impl Access<'_> {
             return Err(ReadError::Changed);
         }
         let raw_truncated = raw_bytes.len() >= MAX_RAW_BODY_BYTES;
-        let text = extract_plain_text_from_mime(&raw_bytes, 0);
+        let text = extract_plain_text_from_mime(&raw_bytes, 0, raw_truncated);
         let missing = usize::from(text.is_none());
         let items: Vec<Value> = text
             .into_iter()

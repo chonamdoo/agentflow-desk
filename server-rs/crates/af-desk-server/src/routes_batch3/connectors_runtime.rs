@@ -234,9 +234,16 @@ pub fn load_connector_secrets(
 }
 
 pub fn delete_connector_secrets(vault: &ServerVault, connector_id: &str) {
-    if let Ok(vault_key) = connector_vault_key(connector_id) {
-        let _ = vault.delete_secret(&vault_key);
-    }
+    let _ = delete_connector_secrets_checked(vault, connector_id);
+}
+
+pub fn delete_connector_secrets_checked(
+    vault: &ServerVault,
+    connector_id: &str,
+) -> Result<bool, crate::vault::VaultError> {
+    let vault_key = connector_vault_key(connector_id)
+        .map_err(|_| crate::vault::VaultError::DecryptionFailed)?;
+    vault.delete_secret(&vault_key)
 }
 
 pub fn hydrate_connector_status(vault: &ServerVault, rec: &ConnectorRuntimeRecord) -> Value {
@@ -2143,21 +2150,16 @@ pub async fn handle_connector_sync(
             .get("uidValidity")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
-        let prior_seen: std::collections::HashSet<u32> = rec
+        let prior_last_uid = rec
             .cursor
-            .get("seenUids")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_u64)
-                    .filter_map(|v| u32::try_from(v).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .get("lastUid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
         let sync = match crate::personal_connections::imap::sync_mailbox(
             &creds,
             prior_uv,
-            &prior_seen,
+            prior_last_uid,
             ctx,
         )
         .await
@@ -2189,7 +2191,7 @@ pub async fn handle_connector_sync(
                 "lastSyncedAt": now_iso,
                 "mailbox": sync.mailbox,
                 "uidValidity": sync.uid_validity,
-                "seenUids": sync.seen_uids,
+                "lastUid": sync.last_uid,
             })),
             event_kind: Some("connector.synced"),
             ..Default::default()

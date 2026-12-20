@@ -109,10 +109,11 @@ pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<B
                 .delete_secret(&format!("personal.{id}"))
                 .map_err(|_| DbError::Poisoned)?;
             if let Some((ref connector_id, _)) = imap_source {
-                crate::routes_batch3::connectors_runtime::delete_connector_secrets(
+                crate::routes_batch3::connectors_runtime::delete_connector_secrets_checked(
                     &vault,
                     connector_id,
-                );
+                )
+                .map_err(|_| DbError::Poisoned)?;
             }
             db.finish_personal_cleanup(&owner, &id)?;
         }
