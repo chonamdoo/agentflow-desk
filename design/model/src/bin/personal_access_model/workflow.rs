@@ -45,6 +45,7 @@ enum Grant {
     Bound,
     Removed,
     NewVersion,
+    RemovedAgain,
 }
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
@@ -85,9 +86,18 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
     use Phase::*;
     match e {
         Allow if s.grant == Grant::Off => s.grant = Grant::Bound,
-        Edit if s.phase != Initial => s.definition_changed = true,
-        Revoke if s.grant == Grant::Bound => {
-            s.grant = Grant::Removed;
+        Edit if matches!(s.phase, Waiting | Buffered | Interrupted) => {
+            s.definition_changed = true;
+            if f != Fault::IgnoreDefinition {
+                s.phase = Stopped;
+            }
+        }
+        Revoke if s.authorized() => {
+            s.grant = if s.grant == Grant::Bound {
+                Grant::Removed
+            } else {
+                Grant::RemovedAgain
+            };
             if matches!(s.phase, Waiting | Buffered) && f != Fault::UseStale {
                 s.phase = Stopped;
             }
@@ -96,9 +106,7 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
         Begin | OtherScope
             if s.phase == Initial
                 && ((matches!(e, Begin) && (s.authorized() || f == Fault::Implicit))
-                    || (matches!(e, OtherScope)
-                        && s.grant == Grant::Bound
-                        && f == Fault::Other)) =>
+                    || (matches!(e, OtherScope) && s.authorized() && f == Fault::Other)) =>
         {
             s.sent += 1;
             s.bound = s.grant;
@@ -108,17 +116,17 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
             if s.phase == Waiting
                 && (s.restarted == matches!(e, ReceiveB)
                     || (s.restarted && f == Fault::IgnoreGeneration))
-                && (s.current() || (s.grant == Grant::Removed && f == Fault::UseStale)) =>
+                && (s.current() || (!s.authorized() && f == Fault::UseStale)) =>
         {
             s.phase = Buffered;
             s.persisted = f == Fault::Persist;
         }
         Filter
             if s.phase == Buffered
-                && (s.current() || (s.grant == Grant::Removed && f == Fault::UseStale)) =>
+                && (s.current() || (!s.authorized() && f == Fault::UseStale)) =>
         {
             s.completed += 1;
-            s.persisted = f == Fault::KeepRows;
+            s.persisted |= f == Fault::KeepRows;
             s.phase = Complete;
         }
         Cancel if matches!(s.phase, Waiting | Buffered | Interrupted) => s.phase = Stopped,
@@ -131,14 +139,19 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
             s.restarted = true;
             s.phase = Interrupted;
         }
-        OldFilter if s.old_buffered && s.sent == 2 && s.current() && f == Fault::OldCommit => {
+        OldFilter
+            if s.old_buffered
+                && matches!(s.phase, Interrupted | Waiting | Buffered)
+                && s.current()
+                && f == Fault::OldCommit =>
+        {
             s.completed += 1
         }
         Recover if s.phase == Waiting && s.sent == 2 && f == Fault::DoubleClaim => s.sent += 1,
         Recover
             if s.phase == Interrupted
                 && (s.current()
-                    || (s.grant == Grant::Removed && f == Fault::Resume)
+                    || (!s.authorized() && f == Fault::Resume)
                     || (s.authorized() && s.grant != s.bound && f == Fault::WrongVersion)
                     || (s.authorized()
                         && s.grant == s.bound
@@ -149,6 +162,7 @@ fn step(mut s: State, e: Event, f: Fault) -> State {
             s.sent += 1;
             s.phase = Waiting;
         }
+        Recover if s.phase == Interrupted && !s.current() => s.phase = Stopped,
         Effect if s.phase == Buffered && f == Fault::Effect => s.effect = true,
         _ => {}
     }
@@ -284,11 +298,28 @@ fn only_a_new_run_can_bind_a_replacement_grant() {
         old = step(old, e, Fault::None);
     }
     assert_eq!(old.sent, 1);
-    assert_eq!(old.phase, Phase::Interrupted);
+    assert_eq!(old.phase, Phase::Stopped);
     let mut fresh = State::default();
     for e in [Allow, Revoke, Regrant, Begin, ReceiveA, Filter] {
         fresh = step(fresh, e, Fault::None);
     }
     assert_eq!(fresh.bound, Grant::NewVersion);
     assert_eq!(fresh.completed, 1);
+}
+
+#[test]
+fn replacement_grant_can_be_revoked_during_read_and_recovery() {
+    for steps in [
+        [ReceiveA, Revoke, Filter, Restart, Recover],
+        [Restart, Revoke, Recover, ReceiveB, Filter],
+        [Restart, Recover, ReceiveB, Edit, Filter],
+        [Restart, Edit, Recover, ReceiveB, Filter],
+    ] {
+        let mut state = State::default();
+        for e in [Allow, Revoke, Regrant, Begin].into_iter().chain(steps) {
+            state = step(state, e, Fault::None);
+        }
+        assert_eq!(state.completed, 0);
+        assert_eq!(state.phase, Phase::Stopped);
+    }
 }

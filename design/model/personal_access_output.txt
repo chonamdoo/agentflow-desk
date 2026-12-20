@@ -32,34 +32,34 @@ OAuth NoPreview states=25 transitions=48 violations=1
   unconfirmed_impact Return -> Complete -> Confirm
 OAuth StaleImpact states=25 transitions=46 violations=1
   unconfirmed_impact Return -> Complete -> Preview -> AddSibling -> Confirm
-Workflow None states=108 transitions=173 violations=0
-Workflow Implicit states=108 transitions=175 violations=1
+Workflow None states=107 transitions=154 violations=0
+Workflow Implicit states=107 transitions=157 violations=1
   unapproved_read Begin
-Workflow Other states=108 transitions=174 violations=1
+Workflow Other states=107 transitions=156 violations=1
   wrong_scope Allow -> OtherScope
-Workflow Persist states=44 transitions=71 violations=1
+Workflow Persist states=51 transitions=70 violations=1
   durable_mail Allow -> Begin -> ReceiveA
-Workflow IgnoreGeneration states=108 transitions=177 violations=1
+Workflow IgnoreGeneration states=107 transitions=158 violations=1
   old_reply Allow -> Begin -> Restart -> Recover -> ReceiveA
-Workflow UseStale states=132 transitions=241 violations=1
+Workflow UseStale states=131 transitions=240 violations=1
   stale_filter Allow -> Begin -> ReceiveA -> Revoke -> Filter
-Workflow Resume states=108 transitions=177 violations=1
+Workflow Resume states=107 transitions=154 violations=1
   unauthorized_retry Allow -> Begin -> Restart -> Revoke -> Recover
-Workflow Replay states=140 transitions=235 violations=1
+Workflow Replay states=141 transitions=214 violations=1
   duplicate_completion Allow -> Begin -> ReceiveA -> Filter -> Restart -> Recover -> ReceiveB -> Filter
-Workflow Effect states=108 transitions=185 violations=1
+Workflow Effect states=107 transitions=160 violations=1
   external_effect Allow -> Begin -> ReceiveA -> Effect
-Workflow NoRecovery states=60 transitions=101 violations=1
+Workflow NoRecovery states=63 transitions=98 violations=1
   recovery_missing Allow -> Begin -> Restart -> Recover
-Workflow WrongVersion states=108 transitions=177 violations=1
+Workflow WrongVersion states=107 transitions=154 violations=1
   permission_replaced Allow -> Begin -> Restart -> Revoke -> Regrant -> Recover
-Workflow OldCommit states=108 transitions=181 violations=1
-  stale_commit Allow -> Begin -> ReceiveA -> Restart -> Recover -> OldFilter
-Workflow DoubleClaim states=108 transitions=181 violations=1
+Workflow OldCommit states=107 transitions=160 violations=1
+  stale_commit Allow -> Begin -> ReceiveA -> Restart -> OldFilter
+Workflow DoubleClaim states=107 transitions=158 violations=1
   duplicate_claim Allow -> Begin -> Restart -> Recover -> Recover
-Workflow KeepRows states=84 transitions=149 violations=1
+Workflow KeepRows states=89 transitions=142 violations=1
   durable_mail Allow -> Begin -> ReceiveA -> Filter
-Workflow IgnoreDefinition states=108 transitions=177 violations=1
+Workflow IgnoreDefinition states=131 transitions=214 violations=1
   definition_replaced Allow -> Begin -> Restart -> Edit -> Recover
 All states=322 transitions=968 violations=0
 Save states=322 transitions=968 violations=1
