@@ -5,6 +5,54 @@ use gpui::{
     Styled, Window, anchored, deferred, div, prelude::*, px, rgb, rgba,
 };
 
+#[derive(Clone)]
+pub(crate) struct DecisionFocus {
+    pub root: FocusHandle,
+    cancel: FocusHandle,
+    submit: FocusHandle,
+    close: FocusHandle,
+    pub extra: Vec<FocusHandle>,
+}
+
+impl DecisionFocus {
+    pub fn new<T: 'static>(cx: &Context<T>, extra: usize) -> Self {
+        Self {
+            root: cx.focus_handle(),
+            cancel: cx.focus_handle(),
+            submit: cx.focus_handle(),
+            close: cx.focus_handle(),
+            extra: (0..extra).map(|_| cx.focus_handle()).collect(),
+        }
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.root.is_focused(window)
+            || self.cancel.is_focused(window)
+            || self.submit.is_focused(window)
+            || self.close.is_focused(window)
+            || self.extra.iter().any(|h| h.is_focused(window))
+    }
+
+    fn cycle(&self, window: &mut Window, reverse: bool, enabled: bool) {
+        let mut controls = vec![&self.cancel];
+        if enabled {
+            controls.push(&self.submit);
+        }
+        controls.push(&self.close);
+        controls.extend(self.extra.iter());
+        let index = controls.iter().position(|h| h.is_focused(window));
+        let next = if reverse {
+            index
+                .unwrap_or(0)
+                .checked_sub(1)
+                .unwrap_or(controls.len() - 1)
+        } else {
+            index.map_or(0, |i| (i + 1) % controls.len())
+        };
+        controls[next].focus(window);
+    }
+}
+
 pub(crate) struct Decision {
     pub title: &'static str,
     pub submit: &'static str,
@@ -15,7 +63,7 @@ impl Decision {
     pub fn render<T: 'static>(
         self,
         body: impl IntoElement,
-        focus: &FocusHandle,
+        focus: &DecisionFocus,
         palette: &'static ThemePalette,
         finish: fn(&mut T, bool, &mut Window, &mut Context<T>),
         window: &Window,
@@ -52,9 +100,12 @@ impl Decision {
                     .text_color(rgb(palette.fg))
                     .child(self.title)
                     .child(
-                        render_secondary_button("decision-close", "×", palette).on_click(
-                            cx.listener(move |this, _, window, cx| finish(this, false, window, cx)),
-                        ),
+                        render_secondary_button("decision-close", "×", palette)
+                            .track_focus(&focus.close)
+                            .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                finish(this, false, window, cx)
+                            })),
                     ),
             )
             .child(
@@ -81,9 +132,12 @@ impl Decision {
                     .border_t_1()
                     .border_color(rgba(palette.line2))
                     .child(
-                        render_secondary_button("decision-cancel", "취소", palette).on_click(
-                            cx.listener(move |this, _, window, cx| finish(this, false, window, cx)),
-                        ),
+                        render_secondary_button("decision-cancel", "취소", palette)
+                            .track_focus(&focus.cancel)
+                            .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                finish(this, false, window, cx)
+                            })),
                     )
                     .child(
                         render_primary_button(
@@ -92,6 +146,8 @@ impl Decision {
                             palette,
                             self.enabled,
                         )
+                        .track_focus(&focus.submit)
+                        .focus(|s| s.shadow(palette.settings_outline(rgb(palette.ring).into())))
                         .when(self.enabled, |button| {
                             button.on_click(cx.listener(move |this, _, window, cx| {
                                 finish(this, true, window, cx)
@@ -99,10 +155,11 @@ impl Decision {
                         }),
                     ),
             );
-        let handle = focus.clone();
+        let handle = focus.root.clone();
+        let controls = focus.clone();
         let overlay = render_modal_scrim(palette, card)
             .id("decision-overlay")
-            .track_focus(focus)
+            .track_focus(&focus.root)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 handle.focus(window);
                 cx.stop_propagation();
@@ -110,8 +167,23 @@ impl Decision {
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 cx.stop_propagation();
                 window.prevent_default();
-                if event.keystroke.key == "escape" {
-                    finish(this, false, window, cx);
+                let mods = event.keystroke.modifiers;
+                if mods.control || mods.platform || mods.alt || !controls.is_focused(window) {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "escape" => finish(this, false, window, cx),
+                    "tab" => controls.cycle(window, mods.shift, self.enabled),
+                    "enter" | "space" if !event.is_held => {
+                        if self.enabled && controls.submit.is_focused(window) {
+                            finish(this, true, window, cx);
+                        } else if controls.cancel.is_focused(window)
+                            || controls.close.is_focused(window)
+                        {
+                            finish(this, false, window, cx);
+                        }
+                    }
+                    _ => {}
                 }
             }));
         deferred(
