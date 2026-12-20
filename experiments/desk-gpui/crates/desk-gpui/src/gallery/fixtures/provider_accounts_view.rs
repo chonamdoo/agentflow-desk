@@ -326,6 +326,14 @@ fn acct(
             last_checked_at: None,
             host_compatibility: HostCompatibility::LocalOnly,
             error_message: (auth_state == AccountAuthState::Error).then(|| "인증 만료".into()),
+            verification_state: None,
+            isolation_status: None,
+            identity_source: None,
+            identity_subject: None,
+            identity_org: None,
+            auth_generation: None,
+            failure_class: None,
+            usage: None,
         },
     }
 }
