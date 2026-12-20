@@ -836,7 +836,7 @@ async fn g10_outbound_send_execute_blocks_revoked_binding_and_estop() {
 
 #[tokio::test]
 async fn personal_calendar_write_consent_and_management_e2e() {
-    let h = TestHarness::start("g10-cal-write").await;
+    let h = Harness::start("g10-cal-write").await;
     let p = h.port();
 
     let (st, mgmt) = req_json(p, "GET", "/api/personal-connections/management", None).await;

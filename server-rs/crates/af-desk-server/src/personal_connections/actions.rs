@@ -1276,7 +1276,7 @@ async fn check_calendar_conflict_before_create(
         .map_err(|_| {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
-                "conflict_check_unavailable",
+                "source_unavailable",
                 "Unable to verify calendar availability before event creation".to_string(),
             )
         })?;
@@ -1288,15 +1288,16 @@ async fn check_calendar_conflict_before_create(
             &resp.body,
         ) {
             Ok(false) => Ok(()),
+            Ok(true) if payload.allow_conflicts => Ok(()),
             Ok(true) => Err((
                 StatusCode::CONFLICT,
                 "calendar_conflict_reconfirm_required",
-                "A conflicting event appeared while awaiting approval; re-confirmation is required"
+                "Target calendar has a conflicting event; re-confirm with allowConflicts or choose another time"
                     .to_string(),
             )),
             Err(()) => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
-                "conflict_check_unavailable",
+                "source_unavailable",
                 "Calendar availability response was invalid or incomplete".to_string(),
             )),
         },
@@ -1307,7 +1308,7 @@ async fn check_calendar_conflict_before_create(
         )),
         403 if personal_oauth::quota_limited(&resp.body) => Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "conflict_check_unavailable",
+            "source_unavailable",
             "Calendar availability check is temporarily rate limited".to_string(),
         )),
         403 => Err((
@@ -1317,7 +1318,7 @@ async fn check_calendar_conflict_before_create(
         )),
         _ => Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "conflict_check_unavailable",
+            "source_unavailable",
             "Unable to verify calendar availability before event creation".to_string(),
         )),
     }

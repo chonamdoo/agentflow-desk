@@ -109,6 +109,8 @@ pub struct CalendarCreatePayload {
     #[serde(default)]
     pub all_day: bool,
     #[serde(default)]
+    pub allow_conflicts: bool,
+    #[serde(default)]
     pub attendees: Vec<String>,
     #[serde(default)]
     pub send_invites: bool,
@@ -800,6 +802,7 @@ pub fn normalize_action_payload(
                 end: end_norm,
                 time_zone,
                 all_day: parsed.all_day,
+                allow_conflicts: parsed.allow_conflicts,
                 attendees,
                 send_invites: parsed.send_invites,
                 description,

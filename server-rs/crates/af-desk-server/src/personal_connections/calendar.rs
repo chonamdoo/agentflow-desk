@@ -464,7 +464,7 @@ fn sanitize_event_link(raw: Option<&str>) -> Option<String> {
     if trimmed.is_empty()
         || trimmed.len() > 2048
         || trimmed.chars().any(char::is_control)
-        || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || !trimmed.starts_with("https://")
     {
         return None;
     }

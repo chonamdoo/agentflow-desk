@@ -210,6 +210,7 @@ async fn hit_loopback_callback(redirect_uri: &str, query: &str) -> StatusCode {
 enum CreateMode {
     Normal,
     DropAfterWrite,
+    StallAfterWrite,
 }
 
 #[derive(Clone)]
@@ -242,6 +243,8 @@ struct SyntheticGoogleCalendar {
     create_count: Arc<AtomicUsize>,
     lookup_count: Arc<AtomicUsize>,
     state: Arc<Mutex<CalendarProviderState>>,
+    stall_entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    stall_release: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -267,11 +270,15 @@ impl SyntheticGoogleCalendar {
         init.token_scopes
             .insert("write-downgraded".into(), format!("openid {READ_SCOPE}"));
         let state = Arc::new(Mutex::new(init));
+        let stall_entered: Arc<Mutex<Option<oneshot::Sender<()>>>> = Arc::new(Mutex::new(None));
+        let stall_release: Arc<Mutex<Option<oneshot::Receiver<()>>>> = Arc::new(Mutex::new(None));
 
         let m_bg = Arc::clone(&mode);
         let c_bg = Arc::clone(&create_count);
         let l_bg = Arc::clone(&lookup_count);
         let s_bg = Arc::clone(&state);
+        let se_bg = Arc::clone(&stall_entered);
+        let sr_bg = Arc::clone(&stall_release);
         let (tx, mut rx) = oneshot::channel::<()>();
 
         tokio::spawn(async move {
@@ -284,6 +291,8 @@ impl SyntheticGoogleCalendar {
                         let c = Arc::clone(&c_bg);
                         let l = Arc::clone(&l_bg);
                         let s = Arc::clone(&s_bg);
+                        let se = Arc::clone(&se_bg);
+                        let sr = Arc::clone(&sr_bg);
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
@@ -291,6 +300,8 @@ impl SyntheticGoogleCalendar {
                                 let c = Arc::clone(&c);
                                 let l = Arc::clone(&l);
                                 let s = Arc::clone(&s);
+                                let se = Arc::clone(&se);
+                                let sr = Arc::clone(&sr);
                                 async move {
                                     let method = req.method().clone();
                                     let path = req.uri().path().to_string();
@@ -484,6 +495,40 @@ impl SyntheticGoogleCalendar {
                                                 .status(StatusCode::BAD_GATEWAY)
                                                 .body(Full::new(Bytes::from("response dropped")))
                                                 .expect("drop resp")),
+                                            CreateMode::StallAfterWrite => {
+                                                if let Some(sig) =
+                                                    se.lock().expect("lock se").take()
+                                                {
+                                                    let _ = sig.send(());
+                                                }
+                                                let rel = sr.lock().expect("lock sr").take();
+                                                if let Some(rx) = rel {
+                                                    let _ = tokio::time::timeout(
+                                                        std::time::Duration::from_secs(30),
+                                                        rx,
+                                                    )
+                                                    .await;
+                                                } else {
+                                                    tokio::time::sleep(
+                                                        std::time::Duration::from_secs(30),
+                                                    )
+                                                    .await;
+                                                }
+                                                let body = json!({
+                                                    "id": ev.id,
+                                                    "htmlLink": ev.html_link,
+                                                    "start": ev.start,
+                                                    "end": ev.end,
+                                                    "extendedProperties": {
+                                                        "private": { "afEffectId": ev.effect_id }
+                                                    }
+                                                });
+                                                Ok(Response::builder()
+                                                    .status(StatusCode::OK)
+                                                    .header("content-type", "application/json")
+                                                    .body(Full::new(Bytes::from(body.to_string())))
+                                                    .expect("late resp"))
+                                            }
                                             CreateMode::Normal => {
                                                 let body = json!({
                                                     "id": ev.id,
@@ -524,8 +569,18 @@ impl SyntheticGoogleCalendar {
             create_count,
             lookup_count,
             state,
+            stall_entered,
+            stall_release,
             shutdown_tx: Some(tx),
         }
+    }
+
+    fn arm_stall(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (etx, erx) = oneshot::channel();
+        let (rtx, rrx) = oneshot::channel();
+        *self.stall_entered.lock().expect("lock se") = Some(etx);
+        *self.stall_release.lock().expect("lock sr") = Some(rrx);
+        (erx, rtx)
     }
 
     fn attach(&self, server: &RunningServer) {
@@ -904,6 +959,31 @@ async fn write_consent_is_separate_and_decline_preserves_existing_read_permissio
     assert_eq!(st, StatusCode::FORBIDDEN, "{downgraded_resp}");
     assert_eq!(downgraded_resp["error"]["code"], "insufficient_scope");
     assert_eq!(provider.creations(), 0);
+
+    let (st, read_after_downgraded) = owner_req(
+        h.port(),
+        "POST",
+        &format!("/api/bots/{bot_id}/messages"),
+        Some(json!({
+            "content": "Check open slots after downgraded write consent",
+            "conversationId": conv_id,
+            "personalRead": {
+                "connectorId": conn_id,
+                "operation": "calendar.availability",
+                "requestId": "pa14-read-after-downgraded",
+                "args": {
+                    "calendars": ["primary"],
+                    "timeZone": "Asia/Seoul",
+                    "start": "2026-12-20T13:00:00+09:00",
+                    "end": "2026-12-20T18:00:00+09:00",
+                    "minMinutes": 60
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{read_after_downgraded}");
+    assert_eq!(read_after_downgraded["result"]["status"], "ok");
 
     let (st, upgraded) = oauth_connect_calendar(
         h.port(),
@@ -1350,6 +1430,28 @@ async fn conflict_changed_params_and_downgraded_scope_before_execute_create_zero
     assert_eq!(st, StatusCode::CONFLICT, "{replay_after_conflict}");
     assert_eq!(provider.creations(), 0);
 
+    let (reconfirmed_action, reconf_st, reconf_body) = propose_approve_execute(
+        h.port(),
+        &conn_id,
+        &bot_id,
+        &conv_id,
+        json!({
+            "calendarId": "primary",
+            "title": "Conflict Race Meeting",
+            "start": "2026-12-27T10:00:00+09:00",
+            "end": "2026-12-27T11:00:00+09:00",
+            "timeZone": "Asia/Seoul",
+            "allowConflicts": true,
+            "attendees": ["bob@example.test"],
+            "sendInvites": true
+        }),
+    )
+    .await;
+    assert_eq!(reconf_st, StatusCode::OK, "{reconf_body}");
+    assert_eq!(reconfirmed_action["preview"]["allowConflicts"], true);
+    assert_eq!(provider.creations(), 1);
+    assert_eq!(provider.invites(), 1);
+
     provider.set_busy(vec![]);
     let (st, prop3) = owner_req(
         h.port(),
@@ -1426,8 +1528,8 @@ async fn conflict_changed_params_and_downgraded_scope_before_execute_create_zero
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{downgraded_exec}");
     assert_eq!(downgraded_exec["error"]["code"], "insufficient_scope");
-    assert_eq!(provider.creations(), 0);
-    assert_eq!(provider.invites(), 0);
+    assert_eq!(provider.creations(), 1);
+    assert_eq!(provider.invites(), 1);
 
     h.shutdown().await;
 }
@@ -1450,25 +1552,68 @@ async fn single_creation_dedup_response_loss_and_restart_reconcile_return_link_a
     let (st, _) = grant_action(h1.port(), &conn_id, &bot_id, &conv_id, true).await;
     assert_eq!(st, StatusCode::OK);
 
-    let (action1, exec_st, exec_body) = propose_approve_execute(
+    let (st, prop1) = owner_req(
         h1.port(),
-        &conn_id,
-        &bot_id,
-        &conv_id,
-        json!({
-            "calendarId": "primary",
-            "title": "Secret Roadmap Sync",
-            "description": "Confidential agenda item",
-            "start": "2026-12-29T15:00:00+09:00",
-            "end": "2026-12-29T16:00:00+09:00",
-            "timeZone": "Asia/Seoul",
-            "attendees": ["alice@example.test", "bob@example.test"],
-            "sendInvites": true,
-            "reminderMinutes": 15
-        }),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": conn_id,
+            "botId": bot_id,
+            "conversationId": conv_id,
+            "actionKind": "calendar.create",
+            "deviceScope": "local_only",
+            "payload": {
+                "calendarId": "primary",
+                "title": "Secret Roadmap Sync",
+                "description": "Confidential agenda item",
+                "start": "2026-12-29T15:00:00+09:00",
+                "end": "2026-12-29T16:00:00+09:00",
+                "timeZone": "Asia/Seoul",
+                "attendees": ["alice@example.test", "bob@example.test"],
+                "sendInvites": true,
+                "reminderMinutes": 15
+            }
+        })),
     )
     .await;
-    assert_eq!(exec_st, StatusCode::OK, "{exec_body}");
+    assert_eq!(st, StatusCode::CREATED, "{prop1}");
+    let aid1 = prop1["action"]["actionId"].as_str().unwrap().to_string();
+    let (st, req1) = owner_req(
+        h1.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid1}/request-approval"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{req1}");
+    let action1 = req1["action"].clone();
+    let binding1 = json!({
+        "approvalId": action1["approvalId"],
+        "canonicalPayloadSha256": action1["canonicalPayloadSha256"],
+        "permissionVersion": action1["permissionVersion"],
+        "effectId": action1["effectId"]
+    });
+    let (st, _) = owner_req(
+        h1.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid1}/approve"),
+        Some(binding1.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let exec_path1 = format!("/api/personal-connections/actions/{aid1}/execute");
+    let ((st_a, body_a), (st_b, body_b)) = tokio::join!(
+        owner_req(h1.port(), "POST", &exec_path1, Some(binding1.clone())),
+        owner_req(h1.port(), "POST", &exec_path1, Some(binding1.clone())),
+    );
+    let (exec_body, conflict_st) = if st_a == StatusCode::OK {
+        (body_a, st_b)
+    } else {
+        assert_eq!(st_b, StatusCode::OK, "a={st_a} {body_a} b={st_b} {body_b}");
+        (body_b, st_a)
+    };
+    assert_eq!(conflict_st, StatusCode::CONFLICT);
     assert_eq!(exec_body["ok"], true);
     assert_eq!(exec_body["state"], "succeeded");
     assert_eq!(exec_body["externalRef"], "gcal-evt-1");
@@ -1488,21 +1633,7 @@ async fn single_creation_dedup_response_loss_and_restart_reconcile_return_link_a
     );
     assert_eq!(ev1.send_updates, "all");
 
-    let (st, dup_exec) = owner_req(
-        h1.port(),
-        "POST",
-        &format!(
-            "/api/personal-connections/actions/{}/execute",
-            action1["actionId"].as_str().unwrap()
-        ),
-        Some(json!({
-            "approvalId": action1["approvalId"],
-            "canonicalPayloadSha256": action1["canonicalPayloadSha256"],
-            "permissionVersion": action1["permissionVersion"],
-            "effectId": action1["effectId"]
-        })),
-    )
-    .await;
+    let (st, dup_exec) = owner_req(h1.port(), "POST", &exec_path1, Some(binding1)).await;
     assert_eq!(st, StatusCode::CONFLICT, "{dup_exec}");
     assert_eq!(provider.creations(), 1);
     assert_eq!(provider.invites(), 2);
@@ -1588,5 +1719,110 @@ async fn single_creation_dedup_response_loss_and_restart_reconcile_return_link_a
     assert_eq!(provider.invites(), 3);
     assert_eq!(provider.lookup_count.load(Ordering::SeqCst), 1);
 
-    h2.shutdown().await;
+    let (st, prop3) = owner_req(
+        h2.port(),
+        "POST",
+        "/api/personal-connections/actions/propose",
+        Some(json!({
+            "connectionId": conn_id,
+            "botId": bot_id,
+            "conversationId": conv_id,
+            "actionKind": "calendar.create",
+            "deviceScope": "local_only",
+            "payload": {
+                "calendarId": "primary",
+                "title": "Crash In-Flight Event",
+                "start": "2026-12-31T10:00:00+09:00",
+                "end": "2026-12-31T11:00:00+09:00",
+                "timeZone": "Asia/Seoul",
+                "attendees": ["erin@example.test"],
+                "sendInvites": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{prop3}");
+    let aid3 = prop3["action"]["actionId"].as_str().unwrap().to_string();
+    let (st, req3) = owner_req(
+        h2.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid3}/request-approval"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let binding3 = json!({
+        "approvalId": req3["action"]["approvalId"],
+        "canonicalPayloadSha256": req3["action"]["canonicalPayloadSha256"],
+        "permissionVersion": req3["action"]["permissionVersion"],
+        "effectId": req3["action"]["effectId"]
+    });
+    let (st, _) = owner_req(
+        h2.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid3}/approve"),
+        Some(binding3.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (entered_rx, release_tx) = provider.arm_stall();
+    provider.set_mode(CreateMode::StallAfterWrite);
+    let port2 = h2.port();
+    let aid3_bg = aid3.clone();
+    let exec_task = tokio::spawn(async move {
+        let _ = owner_req(
+            port2,
+            "POST",
+            &format!("/api/personal-connections/actions/{aid3_bg}/execute"),
+            Some(binding3),
+        )
+        .await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+        .await
+        .expect("provider entered write")
+        .expect("stall signal");
+    assert_eq!(provider.creations(), 3);
+
+    exec_task.abort();
+    let (root2, vault2) = h2.stop_keep_disk().await;
+    let _ = release_tx.send(());
+    provider.set_mode(CreateMode::Normal);
+
+    let h3 = TestHarness::start_with_root(root2, vault2).await;
+    provider.attach(&h3.server);
+    let (st, after_crash) = owner_req(
+        h3.port(),
+        "GET",
+        &format!("/api/personal-connections/actions/{aid3}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{after_crash}");
+    assert_eq!(after_crash["action"]["state"], "outcome_uncertain");
+    assert_eq!(provider.creations(), 3);
+    assert_eq!(provider.invites(), 4);
+
+    let (st, rec3) = owner_req(
+        h3.port(),
+        "POST",
+        &format!("/api/personal-connections/actions/{aid3}/reconcile"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rec3}");
+    assert_eq!(rec3["reconciled"], true);
+    assert_eq!(rec3["state"], "succeeded");
+    assert_eq!(rec3["externalRef"], "gcal-evt-3");
+    assert_eq!(
+        rec3["externalLink"],
+        "https://calendar.google.com/calendar/event?eid=gcal-evt-3"
+    );
+    assert_eq!(rec3["confirmedStart"], "2026-12-31T10:00:00+09:00");
+    assert_eq!(rec3["confirmedEnd"], "2026-12-31T11:00:00+09:00");
+    assert_eq!(provider.creations(), 3);
+    assert_eq!(provider.invites(), 4);
+
+    h3.shutdown().await;
 }
