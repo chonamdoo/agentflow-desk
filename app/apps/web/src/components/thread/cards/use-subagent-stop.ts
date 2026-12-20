@@ -1,14 +1,16 @@
-import type { ItemOf } from "@codeden/contracts";
+import type { ItemOf, Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { toast } from "sonner";
 import { useClient } from "@/lib/api";
-import { useProjectArchived, useSessionLookup } from "@/lib/queries";
+import { snapshotKey, useProjectArchived, useSessionLookup } from "@/lib/queries";
 import {
+  hasDuplicateSubagentControlId,
   resolveControllableSubagentId,
   type SubagentStopPhase,
   subagentStopErrorFeedback,
   subagentStopSuccessFeedback,
+  validateSubagentControlId,
 } from "@/lib/transcript/subagent-control";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
@@ -27,7 +29,6 @@ export function useSubagentStop(
   const queryClient = useQueryClient();
   const { session } = useSessionLookup(sessionId);
   const archived = useProjectArchived(session?.projectId);
-  const transcript = useTranscriptsStore((s) => s.byId[sessionId]);
   const stopPhase = useTranscriptsStore((s) =>
     item ? s.subagentStopStatus[sessionId]?.[item.id] : undefined,
   );
@@ -36,18 +37,22 @@ export function useSubagentStop(
   );
   const viewOnly = useConnectionStore((s) => s.viewOnly);
 
-  const controlId = item
-    ? resolveControllableSubagentId({
-        item,
-        sessionId,
-        transcript,
-        session,
-        archived,
-        connected,
-        viewOnly,
-        stopPhase,
-      })
-    : null;
+  const candidateControlId = item ? validateSubagentControlId(item, sessionId) : null;
+  const hasDuplicateControlId = useTranscriptsStore((s) =>
+    item && candidateControlId
+      ? hasDuplicateSubagentControlId(s.byId[sessionId], item.id, candidateControlId)
+      : false,
+  );
+
+  const canStop =
+    candidateControlId !== null &&
+    !hasDuplicateControlId &&
+    connected &&
+    !viewOnly &&
+    !archived &&
+    session?.archivedAt == null &&
+    session?.autonomy !== "read_only" &&
+    stopPhase === undefined;
 
   const requestStop = useCallback(async () => {
     if (!item) return;
@@ -57,12 +62,20 @@ export function useSubagentStop(
     const liveEntry = liveTranscript?.items[item.id];
     const liveItem = liveEntry?.item.kind === "subagent" ? liveEntry.item : item;
     const liveStopPhase = store.subagentStopStatus[sessionId]?.[item.id];
+    const cachedSnapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
+    const liveSession = cachedSnapshot?.sessions.find((s) => s.id === sessionId) ?? session;
+    const liveProjectId = liveSession?.projectId;
+    const liveArchived =
+      liveProjectId != null
+        ? Boolean(cachedSnapshot?.projects.find((p) => p.id === liveProjectId)?.archivedAt) ||
+          archived
+        : archived;
     const liveControlId = resolveControllableSubagentId({
       item: liveItem,
       sessionId,
       transcript: liveTranscript,
-      session,
-      archived,
+      session: liveSession,
+      archived: liveArchived,
       connected: conn.socket === "open" && !conn.disconnected && conn.auth !== "unauthorized",
       viewOnly: conn.viewOnly,
       stopPhase: liveStopPhase,
@@ -90,7 +103,7 @@ export function useSubagentStop(
         toast.info(feedback.message);
       }
       if (feedback.refreshTranscript) {
-        void queryClient.invalidateQueries({ queryKey: ["transcript", sessionId] });
+        void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
       }
     } catch (error) {
       const feedback = subagentStopErrorFeedback(error);
@@ -105,13 +118,13 @@ export function useSubagentStop(
         toast.error(feedback.message);
       }
       if (feedback.refreshTranscript) {
-        void queryClient.invalidateQueries({ queryKey: ["transcript", sessionId] });
+        void queryClient.invalidateQueries({ queryKey: ["session", sessionId] });
       }
     }
   }, [archived, client, item, queryClient, session, sessionId]);
 
   return {
-    canStop: controlId !== null,
+    canStop,
     stopPhase,
     requestStop,
   };

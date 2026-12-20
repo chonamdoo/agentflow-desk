@@ -330,11 +330,15 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   );
   const offPersonalConnection = useConnectionStore.subscribe((next, prev) => {
     if (stopped) return;
+    const hostInstanceChanged =
+      prev.hostInstanceId !== null &&
+      next.hostInstanceId !== null &&
+      prev.hostInstanceId !== next.hostInstanceId;
     if (
       (prev.auth === "ok" && next.auth !== "ok") ||
       (!prev.disconnected && next.disconnected) ||
       prev.accountScope !== next.accountScope ||
-      (prev.hostInstanceId !== next.hostInstanceId && next.hostInstanceId !== null) ||
+      hostInstanceChanged ||
       prev.connectionPeriod !== next.connectionPeriod
     ) {
       useTranscriptsStore.getState().clearSubagentControls();
@@ -348,11 +352,16 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       return;
     }
     if (prev.accountScope !== next.accountScope) {
+      void queryClient.invalidateQueries({ queryKey: ["session"] });
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
       refreshPersonalAssistCapability(refetchEpoch);
       return;
     }
-    if (prev.disconnected && !next.disconnected && next.auth === "ok" && !restartInProgress) {
+    if (
+      (prev.disconnected && !next.disconnected && next.auth === "ok" && !restartInProgress) ||
+      (hostInstanceChanged && next.auth === "ok" && !restartInProgress)
+    ) {
+      void queryClient.invalidateQueries({ queryKey: ["session"] });
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
       refreshPersonalAssistCapability(refetchEpoch);
     }

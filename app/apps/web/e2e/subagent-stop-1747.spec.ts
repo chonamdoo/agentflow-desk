@@ -197,16 +197,28 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
 
     await expect(child1Card).toBeVisible({ timeout: 20_000 });
     await expect(child2Card).toBeVisible({ timeout: 20_000 });
+    await expect(child1Card).toHaveAttribute("data-status", "in_progress");
+    await expect(child2Card).toHaveAttribute("data-status", "in_progress");
     await expect(child1Card.getByTestId("subagent-stop-button")).toBeVisible({ timeout: 15_000 });
     await expect(child2Card.getByTestId("subagent-stop-button")).toBeVisible({ timeout: 15_000 });
+
+    const preStopSnapshot = (await api("GET", `/sessions/${session.id}/snapshot`)) as {
+      items: Array<{ item: { kind: string; childThreadId?: string; controlId?: string } }>;
+    };
+    const child1ControlId = preStopSnapshot.items.find(
+      (entry) => entry.item.kind === "subagent" && entry.item.childThreadId === "child1",
+    )?.item.controlId;
+    expect(typeof child1ControlId).toBe("string");
+    expect((child1ControlId ?? "").length).toBeGreaterThan(0);
 
     await child1Card.getByTestId("subagent-stop-button").click();
 
     await expect(page.getByText("하위 작업 멈춤을 요청했습니다.")).toBeVisible({ timeout: 10_000 });
-    await expect(child1Card).toContainText("Stopped by operator", { timeout: 15_000 });
+    await expect(child1Card).toHaveAttribute("data-status", "cancelled", { timeout: 15_000 });
+    await expect(child1Card).toContainText("Stopped by operator");
     await expect(child1Card.getByTestId("subagent-stop-button")).toHaveCount(0);
 
-    await expect(child2Card).toContainText("Starting");
+    await expect(child2Card).toHaveAttribute("data-status", "in_progress");
     await expect(child2Card.getByTestId("subagent-stop-button")).toBeVisible();
 
     const persistedStorage = await page.evaluate(() => ({
@@ -215,10 +227,21 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
     }));
     expect(persistedStorage.local).not.toContain("controlId");
     expect(persistedStorage.session).not.toContain("controlId");
+    if (child1ControlId) {
+      expect(persistedStorage.local).not.toContain(child1ControlId);
+      expect(persistedStorage.session).not.toContain(child1ControlId);
+    }
+
+    const exportPayload = JSON.stringify(await api("GET", `/sessions/${session.id}/export`));
+    expect(exportPayload).not.toContain("controlId");
+    if (child1ControlId) {
+      expect(exportPayload).not.toContain(child1ControlId);
+    }
 
     writeFileSync(join(dir, "gate-release"), "");
 
-    await expect(child2Card).toContainText("Completed child2", { timeout: 15_000 });
+    await expect(child2Card).toHaveAttribute("data-status", "completed", { timeout: 15_000 });
+    await expect(child2Card).toContainText("Completed child2");
     await expect(page.getByText("Parent finished cleanly")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId("subagent-stop-button")).toHaveCount(0);
 
@@ -231,8 +254,10 @@ test("1747 web stops only target claude subagent, preserves sibling and parent, 
     expect(stopLogLines[0]?.task_id).toBe("task-child1");
 
     await page.reload();
-    await expect(child1Card).toContainText("Stopped by operator", { timeout: 15_000 });
-    await expect(child2Card).toContainText("Completed child2", { timeout: 15_000 });
+    await expect(child1Card).toHaveAttribute("data-status", "cancelled", { timeout: 15_000 });
+    await expect(child1Card).toContainText("Stopped by operator");
+    await expect(child2Card).toHaveAttribute("data-status", "completed", { timeout: 15_000 });
+    await expect(child2Card).toContainText("Completed child2");
     await expect(page.getByText("Parent finished cleanly")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId("subagent-stop-button")).toHaveCount(0);
   } finally {
@@ -297,11 +322,12 @@ test("1747 web hides subagent stop button fail-closed on unsupported old claude 
       .locator('[data-testid="subagent-card"]')
       .filter({ hasText: "Worker child1" });
     await expect(child1Card).toBeVisible({ timeout: 20_000 });
-    await expect(child1Card).toContainText("Starting");
+    await expect(child1Card).toHaveAttribute("data-status", "in_progress");
     await expect(page.getByTestId("subagent-stop-button")).toHaveCount(0);
 
     writeFileSync(join(dir, "gate-release"), "");
-    await expect(child1Card).toContainText("Completed child1", { timeout: 15_000 });
+    await expect(child1Card).toHaveAttribute("data-status", "completed", { timeout: 15_000 });
+    await expect(child1Card).toContainText("Completed child1");
     await expect(page.getByTestId("subagent-stop-button")).toHaveCount(0);
   } finally {
     try {

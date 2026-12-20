@@ -9,6 +9,7 @@ import {
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SubagentCard } from "@/components/thread/cards/subagent-card";
+import { ChildThreadPanel } from "@/components/workbench/child-thread-panel";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { mockExportSession } from "@/lib/api/mock/export-session";
@@ -301,6 +302,53 @@ describe("subagent individual stop (#1747)", () => {
     expect(JSON.stringify(sessionStorage)).not.toContain("ctrl-1");
   });
 
+  it("handles 202 unknown with Korean warning and invalidates session query", async () => {
+    const child1 = makeSubagent();
+    useTranscriptsStore.getState().load(makeSnapshot(session, [child1]));
+    const client = createMockClient();
+    vi.spyOn(client, "stopSubagent").mockResolvedValue({ status: "unknown" });
+
+    const { queryClient } = renderWithClient(
+      <SubagentCard item={child1} sessionId={session.id} />,
+      client,
+    );
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    fireEvent.click(screen.getByTestId("subagent-stop-button"));
+
+    await waitFor(() => {
+      expect(toast.warning).toHaveBeenCalledWith(
+        "멈춤 요청 결과를 확정하지 못했습니다. 하위 작업 상태를 다시 확인해 주세요.",
+      );
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["session", session.id] });
+    expect(useTranscriptsStore.getState().subagentStopStatus[session.id]?.["sub-1"]).toBe(
+      "unknown",
+    );
+  });
+
+  it("wires stop button in ChildThreadPanel when parent subagent is controllable", async () => {
+    const child1 = makeSubagent();
+    useTranscriptsStore.getState().load(makeSnapshot(session, [child1]));
+    const client = createMockClient();
+    const stopSpy = vi.spyOn(client, "stopSubagent").mockResolvedValue({ status: "requested" });
+
+    renderWithClient(
+      <ChildThreadPanel sessionId={session.id} threadId={child1.childThreadId} />,
+      client,
+      { withRouter: true },
+    );
+
+    const stopButton = await screen.findByTestId("child-thread-stop-button");
+    fireEvent.click(stopButton);
+
+    await waitFor(() => {
+      expect(stopSpy).toHaveBeenCalledWith(session.id, {
+        itemId: "sub-1",
+        controlId: "ctrl-child-1",
+      });
+    });
+  });
+
   it.each([
     {
       name: "409 subagent_stale",
@@ -308,6 +356,7 @@ describe("subagent individual stop (#1747)", () => {
       toastMethod: "warning" as const,
       expectedMessage: "이미 끝났거나 만료된 하위 작업입니다. 최신 상태를 다시 확인합니다.",
       shouldClearControl: true,
+      shouldInvalidateSession: true,
     },
     {
       name: "409 subagent_not_controllable",
@@ -315,6 +364,7 @@ describe("subagent individual stop (#1747)", () => {
       toastMethod: "warning" as const,
       expectedMessage: "이 하위 작업은 개별 멈춤을 지원하지 않아 관찰 전용입니다.",
       shouldClearControl: true,
+      shouldInvalidateSession: false,
     },
     {
       name: "503 runner_unavailable",
@@ -323,21 +373,69 @@ describe("subagent individual stop (#1747)", () => {
       expectedMessage:
         "실행기 연결이 일시적으로 끊겨 멈춤을 보내지 못했습니다. 연결이 복구되면 다시 시도해 주세요.",
       shouldClearControl: false,
+      shouldInvalidateSession: false,
+    },
+    {
+      name: "403 forbidden",
+      error: new ApiRequestError(403, "forbidden", "forbidden"),
+      toastMethod: "error" as const,
+      expectedMessage: "읽기 전용이거나 권한이 없어 하위 작업을 멈출 수 없습니다.",
+      shouldClearControl: true,
+      shouldInvalidateSession: false,
+    },
+    {
+      name: "401 unauthorized",
+      error: new ApiRequestError(401, "unauthorized", "unauthorized"),
+      toastMethod: "error" as const,
+      expectedMessage: "인증이 만료되어 하위 작업을 멈출 수 없습니다.",
+      shouldClearControl: true,
+      shouldInvalidateSession: false,
+    },
+    {
+      name: "404 subagent_not_found",
+      error: new ApiRequestError(404, "subagent_not_found", "not found"),
+      toastMethod: "warning" as const,
+      expectedMessage: "대상 하위 작업을 찾지 못했습니다.",
+      shouldClearControl: true,
+      shouldInvalidateSession: true,
+    },
+    {
+      name: "400 invalid_request",
+      error: new ApiRequestError(400, "invalid_request", "invalid"),
+      toastMethod: "error" as const,
+      expectedMessage: "하위 작업 멈춤 요청 형식이 올바르지 않습니다.",
+      shouldClearControl: true,
+      shouldInvalidateSession: false,
     },
   ])(
     "handles $name with Korean feedback",
-    async ({ error, toastMethod, expectedMessage, shouldClearControl }) => {
+    async ({
+      error,
+      toastMethod,
+      expectedMessage,
+      shouldClearControl,
+      shouldInvalidateSession,
+    }) => {
       const child1 = makeSubagent();
       useTranscriptsStore.getState().load(makeSnapshot(session, [child1]));
       const client = createMockClient();
       vi.spyOn(client, "stopSubagent").mockRejectedValue(error);
 
-      renderWithClient(<SubagentCard item={child1} sessionId={session.id} />, client);
+      const { queryClient } = renderWithClient(
+        <SubagentCard item={child1} sessionId={session.id} />,
+        client,
+      );
+      const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
       fireEvent.click(screen.getByTestId("subagent-stop-button"));
 
       await waitFor(() => {
         expect(toast[toastMethod]).toHaveBeenCalledWith(expectedMessage);
       });
+      if (shouldInvalidateSession) {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["session", session.id] });
+      } else {
+        expect(invalidateSpy).not.toHaveBeenCalled();
+      }
       const stored = useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item;
       if (shouldClearControl) {
         expect(stored?.kind === "subagent" ? stored.controlId : "bad").toBeUndefined();

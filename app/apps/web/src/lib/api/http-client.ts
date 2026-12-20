@@ -248,13 +248,17 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       await post(`/sessions/${enc(id)}/interrupt`);
     },
     stopSubagent(id, body) {
-      const parsed = StopSubagentRequest.parse(body);
-      if (parsed.controlId.trim() !== parsed.controlId || parsed.itemId.trim().length === 0) {
+      const parsed = StopSubagentRequest.safeParse(body);
+      if (
+        !parsed.success ||
+        parsed.data.controlId.trim() !== parsed.data.controlId ||
+        parsed.data.itemId.trim().length === 0
+      ) {
         return Promise.reject(
           new ApiRequestError(400, "invalid_request", "Invalid subagent stop target"),
         );
       }
-      return post(`/sessions/${enc(id)}/subagents/stop`, parsed, (v) =>
+      return post(`/sessions/${enc(id)}/subagents/stop`, parsed.data, (v) =>
         StopSubagentResponse.parse(v),
       );
     },

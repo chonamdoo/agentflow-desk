@@ -336,9 +336,9 @@ export function useTranscript(
   const item = opts.item;
   const query = useQuery(transcriptQuery(client, sessionId, turns, item));
   useEffect(() => {
-    if (!query.data) return;
+    if (!query.data || query.dataUpdatedAt === 0) return;
     useTranscriptsStore.getState().load(query.data, { replace: false });
-  }, [query.data]);
+  }, [query.data, query.dataUpdatedAt]);
   const seq = query.data?.seq;
   useEffect(() => {
     if (!sessionId || seq === undefined || !item) return;

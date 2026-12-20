@@ -67,6 +67,7 @@ export function SubagentCard({ item, sessionId }: { item: ItemOf<"subagent">; se
       data-testid="subagent-card"
       data-subagent-item-id={item.id}
       data-child-thread-id={item.childThreadId}
+      data-status={item.status}
       className="group flex w-full items-center gap-2 rounded-xl border border-border bg-card px-3.5 py-3 transition-colors hover:border-primary/30 hover:bg-card/80"
     >
       <button

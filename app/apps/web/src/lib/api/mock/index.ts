@@ -203,7 +203,7 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         type: "item.updated",
         threadId: entry.threadId,
         turnId: entry.turnId,
-        item: { ...rest, status: "cancelled" },
+        item: rest,
       });
       return { status: "requested" as const };
     },
