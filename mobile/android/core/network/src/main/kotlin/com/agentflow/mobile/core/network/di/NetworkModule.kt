@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.network.api.ReviewConfigApi
 import com.agentflow.mobile.core.network.api.WorkspaceApi
 import com.agentflow.mobile.core.network.api.UnauthenticatedAgentFlowApiService
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
 import com.agentflow.mobile.core.network.realtime.DeskRealtimeClient
 import dagger.Module
 import dagger.Provides
@@ -134,6 +135,12 @@ object NetworkModule {
 
     @Provides
     @Singleton
-    fun provideDeskRealtimeClient(okHttpClient: OkHttpClient): DeskRealtimeClient =
-        DeskRealtimeClient(okHttpClient)
+    fun provideDeskRealtimeClient(
+        okHttpClient: OkHttpClient,
+        connectionIdStore: RealtimeConnectionIdStore,
+    ): DeskRealtimeClient =
+        DeskRealtimeClient(
+            httpClient = okHttpClient,
+            connectionIdStore = connectionIdStore,
+        )
 }

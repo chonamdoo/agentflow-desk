@@ -407,4 +407,60 @@ class ProjectSessionSubagentViewModelAndUiTest {
         assertNull(vm.state.value.subagents.items.single().controlId)
         vm.closeSession("sess-1")
     }
+
+    @Test
+    fun viewModelRefetchesSnapshotOnNewHelloConnectionIdAndClearsOnResetConnection() = runTest(testDispatcher) {
+        var loadCalls = 0
+        val observeOnlyChild = SubagentItem(
+            itemId = "sub-1",
+            sessionId = "sess-1",
+            childThreadId = "c1",
+            title = "자식 1",
+            status = SubagentStatus.IN_PROGRESS,
+            controllable = false,
+            controlId = null,
+        )
+        val boundChild = observeOnlyChild.copy(
+            controllable = true,
+            controlId = "ctrl-bound-1",
+        )
+        val repo = object : ProjectSessionRepository {
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> {
+                loadCalls += 1
+                val subagents = if (loadCalls == 1) persistentListOf(observeOnlyChild) else persistentListOf(boundChild)
+                return Result.success(
+                    ProjectSessionDetail(
+                        session = ProjectSessionSummary(sessionId = sessionId, projectId = "proj-1", title = "부모", status = "running"),
+                        subagents = subagents,
+                    ),
+                )
+            }
+
+            override suspend fun sendMessage(sessionId: String, text: String, selection: com.agentflow.mobile.core.model.ChatModelOption?) =
+                Result.success("queued")
+        }
+        val rt = FakeRealtimeRepo()
+        val vm = ProjectSessionViewModel(
+            repository = repo,
+            realtimeRepository = rt,
+            hostRepository = FakeHostRepo(MobileScope.MOBILE_STANDARD.wire),
+        )
+
+        vm.openSession("sess-1", "proj")
+        runCurrent()
+        assertEquals(1, loadCalls)
+        assertNull(vm.state.value.subagents.items.single().controlId)
+
+        rt.events.emit(DeskRealtimeEvent.Reconnected("ws_connected", 1_000L, hasConnectionId = false))
+        runCurrent()
+        assertEquals(1, loadCalls)
+
+        rt.events.emit(DeskRealtimeEvent.Reconnected("ws_connected", 1_500L, hasConnectionId = true))
+        runCurrent()
+        assertEquals(2, loadCalls)
+        assertEquals("ctrl-bound-1", vm.state.value.subagents.items.single().controlId)
+
+        vm.resetConnection()
+        assertTrue(vm.state.value.subagents.items.isEmpty())
+    }
 }

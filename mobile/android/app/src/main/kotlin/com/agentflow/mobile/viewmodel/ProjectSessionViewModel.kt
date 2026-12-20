@@ -368,6 +368,9 @@ class ProjectSessionViewModel internal constructor(
         starterRevalidationJob?.cancel()
         starterRevalidationJob = null
         cancelRecallJobs(resetIdempotency = true)
+        cancelSubagentStopJobs()
+        hasSeenRealtimeDisconnect = false
+        subagentCoordinator.reset("")
         starterRequestGuard.invalidate()
         workItemsGeneration += 1L
         workItemsHistoryGeneration += 1L
@@ -759,6 +762,15 @@ class ProjectSessionViewModel internal constructor(
                                 loadStarterIssuesInternal(sessionId, currentProjectId)
                                 loadNextSessionMemoriesInternal(sessionId, currentProjectId)
                             }
+                        } else if (event.hasConnectionId) {
+                            cancelSubagentStopJobs()
+                            val cleared = subagentCoordinator.clearAllControlIds()
+                            mutableState.value = mutableState.value.copy(subagents = cleared)
+                            loadInternal(
+                                sessionId = sessionId,
+                                forcePoll = isTurnLikelyActive(mutableState.value),
+                                suppressFailureUi = mutableState.value.messages.isNotEmpty(),
+                            )
                         }
                     }
                     else -> Unit
