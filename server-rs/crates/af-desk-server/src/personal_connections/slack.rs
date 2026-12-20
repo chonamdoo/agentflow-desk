@@ -696,13 +696,17 @@ fn classify_slack_api_error(
     }
 }
 
+struct SlackCall<'a> {
+    ctx: &'a Batch3Context<'a>,
+    id: &'a str,
+    who: &'a ReadPrincipal,
+    permit: &'a ReadPermit,
+    base: &'a str,
+    token: &'a str,
+}
+
 async fn find_channel_in_list(
-    ctx: &Batch3Context<'_>,
-    id: &str,
-    who: &ReadPrincipal,
-    permit: &ReadPermit,
-    base: &str,
-    token: &str,
+    call: &SlackCall<'_>,
     channel_id: &str,
     types: &str,
     header_scopes: &mut Option<BTreeSet<String>>,
@@ -710,15 +714,25 @@ async fn find_channel_in_list(
     let mut list_cursor: Option<String> = None;
     let mut seen_list_cursors: HashSet<String> = HashSet::new();
     for _ in 0..MAX_LIST_PAGES {
-        let mut list_url =
-            format!("{base}/conversations.list?types={types}&exclude_archived=true&limit=200");
+        let mut list_url = format!(
+            "{}/conversations.list?types={types}&exclude_archived=true&limit=200",
+            call.base
+        );
         if let Some(ref cur) = list_cursor {
             let enc: String = url::form_urlencoded::byte_serialize(cur.as_bytes()).collect();
             list_url.push_str("&cursor=");
             list_url.push_str(&enc);
         }
-        let (list_body, list_headers) =
-            slack_request(ctx, id, who, permit, "GET", &list_url, token).await?;
+        let (list_body, list_headers) = slack_request(
+            call.ctx,
+            call.id,
+            call.who,
+            call.permit,
+            "GET",
+            &list_url,
+            call.token,
+        )
+        .await?;
         if let Some(more_scopes) = parse_oauth_scopes(&list_headers) {
             header_scopes
                 .get_or_insert_with(BTreeSet::new)
@@ -730,12 +744,7 @@ async fn find_channel_in_list(
                 && list_body.get("needed").and_then(Value::as_str) == Some("groups:read")
             {
                 return Box::pin(find_channel_in_list(
-                    ctx,
-                    id,
-                    who,
-                    permit,
-                    base,
-                    token,
+                    call,
                     channel_id,
                     "public_channel",
                     header_scopes,
@@ -743,8 +752,8 @@ async fn find_channel_in_list(
                 .await;
             }
             return Err(classify_slack_api_error(
-                ctx,
-                permit,
+                call.ctx,
+                call.permit,
                 &list_body,
                 "channels:read",
             ));
@@ -899,18 +908,16 @@ pub(super) async fn execute(
         "public_channel,private_channel"
     };
 
-    let Some(channel_obj) = find_channel_in_list(
+    let call = SlackCall {
         ctx,
         id,
         who,
-        &permit,
-        &base,
-        token.as_str(),
-        &args.channel_id,
-        initial_types,
-        &mut header_scopes,
-    )
-    .await?
+        permit: &permit,
+        base: &base,
+        token: token.as_str(),
+    };
+    let Some(channel_obj) =
+        find_channel_in_list(&call, &args.channel_id, initial_types, &mut header_scopes).await?
     else {
         let missing = vec!["bot_channel_membership".to_owned()];
         let remediation = REMEDIATION_MEMBER.to_owned();
@@ -1129,7 +1136,7 @@ pub(super) async fn execute(
     let has_more = hist_body
         .get("has_more")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
+        .unwrap_or(false);
     let next_slack_cursor = if has_more {
         hist_body
             .get("response_metadata")
