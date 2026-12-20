@@ -1261,6 +1261,40 @@ pub async fn handle(
                                                     }
                                                     fresh
                                                 } else {
+                                                    if codex_out.should_persist
+                                                        && eligible_quota_subscription_for(
+                                                            &acc_for_probe,
+                                                            provider,
+                                                        )
+                                                        && !is_provider_disabled(
+                                                            provider.id(),
+                                                            &read_disabled_providers(ctx.data_dir),
+                                                        )
+                                                        && let Some(account_id) =
+                                                            acc_for_probe["id"].as_str()
+                                                    {
+                                                        let started = now_iso();
+                                                        let begin_key = account_id.to_owned();
+                                                        if let Ok(generation) =
+                                                            run_db(ctx.db, move |db| {
+                                                                db.begin_codex_quota_probe(
+                                                                    &begin_key,
+                                                                )
+                                                            })
+                                                            .await
+                                                        {
+                                                            let apply_key = account_id.to_owned();
+                                                            let _ = run_db(ctx.db, move |db| {
+                                                                db.apply_codex_quota_probe(
+                                                                    &apply_key,
+                                                                    generation,
+                                                                    &started,
+                                                                    Vec::new(),
+                                                                )
+                                                            })
+                                                            .await;
+                                                        }
+                                                    }
                                                     None
                                                 };
                                                 let ok = codex_out.snapshot.probe_ok()

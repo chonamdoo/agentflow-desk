@@ -3331,7 +3331,7 @@ case "$CODEX_HOME" in */team-a) pct=31 ;; */team-b) pct=87 ;; *) exit 1 ;; esac
 [ -z "${OPENAI_API_KEY:-}" ]
 while IFS= read -r msg; do
   case "$msg" in
-    *'"method":"initialize"'*) echo '{"id":1,"result":{}}';;
+    *'"method":"initialize"'*) printf '{"id":1,"result":{"codexHome":"%s"}}\n' "$CODEX_HOME";;
     *'"method":"initialized"'*) ;;
     *'"method":"account/read"'*'"refreshToken":false'*) echo '{"id":42,"result":{"account":{"type":"chatgpt","planType":"plus"}}}';;
     *'"method":"account/rateLimits/read"'*) printf '{"id":43,"result":{"ordinaryUsageAllowed":false,"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"windowDurationMins":300},"secondary":{"usedPercent":%s,"windowDurationMins":10080,"resetsAt":4102444800}}}}\n' "$pct";;

@@ -2,6 +2,7 @@ app/apps/web/src/lib/api/index.tsx
 experiments/desk-gpui/crates/desk-gpui/src/automations_pane.rs
 experiments/desk-gpui/crates/desk-gpui/src/backend.rs
 experiments/desk-gpui/crates/desk-gpui/src/cli.rs
+experiments/desk-gpui/crates/desk-gpui/src/dictation.rs
 experiments/desk-gpui/crates/desk-gpui/src/factory_incidents_pane.rs
 experiments/desk-gpui/crates/desk-gpui/src/gallery/mod.rs
 experiments/desk-gpui/crates/desk-gpui/src/gallery/registry.rs
