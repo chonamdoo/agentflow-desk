@@ -210,6 +210,7 @@ public enum DeskRealtimeFrameParser {
         enum RawSessionSignal {
             case progress(DeskSessionEvent)
             case explicitTerminal(DeskSessionEvent)
+            case subagentUpdated(DeskSessionEvent)
             case sessionNonActiveTerminal
             case resyncSignal
         }
@@ -269,9 +270,33 @@ public enum DeskRealtimeFrameParser {
                     hasNonActiveSessionUpdate = true
                     signals.append(.sessionNonActiveTerminal)
                 }
+            case "agent.item.started", "agent.item.updated":
+                guard let obj = envelope.payload?.objectValue,
+                      obj["sessionId"]?.stringValue == sessionId,
+                      let itemObj = obj["item"]?.objectValue,
+                      (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "subagent",
+                      cursor.accept(envelope.seq, ephemeral: false),
+                      let subagent = DtoMapper.mapSessionSubagent(
+                        itemObj: itemObj,
+                        turnId: obj["turnId"]?.stringValue,
+                        position: nil
+                      ) else {
+                    continue
+                }
+                signals.append(.subagentUpdated(.subagentUpdated(sessionId: sessionId, subagent: subagent)))
             case "agent.item.completed":
-                guard envelope.payload?.objectValue?["sessionId"]?.stringValue == sessionId,
+                guard let obj = envelope.payload?.objectValue,
+                      obj["sessionId"]?.stringValue == sessionId,
                       cursor.accept(envelope.seq, ephemeral: false) else { continue }
+                if let itemObj = obj["item"]?.objectValue,
+                   (itemObj["kind"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "subagent",
+                   let subagent = DtoMapper.mapSessionSubagent(
+                    itemObj: itemObj,
+                    turnId: obj["turnId"]?.stringValue,
+                    position: nil
+                   ) {
+                    signals.append(.subagentUpdated(.subagentUpdated(sessionId: sessionId, subagent: subagent.strippingControl())))
+                }
                 signals.append(.resyncSignal)
             default:
                 continue
@@ -283,7 +308,7 @@ public enum DeskRealtimeFrameParser {
         var emittedResync = false
         for signal in signals {
             switch signal {
-            case .progress(let event), .explicitTerminal(let event):
+            case .progress(let event), .explicitTerminal(let event), .subagentUpdated(let event):
                 output.append(event)
             case .sessionNonActiveTerminal:
                 if !hasExplicitTerminal && !emittedFallbackTerminal {
@@ -622,6 +647,9 @@ public final class LiveDeskRoomRealtimeClient: RoomRealtimeClient, DeskProgressS
         streamWebSocketFrames(
             onResync: {
                 .resync(sessionId: sessionId)
+            },
+            onDisconnect: {
+                .disconnected(sessionId: sessionId)
             }
         ) { data, cursor in
             DeskRealtimeFrameParser.parseSessionEvents(from: data, sessionId: sessionId, cursor: &cursor)

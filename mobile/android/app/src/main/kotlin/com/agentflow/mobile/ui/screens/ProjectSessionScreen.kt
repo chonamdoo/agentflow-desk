@@ -69,6 +69,7 @@ import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionRecallActions
 import com.agentflow.mobile.viewmodel.ProjectSessionStarterActions
+import com.agentflow.mobile.viewmodel.ProjectSessionSubagentActions
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
 import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 
@@ -131,6 +132,7 @@ fun ProjectSessionScreen(
     workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(),
     starterActions: ProjectSessionStarterActions = ProjectSessionStarterActions(),
     recallActions: ProjectSessionRecallActions = ProjectSessionRecallActions(),
+    subagentActions: ProjectSessionSubagentActions = ProjectSessionSubagentActions(),
     onOpenExistingSession: ((sessionId: String, title: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
@@ -212,6 +214,18 @@ fun ProjectSessionScreen(
                         lockReason = lockReason,
                         isArchived = session?.isArchived == true,
                         actions = workItemsActions,
+                    )
+                }
+            }
+            if (state.subagents.items.isNotEmpty()) {
+                item(key = "project-subagents-section") {
+                    ProjectSubagentsSection(
+                        state = state.subagents,
+                        canWrite = canSendRole && session?.isArchived != true,
+                        isOffline = effectiveOffline,
+                        authExpired = authExpired,
+                        isArchived = session?.isArchived == true,
+                        actions = subagentActions,
                     )
                 }
             }

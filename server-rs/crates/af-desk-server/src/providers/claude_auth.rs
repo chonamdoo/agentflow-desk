@@ -1288,6 +1288,7 @@ fn snapshot_from_record_if_superseded(
             last_checked_at: record.last_checked_at.clone(),
             error_message: None,
             quota_status: None,
+            ..AccountProbeSnapshot::default()
         },
         ClaudeVerificationState::Unverified | ClaudeVerificationState::Unsupported => {
             AccountProbeSnapshot::error(failure_message(
@@ -1743,6 +1744,7 @@ async fn probe_claude_subscription_account_inner(
                     "Claude Code 로그인이 곧 만료됩니다. 다시 로그인하세요".to_string(),
                 ),
                 quota_status: None,
+                ..AccountProbeSnapshot::default()
             }
         } else {
             AccountProbeSnapshot {
@@ -1752,6 +1754,7 @@ async fn probe_claude_subscription_account_inner(
                 last_checked_at: now_iso(),
                 error_message: None,
                 quota_status: None,
+                ..AccountProbeSnapshot::default()
             }
         };
         let snapshot = if !accepted {
