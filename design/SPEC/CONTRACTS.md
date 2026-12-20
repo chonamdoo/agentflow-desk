@@ -2099,9 +2099,9 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
    | 프로바이더 | 갱신 명령 `update_argv` | 세션 안 자동 갱신을 끄는 환경 변수 | 공식 최신 버전·배포 시각 조회 출처 | 선택형 자동 업데이트 지원(`optInAutoUpdate`) |
    |---|---|---|---|---|
-   | `claude` | `["update"]`(`claude --help` 실측) | 비움. `DISABLE_AUTOUPDATER` 문자열이 실행 파일에 있으나 효과는 `[미확인]`이다 | 비움 `[미확인]`(`#1984`에서 설치 방식별 공식 출처 검증 후 편입) | `false` (`#1984`·`#1988` 검증 전 닫힘) |
-   | `codex` | `["update"]`(openai/codex `external:codex-rs/tui/src/update_action.rs:10-22`) | 해당 없음. Desk가 쓰는 `codex exec`에는 갱신 코드가 없다 | 비움 `[미확인]`(`#1984`에서 설치 방식별 공식 출처 검증 후 편입) | `false` (`#1984`·`#1988` 검증 전 닫힘) |
-   | `agy` | `["update"]`(소유자 확인, #667 D6) | `AGY_CLI_DISABLE_AUTO_UPDATE=true`(지금 값, `agy_acp.rs:45` `AGY_ACP_ENV_DEFAULTS`를 이 칸으로 옮긴다) | 비움 `[미확인]`(`#1984`에서 설치 방식별 공식 출처 검증 후 편입) | `false` (`#1984`·`#1988` 검증 전 닫힘) |
+   | `claude` | `["update"]`(`claude --help` 실측) | 비움. `DISABLE_AUTOUPDATER` 문자열이 실행 파일에 있으나 효과는 `[미확인]`이다 | 설치 방식별 공식 읽기 전용 출처(`#1984`, 2026-12-20 실측 `v2.1.353`·설치본 `2.1.353 (Claude Code)` 일치): Native·Homebrew → `https://api.github.com/repos/anthropics/claude-code/releases/latest`(`tag_name`·`published_at`), npm → `https://registry.npmjs.org/@anthropic-ai/claude-code/latest`(동일 버전 확인 시 GitHub `published_at` 병행 조회); 기타 설치 방식은 미지원 | `false` (`#1988`·`#1990` 검증 전 닫힘) |
+   | `codex` | `["update"]`(openai/codex `external:codex-rs/tui/src/update_action.rs:10-22`) | 해당 없음. Desk가 쓰는 `codex exec`에는 갱신 코드가 없다 | 설치 방식별 공식 읽기 전용 출처(`#1984`, 2026-12-20 실측 `0.179.0`·`rust-v0.179.0`·설치본 `codex-cli 0.179.0` 일치): npm → `https://registry.npmjs.org/@openai/codex/latest`(동일 버전 확인 시 GitHub `published_at` 병행 조회), Native·Homebrew → `https://api.github.com/repos/openai/codex/releases/latest`(`tag_name`·`published_at`); 기타 설치 방식은 미지원 | `false` (`#1988`·`#1990` 검증 전 닫힘) |
+   | `agy` | `["update"]`(소유자 확인, #667 D6) | `AGY_CLI_DISABLE_AUTO_UPDATE=true`(지금 값, `agy_acp.rs:45` `AGY_ACP_ENV_DEFAULTS`를 이 칸으로 옮긴다) | 비움(`None`, `ADR-0028` T2로 Google 엔드포인트 직접 호출 금지; 비-Google 공식 읽기 전용 버전 피드 미확인 → `unavailable` fail-closed 유지) | `false` (`#1988`·`#1990` 검증 전 닫힘) |
    | 신규 CLI · API 전용 · 로컬 모델 | 능력 표가 공식 지원 명령을 선언한 CLI만 허용(API 전용·로컬 모델 없음) | 해당 CLI 확인값 | API 전용·로컬 모델 해당 없음 | API 전용·로컬 모델 항상 `false` |
 
    - **세션 안 자동 갱신.** Desk가 띄운 세션에서 CLI가 스스로 내려받아 바뀌는 것은 §32의 유휴·24시간 유예·동의 경계를 우회한다. 값이 확인된 CLI는 이 칸의 환경 변수로 세션 안 자체 갱신을 끄고, CLI 자체 자동 갱신이 있는 경우 중복 실행을 방지한다. 확인되지 않은 변수는 넣지 않는다.
@@ -3038,6 +3038,10 @@ PA03이 브라우저의 복귀 응답을 놓치지 않도록 §7.6과 §26.10에
 ### 2026-12-20 · #1999 개인 계정 조회·철회와 직접 인증 인계
 
 §7.6·§11·§26.5·§26.10·§28에 PA02~PA20이 지켜야 할 계정 분리와 변경 승인 조건을 추가했다. 철회 후 재허용해도 과거 결과를 사용할 수 없다. PA01은 실행 권한을 열지 않는다. 소유자 결정으로 철회가 권한 변경에 우선한다. 연결이 달라져도 결과 미확인 작업에 새 승인을 발급하지 않는다.
+
+### 2026-12-20 · #1984 공식 CLI 최신 버전 조회 출처 표 편입(`§32.4`)
+
+`#1984` 실측 검증(2026-12-20, 읽기 전용 공식 메타데이터 조회 및 로컬 설치본 대조) 결과를 `§32.4` 제공자 능력 데이터 표에 반영했다. (1) `claude`: Native·Homebrew 설치는 GitHub Releases(`https://api.github.com/repos/anthropics/claude-code/releases/latest`, 실측 `v2.1.353`, `published_at: 2026-12-18T20:34:55Z`), npm 설치는 npm 레지스트리(`https://registry.npmjs.org/@anthropic-ai/claude-code/latest`, 동일 버전 확인 시 GitHub `published_at` 병행 조회)를 공식 읽기 전용 출처로 편입했다(`latestVersionCheck: true`, `optInAutoUpdate: false` 유지). (2) `codex`: npm 설치는 `https://registry.npmjs.org/@openai/codex/latest`(동일 버전 확인 시 GitHub `published_at` 병행 조회, 실측 `0.179.0`), Native·Homebrew 설치는 `https://api.github.com/repos/openai/codex/releases/latest`(`rust-v0.179.0`, `published_at: 2026-12-17T22:51:58Z`)를 공식 읽기 전용 출처로 편입했다(`latestVersionCheck: true`, `optInAutoUpdate: false` 유지). (3) `agy`: `ADR-0028` T2에 따라 Google 엔드포인트 직접 호출을 금지하고 비-Google 공식 읽기 전용 버전 피드가 없어 출처를 비움(`None`, `latestVersionCheck: false`, `checkStatus: "unavailable"` fail-closed)으로 고정했다. `§0` 중단·고장 모델 및 `design/model`은 무변경이다.
 
 ### 2026-12-20 · #1996 모바일 읽기 전용 CLI 업데이트 요약(`GET /api/updates` `cliUpdateSummary`) 권한 경계
 

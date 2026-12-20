@@ -6,6 +6,53 @@ import Foundation
 import XCTest
 
 final class SessionDecisionCardWiringTests: XCTestCase {
+    func testStoredTagsOnlyReplaceRenderedCards() {
+        let rejected = #"<a2ui>root = Card(Modal(Text("blocked")))</a2ui>"#
+        let accepted = #"<a2ui>root = Card(Text("안전한 요약"))</a2ui>"#
+        let text = "앞\(rejected) 중간\(accepted)끝"
+        XCTAssertEqual(MarkdownBlockParser.splitting(text, replacingA2UiFences: [1]), [.text("앞\(rejected) 중간"), .fence(1), .text("끝")])
+        XCTAssertEqual(MarkdownBlockParser.splitting(text, replacingA2UiFences: []), [.text(text)])
+        let legacy = "\n~~~genui\n{}\n~~~"
+        let sample = "```example\n\(accepted)\n```\n"
+        let mixed = "\(sample)시작\(accepted)😀<a2ui-json>{}</a2ui-json>끝\(legacy)"
+        XCTAssertEqual(MarkdownBlockParser.splitting(mixed, replacingA2UiFences: [0, 1, 2]), [
+            .text("\(sample)시작"), .fence(1), .text("😀"), .fence(2), .text("끝"), .fence(0)
+        ])
+        XCTAssertEqual(MarkdownBlockParser.splitting(mixed, replacingA2UiFences: [2]), [
+            .text("\(sample)시작\(accepted)😀"), .fence(2), .text("끝\(legacy)")
+        ])
+        let tooMany = String(repeating: accepted, count: 9)
+        XCTAssertEqual(MarkdownBlockParser.splitting(tooMany, replacingA2UiFences: [0]), [.text(tooMany)])
+        let wrapped = "앞\r\n<a2ui>\r\n내용\r\n</a2ui>\r\n뒤"
+        XCTAssertEqual(MarkdownBlockParser.splitting(wrapped, replacingA2UiFences: [0]), [.text("앞"), .fence(0), .text("뒤")])
+        let incomplete = "\(accepted)<a2ui>열림"
+        XCTAssertEqual(MarkdownBlockParser.splitting(incomplete, replacingA2UiFences: [0]), [.text(incomplete)])
+    }
+
+    func testReopenedSessionUsesOnlyTheStoredFormAndKeepsItsText() throws {
+        let text = #"앞<a2ui>root = Card(Column([TextField("안건", "전시")]))</a2ui>뒤"#
+        let surface = try decode(#"""
+        {"version":"1.0","surfaceId":"express-0","catalogId":"agentflow.a2ui.v1","root":"root","components":[
+         {"id":"root","component":"Card","child":"col"},{"id":"col","component":"Column","children":["topic"]},
+         {"id":"topic","component":"TextField","label":"안건","value":"전시"}],"dataModel":{}}
+        """#)
+        let entry: JsonValue = .object([
+            "blockId": .string("i3:0"), "fenceIndex": .int(0), "block": .object(surface), "a2ui": .object(surface)
+        ])
+        let item: JsonValue = .object([
+            "id": .string("i3"), "kind": .string("assistant_message"), "text": .string(text), "genuiBlocks": .array([entry])
+        ])
+        let payload = JsonValue.object(["items": .array([.object(["turnId": .string("t1"), "position": .int(1), "item": item])])])
+        let dto = try JSONDecoder().decode(SessionDetailResponseDTO.self, from: JSONEncoder().encode(payload))
+        let message = try XCTUnwrap(DtoMapper.mapSessionDetail(dto, fallbackSessionId: "s1").messages.first)
+        let blocks = GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: message.genuiBlocksJson, agentName: "어시스턴트")
+        XCTAssertEqual(blocks.map(\.block.rawKind), ["form"])
+        XCTAssertEqual(blocks.map(\.isSelectable), [false])
+        XCTAssertEqual(message.content, text)
+        XCTAssertEqual(MarkdownBlockParser.splitting(message.content, replacingA2UiFences: Set(blocks.map(\.fenceIndex))),
+                       [.text("앞"), .fence(0), .text("뒤")])
+    }
+
     private func fixtureURL(_ name: String) -> URL {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<7 { url.deleteLastPathComponent() }
