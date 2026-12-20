@@ -282,10 +282,10 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     }
 
     await context.setOffline(true);
-    await expect(page.getByTestId("starter-issue-status")).toHaveAttribute(
-      "data-issue-status",
-      "offline",
-    );
+    const offlineNotice = page.getByTestId("starter-issue-status");
+    await expect(offlineNotice).toHaveAttribute("data-issue-status", "offline");
+    await expect(offlineNotice).toBeVisible();
+    await expect(offlineNotice).toContainText(/오프라인 상태여서|You are offline/i);
     await page.getByTestId("starter-card-guide").click();
     await expect(page.getByTestId("new-session-guide")).toBeInViewport({ ratio: 1 });
     await page.getByTestId("starter-guide-close").click();
