@@ -38,12 +38,23 @@ struct Entry {
     observed_at: Option<String>,
     resets_at: Option<String>,
     window_id: Option<String>,
+    data_source: &'static str,
+    fetched_at: Option<String>,
+    next_fetch_allowed_at: Option<String>,
+    validity: &'static str,
+    unavailable_reason: Option<&'static str>,
+    min_interval_seconds: u64,
 }
 
 fn entry(provider: &str, id: &str, label: Option<String>, source: &'static str) -> Entry {
     let display_name = SupportedProvider::from_id(provider)
         .map(|kind| kind.descriptor().display_name)
         .unwrap_or(provider);
+    let min_interval_seconds =
+        crate::account_auth_runtime::UsageQueryCache::min_interval_secs_for_provider(
+            provider,
+            crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
+        );
     Entry {
         provider: provider.to_owned(),
         account_id: id.to_owned(),
@@ -55,6 +66,12 @@ fn entry(provider: &str, id: &str, label: Option<String>, source: &'static str) 
         observed_at: None,
         resets_at: None,
         window_id: None,
+        data_source: "unavailable",
+        fetched_at: None,
+        next_fetch_allowed_at: None,
+        validity: "unavailable",
+        unavailable_reason: Some("not_supported"),
+        min_interval_seconds,
     }
 }
 
@@ -96,6 +113,22 @@ fn apply(row: &mut Entry, w: &RateLimitWindowRecord, now: DateTime<Utc>) {
         row.remaining_percent = remaining;
     }
     row.observed_at = Some(w.observed_at.clone());
+    row.fetched_at = Some(w.observed_at.clone());
+    row.next_fetch_allowed_at = DateTime::parse_from_rfc3339(&w.observed_at)
+        .ok()
+        .map(|dt| (dt + chrono::TimeDelta::seconds(row.min_interval_seconds as i64)).to_rfc3339());
+    row.data_source = "official_cli";
+    row.validity = match row.state {
+        "available" => "fresh",
+        "expired" => "expired",
+        "stale" => "stale",
+        _ => "unavailable",
+    };
+    row.unavailable_reason = if row.validity == "unavailable" {
+        Some("fetch_failed")
+    } else {
+        None
+    };
     row.resets_at = w.resets_at.clone();
     row.window_id = Some(w.window_id.clone());
 }
@@ -123,7 +156,11 @@ pub(super) fn response(
         let label = (!account.label.is_empty()).then(|| account.label.clone());
         let mut row = entry(provider, id, label, "account");
         match account.auth_mode.as_str() {
-            "local_none" => row.state = "unmetered",
+            "local_none" => {
+                row.state = "unmetered";
+                row.data_source = "local_ledger";
+                row.unavailable_reason = Some("not_supported");
+            }
             "subscription_cli" => {
                 let signed_out = probes.get(id).is_some_and(|p| {
                     matches!(p.auth_state.as_str(), "needs_login" | "not_connected")
@@ -131,7 +168,15 @@ pub(super) fn response(
                             .as_deref()
                             .is_some_and(|v| passed(v, now))
                 });
-                if !signed_out {
+                if signed_out {
+                    row.unavailable_reason = Some("auth_failed");
+                } else {
+                    if SupportedProvider::from_id(provider).is_ok_and(|p| {
+                        p.descriptor().quota_refresh
+                            == crate::providers::QuotaRefreshPolicy::ManualOnly
+                    }) {
+                        row.unavailable_reason = Some("manual_only");
+                    }
                     index.insert((provider, id), entries.len());
                 }
             }

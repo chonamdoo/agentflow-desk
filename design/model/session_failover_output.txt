@@ -1,46 +1,30 @@
 == 모델: 세션 복수 계정 페일오버 상태 기계 (F1~F8, s26-7 PR 2b) ==
-설계(모든 불변식 활성)                                상태    26419  전이     64438  반례 0
+설계(모든 불변식 활성)                                상태    19279  전이     45510  반례 0
 -- 변이: 지정한 성질의 반례가 나와야 한다
-mut_f1_drop_attempted_history 시도 계정 이력 유실    상태    25598  전이     61628  반례: F1
-    기대 성질 F1: 나옴
-mut_f1_drop_cooldown_window 한도 도달 쿨다운 기록 누락  상태    32391  전이     77320  반례: F1
-    기대 성질 F1: 나옴
-mut_f2_ignore_opt_in_off autoSwitchOnLimit=false 관문 생략 상태    26068  전이     63541  반례: F2, F4
+mut_f2_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 세션 자동 전환 허용 (#1982 위반) 상태    17384  전이     40318  반례: F2, F4
     기대 성질 F2: 나옴
-mut_f2_ignore_class_b_off AFDESK_B_OFF=1 차단 생략 상태    23511  전이     56386  반례: F2, F4
+mut_f2_allow_untargeted_switch accountId 없는 자동 후보 선택 switch-account 허용 상태    19279  전이     48180  반례: F2
     기대 성질 F2: 나옴
-mut_f2_failover_on_auth_error 인증 오류에서 페일오버 허용 상태    49573  전이    122852  반례: F2, F4
+mut_f2_allow_switch_enable_opt_in switch-account autoSwitchOnLimit=true 승격 허용 상태    19279  전이     47406  반례: F2
     기대 성질 F2: 나옴
-mut_f2_manual_untargeted_ignores_opt_in 무지정 switch-account opt-in 우회 상태    26419  전이     64489  반례: F2
-    기대 성질 F2: 나옴
-mut_f2_manual_untargeted_ignores_class_b_off 무지정 switch-account AFDESK_B_OFF=1 우회 상태    26419  전이     64807  반례: F2
-    기대 성질 F2: 나옴
-mut_f3_auto_ignore_allowlist 자동 페일오버 backupAccountIds 허용 목록 생략 상태    26113  전이     63505  반례: F3
-    기대 성질 F3: 나옴
-mut_f3_manual_switch_ignores_allowlist 수동 switch-account/추천 허용 목록 우회 상태    26093  전이     64777  반례: F3
-    기대 성질 F3: 나옴
-mut_f4_premature_failover_notice 실행·커밋 전 provider.failover 선발행 상태    26672  전이     68603  반례: F4
+mut_f4_allow_switch_retry_transfer switch-account retryPrompt 원문 자동 이전 허용 상태    19279  전이     47406  반례: F4
     기대 성질 F4: 나옴
-mut_f4_db_error_emits_false_all_limited DB 오류 시 거짓 allBackupsLimited=true 발행 상태    26419  전이     65085  반례: F4
+mut_f2_failover_on_auth_error 인증 오류에서 페일오버 허용 상태    24812  전이     59660  반례: F2, F4
+    기대 성질 F2: 나옴
+mut_f3_auto_ignore_allowlist 자동 페일오버 backupAccountIds 허용 목록 생략 상태    16562  전이     37848  반례: F2, F3, F4
+    기대 성질 F2,F3: 나옴
+mut_f4_db_error_emits_false_all_limited DB 오류 시 거짓 allBackupsLimited=true 발행 상태    19279  전이     46222  반례: F4
     기대 성질 F4: 나옴
-mut_f5_allow_same_turn_reuse 동일 턴 내 계정 재사용 허용 상태    22957  전이     55168  반례: F5
-    기대 성질 F5: 나옴
-mut_f6_unbounded_retry_on_exhausted 백업 소진 뒤 무한 재시도 상태    26710  전이     62947  반례: F6
-    기대 성질 F6: 나옴
-mut_f7_omit_clear_resume_on_switch 계정 전환 시 --resume 미초기화 상태    19252  전이     46403  반례: F7
+mut_f7_omit_clear_resume_on_switch 계정 전환 시 --resume 미초기화 상태    20647  전이     48054  반례: F7
     기대 성질 F7: 나옴
-mut_f7_omit_clear_reseed_on_commit 커밋 후 session_account_reseed 미소비 상태    21177  전이     51850  반례: F7
+mut_f7_omit_clear_reseed_on_commit 커밋 후 session_account_reseed 미소비 상태    14473  전이     34358  반례: F7
     기대 성질 F7: 나옴
-mut_f7_stale_anchor_floor_on_failover 페일오버 뒤 anchor_floor_position 미갱신 상태    26408  전이     64118  반례: F7
+mut_f7_unconditional_reseed_clear 동시 전환 시 identity 미확인 재시드 표지 삭제 상태    18679  전이     44226  반례: F7
     기대 성질 F7: 나옴
-mut_f7_unconditional_reseed_clear 동시 전환 시 identity 미확인 재시드 표지 삭제 상태    25586  전이     62597  반례: F7
+mut_f7_persist_failure_consumes_reseed 커밋 실패 턴이 session_account_reseed 표지를 소비 상태    23009  전이     52214  반례: F7
     기대 성질 F7: 나옴
-mut_f4_notice_on_persist_failure 커밋 실패(live_progress_persist_failed) 턴에 provider.failover 발행 상태    26517  전이     64674  반례: F4
-    기대 성질 F4: 나옴
-mut_f7_persist_failure_consumes_reseed 커밋 실패 턴이 session_account_reseed 표지를 소비 상태    29463  전이     70220  반례: F7
-    기대 성질 F7: 나옴
-mut_f8_retry_ignores_estop 자동 재시도가 estop·estop_epoch 변화를 무시 상태    26419  전이     64438  반례: F8
+mut_f8_retry_ignores_estop 자동 재시도가 estop·estop_epoch 변화를 무시 상태    19279  전이     45510  반례: F8
     기대 성질 F8: 나옴
-mut_f8_retry_ignores_policy_stop 자동 재시도가 scope·project 정지를 무시 상태    26419  전이     64438  반례: F8
+mut_f8_retry_ignores_policy_stop 자동 재시도가 scope·project 정지를 무시 상태    19279  전이     45510  반례: F8
     기대 성질 F8: 나옴
 결과: 기대대로

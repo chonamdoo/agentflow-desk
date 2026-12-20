@@ -169,6 +169,11 @@ pub struct Batch2State {
     pub diagnostics: Mutex<DiagnosticsState>,
     pub setup_status_cache: Arc<crate::setup_status::SetupStatusCache>,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub auth_checks: Arc<crate::account_auth_runtime::AuthCheckCoordinator>,
+    pub usage_cache: Arc<crate::account_auth_runtime::UsageQueryCache>,
+    pub active_account_turns: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
+    pub logging_out_accounts: Arc<Mutex<std::collections::HashSet<String>>>,
+    account_op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub power_gate: Mutex<Option<Arc<crate::power_gate::PowerGate>>>,
     pair_codes: Mutex<HashMap<String, PairCodeGrant>>,
     mobile_sessions: Mutex<HashMap<String, MobileSessionRecord>>,
@@ -196,7 +201,42 @@ fn default_direct_api_keystore() -> Arc<dyn af_vault::keystore::MasterKeyStore> 
     Arc::new(af_vault::os_keystore::OsKeyringMasterKeyStore::new())
 }
 
+pub(crate) struct AccountLogoutInProgressGuard {
+    set: Arc<Mutex<std::collections::HashSet<String>>>,
+    account_id: String,
+}
+
+impl Drop for AccountLogoutInProgressGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.set.lock() {
+            guard.remove(&self.account_id);
+        }
+    }
+}
+
 impl Batch2State {
+    pub(crate) fn begin_account_logout(&self, account_id: &str) -> AccountLogoutInProgressGuard {
+        if let Ok(mut guard) = self.logging_out_accounts.lock() {
+            guard.insert(account_id.to_string());
+        }
+        AccountLogoutInProgressGuard {
+            set: Arc::clone(&self.logging_out_accounts),
+            account_id: account_id.to_string(),
+        }
+    }
+
+    pub(crate) fn account_op_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .account_op_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            guard
+                .entry(account_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
     pub(crate) fn direct_api_keystore(&self) -> Arc<dyn af_vault::keystore::MasterKeyStore> {
         let mut slot = self
             .direct_api_keystore
@@ -476,7 +516,7 @@ impl Batch2State {
             };
             (Some(nid), qa_grant.project_ids, plats)
         } else {
-            (None, Vec::new(), Vec::new())
+            (None, qa_grant.project_ids, Vec::new())
         };
 
         if let Ok(mut map) = self.pair_codes.lock() {
@@ -663,7 +703,7 @@ impl Batch2State {
                         grant.allowed_platforms.clone(),
                     )
                 } else {
-                    (None, Vec::new(), Vec::new())
+                    (None, grant.allowed_project_ids.clone(), Vec::new())
                 };
             (
                 key,
@@ -777,15 +817,17 @@ impl Batch2State {
         let now = Instant::now();
         let mut sessions = self.mobile_sessions.lock().ok()?;
         sessions.retain(|_, s| s.expires_at > now);
-        sessions.get(session_id).map(|record| VerifiedMobileSession {
-            session_id: session_id.to_string(),
-            label: record.label.clone(),
-            scope: record.scope.clone(),
-            bound_host: record.bound_host.clone(),
-            node_id: record.node_id.clone(),
-            allowed_project_ids: record.allowed_project_ids.clone(),
-            allowed_platforms: record.allowed_platforms.clone(),
-        })
+        sessions
+            .get(session_id)
+            .map(|record| VerifiedMobileSession {
+                session_id: session_id.to_string(),
+                label: record.label.clone(),
+                scope: record.scope.clone(),
+                bound_host: record.bound_host.clone(),
+                node_id: record.node_id.clone(),
+                allowed_project_ids: record.allowed_project_ids.clone(),
+                allowed_platforms: record.allowed_platforms.clone(),
+            })
     }
 
     pub fn verify_cds_token_for_host(&self, token: &str, request_host: &str) -> Option<String> {
