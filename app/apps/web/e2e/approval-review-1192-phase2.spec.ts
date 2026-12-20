@@ -417,6 +417,7 @@ test("#1192 Phase 2: Home approval priority, Inbox ApprovalReviewDetail, revisio
     await widePage.waitForURL((u) => u.pathname === `/sessions/${primarySid}`, { timeout: 15_000 });
     const composerBox = widePage.locator("textarea").first();
     await expect(composerBox).toBeVisible({ timeout: 10_000 });
+    await expect(composerBox).toBeFocused();
     await expect(composerBox).toHaveValue(/\[수정 요청 · req-p2-edit-main\]/);
     expect(existsSync(join(markerDir, "main_edit.marker"))).toBe(false);
 

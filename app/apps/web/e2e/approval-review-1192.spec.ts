@@ -575,14 +575,29 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
       narrowEditCard.getByTestId("approval-file-body-docs/approval-guide.md"),
     ).toContainText('const status = "verified";');
 
+    const composer = narrowPage.locator(".message-box textarea.message-body");
+    const original = "    원본 들여쓰기  \n마지막 줄  \n\n";
+    await composer.fill(original);
+    await narrowPage
+      .locator(".message-box input[type=file]")
+      .first()
+      .setInputFiles({
+        name: "수정전.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("keep me"),
+      });
+    await expect(narrowPage.locator(".message-box").getByText("수정전.txt")).toBeVisible();
     await narrowEditCard
       .getByTestId("approval-revision-input")
       .fill("문서 범위만 먼저 반영해 주세요");
     await narrowEditCard.getByTestId("approval-revision-fill-btn").tap();
     await expect(narrowEditCard.getByTestId("approval-revision-handoff-notice")).toBeVisible();
-    const narrowComposerDraft = await narrowPage.locator("textarea").last().inputValue();
-    expect(narrowComposerDraft).toContain("문서 범위만 먼저 반영해 주세요");
-
+    await expect(composer).toBeFocused();
+    const narrowComposerDraft = await composer.inputValue();
+    await expect(narrowPage.locator(".message-box").getByText("수정전.txt")).toBeVisible();
+    expect(narrowComposerDraft).toBe(
+      `${original}[수정 요청 · ${editRec.requestId}] 문서 범위만 먼저 반영해 주세요`,
+    );
     const editStillPendingAfterRevision = (
       await fetchToolApprovals(server.url, authHeaders, sessionId)
     ).find((a) => a.approvalId === editRec.approvalId);

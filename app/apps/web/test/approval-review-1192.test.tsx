@@ -266,12 +266,13 @@ describe("Approval Review Phase 1 (#1192 / #1299 R1-R6)", () => {
       client,
     );
 
+    useComposerStore.getState().setText("sess-1", "    들여쓰기 유지  ");
     fireEvent.change(screen.getByTestId("approval-revision-input"), {
       target: { value: "문서만 먼저 수정해 주세요" },
     });
     fireEvent.click(screen.getByTestId("approval-revision-fill-btn"));
-    expect(useComposerStore.getState().drafts["sess-1"]?.text).toContain(
-      "[수정 요청 · req-file-1] 문서만 먼저 수정해 주세요",
+    expect(useComposerStore.getState().drafts["sess-1"]?.text).toBe(
+      "    들여쓰기 유지  \n[수정 요청 · req-file-1] 문서만 먼저 수정해 주세요",
     );
     expect(screen.getByTestId("approval-revision-handoff-notice")).toBeTruthy();
     expect(onDraftReady).toHaveBeenCalledWith("sess-1");
