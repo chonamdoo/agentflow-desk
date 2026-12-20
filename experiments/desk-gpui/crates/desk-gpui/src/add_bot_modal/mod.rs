@@ -5897,15 +5897,15 @@ impl AddBotModal {
         let custom_avatar_active = self.state.custom_avatar_seed.is_some();
         let upload_avatar = div()
             .id("add-bot-upload-avatar")
-            .h(px(component_size::CONTROL_MD))
+            .w(px(modal_layout::AVATAR_UPLOAD_WIDTH_PX))
+            .h(px(space::legacy::PX36))
             .flex_shrink_0()
-            .px(px(space::S3U))
-            .rounded_full()
-            .bg(if custom_avatar_active {
-                rgb(palette.s2)
+            .rounded(px(radius::MD))
+            .bg(rgb(if custom_avatar_active {
+                palette.s2
             } else {
-                rgb(palette.sunk)
-            })
+                palette.s1
+            }))
             .hover(|s| s.bg(rgb(palette.s2)))
             .border_1()
             .border_color(if custom_avatar_active {
@@ -5915,32 +5915,36 @@ impl AddBotModal {
             })
             .flex()
             .items_center()
+            .justify_center()
             .gap(px(space::S1_5U))
-            .text_size(px(type_scale::legacy::T12))
-            .font_weight(if custom_avatar_active {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
-            .text_color(if custom_avatar_active {
-                rgb(palette.fg)
-            } else {
-                rgb(palette.fg2)
-            })
+            .text_size(px(type_scale::legacy::T13))
+            .line_height(px(type_scale::LH_UI))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg))
             .cursor_pointer()
+            .tab_index(0)
+            .focusable()
+            .focus(|style| style.shadow(palette.settings_outline(rgb(palette.ring).into())))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    this.open_avatar_image_picker(cx);
+                }
+            }))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.open_avatar_image_picker(cx);
             }))
             .child(icon_svg(
-                IconName::Pencil,
-                12.0,
-                Hsla::from(rgb(if custom_avatar_active {
-                    palette.fg
-                } else {
-                    palette.fg3
-                })),
+                IconName::Plus,
+                component_size::ICON_MD,
+                Hsla::from(rgb(palette.fg)),
             ))
-            .child("+ 이미지 추가");
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child("이미지 추가"),
+            );
 
         let mut quick_presets = div()
             .w_full()
@@ -6055,7 +6059,12 @@ impl AddBotModal {
                             .child("기본 아바타"),
                     )
                     .child(avatar_selector_row)
-                    .child(div().mt(px(space::S2_5U)).flex().child(upload_avatar)),
+                    .child(
+                        div()
+                            .mt(px(space::legacy::PX11))
+                            .flex()
+                            .child(upload_avatar),
+                    ),
             );
 
         let mut form_body = render_padded_section_column()
