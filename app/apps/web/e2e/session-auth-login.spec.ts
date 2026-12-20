@@ -116,9 +116,10 @@ test.describe("a turn the provider rejects for authentication", () => {
     await expect(card.locator("strong")).toBeVisible();
     const details = card.locator("details");
     await expect(details).toHaveJSProperty("open", false);
+    const signIn = card.getByRole("button", { name: /^(Sign in again|다시 로그인)$/ });
+    await expect(signIn).toBeVisible();
     await details.locator("summary").click();
     await expect(details.getByText(headline).first()).toBeVisible();
-    const signIn = card.getByRole("button", { name: /^(Sign in again|다시 로그인)$/ });
     await expect(signIn).toBeVisible();
 
     await signIn.click();
