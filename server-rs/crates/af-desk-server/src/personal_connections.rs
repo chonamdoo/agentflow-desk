@@ -19,6 +19,8 @@ use crate::{
     routes_wave0::json_response_opts,
 };
 
+pub mod gmail;
+
 const ROOT: &str = "/api/personal-connections/";
 const READ: &str = "/api/personal-connections/read";
 const MAX_BODY: usize = 64 * 1024;
@@ -196,11 +198,13 @@ struct PageReference {
 
 #[derive(Default)]
 pub struct ReadService {
+    gmail: gmail::Cache,
     references: Mutex<HashMap<String, PageReference>>,
 }
 
 impl ReadService {
     pub(crate) fn clear_connection(&self, id: &str) {
+        self.gmail.clear(|permit| permit.connection == id);
         self.references
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -208,6 +212,7 @@ impl ReadService {
     }
 
     pub(crate) fn clear_connector(&self, id: &str) {
+        self.gmail.clear(|permit| permit.connector == id);
         self.references
             .lock()
             .unwrap_or_else(|e| e.into_inner())

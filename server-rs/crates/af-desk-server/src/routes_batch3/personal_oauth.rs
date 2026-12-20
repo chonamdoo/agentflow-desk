@@ -372,7 +372,7 @@ impl Drop for Grant {
     }
 }
 
-fn endpoint(ctx: &Batch3Context<'_>, url: &str) -> String {
+pub(crate) fn endpoint(ctx: &Batch3Context<'_>, url: &str) -> String {
     #[cfg(any(test, feature = "test-support"))]
     if ctx
         .state
@@ -510,6 +510,25 @@ impl Grant {
     fn public(&self, id: &str) -> Value {
         json!({"connectionId":id,"scopes":self.scopes,"expiresAt":self.expires,"remembered":self.remember,"canRefresh":self.refresh.is_some()})
     }
+}
+
+pub(crate) fn gmail_access(
+    ctx: &Batch3Context<'_>,
+    permit: &af_desk_db::personal_connections::ReadPermit,
+) -> Result<Zeroizing<String>, crate::personal_connections::ReadError> {
+    use crate::personal_connections::ReadError;
+    let vault = ctx.state.vault().ok_or(ReadError::Unavailable)?;
+    let raw = vault
+        .get_secret(&format!("personal.{}", permit.connection))
+        .ok_or(ReadError::Reauthenticate)?;
+    let grant: Grant = serde_json::from_str(&raw).map_err(|_| ReadError::Unavailable)?;
+    if grant.subject != permit.account || !grant.scopes.iter().any(|v| v == READ) {
+        return Err(ReadError::Denied);
+    }
+    if grant.expires <= now_millis() {
+        return Err(ReadError::Reauthenticate);
+    }
+    Ok(Zeroizing::new(grant.access.clone()))
 }
 
 async fn complete(

@@ -168,7 +168,7 @@ impl DeskDb {
         allow: bool,
     ) -> Result<(), DbError> {
         let (kind, context) = who.context.parts();
-        if allow && operation != "mail.list" {
+        if allow && !matches!(operation, "mail.list" | "mail.read") {
             return Err(denied());
         }
         if [who.device.as_str(), who.bot.as_str(), context, operation]

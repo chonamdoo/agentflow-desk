@@ -516,6 +516,24 @@ pub(crate) async fn safe_connector_http_request(
     body: Option<&str>,
     ctx: &Batch3Context<'_>,
 ) -> Result<ConnectorHttpResponse, ConnectorHttpFailure> {
+    guarded_connector_request(method, url_str, headers, body, ctx, |cmd| {
+        cmd.spawn().map_err(|_| ConnectorHttpFailure {
+            status: StatusCode::BAD_GATEWAY,
+            code: "egress_exec_failed",
+            message: "Failed to start outbound HTTP request".to_string(),
+        })
+    })
+    .await
+}
+
+pub(crate) async fn guarded_connector_request(
+    method: &str,
+    url_str: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+    ctx: &Batch3Context<'_>,
+    launch: impl FnOnce(&mut Command) -> Result<tokio::process::Child, ConnectorHttpFailure>,
+) -> Result<ConnectorHttpResponse, ConnectorHttpFailure> {
     if has_crlf_or_nul(method) || has_crlf_or_nul(url_str) {
         return Err(ConnectorHttpFailure {
             status: StatusCode::BAD_REQUEST,
@@ -619,11 +637,7 @@ pub(crate) async fn safe_connector_http_request(
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|_| ConnectorHttpFailure {
-        status: StatusCode::BAD_GATEWAY,
-        code: "egress_exec_failed",
-        message: "Failed to start outbound HTTP request".to_string(),
-    })?;
+    let mut child = launch(&mut cmd)?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(curl_cfg.as_bytes())
@@ -728,7 +742,7 @@ fn nonsecret_base_url(rec: &ConnectorRuntimeRecord) -> Option<String> {
         .map(|s| s.trim_end_matches('/').to_string())
 }
 
-fn default_api_base(kind: &str) -> &'static str {
+pub(crate) fn default_api_base(kind: &str) -> &'static str {
     match kind {
         "slack" => "https://slack.com/api",
         "telegram" => "https://api.telegram.org",
