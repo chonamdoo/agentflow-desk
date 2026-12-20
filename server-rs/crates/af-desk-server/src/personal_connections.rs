@@ -89,6 +89,7 @@ pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
                 || device::matches(method, path)
                 || actions::matches_known_path(method, path)
                 || reply_drafts::matches_known_path(method, path)
+                || crate::personal_host::matches(method, path)
                 || crate::routes_batch3::personal_management::matches(method, path)
                 || handoff_session_id(method, path).is_some()
                 || revoke_id(method, path).is_some()))

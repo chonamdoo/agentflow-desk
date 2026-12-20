@@ -90,6 +90,8 @@ pub struct Batch3State {
     pub(crate) personal_oauth: personal_oauth::State,
     pub(crate) personal_reads: crate::personal_connections::ReadService,
     pub(crate) personal_action_leases: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub(crate) personal_host: crate::personal_host::PersonalHostRuntime,
+    pub(crate) configured_bind_host: Mutex<String>,
     pub studios: Mutex<BTreeMap<String, Value>>,
     pub recipes: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,
@@ -752,6 +754,36 @@ impl Batch3State {
             .and_then(|guard| guard.clone())
     }
 
+    pub fn set_configured_bind_host(&self, host: String) {
+        let mut guard = self
+            .configured_bind_host
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = host;
+    }
+
+    pub fn configured_bind_host(&self) -> String {
+        let guard = self
+            .configured_bind_host
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            guard.clone()
+        }
+    }
+
+    pub fn host_mode(&self) -> crate::config::HostMode {
+        self.host_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or(crate::config::HostMode::Normal, |handle| {
+                handle.current_mode()
+            })
+    }
+
     pub fn set_lsp_manager(&self, manager: Option<Arc<crate::lsp_manager::LspManager>>) {
         if let Ok(mut guard) = self.lsp_manager.lock() {
             *guard = manager;
@@ -1381,6 +1413,9 @@ pub async fn try_handle_batch3_with_headers(
     if let Some(resp) =
         crate::personal_connections::device::try_handle(method, decoded_path, ctx).await
     {
+        return Some(resp);
+    }
+    if let Some(resp) = crate::personal_host::try_handle(method, decoded_path, ctx).await {
         return Some(resp);
     }
     if let Some(id) = crate::personal_connections::revoke_id(method, decoded_path) {

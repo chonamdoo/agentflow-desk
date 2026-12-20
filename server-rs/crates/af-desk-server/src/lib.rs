@@ -48,6 +48,7 @@ pub mod orchestration;
 pub mod personal_access;
 pub mod personal_connections;
 pub(crate) mod personal_drafts;
+pub mod personal_host;
 pub(crate) mod personal_release;
 mod policy_api;
 pub mod policy_shadow;

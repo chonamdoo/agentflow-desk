@@ -696,6 +696,7 @@ impl ServerState {
             ..Default::default()
         });
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
+        batch3_state.set_configured_bind_host(config.host.clone());
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
@@ -978,6 +979,19 @@ impl ServerState {
         let vault = Arc::new(crate::vault::ServerVault::new_for_runtime(data_dir.clone()));
         let _ = vault.load_persisted();
         batch3_state.set_vault(Some(Arc::clone(&vault)));
+        if config.legacy_upstream.is_none() {
+            let startup_boundaries = crate::personal_host::inspect_host_boundaries(
+                &config.host,
+                data_dir.as_deref(),
+                Some(batch3_state.disk_guard.as_ref()),
+                live_browser.as_ref(),
+                Some(&vault),
+                &crate::personal_host::HostBoundaryOverrides::default(),
+            );
+            batch3_state
+                .personal_host
+                .record_startup_report(startup_boundaries);
+        }
         let af_projector = if config.legacy_upstream.is_none()
             && config.host_mode == HostMode::Normal
             && let (Some(dir), Some(db)) = (&data_dir, &db)
@@ -1321,6 +1335,17 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn replace_test_vault(&self, vault: Arc<crate::vault::ServerVault>) {
         self.state.batch3_state.set_vault(Some(vault));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_host_boundary_overrides(
+        &self,
+        overrides: crate::personal_host::HostBoundaryOverrides,
+    ) {
+        self.state
+            .batch3_state
+            .personal_host
+            .set_overrides(overrides);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3433,6 +3458,7 @@ async fn handle_http_request(
         && !is_ws_upgrade
         && auth_parts.decoded_path != crate::personal_connections::MANAGEMENT
         && auth_parts.decoded_path != crate::personal_connections::device::PENDING
+        && auth_parts.decoded_path != crate::personal_host::STATUS
         && crate::personal_connections::handoff_session_id(&parts.method, &auth_parts.decoded_path)
             .is_none();
     if !ignore_get_head_body_limit {

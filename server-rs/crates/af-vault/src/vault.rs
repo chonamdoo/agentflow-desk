@@ -8,7 +8,8 @@ use zeroize::Zeroizing;
 
 use crate::aead::{EncryptedVaultEnvelope, decrypt_envelope, encrypt_envelope};
 use crate::keystore::{
-    EnvLookup, KeySource, MasterKeyResolver, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
+    EnvLookup, KeySource, KeystoreProbeStatus, MasterKeyResolver, MasterKeyStore, ProcessEnvLookup,
+    UnavailableKeyStore,
 };
 use crate::os_keystore::OsKeyringMasterKeyStore;
 use crate::storage::{read_file_no_symlink, refuse_symlink, write_file_atomic_0600};
@@ -345,6 +346,10 @@ impl SecretVault {
                 persisted: guard.persisted.contains_key(k),
             })
             .collect()
+    }
+
+    pub fn probe_os_keystore(&self) -> KeystoreProbeStatus {
+        self.resolver.probe_os_keystore()
     }
 
     fn flush_persisted_map(
