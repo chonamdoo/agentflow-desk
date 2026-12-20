@@ -218,6 +218,11 @@ pub(super) const ROWS: &[Row] = &[
         state: available,
     },
     Row {
+        capability: Capability::ProvidersCliAutoUpdate,
+        routes: &[],
+        state: providers_cli_auto_update_state,
+    },
+    Row {
         capability: Capability::QaHeadlessBrowser,
         routes: &[],
         state: qa_headless_browser,
@@ -320,6 +325,10 @@ pub(super) const ROWS: &[Row] = &[
 
 fn personal_reply_style_state(probe: &ProbeCtx<'_>) -> State {
     probe.personal_reply_style_state()
+}
+
+fn providers_cli_auto_update_state(probe: &ProbeCtx<'_>) -> State {
+    probe.cli_auto_update_state()
 }
 
 #[cfg(test)]
