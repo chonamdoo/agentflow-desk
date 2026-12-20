@@ -1,5 +1,4 @@
 import {
-  type AccountFailureClass,
   AccountLoginCommandResponse,
   type CreateProviderAccountRequest,
   ModelRef,
@@ -203,10 +202,7 @@ export interface AccountRecoveryGuide {
   readonly allowCliRelogin: boolean;
 }
 
-function accountRecoveryDedupeKey(
-  accountId: string,
-  authGeneration?: number | null,
-): string {
+function accountRecoveryDedupeKey(accountId: string, authGeneration?: number | null): string {
   return `${accountId}:${authGeneration ?? 0}`;
 }
 
@@ -221,7 +217,7 @@ export function classifyAccountRecovery(
     item.account.id,
     item.status.authGeneration ?? item.account.authGeneration,
   );
-  const fc: AccountFailureClass | null | undefined = item.status.failureClass;
+  const fc: string | null | undefined = item.status.failureClass;
   const vs = item.status.verificationState;
 
   if (fc === "mobile_unpaired") {
