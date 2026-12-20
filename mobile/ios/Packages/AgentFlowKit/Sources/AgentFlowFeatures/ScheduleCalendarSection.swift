@@ -4,7 +4,12 @@ import SwiftUI
 
 extension ScheduleCalendarSnapshot {
     func timeBasisDescription(calendar: Calendar) -> String {
-        let basis = "달력은 기기 시간대(\(calendar.timeZone.identifier))로 표시합니다. 서버의 일정 조회 기준은 \(timezone)입니다."
+        let target = calendarOccurrences == nil ? "다음 실행 시각" : "달력의 날짜와 실행 시각"
+        let queryZone = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        var basis = "\(target)은 기기 시간대(\(calendar.timeZone.identifier))로 표시합니다."
+        if !queryZone.isEmpty {
+            basis += " 서버의 일정 조회 기준은 \(queryZone)입니다."
+        }
         let reservations = routines.map { routine in
             let zone = routine.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let label = zone.isEmpty ? "시간대 미확인" : zone
@@ -27,7 +32,7 @@ struct ScheduleTimeHelpButton: View {
         ) {
             isExpanded.toggle()
         }
-        .accessibilityHint(isExpanded ? "" : "달력에 표시되는 시각과 예약 시간대의 기준을 확인합니다.")
+        .accessibilityHint(isExpanded ? "" : "표시 시각과 예약 시간대의 기준을 확인합니다.")
         .help("표시 시각과 예약 시간대 확인")
     }
 }
