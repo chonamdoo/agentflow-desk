@@ -878,10 +878,19 @@ impl QuotaProbe for CodexAdapter {
             let mut child = cmd.spawn().ok()?;
             let mut stdin = child.stdin.take()?;
             let mut lines = BufReader::new(child.stdout.take()?).lines();
+            let expected_codex_home = env
+                .extra
+                .get(crate::providers::ProfileDirEnv::CodexHome.env_var_name())
+                .map(Path::new);
             let result = async {
-                initialize_codex_metadata(&mut stdin, &mut lines, true)
-                    .await
-                    .ok()?;
+                initialize_codex_metadata_with_home(
+                    &mut stdin,
+                    &mut lines,
+                    true,
+                    expected_codex_home,
+                )
+                .await
+                .ok()?;
                 stdin
                     .write_all(
                         b"{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"account/rateLimits/read\",\"params\":{\"excludeResetCreditDetails\":true}}\n",
@@ -1407,6 +1416,15 @@ pub(crate) async fn initialize_codex_metadata(
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     subscription_only: bool,
 ) -> Result<(), String> {
+    initialize_codex_metadata_with_home(stdin, lines, subscription_only, None).await
+}
+
+pub(crate) async fn initialize_codex_metadata_with_home(
+    stdin: &mut tokio::process::ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    subscription_only: bool,
+    expected_codex_home: Option<&Path>,
+) -> Result<(), String> {
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"af-desk\",\"version\":\"0.1\"}}}\n")
         .await
@@ -1417,6 +1435,18 @@ pub(crate) async fn initialize_codex_metadata(
         return Err(non_empty_str(error.get("message"))
             .unwrap_or("Codex initialize failed")
             .to_owned());
+    }
+    if let (Some(expected), Some(reported)) = (
+        expected_codex_home,
+        init.pointer("/result/codexHome")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) && !crate::providers::codex_auth::canonical_paths_match(expected, Path::new(reported))
+    {
+        return Err(
+            "Codex CLI resolved a different CODEX_HOME than the isolated profile".to_owned(),
+        );
     }
     stdin
         .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n")
@@ -1464,9 +1494,19 @@ async fn discover_codex_models(
         .ok_or_else(|| "Failed to open stdout for codex discovery".to_string())?;
     let stderr_task = tokio::spawn(read_stderr_string(child.stderr.take()));
 
+    let expected_codex_home = child_env
+        .extra
+        .get(crate::providers::ProfileDirEnv::CodexHome.env_var_name())
+        .map(Path::new);
     let outcome = tokio::time::timeout(DISCOVERY_TIMEOUT, async {
         let mut lines = BufReader::new(stdout).lines();
-        initialize_codex_metadata(&mut stdin, &mut lines, child_env.subscription_only).await?;
+        initialize_codex_metadata_with_home(
+            &mut stdin,
+            &mut lines,
+            child_env.subscription_only,
+            expected_codex_home,
+        )
+        .await?;
         let mut all_models = Vec::new();
         let mut cursor: Option<String> = None;
         for page in 0..CODEX_MAX_PAGES {
