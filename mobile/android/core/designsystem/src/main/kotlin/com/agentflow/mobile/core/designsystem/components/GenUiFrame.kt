@@ -85,6 +85,7 @@ fun GenUiFrame(
     onOpenUrl: ((String) -> Unit)? = null,
     selectedOptionId: String? = null,
     optionsEnabled: Boolean = true,
+    formEnabled: Boolean = true,
 ) {
     when (result) {
         is GenUiGateResult.DegradedToProse -> {
@@ -97,10 +98,10 @@ fun GenUiFrame(
 
         is GenUiGateResult.Allowed -> {
             BandedFrame(result.botDisplayName, modifier = modifier) {
-                if (result.title.isNotBlank() && result.kind != GenUiAllowedKind.FORM) {
+                if (result.title.isNotBlank() && (result.kind != GenUiAllowedKind.FORM || result.payload.sessionInput)) {
                     Text(result.title, style = MaterialTheme.typography.titleMedium, color = AgentFlowTokens.colors.fg)
                 }
-                AllowedBody(result, formValues, onOptionSelected, onToggleChanged, onOpenFormSheet, onOpenUrl, selectedOptionId, optionsEnabled)
+                AllowedBody(result, formValues, onOptionSelected, onToggleChanged, onOpenFormSheet, onOpenUrl, selectedOptionId, optionsEnabled, formEnabled)
             }
         }
     }
@@ -143,6 +144,7 @@ fun GenUiFormFields(
     values: SnapshotStateMap<String, String>,
     modifier: Modifier = Modifier,
     lastImeDone: Boolean = true,
+    enabled: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
     val fieldShape = RoundedCornerShape(AgentFlowRadius.md)
@@ -152,6 +154,7 @@ fun GenUiFormFields(
             BasicTextField(
                 value = values[field.id].orEmpty(),
                 onValueChange = { values[field.id] = it },
+                enabled = enabled,
                 singleLine = true,
                 textStyle = MaterialTheme.typography.titleMedium.copy(color = tokens.fg),
                 cursorBrush = SolidColor(tokens.fg),
@@ -190,6 +193,7 @@ private fun AllowedBody(
     onOpenUrl: ((String) -> Unit)?,
     selectedOptionId: String?,
     optionsEnabled: Boolean,
+    formEnabled: Boolean,
 ) {
     val tokens = AgentFlowTokens.colors
     when (result.kind) {
@@ -219,7 +223,7 @@ private fun AllowedBody(
                     )
                 }
             } else {
-                GenUiFormFields(fields, values)
+                GenUiFormFields(fields, values, enabled = formEnabled)
             }
             if (result.payload.unverified.isNotEmpty() || result.payload.unverifiedOverflow > 0 || result.payload.groundingSkipped > 0) {
                 DecisionUnverifiedSection(result.payload.unverified, Modifier.fillMaxWidth(), result.payload.unverifiedOverflow, groundingSkipped = result.payload.groundingSkipped)

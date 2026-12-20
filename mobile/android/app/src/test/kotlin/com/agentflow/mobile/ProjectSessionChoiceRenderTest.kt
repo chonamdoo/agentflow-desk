@@ -17,6 +17,8 @@ import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -26,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -53,6 +56,91 @@ class ProjectSessionChoiceRenderTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    private val expressChoice = """
+        [{"blockId":"item:0","fenceIndex":0,"block":{"catalogId":"agentflow.a2ui.v1","dataModel":{"selected":""},"root":"root","surfaceId":"express-0","version":"1.0","components":[
+        {"child":"c1","component":"Card","id":"root"},
+        {"children":["c2","c3","c4","c5"],"component":"Column","id":"c1"},
+        {"component":"Text","id":"c2","text":"배포 전략 선택","variant":"h2"},
+        {"component":"Text","id":"c3","text":"주의: 프로덕션 트래픽에 즉시 반영됩니다."},
+        {"component":"ChoicePicker","id":"c4","options":[{"id":"canary","label":"카나리 배포"},{"id":"bluegreen","label":"블루그린 배포"}],"value":{"@path":"/selected"}},
+        {"action":{"event":{"context":{"selected":{"@path":"/selected"}},"name":"choice.submit"}},"child":"c6","component":"Button","id":"c5"},
+        {"component":"Text","id":"c6","text":"계속"}
+        ]}}]
+    """
+
+    private val expressForm = """
+        [{"blockId":"item:0","fenceIndex":0,"block":{"catalogId":"agentflow.a2ui.v1","dataModel":{"env":""},"root":"root","surfaceId":"express-0","version":"1.0","components":[
+        {"child":"c1","component":"Card","id":"root"},
+        {"children":["c2","c3","c4"],"component":"Column","id":"c1"},
+        {"component":"Text","id":"c2","text":"배포 정보 입력"},
+        {"component":"TextField","id":"c3","label":"대상 환경","value":{"@path":"/env"}},
+        {"action":{"event":{"name":"form.submit"}},"child":"c5","component":"Button","id":"c4"},
+        {"component":"Text","id":"c5","text":"보내기"}
+        ]}}]
+    """
+
+    @Test
+    fun compactPickerShowsWarningAndWaitsForExplicitSubmit() {
+        val submitted = mutableListOf<String>()
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(blocks = expressChoice), onChoiceSubmit = { submitted += it })
+                }
+            }
+        }
+        composeRule.onNodeWithText("배포 전략 선택\n주의: 프로덕션 트래픽에 즉시 반영됩니다.").assertIsDisplayed()
+        composeRule.onNodeWithText("계속").performScrollTo().assertIsNotEnabled()
+        optionNode("카나리 배포").performScrollTo().performClick()
+        assertTrue(submitted.isEmpty())
+        composeRule.onNodeWithText("계속").performScrollTo().performClick()
+        assertEquals(listOf("카나리 배포"), submitted)
+    }
+
+    @Test
+    fun formNeedsExplicitTextAndSubmitAndRejectsLateEdits() {
+        val submitted = mutableListOf<String>()
+        var enabled by mutableStateOf(true)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(assistantMessage(blocks = expressForm), if (enabled) { text -> submitted += text } else null)
+                }
+            }
+        }
+        composeRule.onNodeWithText("보내기").performScrollTo().assertIsNotEnabled()
+        composeRule.onNode(hasSetTextAction()).performScrollTo().performTextInput("staging-e2e")
+        assertTrue(submitted.isEmpty())
+        composeRule.onNodeWithText("보내기").performScrollTo().performClick()
+        assertEquals(listOf("배포 정보 입력\n대상 환경: staging-e2e"), submitted)
+        composeRule.runOnIdle { enabled = false }
+        composeRule.onNodeWithText("보내기").assertIsNotEnabled()
+        composeRule.onNodeWithText("staging-e2e").assertIsNotEnabled()
+        composeRule.onAllNodes(hasSetTextAction()).assertCountEquals(0)
+    }
+
+    @Test
+    fun replayedFormDoesNotGainASessionControl() {
+        val nodes = expressForm.substringAfter(""""components":""").substringBeforeLast("}}]")
+        val blocks = """[{"fenceIndex":0,"block":{"messages":[{"createSurface":{"surfaceId":"s","components":$nodes}}]}}]"""
+        val item = assistantMessage(blocks = blocks).genuiBlocks.single() as GenUiGateResult.Allowed
+        assertTrue(!item.payload.sessionInput)
+    }
+
+    @Test
+    fun unrecognizedOrAmbiguousControlsCannotSupplyASessionAction() {
+        val cases = listOf(
+            expressChoice.replace("bluegreen", "canary"),
+            expressChoice.replace("계속", "승인"),
+            expressForm.replace("form.submit", "other"),
+            expressForm.replace("대상 환경", "비밀번호"),
+        )
+        for (input in cases) {
+            val item = assistantMessage(blocks = input).genuiBlocks.single()
+            assertTrue((item as? GenUiGateResult.Allowed)?.payload?.sessionInput != true)
+        }
+    }
 
     private val blocksJson = """[{"fenceIndex":0,"block":{"kind":"choice_list","title":"적용 방식","content":{
         "options":[{"id":"a","title":"안 A"},{"id":"b","label":"안 B"},{"id":"c"}],
