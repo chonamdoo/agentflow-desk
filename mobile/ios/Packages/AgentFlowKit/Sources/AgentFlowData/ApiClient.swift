@@ -23,12 +23,125 @@ public struct ApiErrorEnvelope: Codable, Sendable {
     public let error: Detail?
 }
 
+public final class RealtimeConnectionIdStore: @unchecked Sendable {
+    private struct Entry {
+        let owner: UUID
+        let origin: String
+        let connectionId: String
+        let onInvalidate: (@Sendable () -> Void)?
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    public init() {}
+
+    public static func sanitize(_ raw: String?) -> String? {
+        guard let raw,
+              !raw.isEmpty,
+              raw.trimmingCharacters(in: .whitespacesAndNewlines) == raw,
+              raw.utf8.allSatisfy({ (0x21...0x7E).contains($0) }) else {
+            return nil
+        }
+        return raw
+    }
+
+    private static func normalizedOrigin(for url: URL) -> String? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let rawScheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !rawScheme.isEmpty,
+              !host.isEmpty else {
+            return nil
+        }
+        let scheme: String
+        switch rawScheme {
+        case "ws":
+            scheme = "http"
+        case "wss":
+            scheme = "https"
+        default:
+            scheme = rawScheme
+        }
+        let port = components.port ?? (scheme == "https" ? 443 : (scheme == "http" ? 80 : nil))
+        return "\(scheme)://\(host):\(port ?? 0)"
+    }
+
+    @discardableResult
+    public func set(
+        _ rawConnectionId: String?,
+        baseURL: URL,
+        owner: UUID,
+        onInvalidate: (@Sendable () -> Void)? = nil
+    ) -> String? {
+        let clean = Self.sanitize(rawConnectionId)
+        let origin = Self.normalizedOrigin(for: baseURL)
+        return lock.withLock {
+            entries.removeAll { $0.owner == owner }
+            guard let clean, let origin else {
+                return nil
+            }
+            entries.append(Entry(owner: owner, origin: origin, connectionId: clean, onInvalidate: onInvalidate))
+            return clean
+        }
+    }
+
+    public func connectionId(for baseURL: URL) -> String? {
+        guard let origin = Self.normalizedOrigin(for: baseURL) else {
+            return nil
+        }
+        return lock.withLock {
+            entries.last(where: { $0.origin == origin })?.connectionId
+        }
+    }
+
+    public var currentConnectionId: String? {
+        lock.withLock { entries.last?.connectionId }
+    }
+
+    public func clear(owner: UUID) {
+        lock.withLock {
+            entries.removeAll { $0.owner == owner }
+        }
+    }
+
+    public func clear(for baseURL: URL) {
+        guard let origin = Self.normalizedOrigin(for: baseURL) else {
+            return
+        }
+        let handlers: [@Sendable () -> Void] = lock.withLock {
+            let matching = entries.filter { $0.origin == origin }
+            entries.removeAll { $0.origin == origin }
+            return matching.compactMap(\.onInvalidate)
+        }
+        for handler in handlers {
+            handler()
+        }
+    }
+
+    public func clearAll() {
+        let handlers: [@Sendable () -> Void] = lock.withLock {
+            let current = entries
+            entries.removeAll()
+            return current.compactMap(\.onInvalidate)
+        }
+        for handler in handlers {
+            handler()
+        }
+    }
+}
+
 public final class AgentFlowAPIClient: Sendable {
+    public let connectionIdStore: RealtimeConnectionIdStore
     private let session: URLSession
     private let decoder: JSONDecoder
     private let encoder: JSONEncoder
 
-    public init(session: URLSession = .shared) {
+    public init(
+        session: URLSession = .shared,
+        connectionIdStore: RealtimeConnectionIdStore = RealtimeConnectionIdStore()
+    ) {
+        self.connectionIdStore = connectionIdStore
         self.session = session
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -245,6 +358,10 @@ public final class AgentFlowAPIClient: Sendable {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let bearerToken, !bearerToken.isEmpty {
             request.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+            if components.percentEncodedPath.hasPrefix("/api/"),
+               let connectionId = connectionIdStore.connectionId(for: baseURL) {
+                request.setValue(connectionId, forHTTPHeaderField: "X-AF-Connection-Id")
+            }
         }
         if let bodyData {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -299,11 +416,27 @@ public final class AgentFlowAPIClient: Sendable {
             throw DomainError.networkFailure("Invalid HTTP response")
         }
 
+        let envelope = (200..<300).contains(http.statusCode) ? nil : try? decoder.decode(ApiErrorEnvelope.self, from: data)
+        if let url = request.url,
+           request.value(forHTTPHeaderField: "Authorization") != nil,
+           url.path.hasPrefix("/api/") {
+            let trimmedCode = envelope?.error?.code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cleanCode = (trimmedCode?.isEmpty == false) ? trimmedCode : nil
+            if http.statusCode == 401 {
+                if cleanCode.map({ Self.sessionAuthErrorCodes.contains($0) }) ?? true {
+                    connectionIdStore.clear(for: url)
+                }
+            } else if http.statusCode == 403 {
+                if let cleanCode, Self.authLossForbiddenCodes.contains(cleanCode) {
+                    connectionIdStore.clear(for: url)
+                }
+            }
+        }
+
         if classifyReplyStyle, !(200..<300).contains(http.statusCode) {
             let saving = request.httpMethod == "POST" && request.url?.path.hasSuffix("/personal-assist/style/examples") == true
             throw ReplyStyleFailure(status: http.statusCode, saving: saving)
         }
-        let envelope = (200..<300).contains(http.statusCode) ? nil : try? decoder.decode(ApiErrorEnvelope.self, from: data)
 
         if classifyPersonalDraft, !(200..<300).contains(http.statusCode) {
             throw PersonalDraftFailure(status: http.statusCode, code: envelope?.error?.code)
@@ -364,6 +497,14 @@ public final class AgentFlowAPIClient: Sendable {
     }
 
     static let sessionAuthErrorCodes: Set<String> = ["unauthorized", "sign_in_required"]
+    static let authLossForbiddenCodes: Set<String> = [
+        "mobile_readonly",
+        "readonly_forbidden",
+        "forbidden_origin",
+        "token_revoked",
+        "unauthorized",
+        "sign_in_required"
+    ]
     static let roomPreExecutionConflictCodes: Set<String> = [
         "turn_seq_conflict",
         "room_not_active",

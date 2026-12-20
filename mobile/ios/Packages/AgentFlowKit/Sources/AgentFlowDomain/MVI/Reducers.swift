@@ -2890,6 +2890,7 @@ public enum ProjectSessionEffect: Sendable, Equatable {
     )
     case postInterruptSession(sessionId: String)
     case postStopSubagent(sessionId: String, itemId: String, controlId: String)
+    case clearRealtimeConnectionId
 }
 
 public struct ProjectSessionPollPolicy: Sendable, Equatable {
@@ -3552,7 +3553,7 @@ public struct ProjectSessionReducer: MviReducer {
 
         case .clearSubagentControls:
             Self.stripSubagentControlsOnly(in: &next)
-            return ReduceResult(state: next)
+            return ReduceResult(state: next, effects: [.clearRealtimeConnectionId])
 
         case .realtimeProgress(let turnId, let label):
             next.isRealtimeConnected = true
@@ -3587,7 +3588,7 @@ public struct ProjectSessionReducer: MviReducer {
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: next.sessionId, generation: next.loadGeneration)])
 
         case .resetForConnectionChange:
-            return ReduceResult(state: ProjectSessionState())
+            return ReduceResult(state: ProjectSessionState(), effects: [.clearRealtimeConnectionId])
         }
     }
 

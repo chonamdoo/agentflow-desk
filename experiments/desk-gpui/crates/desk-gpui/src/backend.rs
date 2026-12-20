@@ -1240,7 +1240,9 @@ fn install_desk_client_with_mode(
 ) -> u64 {
     let mut slot = slot.lock().expect("client slot");
     *mode_slot.lock().expect("connection mode slot") = Some(mode);
-    *slot = Some(client.clone());
+    if let Some(prev) = slot.replace(client.clone()) {
+        prev.clear_ws_connection_id();
+    }
     generation.fetch_add(1, Ordering::AcqRel) + 1
 }
 
@@ -2474,7 +2476,9 @@ impl BackendController {
         {
             let mut slot = self.client_slot.lock().expect("client slot");
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
-            slot.take();
+            if let Some(prev) = slot.take() {
+                prev.clear_ws_connection_id();
+            }
             *self
                 .connection_mode_slot
                 .lock()
@@ -9577,7 +9581,9 @@ impl BackendController {
         {
             let mut slot = self.client_slot.lock().expect("client slot");
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
-            slot.take();
+            if let Some(prev) = slot.take() {
+                prev.clear_ws_connection_id();
+            }
         }
         if let Some((_, _, handle)) = self
             .computer_stream_slot
@@ -10948,7 +10954,9 @@ pub fn map_realtime_notice_to_backend_msg(
                 Some(BackendMsg::BotScopeChanged(bot_id))
             }
         }
-        RealtimeNotice::Resynced { .. } => Some(BackendMsg::RealtimeResynced),
+        RealtimeNotice::Resynced { .. } | RealtimeNotice::ConnectionBound => {
+            Some(BackendMsg::RealtimeResynced)
+        }
         RealtimeNotice::HeartbeatAck => Some(BackendMsg::HeartbeatAck),
         RealtimeNotice::HeartbeatMissed => Some(BackendMsg::HeartbeatMissed),
         RealtimeNotice::HostModeChanged { mode, .. } => Some(BackendMsg::HostModeChanged(mode)),
@@ -14916,6 +14924,10 @@ Idle: 2
         assert!(matches!(
             map_realtime_notice_to_backend_msg(prog_notice, 3),
             Some(BackendMsg::RoomProgressEvent(ev)) if ev.room_id == "r-1" && ev.bot_id == "bot-a"
+        ));
+        assert!(matches!(
+            map_realtime_notice_to_backend_msg(RealtimeNotice::ConnectionBound, 3),
+            Some(BackendMsg::RealtimeResynced)
         ));
     }
 
