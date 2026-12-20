@@ -13,6 +13,7 @@ pub mod connectors_runtime;
 pub mod derived_sessions;
 pub mod mobile_crypto;
 pub mod mobile_parity;
+mod personal_oauth;
 pub mod qa_summary_turn;
 pub mod room_summary;
 pub mod sessions_inbox_orch;
@@ -83,6 +84,7 @@ pub type ActiveBotTurnMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::Send
 
 #[derive(Default)]
 pub struct Batch3State {
+    pub(crate) personal_oauth: personal_oauth::State,
     pub(crate) personal_reads: crate::personal_connections::ReadService,
     pub studios: Mutex<BTreeMap<String, Value>>,
     pub recipes: Mutex<BTreeMap<String, Value>>,
@@ -558,6 +560,7 @@ impl Batch3State {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn expire_oauth_sessions(&self) {
+        self.personal_oauth.expire();
         if let Ok(mut guard) = self.oauth_sessions.lock() {
             for session in guard.values_mut() {
                 session.expires_at_ms = 0;

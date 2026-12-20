@@ -79,6 +79,19 @@ impl ServerVault {
         self.inner.set_secret(key, value, mode)
     }
 
+    pub(crate) fn store_personal_grant(
+        &self,
+        id: &str,
+        value: &str,
+        remember: bool,
+    ) -> Result<(), VaultError> {
+        if remember && !self.personal_cleanup_available() {
+            return Err(VaultError::DecryptionFailed);
+        }
+        self.inner
+            .replace_protected(&format!("personal.{id}"), value, remember)
+    }
+
     /// Retrieves a secret value by key from memory.
     pub fn get_secret(&self, key: &str) -> Option<Zeroizing<String>> {
         self.inner.get_secret(key)

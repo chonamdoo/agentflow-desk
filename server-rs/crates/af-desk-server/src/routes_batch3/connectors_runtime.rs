@@ -1154,7 +1154,7 @@ pub async fn handle_connector_test(
     }
 }
 
-fn random_hex(bytes_len: usize) -> Result<String, &'static str> {
+pub(super) fn random_hex(bytes_len: usize) -> Result<String, &'static str> {
     let mut raw = vec![0u8; bytes_len];
     getrandom::fill(&mut raw).map_err(|_| "os_rng_unavailable")?;
     let mut out = String::with_capacity(bytes_len * 2);
@@ -1186,7 +1186,7 @@ fn base64url_no_pad(input: &[u8]) -> String {
     out
 }
 
-fn oauth_provider_defaults(
+pub(super) fn oauth_provider_defaults(
     kind: &str,
     include_send_scope: bool,
 ) -> Option<(&'static str, &'static str, Vec<String>)> {
@@ -1247,7 +1247,7 @@ fn oauth_provider_defaults(
     }
 }
 
-fn env_oauth_client_pair(kind: &str) -> (Option<String>, Option<String>) {
+pub(super) fn env_oauth_client_pair(kind: &str) -> (Option<String>, Option<String>) {
     for (provider, id_env, secret_env) in OAUTH_ENV_PAIRS {
         if provider == kind {
             let cid = std::env::var(id_env)
@@ -1262,6 +1262,14 @@ fn env_oauth_client_pair(kind: &str) -> (Option<String>, Option<String>) {
         }
     }
     (None, None)
+}
+
+pub(super) fn pkce() -> Result<(Zeroizing<String>, String), ()> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|_| ())?;
+    let verifier = Zeroizing::new(base64url_no_pad(&bytes));
+    let challenge = base64url_no_pad(&Sha256::digest(verifier.as_bytes()));
+    Ok((verifier, challenge))
 }
 
 pub async fn handle_connector_oauth_start(
@@ -1394,17 +1402,13 @@ pub async fn handle_connector_oauth_start(
             );
         }
     };
-    let mut verifier_bytes = [0u8; 32];
-    if getrandom::fill(&mut verifier_bytes).is_err() {
+    let Ok((code_verifier, code_challenge)) = pkce() else {
         return ctx.err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "os_rng_unavailable",
             "Failed to generate PKCE verifier",
         );
-    }
-    let code_verifier = Zeroizing::new(base64url_no_pad(&verifier_bytes));
-    let challenge_digest = Sha256::digest(code_verifier.as_bytes());
-    let code_challenge = base64url_no_pad(&challenge_digest);
+    };
 
     let redirect_uri = if mode == "loopback" {
         format!(

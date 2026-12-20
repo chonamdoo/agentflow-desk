@@ -1479,6 +1479,16 @@ async fn handle_connectors(
                 Some("sync") => {
                     return Some(connectors_runtime::handle_connector_sync(&cid, ctx).await);
                 }
+                Some(action @ ("oauth/refresh" | "oauth/revoke-preview" | "oauth/revoke")) => {
+                    return Some(super::personal_oauth::handle(ctx, &cid, action).await);
+                }
+                Some(action @ ("oauth/start" | "oauth/complete"))
+                    if serde_json::from_slice::<Value>(ctx.body).is_ok_and(|body| {
+                        body.get("personal").is_some() || body.get("session").is_some()
+                    }) =>
+                {
+                    return Some(super::personal_oauth::handle(ctx, &cid, action).await);
+                }
                 Some("oauth/start") => {
                     return Some(connectors_runtime::handle_connector_oauth_start(&cid, ctx).await);
                 }

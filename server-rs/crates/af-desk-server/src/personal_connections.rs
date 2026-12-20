@@ -200,7 +200,7 @@ pub struct ReadService {
 }
 
 impl ReadService {
-    fn clear_connection(&self, id: &str) {
+    pub(crate) fn clear_connection(&self, id: &str) {
         self.references
             .lock()
             .unwrap_or_else(|e| e.into_inner())
