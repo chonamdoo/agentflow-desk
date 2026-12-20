@@ -6,7 +6,7 @@ export type ProviderCliUpdateOutcome = z.infer<typeof ProviderCliUpdateOutcome>;
 export const ProviderCliUpdateState = z.enum(["idle", "updating"]);
 export type ProviderCliUpdateState = z.infer<typeof ProviderCliUpdateState>;
 
-export const ProviderCliUpdateTrigger = z.enum(["manual", "auto"]);
+export const ProviderCliUpdateTrigger = z.enum(["manual", "auto", "unknown"]).catch("unknown");
 export type ProviderCliUpdateTrigger = z.infer<typeof ProviderCliUpdateTrigger>;
 
 export const ProviderCliUpdateCheckStatus = z.enum([
@@ -14,8 +14,32 @@ export const ProviderCliUpdateCheckStatus = z.enum([
   "update_available",
   "unavailable",
   "unsupported_install_method",
+  "unknown",
 ]);
 export type ProviderCliUpdateCheckStatus = z.infer<typeof ProviderCliUpdateCheckStatus>;
+
+export const ProviderCliUpdateSummaryDisplayState = z
+  .enum([
+    "up_to_date",
+    "update_available",
+    "unavailable",
+    "unsupported_install_method",
+    "updating",
+    "unknown",
+  ])
+  .catch("unknown");
+export type ProviderCliUpdateSummaryDisplayState = z.infer<
+  typeof ProviderCliUpdateSummaryDisplayState
+>;
+
+export const ProviderCliUpdateSummaryItem = z.object({
+  provider: z.string(),
+  currentVersion: z.string().nullable().optional().default(null),
+  latestVersion: z.string().nullable().optional().default(null),
+  displayState: ProviderCliUpdateSummaryDisplayState,
+  checkedAt: z.string().nullable().optional().default(null),
+});
+export type ProviderCliUpdateSummaryItem = z.infer<typeof ProviderCliUpdateSummaryItem>;
 
 export const ProviderCliUpdateOutcomeDetail = z.enum([
   "upgraded",
@@ -33,7 +57,9 @@ export const ProviderCliUpdateOutcomeDetail = z.enum([
 ]);
 export type ProviderCliUpdateOutcomeDetail = z.infer<typeof ProviderCliUpdateOutcomeDetail>;
 
-export const ProviderCliUpdateFailureClass = z.enum(["transient", "permanent", "uncertain"]);
+export const ProviderCliUpdateFailureClass = z
+  .enum(["transient", "permanent", "uncertain", "unknown"])
+  .catch("unknown");
 export type ProviderCliUpdateFailureClass = z.infer<typeof ProviderCliUpdateFailureClass>;
 
 export const ProviderCliPostUpdateCheckStatus = z.enum(["passed", "degraded", "unverified"]);

@@ -406,7 +406,7 @@ pub use types::{
     RunnerConnectionStatus, RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope,
     SessionStatus, SlashCommand, SlashCommandKind, Snapshot, SnapshotFeatures,
     StartSideChatRequest, StartSideChatResponse, WsClientMessage, WsServerMessage,
-    filter_af_efforts, is_capability_available, is_capability_key_available,
+    filter_af_efforts, is_capability_available,
     resolve_capability_state,
 };
 pub use usage::{

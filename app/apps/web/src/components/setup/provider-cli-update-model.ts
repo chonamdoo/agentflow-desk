@@ -71,6 +71,7 @@ export function checkStatusLabel(
     case "unsupported_install_method":
       return "지원하지 않는 설치 방식";
     case "unavailable":
+    case "unknown":
       return "새 판 확인 불가";
   }
 }
@@ -84,6 +85,7 @@ export function checkStatusTone(checkStatus: ProviderCliUpdateCheckStatus): CliU
     case "unsupported_install_method":
       return "failed";
     case "unavailable":
+    case "unknown":
       return "idle";
   }
 }

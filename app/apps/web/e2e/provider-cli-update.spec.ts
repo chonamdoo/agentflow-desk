@@ -123,6 +123,29 @@ test.describe("provider CLI manual update (§32)", () => {
       timeout: 30_000,
     });
     await expect(page.getByTestId("provider-cli-current-version-claude")).toContainText("2.0.0");
+    await expect(page.getByTestId("provider-cli-post-check-claude")).toBeVisible({
+      timeout: 30_000,
+    });
+    await expect(page.getByTestId("provider-cli-auto-toggle-claude")).toHaveCount(0);
+
+    const updatesPayload = await page.evaluate(async () => {
+      const res = await fetch("/api/updates");
+      return res.json();
+    });
+    const claudeSummary = Array.isArray(updatesPayload?.cliUpdateSummary)
+      ? updatesPayload.cliUpdateSummary.find(
+          (item: { provider?: string }) => item.provider === "claude",
+        )
+      : null;
+    expect(claudeSummary).toBeTruthy();
+    expect(claudeSummary.currentVersion).toBe("2.0.0");
+    expect(Object.keys(claudeSummary).sort()).toEqual([
+      "checkedAt",
+      "currentVersion",
+      "displayState",
+      "latestVersion",
+      "provider",
+    ]);
 
     const callsAfter = readFileSync(callLogFile, "utf8")
       .split("\n")

@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { useClient } from "@/lib/api";
-import { isCapabilityAvailable, isCapabilityKeyAvailable } from "@/lib/capabilities";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { snapshotKey, useOptionalSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
@@ -123,7 +123,7 @@ export function ProviderCliUpdateRow({
     false,
   );
   const cliUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_update");
-  const autoUpdateAvailable = isCapabilityKeyAvailable(capabilities, "providers.cli_auto_update");
+  const autoUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_auto_update");
   const enabled = cliUpdateAvailable && installed;
 
   const { data, refetch, isFetching, error: loadError } = useProviderCliUpdate(providerId, enabled);

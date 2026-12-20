@@ -287,6 +287,48 @@ async fn real_server_provider_cli_update_polls_to_idle_and_reinstall_surfaces_ex
     assert_eq!(last.outcome, ProviderCliUpdateOutcome::Updated);
     assert_eq!(last.before_version.as_deref(), Some("1.0.0"));
     assert_eq!(last.after_version.as_deref(), Some("2.0.0"));
+    assert!(
+        completed.post_update_check.is_some(),
+        "real #1988 server must attach postUpdateCheck after manual update"
+    );
+
+    let auto_on = client
+        .set_provider_cli_auto_update("claude", true)
+        .await
+        .expect("owner PATCH /api/settings providers.cliAutoUpdate enabled=true");
+    let auto_on_state = auto_on.auto_update.expect("autoUpdate status present");
+    assert!(auto_on_state.enabled);
+    assert!(!auto_on_state.effective_enabled);
+
+    let auto_off = client
+        .set_provider_cli_auto_update("claude", false)
+        .await
+        .expect("owner PATCH /api/settings providers.cliAutoUpdate enabled=false");
+    let auto_off_state = auto_off.auto_update.expect("autoUpdate status present");
+    assert!(!auto_off_state.enabled);
+
+    let http = reqwest::Client::new();
+    let updates_resp = http
+        .get(format!("{base_url}/api/updates"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("GET /api/updates");
+    assert_eq!(updates_resp.status(), reqwest::StatusCode::OK);
+    let updates_json: serde_json::Value = updates_resp.json().await.expect("parse /api/updates");
+    let summary_items = updates_json["cliUpdateSummary"]
+        .as_array()
+        .expect("real #1984/#1996 server must include cliUpdateSummary on GET /api/updates");
+    let claude_summary = summary_items
+        .iter()
+        .find(|item| item["provider"].as_str() == Some("claude"))
+        .expect("claude item present in cliUpdateSummary");
+    assert_eq!(claude_summary["currentVersion"].as_str(), Some("2.0.0"));
+    let summary_obj = claude_summary.as_object().expect("summary object");
+    assert_eq!(summary_obj.len(), 5, "only 5 safe fields allowed");
+    assert!(!summary_obj.contains_key("executablePath"));
+    assert!(!summary_obj.contains_key("afReinstallRoots"));
+    assert!(!summary_obj.contains_key("lastUpdate"));
 
     write_fake_af_exit_78(&fake_bin, &data_dir);
     let repo_dir = tmp.path().join("demo-repo");

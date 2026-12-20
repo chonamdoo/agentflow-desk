@@ -8,7 +8,7 @@ import {
 } from "@/components/setup/provider-cli-update-model";
 import { ProviderCliUpdateRow } from "@/components/setup/provider-cli-update-row";
 import { Badge } from "@/components/ui/design-system";
-import { isCapabilityAvailable, isCapabilityKeyAvailable } from "@/lib/capabilities";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useOptionalSnapshotData, useSetupStatus, useSnapshotData } from "@/lib/queries";
 
 const DEFAULT_CLI_PROVIDER_ORDER = ["claude", "codex", "agy"] as const;
@@ -18,7 +18,7 @@ export function ProviderCliUpdatePanel() {
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const setupChecks = useSetupStatus({ staleTime: 60_000 }).data?.checks ?? [];
   const cliUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_update");
-  const autoUpdateAvailable = isCapabilityKeyAvailable(capabilities, "providers.cli_auto_update");
+  const autoUpdateAvailable = isCapabilityAvailable(capabilities, "providers.cli_auto_update");
 
   const checkById = new Map(setupChecks.map((check) => [check.id.toLowerCase(), check]));
   const rawTargets = providers.map((provider) => {

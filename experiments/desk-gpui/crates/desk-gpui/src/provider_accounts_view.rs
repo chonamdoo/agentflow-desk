@@ -12,7 +12,7 @@ use desk_protocol::{
     AccountAuthState, AccountLoginCommandResponse, CapabilityId, HostDeploymentKind,
     ProviderAccountAuthMode, ProviderAccountWithStatus, ProviderCliUpdateState,
     ProviderCliUpdateStatus, ProviderInfo, ProviderRegistry, RateLimitWindow, Snapshot,
-    is_capability_available, is_capability_key_available,
+    is_capability_available,
 };
 use gpui::{
     Div, FontWeight, Hsla, InteractiveElement, ParentElement, SharedString, Stateful, Styled, div,
@@ -412,8 +412,10 @@ impl ProviderAccountsViewState {
         self.sync_from_settings(&snap.settings);
         self.cli_update_available =
             is_capability_available(snap.capabilities.as_ref(), CapabilityId::ProvidersCliUpdate);
-        self.cli_auto_update_available =
-            is_capability_key_available(snap.capabilities.as_ref(), "providers.cli_auto_update");
+        self.cli_auto_update_available = is_capability_available(
+            snap.capabilities.as_ref(),
+            CapabilityId::ProvidersCliAutoUpdate,
+        );
         if !self.cli_update_available {
             self.cli_update_fetched_generation = None;
             self.cli_update_fetched_providers.clear();
