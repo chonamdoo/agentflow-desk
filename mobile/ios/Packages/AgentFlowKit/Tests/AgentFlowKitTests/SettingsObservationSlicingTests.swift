@@ -158,6 +158,47 @@ final class SettingsObservationSlicingTests: XCTestCase {
     }
     #endif
 
+    #if os(macOS)
+    @MainActor
+    func testConnectedAccountHeaderAppearsOnceAndStaysOutOfUpdates() throws {
+        let (connection, bots, failover) = try makeStores()
+        let settings = SettingsView(
+            connection: connection,
+            bots: bots,
+            accountFailover: failover,
+            onOpenUsage: {},
+            onOpenIncidents: {},
+            onOpenCapabilities: {},
+            onOpenResultCodes: {},
+            onOpenDesignReference: { _ in },
+            onPair: {}
+        )
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for tab in ["accounts", "cli-updates"] {
+            defaults.set(tab, forKey: "desk.accountsSubTab")
+            for focused in [true, false] {
+                let page = focused ? settings.focused(
+                    on: .accounts,
+                    router: AppRouter(),
+                    images: ImagePreferences(outcome: nil, retry: {})
+                ) : settings
+                let counter = SettingsBodyEvalCounter()
+                let view = page
+                    .defaultAppStorage(defaults)
+                    .environment(\.accountFailoverBodyObserver, AccountFailoverBodyObserver { counter.record($0) })
+                    .frame(width: 390, height: 2600)
+                let host = NSHostingController(rootView: view)
+                host.view.frame = NSRect(x: 0, y: 0, width: 390, height: 2600)
+                host.view.layoutSubtreeIfNeeded()
+                let expected = focused && tab == "cli-updates" ? 0 : 1
+                XCTAssertEqual(counter.value(for: "header"), expected, "tab=\(tab), focused=\(focused)")
+            }
+        }
+    }
+    #endif
+
     @MainActor
     func testSettingsBodyEvaluationsIsolateConnectionDevicesMcpConnectorsAndFailover() throws {
         #if os(macOS)
