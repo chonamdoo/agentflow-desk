@@ -81,9 +81,11 @@ impl Drop for ForeignOriginFixture {
     }
 }
 
+type SeenCookieLog = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
 struct AuthPortalFixture {
     port: u16,
-    seen_cookies: Arc<Mutex<Vec<(String, Option<String>)>>>,
+    seen_cookies: SeenCookieLog,
     task: JoinHandle<()>,
 }
 
@@ -501,24 +503,28 @@ async fn owner_type_field(
     assert_eq!(st, StatusCode::OK, "insert into {selector} failed: {body}");
 }
 
+struct OwnerLoginSpec<'a> {
+    bot_id: &'a str,
+    account_id: &'a str,
+    username: &'a str,
+    password: &'a str,
+    persistence_mode: &'a str,
+    ttl_secs: Option<u64>,
+}
+
 async fn perform_owner_login(
     harness: &Harness,
-    bot_id: &str,
     portal: &AuthPortalFixture,
-    account_id: &str,
-    username: &str,
-    password: &str,
-    persistence_mode: &str,
-    ttl_secs: Option<u64>,
+    spec: OwnerLoginSpec<'_>,
 ) -> Value {
     let mut start_body = json!({
-        "botId": bot_id,
+        "botId": spec.bot_id,
         "siteId": "portal-site",
-        "accountId": account_id,
+        "accountId": spec.account_id,
         "url": portal.url("/portal/items"),
-        "persistenceMode": persistence_mode,
+        "persistenceMode": spec.persistence_mode,
     });
-    if let Some(ttl) = ttl_secs {
+    if let Some(ttl) = spec.ttl_secs {
         start_body["ttlSecs"] = json!(ttl);
     }
     let (status, started) = harness
@@ -530,7 +536,7 @@ async fn perform_owner_login(
         .await;
     assert_eq!(status, StatusCode::OK, "start failed: {started}");
     assert_eq!(started["state"], "handoff_pending");
-    assert_eq!(started["accountId"], account_id);
+    assert_eq!(started["accountId"], spec.account_id);
     assert_eq!(started["origin"], portal.origin());
     let handoff_id = started["handoffId"]
         .as_str()
@@ -554,8 +560,8 @@ async fn perform_owner_login(
         .expect("controlLeaseToken")
         .to_string();
 
-    owner_type_field(harness, &handoff_id, &lease, "#username", username).await;
-    owner_type_field(harness, &handoff_id, &lease, "#password", password).await;
+    owner_type_field(harness, &handoff_id, &lease, "#username", spec.username).await;
+    owner_type_field(harness, &handoff_id, &lease, "#password", spec.password).await;
 
     let (st, _) = harness
         .req(
@@ -827,13 +833,15 @@ async fn capability_fail_closed_and_state_machine_guards() {
 
     let completed = perform_owner_login(
         &harness,
-        "bot-main",
         &portal,
-        "acct-alpha",
-        "acct-alpha",
-        "alpha-pass-1",
-        "ephemeral",
-        None,
+        OwnerLoginSpec {
+            bot_id: "bot-main",
+            account_id: "acct-alpha",
+            username: "acct-alpha",
+            password: "alpha-pass-1",
+            persistence_mode: "ephemeral",
+            ttl_secs: None,
+        },
     )
     .await;
     assert_eq!(completed["state"], "read_resumed");
@@ -963,26 +971,30 @@ async fn strict_isolation_between_two_accounts_on_one_bot_and_two_bots_on_one_ac
 
     let comp_a = perform_owner_login(
         &harness,
-        "bot-one",
         &portal,
-        "acct-alpha",
-        "acct-alpha",
-        "alpha-pass-1",
-        "ephemeral",
-        None,
+        OwnerLoginSpec {
+            bot_id: "bot-one",
+            account_id: "acct-alpha",
+            username: "acct-alpha",
+            password: "alpha-pass-1",
+            persistence_mode: "ephemeral",
+            ttl_secs: None,
+        },
     )
     .await;
     let sess_a = comp_a["webSessionId"].as_str().unwrap().to_string();
 
     let comp_b = perform_owner_login(
         &harness,
-        "bot-one",
         &portal,
-        "acct-beta",
-        "acct-beta",
-        "beta-pass-2",
-        "ephemeral",
-        None,
+        OwnerLoginSpec {
+            bot_id: "bot-one",
+            account_id: "acct-beta",
+            username: "acct-beta",
+            password: "beta-pass-2",
+            persistence_mode: "ephemeral",
+            ttl_secs: None,
+        },
     )
     .await;
     let sess_b = comp_b["webSessionId"].as_str().unwrap().to_string();
@@ -1097,13 +1109,15 @@ async fn strict_isolation_between_two_accounts_on_one_bot_and_two_bots_on_one_ac
 
     let comp_bot2 = perform_owner_login(
         &harness,
-        "bot-two",
         &portal,
-        "acct-alpha",
-        "acct-alpha",
-        "alpha-pass-1",
-        "ephemeral",
-        None,
+        OwnerLoginSpec {
+            bot_id: "bot-two",
+            account_id: "acct-alpha",
+            username: "acct-alpha",
+            password: "alpha-pass-1",
+            persistence_mode: "ephemeral",
+            ttl_secs: None,
+        },
     )
     .await;
     let sess_bot2 = comp_bot2["webSessionId"].as_str().unwrap().to_string();
@@ -1444,13 +1458,15 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
 
     let eph = perform_owner_login(
         &h1,
-        "bot-ret",
         &portal,
-        "acct-beta",
-        "acct-beta",
-        "beta-pass-2",
-        "ephemeral",
-        None,
+        OwnerLoginSpec {
+            bot_id: "bot-ret",
+            account_id: "acct-beta",
+            username: "acct-beta",
+            password: "beta-pass-2",
+            persistence_mode: "ephemeral",
+            ttl_secs: None,
+        },
     )
     .await;
     let eph_id = eph["webSessionId"].as_str().unwrap().to_string();
@@ -1482,13 +1498,15 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
 
     let retained = perform_owner_login(
         &h1,
-        "bot-ret",
         &portal,
-        "acct-alpha",
-        "acct-alpha",
-        "alpha-pass-1",
-        "retain",
-        Some(60),
+        OwnerLoginSpec {
+            bot_id: "bot-ret",
+            account_id: "acct-alpha",
+            username: "acct-alpha",
+            password: "alpha-pass-1",
+            persistence_mode: "retain",
+            ttl_secs: Some(60),
+        },
     )
     .await;
     let retained_id = retained["webSessionId"].as_str().unwrap().to_string();
@@ -1505,13 +1523,15 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
 
     let short_ttl = perform_owner_login(
         &h1,
-        "bot-ret",
         &portal,
-        "acct-beta",
-        "acct-beta",
-        "beta-pass-2",
-        "retain",
-        Some(1),
+        OwnerLoginSpec {
+            bot_id: "bot-ret",
+            account_id: "acct-beta",
+            username: "acct-beta",
+            password: "beta-pass-2",
+            persistence_mode: "retain",
+            ttl_secs: Some(1),
+        },
     )
     .await;
     let short_id = short_ttl["webSessionId"].as_str().unwrap().to_string();
@@ -1645,13 +1665,15 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
 
     let retained2 = perform_owner_login(
         &h2,
-        "bot-ret",
         &portal,
-        "acct-alpha",
-        "acct-alpha",
-        "alpha-pass-1",
-        "retain",
-        Some(60),
+        OwnerLoginSpec {
+            bot_id: "bot-ret",
+            account_id: "acct-alpha",
+            username: "acct-alpha",
+            password: "alpha-pass-1",
+            persistence_mode: "retain",
+            ttl_secs: Some(60),
+        },
     )
     .await;
     let retained2_id = retained2["webSessionId"].as_str().unwrap().to_string();
@@ -1697,13 +1719,15 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
 
     let retained3 = perform_owner_login(
         &h2,
-        "bot-ret",
         &portal,
-        "acct-alpha",
-        "acct-alpha",
-        "alpha-pass-1",
-        "retain",
-        Some(60),
+        OwnerLoginSpec {
+            bot_id: "bot-ret",
+            account_id: "acct-alpha",
+            username: "acct-alpha",
+            password: "alpha-pass-1",
+            persistence_mode: "retain",
+            ttl_secs: Some(60),
+        },
     )
     .await;
     let retained3_id = retained3["webSessionId"].as_str().unwrap().to_string();
@@ -1831,13 +1855,15 @@ async fn mobile_denied_missing_browser_and_runtime_account_switch() {
 
     let completed = perform_owner_login(
         &harness,
-        "bot-mob",
         &portal,
-        "acct-alpha",
-        "acct-alpha",
-        "alpha-pass-1",
-        "ephemeral",
-        None,
+        OwnerLoginSpec {
+            bot_id: "bot-mob",
+            account_id: "acct-alpha",
+            username: "acct-alpha",
+            password: "alpha-pass-1",
+            persistence_mode: "ephemeral",
+            ttl_secs: None,
+        },
     )
     .await;
     let session_id = completed["webSessionId"].as_str().unwrap().to_string();
@@ -1942,13 +1968,15 @@ async fn slug_alias_cannot_bypass_active_handoff_lock() {
 
     let completed = perform_owner_login(
         &harness,
-        "bot-canon-id",
         &portal,
-        "acct-alpha",
-        "acct-alpha",
-        "alpha-pass-1",
-        "ephemeral",
-        None,
+        OwnerLoginSpec {
+            bot_id: "bot-canon-id",
+            account_id: "acct-alpha",
+            username: "acct-alpha",
+            password: "alpha-pass-1",
+            persistence_mode: "ephemeral",
+            ttl_secs: None,
+        },
     )
     .await;
     let sess_id = completed["webSessionId"].as_str().unwrap().to_string();
