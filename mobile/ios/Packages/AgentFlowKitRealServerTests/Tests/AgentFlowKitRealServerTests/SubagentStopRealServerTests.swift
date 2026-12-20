@@ -217,7 +217,9 @@ final class SubagentStopRealServerTests: XCTestCase {
             )
 
             let roTokenStore = RealServerTokenStore()
-            let roProfileStore = RemoteProfileStore(tokenStore: roTokenStore)
+            let roConnectionIdStore = RealtimeConnectionIdStore()
+            let roApiClient = AgentFlowAPIClient(connectionIdStore: roConnectionIdStore)
+            let roProfileStore = RemoteProfileStore(tokenStore: roTokenStore, apiClient: roApiClient)
             let roProfile = RemoteHostProfile(
                 id: "ro-\(server.baseURL.absoluteString)",
                 label: "ReadOnly",
@@ -227,13 +229,15 @@ final class SubagentStopRealServerTests: XCTestCase {
             try await roProfileStore.saveProfile(roProfile, bearerToken: readonlyToken)
             _ = try await roProfileStore.selectProfile(id: roProfile.id)
             let roRepo = LiveAgentFlowRepository(
-                apiClient: AgentFlowAPIClient(),
+                apiClient: roApiClient,
                 profileStore: roProfileStore,
                 signer: RealServerStubSigner()
             )
 
             let stdTokenStore = RealServerTokenStore()
-            let stdProfileStore = RemoteProfileStore(tokenStore: stdTokenStore)
+            let stdConnectionIdStore = RealtimeConnectionIdStore()
+            let stdApiClient = AgentFlowAPIClient(connectionIdStore: stdConnectionIdStore)
+            let stdProfileStore = RemoteProfileStore(tokenStore: stdTokenStore, apiClient: stdApiClient)
             let stdProfile = RemoteHostProfile(
                 id: "std-\(server.baseURL.absoluteString)",
                 label: "Standard",
@@ -243,10 +247,22 @@ final class SubagentStopRealServerTests: XCTestCase {
             try await stdProfileStore.saveProfile(stdProfile, bearerToken: standardToken)
             _ = try await stdProfileStore.selectProfile(id: stdProfile.id)
             let stdRepo = LiveAgentFlowRepository(
-                apiClient: AgentFlowAPIClient(),
+                apiClient: stdApiClient,
                 profileStore: stdProfileStore,
                 signer: RealServerStubSigner()
             )
+            let stdRealtimeClient = LiveDeskRoomRealtimeClient(
+                profileStore: stdProfileStore,
+                connectionIdStore: stdConnectionIdStore
+            )
+            let realtimeTask = Task {
+                for await _ in stdRealtimeClient.streamSessionEvents(sessionId: sessionId) {
+                    if Task.isCancelled { break }
+                }
+            }
+            defer {
+                realtimeTask.cancel()
+            }
 
             _ = try await stdRepo.sendSessionMessage(sessionId: sessionId, text: "Run two parallel children", model: nil)
 
