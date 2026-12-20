@@ -618,7 +618,10 @@ impl ServerState {
             )?;
             manager.protect_port(bound_port);
             if let Some(db_ref) = db.as_ref() {
-                let _ = db_ref.expire_ephemeral_web_sessions_on_boot(manager.server_boot_id());
+                let active_ids = db_ref
+                    .reap_stale_web_sessions_on_boot(manager.server_boot_id())
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                manager.cleanup_stale_web_sessions_on_boot(&active_ids);
             }
             Some(manager)
         } else {

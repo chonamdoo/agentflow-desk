@@ -208,7 +208,7 @@ fn write_atomic_0600(path: &Path, data: &[u8]) -> Result<(), VaultError> {
 }
 
 fn pack_profile_dir(root: &Path) -> Result<Vec<u8>, VaultError> {
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut files: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
     let mut total_bytes = ARCHIVE_MAGIC.len() + 4;
     collect_profile_files(root, root, &mut files, &mut total_bytes)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -235,7 +235,7 @@ fn pack_profile_dir(root: &Path) -> Result<Vec<u8>, VaultError> {
 fn collect_profile_files(
     root: &Path,
     dir: &Path,
-    out: &mut Vec<(String, Vec<u8>)>,
+    out: &mut Vec<(String, Zeroizing<Vec<u8>>)>,
     total_bytes: &mut usize,
 ) -> Result<(), VaultError> {
     let entries = fs::read_dir(dir).map_err(|e| VaultError::IoFailure(e.to_string()))?;
@@ -247,7 +247,9 @@ fn collect_profile_files(
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
-            continue;
+            return Err(VaultError::IoFailure(
+                "non-utf8 profile entry encountered".to_string(),
+            ));
         };
         if meta.is_dir() {
             if SKIPPED_DIRS.contains(&name.as_str()) {
@@ -260,42 +262,45 @@ fn collect_profile_files(
             continue;
         }
         if out.len() >= MAX_ARCHIVE_FILES {
-            continue;
+            return Err(VaultError::IoFailure(
+                "profile file count exceeded archive limit".to_string(),
+            ));
         }
-        let Ok(rel_path) = path.strip_prefix(root) else {
-            continue;
-        };
+        let rel_path = path
+            .strip_prefix(root)
+            .map_err(|_| VaultError::IoFailure("profile path outside root".to_string()))?;
         let mut parts = Vec::new();
-        let mut valid = true;
         for comp in rel_path.components() {
             match comp {
                 Component::Normal(seg) => {
-                    let Some(s) = seg.to_str() else {
-                        valid = false;
-                        break;
-                    };
+                    let s = seg.to_str().ok_or_else(|| {
+                        VaultError::IoFailure("invalid profile segment".to_string())
+                    })?;
                     if s.is_empty() || s.contains('\\') || s.chars().any(char::is_control) {
-                        valid = false;
-                        break;
+                        return Err(VaultError::IoFailure("unsafe profile segment".to_string()));
                     }
                     parts.push(s);
                 }
                 _ => {
-                    valid = false;
-                    break;
+                    return Err(VaultError::IoFailure(
+                        "unsafe profile component".to_string(),
+                    ));
                 }
             }
         }
-        if !valid || parts.is_empty() {
-            continue;
+        if parts.is_empty() {
+            return Err(VaultError::IoFailure(
+                "empty profile relative path".to_string(),
+            ));
         }
         let rel = parts.join("/");
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
+        let bytes =
+            Zeroizing::new(fs::read(&path).map_err(|e| VaultError::IoFailure(e.to_string()))?);
         let entry_overhead = 8 + rel.len() + bytes.len();
         if total_bytes.saturating_add(entry_overhead) > MAX_ARCHIVE_BYTES {
-            continue;
+            return Err(VaultError::IoFailure(
+                "profile archive exceeded size limit".to_string(),
+            ));
         }
         *total_bytes += entry_overhead;
         out.push((rel, bytes));

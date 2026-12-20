@@ -15,7 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
-use af_vault::keystore::{InMemoryKeyStore, MasterKeyStore};
+#[cfg(any(test, feature = "test-support"))]
+use af_vault::keystore::InMemoryKeyStore;
+use af_vault::keystore::MasterKeyStore;
+#[cfg(not(any(test, feature = "test-support")))]
 use af_vault::os_keystore::OsKeyringMasterKeyStore;
 
 use http::StatusCode;
@@ -379,11 +382,12 @@ pub struct LiveBrowserManager {
 }
 
 fn default_web_session_keystore() -> Arc<dyn MasterKeyStore> {
-    let use_fake = cfg!(any(test, feature = "test-support"))
-        || std::env::var("AFDESK_TEST").as_deref() == Ok("1");
-    if use_fake {
+    #[cfg(any(test, feature = "test-support"))]
+    {
         Arc::new(InMemoryKeyStore::new())
-    } else {
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
         Arc::new(OsKeyringMasterKeyStore::new())
     }
 }
@@ -539,12 +543,53 @@ impl LiveBrowserManager {
         }
     }
 
-    pub(crate) async fn insert_active_handoff(&self, active: handoff::ActiveHandoff) {
+    pub(crate) async fn insert_active_handoff(
+        self: &Arc<Self>,
+        mut active: handoff::ActiveHandoff,
+    ) {
         let id = active.handoff_id.clone();
+        let deadline = active.deadline;
+        let manager = Arc::clone(self);
+        let id_bg = id.clone();
+        let mut shutdown_rx = self.shutdown.clone();
+        let watchdog = tokio::spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    manager.expire_active_handoff_if_due(&id_bg).await;
+                }
+                _ = shutdown_rx.changed() => {}
+            }
+        });
+        active.watchdog = Some(watchdog);
         self.active_handoffs
             .lock()
             .await
             .insert(id, Arc::new(Mutex::new(active)));
+    }
+
+    pub(crate) async fn remove_active_handoff(&self, handoff_id: &str) {
+        self.active_handoffs.lock().await.remove(handoff_id);
+    }
+
+    async fn expire_active_handoff_if_due(&self, handoff_id: &str) {
+        let Some(slot) = self.get_active_handoff(handoff_id).await else {
+            return;
+        };
+        let mut h = slot.lock().await;
+        if !h.state_machine.state().is_terminal() && h.is_expired() {
+            h.control_lease_token = None;
+            h.close_browser().await;
+            h.state_machine.timeout();
+            self.release_handoff_locks(
+                &h.bot_id,
+                &h.owner,
+                &h.canonical_origin,
+                &h.account_id,
+                &h.handoff_id,
+            );
+            drop(h);
+            self.remove_active_handoff(handoff_id).await;
+        }
     }
 
     pub(crate) async fn get_active_handoff(
@@ -571,6 +616,9 @@ impl LiveBrowserManager {
         for hid in target_ids {
             if let Some(slot) = self.get_active_handoff(&hid).await {
                 let mut h = slot.lock().await;
+                if let Some(wd) = h.watchdog.take() {
+                    wd.abort();
+                }
                 h.control_lease_token = None;
                 h.close_browser().await;
                 h.state_machine.cancel();
@@ -581,6 +629,48 @@ impl LiveBrowserManager {
                     &h.account_id,
                     &h.handoff_id,
                 );
+                drop(h);
+                self.remove_active_handoff(&hid).await;
+            }
+        }
+    }
+
+    pub fn cleanup_stale_web_sessions_on_boot(&self, active_ids: &BTreeSet<String>) {
+        let sessions_dir = self.data_dir.join("personal-web-sessions");
+        if let Ok(entries) = fs::read_dir(&sessions_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.file_type().is_symlink()
+                {
+                    continue;
+                }
+                let keep = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".vault"))
+                    .is_some_and(|sid| active_ids.contains(sid));
+                if !keep {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+        let shots_dir = self.artifacts_root.join("web-sessions");
+        if let Ok(entries) = fs::read_dir(&shots_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = fs::symlink_metadata(&path)
+                    && meta.file_type().is_symlink()
+                {
+                    continue;
+                }
+                let keep = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|sid| active_ids.contains(sid));
+                if !keep {
+                    let _ = fs::remove_dir_all(&path);
+                }
             }
         }
     }
@@ -1229,6 +1319,9 @@ impl LiveBrowserManager {
         let handoff_slots = std::mem::take(&mut *self.active_handoffs.lock().await);
         for (_, slot) in handoff_slots {
             let mut h = slot.lock().await;
+            if let Some(wd) = h.watchdog.take() {
+                wd.abort();
+            }
             h.control_lease_token = None;
             h.close_browser().await;
             let keys = handoff::collect_handoff_map_ids(

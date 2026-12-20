@@ -199,7 +199,7 @@ impl DeskDb {
             else {
                 return Ok(None);
             };
-            if existing.status == status {
+            if existing.status == "revoked" || existing.status == status {
                 return Ok(Some(existing));
             }
             let revoked_at = if status == "revoked" {
@@ -247,20 +247,30 @@ impl DeskDb {
         })
     }
 
-    pub fn expire_ephemeral_web_sessions_on_boot(
+    pub fn reap_stale_web_sessions_on_boot(
         &self,
         current_boot_id: &str,
-    ) -> Result<usize, DbError> {
+    ) -> Result<std::collections::BTreeSet<String>, DbError> {
+        let now = now_millis();
         self.with_write_tx(|tx| {
-            let changed = tx.execute(
+            tx.execute(
                 "UPDATE personal_web_sessions
                  SET status = 'expired', version = version + 1
-                 WHERE persistence_mode = 'ephemeral'
-                   AND status = 'active'
-                   AND server_boot_id <> ?1",
-                [current_boot_id],
+                 WHERE status = 'active'
+                   AND (
+                       (persistence_mode = 'ephemeral' AND server_boot_id <> ?1)
+                       OR (expires_at_ms IS NOT NULL AND expires_at_ms <= ?2)
+                   )",
+                params![current_boot_id, now],
             )?;
-            Ok(changed)
+            let mut stmt =
+                tx.prepare("SELECT session_id FROM personal_web_sessions WHERE status = 'active'")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut active = std::collections::BTreeSet::new();
+            for row in rows {
+                active.insert(row?);
+            }
+            Ok(active)
         })
     }
 }

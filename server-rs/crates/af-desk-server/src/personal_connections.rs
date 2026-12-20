@@ -123,7 +123,7 @@ pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<B
         if let Some(web_row) =
             db.mark_personal_web_session_status(&owner, &id_for_web, "revoked")?
         {
-            return Ok(RevokeOutcome::WebSession(web_row));
+            return Ok(RevokeOutcome::WebSession(Box::new(web_row)));
         }
         let mut imap_source = db.personal_connection_imap_source(&owner, &id)?;
         if db.revoke_personal_connection(&owner, &id)? {
@@ -216,7 +216,7 @@ pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<B
 }
 
 enum RevokeOutcome {
-    WebSession(af_desk_db::personal_web_sessions::PersonalWebSessionRow),
+    WebSession(Box<af_desk_db::personal_web_sessions::PersonalWebSessionRow>),
     Connector(Option<(String, String)>),
 }
 

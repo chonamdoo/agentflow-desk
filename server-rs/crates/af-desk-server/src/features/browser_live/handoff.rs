@@ -76,11 +76,12 @@ pub(crate) struct ActiveHandoff {
     pub(crate) state_machine: HandoffStateMachine,
     pub(crate) control_lease_token: Option<String>,
     pub(crate) deadline: Instant,
+    pub(crate) watchdog: Option<tokio::task::JoinHandle<()>>,
     pub(super) browser: Option<IsolatedChromeSession>,
     pub(crate) owner_inputs_dispatched: u64,
     pub(crate) non_owner_inputs_blocked: Arc<AtomicU64>,
-    pub(crate) screenshots_recorded: u64,
-    pub(crate) model_transmissions: u64,
+    pub(crate) screenshots_recorded: AtomicU64,
+    pub(crate) model_transmissions: AtomicU64,
 }
 
 impl ActiveHandoff {
@@ -227,70 +228,68 @@ fn policy_error_response(
     )
 }
 
-fn ensure_local_owner(ctx: &Batch3Context<'_>) -> Result<(), Response<Full<Bytes>>> {
+type BoxedResponse = Box<Response<Full<Bytes>>>;
+
+fn ensure_local_owner(ctx: &Batch3Context<'_>) -> Result<(), BoxedResponse> {
     if !matches!(ctx.ingress_mode, IngressMode::Local)
         || !crate::personal_access::is_install_owner(&ctx.as_batch2())
     {
-        return Err(structured_error(
+        return Err(Box::new(structured_error(
             ctx,
             StatusCode::FORBIDDEN,
             "owner_required",
             "owner_required",
             "Local owner required for direct web login handoff",
             json!({}),
-        ));
+        )));
     }
     Ok(())
 }
 
 async fn resolve_owner_identity(
     ctx: &Batch3Context<'_>,
-) -> Result<(String, String), Response<Full<Bytes>>> {
+) -> Result<(String, String), BoxedResponse> {
     let b1 = ctx.as_batch1();
     match run_db(ctx.db, |db| db.personal_install_owner(false)).await {
         Ok(Some(pair)) => Ok(pair),
-        Ok(None) => Err(structured_error(
+        Ok(None) => Err(Box::new(structured_error(
             ctx,
             StatusCode::FORBIDDEN,
             "owner_required",
             "owner_required",
             "Install owner is not registered",
             json!({}),
-        )),
-        Err(err) => Err(db_error_response(err, &b1)),
+        ))),
+        Err(err) => Err(Box::new(db_error_response(err, &b1))),
     }
 }
 
-fn parse_body<T: for<'de> Deserialize<'de>>(
-    ctx: &Batch3Context<'_>,
-) -> Result<T, Response<Full<Bytes>>> {
+fn parse_body<T: for<'de> Deserialize<'de>>(ctx: &Batch3Context<'_>) -> Result<T, BoxedResponse> {
     if ctx.raw_query.is_some() || ctx.body.len() > MAX_HANDOFF_BODY {
-        return Err(structured_error(
+        return Err(Box::new(structured_error(
             ctx,
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_input",
             "invalid_input",
             "Invalid web handoff request",
             json!({}),
-        ));
+        )));
     }
     serde_json::from_slice(ctx.body).map_err(|_| {
-        structured_error(
+        Box::new(structured_error(
             ctx,
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_input",
             "invalid_input",
             "Invalid web handoff payload",
             json!({}),
-        )
+        ))
     })
 }
 
-fn resolve_manager(
-    ctx: &Batch3Context<'_>,
-) -> Result<Arc<LiveBrowserManager>, Response<Full<Bytes>>> {
+fn resolve_manager(ctx: &Batch3Context<'_>) -> Result<Arc<LiveBrowserManager>, BoxedResponse> {
     let Some(manager) = ctx.state.live_browser() else {
-        return Err(live_error_response(
+        return Err(Box::new(live_error_response(
             LiveBrowserError::unavailable(
                 Capability::PersonalWebHandoff,
                 Reason::MissingDependency,
@@ -298,10 +297,10 @@ fn resolve_manager(
             ),
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     };
     if !manager.has_browser_binary() {
-        return Err(live_error_response(
+        return Err(Box::new(live_error_response(
             LiveBrowserError::unavailable(
                 Capability::PersonalWebHandoff,
                 Reason::MissingDependency,
@@ -309,9 +308,46 @@ fn resolve_manager(
             ),
             ctx.csp_host,
             ctx.skip_csp,
-        ));
+        )));
     }
     Ok(manager)
+}
+
+async fn verify_handoff_policy_unchanged(
+    ctx: &Batch3Context<'_>,
+    handoff: &ActiveHandoff,
+) -> Result<(), BoxedResponse> {
+    let b1 = ctx.as_batch1();
+    let bid = handoff.bot_id.clone();
+    let current = match run_db(ctx.db, move |db| db.bot_browser_policy(&bid)).await {
+        Ok(p) => p,
+        Err(err) => return Err(Box::new(db_error_response(err, &b1))),
+    };
+    let site_still_valid = current.has_read_capability
+        && parse_public_sites_from_scope_json(current.read_scope_json.as_deref())
+            .into_iter()
+            .any(|s| s == handoff.site);
+    if current.estop
+        || current.estop_epoch != handoff.estop_epoch
+        || current.policy_epoch != handoff.bot_policy_epoch
+        || current.binding_generation != handoff.bot_binding_generation
+        || !site_still_valid
+    {
+        let code = if current.estop {
+            "estop_active"
+        } else {
+            "permission_changed"
+        };
+        return Err(Box::new(structured_error(
+            ctx,
+            StatusCode::CONFLICT,
+            code,
+            code,
+            "Bot permissions or emergency stop changed during handoff",
+            json!({ "autoResumed": false, "leaseInvalidated": true }),
+        )));
+    }
+    Ok(())
 }
 
 fn is_valid_account_id(raw: &str) -> bool {
@@ -379,11 +415,11 @@ async fn launch_isolated_chrome(
 
 pub async fn handle_handoff_start(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(resp) = ensure_local_owner(ctx) {
-        return resp;
+        return *resp;
     }
     let req: HandoffStartRequest = match parse_body(ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if !is_safe_browser_id(&req.bot_id)
         || !is_safe_browser_id(&req.site_id)
@@ -400,11 +436,11 @@ pub async fn handle_handoff_start(ctx: &Batch3Context<'_>) -> Response<Full<Byte
     }
     let (owner, owner_binding) = match resolve_owner_identity(ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let manager = match resolve_manager(ctx) {
         Ok(m) => m,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let b1 = ctx.as_batch1();
@@ -567,12 +603,14 @@ pub async fn handle_handoff_start(ctx: &Batch3Context<'_>) -> Response<Full<Byte
         state_machine,
         control_lease_token: None,
         deadline,
+        watchdog: None,
         browser: None,
         owner_inputs_dispatched: 0,
         non_owner_inputs_blocked: blocked_counter,
-        screenshots_recorded: 0,
-        model_transmissions: 0,
+        screenshots_recorded: AtomicU64::new(0),
+        model_transmissions: AtomicU64::new(0),
     };
+    let bot_locked = manager.has_active_handoff_for_bot(&policy.bot_id);
     manager.insert_active_handoff(active).await;
 
     json_response_opts(
@@ -590,11 +628,11 @@ pub async fn handle_handoff_start(ctx: &Batch3Context<'_>) -> Response<Full<Byte
             "persistenceMode": req.persistence_mode.as_str(),
             "retentionTtlSecs": retention_ttl_secs,
             "controls": {
-                "botInputDisabled": true,
-                "botObservationDisabled": true,
-                "recordingDisabled": true,
-                "modelTransmissionDisabled": true,
-                "concurrentControlDisabled": true,
+                "botInputDisabled": bot_locked,
+                "botObservationDisabled": bot_locked,
+                "recordingDisabled": bot_locked,
+                "modelTransmissionDisabled": bot_locked,
+                "concurrentControlDisabled": bot_locked,
             },
             "observedAt": now_iso(),
         }),
@@ -605,11 +643,11 @@ pub async fn handle_handoff_start(ctx: &Batch3Context<'_>) -> Response<Full<Byte
 
 pub async fn handle_handoff_claim(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(resp) = ensure_local_owner(ctx) {
-        return resp;
+        return *resp;
     }
     let req: HandoffClaimRequest = match parse_body(ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if !is_safe_browser_id(&req.handoff_id) {
         return structured_error(
@@ -623,11 +661,11 @@ pub async fn handle_handoff_claim(ctx: &Batch3Context<'_>) -> Response<Full<Byte
     }
     let (owner, owner_binding) = match resolve_owner_identity(ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let manager = match resolve_manager(ctx) {
         Ok(m) => m,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let Some(slot) = manager.get_active_handoff(&req.handoff_id).await else {
@@ -675,6 +713,11 @@ pub async fn handle_handoff_claim(ctx: &Batch3Context<'_>) -> Response<Full<Byte
         );
     }
 
+    if let Err(resp) = verify_handoff_policy_unchanged(ctx, &handoff).await {
+        terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
+        return *resp;
+    }
+
     let raw_login_url = req
         .login_url
         .as_deref()
@@ -715,6 +758,8 @@ pub async fn handle_handoff_claim(ctx: &Batch3Context<'_>) -> Response<Full<Byte
         return live_error_response(err, ctx.csp_host, ctx.skip_csp);
     }
     browser.cdp.stop_screencast().await;
+    let screencast_disabled = !browser.cdp.is_screencast_active().await;
+    let bot_locked = manager.has_active_handoff_for_bot(&handoff.bot_id);
 
     let lease_token = make_control_lease_token();
     handoff.control_lease_token = Some(lease_token.clone());
@@ -736,13 +781,13 @@ pub async fn handle_handoff_claim(ctx: &Batch3Context<'_>) -> Response<Full<Byte
             "siteId": handoff.site.site_id,
             "origin": handoff.canonical_origin,
             "accountId": handoff.account_id,
-            "ownerExclusiveControl": true,
+            "ownerExclusiveControl": handoff.state_machine.state() == HandoffState::OwnerExclusiveControl,
             "controls": {
-                "botInputDisabled": true,
-                "botObservationDisabled": true,
-                "recordingDisabled": true,
-                "modelTransmissionDisabled": true,
-                "concurrentControlDisabled": true,
+                "botInputDisabled": bot_locked,
+                "botObservationDisabled": bot_locked,
+                "recordingDisabled": bot_locked && screencast_disabled,
+                "modelTransmissionDisabled": bot_locked,
+                "concurrentControlDisabled": bot_locked,
             },
             "expiresInMs": expires_in_ms,
             "observedAt": now_iso(),
@@ -754,11 +799,11 @@ pub async fn handle_handoff_claim(ctx: &Batch3Context<'_>) -> Response<Full<Byte
 
 pub async fn handle_handoff_input(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(resp) = ensure_local_owner(ctx) {
-        return resp;
+        return *resp;
     }
     let req: HandoffInputRequest = match parse_body(ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if !is_safe_browser_id(&req.handoff_id) || req.control_lease_token.trim().is_empty() {
         return structured_error(
@@ -793,11 +838,11 @@ pub async fn handle_handoff_input(ctx: &Batch3Context<'_>) -> Response<Full<Byte
 
     let (owner, owner_binding) = match resolve_owner_identity(ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let manager = match resolve_manager(ctx) {
         Ok(m) => m,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let Some(slot) = manager.get_active_handoff(&req.handoff_id).await else {
         return structured_error(
@@ -859,22 +904,9 @@ pub async fn handle_handoff_input(ctx: &Batch3Context<'_>) -> Response<Full<Byte
         );
     }
 
-    let b1 = ctx.as_batch1();
-    let bid = handoff.bot_id.clone();
-    let policy = match run_db(ctx.db, move |db| db.bot_browser_policy(&bid)).await {
-        Ok(p) => p,
-        Err(err) => return db_error_response(err, &b1),
-    };
-    if policy.estop || policy.estop_epoch != handoff.estop_epoch {
+    if let Err(resp) = verify_handoff_policy_unchanged(ctx, &handoff).await {
         terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
-        return structured_error(
-            ctx,
-            StatusCode::CONFLICT,
-            "estop_active",
-            "estop_active",
-            "Emergency stop invalidated the active login handoff",
-            json!({ "autoResumed": false, "leaseInvalidated": true }),
-        );
+        return *resp;
     }
 
     let Some(cdp) = handoff.browser.as_ref().map(|b| Arc::clone(&b.cdp)) else {
@@ -927,9 +959,39 @@ pub async fn handle_handoff_input(ctx: &Batch3Context<'_>) -> Response<Full<Byte
 
     let mut combined_paths = handoff.site.allowed_path_patterns.clone();
     combined_paths.extend(handoff.handoff_policy.login_path_patterns.iter().cloned());
-    if let Ok(Some(_)) = cdp
+    match cdp
         .enforce_only_allowed_tabs(&handoff.canonical_origin, &combined_paths)
         .await
+    {
+        Ok(Some(_)) => {
+            terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
+            return structured_error(
+                ctx,
+                StatusCode::CONFLICT,
+                "origin_mismatch",
+                "origin_mismatch",
+                "Handoff opened a tab outside the target site origin",
+                json!({ "autoResumed": false, "leaseInvalidated": true }),
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
+            return live_error_response(err, ctx.csp_host, ctx.skip_csp);
+        }
+    }
+
+    let inspection = match cdp.inspect_page().await {
+        Ok(v) => v,
+        Err(err) => {
+            terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
+            return live_error_response(err, ctx.csp_host, ctx.skip_csp);
+        }
+    };
+    let allowed_origins = vec![handoff.canonical_origin.clone()];
+    if manager
+        .validate_bot_url(&inspection.url, &allowed_origins)
+        .is_err()
     {
         terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
         return structured_error(
@@ -937,27 +999,9 @@ pub async fn handle_handoff_input(ctx: &Batch3Context<'_>) -> Response<Full<Byte
             StatusCode::CONFLICT,
             "origin_mismatch",
             "origin_mismatch",
-            "Handoff opened a tab outside the target site origin",
+            "Handoff navigated outside the target site origin",
             json!({ "autoResumed": false, "leaseInvalidated": true }),
         );
-    }
-
-    if let Ok(inspection) = cdp.inspect_page().await {
-        let allowed_origins = vec![handoff.canonical_origin.clone()];
-        if manager
-            .validate_bot_url(&inspection.url, &allowed_origins)
-            .is_err()
-        {
-            terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
-            return structured_error(
-                ctx,
-                StatusCode::CONFLICT,
-                "origin_mismatch",
-                "origin_mismatch",
-                "Handoff navigated outside the target site origin",
-                json!({ "autoResumed": false, "leaseInvalidated": true }),
-            );
-        }
     }
 
     json_response_opts(
@@ -976,11 +1020,11 @@ pub async fn handle_handoff_input(ctx: &Batch3Context<'_>) -> Response<Full<Byte
 
 pub async fn handle_handoff_complete(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(resp) = ensure_local_owner(ctx) {
-        return resp;
+        return *resp;
     }
     let req: HandoffCompleteRequest = match parse_body(ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if !is_safe_browser_id(&req.handoff_id) || req.control_lease_token.trim().is_empty() {
         return structured_error(
@@ -994,11 +1038,11 @@ pub async fn handle_handoff_complete(ctx: &Batch3Context<'_>) -> Response<Full<B
     }
     let (owner, owner_binding) = match resolve_owner_identity(ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let manager = match resolve_manager(ctx) {
         Ok(m) => m,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let Some(slot) = manager.get_active_handoff(&req.handoff_id).await else {
         return structured_error(
@@ -1061,38 +1105,9 @@ pub async fn handle_handoff_complete(ctx: &Batch3Context<'_>) -> Response<Full<B
     }
 
     let b1 = ctx.as_batch1();
-    let bid = handoff.bot_id.clone();
-    let current_policy = match run_db(ctx.db, move |db| db.bot_browser_policy(&bid)).await {
-        Ok(p) => p,
-        Err(err) => {
-            terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
-            return db_error_response(err, &b1);
-        }
-    };
-    let site_still_valid = current_policy.has_read_capability
-        && parse_public_sites_from_scope_json(current_policy.read_scope_json.as_deref())
-            .into_iter()
-            .any(|s| s == handoff.site);
-    if current_policy.estop
-        || current_policy.estop_epoch != handoff.estop_epoch
-        || current_policy.policy_epoch != handoff.bot_policy_epoch
-        || current_policy.binding_generation != handoff.bot_binding_generation
-        || !site_still_valid
-    {
+    if let Err(resp) = verify_handoff_policy_unchanged(ctx, &handoff).await {
         terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
-        let code = if current_policy.estop {
-            "estop_active"
-        } else {
-            "permission_changed"
-        };
-        return structured_error(
-            ctx,
-            StatusCode::CONFLICT,
-            code,
-            code,
-            "Bot permissions or emergency stop changed during handoff",
-            json!({ "autoResumed": false, "leaseInvalidated": true }),
-        );
+        return *resp;
     }
 
     let Some(cdp) = handoff.browser.as_ref().map(|b| Arc::clone(&b.cdp)) else {
@@ -1302,14 +1317,7 @@ pub async fn handle_handoff_complete(ctx: &Batch3Context<'_>) -> Response<Full<B
                 .await;
             if let Err(err) = snapshot_res {
                 let _ = store.delete_session_blob(&web_session_id);
-                handoff.state_machine.fail();
-                manager.release_handoff_locks(
-                    &handoff.bot_id,
-                    &handoff.owner,
-                    &handoff.canonical_origin,
-                    &handoff.account_id,
-                    &handoff.handoff_id,
-                );
+                terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
                 return protected_storage_unavailable_response(ctx, &err);
             }
             if let Some(dl) = monotonic_deadline {
@@ -1340,14 +1348,7 @@ pub async fn handle_handoff_complete(ctx: &Batch3Context<'_>) -> Response<Full<B
     let db_res = run_db(ctx.db, move |db| db.create_personal_web_session(&db_spec)).await;
     if let Err(err) = db_res {
         manager.wipe_web_session_runtime(&web_session_id).await;
-        handoff.state_machine.fail();
-        manager.release_handoff_locks(
-            &handoff.bot_id,
-            &handoff.owner,
-            &handoff.canonical_origin,
-            &handoff.account_id,
-            &handoff.handoff_id,
-        );
+        terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
         return db_error_response(err, &b1);
     }
 
@@ -1359,14 +1360,7 @@ pub async fn handle_handoff_complete(ctx: &Batch3Context<'_>) -> Response<Full<B
             db.mark_personal_web_session_status(&owner_c, &sid_c, "revoked")
         })
         .await;
-        handoff.state_machine.fail();
-        manager.release_handoff_locks(
-            &handoff.bot_id,
-            &handoff.owner,
-            &handoff.canonical_origin,
-            &handoff.account_id,
-            &handoff.handoff_id,
-        );
+        terminate_handoff(&manager, &mut handoff, TerminalReason::Fail).await;
         return structured_error(
             ctx,
             StatusCode::CONFLICT,
@@ -1377,6 +1371,9 @@ pub async fn handle_handoff_complete(ctx: &Batch3Context<'_>) -> Response<Full<B
         );
     }
 
+    if let Some(wd) = handoff.watchdog.take() {
+        wd.abort();
+    }
     manager.release_handoff_locks(
         &handoff.bot_id,
         &handoff.owner,
@@ -1384,42 +1381,41 @@ pub async fn handle_handoff_complete(ctx: &Batch3Context<'_>) -> Response<Full<B
         &handoff.account_id,
         &handoff.handoff_id,
     );
+    let completed_handoff_id = handoff.handoff_id.clone();
+    let payload = json!({
+        "ok": true,
+        "handoffId": completed_handoff_id,
+        "webSessionId": web_session_id,
+        "state": handoff.state_machine.state().as_str(),
+        "stateTrace": handoff.state_machine.trace_strings(),
+        "botId": handoff.bot_id,
+        "siteId": handoff.site.site_id,
+        "origin": final_origin,
+        "accountId": handoff.account_id,
+        "persistenceMode": handoff.persistence_mode.as_str(),
+        "expiresAtMs": expires_at_ms,
+        "leaseInvalidated": true,
+        "audit": {
+            "ownerInputsDispatched": handoff.owner_inputs_dispatched,
+            "nonOwnerInputsBlocked": handoff.non_owner_inputs_blocked.load(Ordering::SeqCst),
+            "screenshotsRecorded": handoff.screenshots_recorded.load(Ordering::SeqCst),
+            "modelTransmissions": handoff.model_transmissions.load(Ordering::SeqCst),
+        },
+        "observedAt": now_iso(),
+    });
+    drop(handoff);
+    manager.remove_active_handoff(&completed_handoff_id).await;
 
-    json_response_opts(
-        StatusCode::OK,
-        &json!({
-            "ok": true,
-            "handoffId": handoff.handoff_id,
-            "webSessionId": web_session_id,
-            "state": handoff.state_machine.state().as_str(),
-            "stateTrace": handoff.state_machine.trace_strings(),
-            "botId": handoff.bot_id,
-            "siteId": handoff.site.site_id,
-            "origin": final_origin,
-            "accountId": handoff.account_id,
-            "persistenceMode": handoff.persistence_mode.as_str(),
-            "expiresAtMs": expires_at_ms,
-            "leaseInvalidated": true,
-            "audit": {
-                "ownerInputsDispatched": handoff.owner_inputs_dispatched,
-                "nonOwnerInputsBlocked": handoff.non_owner_inputs_blocked.load(Ordering::SeqCst),
-                "screenshotsRecorded": handoff.screenshots_recorded,
-                "modelTransmissions": handoff.model_transmissions,
-            },
-            "observedAt": now_iso(),
-        }),
-        ctx.csp_host,
-        ctx.skip_csp,
-    )
+    json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
 pub async fn handle_handoff_cancel(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(resp) = ensure_local_owner(ctx) {
-        return resp;
+        return *resp;
     }
     let req: HandoffCancelRequest = match parse_body(ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if !is_safe_browser_id(&req.handoff_id) {
         return structured_error(
@@ -1433,11 +1429,11 @@ pub async fn handle_handoff_cancel(ctx: &Batch3Context<'_>) -> Response<Full<Byt
     }
     let (owner, owner_binding) = match resolve_owner_identity(ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let manager = match resolve_manager(ctx) {
         Ok(m) => m,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let Some(slot) = manager.get_active_handoff(&req.handoff_id).await else {
         return structured_error(
@@ -1485,11 +1481,11 @@ pub async fn handle_handoff_cancel(ctx: &Batch3Context<'_>) -> Response<Full<Byt
 
 pub async fn handle_handoff_read(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(resp) = ensure_local_owner(ctx) {
-        return resp;
+        return *resp;
     }
     let req: HandoffReadRequest = match parse_body(ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if !is_safe_browser_id(&req.web_session_id)
         || !is_safe_browser_id(&req.bot_id)
@@ -1511,14 +1507,20 @@ pub async fn handle_handoff_read(ctx: &Batch3Context<'_>) -> Response<Full<Bytes
     };
     let (owner, owner_binding) = match resolve_owner_identity(ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let manager = match resolve_manager(ctx) {
         Ok(m) => m,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
-    if manager.record_blocked_non_owner_input_if_handoff(&req.bot_id) {
+    let b1 = ctx.as_batch1();
+    let bid = req.bot_id.clone();
+    let policy = match run_db(ctx.db, move |db| db.bot_browser_policy(&bid)).await {
+        Ok(p) => p,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    if manager.record_blocked_non_owner_input_if_handoff(&policy.bot_id) {
         return structured_error(
             ctx,
             StatusCode::CONFLICT,
@@ -1528,13 +1530,6 @@ pub async fn handle_handoff_read(ctx: &Batch3Context<'_>) -> Response<Full<Bytes
             json!({}),
         );
     }
-
-    let b1 = ctx.as_batch1();
-    let bid = req.bot_id.clone();
-    let policy = match run_db(ctx.db, move |db| db.bot_browser_policy(&bid)).await {
-        Ok(p) => p,
-        Err(err) => return db_error_response(err, &b1),
-    };
     if policy.estop {
         return structured_error(
             ctx,
@@ -2366,11 +2361,11 @@ async fn execute_guarded_authenticated_read(
 
 pub async fn handle_handoff_end_task(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(resp) = ensure_local_owner(ctx) {
-        return resp;
+        return *resp;
     }
     let req: HandoffEndTaskRequest = match parse_body(ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if !is_safe_browser_id(&req.web_session_id) {
         return structured_error(
@@ -2384,11 +2379,11 @@ pub async fn handle_handoff_end_task(ctx: &Batch3Context<'_>) -> Response<Full<B
     }
     let (owner, _) = match resolve_owner_identity(ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let manager = match resolve_manager(ctx) {
         Ok(m) => m,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let b1 = ctx.as_batch1();
     let owner_c = owner.clone();
@@ -2440,19 +2435,19 @@ pub async fn handle_handoff_end_task(ctx: &Batch3Context<'_>) -> Response<Full<B
 
 pub async fn handle_handoff_logout(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
     if let Err(resp) = ensure_local_owner(ctx) {
-        return resp;
+        return *resp;
     }
     let req: HandoffLogoutRequest = match parse_body(ctx) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let (owner, _) = match resolve_owner_identity(ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let manager = match resolve_manager(ctx) {
         Ok(m) => m,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let b1 = ctx.as_batch1();
 
@@ -2625,7 +2620,7 @@ pub async fn handle_handoff_session_status(
         );
     }
     if let Err(resp) = ensure_local_owner(ctx) {
-        return resp;
+        return *resp;
     }
     if ctx.raw_query.is_some() || !ctx.body.is_empty() || !is_safe_browser_id(session_id) {
         return structured_error(
@@ -2639,7 +2634,7 @@ pub async fn handle_handoff_session_status(
     }
     let (owner, _) = match resolve_owner_identity(ctx).await {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let b1 = ctx.as_batch1();
     let sid = session_id.to_string();
@@ -2711,6 +2706,9 @@ async fn terminate_handoff(
     handoff: &mut ActiveHandoff,
     reason: TerminalReason,
 ) {
+    if let Some(wd) = handoff.watchdog.take() {
+        wd.abort();
+    }
     handoff.control_lease_token = None;
     handoff.close_browser().await;
     match reason {
@@ -2726,6 +2724,7 @@ async fn terminate_handoff(
         &handoff.account_id,
         &handoff.handoff_id,
     );
+    manager.remove_active_handoff(&handoff.handoff_id).await;
 }
 
 async fn expire_and_wipe_session(

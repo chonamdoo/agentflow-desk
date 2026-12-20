@@ -756,6 +756,11 @@ impl LiveCdpClient {
         Ok(())
     }
 
+    pub(super) async fn is_screencast_active(&self) -> bool {
+        let state = self.shared.lock().await;
+        state.screencast.is_some() || state.screencast_session.is_some()
+    }
+
     pub(super) async fn stop_screencast(&self) {
         let prev_session = {
             let mut state = self.shared.lock().await;

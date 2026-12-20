@@ -1193,7 +1193,7 @@ async fn mfa_cancel_disconnect_timeout_and_origin_escape_invalidate_leases_witho
         .await;
     assert_eq!(st, StatusCode::OK);
     let lease_t = c_timeout["controlLeaseToken"].as_str().unwrap().to_string();
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
     let (st, timed_out) = harness
         .req(
             Method::POST,
@@ -1202,9 +1202,38 @@ async fn mfa_cancel_disconnect_timeout_and_origin_escape_invalidate_leases_witho
         )
         .await;
     assert_eq!(st, StatusCode::CONFLICT, "{timed_out}");
-    assert_eq!(timed_out["error"]["code"], "handoff_timed_out");
+    assert_eq!(timed_out["error"]["code"], "invalid_control_lease");
     assert_eq!(timed_out["autoResumed"], false);
-    assert_eq!(timed_out["leaseInvalidated"], true);
+
+    let (st, restarted_after_watchdog) = harness
+        .req(
+            Method::POST,
+            "/api/personal-connections/handoff/start",
+            Some(json!({
+                "botId": "bot-fail",
+                "siteId": "portal-site",
+                "accountId": "acct-alpha",
+                "url": portal.url("/portal/items"),
+            })),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "watchdog must auto-release bot lock after timeout: {restarted_after_watchdog}"
+    );
+    let hid_t2 = restarted_after_watchdog["handoffId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _) = harness
+        .req(
+            Method::POST,
+            "/api/personal-connections/handoff/cancel",
+            Some(json!({ "handoffId": hid_t2 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
 
     configure_bot(
         &harness.data_dir,
@@ -1318,7 +1347,7 @@ async fn mfa_cancel_disconnect_timeout_and_origin_escape_invalidate_leases_witho
         )
         .await;
     assert_eq!(st, StatusCode::CONFLICT);
-    assert_eq!(reuse_after_cancel["error"]["code"], "handoff_invalid_state");
+    assert_eq!(reuse_after_cancel["error"]["code"], "invalid_control_lease");
 
     let (st, s_origin) = harness
         .req(
@@ -1425,6 +1454,31 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
     )
     .await;
     let eph_id = eph["webSessionId"].as_str().unwrap().to_string();
+    let (st, eph_shot_read) = h1
+        .req(
+            Method::POST,
+            "/api/personal-connections/handoff/read",
+            Some(json!({
+                "webSessionId": eph_id,
+                "botId": "bot-ret",
+                "siteId": "portal-site",
+                "accountId": "acct-beta",
+                "action": "list",
+                "url": portal.url("/portal/items"),
+                "includeScreenshot": true,
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{eph_shot_read}");
+    let eph_shot_dir = h1
+        .data_dir
+        .join("bot-browser-artifacts")
+        .join("web-sessions")
+        .join(&eph_id);
+    assert!(
+        eph_shot_dir.exists(),
+        "ephemeral screenshot dir should exist before restart"
+    );
 
     let retained = perform_owner_login(
         &h1,
@@ -1461,6 +1515,12 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
     )
     .await;
     let short_id = short_ttl["webSessionId"].as_str().unwrap().to_string();
+    let short_blob = h1
+        .data_dir
+        .join("personal-web-sessions")
+        .join(format!("{short_id}.vault"));
+    assert!(short_blob.exists());
+    tokio::time::sleep(Duration::from_millis(1200)).await;
 
     h1.shutdown().await;
 
@@ -1468,6 +1528,15 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
     h2.server.allow_test_bot_fixture_port(portal.port);
     h2.server
         .set_test_web_session_keystore(Arc::new(UnavailableKeyStore));
+
+    assert!(
+        !eph_shot_dir.exists(),
+        "ephemeral screenshot dir must be cleaned on boot before any read"
+    );
+    assert!(
+        !short_blob.exists(),
+        "expired retain blob must be cleaned on boot before any read"
+    );
 
     let (st, eph_after_restart) = h2
         .req(
@@ -1667,6 +1736,25 @@ async fn retention_protection_restart_expiry_logout_revocation_and_keystore_fail
     assert_eq!(st, StatusCode::OK, "{revoked_again}");
     assert_eq!(revoked_again["revoked"], true);
 
+    let (st, end_after_revoke) = h2
+        .req(
+            Method::POST,
+            "/api/personal-connections/handoff/end-task",
+            Some(json!({ "webSessionId": retained3_id })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{end_after_revoke}");
+
+    let (st, status_still_revoked) = h2
+        .req(
+            Method::GET,
+            &format!("/api/personal-connections/handoff/sessions/{retained3_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{status_still_revoked}");
+    assert_eq!(status_still_revoked["status"], "revoked");
+
     let (st, after_revoke) = h2
         .req(
             Method::POST,
@@ -1819,6 +1907,92 @@ async fn mobile_denied_missing_browser_and_runtime_account_switch() {
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{missing_bin}");
     assert_eq!(missing_bin["error"]["code"], "capability_unavailable");
     assert_eq!(missing_bin["error"]["reason"], "missing_dependency");
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn slug_alias_cannot_bypass_active_handoff_lock() {
+    let foreign = ForeignOriginFixture::start().await;
+    let portal = AuthPortalFixture::start(foreign.port).await;
+    let harness = Harness::start("slug-lock").await;
+    harness.server.allow_test_bot_fixture_port(portal.port);
+
+    {
+        let db = DeskDb::open(&harness.data_dir.join("agentflow.db"), None).expect("open db");
+        let _ = db.personal_install_owner(true).expect("install owner");
+        db.create_bot(&json!({
+            "botId": "bot-canon-id",
+            "slug": "bot-slug-alias",
+            "displayName": "Slugged Bot",
+            "agentHarness": "codex",
+            "subagentConfig": { "mode": "off" }
+        }))
+        .expect("create bot");
+        db.upsert_bot_capability(
+            "bot-canon-id",
+            "browser.read",
+            &json!({
+                "enabled": true,
+                "publicSites": [portal_site_policy(&portal.origin(), false, 60, 120, None)],
+            }),
+        )
+        .expect("grant browser.read");
+    }
+
+    let completed = perform_owner_login(
+        &harness,
+        "bot-canon-id",
+        &portal,
+        "acct-alpha",
+        "acct-alpha",
+        "alpha-pass-1",
+        "ephemeral",
+        None,
+    )
+    .await;
+    let sess_id = completed["webSessionId"].as_str().unwrap().to_string();
+
+    let (st, started) = harness
+        .req(
+            Method::POST,
+            "/api/personal-connections/handoff/start",
+            Some(json!({
+                "botId": "bot-canon-id",
+                "siteId": "portal-site",
+                "accountId": "acct-beta",
+                "url": portal.url("/portal/items"),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{started}");
+    let hid = started["handoffId"].as_str().unwrap().to_string();
+
+    let (st, slug_read) = harness
+        .req(
+            Method::POST,
+            "/api/personal-connections/handoff/read",
+            Some(json!({
+                "webSessionId": sess_id,
+                "botId": "bot-slug-alias",
+                "siteId": "portal-site",
+                "accountId": "acct-alpha",
+                "action": "list",
+                "url": portal.url("/portal/items"),
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{slug_read}");
+    assert_eq!(slug_read["error"]["code"], "handoff_active");
+
+    let (st, _) = harness
+        .req(
+            Method::POST,
+            "/api/personal-connections/handoff/cancel",
+            Some(json!({ "handoffId": hid })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
 
     harness.shutdown().await;
 }
