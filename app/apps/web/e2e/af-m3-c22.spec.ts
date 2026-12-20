@@ -110,6 +110,7 @@ test.describe("M3 C22 UI: global hold and multi-project badges", () => {
               {
                 run: "run-alpha-1",
                 desired: "live",
+                worktree: join(repoA, "wt", "run-alpha-1"),
                 intent_pending: false,
                 origin: "card:alpha-1",
                 request_id: "req-a1",
@@ -151,6 +152,7 @@ test.describe("M3 C22 UI: global hold and multi-project badges", () => {
               {
                 run: "run-beta-1",
                 desired: "live",
+                worktree: join(repoB, "wt", "run-beta-1"),
                 intent_pending: false,
                 origin: "card:beta-1",
                 request_id: "req-b1",

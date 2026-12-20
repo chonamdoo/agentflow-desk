@@ -63,6 +63,10 @@ async function openPermissions(page: Page, botId: string): Promise<Locator> {
   await page.getByTestId("bot-inspector").getByRole("tab", { name: "확인 기준" }).click();
   const selector = page.getByTestId("bot-write-mode-selector");
   await expect(selector).toBeVisible();
+  await page.getByTestId("bot-inspector").evaluate(async (panel) => {
+    await Promise.all(panel.getAnimations().map((animation) => animation.finished));
+    panel.scrollIntoView({ block: "start", behavior: "instant" });
+  });
   return selector;
 }
 

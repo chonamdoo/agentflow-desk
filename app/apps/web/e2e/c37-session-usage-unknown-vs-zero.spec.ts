@@ -32,11 +32,20 @@ function createFakeUsageProvider(baseDir: string): {
 } {
   const providerScript = join(baseDir, "c37-fake-provider.mjs");
   const providerSource = [
+    'import { createInterface } from "node:readline";',
     "const args = process.argv.slice(2);",
-    'const joined = args.join(" ");',
     'if (args.includes("--version") || args.includes("-v")) {',
     '  process.stdout.write("1.0.0-c37-stub\\n");',
     "  process.exit(0);",
+    "}",
+    'let joined = args.join(" ");',
+    'if (args.includes("--input-format") && args.includes("stream-json")) {',
+    "  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });",
+    "  for await (const line of input) {",
+    "    joined += line;",
+    "    break;",
+    "  }",
+    "  process.stdin.pause();",
     "}",
     'if (joined.includes("[USAGE:unknown]")) {',
     "  process.stdout.write(",
@@ -94,15 +103,7 @@ function createFakeUsageProvider(baseDir: string): {
     '    }) + "\\n",',
     "  );",
     "} else {",
-    "  process.stdout.write(",
-    "    JSON.stringify({",
-    '      type: "result",',
-    '      subtype: "success",',
-    "      is_error: false,",
-    '      session_id: "c37-claude-default",',
-    '      result: "default ok",',
-    '    }) + "\\n",',
-    "  );",
+    '  throw new Error("missing C37 usage marker");',
     "}",
   ].join("\n");
   writeFileSync(providerScript, `${providerSource}\n`, "utf8");
