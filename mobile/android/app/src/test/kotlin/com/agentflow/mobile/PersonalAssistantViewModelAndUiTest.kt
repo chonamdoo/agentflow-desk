@@ -1,0 +1,536 @@
+package com.agentflow.mobile
+
+import android.net.Uri
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.unit.Density
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.BusyInterval
+import com.agentflow.mobile.core.model.DeviceCalendarOption
+import com.agentflow.mobile.core.model.DevicePermissionStatus
+import com.agentflow.mobile.core.model.DevicePresenceState
+import com.agentflow.mobile.core.model.DeviceRespondOutcome
+import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.PendingDeviceQueryRequest
+import com.agentflow.mobile.core.model.PersonalAccessPolicy
+import com.agentflow.mobile.core.model.PersonalActionKind
+import com.agentflow.mobile.core.model.PersonalActionState
+import com.agentflow.mobile.core.model.PersonalActionSummaryModel
+import com.agentflow.mobile.core.model.PersonalAssistCapabilities
+import com.agentflow.mobile.core.model.PersonalAssistOverview
+import com.agentflow.mobile.core.model.PersonalConnectionAccessStatus
+import com.agentflow.mobile.core.model.PersonalContactField
+import com.agentflow.mobile.core.model.PersonalDeviceScope
+import com.agentflow.mobile.core.model.PersonalQueryKind
+import com.agentflow.mobile.core.model.PersonalWebHandoffState
+import com.agentflow.mobile.core.model.PersonalWebHandoffStatusModel
+import com.agentflow.mobile.core.model.SelectedContactShare
+import com.agentflow.mobile.domain.repository.PersonalAssistRepository
+import com.agentflow.mobile.domain.repository.PersonalAssistResult
+import com.agentflow.mobile.personal.CalendarBusyReadResult
+import com.agentflow.mobile.personal.DeviceCalendarBusyProvider
+import com.agentflow.mobile.personal.DeviceSelectedContactReader
+import com.agentflow.mobile.personal.SelectedContactReadResult
+import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
+import com.agentflow.mobile.viewmodel.DeviceConsentPreview
+import com.agentflow.mobile.viewmodel.PersonalAssistantUiState
+import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
+import java.time.Instant
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
+class PersonalAssistantViewModelAndUiTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private val testDispatcher = StandardTestDispatcher()
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    private class FakeCalendarProvider : DeviceCalendarBusyProvider {
+        var granted: Boolean = true
+        var calendars: List<DeviceCalendarOption> = listOf(
+            DeviceCalendarOption(1L, "업무 캘린더", "work@example.com"),
+        )
+        var readResult: CalendarBusyReadResult = CalendarBusyReadResult.Success(
+            listOf(BusyInterval("2026-12-20T01:00:00Z", "2026-12-20T02:00:00Z")),
+        )
+
+        override fun hasCalendarPermission(): Boolean = granted
+        override fun listCalendars(): List<DeviceCalendarOption> = if (granted) calendars else emptyList()
+        override fun readBusyIntervals(
+            calendarIds: Set<Long>,
+            windowStartIso: String,
+            windowEndIso: String,
+            previouslyGranted: Boolean,
+        ): CalendarBusyReadResult = readResult
+    }
+
+    private class FakeContactReader : DeviceSelectedContactReader {
+        var result: SelectedContactReadResult = SelectedContactReadResult.Success(
+            SelectedContactShare(mapOf(PersonalContactField.DISPLAY_NAME to "홍길동")),
+        )
+
+        override fun readSelectedContact(
+            contactUri: Uri?,
+            allowedFields: List<PersonalContactField>,
+        ): SelectedContactReadResult = result
+    }
+
+    private class FakePersonalAssistRepository : PersonalAssistRepository {
+        var scope: String = MobileScope.MOBILE_STANDARD.wire
+        var capabilities: PersonalAssistCapabilities = PersonalAssistCapabilities(
+            verified = true,
+            connectorRead = true,
+            webRead = true,
+            webHandoff = true,
+            deviceQuery = true,
+            action = true,
+        )
+        var pendingQueries: List<PendingDeviceQueryRequest> = emptyList()
+        var actions: List<PersonalActionSummaryModel> = emptyList()
+        var respondGate: CompletableDeferred<Unit>? = null
+        var respondCalls: Int = 0
+        var approveCalls: Int = 0
+        var pendingFetchCalls: Int = 0
+        val presenceOnlineHistory = mutableListOf<Boolean>()
+        var approveResult: PersonalAssistResult<PersonalActionSummaryModel>? = null
+        var handoffResult: PersonalAssistResult<PersonalWebHandoffStatusModel> =
+            PersonalAssistResult.OwnerHostRequired(PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE)
+        private val invalidationListeners = mutableListOf<() -> Unit>()
+
+        fun triggerInvalidation() {
+            invalidationListeners.toList().forEach { it() }
+        }
+
+        override fun onHostInvalidated(listener: () -> Unit): () -> Unit {
+            invalidationListeners += listener
+            return { invalidationListeners -= listener }
+        }
+
+        override suspend fun fetchOverview(): PersonalAssistResult<PersonalAssistOverview> =
+            PersonalAssistResult.Success(
+                PersonalAssistOverview(
+                    capabilities = capabilities,
+                    connections = listOf(
+                        PersonalConnectionAccessStatus(
+                            connectionId = "conn-1",
+                            kind = "gmail",
+                            label = "업무 메일",
+                            state = "connected",
+                            canRead = true,
+                            canApprove = MobileScope.isMobileOwner(scope),
+                            blockReason = if (MobileScope.isMobileOwner(scope)) null else "보기 전용 차단",
+                        ),
+                    ),
+                    activeScope = scope,
+                    estopActive = false,
+                    hostMode = HostMode.NORMAL,
+                    webHandoffStatus = PersonalAccessPolicy.defaultMobileHandoffStatus(capabilities),
+                ),
+            )
+
+        override suspend fun updateDevicePresence(
+            online: Boolean,
+            supportedKinds: List<PersonalQueryKind>,
+            ttlSecs: Long,
+        ): PersonalAssistResult<DevicePresenceState> {
+            presenceOnlineHistory += online
+            return PersonalAssistResult.Success(
+                DevicePresenceState("dev-1", online, supportedKinds),
+            )
+        }
+
+        override suspend fun fetchPendingDeviceQueries(): PersonalAssistResult<List<PendingDeviceQueryRequest>> {
+            pendingFetchCalls += 1
+            return PersonalAssistResult.Success(pendingQueries)
+        }
+
+        override suspend fun respondToDeviceQuery(
+            request: PendingDeviceQueryRequest,
+            accepted: Boolean,
+            busyIntervals: List<BusyInterval>?,
+            selectedContact: SelectedContactShare?,
+        ): PersonalAssistResult<DeviceRespondOutcome> {
+            respondCalls += 1
+            respondGate?.await()
+            return PersonalAssistResult.Success(
+                DeviceRespondOutcome(
+                    recorded = true,
+                    requestId = request.requestId,
+                    status = if (accepted) "accepted" else "denied",
+                ),
+            )
+        }
+
+        override suspend fun listPersonalActions(): PersonalAssistResult<List<PersonalActionSummaryModel>> =
+            PersonalAssistResult.Success(actions)
+
+        override suspend fun getPersonalAction(actionId: String): PersonalAssistResult<PersonalActionSummaryModel> {
+            val found = actions.firstOrNull { it.actionId == actionId }
+                ?: return PersonalAssistResult.Failure("not found")
+            return PersonalAssistResult.Success(found)
+        }
+
+        override suspend fun approvePersonalAction(
+            action: PersonalActionSummaryModel,
+        ): PersonalAssistResult<PersonalActionSummaryModel> {
+            approveCalls += 1
+            return approveResult ?: PersonalAssistResult.Success(
+                action.copy(
+                    effectiveState = PersonalActionState.APPROVED_AWAITING_EXECUTE,
+                    approvedAt = 1800000001000L,
+                    approvedDevice = "mobile:dev-1",
+                ),
+            )
+        }
+
+        override suspend fun rejectPersonalAction(
+            actionId: String,
+            reason: String?,
+        ): PersonalAssistResult<PersonalActionSummaryModel> {
+            val found = actions.first { it.actionId == actionId }
+            return PersonalAssistResult.Success(
+                found.copy(
+                    rawState = "rejected",
+                    effectiveState = PersonalActionState.REJECTED,
+                ),
+            )
+        }
+
+        override suspend fun executePersonalAction(
+            action: PersonalActionSummaryModel,
+        ): PersonalAssistResult<PersonalActionSummaryModel> = PersonalAssistResult.Success(action)
+
+        override suspend fun fetchWebHandoffSessionStatus(
+            sessionId: String,
+        ): PersonalAssistResult<PersonalWebHandoffStatusModel> = handoffResult
+    }
+
+    private fun futureIso(): String = Instant.now().plusSeconds(600).toString()
+
+    private fun sampleCalendarRequest() = PendingDeviceQueryRequest(
+        requestId = "req-cal-1",
+        deviceId = "dev-1",
+        botId = "bot-pa",
+        conversationId = "conv-1",
+        queryKind = PersonalQueryKind.CALENDAR_BUSY,
+        scope = PersonalDeviceScope.CalendarBusy(
+            timeZone = "Asia/Seoul",
+            startIso = "2026-12-20T09:00:00+09:00",
+            endIso = "2026-12-20T18:00:00+09:00",
+        ),
+        expiresAtIso = futureIso(),
+        permissionVersion = 1L,
+    )
+
+    private fun sampleAction(
+        state: String = "pending_approval",
+        approvedAt: Long? = null,
+        approvedDevice: String? = null,
+    ) = PersonalActionSummaryModel(
+        actionId = "act-1",
+        approvalId = "apr-1",
+        owner = "owner-1",
+        deviceScope = "any_owner_device",
+        botId = "bot-pa",
+        conversationId = "conv-1",
+        connectionId = "conn-1",
+        connectorId = "ext-1",
+        serviceKind = "gmail",
+        accountId = "alice@example.com",
+        actionKind = PersonalActionKind.MAIL_SEND,
+        rawState = state,
+        effectiveState = PersonalActionState.resolve(state, approvedAt),
+        canonicalPayloadSha256 = "sha-1",
+        effectFingerprint = "fp-1",
+        effectId = "eff-1",
+        permissionVersion = 1L,
+        policyEpoch = 1L,
+        expiresAtEpochMs = 1900000000000L,
+        confirmRepeat = false,
+        targetRef = "bob@example.com",
+        previewSummary = "받는 사람: bob@example.com",
+        approvedAt = approvedAt,
+        approvedBy = null,
+        approvedDevice = approvedDevice,
+        completedAt = null,
+        outcomeCode = null,
+        externalRef = null,
+        createdAt = 1800000000000L,
+        updatedAt = 1800000000000L,
+    )
+
+    @Test
+    fun distinguishesOsPermissionStatesAndDiscardsOnRevocationOrBackground() = runTest {
+        val repo = FakePersonalAssistRepository()
+        val cal = FakeCalendarProvider().apply { granted = false }
+        val contact = FakeContactReader()
+        val vm = PersonalAssistantViewModel(repo, cal, contact).apply {
+            ioDispatcher = testDispatcher
+        }
+
+        vm.onCalendarPermissionResult(granted = false, restricted = false)
+        assertEquals(DevicePermissionStatus.DENIED, vm.state.value.calendarPermissionStatus)
+
+        vm.onCalendarPermissionResult(granted = false, restricted = true)
+        assertEquals(DevicePermissionStatus.RESTRICTED_LIMITED, vm.state.value.calendarPermissionStatus)
+
+        cal.granted = true
+        vm.onCalendarPermissionResult(granted = true)
+        advanceUntilIdle()
+        assertEquals(DevicePermissionStatus.GRANTED, vm.state.value.calendarPermissionStatus)
+
+        val req = sampleCalendarRequest()
+        repo.pendingQueries = listOf(req)
+        vm.refreshAll()
+        advanceUntilIdle()
+
+        vm.toggleCalendarSelection(1L)
+        assertTrue(vm.state.value.selectedCalendarIds.isEmpty())
+        vm.prepareCalendarConsentPreview(req)
+        advanceUntilIdle()
+        assertNull(vm.state.value.consentPreview)
+
+        vm.toggleCalendarSelection(1L)
+        vm.prepareCalendarConsentPreview(req)
+        advanceUntilIdle()
+        assertNotNull(vm.state.value.consentPreview)
+        assertEquals(0, repo.respondCalls)
+
+        cal.granted = false
+        vm.onCalendarPermissionResult(granted = false)
+        assertEquals(DevicePermissionStatus.GRANTED_THEN_REVOKED, vm.state.value.calendarPermissionStatus)
+        assertNull(vm.state.value.consentPreview)
+
+        cal.granted = true
+        vm.onCalendarPermissionResult(granted = true)
+        advanceUntilIdle()
+        vm.prepareCalendarConsentPreview(req)
+        advanceUntilIdle()
+        assertNotNull(vm.state.value.consentPreview)
+        val gate = CompletableDeferred<Unit>()
+        repo.respondGate = gate
+        vm.confirmShareConsent()
+        advanceUntilIdle()
+
+        vm.onAppBackgrounded()
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertNull(vm.state.value.consentPreview)
+        assertTrue(vm.state.value.busyQueryRequestIds.isEmpty())
+        assertTrue(repo.presenceOnlineHistory.contains(false))
+
+        repo.triggerInvalidation()
+        assertFalse(vm.state.value.connected)
+        assertEquals(DevicePermissionStatus.OFFLINE, vm.state.value.calendarPermissionStatus)
+    }
+
+    @Test
+    fun readOnlyBlocksAllSharesAndApprovalsAndTwoDeviceConverges() = runTest {
+        val repo = FakePersonalAssistRepository().apply {
+            scope = MobileScope.MOBILE_READONLY.wire
+            pendingQueries = listOf(sampleCalendarRequest())
+            actions = listOf(sampleAction())
+        }
+        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader()).apply {
+            ioDispatcher = testDispatcher
+        }
+        vm.refreshAll()
+        advanceUntilIdle()
+
+        assertFalse(vm.state.value.canShareDeviceData)
+        vm.prepareCalendarConsentPreview(sampleCalendarRequest())
+        assertNull(vm.state.value.consentPreview)
+        vm.approveActionAfterBiometric(sampleAction())
+        advanceUntilIdle()
+        assertEquals(0, repo.respondCalls)
+        assertEquals(0, repo.approveCalls)
+
+        repo.scope = MobileScope.MOBILE_STANDARD.wire
+        val resolvedOnOther = sampleAction(
+            state = "pending_approval",
+            approvedAt = 1800000005000L,
+            approvedDevice = "mobile:other-device",
+        )
+        repo.approveResult = PersonalAssistResult.AlreadyDecided(
+            message = "다른 기기에서 이미 처리되었습니다 (승인됨).",
+            latestAction = resolvedOnOther,
+        )
+        vm.refreshAll()
+        advanceUntilIdle()
+
+        vm.approveActionAfterBiometric(sampleAction())
+        advanceUntilIdle()
+        assertEquals(1, vm.state.value.actions.size)
+        assertEquals(PersonalActionState.APPROVED_AWAITING_EXECUTE, vm.state.value.actions[0].effectiveState)
+        assertEquals("mobile:other-device", vm.state.value.actions[0].approvedDevice)
+    }
+
+    @Test
+    fun webHandoffRefreshNeverMarksAuthVerifiedLocally() = runTest {
+        val repo = FakePersonalAssistRepository()
+        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader())
+        vm.refreshAll()
+        advanceUntilIdle()
+
+        vm.updateWebHandoffSessionInput("ws-1")
+        vm.refreshWebHandoffStatus()
+        advanceUntilIdle()
+
+        val status = vm.state.value.webHandoffStatus
+        assertEquals(PersonalWebHandoffState.OWNER_HOST_REQUIRED, status.state)
+        assertFalse(status.supportsDirectHandoffOnDevice)
+        assertTrue(status.guidance.contains("소유자 컴퓨터 화면"))
+    }
+
+    @Test
+    fun backgroundThenForegroundResumesPollingAndRepublishesOnlinePresence() = runTest {
+        val repo = FakePersonalAssistRepository().apply {
+            pendingQueries = listOf(sampleCalendarRequest())
+        }
+        val vm = PersonalAssistantViewModel(repo, FakeCalendarProvider(), FakeContactReader()).apply {
+            ioDispatcher = testDispatcher
+        }
+
+        vm.onScreenVisible()
+        runCurrent()
+        assertEquals(listOf(true), repo.presenceOnlineHistory)
+        val fetchesBeforeBackground = repo.pendingFetchCalls
+
+        vm.onAppBackgrounded()
+        runCurrent()
+        assertEquals(listOf(true, false), repo.presenceOnlineHistory)
+
+        vm.onAppForegrounded()
+        runCurrent()
+        assertEquals(listOf(true, false, true), repo.presenceOnlineHistory)
+
+        advanceTimeBy(3_500L)
+        runCurrent()
+        assertTrue(repo.pendingFetchCalls > fetchesBeforeBackground + 1)
+
+        vm.onScreenHidden()
+    }
+
+    @Test
+    fun composeScreenRendersConsentPreviewReadOnlyLockResolvedActionAndLargeFont() {
+        val req = sampleCalendarRequest()
+        val resolvedAction = sampleAction(
+            state = "pending_approval",
+            approvedAt = 1800000005000L,
+            approvedDevice = "mobile:other-device",
+        )
+        val uiState = PersonalAssistantUiState(
+            connected = true,
+            activeScope = MobileScope.MOBILE_READONLY.wire,
+            capabilities = PersonalAssistCapabilities(
+                verified = true,
+                connectorRead = true,
+                webHandoff = true,
+                deviceQuery = true,
+                action = true,
+            ),
+            pendingDeviceQueries = listOf(req),
+            consentPreview = DeviceConsentPreview.CalendarBusy(
+                request = req,
+                selectedCalendars = listOf(DeviceCalendarOption(1L, "업무 캘린더", "work@example.com")),
+                intervals = listOf(BusyInterval("2026-12-20T01:00:00Z", "2026-12-20T02:00:00Z")),
+            ),
+            actions = listOf(resolvedAction),
+            webHandoffStatus = PersonalWebHandoffStatusModel(
+                sessionId = "ws-1",
+                botId = "bot-pa",
+                siteId = "site-1",
+                origin = "https://portal.example.com",
+                accountId = "acct-1",
+                persistenceMode = "ephemeral",
+                state = PersonalWebHandoffState.OWNER_HOST_REQUIRED,
+                supportsDirectHandoffOnDevice = false,
+                guidance = PersonalAccessPolicy.OWNER_HOST_HANDOFF_GUIDANCE,
+            ),
+        )
+
+        composeRule.setContent {
+            val baseDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = baseDensity.density, fontScale = 1.6f),
+            ) {
+                AgentFlowTheme {
+                    PersonalAssistantScreen(
+                        state = uiState,
+                        onRefresh = {},
+                        onCalendarPermissionResult = {},
+                        onToggleCalendar = {},
+                        onPrepareCalendarPreview = {},
+                        onPrepareContactPreview = { _, _ -> },
+                        onConfirmShareConsent = {},
+                        onCancelConsentPreview = {},
+                        onDenyDeviceQuery = {},
+                        onRequestBiometricForAction = {},
+                        onRejectAction = {},
+                        onWebHandoffSessionInputChange = {},
+                        onRefreshWebHandoffStatus = {},
+                        onBack = {},
+                    )
+                }
+            }
+        }
+
+        val list = composeRule.onNodeWithTag("personal_assistant_screen")
+        list.performScrollToNode(hasTestTag("personal_scope_lock_notice"))
+        composeRule.onNodeWithTag("personal_scope_lock_notice").assertIsDisplayed()
+        list.performScrollToNode(hasTestTag("personal_consent_preview_card"))
+        composeRule.onNodeWithTag("personal_consent_preview_card").assertIsDisplayed()
+        composeRule.onAllNodesWithText("bot-pa").onFirst().assertIsDisplayed()
+        composeRule.onNodeWithTag("personal_confirm_share_button").assertIsNotEnabled()
+        list.performScrollToNode(hasTestTag("personal_action_card_act-1"))
+        composeRule.onNodeWithTag("personal_action_resolved_act-1").assertIsDisplayed()
+        composeRule.onAllNodesWithTag("personal_approve_action_act-1").assertCountEquals(0)
+        list.performScrollToNode(hasTestTag("personal_web_handoff_card"))
+        composeRule.onNodeWithTag("personal_web_handoff_guidance").assertIsDisplayed()
+    }
+}

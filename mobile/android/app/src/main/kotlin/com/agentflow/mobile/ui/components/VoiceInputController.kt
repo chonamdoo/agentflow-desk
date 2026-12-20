@@ -28,6 +28,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,6 +38,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -64,6 +66,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -73,6 +77,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -82,11 +87,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 internal sealed interface VoiceInputState {
     data class Idle(val notice: String? = null) : VoiceInputState
@@ -227,6 +236,16 @@ internal fun createSpeechRecognizerIntent(languageTag: String): Intent =
         .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
 
+internal data class VoiceDestination(
+    val hostId: String?,
+    val baseUrl: String?,
+    val pairedAt: Long?,
+    val session: String,
+    val target: String,
+    val context: List<String?>,
+    val reply: com.agentflow.mobile.core.model.RoomReplyTarget?,
+)
+
 @Stable
 internal class VoiceInputController(
     private val context: Context?,
@@ -273,12 +292,23 @@ internal class VoiceInputController(
     var state: VoiceInputState by mutableStateOf(VoiceInputState.Idle())
         private set
 
+    var finishing by mutableStateOf(false)
+        private set
+    var pendingSend: String? by mutableStateOf(null)
+        private set
+    private var destination: VoiceDestination? = null
+    private var sendWhenReady = false
     private var activeRecognizer: SpeechRecognizer? = null
     private var shouldShowRationaleBeforeRequest: Boolean = false
     private var intentTokenCounter: Long = 0L
 
     init {
         if (locked) savedPendingIntentToken.longValue = 0L
+    }
+
+    fun bindDestination(value: VoiceDestination) {
+        if (destination != null && value != destination) stopListening()
+        destination = value
     }
 
     fun setLocked(value: Boolean) {
@@ -331,13 +361,59 @@ internal class VoiceInputController(
             return
         }
         savedPendingIntentToken.longValue = 0L
-        if (resultCode == Activity.RESULT_OK && spoken.isNotBlank()) {
-            emitText(mergeVoiceTranscript(savedBaseText.value, spoken))
+        completeSpeech(if (resultCode == Activity.RESULT_OK) spoken else "")
+    }
+
+    fun finishDictation(send: Boolean) {
+        if (locked || !state.isListening || finishing) return
+        finishing = true
+        sendWhenReady = send
+        try {
+            activeRecognizer?.stopListening()
+        } catch (_: RuntimeException) {
+            stopListening()
+            state = VoiceInputState.Error("음성 입력을 마치지 못했어요. 다시 시도해 주세요.")
         }
+    }
+
+    fun expireFinish() {
+        if (!finishing) return
+        stopListening()
+        state = VoiceInputState.Error("음성 변환 시간이 초과됐어요. 다시 시도해 주세요.")
+    }
+
+    private fun completeSpeech(spoken: String) {
+        val send = sendWhenReady
+        clearFinish()
         state = VoiceInputState.Idle()
+        if (locked || readCurrentText() != savedBaseText.value) return
+        if (spoken.isBlank()) {
+            if (send) state = VoiceInputState.Idle("음성이 들리지 않았어요. 다시 말씀해 주세요.")
+            return
+        }
+        val merged = mergeVoiceTranscript(savedBaseText.value, spoken)
+        emitText(merged)
+        if (send) pendingSend = merged
+    }
+
+    fun consumeSend(value: String, current: VoiceDestination): Boolean {
+        if (destination != current || pendingSend != value) return false
+        pendingSend = null
+        return true
+    }
+
+    fun discardSend() {
+        sendWhenReady = false
+        pendingSend = null
+    }
+
+    private fun clearFinish() {
+        finishing = false
+        discardSend()
     }
 
     fun stopListening() {
+        clearFinish()
         savedPendingIntentToken.longValue = 0L
         destroyRecognizer()
         if (state.isListening) {
@@ -346,6 +422,7 @@ internal class VoiceInputController(
     }
 
     fun onLifecycleStop() {
+        clearFinish()
         destroyRecognizer()
         if (state.isListening) {
             state = VoiceInputState.Idle()
@@ -353,9 +430,6 @@ internal class VoiceInputController(
     }
 
     fun cancelForManualEdit() {
-        if (!state.isListening) {
-            return
-        }
         stopListening()
     }
 
@@ -382,11 +456,13 @@ internal class VoiceInputController(
     }
 
     fun release() {
+        clearFinish()
         destroyRecognizer()
     }
 
     private fun startRecognitionSession() {
         if (locked) return
+        clearFinish()
         destroyRecognizer()
         savedPendingIntentToken.longValue = 0L
         savedBaseText.value = readCurrentText()
@@ -458,6 +534,7 @@ internal class VoiceInputController(
                         return
                     }
                     destroyRecognizer(expected = recognizer)
+                    clearFinish()
                     state = mapSpeechRecognizerError(error)
                 }
 
@@ -469,11 +546,8 @@ internal class VoiceInputController(
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
                         .orEmpty()
-                    if (spoken.isNotBlank()) {
-                        emitText(mergeVoiceTranscript(savedBaseText.value, spoken))
-                    }
                     destroyRecognizer(expected = recognizer)
-                    state = VoiceInputState.Idle()
+                    completeSpeech(spoken)
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
@@ -485,7 +559,6 @@ internal class VoiceInputController(
                         ?.firstOrNull()
                         .orEmpty()
                     if (spoken.isNotBlank()) {
-                        emitText(mergeVoiceTranscript(savedBaseText.value, spoken))
                         state = VoiceInputState.Listening(partialText = spoken)
                     }
                 }
@@ -577,6 +650,7 @@ internal fun rememberVoiceInputController(
     }
 
     DisposableEffect(controller, lifecycleOwner) {
+        controllerRef[0] = controller
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 controller.onLifecycleStop()
@@ -584,6 +658,7 @@ internal fun rememberVoiceInputController(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            controllerRef[0] = null
             lifecycleOwner.lifecycle.removeObserver(observer)
             controller.release()
         }
@@ -682,71 +757,101 @@ internal fun VoiceMicButton(
 }
 
 @Composable
-internal fun VoiceListeningStrip(
-    visible: Boolean,
-    onStop: () -> Unit,
-    modifier: Modifier = Modifier,
+internal fun RowScope.VoiceToolbar(
+    finishing: Boolean,
+    running: Boolean,
+    stopping: Boolean,
+    onCancel: () -> Unit,
+    onFinish: (Boolean) -> Unit,
+    onStop: (() -> Unit)?,
 ) {
-    val tokens = AgentFlowTokens.colors
-    AnimatedVisibility(
-        visible = visible,
-        enter = expandVertically() + fadeIn(),
-        exit = shrinkVertically() + fadeOut(),
-        modifier = modifier.fillMaxWidth(),
+    val tokens = AgentFlowTokens.colors.voiceComposer
+    val control = Modifier
+        .size(44.dp)
+        .clip(CircleShape)
+    val outline = control.border(AgentFlowBorder.hairline, tokens.line, CircleShape)
+    Box(
+        modifier = outline
+            .testTag("composer-voice-cancel")
+            .clickable(role = Role.Button, onClick = onCancel),
+        contentAlignment = Alignment.Center,
     ) {
-        val pulseTransition = rememberInfiniteTransition(label = "voice-dot-pulse")
-        val dotAlpha by pulseTransition.animateFloat(
-            initialValue = 0.35f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 650),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "voice-dot-alpha",
+        Icon(DsIcons.Close, contentDescription = "받아쓰기 취소", modifier = Modifier.size(AgentFlowLegacySpacing.dp21), tint = tokens.fg)
+    }
+    if (finishing) {
+        Text(
+            text = "글자로 바꾸는 중…",
+            modifier = Modifier.weight(1f).testTag("composer-voice-finishing"),
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Normal, lineHeight = AgentFlowLegacyTypeScale.lh22),
+            textAlign = TextAlign.Center,
+            color = tokens.sub,
         )
-        val stripShape = RoundedCornerShape(AgentFlowRadius.md)
-        Row(
+    } else {
+        val transition = rememberInfiniteTransition(label = "voice-wave")
+        val phase by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 6.2831855f,
+            animationSpec = infiniteRepeatable(animation = tween(1500), repeatMode = RepeatMode.Restart),
+            label = "voice-wave-phase",
+        )
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .clip(stripShape)
-                .background(tokens.sunk, stripShape)
-                .border(AgentFlowBorder.hairline, tokens.ember.copy(alpha = 0.38f), stripShape)
-                .padding(start = AgentFlowSpacing.s2_5u, end = AgentFlowSpacing.s0_5u),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+                .weight(1f)
+                .padding(horizontal = AgentFlowSpacing.s3u)
+                .heightIn(min = 34.dp)
+                .testTag("composer-voice-wave")
+                .semantics { contentDescription = "음성 받아쓰기 중" },
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .graphicsLayer { alpha = dotAlpha }
-                        .clip(CircleShape)
-                        .background(tokens.ember, CircleShape),
-                )
-                Text(
-                    text = "듣고 있어요…",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = tokens.fg2,
-                )
+            Canvas(Modifier.matchParentSize()) {
+                val step = 5.5.dp.toPx()
+                repeat((size.width / step).toInt()) { i ->
+                    val half = (0.5f + 10f * abs(sin(i * 0.45f + phase) * cos(i * 0.17f))).dp.toPx()
+                    val x = i * step + 1.25.dp.toPx()
+                    drawLine(
+                        color = tokens.sub.copy(alpha = 0.82f * (minOf(x, size.width - x) / (size.width * 0.06f)).coerceIn(0f, 1f)),
+                        start = Offset(x, center.y - half),
+                        end = Offset(x, center.y + half),
+                        strokeWidth = 2.5.dp.toPx(),
+                        cap = StrokeCap.Round,
+                    )
+                }
             }
-            Box(
-                modifier = Modifier
-                    .widthIn(min = 44.dp)
-                    .heightIn(min = 44.dp)
-                    .clip(RoundedCornerShape(AgentFlowRadius.sm))
-                    .clickable(role = Role.Button, onClickLabel = "음성 입력 중지", onClick = onStop)
-                    .padding(horizontal = AgentFlowSpacing.s2_5u),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "중지",
-                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = tokens.ember,
-                )
-            }
+        }
+        Box(
+            modifier = outline
+                .testTag("composer-voice-stop")
+                .semantics { contentDescription = "녹음 정지 후 초안에 넣기" }
+                .clickable(role = Role.Button) { onFinish(false) },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(DsIcons.Stop, contentDescription = null, modifier = Modifier.size(AgentFlowLegacySpacing.dp21), tint = tokens.fg)
+        }
+    }
+    if (running) {
+        Box(
+            modifier = Modifier
+                .padding(start = AgentFlowSpacing.s0_5u)
+                .widthIn(min = 62.dp)
+                .heightIn(min = 44.dp)
+                .clip(CircleShape)
+                .border(AgentFlowBorder.hairline, tokens.line, CircleShape)
+                .testTag("composer-voice-task-stop")
+                .semantics { contentDescription = "에이전트 작업 중지" }
+                .clickable(enabled = !stopping && onStop != null, role = Role.Button) { onStop?.invoke() }
+                .padding(horizontal = AgentFlowSpacing.s1_5u),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("작업 중지", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold), color = tokens.fg)
+        }
+    } else if (!finishing) {
+        Box(
+            modifier = control
+                .testTag("composer-voice-send")
+                .background(tokens.fg)
+                .clickable(role = Role.Button) { onFinish(true) },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(DsIcons.ArrowUp, contentDescription = "받아쓴 내용과 초안 보내기", modifier = Modifier.size(AgentFlowLegacySpacing.dp21), tint = tokens.panel)
         }
     }
 }

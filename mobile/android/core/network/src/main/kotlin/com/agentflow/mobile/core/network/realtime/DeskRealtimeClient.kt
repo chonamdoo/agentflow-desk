@@ -10,6 +10,7 @@ import com.agentflow.mobile.core.model.TailscaleHostValidator
 import com.agentflow.mobile.core.network.dto.BotToolEventListSerializer
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.core.network.interceptor.RealtimeConnectionIdStore
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -70,11 +71,26 @@ object DeskRealtimeEventParser {
         val timestampEpochMs: Long,
     )
 
-    fun parseHelloSeq(rawJson: String): Long? {
+    data class HelloFrame(
+        val seq: Long,
+        val connectionId: String?,
+    )
+
+    fun parseHello(rawJson: String): HelloFrame? {
         val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
         if (root.optionalString("type") != "hello") return null
-        return root["seq"]?.jsonPrimitive?.longOrNull ?: 0L
+        val seq = root["seq"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.longOrNull ?: 0L
+        val rawConnectionId = (root["connectionId"] as? JsonPrimitive)
+            ?.takeIf { it !is JsonNull && it.isString }
+            ?.contentOrNull
+        val connectionId = RealtimeConnectionIdStore.sanitizeConnectionId(rawConnectionId)
+        return HelloFrame(
+            seq = seq,
+            connectionId = connectionId,
+        )
     }
+
+    fun parseHelloSeq(rawJson: String): Long? = parseHello(rawJson)?.seq
 
     internal fun parseResyncRequired(
         rawJson: String,
@@ -477,20 +493,28 @@ object DeskRealtimeEventParser {
 
 class DeskRealtimeClient(
     private val httpClient: OkHttpClient,
+    private val connectionIdStore: RealtimeConnectionIdStore? = null,
     private val initialReconnectDelayMs: Long = 1_000L,
     private val maxReconnectDelayMs: Long = 15_000L,
 ) {
+    fun clearConnectionId() {
+        connectionIdStore?.clearAll()
+    }
+
     fun observeEvents(
         baseUrl: String,
         bearerToken: String?,
         binding: HostBinding? = null,
         onUnauthorized: () -> Unit = {},
+        allowConnectionId: Boolean = true,
     ): Flow<DeskRealtimeEvent> = observeStream(
         baseUrl = baseUrl,
         bearerToken = bearerToken,
         binding = binding,
         onUnauthorized = onUnauthorized,
         includeConnectionLifecycle = false,
+        publishConnectionId = false,
+        allowConnectionId = allowConnectionId,
     )
 
     fun observePersonalEvents(
@@ -498,12 +522,31 @@ class DeskRealtimeClient(
         bearerToken: String?,
         binding: HostBinding? = null,
         onUnauthorized: () -> Unit = {},
+        allowConnectionId: Boolean = true,
     ): Flow<DeskRealtimeEvent> = observeStream(
         baseUrl = baseUrl,
         bearerToken = bearerToken,
         binding = binding,
         onUnauthorized = onUnauthorized,
         includeConnectionLifecycle = true,
+        publishConnectionId = false,
+        allowConnectionId = allowConnectionId,
+    ).buffer(Channel.UNLIMITED)
+
+    fun observeSessionEvents(
+        baseUrl: String,
+        bearerToken: String?,
+        binding: HostBinding? = null,
+        onUnauthorized: () -> Unit = {},
+        allowConnectionId: Boolean = true,
+    ): Flow<DeskRealtimeEvent> = observeStream(
+        baseUrl = baseUrl,
+        bearerToken = bearerToken,
+        binding = binding,
+        onUnauthorized = onUnauthorized,
+        includeConnectionLifecycle = true,
+        publishConnectionId = true,
+        allowConnectionId = allowConnectionId,
     ).buffer(Channel.UNLIMITED)
 
     private fun observeStream(
@@ -512,6 +555,8 @@ class DeskRealtimeClient(
         binding: HostBinding?,
         onUnauthorized: () -> Unit,
         includeConnectionLifecycle: Boolean,
+        publishConnectionId: Boolean,
+        allowConnectionId: Boolean,
     ): Flow<DeskRealtimeEvent> = channelFlow {
         val wsUrl = buildWebSocketUrl(baseUrl) ?: return@channelFlow
         if (!bearerToken.isNullOrBlank() && !TailscaleHostValidator.isSecureForBearer(baseUrl)) {
@@ -530,6 +575,7 @@ class DeskRealtimeClient(
         while (currentCoroutineContext().isActive && !stopReconnect.get()) {
             val closedSignal = Channel<Unit>(Channel.CONFLATED)
             val socketClosed = AtomicBoolean(false)
+            val socketOwner = Any()
             val requestBuilder = Request.Builder().url(wsUrl)
             if (!bearerToken.isNullOrBlank()) {
                 requestBuilder.header("Authorization", "Bearer $bearerToken")
@@ -548,16 +594,36 @@ class DeskRealtimeClient(
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
                         if (socketClosed.get()) return
-                        val helloSeq = DeskRealtimeEventParser.parseHelloSeq(text)
-                        if (helloSeq != null) {
+                        val hello = DeskRealtimeEventParser.parseHello(text)
+                        if (hello != null) {
+                            val effectiveConnectionId = if (publishConnectionId && allowConnectionId) {
+                                hello.connectionId
+                            } else {
+                                null
+                            }
+                            val hasConnectionId = if (publishConnectionId && !socketClosed.get()) {
+                                connectionIdStore?.update(
+                                    owner = socketOwner,
+                                    binding = binding,
+                                    rawConnectionId = effectiveConnectionId,
+                                ) ?: (effectiveConnectionId != null)
+                            } else {
+                                false
+                            }
+                            if (socketClosed.get()) {
+                                if (publishConnectionId) {
+                                    connectionIdStore?.clearForOwner(socketOwner)
+                                }
+                                return
+                            }
                             val previousSeq = lastSeenSeq.get()
-                            val subscribeFromSeq = if (previousSeq != null && helloSeq >= previousSeq) {
+                            val subscribeFromSeq = if (previousSeq != null && hello.seq >= previousSeq) {
                                 previousSeq
                             } else {
-                                helloSeq
+                                hello.seq
                             }
-                            if (previousSeq == null || helloSeq < previousSeq) {
-                                lastSeenSeq.set(helloSeq)
+                            if (previousSeq == null || hello.seq < previousSeq) {
+                                lastSeenSeq.set(hello.seq)
                             }
                             webSocket.send("""{"type":"subscribe","fromSeq":$subscribeFromSeq}""")
                             val hadHandshake = hasCompletedHandshake.getAndSet(true)
@@ -566,6 +632,7 @@ class DeskRealtimeClient(
                                     DeskRealtimeEvent.Reconnected(
                                         reason = if (hadHandshake) "ws_reconnected" else "ws_connected",
                                         timestampEpochMs = System.currentTimeMillis(),
+                                        hasConnectionId = hasConnectionId,
                                     ),
                                 )
                             }
@@ -594,7 +661,9 @@ class DeskRealtimeClient(
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                         webSocket.close(code, reason)
                         if (socketClosed.compareAndSet(false, true)) {
+                            connectionIdStore?.clearForOwner(socketOwner)
                             if (isAuthRevokedCloseCode(code)) {
+                                connectionIdStore?.clearForBinding(binding)
                                 stopReconnect.set(true)
                                 onUnauthorized()
                             }
@@ -612,7 +681,9 @@ class DeskRealtimeClient(
 
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         if (socketClosed.compareAndSet(false, true)) {
+                            connectionIdStore?.clearForOwner(socketOwner)
                             if (isAuthRevokedCloseCode(code)) {
+                                connectionIdStore?.clearForBinding(binding)
                                 stopReconnect.set(true)
                                 onUnauthorized()
                             }
@@ -630,9 +701,13 @@ class DeskRealtimeClient(
 
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         if (socketClosed.compareAndSet(false, true)) {
+                            connectionIdStore?.clearForOwner(socketOwner)
                             if (response?.code == 401) {
+                                connectionIdStore?.clearForBinding(binding)
                                 stopReconnect.set(true)
                                 onUnauthorized()
+                            } else if (response?.code == 403) {
+                                connectionIdStore?.clearForBinding(binding)
                             } else if (t.message == DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE) {
                                 stopReconnect.set(true)
                             }
@@ -654,6 +729,7 @@ class DeskRealtimeClient(
                 closedSignal.receive()
             } finally {
                 socketClosed.set(true)
+                connectionIdStore?.clearForOwner(socketOwner)
                 socket.cancel()
             }
 

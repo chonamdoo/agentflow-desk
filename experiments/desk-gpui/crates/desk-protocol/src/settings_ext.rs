@@ -255,9 +255,9 @@ pub struct ProvidersSettings {
     pub roles: BTreeMap<String, RoleDefaults>,
     #[serde(default = "default_provider_id")]
     pub default: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_switch_on_limit: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub return_on_reset: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disabled: Vec<String>,
@@ -275,8 +275,8 @@ impl Default for ProvidersSettings {
             proposer: RoleDefaults::default(),
             roles: BTreeMap::new(),
             default: default_provider_id(),
-            auto_switch_on_limit: true,
-            return_on_reset: true,
+            auto_switch_on_limit: false,
+            return_on_reset: false,
             disabled: Vec::new(),
             http_endpoint_hosts: Vec::new(),
         }
@@ -719,6 +719,13 @@ pub struct CompactionSettings {
     pub auto_compact_threshold_percent: Option<u8>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSettings {
+    #[serde(default)]
+    pub allow_conversation_account_switch: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDocument {
@@ -732,6 +739,8 @@ pub struct SettingsDocument {
     pub autonomy: AutonomySettings,
     #[serde(default)]
     pub providers: ProvidersSettings,
+    #[serde(default)]
+    pub mobile: MobileSettings,
     #[serde(default)]
     pub models: ModelPickerSettings,
     #[serde(default)]
@@ -1374,7 +1383,10 @@ impl DeskClient {
     }
 
     /// Calls `PATCH /api/settings` with an arbitrary JSON patch and parses the updated settings document.
-    pub async fn patch_settings_document(&self, patch: &Value) -> Result<SettingsDocument, DeskError> {
+    pub async fn patch_settings_document(
+        &self,
+        patch: &Value,
+    ) -> Result<SettingsDocument, DeskError> {
         if !patch.is_object() {
             return Err(DeskError::InvalidConfig(
                 "settings patch must be a JSON object".to_string(),
@@ -1416,11 +1428,7 @@ impl DeskClient {
     }
 
     /// Calls `PUT /api/secrets/{key}` to store or replace a non-empty secret value.
-    pub async fn put_secret(
-        &self,
-        key: &str,
-        value: &str,
-    ) -> Result<PutSecretResponse, DeskError> {
+    pub async fn put_secret(&self, key: &str, value: &str) -> Result<PutSecretResponse, DeskError> {
         let clean_key = validate_secret_key(key)?;
         if value.is_empty() {
             return Err(DeskError::InvalidConfig(
@@ -1467,7 +1475,10 @@ impl DeskClient {
         .await
     }
 
-    pub async fn resume_global_factory(&self, expected_revision: u64) -> Result<KillSwitchResponse, DeskError> {
+    pub async fn resume_global_factory(
+        &self,
+        expected_revision: u64,
+    ) -> Result<KillSwitchResponse, DeskError> {
         self.post_url_json(
             self.config().http_url("api/factory/kill-switch")?,
             &json!({ "active": false, "expectedRevision": expected_revision }),
@@ -1523,20 +1534,14 @@ impl DeskClient {
 
     /// Calls `POST /api/updates/restart`.
     pub async fn restart_for_update(&self) -> Result<UpdateActionResponse, DeskError> {
-        self.post_url_json(
-            self.config().http_url("api/updates/restart")?,
-            &json!({}),
-        )
-        .await
+        self.post_url_json(self.config().http_url("api/updates/restart")?, &json!({}))
+            .await
     }
 
     /// Calls `POST /api/updates/rollback`.
     pub async fn rollback_update(&self) -> Result<UpdateActionResponse, DeskError> {
-        self.post_url_json(
-            self.config().http_url("api/updates/rollback")?,
-            &json!({}),
-        )
-        .await
+        self.post_url_json(self.config().http_url("api/updates/rollback")?, &json!({}))
+            .await
     }
 
     /// Calls `POST /api/providers/{id}/refresh-models` and decodes the structured refresh result.
@@ -1639,7 +1644,10 @@ mod tests {
         assert_eq!(parsed.effective_language(), "ko");
         assert_eq!(parsed.autonomy.default, "auto");
         assert_eq!(parsed.providers.disabled, vec!["cursor"]);
-        assert_eq!(parsed.providers.role_defaults("orchestrator").provider, "codex");
+        assert_eq!(
+            parsed.providers.role_defaults("orchestrator").provider,
+            "codex"
+        );
         assert!(parsed.factory.enabled);
 
         let full = json!({
@@ -1706,11 +1714,17 @@ mod tests {
         let full_doc = SettingsDocument::from_snapshot_value(&full);
         assert_eq!(full_doc.effective_language(), "en");
         assert_eq!(full_doc.autonomy.default, "auto");
-        assert_eq!(full_doc.providers.http_endpoint_hosts, vec!["api.example.com"]);
+        assert_eq!(
+            full_doc.providers.http_endpoint_hosts,
+            vec!["api.example.com"]
+        );
         assert_eq!(full_doc.models.hidden["claude"], vec!["haiku"]);
         assert_eq!(full_doc.models.custom["claude"][0].id, "claude-custom");
         assert_eq!(full_doc.token_saver.default, TokenSaverLevel::Lite);
-        assert_eq!(full_doc.token_saver.roles.agent, Some(TokenSaverLevel::Ultra));
+        assert_eq!(
+            full_doc.token_saver.roles.agent,
+            Some(TokenSaverLevel::Ultra)
+        );
         assert_eq!(full_doc.worktrees.after_days, 14);
         assert_eq!(full_doc.updates.effective_mode(), UpdateMode::Auto);
         assert!(full_doc.notifications.categories.factory);
@@ -1890,10 +1904,7 @@ mod tests {
                     "GET /api/images/engines ",
                     json!({ "engines": [] }).to_string(),
                 ),
-                (
-                    "POST /api/images/test ",
-                    json!({ "ok": true }).to_string(),
-                ),
+                ("POST /api/images/test ", json!({ "ok": true }).to_string()),
                 (
                     "GET /api/voice/local ",
                     json!({ "voices": [], "models": [] }).to_string(),
@@ -1975,7 +1986,10 @@ mod tests {
         let current = client.get_global_kill_switch().await.unwrap();
         assert!(current.kill_switch);
         assert_eq!(current.revision, 8);
-        let released = client.resume_global_factory(current.revision).await.unwrap();
+        let released = client
+            .resume_global_factory(current.revision)
+            .await
+            .unwrap();
         assert!(!released.kill_switch);
         assert_eq!(released.revision, 9);
 
@@ -1989,11 +2003,17 @@ mod tests {
         let notes = client.get_update_notes(None).await.unwrap();
         assert!(notes.notes.is_empty());
 
-        assert_eq!(client.install_update(None, None).await.unwrap().ok, Some(true));
+        assert_eq!(
+            client.install_update(None, None).await.unwrap().ok,
+            Some(true)
+        );
         assert_eq!(client.restart_for_update().await.unwrap().ok, Some(true));
         assert_eq!(client.rollback_update().await.unwrap().ok, Some(true));
 
-        let ref_res = client.refresh_provider_models_detail("claude").await.unwrap();
+        let ref_res = client
+            .refresh_provider_models_detail("claude")
+            .await
+            .unwrap();
         assert_eq!(ref_res.id, "claude");
 
         let img_eng = client.get_image_engines(None).await.unwrap();

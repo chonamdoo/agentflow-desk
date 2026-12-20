@@ -2348,3 +2348,175 @@ async fn slash_commands_side_chat_and_compact_endpoints_roundtrip_g54() {
     assert!(seen[3].starts_with("POST /api/sessions/s-1/side-chat"));
     assert!(seen[4].starts_with("POST /api/sessions/s-1/compact"));
 }
+
+#[tokio::test]
+async fn realtime_ws_hello_connection_id_binds_clears_on_disconnect_and_rebinds_on_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_round = Arc::new(AtomicUsize::new(0));
+    let ws_round_srv = ws_round.clone();
+    let drop_first = Arc::new(Notify::new());
+    let drop_first_srv = drop_first.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut peek_buf = [0u8; 2048];
+            let Ok(n) = stream.peek(&mut peek_buf).await else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&peek_buf[..n]).into_owned();
+            if head.starts_with("GET /api/snapshot ") {
+                let mut discard = vec![0u8; n];
+                let _ = stream.read(&mut discard).await;
+                let body = json!({
+                    "seq": 10,
+                    "runner": { "state": "connected" },
+                    "projects": [],
+                    "sessions": [],
+                    "inbox": []
+                })
+                .to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                continue;
+            }
+            if head.starts_with("GET /ws ") {
+                let round = ws_round_srv.fetch_add(1, Ordering::SeqCst);
+                let drop_notify = drop_first_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_async(stream).await else {
+                        return;
+                    };
+                    let hello = match round {
+                        0 => json!({
+                            "type": "hello",
+                            "protocolVersion": 1,
+                            "serverVersion": "0.1.0",
+                            "seq": 10,
+                            "connectionId": "wsc_11111111111111111111111111111111"
+                        }),
+                        1 => json!({
+                            "type": "hello",
+                            "protocolVersion": 1,
+                            "serverVersion": "0.1.0",
+                            "seq": 10,
+                            "connectionId": "wsc_22222222222222222222222222222222"
+                        }),
+                        _ => json!({
+                            "type": "hello",
+                            "protocolVersion": 1,
+                            "serverVersion": "0.1.0",
+                            "seq": 10
+                        }),
+                    };
+                    let _ = ws.send(Message::Text(hello.to_string().into())).await;
+                    let _ = ws.next().await;
+                    if round == 0 {
+                        drop_notify.notified().await;
+                        let _ = ws.send(Message::Close(None)).await;
+                        return;
+                    }
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if matches!(msg, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let cfg = DeskConfig::new(format!("http://{addr}"), TEST_TOKEN).unwrap();
+    let client = DeskClient::new(cfg).unwrap();
+    let options = RealtimeOptions {
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(50),
+        agent_events: None,
+        heartbeat_interval: Duration::from_secs(30),
+    };
+    let handle = RealtimeClient::with_options(client.clone(), options)
+        .start()
+        .await
+        .unwrap();
+    let mut notices = handle.subscribe_notices();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(notices.recv().await, Ok(RealtimeNotice::ConnectionBound)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("initial ConnectionBound notice");
+    assert_eq!(
+        client.ws_connection_id().as_deref(),
+        Some("wsc_11111111111111111111111111111111")
+    );
+
+    drop_first.notify_one();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(
+                notices.recv().await,
+                Ok(RealtimeNotice::ConnectionChanged(
+                    ConnectionState::Disconnected
+                ))
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("disconnect notice");
+    assert_eq!(client.ws_connection_id(), None);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if matches!(notices.recv().await, Ok(RealtimeNotice::ConnectionBound)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("reconnect ConnectionBound notice");
+    assert_eq!(
+        client.ws_connection_id().as_deref(),
+        Some("wsc_22222222222222222222222222222222")
+    );
+
+    handle.shutdown().await;
+    assert_eq!(client.ws_connection_id(), None);
+
+    let client_compat =
+        DeskClient::new(DeskConfig::new(format!("http://{addr}"), TEST_TOKEN).unwrap()).unwrap();
+    let handle_compat = RealtimeClient::with_options(client_compat.clone(), options)
+        .start()
+        .await
+        .unwrap();
+    let mut notices_compat = handle_compat.subscribe_notices();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match notices_compat.recv().await {
+                Ok(RealtimeNotice::ConnectionChanged(ConnectionState::Open)) => break,
+                Ok(RealtimeNotice::ConnectionBound) => {
+                    panic!("ConnectionBound must not fire when hello.connectionId is absent");
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("open notice without connectionId");
+    assert_eq!(client_compat.ws_connection_id(), None);
+
+    handle_compat.shutdown().await;
+    server.abort();
+}

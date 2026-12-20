@@ -13,6 +13,8 @@ pub mod connectors_runtime;
 pub mod derived_sessions;
 pub mod mobile_crypto;
 pub mod mobile_parity;
+pub(crate) mod personal_management;
+pub(crate) mod personal_oauth;
 pub mod qa_summary_turn;
 pub mod room_summary;
 pub mod sessions_inbox_orch;
@@ -83,6 +85,13 @@ pub type ActiveBotTurnMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::Send
 
 #[derive(Default)]
 pub struct Batch3State {
+    pub(crate) personal_workflow_server:
+        Option<af_desk_db::bot_workflows::personal::WorkflowServer>,
+    pub(crate) personal_oauth: personal_oauth::State,
+    pub(crate) personal_reads: crate::personal_connections::ReadService,
+    pub(crate) personal_action_leases: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub(crate) personal_host: crate::personal_host::PersonalHostRuntime,
+    pub(crate) configured_bind_host: Mutex<String>,
     pub studios: Mutex<BTreeMap<String, Value>>,
     pub recipes: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,
@@ -124,6 +133,8 @@ pub struct Batch3State {
     pub ticket_hmac_key: std::sync::OnceLock<[u8; 32]>,
     #[cfg(any(test, feature = "test-support"))]
     pub connector_egress_overrides: Mutex<HashMap<String, std::net::SocketAddr>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub imap_test_ca_files: Mutex<HashMap<String, std::path::PathBuf>>,
     pub live_browser: Mutex<Option<Arc<crate::features::browser_live::LiveBrowserManager>>>,
     pub lsp_manager: Mutex<Option<Arc<crate::lsp_manager::LspManager>>>,
     pub storage_gate: Arc<crate::disk_guard::StorageGate>,
@@ -703,7 +714,23 @@ impl Batch3State {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_imap_test_ca_file(&self, host_port: impl Into<String>, ca_file: std::path::PathBuf) {
+        if let Ok(mut guard) = self.imap_test_ca_files.lock() {
+            guard.insert(host_port.into(), ca_file);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn imap_test_ca_file(&self, host_port: &str) -> Option<std::path::PathBuf> {
+        self.imap_test_ca_files
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(host_port).cloned())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn expire_oauth_sessions(&self) {
+        self.personal_oauth.expire();
         if let Ok(mut guard) = self.oauth_sessions.lock() {
             for session in guard.values_mut() {
                 session.expires_at_ms = 0;
@@ -725,6 +752,36 @@ impl Batch3State {
             .lock()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    pub fn set_configured_bind_host(&self, host: String) {
+        let mut guard = self
+            .configured_bind_host
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = host;
+    }
+
+    pub fn configured_bind_host(&self) -> String {
+        let guard = self
+            .configured_bind_host
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            guard.clone()
+        }
+    }
+
+    pub fn host_mode(&self) -> crate::config::HostMode {
+        self.host_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or(crate::config::HostMode::Normal, |handle| {
+                handle.current_mode()
+            })
     }
 
     pub fn set_lsp_manager(&self, manager: Option<Arc<crate::lsp_manager::LspManager>>) {
@@ -1282,6 +1339,88 @@ pub async fn try_handle_batch3_with_headers(
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
+
+    if personal_management::matches(method, decoded_path) {
+        return Some(personal_management::handle(ctx, decoded_path).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::slack::LINK {
+        return Some(crate::personal_connections::slack::link_connector(ctx).await);
+    }
+    if *method == Method::PUT
+        && decoded_path == crate::personal_connections::actions::ACTION_PERMISSION
+    {
+        return Some(crate::personal_connections::actions::handle_action_permission(ctx).await);
+    }
+    if crate::personal_connections::actions::parse_action_route(method, decoded_path).is_some() {
+        return Some(
+            crate::personal_connections::actions::handle_actions_route(method, decoded_path, ctx)
+                .await,
+        );
+    }
+    if crate::personal_connections::reply_drafts::parse_route(method, decoded_path).is_some() {
+        return Some(
+            crate::personal_connections::reply_drafts::handle_route(method, decoded_path, ctx)
+                .await,
+        );
+    }
+    if *method == Method::PUT && decoded_path == crate::personal_connections::chat::GRANT {
+        return Some(crate::personal_connections::chat::permission(ctx).await);
+    }
+    if *method == Method::PUT && decoded_path == crate::personal_connections::WORKFLOW_PERMISSION {
+        return Some(bot_workflows::personal::permission(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::READ {
+        return Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "personal_read_denied",
+            "Start an approved workflow.",
+        ));
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::WEB_READ {
+        return Some(crate::features::browser_live::public_read::handle_public_web_read(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_START {
+        return Some(crate::features::browser_live::handoff::handle_handoff_start(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_CLAIM {
+        return Some(crate::features::browser_live::handoff::handle_handoff_claim(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_INPUT {
+        return Some(crate::features::browser_live::handoff::handle_handoff_input(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_COMPLETE {
+        return Some(crate::features::browser_live::handoff::handle_handoff_complete(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_CANCEL {
+        return Some(crate::features::browser_live::handoff::handle_handoff_cancel(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_READ {
+        return Some(crate::features::browser_live::handoff::handle_handoff_read(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_END_TASK {
+        return Some(crate::features::browser_live::handoff::handle_handoff_end_task(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_LOGOUT {
+        return Some(crate::features::browser_live::handoff::handle_handoff_logout(ctx).await);
+    }
+    if let Some(session_id) = crate::personal_connections::handoff_session_id(method, decoded_path)
+    {
+        return Some(
+            crate::features::browser_live::handoff::handle_handoff_session_status(session_id, ctx)
+                .await,
+        );
+    }
+    if let Some(resp) =
+        crate::personal_connections::device::try_handle(method, decoded_path, ctx).await
+    {
+        return Some(resp);
+    }
+    if let Some(resp) = crate::personal_host::try_handle(method, decoded_path, ctx).await {
+        return Some(resp);
+    }
+    if let Some(id) = crate::personal_connections::revoke_id(method, decoded_path) {
+        return Some(crate::personal_connections::revoke(id, ctx).await);
+    }
 
     if let Some(parent) = subagent_stop::parent_id(method, decoded_path) {
         return Some(subagent_stop::handle(parent, ctx).await);

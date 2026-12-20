@@ -1,0 +1,272 @@
+.voice-composer {
+  --voice-tick: calc(var(--s1u) - var(--border-hairline));
+  --voice-width: 810px;
+  --voice-hit: 44px;
+  --voice-gap: 5px;
+  --voice-icon: 21px;
+  --voice-inset: var(--s2_5u);
+  --composer-gutter: var(--s2u);
+  --composer-width: var(--voice-width);
+  padding-inline: var(--composer-gutter);
+  margin-inline: auto
+    max(0px, round(nearest, calc(50% - var(--voice-width) / 2 - var(--composer-gutter)), 1px));
+}
+.voice-composer .message-box {
+  -webkit-font-smoothing: auto;
+  text-rendering: auto;
+  gap: 0;
+  min-height: 0;
+  padding: var(--voice-inset);
+  border: var(--border-hairline) solid var(--voice-line);
+  border-radius: var(--s6u);
+  background: var(--voice-panel);
+  color: var(--voice-fg);
+  box-shadow: var(--voice-shadow);
+  font:
+    15px / 1.55 -apple-system,
+    BlinkMacSystemFont,
+    "Apple SD Gothic Neo",
+    sans-serif;
+  letter-spacing: -0.025em;
+}
+.voice-composer .message-box:is(:focus-within, :has(.message-shortcuts)) {
+  padding: var(--voice-inset);
+}
+.voice-composer .message-body {
+  -webkit-font-smoothing: auto;
+  text-rendering: auto;
+  min-height: 65px;
+  width: auto;
+  padding: 0;
+  margin: var(--s3u) calc(var(--s2u) - var(--border-hairline)) var(--s2_5u);
+  font: inherit;
+  font-size: var(--s4u);
+  line-height: 1.56;
+  color: inherit;
+  letter-spacing: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.composer-files {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2u);
+  padding: var(--s0_5u) var(--voice-tick) 0;
+}
+.composer-file,
+.composer-file summary {
+  display: flex;
+  align-items: center;
+  gap: var(--voice-gap);
+  min-width: 0;
+}
+.composer-file {
+  max-width: 47%;
+  height: var(--voice-hit);
+  padding-left: calc(var(--s3u) - var(--border-hairline));
+  font-size: var(--t-voice-caption);
+  font-weight: 520;
+  background: var(--voice-chip);
+  border-radius: var(--s3u);
+}
+.composer-file span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.composer-file details {
+  min-width: 0;
+}
+.composer-file summary {
+  cursor: pointer;
+  height: var(--voice-hit);
+}
+.composer-file summary::-webkit-details-marker {
+  display: none;
+}
+.composer-file img {
+  position: absolute;
+  z-index: 1;
+  bottom: 100%;
+  inset-inline: 0;
+  margin-inline: auto;
+  width: min(240px, 48vw);
+  max-width: none;
+  max-height: 25vh;
+  object-fit: contain;
+  border-radius: var(--s2u);
+  background: var(--voice-panel);
+}
+.voice-composer :is(.composer-file, .voice-toolbar) svg {
+  width: var(--voice-icon);
+  height: var(--voice-icon);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex-shrink: 0;
+}
+.voice-composer .composer-file svg {
+  width: var(--s4u);
+}
+.composer-file button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--voice-hit);
+  padding: 0;
+  border-radius: 50%;
+  flex: 0 0 40px;
+  color: var(--voice-sub);
+}
+.voice-composer .voice-toolbar {
+  height: 46px;
+  gap: var(--s1_5u);
+}
+.voice-composer .voice-toolbar button {
+  min-width: var(--voice-hit);
+  height: var(--voice-hit);
+  border-color: var(--voice-line);
+  color: var(--voice-fg);
+}
+.voice-composer .voice-toolbar .voice-stop-icon {
+  width: var(--s3_5u);
+  height: var(--s3_5u);
+}
+.voice-composer .voice-toolbar [role="status"]:not(.sr-only) {
+  color: var(--voice-sub);
+  font-size: var(--s3_5u);
+  line-height: inherit;
+}
+.voice-composer .voice-toolbar [data-voice-send],
+.voice-composer button[data-composer-submit]:enabled {
+  background: var(--voice-fg);
+  color: var(--voice-panel);
+  border-color: transparent;
+  box-shadow: none;
+}
+@media (hover: hover) {
+  .voice-composer button:is([data-voice-send], [data-composer-submit]):enabled:hover {
+    background: color-mix(in srgb, var(--voice-fg) 90%, transparent);
+  }
+}
+.voice-composer [data-voice-task] {
+  font-size: var(--t-voice-caption);
+  font-weight: 600;
+  padding: 0 var(--s2_5u);
+  margin-left: var(--voice-tick);
+}
+.voice-wave {
+  display: flex;
+  align-items: center;
+  gap: var(--voice-tick);
+  height: 34px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  margin: 0 var(--s3u);
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    currentColor 6%,
+    currentColor 94%,
+    transparent
+  );
+}
+.voice-wave-bar {
+  display: block;
+  min-width: 2.5px;
+  border-radius: var(--r-voice-bar);
+  background: var(--voice-sub);
+  opacity: var(--op-voice-bar);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .voice-wave[data-activity="pending"] .voice-wave-bar {
+    animation: dictation-pulse 0.9s alternate infinite ease-in-out;
+  }
+}
+@keyframes dictation-pulse {
+  from {
+    transform: scaleY(0.34);
+  }
+  to {
+    transform: scaleY(1);
+  }
+}
+@media (max-width: 520px) {
+  .voice-composer {
+    --voice-inset: 9px;
+  }
+  .voice-composer .message-body {
+    margin: var(--s2_5u) var(--s1_5u);
+  }
+  .voice-composer .voice-toolbar {
+    gap: var(--s1u);
+  }
+  .voice-composer .composer-file {
+    padding-left: var(--s2u);
+  }
+  .voice-composer .composer-file,
+  .voice-composer .composer-file summary {
+    gap: var(--voice-tick);
+  }
+  .voice-composer [data-voice-task] {
+    padding: 0 var(--s2u);
+    font-size: var(--s3u);
+  }
+}
+.voice-composer .message-tools {
+  min-height: 46px;
+}
+.voice-composer .message-tools :is(.message-attach:not(:has(> span)), [data-composer-submit]),
+.voice-composer .message-voice button {
+  height: var(--voice-hit);
+  min-width: var(--voice-hit);
+  width: var(--voice-hit);
+  border-radius: 50%;
+  padding: 0;
+  color: var(--voice-fg);
+  box-shadow: none;
+}
+.voice-composer .message-attach:not(:has(> span)) {
+  order: -1;
+  border: var(--border-hairline) solid var(--voice-line);
+}
+.voice-composer .message-voice button svg,
+.voice-composer .message-tools :is(.message-attach:not(:has(> span)), [data-composer-submit]) svg {
+  width: var(--voice-icon);
+  height: var(--voice-icon);
+  stroke-width: 1.9;
+}
+.voice-composer .message-voice[data-active="false"] {
+  display: contents;
+  order: 0;
+}
+.voice-composer .message-voice button {
+  order: 0;
+}
+.voice-composer .message-tools [data-composer-submit]:enabled {
+  color: var(--voice-panel);
+}
+.voice-composer .message-tools [data-composer-submit]:disabled {
+  color: var(--voice-sub);
+}
+.voice-composer
+  :is(.composer-file button, .composer-file summary, .voice-toolbar button):focus-visible {
+  outline: var(--border-thick) solid var(--ring);
+  outline-offset: var(--s0_5u);
+}
+@container writing (width <= 556px) {
+  .voice-composer .message-responsive[data-expanded="false"] {
+    gap: var(--s1u);
+    flex-wrap: wrap;
+  }
+  .voice-composer .message-responsive button[data-composer-picker="model"] {
+    min-width: var(--voice-hit);
+    overflow: hidden;
+  }
+}

@@ -572,6 +572,11 @@ export const enPages = {
     "This project is archived, so its sessions are read-only. Add its folder again to restore it.",
   "composer.voice.unsupported":
     "Dictation isn't available in this browser. Choose Local (Whisper) in Settings > Voice.",
+  "composer.voice.cancel": "Cancel dictation",
+  "composer.voice.listening": "Listening…",
+  "composer.voice.error": "Dictation failed",
+  "composer.voice.send": "Send draft with dictation",
+  "composer.voice.stopWork": "Stop task",
   "composer.voice.transcribing": "Transcribing…",
   "composer.voice.stop": "Stop dictation",
   "composer.voice.dictate": "Dictate · {combo}",

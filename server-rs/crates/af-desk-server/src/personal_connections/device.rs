@@ -1,0 +1,1471 @@
+use super::identifier;
+use crate::{
+    auth::IngressMode,
+    capability::{Capability, Reason, unavailable_response_with_message},
+    routes_batch1::{db_error_response, run_db},
+    routes_batch2::SCOPE_MOBILE_STANDARD,
+    routes_batch3::{Batch3Context, connectors_runtime::with_no_store},
+    routes_wave0::json_response_opts,
+};
+use af_desk_db::{
+    DbError,
+    personal_connections::device::{
+        DeviceQueryPermit, QUERY_KIND_CALENDAR_BUSY, QUERY_KIND_CONTACT_SELECTED,
+    },
+};
+use bytes::Bytes;
+use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, SecondsFormat, Utc};
+use chrono_tz::Tz;
+use http::{Method, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+
+pub(crate) const PERMISSION: &str = "/api/personal-connections/device-permission";
+pub(crate) const PRESENCE: &str = "/api/personal-connections/device-presence";
+pub(crate) const QUERY: &str = "/api/personal-connections/device/query";
+pub(crate) const PENDING: &str = "/api/personal-connections/device/pending";
+pub(crate) const RESPOND: &str = "/api/personal-connections/device/respond";
+
+const MAX_BODY: usize = 16 * 1024;
+const MAX_PENDING: usize = 128;
+const MAX_TOMBSTONES: usize = 1024;
+const TOMBSTONE_TTL: Duration = Duration::from_secs(600);
+const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+const MIN_TIMEOUT_MS: u64 = 50;
+const MAX_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_PRESENCE_TTL_SECS: u64 = 60;
+const MIN_PRESENCE_TTL_SECS: u64 = 5;
+const MAX_PRESENCE_TTL_SECS: u64 = 300;
+const MAX_BUSY_INTERVALS: usize = 256;
+const MAX_CONTACT_FIELD_LEN: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryKind {
+    CalendarBusy,
+    ContactSelected,
+}
+
+impl QueryKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CalendarBusy => QUERY_KIND_CALENDAR_BUSY,
+            Self::ContactSelected => QUERY_KIND_CONTACT_SELECTED,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum ContactField {
+    DisplayName,
+    Phone,
+    Email,
+    Organization,
+}
+
+impl ContactField {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DisplayName => "displayName",
+            Self::Phone => "phone",
+            Self::Email => "email",
+            Self::Organization => "organization",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ValidatedScope {
+    CalendarBusy {
+        time_zone: String,
+        start: DateTime<FixedOffset>,
+        end: DateTime<FixedOffset>,
+    },
+    ContactSelected {
+        allowed_fields: Vec<ContactField>,
+    },
+}
+
+impl ValidatedScope {
+    fn to_json(&self) -> Value {
+        match self {
+            Self::CalendarBusy {
+                time_zone,
+                start,
+                end,
+            } => json!({
+                "timeZone": time_zone,
+                "start": start.to_rfc3339_opts(SecondsFormat::Secs, false),
+                "end": end.to_rfc3339_opts(SecondsFormat::Secs, false),
+            }),
+            Self::ContactSelected { allowed_fields } => json!({
+                "allowedFields": allowed_fields,
+            }),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CalendarScopeInput {
+    time_zone: String,
+    start: DateTime<FixedOffset>,
+    end: DateTime<FixedOffset>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContactScopeInput {
+    allowed_fields: Vec<ContactField>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PermissionInput {
+    device_id: String,
+    bot_id: String,
+    conversation_id: String,
+    query_kind: QueryKind,
+    allow: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PresenceInput {
+    device_id: Option<String>,
+    online: bool,
+    #[serde(default)]
+    supported_kinds: Vec<QueryKind>,
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct QueryInput {
+    request_id: String,
+    device_id: String,
+    bot_id: String,
+    conversation_id: String,
+    query_kind: QueryKind,
+    scope: Value,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeviceDecision {
+    Accepted,
+    Denied,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RespondInput {
+    request_id: String,
+    device_id: String,
+    permission_version: i64,
+    decision: DeviceDecision,
+    payload: Option<Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BusyInterval {
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalendarBusyPayload {
+    busy: Vec<BusyInterval>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContactSelectedPayload {
+    contact: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+enum DeviceQueryOutcome {
+    Accepted(Value),
+    Denied,
+    Revoked,
+    Offline,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TombstoneKind {
+    Consumed,
+    Expired,
+    Revoked,
+}
+
+struct DevicePresence {
+    supported_kinds: BTreeSet<QueryKind>,
+    expires_at: Instant,
+}
+
+struct PendingEntry {
+    request_id: String,
+    permit: DeviceQueryPermit,
+    query_kind: QueryKind,
+    scope: ValidatedScope,
+    expires_at: Instant,
+    expires_at_iso: String,
+    tx: oneshot::Sender<DeviceQueryOutcome>,
+}
+
+#[derive(Default)]
+struct Inner {
+    presence: HashMap<String, DevicePresence>,
+    pending: HashMap<String, PendingEntry>,
+    tombstones: HashMap<String, (TombstoneKind, Instant)>,
+}
+
+impl Inner {
+    fn prune(&mut self, now: Instant) {
+        let offline_devices: Vec<String> = self
+            .presence
+            .iter()
+            .filter_map(|(id, p)| (p.expires_at <= now).then_some(id.clone()))
+            .collect();
+        for dev_id in offline_devices {
+            self.presence.remove(&dev_id);
+            self.fail_device_offline(&dev_id, now);
+        }
+        self.tombstones.retain(|_, (_, until)| *until > now);
+        let expired: Vec<String> = self
+            .pending
+            .iter()
+            .filter_map(|(id, entry)| (entry.expires_at <= now).then_some(id.clone()))
+            .collect();
+        for id in expired {
+            if let Some(entry) = self.pending.remove(&id) {
+                self.record_tombstone(id, TombstoneKind::Expired, now);
+                let _ = entry.tx.send(DeviceQueryOutcome::TimedOut);
+            }
+        }
+    }
+
+    fn fail_device_offline(&mut self, device_id: &str, now: Instant) {
+        let ids: Vec<String> = self
+            .pending
+            .iter()
+            .filter_map(|(id, entry)| (entry.permit.device_id == device_id).then_some(id.clone()))
+            .collect();
+        for id in ids {
+            if let Some(entry) = self.pending.remove(&id) {
+                self.record_tombstone(id, TombstoneKind::Expired, now);
+                let _ = entry.tx.send(DeviceQueryOutcome::Offline);
+            }
+        }
+    }
+
+    fn record_tombstone(&mut self, id: String, kind: TombstoneKind, now: Instant) {
+        if self.tombstones.len() >= MAX_TOMBSTONES
+            && let Some(oldest) = self
+                .tombstones
+                .iter()
+                .min_by_key(|(_, (_, until))| *until)
+                .map(|(k, _)| k.clone())
+        {
+            self.tombstones.remove(&oldest);
+        }
+        self.tombstones.insert(id, (kind, now + TOMBSTONE_TTL));
+    }
+}
+
+#[derive(Default)]
+pub struct DeviceQueryService {
+    inner: Mutex<Inner>,
+}
+
+enum EnqueueError {
+    Offline,
+    UnsupportedDevice,
+    DuplicateRequest,
+    Overloaded,
+}
+
+enum RespondError {
+    DuplicateResponse,
+    Expired,
+    Revoked,
+    DeviceMismatch,
+    PermissionChanged,
+    InvalidPayload,
+    NotFound,
+}
+
+struct PendingSummary {
+    request_id: String,
+    permit: DeviceQueryPermit,
+    query_kind: QueryKind,
+    scope: ValidatedScope,
+    expires_at_iso: String,
+}
+
+struct CleanupGuard<'a> {
+    service: &'a DeviceQueryService,
+    request_id: String,
+    armed: bool,
+}
+
+impl<'a> CleanupGuard<'a> {
+    fn new(service: &'a DeviceQueryService, request_id: String) -> Self {
+        Self {
+            service,
+            request_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.service.expire_request(&self.request_id);
+        }
+    }
+}
+
+impl DeviceQueryService {
+    pub fn set_presence(
+        &self,
+        device_id: &str,
+        online: bool,
+        supported_kinds: BTreeSet<QueryKind>,
+        ttl: Duration,
+    ) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        if online {
+            inner.presence.insert(
+                device_id.to_owned(),
+                DevicePresence {
+                    supported_kinds,
+                    expires_at: now + ttl,
+                },
+            );
+        } else {
+            inner.presence.remove(device_id);
+            inner.fail_device_offline(device_id, now);
+        }
+    }
+
+    pub fn revoke_stale_device_version(&self, device_id: &str, current_version: i64) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        let ids: Vec<String> = inner
+            .pending
+            .iter()
+            .filter_map(|(id, entry)| {
+                (entry.permit.device_id == device_id
+                    && entry.permit.permission_version != current_version)
+                    .then_some(id.clone())
+            })
+            .collect();
+        for id in ids {
+            if let Some(entry) = inner.pending.remove(&id) {
+                inner.record_tombstone(id, TombstoneKind::Revoked, now);
+                let _ = entry.tx.send(DeviceQueryOutcome::Revoked);
+            }
+        }
+    }
+
+    pub fn revoke_device(&self, device_id: &str) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        inner.presence.remove(device_id);
+        let ids: Vec<String> = inner
+            .pending
+            .iter()
+            .filter_map(|(id, entry)| (entry.permit.device_id == device_id).then_some(id.clone()))
+            .collect();
+        for id in ids {
+            if let Some(entry) = inner.pending.remove(&id) {
+                inner.record_tombstone(id, TombstoneKind::Revoked, now);
+                let _ = entry.tx.send(DeviceQueryOutcome::Revoked);
+            }
+        }
+    }
+
+    pub fn revoke_scope(
+        &self,
+        device_id: &str,
+        bot_id: &str,
+        conversation_id: &str,
+        query_kind: QueryKind,
+    ) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        let ids: Vec<String> = inner
+            .pending
+            .iter()
+            .filter_map(|(id, entry)| {
+                (entry.permit.device_id == device_id
+                    && entry.permit.bot_id == bot_id
+                    && entry.permit.conversation_id == conversation_id
+                    && entry.query_kind == query_kind)
+                    .then_some(id.clone())
+            })
+            .collect();
+        for id in ids {
+            if let Some(entry) = inner.pending.remove(&id) {
+                inner.record_tombstone(id, TombstoneKind::Revoked, now);
+                let _ = entry.tx.send(DeviceQueryOutcome::Revoked);
+            }
+        }
+    }
+
+    pub fn revoke_all(&self) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        let entries: Vec<(String, PendingEntry)> = inner.pending.drain().collect();
+        for (id, entry) in entries {
+            inner.record_tombstone(id, TombstoneKind::Revoked, now);
+            let _ = entry.tx.send(DeviceQueryOutcome::Revoked);
+        }
+    }
+
+    fn enqueue(
+        &self,
+        request_id: String,
+        permit: DeviceQueryPermit,
+        query_kind: QueryKind,
+        scope: ValidatedScope,
+        timeout: Duration,
+    ) -> Result<(oneshot::Receiver<DeviceQueryOutcome>, Instant), EnqueueError> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        if inner.pending.contains_key(&request_id) || inner.tombstones.contains_key(&request_id) {
+            return Err(EnqueueError::DuplicateRequest);
+        }
+        let Some(presence) = inner.presence.get(&permit.device_id) else {
+            return Err(EnqueueError::Offline);
+        };
+        if !presence.supported_kinds.contains(&query_kind) {
+            return Err(EnqueueError::UnsupportedDevice);
+        }
+        if inner.pending.len() >= MAX_PENDING {
+            return Err(EnqueueError::Overloaded);
+        }
+        let expires_at = now + timeout;
+        let expires_at_iso = (Utc::now()
+            + ChronoDuration::from_std(timeout).unwrap_or_else(|_| ChronoDuration::seconds(10)))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+        let (tx, rx) = oneshot::channel();
+        inner.pending.insert(
+            request_id.clone(),
+            PendingEntry {
+                request_id,
+                permit,
+                query_kind,
+                scope,
+                expires_at,
+                expires_at_iso,
+                tx,
+            },
+        );
+        Ok((rx, expires_at))
+    }
+
+    fn prune_now(&self) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+    }
+
+    fn next_wake_deadline(&self, device_id: &str, expires_at: Instant) -> Instant {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .presence
+            .get(device_id)
+            .map(|p| p.expires_at.min(expires_at))
+            .unwrap_or(expires_at)
+    }
+
+    fn expire_request(&self, request_id: &str) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.pending.remove(request_id).is_some() {
+            inner.record_tombstone(request_id.to_owned(), TombstoneKind::Expired, now);
+        }
+    }
+
+    fn revoke_request(&self, request_id: &str) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = inner.pending.remove(request_id) {
+            inner.record_tombstone(request_id.to_owned(), TombstoneKind::Revoked, now);
+            let _ = entry.tx.send(DeviceQueryOutcome::Revoked);
+        }
+    }
+
+    fn list_pending_for_device(&self, device_id: &str) -> Vec<PendingSummary> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        inner
+            .pending
+            .values()
+            .filter(|entry| entry.permit.device_id == device_id && entry.expires_at > now)
+            .map(|entry| PendingSummary {
+                request_id: entry.request_id.clone(),
+                permit: entry.permit.clone(),
+                query_kind: entry.query_kind,
+                scope: entry.scope.clone(),
+                expires_at_iso: entry.expires_at_iso.clone(),
+            })
+            .collect()
+    }
+
+    fn peek_for_response(
+        &self,
+        request_id: &str,
+        caller_device_id: &str,
+        permission_version: i64,
+    ) -> Result<(DeviceQueryPermit, QueryKind, ValidatedScope), RespondError> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        if let Some((kind, _)) = inner.tombstones.get(request_id) {
+            return Err(match kind {
+                TombstoneKind::Consumed => RespondError::DuplicateResponse,
+                TombstoneKind::Expired => RespondError::Expired,
+                TombstoneKind::Revoked => RespondError::Revoked,
+            });
+        }
+        let Some(entry) = inner.pending.get(request_id) else {
+            return Err(RespondError::NotFound);
+        };
+        if entry.permit.device_id != caller_device_id {
+            return Err(RespondError::DeviceMismatch);
+        }
+        if entry.permit.permission_version != permission_version {
+            return Err(RespondError::PermissionChanged);
+        }
+        if entry.expires_at <= now {
+            inner.pending.remove(request_id);
+            inner.record_tombstone(request_id.to_owned(), TombstoneKind::Expired, now);
+            return Err(RespondError::Expired);
+        }
+        Ok((entry.permit.clone(), entry.query_kind, entry.scope.clone()))
+    }
+
+    fn complete_response(
+        &self,
+        request_id: &str,
+        caller_device_id: &str,
+        permission_version: i64,
+        outcome: DeviceQueryOutcome,
+    ) -> Result<(), RespondError> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.prune(now);
+        if let Some((kind, _)) = inner.tombstones.get(request_id) {
+            return Err(match kind {
+                TombstoneKind::Consumed => RespondError::DuplicateResponse,
+                TombstoneKind::Expired => RespondError::Expired,
+                TombstoneKind::Revoked => RespondError::Revoked,
+            });
+        }
+        let Some(entry) = inner.pending.get(request_id) else {
+            return Err(RespondError::NotFound);
+        };
+        if entry.permit.device_id != caller_device_id {
+            return Err(RespondError::DeviceMismatch);
+        }
+        if entry.permit.permission_version != permission_version {
+            return Err(RespondError::PermissionChanged);
+        }
+        if entry.expires_at <= now {
+            inner.pending.remove(request_id);
+            inner.record_tombstone(request_id.to_owned(), TombstoneKind::Expired, now);
+            return Err(RespondError::Expired);
+        }
+        let entry = inner
+            .pending
+            .remove(request_id)
+            .ok_or(RespondError::NotFound)?;
+        inner.record_tombstone(request_id.to_owned(), TombstoneKind::Consumed, now);
+        let _ = entry.tx.send(outcome);
+        Ok(())
+    }
+}
+
+pub(crate) fn matches(method: &Method, path: &str) -> bool {
+    (*method == Method::PUT && matches!(path, PERMISSION | PRESENCE))
+        || (*method == Method::POST && matches!(path, QUERY | RESPOND))
+        || (matches!(*method, Method::GET | Method::HEAD) && path == PENDING)
+}
+
+pub(crate) async fn try_handle(
+    method: &Method,
+    path: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    if !matches(method, path) {
+        return None;
+    }
+    let response = match (method, path) {
+        (&Method::PUT, PERMISSION) => handle_permission(ctx).await,
+        (&Method::PUT, PRESENCE) => handle_presence(ctx).await,
+        (&Method::POST, QUERY) => handle_query(ctx).await,
+        (&Method::GET | &Method::HEAD, PENDING) => handle_pending(ctx).await,
+        (&Method::POST, RESPOND) => handle_respond(ctx).await,
+        _ => return None,
+    };
+    Some(with_no_store(response))
+}
+
+fn is_local_owner(ctx: &Batch3Context<'_>) -> bool {
+    matches!(ctx.ingress_mode, IngressMode::Local)
+        && crate::personal_access::is_install_owner(&ctx.as_batch2())
+}
+
+fn verified_standard_mobile(ctx: &Batch3Context<'_>) -> Result<String, Box<Response<Full<Bytes>>>> {
+    let Some(token) = ctx.bearer_token.filter(|t| t.trim().starts_with("cds_")) else {
+        return Err(Box::new(ctx.err(
+            StatusCode::FORBIDDEN,
+            "mobile_device_required",
+            "Paired standard mobile device required",
+        )));
+    };
+    let Some(verified) = ctx.b2.verify_cds_token(token) else {
+        return Err(Box::new(ctx.err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Valid mobile session required",
+        )));
+    };
+    if verified.scope != SCOPE_MOBILE_STANDARD {
+        return Err(Box::new(ctx.err(
+            StatusCode::FORBIDDEN,
+            "readonly_device_forbidden",
+            "Standard paired mobile device required",
+        )));
+    }
+    Ok(verified.session_id)
+}
+
+fn validate_scope(query_kind: QueryKind, raw: Value) -> Result<ValidatedScope, ()> {
+    match query_kind {
+        QueryKind::CalendarBusy => {
+            let input: CalendarScopeInput = serde_json::from_value(raw).map_err(|_| ())?;
+            let zone = input.time_zone.parse::<Tz>().map_err(|_| ())?;
+            if input.start >= input.end
+                || input.end - input.start > ChronoDuration::days(31)
+                || [input.start, input.end].iter().any(|t| {
+                    t.with_timezone(&zone).fixed_offset().offset() != t.offset()
+                        || t.timestamp_subsec_nanos() != 0
+                        || !(0..=253402214399).contains(&t.timestamp())
+                })
+            {
+                return Err(());
+            }
+            Ok(ValidatedScope::CalendarBusy {
+                time_zone: input.time_zone,
+                start: input.start,
+                end: input.end,
+            })
+        }
+        QueryKind::ContactSelected => {
+            let input: ContactScopeInput = serde_json::from_value(raw).map_err(|_| ())?;
+            if input.allowed_fields.is_empty() || input.allowed_fields.len() > 4 {
+                return Err(());
+            }
+            let mut seen = BTreeSet::new();
+            for field in &input.allowed_fields {
+                if !seen.insert(*field) {
+                    return Err(());
+                }
+            }
+            Ok(ValidatedScope::ContactSelected {
+                allowed_fields: input.allowed_fields,
+            })
+        }
+    }
+}
+
+fn validate_payload(scope: &ValidatedScope, raw: Value) -> Result<Value, RespondError> {
+    match scope {
+        ValidatedScope::CalendarBusy {
+            time_zone,
+            start,
+            end,
+        } => {
+            let payload: CalendarBusyPayload =
+                serde_json::from_value(raw).map_err(|_| RespondError::InvalidPayload)?;
+            if payload.busy.len() > MAX_BUSY_INTERVALS {
+                return Err(RespondError::InvalidPayload);
+            }
+            let win_start = start.with_timezone(&Utc);
+            let win_end = end.with_timezone(&Utc);
+            let mut intervals = Vec::with_capacity(payload.busy.len());
+            for item in payload.busy {
+                if item.start >= item.end || item.end <= win_start || item.start >= win_end {
+                    return Err(RespondError::InvalidPayload);
+                }
+                intervals.push((item.start.max(win_start), item.end.min(win_end)));
+            }
+            intervals.sort_unstable();
+            let busy: Vec<Value> = intervals
+                .into_iter()
+                .map(|(s, e)| {
+                    json!({
+                        "start": s.to_rfc3339_opts(SecondsFormat::Secs, true),
+                        "end": e.to_rfc3339_opts(SecondsFormat::Secs, true),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "timeZone": time_zone,
+                "busy": busy,
+            }))
+        }
+        ValidatedScope::ContactSelected { allowed_fields } => {
+            let payload: ContactSelectedPayload =
+                serde_json::from_value(raw).map_err(|_| RespondError::InvalidPayload)?;
+            if payload.contact.is_empty() {
+                return Err(RespondError::InvalidPayload);
+            }
+            let allowed: BTreeSet<&str> = allowed_fields.iter().map(|f| f.as_str()).collect();
+            let mut sanitized = BTreeMap::new();
+            for (k, v) in payload.contact {
+                if !allowed.contains(k.as_str())
+                    || v.is_empty()
+                    || v.len() > MAX_CONTACT_FIELD_LEN
+                    || v.chars().any(char::is_control)
+                {
+                    return Err(RespondError::InvalidPayload);
+                }
+                sanitized.insert(k, v);
+            }
+            Ok(json!({ "contact": sanitized }))
+        }
+    }
+}
+
+struct QueryMeta<'a> {
+    request_id: &'a str,
+    device_id: &'a str,
+    query_kind: QueryKind,
+    permission_version: Option<i64>,
+}
+
+fn status_error_response(
+    ctx: &Batch3Context<'_>,
+    http_status: StatusCode,
+    status_tag: &str,
+    code: &str,
+    message: &str,
+    meta: QueryMeta<'_>,
+) -> Response<Full<Bytes>> {
+    json_response_opts(
+        http_status,
+        &json!({
+            "status": status_tag,
+            "requestId": meta.request_id,
+            "deviceId": meta.device_id,
+            "queryKind": meta.query_kind.as_str(),
+            "permissionVersion": meta.permission_version,
+            "error": {
+                "code": code,
+                "status": status_tag,
+                "message": message,
+            }
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+async fn handle_permission(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    if !is_local_owner(ctx) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Local owner required",
+        );
+    }
+    if ctx.raw_query.is_some() || ctx.body.len() > MAX_BODY {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device permission request",
+        );
+    }
+    let Ok(input) = serde_json::from_slice::<PermissionInput>(ctx.body) else {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device permission request",
+        );
+    };
+    if !identifier(&input.device_id)
+        || !identifier(&input.bot_id)
+        || !identifier(&input.conversation_id)
+    {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid identifier",
+        );
+    }
+    if input.allow {
+        let Some(session) = ctx.b2.verified_mobile_session_by_id(&input.device_id) else {
+            return ctx.err(
+                StatusCode::NOT_FOUND,
+                "device_not_found",
+                "Paired device not found",
+            );
+        };
+        if session.scope != SCOPE_MOBILE_STANDARD {
+            return ctx.err(
+                StatusCode::FORBIDDEN,
+                "readonly_device_forbidden",
+                "Read-only devices cannot grant local data queries",
+            );
+        }
+    }
+    let device_id = input.device_id.clone();
+    let bot_id = input.bot_id.clone();
+    let conversation_id = input.conversation_id.clone();
+    let query_kind = input.query_kind;
+    let allow = input.allow;
+    let result = run_db(ctx.db, move |db| {
+        let (owner, _) = db
+            .personal_install_owner(allow)?
+            .ok_or_else(|| DbError::Forbidden {
+                code: "personal_device_query_denied",
+                message: "Install owner not configured".into(),
+            })?;
+        db.set_personal_device_permission(
+            &owner,
+            &device_id,
+            &bot_id,
+            &conversation_id,
+            query_kind.as_str(),
+            allow,
+        )
+    })
+    .await;
+    match result {
+        Ok(version) => {
+            if !input.allow {
+                ctx.b2.personal_device_queries.revoke_scope(
+                    &input.device_id,
+                    &input.bot_id,
+                    &input.conversation_id,
+                    input.query_kind,
+                );
+            }
+            ctx.b2
+                .personal_device_queries
+                .revoke_stale_device_version(&input.device_id, version);
+            json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "allowed": input.allow,
+                    "deviceId": input.device_id,
+                    "queryKind": input.query_kind.as_str(),
+                    "permissionVersion": version,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        Err(err) => db_error_response(err, &ctx.as_batch1()),
+    }
+}
+
+async fn handle_presence(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    let device_id = match verified_standard_mobile(ctx) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    if ctx.raw_query.is_some() || ctx.body.len() > MAX_BODY {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid presence payload",
+        );
+    }
+    let Ok(input) = serde_json::from_slice::<PresenceInput>(ctx.body) else {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid presence payload",
+        );
+    };
+    if let Some(claimed) = input.device_id.as_deref()
+        && claimed != device_id
+    {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "device_id_mismatch",
+            "Device identifier does not match authenticated session",
+        );
+    }
+    let ttl_secs = input.ttl_secs.unwrap_or(DEFAULT_PRESENCE_TTL_SECS);
+    if !(MIN_PRESENCE_TTL_SECS..=MAX_PRESENCE_TTL_SECS).contains(&ttl_secs) {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid presence TTL",
+        );
+    }
+    let kinds: BTreeSet<QueryKind> = input.supported_kinds.into_iter().collect();
+    ctx.b2.personal_device_queries.set_presence(
+        &device_id,
+        input.online,
+        kinds.clone(),
+        Duration::from_secs(ttl_secs),
+    );
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "deviceId": device_id,
+            "online": input.online,
+            "supportedKinds": kinds,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+async fn handle_query(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    if !is_local_owner(ctx) {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Local owner required",
+        );
+    }
+    if ctx.raw_query.is_some() || ctx.body.len() > MAX_BODY {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device query request",
+        );
+    }
+    let Ok(input) = serde_json::from_slice::<QueryInput>(ctx.body) else {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device query request",
+        );
+    };
+    let timeout_ms = input.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    if !identifier(&input.request_id)
+        || !identifier(&input.device_id)
+        || !identifier(&input.bot_id)
+        || !identifier(&input.conversation_id)
+        || !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&timeout_ms)
+    {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device query fields",
+        );
+    }
+    let Ok(scope) = validate_scope(input.query_kind, input.scope) else {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid query scope",
+        );
+    };
+    let Some(session) = ctx.b2.verified_mobile_session_by_id(&input.device_id) else {
+        return ctx.err(
+            StatusCode::NOT_FOUND,
+            "device_not_found",
+            "Paired device not found",
+        );
+    };
+    if session.scope != SCOPE_MOBILE_STANDARD {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "readonly_device_forbidden",
+            "Read-only devices cannot execute local data queries",
+        );
+    }
+    let live = ctx.b2.live_standard_mobile_device_ids();
+    let cap_available = run_db(ctx.db, move |db| {
+        db.personal_device_query_available_for_devices(&live)
+    })
+    .await;
+    if !matches!(cap_available, Ok(true)) {
+        return unavailable_response_with_message(
+            Capability::PersonalDeviceQuery,
+            Reason::Disabled,
+            "Allow a device query permission first.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let device_id = input.device_id.clone();
+    let bot_id = input.bot_id.clone();
+    let conversation_id = input.conversation_id.clone();
+    let query_kind = input.query_kind;
+    let permit = match run_db(ctx.db, move |db| {
+        let (owner, _) = db
+            .personal_install_owner(false)?
+            .ok_or_else(|| DbError::Forbidden {
+                code: "personal_device_query_denied",
+                message: "Install owner not configured".into(),
+            })?;
+        db.verify_personal_device_permit(
+            &owner,
+            &device_id,
+            &bot_id,
+            &conversation_id,
+            query_kind.as_str(),
+            None,
+        )
+    })
+    .await
+    {
+        Ok(permit) => permit,
+        Err(err) => return db_error_response(err, &ctx.as_batch1()),
+    };
+    let permission_version = permit.permission_version;
+    let meta = || QueryMeta {
+        request_id: &input.request_id,
+        device_id: &input.device_id,
+        query_kind: input.query_kind,
+        permission_version: Some(permission_version),
+    };
+    let (rx, expires_at) = match ctx.b2.personal_device_queries.enqueue(
+        input.request_id.clone(),
+        permit.clone(),
+        input.query_kind,
+        scope,
+        Duration::from_millis(timeout_ms),
+    ) {
+        Ok(pair) => pair,
+        Err(EnqueueError::Offline) => {
+            return status_error_response(
+                ctx,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "offline",
+                "source_unavailable",
+                "Selected device is offline",
+                meta(),
+            );
+        }
+        Err(EnqueueError::UnsupportedDevice) => {
+            return status_error_response(
+                ctx,
+                StatusCode::NOT_IMPLEMENTED,
+                "unsupported_device",
+                "unsupported_device",
+                "Selected device does not support this query kind",
+                meta(),
+            );
+        }
+        Err(EnqueueError::DuplicateRequest) => {
+            return ctx.err(
+                StatusCode::CONFLICT,
+                "duplicate_request",
+                "Request ID was already used",
+            );
+        }
+        Err(EnqueueError::Overloaded) => {
+            return ctx.err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "source_unavailable",
+                "Too many pending device queries",
+            );
+        }
+    };
+
+    let mut guard = CleanupGuard::new(&ctx.b2.personal_device_queries, input.request_id.clone());
+    let mut rx = rx;
+    let outcome = loop {
+        let wake_at = ctx
+            .b2
+            .personal_device_queries
+            .next_wake_deadline(&input.device_id, expires_at);
+        match tokio::time::timeout_at(tokio::time::Instant::from_std(wake_at), &mut rx).await {
+            Ok(Ok(outcome)) => {
+                guard.disarm();
+                break outcome;
+            }
+            Ok(Err(_)) => {
+                guard.disarm();
+                return status_error_response(
+                    ctx,
+                    StatusCode::CONFLICT,
+                    "revoked",
+                    "permission_changed",
+                    "Device query was revoked",
+                    meta(),
+                );
+            }
+            Err(_) => {
+                ctx.b2.personal_device_queries.prune_now();
+                if let Ok(outcome) = rx.try_recv() {
+                    guard.disarm();
+                    break outcome;
+                }
+                if Instant::now() >= expires_at {
+                    drop(guard);
+                    return status_error_response(
+                        ctx,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "timed_out",
+                        "device_query_timed_out",
+                        "Device query timed out",
+                        meta(),
+                    );
+                }
+            }
+        }
+    };
+
+    match outcome {
+        DeviceQueryOutcome::Denied => status_error_response(
+            ctx,
+            StatusCode::FORBIDDEN,
+            "denied",
+            "device_query_denied",
+            "Device denied local data query",
+            meta(),
+        ),
+        DeviceQueryOutcome::Revoked => status_error_response(
+            ctx,
+            StatusCode::CONFLICT,
+            "revoked",
+            "permission_changed",
+            "Device query permission was revoked",
+            meta(),
+        ),
+        DeviceQueryOutcome::Offline => status_error_response(
+            ctx,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "offline",
+            "source_unavailable",
+            "Selected device went offline",
+            meta(),
+        ),
+        DeviceQueryOutcome::TimedOut => status_error_response(
+            ctx,
+            StatusCode::GATEWAY_TIMEOUT,
+            "timed_out",
+            "device_query_timed_out",
+            "Device query timed out",
+            meta(),
+        ),
+        DeviceQueryOutcome::Accepted(payload) => {
+            let b2 = std::sync::Arc::clone(ctx.b2);
+            let device_id_check = input.device_id.clone();
+            let expected = permit.clone();
+            let recheck = run_db(ctx.db, move |db| {
+                b2.with_remote_access_lock(|| {
+                    let still_standard = b2
+                        .verified_mobile_session_by_id(&device_id_check)
+                        .is_some_and(|s| s.scope == SCOPE_MOBILE_STANDARD);
+                    if !still_standard || Instant::now() > expires_at {
+                        return Err(DbError::Conflict {
+                            code: "permission_changed",
+                            message: "Permission changed".into(),
+                        });
+                    }
+                    let (owner, _) =
+                        db.personal_install_owner(false)?
+                            .ok_or_else(|| DbError::Conflict {
+                                code: "permission_changed",
+                                message: "Permission changed".into(),
+                            })?;
+                    if owner != expected.owner {
+                        return Err(DbError::Conflict {
+                            code: "permission_changed",
+                            message: "Permission changed".into(),
+                        });
+                    }
+                    db.verify_personal_device_permit(
+                        &expected.owner,
+                        &expected.device_id,
+                        &expected.bot_id,
+                        &expected.conversation_id,
+                        expected.query_kind.as_str(),
+                        Some(&expected),
+                    )
+                })
+            })
+            .await;
+            if recheck.is_err() {
+                drop(payload);
+                return status_error_response(
+                    ctx,
+                    StatusCode::CONFLICT,
+                    "revoked",
+                    "permission_changed",
+                    "Permission changed before response delivery",
+                    meta(),
+                );
+            }
+            let response = json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "status": "accepted",
+                    "requestId": input.request_id,
+                    "deviceId": input.device_id,
+                    "botId": input.bot_id,
+                    "conversationId": input.conversation_id,
+                    "queryKind": input.query_kind.as_str(),
+                    "permissionVersion": permission_version,
+                    "observedAt": Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+                    "result": payload,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+            drop(payload);
+            response
+        }
+    }
+}
+
+async fn handle_pending(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    let device_id = match verified_standard_mobile(ctx) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    if ctx.raw_query.is_some() || !ctx.body.is_empty() {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "No query parameters or body expected",
+        );
+    }
+    let candidates = ctx
+        .b2
+        .personal_device_queries
+        .list_pending_for_device(&device_id);
+    let mut active = Vec::new();
+    for item in candidates {
+        let expected = item.permit.clone();
+        let valid = run_db(ctx.db, move |db| {
+            let (owner, _) =
+                db.personal_install_owner(false)?
+                    .ok_or_else(|| DbError::Conflict {
+                        code: "permission_changed",
+                        message: "Permission changed".into(),
+                    })?;
+            if owner != expected.owner {
+                return Err(DbError::Conflict {
+                    code: "permission_changed",
+                    message: "Permission changed".into(),
+                });
+            }
+            db.verify_personal_device_permit(
+                &expected.owner,
+                &expected.device_id,
+                &expected.bot_id,
+                &expected.conversation_id,
+                expected.query_kind.as_str(),
+                Some(&expected),
+            )
+        })
+        .await;
+        if valid.is_ok() {
+            active.push(json!({
+                "requestId": item.request_id,
+                "deviceId": item.permit.device_id,
+                "botId": item.permit.bot_id,
+                "conversationId": item.permit.conversation_id,
+                "queryKind": item.query_kind.as_str(),
+                "scope": item.scope.to_json(),
+                "expiresAt": item.expires_at_iso,
+                "permissionVersion": item.permit.permission_version,
+            }));
+        } else {
+            ctx.b2
+                .personal_device_queries
+                .revoke_request(&item.request_id);
+        }
+    }
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "deviceId": device_id,
+            "requests": active,
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
+}
+
+async fn handle_respond(ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+    let device_id = match verified_standard_mobile(ctx) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    if ctx.raw_query.is_some() || ctx.body.len() > MAX_BODY {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device response payload",
+        );
+    }
+    let Ok(input) = serde_json::from_slice::<RespondInput>(ctx.body) else {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device response payload",
+        );
+    };
+    if !identifier(&input.request_id)
+        || !identifier(&input.device_id)
+        || input.permission_version <= 0
+    {
+        return ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_input",
+            "Invalid device response identifiers",
+        );
+    }
+    if input.device_id != device_id {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "device_id_mismatch",
+            "Device identifier does not match authenticated session",
+        );
+    }
+    let (permit, _kind, scope) = match ctx.b2.personal_device_queries.peek_for_response(
+        &input.request_id,
+        &device_id,
+        input.permission_version,
+    ) {
+        Ok(found) => found,
+        Err(err) => return respond_error_response(ctx, err),
+    };
+    let expected = permit.clone();
+    let recheck = run_db(ctx.db, move |db| {
+        let (owner, _) = db
+            .personal_install_owner(false)?
+            .ok_or_else(|| DbError::Conflict {
+                code: "permission_changed",
+                message: "Permission changed".into(),
+            })?;
+        if owner != expected.owner {
+            return Err(DbError::Conflict {
+                code: "permission_changed",
+                message: "Permission changed".into(),
+            });
+        }
+        db.verify_personal_device_permit(
+            &expected.owner,
+            &expected.device_id,
+            &expected.bot_id,
+            &expected.conversation_id,
+            expected.query_kind.as_str(),
+            Some(&expected),
+        )
+    })
+    .await;
+    if recheck.is_err() {
+        ctx.b2
+            .personal_device_queries
+            .revoke_request(&input.request_id);
+        return respond_error_response(ctx, RespondError::Revoked);
+    }
+
+    let (outcome, status_str) = match input.decision {
+        DeviceDecision::Denied => {
+            if input.payload.is_some() {
+                return respond_error_response(ctx, RespondError::InvalidPayload);
+            }
+            (DeviceQueryOutcome::Denied, "denied")
+        }
+        DeviceDecision::Accepted => {
+            let Some(raw_payload) = input.payload else {
+                return respond_error_response(ctx, RespondError::InvalidPayload);
+            };
+            let validated = match validate_payload(&scope, raw_payload) {
+                Ok(v) => v,
+                Err(err) => return respond_error_response(ctx, err),
+            };
+            (DeviceQueryOutcome::Accepted(validated), "accepted")
+        }
+    };
+
+    match ctx.b2.personal_device_queries.complete_response(
+        &input.request_id,
+        &device_id,
+        input.permission_version,
+        outcome,
+    ) {
+        Ok(()) => json_response_opts(
+            StatusCode::OK,
+            &json!({
+                "recorded": true,
+                "requestId": input.request_id,
+                "status": status_str,
+            }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => respond_error_response(ctx, err),
+    }
+}
+
+fn respond_error_response(ctx: &Batch3Context<'_>, err: RespondError) -> Response<Full<Bytes>> {
+    match err {
+        RespondError::DuplicateResponse => ctx.err(
+            StatusCode::CONFLICT,
+            "duplicate_response",
+            "Response already submitted for this one-shot request",
+        ),
+        RespondError::Expired => ctx.err(
+            StatusCode::GONE,
+            "request_expired",
+            "Device query request has expired",
+        ),
+        RespondError::Revoked | RespondError::PermissionChanged => ctx.err(
+            StatusCode::CONFLICT,
+            "permission_changed",
+            "Device query permission was revoked or changed",
+        ),
+        RespondError::DeviceMismatch => ctx.err(
+            StatusCode::FORBIDDEN,
+            "device_id_mismatch",
+            "Device is not the target of this request",
+        ),
+        RespondError::InvalidPayload => ctx.err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_device_payload",
+            "Response payload does not match requested scope",
+        ),
+        RespondError::NotFound => ctx.err(
+            StatusCode::NOT_FOUND,
+            "request_not_found",
+            "Pending device query request not found",
+        ),
+    }
+}

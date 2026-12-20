@@ -43,6 +43,7 @@ pub mod network;
 pub mod ops_studios;
 pub mod orchestration;
 pub mod personal_assist;
+pub mod personal_connections;
 pub mod provider_accounts;
 pub mod provider_cli_update;
 pub mod pty;
@@ -279,21 +280,36 @@ pub use orchestration::{
     ConfirmHomeProjectRequestBody, HomeProjectCandidate, HomeProjectRequestBody,
     HomeProjectRequestResponse,
 };
+pub use personal_connections::{
+    PersonalAffectedLink, PersonalBotSummary, PersonalChatAnswer, PersonalChatItem,
+    PersonalChatResult, PersonalCleanupPending, PersonalConnection, PersonalConnectionRow,
+    PersonalGrant, PersonalGrantKey, PersonalMailTarget, PersonalManagementResponse,
+    PersonalOAuthCompleteResponse, PersonalOAuthStartResponse, PersonalRequestGuard,
+    PersonalRevokePreviewResponse, PersonalRevokeResponse, PersonalService,
+    PersonalWorkflowDefinition, PersonalWorkflowOutcome, PersonalWorkflowRunResponse,
+    PersonalWorkflowStep, PersonalWorkflowSummary, accept_verified_personal_response,
+    personal_connection_is_current, personal_connector_id, personal_error_label_ko,
+    personal_error_reason, validate_google_authorize_url, validate_personal_alias,
+};
 pub use provider_accounts::{
-    AccountAuthState, AccountLoginCommandResponse, AccountQuotaSnapshot, AutoFailoverScopes,
+    AccountAuthState, AccountIdentitySource, AccountIsolationStatus, AccountLoginCommandResponse,
+    AccountQuotaSnapshot, AccountUsageMeta, AccountVerificationState, AutoFailoverScopes,
     CreateProviderAccountRequest, FailoverModelRef, HostCompatibility, HostDeploymentKind,
-    ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountStatus,
-    ProviderAccountWithStatus, ProviderAccountsListResponse, ProviderFailoverEndpoint,
-    ProviderFailoverEvent, RateLimitWindow, RateLimitsResponse, UpdateProviderAccountRequest,
-    parse_provider_failover_event,
+    ProfileIsolation, ProviderAccount, ProviderAccountAuthMode, ProviderAccountImpactAutomation,
+    ProviderAccountImpactBlockingWork, ProviderAccountImpactCapabilities,
+    ProviderAccountImpactPreservedRecords, ProviderAccountImpactProject,
+    ProviderAccountImpactResponse, ProviderAccountImpactScheduledJob,
+    ProviderAccountLogoutResponse, ProviderAccountStatus, ProviderAccountWithStatus,
+    ProviderAccountsListResponse, ProviderFailoverEndpoint, ProviderFailoverEvent, RateLimitWindow,
+    RateLimitsResponse, UpdateProviderAccountRequest, parse_provider_failover_event,
 };
 pub use provider_cli_update::{
-    ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
-    ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason, ProviderCliUpdateFailureClass,
-    ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
-    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateSummaryDisplayState,
-    ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger, format_provider_cli_update_error,
-    format_provider_cli_update_error_body,
+    ProviderCliAutoUpdateSaveOutcome, ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck,
+    ProviderCliPostUpdateCheckStatus, ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason,
+    ProviderCliUpdateFailureClass, ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail,
+    ProviderCliUpdateRecord, ProviderCliUpdateState, ProviderCliUpdateStatus,
+    ProviderCliUpdateSummaryDisplayState, ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger,
+    format_provider_cli_update_error, format_provider_cli_update_error_body,
 };
 pub use pty::{
     AttachedPtyInfo, OutputOrigin, ParsedPtyFrame, PtyClient, PtyClientCommand, PtyControlFrame,
@@ -345,14 +361,14 @@ pub use settings_ext::{
     FollowupsSettings, GitHubConnectionResponse, ImageArtifactRef, ImageEngineInfo,
     ImageEnginesResponse, ImageGenerationOverride, ImageGenerationSettings, ImageTestError,
     ImageTestResponse, ImageUsageSummary, InstalledVersionInfo, KillSwitchResponse,
-    LocalDictationSettings, LocalVoiceModel, MAX_RESPONSE_STYLE_CUSTOM_CHARS, ModelPickerSettings,
-    NetworkPutRequest, NetworkSettingsResponse, NotificationCategories, NotificationSettings,
-    ProjectPatchResult, ProjectSettingsPatch, ProvidersSettings, PutSecretResponse,
-    QuietHoursWindow, RESPONSE_STYLE_PRESETS, ReadAloudSettings, RefreshProviderModelsResponse,
-    ResponseStyleSettings, RoleDefaults, SecretEntryStatus, SecretsListResponse,
-    SessionBehaviorSettings, SettingsDocument, TokenSaverLevel, TokenSaverProjectOverride,
-    TokenSaverRoleDefaults, TokenSaverSettings, UpdateActionResponse, UpdateMode,
-    UpdateModeSettings, UpdateNotesResponse, UpdateStatusResponse, UtilityJobsSettings,
+    LocalDictationSettings, LocalVoiceModel, MAX_RESPONSE_STYLE_CUSTOM_CHARS, MobileSettings,
+    ModelPickerSettings, NetworkPutRequest, NetworkSettingsResponse, NotificationCategories,
+    NotificationSettings, ProjectPatchResult, ProjectSettingsPatch, ProvidersSettings,
+    PutSecretResponse, QuietHoursWindow, RESPONSE_STYLE_PRESETS, ReadAloudSettings,
+    RefreshProviderModelsResponse, ResponseStyleSettings, RoleDefaults, SecretEntryStatus,
+    SecretsListResponse, SessionBehaviorSettings, SettingsDocument, TokenSaverLevel,
+    TokenSaverProjectOverride, TokenSaverRoleDefaults, TokenSaverSettings, UpdateActionResponse,
+    UpdateMode, UpdateModeSettings, UpdateNotesResponse, UpdateStatusResponse, UtilityJobsSettings,
     UtilityModelSettings, VoiceEntry, VoiceInventoryResponse, VoiceSettings, WorktreeSettings,
     is_valid_http_endpoint_host, validate_network_password, validate_secret_key,
 };
@@ -406,7 +422,8 @@ pub use types::{
     RunnerConnectionStatus, RunnerRecord, RunnerState, ServerErrorInfo, Session, SessionScope,
     SessionStatus, SlashCommand, SlashCommandKind, Snapshot, SnapshotFeatures,
     StartSideChatRequest, StartSideChatResponse, WsClientMessage, WsServerMessage,
-    filter_af_efforts, is_capability_available, resolve_capability_state,
+    filter_af_efforts, is_capability_available,
+    resolve_capability_state,
 };
 pub use usage::{
     AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ServerTranscriptSearchHit,

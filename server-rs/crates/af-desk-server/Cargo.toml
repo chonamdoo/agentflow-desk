@@ -48,6 +48,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process"
 tokio-tungstenite = "0.26"
 url = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
+chrono-tz = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 pty-process = { version = "0.5", features = ["async"] }

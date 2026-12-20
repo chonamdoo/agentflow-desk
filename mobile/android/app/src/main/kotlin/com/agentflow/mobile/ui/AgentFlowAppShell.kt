@@ -73,6 +73,7 @@ import com.agentflow.mobile.ui.screens.LimitNoticeDialog
 import com.agentflow.mobile.ui.screens.NotificationsScreen
 import com.agentflow.mobile.ui.screens.PairingActions
 import com.agentflow.mobile.ui.screens.PairingScreen
+import com.agentflow.mobile.ui.screens.PersonalAssistantScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.QaDetailScreen
 import com.agentflow.mobile.ui.screens.QaListScreen
@@ -106,6 +107,7 @@ import com.agentflow.mobile.viewmodel.HomeViewModel
 import com.agentflow.mobile.viewmodel.InboxViewModel
 import com.agentflow.mobile.viewmodel.IncidentsViewModel
 import com.agentflow.mobile.viewmodel.NotificationsViewModel
+import com.agentflow.mobile.viewmodel.PersonalAssistantViewModel
 import com.agentflow.mobile.viewmodel.ProjectSessionViewModel
 import com.agentflow.mobile.viewmodel.QaAndHostViewModel
 import com.agentflow.mobile.viewmodel.RoomThreadViewModel
@@ -157,6 +159,7 @@ fun AgentFlowAppShell(
     val healthStudioViewModel: HealthStudioViewModel = hiltViewModel()
     val schedulesViewModel: SchedulesViewModel = hiltViewModel()
     val appReleaseUpdateViewModel: AppReleaseUpdateViewModel = hiltViewModel()
+    val personalAssistantViewModel: PersonalAssistantViewModel = hiltViewModel()
 
     var showCreateRoomSheet by remember { mutableStateOf(false) }
 
@@ -178,6 +181,19 @@ fun AgentFlowAppShell(
     val activeLimitNotice by settingsViewModel.activeLimitNotice.collectAsStateWithLifecycle()
     val devicesState by devicesViewModel.state.collectAsStateWithLifecycle()
     val qaState by qaViewModel.state.collectAsStateWithLifecycle()
+    val personalAssistantState by personalAssistantViewModel.state.collectAsStateWithLifecycle()
+    val personalLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(personalLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> personalAssistantViewModel.onAppBackgrounded()
+                Lifecycle.Event.ON_START -> personalAssistantViewModel.onAppForegrounded()
+                else -> Unit
+            }
+        }
+        personalLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { personalLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val botCatalogState by botCatalogViewModel.state.collectAsStateWithLifecycle()
     val recoveryState by sessionRecoveryViewModel.state.collectAsStateWithLifecycle()
     val roomThreadState by roomThreadViewModel.state.collectAsStateWithLifecycle()
@@ -736,6 +752,11 @@ fun AgentFlowAppShell(
                             onModels = projectSessionViewModel::loadModels,
                             onBack = ::pop,
                             onAllWork = { push(AppDestination.Projects(ProjectStart.CHANGES)) },
+                            selectedNewChatAccounts = if (allowEdit && accountFailoverState.allowConversationAccountSwitch) {
+                                accountFailoverState.selectedNewChatAccounts
+                            } else {
+                                emptyMap()
+                            },
                         )
                     }
                 }
@@ -987,6 +1008,50 @@ fun AgentFlowAppShell(
                         onSubmitReproPlan = healthStudioViewModel::submitReproPlan,
                         onCloseSettings = backStack.rememberSettingsCloseFor(AppDestination.HealthStudio),
                         onOpenPairing = { push(AppDestination.Pairing) },
+                        onBack = ::pop,
+                    )
+                }
+                entry<AppDestination.PersonalAssistant> {
+                    LaunchedEffect(connected, homeState.activeHost?.id) {
+                        if (connected && homeState.activeHost != null) {
+                            personalAssistantViewModel.refreshAll()
+                        } else {
+                            personalAssistantViewModel.onDeviceDisconnected()
+                        }
+                    }
+                    DisposableEffect(Unit) {
+                        personalAssistantViewModel.onScreenVisible()
+                        onDispose {
+                            personalAssistantViewModel.onScreenHidden()
+                        }
+                    }
+                    PersonalAssistantScreen(
+                        state = personalAssistantState,
+                        onRefresh = personalAssistantViewModel::refreshAll,
+                        onCalendarPermissionResult = { granted ->
+                            personalAssistantViewModel.onCalendarPermissionResult(granted = granted)
+                        },
+                        onToggleCalendar = personalAssistantViewModel::toggleCalendarSelection,
+                        onPrepareCalendarPreview = personalAssistantViewModel::prepareCalendarConsentPreview,
+                        onPrepareContactPreview = personalAssistantViewModel::prepareContactConsentPreview,
+                        onConfirmShareConsent = personalAssistantViewModel::confirmShareConsent,
+                        onCancelConsentPreview = personalAssistantViewModel::clearConsentPreview,
+                        onDenyDeviceQuery = personalAssistantViewModel::denyDeviceQuery,
+                        onRequestBiometricForAction = { action ->
+                            onRequestBiometric(
+                                "외부 작업 승인 확인",
+                                "${action.actionKind.labelKo} (${action.targetRef})",
+                            ) { authenticated ->
+                                if (authenticated) {
+                                    personalAssistantViewModel.approveActionAfterBiometric(action)
+                                }
+                            }
+                        },
+                        onRejectAction = { action ->
+                            personalAssistantViewModel.rejectAction(action)
+                        },
+                        onWebHandoffSessionInputChange = personalAssistantViewModel::updateWebHandoffSessionInput,
+                        onRefreshWebHandoffStatus = personalAssistantViewModel::refreshWebHandoffStatus,
                         onBack = ::pop,
                     )
                 }
@@ -1248,6 +1313,10 @@ fun AgentFlowAppShell(
                         onOpenHealthStudio = {
                             push(AppDestination.HealthStudio)
                         },
+                        onOpenPersonalAssistant = {
+                            personalAssistantViewModel.refreshAll()
+                            push(AppDestination.PersonalAssistant)
+                        },
                         onOpenReference = { push(AppDestination.Reference(it)) },
                         onOpenPairing = { push(AppDestination.Pairing) },
                         onSignOut = settingsViewModel::signOut,
@@ -1260,10 +1329,7 @@ fun AgentFlowAppShell(
                         bots = snapshot?.bots.orEmpty(),
                         accountFailoverState = { accountFailoverState },
                         onLoadAccountFailover = settingsViewModel::loadAccountFailover,
-                        onToggleAccountFailover = settingsViewModel::setAutoSwitchOnLimit,
-                        onMoveBackupAccount = settingsViewModel::moveBackupAccount,
-                        onAddBackupAccount = settingsViewModel::addBackupAccount,
-                        onRemoveBackupAccount = settingsViewModel::removeBackupAccount,
+                        onSelectConversationAccount = settingsViewModel::selectConversationAccount,
                         projects = snapshot?.projects.orEmpty(),
                     )
                 }
@@ -1426,7 +1492,6 @@ fun AgentFlowAppShell(
     activeLimitNotice?.let { limitNotice ->
         LimitNoticeDialog(
             notice = limitNotice,
-            onEnableAutoSwitch = { settingsViewModel.enableAutoSwitchFromLimitNotice(limitNotice) },
             onOpenSettings = {
                 settingsViewModel.dismissLimitNotice()
                 push(AppDestination.Settings())

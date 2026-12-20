@@ -727,12 +727,49 @@ pub enum BackendMsg {
     ProviderAccountCreated(u64, Result<(), String>),
     ProviderAccountProbeStarted(u64, u64, String),
     ProviderAccountActionResult(u64, u64, Result<(), String>),
+    ProviderSettingsTabSelected(crate::provider_accounts_view::ProviderSettingsTab),
+    OpenProviderCliUpdatesTab,
+    ProviderAccountImpactStarted(
+        u64,
+        u64,
+        String,
+        crate::provider_accounts_view::AccountImpactActionMode,
+    ),
+    ProviderAccountImpactSubmitting(
+        u64,
+        u64,
+        String,
+        crate::provider_accounts_view::AccountImpactActionMode,
+    ),
+    ProviderAccountImpactLoaded(
+        u64,
+        u64,
+        String,
+        crate::provider_accounts_view::AccountImpactActionMode,
+        Result<desk_protocol::ProviderAccountImpactResponse, String>,
+    ),
+    DismissAccountImpactDialog,
+    ProviderCliUpdateTriggering {
+        generation: u64,
+        provider_id: String,
+    },
     ProviderCliUpdateLoaded {
         generation: u64,
         provider_id: String,
         result: Result<desk_protocol::ProviderCliUpdateStatus, String>,
         clear_error: bool,
     },
+    ProviderCliAutoUpdateSaving {
+        generation: u64,
+        provider_id: String,
+    },
+    ProviderCliAutoUpdateSaved {
+        generation: u64,
+        provider_id: String,
+        result: Result<desk_protocol::ProviderCliAutoUpdateSaveOutcome, String>,
+    },
+    RequestProviderCliAutoUpdateConsent(String),
+    CancelProviderCliAutoUpdateConsent,
     ProviderCliReinstallStarted {
         generation: u64,
         root: String,
@@ -759,6 +796,7 @@ pub enum BackendMsg {
     CopyProviderLoginCommand(String),
     OpenProviderLoginCommandInTerminal(AccountLoginCommandResponse),
     OpenAddAccountModal(u64),
+    OpenRenameAliasModal(u64, String),
     CloseAddAccountModal(u64),
     OpenSettingsFromToast,
     DismissFailoverToast,
@@ -998,7 +1036,13 @@ impl BackendMsg {
             | Self::ProviderAccountCreated(generation, _)
             | Self::ProviderAccountProbeStarted(generation, ..)
             | Self::ProviderAccountActionResult(generation, ..)
+            | Self::ProviderAccountImpactStarted(generation, ..)
+            | Self::ProviderAccountImpactSubmitting(generation, ..)
+            | Self::ProviderAccountImpactLoaded(generation, ..)
+            | Self::ProviderCliUpdateTriggering { generation, .. }
             | Self::ProviderCliUpdateLoaded { generation, .. }
+            | Self::ProviderCliAutoUpdateSaving { generation, .. }
+            | Self::ProviderCliAutoUpdateSaved { generation, .. }
             | Self::ProviderCliReinstallStarted { generation, .. }
             | Self::ProviderCliReinstallResult { generation, .. }
             | Self::ProviderFailoverToast(generation, _)
@@ -1019,6 +1063,7 @@ impl BackendMsg {
                 ..
             }
             | Self::OpenAddAccountModal(generation)
+            | Self::OpenRenameAliasModal(generation, _)
             | Self::CloseAddAccountModal(generation)
             | Self::ServerReady { generation, .. }
             | Self::HostStatusLoaded {
@@ -1195,7 +1240,9 @@ fn install_desk_client_with_mode(
 ) -> u64 {
     let mut slot = slot.lock().expect("client slot");
     *mode_slot.lock().expect("connection mode slot") = Some(mode);
-    *slot = Some(client.clone());
+    if let Some(prev) = slot.replace(client.clone()) {
+        prev.clear_ws_connection_id();
+    }
     generation.fetch_add(1, Ordering::AcqRel) + 1
 }
 
@@ -1825,6 +1872,8 @@ pub struct BackendController {
     bot_patch_queues: Arc<Mutex<HashMap<String, BotPatchQueueEntry>>>,
     active_bot_patches: Arc<Mutex<HashMap<String, usize>>>,
     active_cli_update_pollers: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
+    active_cli_update_triggers: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
+    active_cli_auto_update_saves: Arc<Mutex<std::collections::HashSet<(u64, String)>>>,
     active_bot_model_patches: Arc<Mutex<HashMap<String, usize>>>,
     last_bot_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
     last_bot_model_patch_completed_at: Arc<Mutex<HashMap<String, Instant>>>,
@@ -2098,6 +2147,8 @@ impl BackendController {
             active_bot_conversations,
             active_qa_scope,
             active_cli_update_pollers: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            active_cli_update_triggers: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            active_cli_auto_update_saves: Arc::new(Mutex::new(std::collections::HashSet::new())),
             bot_patch_queues,
             active_bot_patches,
             active_bot_model_patches,
@@ -2425,7 +2476,9 @@ impl BackendController {
         {
             let mut slot = self.client_slot.lock().expect("client slot");
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
-            slot.take();
+            if let Some(prev) = slot.take() {
+                prev.clear_ws_connection_id();
+            }
             *self
                 .connection_mode_slot
                 .lock()
@@ -4072,6 +4125,193 @@ impl BackendController {
         });
     }
 
+    pub fn fetch_provider_account_impact(
+        &self,
+        generation: u64,
+        account_id: String,
+        mode: crate::provider_accounts_view::AccountImpactActionMode,
+    ) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action)
+        else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let _ = tx.try_send(BackendMsg::ProviderAccountImpactStarted(
+            generation,
+            request,
+            account_id.clone(),
+            mode,
+        ));
+        self.runtime.spawn(async move {
+            let res = client
+                .get_provider_account_impact(&account_id)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::ProviderAccountImpactLoaded(
+                    generation, request, account_id, mode, res,
+                ))
+                .await;
+        });
+    }
+
+    pub fn confirm_account_impact_action(
+        &self,
+        generation: u64,
+        account_id: String,
+        mode: crate::provider_accounts_view::AccountImpactActionMode,
+        expected_impact: desk_protocol::ProviderAccountImpactResponse,
+    ) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action)
+        else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let _ = tx.try_send(BackendMsg::ProviderAccountImpactSubmitting(
+            generation,
+            request,
+            account_id.clone(),
+            mode,
+        ));
+        self.runtime.spawn(async move {
+            let fresh = match client.get_provider_account_impact(&account_id).await {
+                Ok(impact) => impact,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = tx
+                        .send(BackendMsg::ProviderAccountImpactLoaded(
+                            generation,
+                            request,
+                            account_id,
+                            mode,
+                            Err(msg),
+                        ))
+                        .await;
+                    return;
+                }
+            };
+            let busy =
+                fresh.blocking_work.running_turns > 0 || fresh.blocking_work.pending_approvals > 0;
+            let unsupported = (mode
+                == crate::provider_accounts_view::AccountImpactActionMode::Logout
+                && !fresh.capabilities.individual_logout_supported)
+                || (mode == crate::provider_accounts_view::AccountImpactActionMode::Disconnect
+                    && !fresh.capabilities.disconnect_supported);
+            if busy
+                || unsupported
+                || crate::provider_accounts_view::impact_snapshot_changed(&expected_impact, &fresh)
+            {
+                let _ = tx
+                    .send(BackendMsg::ProviderAccountImpactLoaded(
+                        generation,
+                        request,
+                        account_id,
+                        mode,
+                        Ok(fresh),
+                    ))
+                    .await;
+                let notice = if unsupported {
+                    match mode {
+                        crate::provider_accounts_view::AccountImpactActionMode::Logout => {
+                            "이 서비스는 공식 개별 로그아웃을 지원하지 않습니다.".to_string()
+                        }
+                        crate::provider_accounts_view::AccountImpactActionMode::Disconnect => {
+                            "이 계정은 앱 연결 해제를 지원하지 않습니다.".to_string()
+                        }
+                    }
+                } else if busy {
+                    "실행 중인 작업이나 승인 대기가 있어 중단했습니다. 완료 후 다시 시도하세요."
+                        .to_string()
+                } else {
+                    "영향 범위가 바뀌었습니다. 최신 영향 내역을 확인한 뒤 다시 눌러 주세요."
+                        .to_string()
+                };
+                let _ = tx
+                    .send(BackendMsg::ProviderAccountActionResult(
+                        generation,
+                        request,
+                        Err(notice),
+                    ))
+                    .await;
+                return;
+            }
+            let res = match mode {
+                crate::provider_accounts_view::AccountImpactActionMode::Logout => client
+                    .logout_provider_account(&account_id)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                crate::provider_accounts_view::AccountImpactActionMode::Disconnect => client
+                    .delete_provider_account(&account_id)
+                    .await
+                    .map_err(|e| e.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::ProviderAccountActionResult(
+                    generation, request, res,
+                ))
+                .await;
+        });
+    }
+
+    pub fn set_project_default_account(
+        &self,
+        generation: u64,
+        project_id: String,
+        provider_kind: String,
+        account_id: Option<String>,
+    ) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action)
+        else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let mut map = std::collections::BTreeMap::new();
+            map.insert(provider_kind, account_id);
+            let res = client
+                .set_project_default_accounts(&project_id, &map)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::ProviderAccountActionResult(
+                    generation, request, res,
+                ))
+                .await;
+        });
+    }
+
+    pub fn rename_provider_account_alias(
+        &self,
+        generation: u64,
+        account_id: String,
+        alias: Option<String>,
+    ) {
+        let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action)
+        else {
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let req = UpdateProviderAccountRequest {
+                label: alias.clone(),
+                display_alias: Some(alias),
+                ..Default::default()
+            };
+            let res = client
+                .update_provider_account(&account_id, &req)
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            let _ = tx
+                .send(BackendMsg::ProviderAccountActionResult(
+                    generation, request, res,
+                ))
+                .await;
+        });
+    }
+
     pub fn probe_provider_account(&self, generation: u64, account_id: String) -> bool {
         let Some((request, client)) = self.quota_request(generation, &self.quota_requests.action)
         else {
@@ -4353,10 +4593,24 @@ impl BackendController {
         let Some(client) = self.client_for_view(generation) else {
             return;
         };
+        let Some(trigger_guard) = CliUpdatePollerGuard::try_acquire(
+            self.active_cli_update_triggers.clone(),
+            generation,
+            provider_id.clone(),
+        ) else {
+            return;
+        };
+        let _ = self
+            .ui_tx
+            .try_send(BackendMsg::ProviderCliUpdateTriggering {
+                generation,
+                provider_id: provider_id.clone(),
+            });
         let tx = self.ui_tx.clone();
         let active_gen = self.realtime_gen.clone();
         let active_pollers = self.active_cli_update_pollers.clone();
         self.runtime.spawn(async move {
+            let _trigger_guard = trigger_guard;
             let result = client
                 .trigger_provider_cli_update(&provider_id)
                 .await
@@ -4384,6 +4638,45 @@ impl BackendController {
                 )
                 .await;
             }
+        });
+    }
+
+    pub fn set_provider_cli_auto_update(
+        &self,
+        generation: u64,
+        provider_id: String,
+        enabled: bool,
+    ) {
+        let Some(client) = self.client_for_view(generation) else {
+            return;
+        };
+        let Some(save_guard) = CliUpdatePollerGuard::try_acquire(
+            self.active_cli_auto_update_saves.clone(),
+            generation,
+            provider_id.clone(),
+        ) else {
+            return;
+        };
+        let _ = self
+            .ui_tx
+            .try_send(BackendMsg::ProviderCliAutoUpdateSaving {
+                generation,
+                provider_id: provider_id.clone(),
+            });
+        let tx = self.ui_tx.clone();
+        self.runtime.spawn(async move {
+            let _save_guard = save_guard;
+            let result = client
+                .set_provider_cli_auto_update(&provider_id, enabled)
+                .await
+                .map_err(|e| desk_protocol::format_provider_cli_update_error(&e));
+            let _ = tx
+                .send(BackendMsg::ProviderCliAutoUpdateSaved {
+                    generation,
+                    provider_id,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -9288,7 +9581,9 @@ impl BackendController {
         {
             let mut slot = self.client_slot.lock().expect("client slot");
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
-            slot.take();
+            if let Some(prev) = slot.take() {
+                prev.clear_ws_connection_id();
+            }
         }
         if let Some((_, _, handle)) = self
             .computer_stream_slot
@@ -10659,7 +10954,9 @@ pub fn map_realtime_notice_to_backend_msg(
                 Some(BackendMsg::BotScopeChanged(bot_id))
             }
         }
-        RealtimeNotice::Resynced { .. } => Some(BackendMsg::RealtimeResynced),
+        RealtimeNotice::Resynced { .. } | RealtimeNotice::ConnectionBound => {
+            Some(BackendMsg::RealtimeResynced)
+        }
         RealtimeNotice::HeartbeatAck => Some(BackendMsg::HeartbeatAck),
         RealtimeNotice::HeartbeatMissed => Some(BackendMsg::HeartbeatMissed),
         RealtimeNotice::HostModeChanged { mode, .. } => Some(BackendMsg::HostModeChanged(mode)),
@@ -14628,6 +14925,10 @@ Idle: 2
             map_realtime_notice_to_backend_msg(prog_notice, 3),
             Some(BackendMsg::RoomProgressEvent(ev)) if ev.room_id == "r-1" && ev.bot_id == "bot-a"
         ));
+        assert!(matches!(
+            map_realtime_notice_to_backend_msg(RealtimeNotice::ConnectionBound, 3),
+            Some(BackendMsg::RealtimeResynced)
+        ));
     }
 
     #[test]
@@ -15819,6 +16120,9 @@ Idle: 2
                 id: "acc-1".to_string(),
                 provider_kind: "claude".to_string(),
                 label: "Primary".to_string(),
+                default_display_number: None,
+                display_alias: None,
+                auth_generation: None,
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: ProfileIsolation::HostDefault,
                 profile_dir: None,
@@ -15835,6 +16139,14 @@ Idle: 2
             status: ProviderAccountStatus {
                 account_id: "acc-1".to_string(),
                 auth_state: AccountAuthState::Ready,
+                verification_state: None,
+                isolation_status: None,
+                identity_source: None,
+                identity_subject: None,
+                identity_org: None,
+                auth_generation: None,
+                failure_class: None,
+                usage: None,
                 account_email: None,
                 login_expires_at: None,
                 quota_snapshot: AccountQuotaSnapshot {

@@ -383,17 +383,25 @@ export function httpSessionConflictApi(http: Fetcher): SessionAndConflictApi {
   return {
     updateSession: (id, patch) =>
       http.call("PATCH", `/sessions/${enc(id)}`, patch, (v) => Session.parse(v)),
-    setSessionAccount: async (id, accountId) => {
+    setSessionAccount: async (id, accountId, opts) => {
       const path = `/sessions/${enc(id)}`;
-      const session = await http.post(
-        `${path}/switch-account`,
-        { accountId },
-        (v) => z.object({ session: Session, turn: z.null() }).parse(v).session,
+      const body: Record<string, unknown> = { accountId };
+      if (opts?.expectedVersion !== undefined) body.expectedVersion = opts.expectedVersion;
+      if (opts?.startNewSession !== undefined) body.startNewSession = opts.startNewSession;
+      const result = await http.post(`${path}/switch-account`, body, (v) =>
+        z
+          .object({
+            session: Session,
+            turn: z.null(),
+            preservedSourceSessionId: z.string().nullable().optional(),
+          })
+          .parse(v),
       );
-      if (session.id !== id || session.accountId !== accountId) {
+      const matchesSession = result.session.id === id || result.preservedSourceSessionId === id;
+      if (!matchesSession || result.session.accountId !== accountId) {
         throw new Error("저장된 세션과 계정을 다시 확인해 주세요.");
       }
-      return session;
+      return result.session;
     },
     archiveSession: (id, opts) =>
       http.post(`/sessions/${enc(id)}/archive`, opts ?? {}, (v) => ArchiveSessionResponse.parse(v)),

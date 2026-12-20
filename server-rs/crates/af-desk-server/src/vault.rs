@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use af_vault::keystore::{
-    EnvLookup, InMemoryKeyStore, KeySource, KeyStoreBackendKind, KeyStoreError, MapEnvLookup,
-    MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
+    EnvLookup, InMemoryKeyStore, KeySource, KeyStoreBackendKind, KeyStoreError,
+    KeystoreProbeStatus, MapEnvLookup, MasterKeyStore, ProcessEnvLookup, UnavailableKeyStore,
 };
 pub use af_vault::vault::{
     PersistenceMode, SecretStorageState, SecretVault, SecretWriteOutcome, VaultEntryMeta,
@@ -17,6 +18,7 @@ pub use af_vault::{
 /// Server-scoped secret vault defaulting to memory-only with opt-in AEAD encrypted persistence.
 pub struct ServerVault {
     inner: SecretVault,
+    load_failed: AtomicBool,
 }
 
 impl ServerVault {
@@ -33,7 +35,10 @@ impl ServerVault {
         } else {
             SecretVault::new_production(data_dir)
         };
-        Self { inner }
+        Self {
+            inner,
+            load_failed: AtomicBool::new(false),
+        }
     }
 
     /// Creates a server vault with explicit injectable keystore and env lookup backends.
@@ -44,6 +49,7 @@ impl ServerVault {
     ) -> Self {
         Self {
             inner: SecretVault::new_with_backends(data_dir, keystore, env),
+            load_failed: AtomicBool::new(false),
         }
     }
 
@@ -54,7 +60,13 @@ impl ServerVault {
 
     /// Loads previously persisted encrypted secrets if the vault file exists.
     pub fn load_persisted(&self) -> Result<VaultLoadReport, VaultError> {
-        self.inner.load_persisted()
+        let result = self.inner.load_persisted();
+        self.load_failed.store(result.is_err(), Ordering::Release);
+        result
+    }
+
+    pub(crate) fn personal_cleanup_available(&self) -> bool {
+        !self.load_failed.load(Ordering::Acquire)
     }
 
     /// Stores a secret in memory and persists encrypted only when `mode == PersistenceMode::Remember`.
@@ -65,6 +77,19 @@ impl ServerVault {
         mode: PersistenceMode,
     ) -> Result<SecretWriteOutcome, VaultError> {
         self.inner.set_secret(key, value, mode)
+    }
+
+    pub(crate) fn store_personal_grant(
+        &self,
+        id: &str,
+        value: &str,
+        remember: bool,
+    ) -> Result<(), VaultError> {
+        if remember && !self.personal_cleanup_available() {
+            return Err(VaultError::DecryptionFailed);
+        }
+        self.inner
+            .replace_protected(&format!("personal.{id}"), value, remember)
     }
 
     /// Retrieves a secret value by key from memory.
@@ -80,6 +105,10 @@ impl ServerVault {
     /// Lists configured secret keys and persistence flags without exposing secret values.
     pub fn list_entries(&self) -> Vec<VaultEntryMeta> {
         self.inner.list_entries()
+    }
+
+    pub fn probe_os_keystore(&self) -> KeystoreProbeStatus {
+        self.inner.probe_os_keystore()
     }
 }
 

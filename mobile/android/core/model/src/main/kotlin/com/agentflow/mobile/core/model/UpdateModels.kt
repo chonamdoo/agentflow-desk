@@ -278,6 +278,99 @@ data class BrokenCliExecutable(
     val target: String? = null,
 )
 
+enum class CliUpdateCheckStatus(val labelKo: String, val tone: StatusTone) {
+    UP_TO_DATE("최신", StatusTone.DONE),
+    UPDATE_AVAILABLE("새 버전 있음", StatusTone.NEEDS),
+    UNSUPPORTED_INSTALL_METHOD("지원하지 않는 설치 방식", StatusTone.FAILED),
+    UNAVAILABLE("새 판 확인 불가", StatusTone.IDLE),
+    CHECK_ON_HOST("컴퓨터에서 확인", StatusTone.IDLE);
+
+    companion object {
+        fun fromWire(
+            raw: String?,
+            newVersionAvailable: Boolean?,
+            latestVersion: String?,
+        ): CliUpdateCheckStatus = when (raw?.trim()?.lowercase()) {
+            "up_to_date" -> UP_TO_DATE
+            "update_available" -> UPDATE_AVAILABLE
+            "unsupported_install_method" -> UNSUPPORTED_INSTALL_METHOD
+            "unavailable" -> UNAVAILABLE
+            else -> when {
+                newVersionAvailable == true -> UPDATE_AVAILABLE
+                newVersionAvailable == false && !latestVersion.isNullOrBlank() -> UP_TO_DATE
+                else -> UNAVAILABLE
+            }
+        }
+
+        fun fromMobileSummaryDisplayState(
+            raw: String?,
+            currentVersion: String?,
+            latestVersion: String?,
+        ): CliUpdateCheckStatus {
+            val normalized = raw?.trim()?.lowercase()
+            return when (normalized) {
+                "up_to_date" -> if (currentVersion.isNullOrBlank() || latestVersion.isNullOrBlank()) {
+                    UNAVAILABLE
+                } else {
+                    UP_TO_DATE
+                }
+                "update_available" -> UPDATE_AVAILABLE
+                "unsupported_install_method" -> UNSUPPORTED_INSTALL_METHOD
+                "unavailable" -> UNAVAILABLE
+                "updating" -> UNAVAILABLE
+                else -> CHECK_ON_HOST
+            }
+        }
+    }
+}
+
+enum class CliPostUpdateCheckStatus(val labelKo: String, val tone: StatusTone) {
+    PASSED("설치 후 확인 완료", StatusTone.DONE),
+    DEGRADED("일부 항목 확인 필요", StatusTone.NEEDS),
+    UNVERIFIED("설치 후 확인 미완료", StatusTone.IDLE);
+
+    companion object {
+        fun fromWire(raw: String?): CliPostUpdateCheckStatus = when (raw?.trim()?.lowercase()) {
+            "passed" -> PASSED
+            "degraded" -> DEGRADED
+            else -> UNVERIFIED
+        }
+    }
+}
+
+@Immutable
+data class ProviderCliAutoUpdateReadOnly(
+    val enabled: Boolean = false,
+    val effectiveEnabled: Boolean = false,
+    val eligible: Boolean = false,
+    val deferReason: String? = null,
+    val nextEligibleAt: String? = null,
+    val retryCount: Int = 0,
+    val maxRetries: Int = 1,
+    val autoPausedReason: String? = null,
+) {
+    val badgeLabelKo: String
+        get() = when {
+            !autoPausedReason.isNullOrBlank() -> "일시 중지"
+            effectiveEnabled -> "켜짐"
+            enabled -> "켜짐 (비활성)"
+            else -> "꺼짐"
+        }
+
+    val badgeTone: StatusTone
+        get() = when {
+            !autoPausedReason.isNullOrBlank() -> StatusTone.NEEDS
+            effectiveEnabled -> StatusTone.DONE
+            else -> StatusTone.IDLE
+        }
+}
+
+@Immutable
+data class ProviderCliPostUpdateCheckSummary(
+    val status: CliPostUpdateCheckStatus = CliPostUpdateCheckStatus.UNVERIFIED,
+    val issues: ImmutableList<String> = persistentListOf(),
+)
+
 @Immutable
 data class ProviderCliLastUpdate(
     val startedAt: String,
@@ -287,6 +380,10 @@ data class ProviderCliLastUpdate(
     val afterVersion: String? = null,
     val exitCode: Int? = null,
     val detail: String = "",
+    val trigger: String? = null,
+    val targetVersion: String? = null,
+    val outcomeDetail: String? = null,
+    val failureClass: String? = null,
 )
 
 @Immutable
@@ -313,6 +410,12 @@ data class ProviderCliToolStatus(
     val brokenExecutables: ImmutableList<BrokenCliExecutable> = persistentListOf(),
     val latestVersion: String? = null,
     val newVersionAvailable: Boolean? = null,
+    val checkStatus: CliUpdateCheckStatus = CliUpdateCheckStatus.UNAVAILABLE,
+    val latestPublishedAt: String? = null,
+    val checkedAt: String? = null,
+    val installMethod: String? = null,
+    val autoUpdate: ProviderCliAutoUpdateReadOnly? = null,
+    val postUpdateCheck: ProviderCliPostUpdateCheckSummary? = null,
     val updatePhase: CliUpdatePhase = CliUpdatePhase.IDLE,
     val lastUpdate: ProviderCliLastUpdate? = null,
     val afReinstallNeeded: Boolean = false,
@@ -461,6 +564,56 @@ class UpdateActionException(
 
 object UpdateAccessPolicy {
     private val STRICT_SEMVER_REGEX = Regex("""^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$""")
+
+    fun deferReasonLabelKo(reason: String?): String? {
+        val normalized = reason?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        return when (normalized) {
+            "af_run_active" -> "진행 중인 af 작업 종료 대기 (af_run_active)"
+            "provider_turn_running" -> "실행 중인 대화 턴 종료 대기 (provider_turn_running)"
+            "approval_pending" -> "승인 대기 중 (approval_pending)"
+            "auth_in_progress" -> "공식 CLI 로그인 진행 중 (auth_in_progress)"
+            "state_unknown" -> "작업 상태 확인 불가로 보류 (state_unknown)"
+            "release_soak_pending" -> "배포 후 24시간 출시 대기 중 (release_soak_pending)"
+            "retry_backoff" -> "일시 오류 후 24시간 재시도 대기 중 (retry_backoff)"
+            "host_boot_hold" -> "호스트 보류 상태 (host_boot_hold)"
+            "estop_active" -> "전체 정지 활성 (estop_active)"
+            "provider_disabled" -> "프로바이더 꺼짐 (provider_disabled)"
+            "unsupported_install_method" -> "지원하지 않는 설치 방식 (unsupported_install_method)"
+            else -> "업데이트 보류 ($normalized)"
+        }
+    }
+
+    fun installMethodLabelKo(method: String?): String? {
+        val normalized = method?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        return when (normalized) {
+            "native" -> "공식 설치"
+            "npm" -> "npm"
+            "homebrew", "brew" -> "Homebrew"
+            "nix" -> "Nix"
+            "snap" -> "Snap"
+            "system_package" -> "시스템 패키지"
+            "unknown" -> "설치 방식 확인 불가"
+            else -> method.trim()
+        }
+    }
+
+    fun outcomeDetailLabelKo(detail: String?): String? {
+        val normalized = detail?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        return when (normalized) {
+            "upgraded" -> "버전 상향 확인"
+            "unchanged" -> "버전 변경 없음"
+            "downgraded" -> "버전 하향으로 실패 기록"
+            "binary_path_changed" -> "실행 파일 경로 변경 감지"
+            "auth_or_source_error" -> "인증·권한 또는 출처 검증 실패"
+            "transient_network" -> "일시 네트워크 오류"
+            "timeout" -> "설치 제한 시간 초과"
+            "estop_active" -> "전체 정지로 중단"
+            "server_restarted" -> "서버 재기동으로 결과 미확정"
+            "nonzero_exit" -> "설치 명령 오류 종료"
+            "version_unparseable" -> "설치 후 버전 해석 불가"
+            else -> normalized
+        }
+    }
 
     fun isStrictSemVer(raw: String?): Boolean {
         val trimmed = raw?.trim() ?: return false

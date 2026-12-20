@@ -33,6 +33,14 @@ pub enum KeyStoreBackendKind {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeystoreProbeStatus {
+    Available,
+    Locked,
+    Unavailable,
+    PlaintextEnvFallbackForbidden,
+}
+
 /// Errors returned by a `MasterKeyStore` implementation.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum KeyStoreError {
@@ -333,5 +341,29 @@ impl MasterKeyResolver {
             }
         }
         Err(VaultError::ProtectedStorageUnavailable(os_reason))
+    }
+
+    pub fn probe_os_keystore(&self) -> KeystoreProbeStatus {
+        let has_plaintext_env = self
+            .env
+            .get_var(AFDESK_VAULT_KEY_ENV)
+            .is_some_and(|raw| !raw.trim().is_empty());
+        match self
+            .keystore
+            .load_master_key(VAULT_KEYCHAIN_SERVICE, VAULT_KEYCHAIN_ACCOUNT)
+        {
+            Ok(_) => {
+                if has_plaintext_env {
+                    KeystoreProbeStatus::PlaintextEnvFallbackForbidden
+                } else {
+                    KeystoreProbeStatus::Available
+                }
+            }
+            Err(_) if has_plaintext_env => KeystoreProbeStatus::PlaintextEnvFallbackForbidden,
+            Err(KeyStoreError::AccessFailed(_)) => KeystoreProbeStatus::Locked,
+            Err(KeyStoreError::Unavailable(_) | KeyStoreError::MalformedStoredKey(_)) => {
+                KeystoreProbeStatus::Unavailable
+            }
+        }
     }
 }

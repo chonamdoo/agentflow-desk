@@ -11,7 +11,7 @@ use super::{gallery_entries, sv};
 use crate::connections_pane::{ConnectionsPane, ConnectionsPaneCallbacks, ConnectionsTab};
 use crate::gallery::registry::{FixtureCx, GalleryEntry, GalleryView};
 
-const SOURCES: &[&str] = &["connections_pane.rs"];
+const SOURCES: &[&str] = &["connections_pane.rs", "personal_connections_view.rs"];
 type Row = (&'static str, K, &'static str, S, Option<&'static str>);
 
 pub const ENTRIES: &[GalleryEntry] = gallery_entries!(ConnectionsOverview, SOURCES;

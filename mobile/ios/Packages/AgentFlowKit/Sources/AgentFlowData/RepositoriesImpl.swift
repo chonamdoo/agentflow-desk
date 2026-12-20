@@ -72,6 +72,10 @@ public actor RemoteProfileStore: ConnectionRepository {
         tokenStore.loadToken(forKey: "token.\(profileId)")
     }
 
+    public func bearerTokenResult(for profileId: String) -> KeychainLoadResult {
+        tokenStore.loadTokenResult(forKey: "token.\(profileId)")
+    }
+
     public func saveProfile(_ profile: RemoteHostProfile, bearerToken: String?) async throws {
         let oldProfile = profiles.first(where: { $0.id == profile.id })
         let oldToken = self.bearerToken(for: profile.id)
@@ -89,6 +93,10 @@ public actor RemoteProfileStore: ConnectionRepository {
         }
         let tokenChanged = bearerToken.map { !$0.isEmpty && $0 != oldToken } ?? false
         let routeChanged = oldProfile.map { $0.baseURL != profile.baseURL } ?? false
+        let scopeChanged = oldProfile.map { $0.scope != profile.scope } ?? false
+        if activeId == profile.id && (tokenChanged || routeChanged || scopeChanged || profile.scope != .standard) {
+            apiClient.connectionIdStore.clearAll()
+        }
         if let oldProfile, let oldToken, (tokenChanged || routeChanged) {
             try? await roomOutbox.clear(owner: RoomDeliveryKey.owner(profile: oldProfile, token: oldToken))
         }
@@ -98,6 +106,9 @@ public actor RemoteProfileStore: ConnectionRepository {
         guard let profile = profiles.first(where: { $0.id == id }) else {
             throw DomainError.noActiveProfile
         }
+        if activeId != profile.id || profile.scope != .standard {
+            apiClient.connectionIdStore.clearAll()
+        }
         activeId = profile.id
         persist()
         return profile
@@ -106,10 +117,12 @@ public actor RemoteProfileStore: ConnectionRepository {
     public func deleteProfile(id: String) async throws {
         let previous = profiles.first { $0.id == id }
         let token = bearerToken(for: id)
+        let wasActive = activeId == id
         profiles.removeAll { $0.id == id }
         tokenStore.deleteToken(forKey: "token.\(id)")
-        if activeId == id {
+        if wasActive {
             activeId = profiles.first?.id
+            apiClient.connectionIdStore.clearAll()
         }
         persist()
         if let previous, let token {
@@ -2394,7 +2407,12 @@ public extension Container {
     }
 
     var deskRealtimeClient: Factory<LiveDeskRoomRealtimeClient> {
-        self { LiveDeskRoomRealtimeClient(profileStore: self.remoteProfileStore()) }.singleton
+        self {
+            LiveDeskRoomRealtimeClient(
+                profileStore: self.remoteProfileStore(),
+                connectionIdStore: self.apiClient().connectionIdStore
+            )
+        }.singleton
     }
 
     var roomRealtimeClient: Factory<any RoomRealtimeClient> {

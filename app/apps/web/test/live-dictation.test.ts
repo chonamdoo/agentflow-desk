@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { createHttpClient } from "@/lib/api/http-client";
 import type { DictationText, SpeechToText } from "@/lib/voice/engines";
 import type { SamplesListener } from "@/lib/voice/mic-capture";
 import { createSegmentQueue, separator } from "@/lib/voice/segment-queue";
@@ -300,6 +301,52 @@ function startEngine(engine: SpeechToText) {
 }
 
 describe("segmented dictation engine", () => {
+  it("propagates cancellation to the STT HTTP request", async () => {
+    const request = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      init?.signal?.throwIfAborted();
+      throw new Error("missing cancellation");
+    });
+    vi.stubGlobal("fetch", request);
+    try {
+      const controller = new AbortController();
+      controller.abort();
+      await expect(
+        createHttpClient("http://desk").voice.stt(
+          new Blob(),
+          { engine: "local" },
+          controller.signal,
+        ),
+      ).rejects.toBe(controller.signal.reason);
+      expect(request.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it.each([false, true])(
+    "cancels queued or in-flight segments after stop (in flight %s)",
+    async (started) => {
+      const mic = fakeMic(48_000);
+      const transcribe = vi.fn(
+        (_wav: Blob, _lang: string | null | undefined, signal: AbortSignal) =>
+          new Promise<string>((_resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          }),
+      );
+      const engine = createSegmentedStt({ supported: true, capture: mic.capture, transcribe });
+      const calls = startEngine(engine);
+      mic.open();
+      mic.feed(audio(quiet(300, 48_000), speech(800, 48_000)));
+      engine.stop();
+      if (started) await vi.waitFor(() => expect(transcribe).toHaveBeenCalledOnce());
+      engine.cancel?.();
+      await vi.waitFor(() => expect(calls.onEnd).toHaveBeenCalledOnce());
+      if (started) expect(transcribe.mock.calls[0]?.[2]?.aborted).toBe(true);
+      else expect(transcribe).not.toHaveBeenCalled();
+      expect(calls.text).toEqual([]);
+      expect(calls.onError).not.toHaveBeenCalled();
+    },
+  );
+
   it("shows each phrase as it is transcribed, before stop, and flushes the last on stop", async () => {
     const mic = fakeMic(48_000);
     const transcribe = vi.fn(async (_wav: Blob, _language: string | null | undefined) =>

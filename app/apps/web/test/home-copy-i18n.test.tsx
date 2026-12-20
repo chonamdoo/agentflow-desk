@@ -59,7 +59,7 @@ function makeDictation(overrides: Partial<Dictation> = {}): Dictation {
     phase: "idle",
     draft: "",
     pending: 0,
-    heard: false,
+    cancel: vi.fn(),
     level: { get: () => null, set: vi.fn(), subscribe: () => () => {} },
     combo: "mod+shift+m",
     pushToTalk: null,

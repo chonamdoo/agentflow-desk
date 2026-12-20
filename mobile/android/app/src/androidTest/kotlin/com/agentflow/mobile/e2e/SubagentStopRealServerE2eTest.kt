@@ -126,6 +126,7 @@ class SubagentStopRealServerE2eTest {
                         composeRule.onAllNodesWithTag("subagent_stop_btn_$siblingItemId").fetchSemanticsNodes().size,
                     )
                 }
+                assertNoPersistedConnectionId()
                 return@use
             }
 
@@ -135,6 +136,7 @@ class SubagentStopRealServerE2eTest {
                     composeRule.onNodeWithTag("subagent_stop_btn_$targetItemId").isDisplayed()
                 }.getOrDefault(false)
             }
+            assertNoPersistedConnectionId()
             composeRule.onNodeWithTag("subagent_stop_btn_$targetItemId").performScrollTo().performClick()
 
             composeRule.waitUntil("Target subagent cancelled", remainingMs()) {
@@ -163,6 +165,24 @@ class SubagentStopRealServerE2eTest {
     }
 
     private fun remainingMs() = (deadlineMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+
+    private fun assertNoPersistedConnectionId() {
+        val dataDir = instrumentation.targetContext.filesDir.parentFile ?: return
+        val roots = listOf(
+            java.io.File(dataDir, "shared_prefs"),
+            java.io.File(instrumentation.targetContext.filesDir, "datastore"),
+        )
+        for (root in roots) {
+            if (!root.exists()) continue
+            root.walkTopDown().filter { it.isFile }.forEach { file ->
+                val text = runCatching { file.readText() }.getOrDefault("")
+                assertTrue(
+                    "Persisted file ${file.name} must never store live WS connectionId",
+                    !text.contains("wsc_"),
+                )
+            }
+        }
+    }
 
     private fun disengageChatAutoFollow() {
         runCatching { screenList.performTouchInput { swipeDown() } }

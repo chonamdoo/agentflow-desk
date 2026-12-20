@@ -139,9 +139,23 @@ export function mockOrchestration(world: MockWorld, deps: Deps): OrchestrationPa
   >();
 
   return {
-    async setSessionAccount(id, accountId) {
+    async setSessionAccount(id, accountId, opts) {
       const session = world.snapshot.sessions.find((s) => s.id === id);
       if (!session) throw new Error("Session not found");
+      if (opts?.startNewSession) {
+        const next: Session = {
+          ...session,
+          id: `${id}-acct-${accountId}`,
+          accountId,
+          updatedAt: now(),
+        };
+        world.emitDomain({
+          type: "session.created",
+          sessionId: next.id,
+          payload: { session: next },
+        });
+        return next;
+      }
       const next = { ...session, accountId, updatedAt: now() };
       world.emitDomain({ type: "session.updated", sessionId: id, payload: { session: next } });
       return next;

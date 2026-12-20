@@ -3,6 +3,8 @@ import {
   type CreateProviderAccountRequest,
   ModelRef,
   type ProfileIsolation,
+  ProviderAccountImpactResponse,
+  ProviderAccountLogoutResponse,
   ProviderAccountsListResponse,
   ProviderAccountWithStatus,
   RateLimitsResponse,
@@ -80,12 +82,239 @@ export interface ProviderAccountsApi {
   reorder(accountIds: string[]): Promise<ProviderAccountWithStatus[]>;
   probe(id: string, opts?: { refresh?: "manual" }): Promise<ProviderAccountWithStatus>;
   loginCommand(id: string): Promise<AccountLoginCommandResponse>;
+  getImpact(id: string): Promise<ProviderAccountImpactResponse>;
+  logout(id: string): Promise<ProviderAccountLogoutResponse>;
   getFailoverSettings(): Promise<ProviderFailoverSettingsState>;
   updateAccountFailover(
     provider: AccountFailoverProvider,
     patch: AccountFailoverPatchInput,
   ): Promise<ProviderFailoverSettingsState>;
   getUsageLimits(): Promise<RateLimitsResponse>;
+}
+
+export const ACCOUNT_ALIAS_MAX_LEN = 14;
+const ACCOUNT_ALIAS_PATTERN = /^[\p{L}\p{N} _.-]{1,14}$/u;
+const RESERVED_ACCOUNT_NUMBER_PATTERN = /^계정 [0-9]+$/;
+
+function defaultAccountNumber(
+  item: ProviderAccountWithStatus,
+  sameProviderItems: readonly ProviderAccountWithStatus[],
+): number {
+  if (
+    typeof item.account.defaultDisplayNumber === "number" &&
+    Number.isInteger(item.account.defaultDisplayNumber) &&
+    item.account.defaultDisplayNumber > 0
+  ) {
+    return item.account.defaultDisplayNumber;
+  }
+  const ordered = [...sameProviderItems].sort(
+    (a, b) => a.account.priority - b.account.priority || a.account.id.localeCompare(b.account.id),
+  );
+  const idx = ordered.findIndex((entry) => entry.account.id === item.account.id);
+  return idx >= 0 ? idx + 1 : 1;
+}
+
+export function defaultAccountNumberLabel(
+  item: ProviderAccountWithStatus,
+  sameProviderItems: readonly ProviderAccountWithStatus[],
+): string {
+  return `계정 ${defaultAccountNumber(item, sameProviderItems)}`;
+}
+
+export function effectiveAccountDisplayName(
+  item: ProviderAccountWithStatus,
+  sameProviderItems: readonly ProviderAccountWithStatus[] = [item],
+): string {
+  const alias = item.account.displayAlias?.trim();
+  if (alias) return alias;
+  const label = item.account.label.trim();
+  if (label) return label;
+  return defaultAccountNumberLabel(item, sameProviderItems);
+}
+
+export type AliasValidationResult =
+  | { readonly ok: true; readonly alias: string | null; readonly resolvedDisplay: string }
+  | {
+      readonly ok: false;
+      readonly reason: "invalid_format" | "duplicate" | "reserved_number";
+      readonly message: string;
+    };
+
+export function validateAccountAlias(
+  rawInput: string,
+  target: ProviderAccountWithStatus | null,
+  sameProviderItems: readonly ProviderAccountWithStatus[],
+): AliasValidationResult {
+  const baseNumber = target
+    ? defaultAccountNumber(target, sameProviderItems)
+    : sameProviderItems.length + 1;
+  const baseLabel = `계정 ${baseNumber}`;
+  const normalized = rawInput.trim().replace(/ +/g, " ").normalize("NFC");
+  if (normalized.length === 0 || normalized === baseLabel) {
+    return { ok: true, alias: null, resolvedDisplay: baseLabel };
+  }
+  if (!ACCOUNT_ALIAS_PATTERN.test(normalized) || normalized.length > ACCOUNT_ALIAS_MAX_LEN) {
+    return {
+      ok: false,
+      reason: "invalid_format",
+      message: "글자, 숫자, 공백, 점, 밑줄, 붙임표로 14자까지 입력하세요.",
+    };
+  }
+  if (RESERVED_ACCOUNT_NUMBER_PATTERN.test(normalized) && normalized !== baseLabel) {
+    return {
+      ok: false,
+      reason: "reserved_number",
+      message: "이 서비스에서 다른 계정과 겹치지 않는 별칭을 입력하세요.",
+    };
+  }
+  const hasConflict = sameProviderItems.some((other) => {
+    if (target && other.account.id === target.account.id) return false;
+    const otherDisplay = effectiveAccountDisplayName(other, sameProviderItems).normalize("NFC");
+    const otherBase = defaultAccountNumberLabel(other, sameProviderItems).normalize("NFC");
+    return otherDisplay === normalized || otherBase === normalized;
+  });
+  if (hasConflict) {
+    return {
+      ok: false,
+      reason: "duplicate",
+      message: "이 서비스에서 다른 계정과 겹치지 않는 별칭을 입력하세요.",
+    };
+  }
+  return { ok: true, alias: normalized, resolvedDisplay: normalized };
+}
+
+export type AccountRecoveryKind =
+  | "transient"
+  | "permission_denied"
+  | "login_expired"
+  | "account_mismatch"
+  | "device_revoked"
+  | "usage_failed"
+  | "limit_exhausted"
+  | "unsupported";
+
+export interface AccountRecoveryGuide {
+  readonly kind: AccountRecoveryKind;
+  readonly dedupeKey: string;
+  readonly title: string;
+  readonly detail: string;
+  readonly actionLabel: string;
+  readonly allowCliRelogin: boolean;
+}
+
+function accountRecoveryDedupeKey(accountId: string, authGeneration?: number | null): string {
+  return `${accountId}:${authGeneration ?? 0}`;
+}
+
+export function classifyAccountRecovery(
+  item: ProviderAccountWithStatus,
+  providerDisplayName: string,
+  sameProviderItems: readonly ProviderAccountWithStatus[],
+): AccountRecoveryGuide | null {
+  const displayName = effectiveAccountDisplayName(item, sameProviderItems);
+  const fullLabel = `${providerDisplayName} · ${displayName}`;
+  const dedupeKey = accountRecoveryDedupeKey(
+    item.account.id,
+    item.status.authGeneration ?? item.account.authGeneration,
+  );
+  const fc: string | null | undefined = item.status.failureClass;
+  const vs = item.status.verificationState;
+
+  if (fc === "mobile_unpaired") {
+    return {
+      kind: "device_revoked",
+      dedupeKey,
+      title: "이 기기의 연결이 해제됐어요",
+      detail: "호스트의 기기 연결 설정에서 다시 페어링하세요.",
+      actionLabel: "기기 다시 연결",
+      allowCliRelogin: false,
+    };
+  }
+  if (fc === "account_org_mismatch") {
+    return {
+      kind: "account_mismatch",
+      dedupeKey,
+      title: "이 대화와 연결된 계정이 달라요",
+      detail: `${fullLabel} 계정과 일치하는지 확인될 때까지 전송을 멈춥니다. 초안은 유지됩니다.`,
+      actionLabel: "원래 계정 확인",
+      allowCliRelogin: false,
+    };
+  }
+  if (fc === "workspace_permission_denied" || fc === "model_restricted") {
+    return {
+      kind: "permission_denied",
+      dedupeKey,
+      title: "이 계정에는 요청한 작업 권한이 없어요",
+      detail: `${fullLabel}의 작업 공간 또는 모델 권한을 확인하세요.`,
+      actionLabel: "권한 확인",
+      allowCliRelogin: false,
+    };
+  }
+  if (
+    fc === "cli_auth_expired" ||
+    vs === "needs_login" ||
+    item.status.authState === "needs_login"
+  ) {
+    return {
+      kind: "login_expired",
+      dedupeKey,
+      title: `${fullLabel}에 다시 로그인하세요`,
+      detail:
+        "다른 계정과 작성 중인 글은 유지됩니다. 공식 CLI에서 같은 계정으로 다시 로그인하세요.",
+      actionLabel: "다시 로그인",
+      allowCliRelogin: true,
+    };
+  }
+  if (
+    fc === "host_disconnect" ||
+    fc === "auth_check_delayed" ||
+    fc === "network_error" ||
+    fc === "os_keychain_locked"
+  ) {
+    return {
+      kind: "transient",
+      dedupeKey,
+      title: "연결을 다시 확인하고 있어요",
+      detail: "화면을 유지합니다. 확인이 끝날 때까지 전송하지 않으며 작성 중인 초안은 보존됩니다.",
+      actionLabel: "상태 다시 확인",
+      allowCliRelogin: false,
+    };
+  }
+  if (fc === "subscription_limit_exhausted" || item.status.quotaSnapshot.status === "limited") {
+    const resetsAt = item.status.usage?.resetsAt ?? item.status.quotaSnapshot.resetsAt;
+    return {
+      kind: "limit_exhausted",
+      dedupeKey,
+      title: `${fullLabel} 구독 한도에 도달했어요`,
+      detail: resetsAt
+        ? `${resetsAt}에 초기화됩니다. 다른 계정으로 자동 전환하지 않으며, 초기화 뒤 같은 계정으로 직접 다시 시도하세요.`
+        : "초기화 시각은 미제공입니다. 다른 계정으로 자동 전환하지 않으며, 초기화 뒤 같은 계정으로 직접 다시 시도하세요.",
+      actionLabel: "다시 확인",
+      allowCliRelogin: false,
+    };
+  }
+  if (fc === "usage_api_failed" || item.status.usage?.unavailableReason === "fetch_failed") {
+    const checked = item.status.usage?.fetchedAt ?? item.status.lastCheckedAt;
+    return {
+      kind: "usage_failed",
+      dedupeKey,
+      title: "지금은 사용량을 확인할 수 없어요",
+      detail: checked ? `마지막 확인 시각: ${checked}` : "마지막 확인 시각 정보 없음",
+      actionLabel: "다시 확인",
+      allowCliRelogin: false,
+    };
+  }
+  if (vs === "unsupported" || item.status.isolationStatus === "unsupported") {
+    return {
+      kind: "unsupported",
+      dedupeKey,
+      title: "다중 프로필 격리를 확인할 수 없어요",
+      detail: "이 환경에서는 공식 단일 호스트 로그인만 지원합니다.",
+      actionLabel: "연결 확인",
+      allowCliRelogin: false,
+    };
+  }
+  return null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -109,13 +338,13 @@ export function defaultAccountFailoverSettings(): AccountFailoverSettings {
 
 export function defaultProviderFailoverSettingsState(): ProviderFailoverSettingsState {
   return {
-    autoSwitchOnLimit: true,
-    returnOnReset: true,
+    autoSwitchOnLimit: false,
+    returnOnReset: false,
     autoFailoverScopes: {
-      roles: true,
-      bots: true,
-      sessions: true,
-      afPreStart: true,
+      roles: false,
+      bots: false,
+      sessions: false,
+      afPreStart: false,
     },
     failoverChain: [],
     accountFailover: defaultAccountFailoverSettings(),
@@ -592,6 +821,14 @@ export function createHttpProviderAccountsApi(
         undefined,
         decodeAccountLoginCommandResponse,
       ),
+    getImpact: (id) =>
+      http.get(`/provider-accounts/${enc(id)}/impact`, (v) =>
+        ProviderAccountImpactResponse.parse(unwrapServerEnvelope(v)),
+      ),
+    logout: (id) =>
+      http.post(`/provider-accounts/${enc(id)}/logout`, undefined, (v) =>
+        ProviderAccountLogoutResponse.parse(unwrapServerEnvelope(v)),
+      ),
     getFailoverSettings: () => http.get("/settings", decodeFailoverSettings),
     updateAccountFailover: (provider, patch) =>
       http.call(
@@ -650,11 +887,18 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
       const id = `acct_${items.length + 1}`;
       const ts = new Date().toISOString();
       const isolated = req.profileIsolation === "isolated_dir";
+      const sameProviderCount = items.filter(
+        (entry) => entry.account.providerKind === req.providerKind,
+      ).length;
+      const defaultDisplayNumber = sameProviderCount + 1;
+      const resolvedLabel = req.label?.trim() || `계정 ${defaultDisplayNumber}`;
       const created: ProviderAccountWithStatus = {
         account: {
           id,
           providerKind: req.providerKind,
-          label: req.label,
+          label: resolvedLabel,
+          defaultDisplayNumber,
+          displayAlias: req.displayAlias ?? null,
           authMode: req.authMode,
           profileIsolation: isolated ? "isolated_dir" : "host_default",
           profileDir: isolated ? `/tmp/mock-profiles/${id}` : null,
@@ -693,6 +937,7 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
           account: {
             ...entry.account,
             ...(req.label !== undefined ? { label: req.label } : {}),
+            ...(req.displayAlias !== undefined ? { displayAlias: req.displayAlias } : {}),
             ...(req.enabled !== undefined ? { enabled: req.enabled } : {}),
             ...(req.defaultModel !== undefined ? { defaultModel: req.defaultModel } : {}),
             ...(req.defaultEffort !== undefined ? { defaultEffort: req.defaultEffort } : {}),
@@ -738,6 +983,46 @@ export function createMockProviderAccountsApi(): ProviderAccountsApi {
         env: { CLAUDE_CONFIG_DIR: profileDir },
         cwd: profileDir,
         profileDir,
+      };
+    },
+    async getImpact(id) {
+      const hit = items.find((entry) => entry.account.id === id);
+      return {
+        accountId: id,
+        provider: hit?.account.providerKind ?? "claude",
+        affectedProjects: [],
+        affectedScheduledJobs: [],
+        affectedAutomations: [],
+        blockingWork: { runningTurns: 0, pendingApprovals: 0 },
+        preservedRecords: { sessionCount: 0, usageRecordCount: 0, usageRecordsPreserved: true },
+        capabilities: {
+          individualLogoutSupported: hit?.account.profileIsolation === "isolated_dir",
+          disconnectSupported: true,
+        },
+      };
+    },
+    async logout(id) {
+      const ts = new Date().toISOString();
+      let nextGen = 1;
+      items = items.map((entry) => {
+        if (entry.account.id !== id) return entry;
+        nextGen = (entry.account.authGeneration ?? 0) + 1;
+        return {
+          account: { ...entry.account, authGeneration: nextGen, updatedAt: ts },
+          status: {
+            ...entry.status,
+            authState: "needs_login",
+            verificationState: "needs_login",
+            authGeneration: nextGen,
+            lastCheckedAt: ts,
+          },
+        };
+      });
+      return {
+        ok: true,
+        accountId: id,
+        authGeneration: nextGen,
+        verificationState: "needs_login",
       };
     },
     async getFailoverSettings() {

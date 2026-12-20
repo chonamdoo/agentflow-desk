@@ -90,6 +90,11 @@ pub trait ComputerUseHelper {
     fn helper_installed(&self) -> bool;
 }
 
+type PersonalConnectorProbe<'a> = (
+    &'a af_desk_db::DeskDb,
+    &'a af_desk_db::bot_workflows::personal::WorkflowServer,
+);
+
 #[derive(Clone, Copy, Default)]
 pub struct ProbeCtx<'a> {
     data_dir: Option<&'a std::path::Path>,
@@ -99,6 +104,9 @@ pub struct ProbeCtx<'a> {
     live_browser: Option<&'a LiveBrowserManager>,
     lsp_runtime_disabled: Option<bool>,
     personal_reply_style: Option<State>,
+    personal_connector_read: Option<PersonalConnectorProbe<'a>>,
+    db: Option<&'a af_desk_db::DeskDb>,
+    personal_device_query: Option<State>,
     cli_auto_update: Option<State>,
 }
 
@@ -112,6 +120,9 @@ impl<'a> ProbeCtx<'a> {
             live_browser: None,
             lsp_runtime_disabled: None,
             personal_reply_style: None,
+            personal_connector_read: None,
+            db: None,
+            personal_device_query: None,
             cli_auto_update: None,
         }
     }
@@ -143,6 +154,36 @@ impl<'a> ProbeCtx<'a> {
             lsp_runtime_disabled: Some(disabled),
             ..self
         }
+    }
+
+    pub(crate) fn with_personal_connector_read(
+        self,
+        enabled: Option<PersonalConnectorProbe<'a>>,
+    ) -> Self {
+        Self {
+            personal_connector_read: enabled,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_db(self, db: Option<&'a af_desk_db::DeskDb>) -> Self {
+        Self { db, ..self }
+    }
+
+    pub(crate) fn db(&self) -> Option<&'a af_desk_db::DeskDb> {
+        self.db
+    }
+
+    pub(crate) fn with_personal_device_query(self, state: State) -> Self {
+        Self {
+            personal_device_query: Some(state),
+            ..self
+        }
+    }
+
+    pub(crate) fn personal_device_query_state(&self) -> State {
+        self.personal_device_query
+            .unwrap_or(State::Unavailable(Reason::Disabled))
     }
 
     pub(crate) fn with_personal_reply_style(self, state: State) -> Self {

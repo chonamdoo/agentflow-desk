@@ -10,6 +10,9 @@ use crate::write_bots::append_bot_run_event_on_conn;
 pub struct BotBrowserDbPolicy {
     pub bot_id: String,
     pub estop: bool,
+    pub estop_epoch: i64,
+    pub policy_epoch: i64,
+    pub binding_generation: i64,
     pub has_read_capability: bool,
     pub has_interact_capability: bool,
     pub read_scope_json: Option<String>,
@@ -24,8 +27,108 @@ pub struct BotRunWallState {
 }
 
 impl DeskDb {
+    pub fn has_verified_public_web_read_site(&self) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT scope_json FROM bot_capabilities WHERE capability = 'browser.read'",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if val.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let has_verified = val
+                    .get("publicSites")
+                    .and_then(Value::as_array)
+                    .is_some_and(|sites| {
+                        sites.iter().any(|site| {
+                            site.get("automationAllowed").and_then(Value::as_bool) == Some(true)
+                                && site
+                                    .get("siteId")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                && site
+                                    .get("origin")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                && site
+                                    .get("allowedPathPatterns")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                                && site
+                                    .get("allowedReadActions")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                                && site.get("extractedFieldSchema").is_some()
+                        })
+                    });
+                if has_verified {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    pub fn has_verified_web_handoff_site(&self) -> Result<bool, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT scope_json FROM bot_capabilities WHERE capability = 'browser.read'",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let raw = row?;
+                let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                if val.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    continue;
+                }
+                let has_handoff = val
+                    .get("publicSites")
+                    .and_then(Value::as_array)
+                    .is_some_and(|sites| {
+                        sites.iter().any(|site| {
+                            site.get("automationAllowed").and_then(Value::as_bool) == Some(true)
+                                && site
+                                    .get("siteId")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                && site
+                                    .get("origin")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|s| !s.trim().is_empty())
+                                && site
+                                    .get("allowedPathPatterns")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                                && site
+                                    .get("allowedReadActions")
+                                    .and_then(Value::as_array)
+                                    .is_some_and(|a| !a.is_empty())
+                                && site.get("extractedFieldSchema").is_some()
+                                && site.get("handoff").is_some_and(|h| {
+                                    h.get("enabled").and_then(Value::as_bool) == Some(true)
+                                        && h.get("accountIdentitySelector")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|s| !s.trim().is_empty())
+                                })
+                        })
+                    });
+                if has_handoff {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     pub fn bot_browser_policy(&self, bot_id: &str) -> Result<BotBrowserDbPolicy, DbError> {
-        let (estop, _, _) = self.get_estop_state()?;
+        let (estop, estop_epoch, _) = self.get_estop_state()?;
         self.with_conn(|conn| {
             let bot = get_bot_on_conn(conn, bot_id)?;
             let canonical_id = bot
@@ -33,6 +136,11 @@ impl DeskDb {
                 .and_then(Value::as_str)
                 .unwrap_or(bot_id)
                 .to_string();
+            let (policy_epoch, binding_generation): (i64, i64) = conn.query_row(
+                "SELECT policy_epoch, binding_generation FROM bots WHERE bot_id = ?1 LIMIT 1",
+                [canonical_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let mut stmt = conn.prepare(
                 "SELECT capability, scope_json FROM bot_capabilities \
                  WHERE bot_id = ?1 AND capability IN ('browser.read', 'browser.interact')",
@@ -53,6 +161,9 @@ impl DeskDb {
             Ok(BotBrowserDbPolicy {
                 bot_id: canonical_id,
                 estop,
+                estop_epoch,
+                policy_epoch,
+                binding_generation,
                 has_read_capability: read_scope_json.is_some(),
                 has_interact_capability: interact_scope_json.is_some(),
                 read_scope_json,

@@ -12,7 +12,7 @@ export const enSettings = {
   "settings.nav.bots": "Manage bots",
   "settings.group.system": "System",
   "settings.desc.general": "Theme, language, and conversation behavior",
-  "settings.desc.providers": "Default models, providers, and account switching",
+  "settings.desc.providers": "Default models, connected accounts, and CLI updates",
   "settings.desc.autonomy": "Execution permissions, approvals, and project boundaries",
   "settings.desc.codeReview": "Parallel review policy, reviewer slots, and backup order",
   "settings.desc.github": "GitHub repository and pull request integration",

@@ -984,6 +984,13 @@ async fn handle_channels(
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
+            if !crate::personal_access::is_install_owner(&ctx.as_batch2()) {
+                return Some(ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "owner_required",
+                    "Local owner required",
+                ));
+            }
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
@@ -1067,6 +1074,7 @@ async fn handle_channels(
                 {
                     Ok(deleted) => {
                         if deleted {
+                            ctx.state.personal_reads.clear_connector(&target_id);
                             delete_connector_secrets(&vault, &target_id);
                         }
                         deleted
@@ -1095,6 +1103,7 @@ async fn handle_channels(
             return Some(match res {
                 Ok(deleted) => {
                     if deleted {
+                        ctx.state.personal_reads.clear_connector(&provider);
                         delete_connector_secrets(&vault, &provider);
                     }
                     json_response_opts(
@@ -1206,6 +1215,7 @@ async fn upsert_connector_with_vault(
 
     match res {
         Ok(rec) => {
+            ctx.state.personal_reads.clear_connector(&rec.id);
             let status_json = match channel_provider {
                 Some(provider) => build_messenger_adapter_status(provider, Some(&rec), &vault),
                 None => hydrate_connector_status(&vault, &rec),
@@ -1428,6 +1438,13 @@ async fn handle_connectors(
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
+            if !crate::personal_access::is_install_owner(&ctx.as_batch2()) {
+                return Some(ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "owner_required",
+                    "Local owner required",
+                ));
+            }
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
@@ -1442,6 +1459,7 @@ async fn handle_connectors(
             return Some(match res {
                 Ok(deleted) => {
                     if deleted {
+                        ctx.state.personal_reads.clear_connector(&cid);
                         delete_connector_secrets(&vault, &cid);
                     }
                     json_response_opts(
@@ -1462,6 +1480,21 @@ async fn handle_connectors(
                 Some("sync") => {
                     return Some(connectors_runtime::handle_connector_sync(&cid, ctx).await);
                 }
+                Some(
+                    action @ ("oauth/refresh"
+                    | "oauth/revoke-preview"
+                    | "oauth/revoke"
+                    | "oauth/cancel"),
+                ) => {
+                    return Some(super::personal_oauth::handle(ctx, &cid, action).await);
+                }
+                Some(action @ ("oauth/start" | "oauth/complete"))
+                    if serde_json::from_slice::<Value>(ctx.body).is_ok_and(|body| {
+                        body.get("personal").is_some() || body.get("session").is_some()
+                    }) =>
+                {
+                    return Some(super::personal_oauth::handle(ctx, &cid, action).await);
+                }
                 Some("oauth/start") => {
                     return Some(connectors_runtime::handle_connector_oauth_start(&cid, ctx).await);
                 }
@@ -1480,6 +1513,18 @@ async fn handle_connectors(
                     let _conn_guard = conn_lock.lock().await;
                     if let Err(resp) = require_connector_gate_open(ctx).await {
                         return Some(resp);
+                    }
+                    let cid_personal = cid.clone();
+                    match run_db(ctx.db, move |db| db.is_personal_connector(&cid_personal)).await {
+                        Ok(true) => {
+                            return Some(ctx.err(
+                                StatusCode::CONFLICT,
+                                "personal_action_approval_required",
+                                "Personal connectors must use the unified /api/personal-connections/actions approval path",
+                            ));
+                        }
+                        Ok(false) => {}
+                        Err(err) => return Some(db_error_response(err, &b1)),
                     }
                     if let Ok(parsed) = serde_json::from_slice::<Value>(ctx.body) {
                         let has_approval = parsed

@@ -617,6 +617,12 @@ impl ServerState {
                 shutdown_tx.subscribe(),
             )?;
             manager.protect_port(bound_port);
+            if let Some(db_ref) = db.as_ref() {
+                let active_ids = db_ref
+                    .reap_stale_web_sessions_on_boot(manager.server_boot_id())
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                manager.cleanup_stale_web_sessions_on_boot(&active_ids);
+            }
             Some(manager)
         } else {
             None
@@ -666,7 +672,14 @@ impl ServerState {
             batch2_state.personal.initialize_on_boot(opened_db, dir);
         }
         let local_mcp_active = config.legacy_upstream.is_none() && db.is_some() && bound_port > 0;
+        let personal_workflow_server = match &db {
+            Some(db) if config.legacy_upstream.is_none() => {
+                Some(db.start_personal_workflow_server()?)
+            }
+            _ => None,
+        };
         let batch3_state = Arc::new(Batch3State {
+            personal_workflow_server,
             room_devices: Arc::downgrade(&batch2_state),
             report_mcp_host: local_mcp_active.then(|| {
                 Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
@@ -683,6 +696,7 @@ impl ServerState {
             ..Default::default()
         });
         batch3_state.set_host_mode(Some(host_state.mode_handle()));
+        batch3_state.set_configured_bind_host(config.host.clone());
         let power_gate = Arc::new(crate::power_gate::PowerGate::new());
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
@@ -965,6 +979,19 @@ impl ServerState {
         let vault = Arc::new(crate::vault::ServerVault::new_for_runtime(data_dir.clone()));
         let _ = vault.load_persisted();
         batch3_state.set_vault(Some(Arc::clone(&vault)));
+        if config.legacy_upstream.is_none() {
+            let startup_boundaries = crate::personal_host::inspect_host_boundaries(
+                &config.host,
+                data_dir.as_deref(),
+                Some(batch3_state.disk_guard.as_ref()),
+                live_browser.as_ref(),
+                Some(&vault),
+                &crate::personal_host::HostBoundaryOverrides::default(),
+            );
+            batch3_state
+                .personal_host
+                .record_startup_report(startup_boundaries);
+        }
         let af_projector = if config.legacy_upstream.is_none()
             && config.host_mode == HostMode::Normal
             && let (Some(dir), Some(db)) = (&data_dir, &db)
@@ -1299,8 +1326,26 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn set_imap_test_ca_file(&self, host_port: impl Into<String>, ca_file: std::path::PathBuf) {
+        self.state
+            .batch3_state
+            .set_imap_test_ca_file(host_port, ca_file);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn replace_test_vault(&self, vault: Arc<crate::vault::ServerVault>) {
         self.state.batch3_state.set_vault(Some(vault));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_test_host_boundary_overrides(
+        &self,
+        overrides: crate::personal_host::HostBoundaryOverrides,
+    ) {
+        self.state
+            .batch3_state
+            .personal_host
+            .set_overrides(overrides);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1508,6 +1553,16 @@ impl RunningServer {
     pub fn allow_test_bot_fixture_port(&self, port: u16) {
         if let Some(manager) = &self.state.live_browser {
             manager.allow_test_bot_fixture_port(port);
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn set_test_web_session_keystore(
+        &self,
+        keystore: Arc<dyn af_vault::keystore::MasterKeyStore>,
+    ) {
+        if let Some(manager) = &self.state.live_browser {
+            manager.set_test_web_session_keystore(keystore);
         }
     }
 
@@ -3336,6 +3391,14 @@ async fn handle_http_request(
         }
     };
 
+    if crate::personal_connections::reject_path(
+        &parts.method,
+        parts.uri.path(),
+        &auth_parts.decoded_path,
+    ) {
+        return Ok(empty_status_response(StatusCode::NOT_FOUND));
+    }
+
     if !auth_parts.proxy_only
         && let Some(db) = state.db.as_ref()
         && let Some(relative) = auth_parts.decoded_path.strip_prefix("/api")
@@ -3391,8 +3454,13 @@ async fn handle_http_request(
     let is_qa_artifact_put = !auth_parts.proxy_only
         && is_qa_artifact_upload_route(&parts.method, &auth_parts.resolved_path);
 
-    let ignore_get_head_body_limit =
-        matches!(parts.method, Method::GET | Method::HEAD) && !is_ws_upgrade;
+    let ignore_get_head_body_limit = matches!(parts.method, Method::GET | Method::HEAD)
+        && !is_ws_upgrade
+        && auth_parts.decoded_path != crate::personal_connections::MANAGEMENT
+        && auth_parts.decoded_path != crate::personal_connections::device::PENDING
+        && auth_parts.decoded_path != crate::personal_host::STATUS
+        && crate::personal_connections::handoff_session_id(&parts.method, &auth_parts.decoded_path)
+            .is_none();
     if !ignore_get_head_body_limit {
         let cl_over = parse_content_length_header(&parts.headers)
             .is_some_and(|cl| cl > max_body_bytes)
@@ -3836,6 +3904,24 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_lsp_runtime_disabled(
             state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
         )
+        .with_db(state.db.as_deref())
+        .with_personal_connector_read(
+            state
+                .db
+                .as_deref()
+                .zip(state.batch3_state.personal_workflow_server.as_ref()),
+        )
+        .with_personal_device_query(
+            if state.db.as_deref().is_some_and(|db| {
+                let live = state.batch2_state.live_standard_mobile_device_ids();
+                db.personal_device_query_available_for_devices(&live)
+                    .unwrap_or(false)
+            }) {
+                crate::capability::State::Available
+            } else {
+                crate::capability::State::Unavailable(crate::capability::Reason::Disabled)
+            },
+        )
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
 }
@@ -4149,20 +4235,19 @@ async fn dispatch_authenticated(
             bearer_token(&parts),
             |token| state.batch2_state.verify_cds_token(token),
         );
-        let batch1_conn_id = parts
-            .extensions
-            .get::<crate::personal_access::PersonalConnection>()
-            .map(|c| c.0)
-            .unwrap_or_else(uuid::Uuid::new_v4);
-        let batch1_subagent_control = build_http_subagent_control(
-            state,
-            &ingress_mode,
-            &actor,
-            bearer_token(&parts),
-            attach_session.as_ref(),
-            &batch1_recall_scope,
-            batch1_conn_id,
-        );
+        let ws_connection_id =
+            crate::subagent_control::extract_connection_id_header(&parts.headers);
+        let batch1_subagent_control = ws_connection_id.as_deref().and_then(|connection_id| {
+            build_http_subagent_control(
+                state,
+                &ingress_mode,
+                &actor,
+                bearer_token(&parts),
+                attach_session.as_ref(),
+                &batch1_recall_scope,
+                connection_id.to_string(),
+            )
+        });
         let batch1_ctx = Batch1Context {
             grant: crate::policy_shadow::elevation_grant_for_actor(&actor),
             actor: &actor,
@@ -4279,8 +4364,11 @@ async fn dispatch_authenticated(
             Some(&parts.headers),
             &batch3_ctx,
         );
-        if let Some(resp) = crate::personal_access::REQUEST_GRANT
-            .scope(request_grant, dispatch)
+        if let Some(resp) = crate::subagent_control::REQUEST_CONNECTION_ID
+            .scope(
+                ws_connection_id,
+                crate::personal_access::REQUEST_GRANT.scope(request_grant, dispatch),
+            )
             .await
         {
             if matches!(
@@ -4362,7 +4450,7 @@ fn build_http_subagent_control(
     bearer: Option<&str>,
     attach_session: Option<&crate::auth::VerifiedAttachSession>,
     recall_scope: &crate::approved_recall::RecallScope,
-    conn_id: uuid::Uuid,
+    connection_id: String,
 ) -> Option<crate::subagent_control::HttpSubagentControl> {
     let Ok(scope) = recall_scope.as_ref() else {
         return None;
@@ -4407,7 +4495,7 @@ fn build_http_subagent_control(
     Some(crate::subagent_control::HttpSubagentControl::new(
         Arc::clone(&state.batch3_state.subagent_control),
         principal,
-        conn_id,
+        connection_id,
         true,
         scope.clone(),
     ))

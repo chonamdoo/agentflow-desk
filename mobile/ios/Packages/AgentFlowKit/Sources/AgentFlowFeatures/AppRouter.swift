@@ -25,6 +25,7 @@ public enum AppRoute: Hashable, Sendable {
     case settings
     case workflowSettings
     case connectionSettings
+    case personalDevice
     case appUpdates
     case usage
     case incidents

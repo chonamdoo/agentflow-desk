@@ -290,6 +290,13 @@ public struct GenUiFrameView: View {
                                 lineWidth: focusedField == field.id ? AgentFlowBorder.thick : AgentFlowBorder.hairline
                             )
                     )
+                    #if os(iOS)
+                    .background {
+                        if !sessionInput && !isLongForm && focusedField == field.id {
+                            FocusedBotField()
+                        }
+                    }
+                    #endif
                     .foregroundStyle(palette.fg)
                 }
             }
@@ -535,3 +542,38 @@ public struct GenUiFrameView: View {
         }
     }
 }
+
+#if os(iOS)
+private struct FocusedBotField: UIViewRepresentable {
+    func makeUIView(context: Context) -> Marker {
+        let marker = Marker()
+        marker.isUserInteractionEnabled = false
+        return marker
+    }
+
+    func updateUIView(_ uiView: Marker, context: Context) {}
+
+    final class Marker: UIView {
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: UIResponder.keyboardDidShowNotification, object: nil)
+            guard window != nil else { return }
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(reveal(_:)), name: UIResponder.keyboardDidShowNotification, object: nil
+            )
+            DispatchQueue.main.async { [weak self] in self?.reveal(nil) }
+        }
+
+        @objc private func reveal(_ notification: Notification?) {
+            guard window?.isKeyWindow == true, !bounds.isEmpty else { return }
+            var parent = superview
+            while let view = parent, !(view is UIScrollView) {
+                parent = view.superview
+            }
+            guard let scroll = parent as? UIScrollView,
+                  !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else { return }
+            scroll.scrollRectToVisible(convert(bounds, to: scroll), animated: false)
+        }
+    }
+}
+#endif

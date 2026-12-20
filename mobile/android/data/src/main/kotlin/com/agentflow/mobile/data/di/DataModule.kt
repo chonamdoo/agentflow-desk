@@ -5,6 +5,7 @@ import com.agentflow.mobile.data.repository.AfActionRepositoryImpl
 import com.agentflow.mobile.data.repository.ApprovalRepositoryImpl
 import com.agentflow.mobile.data.repository.EvidenceRepositoryImpl
 import com.agentflow.mobile.data.repository.IncidentRepositoryImpl
+import com.agentflow.mobile.data.repository.PersonalAssistRepositoryImpl
 import com.agentflow.mobile.data.repository.BiometricKeyRepositoryImpl
 import com.agentflow.mobile.data.repository.BotBrowserRepositoryImpl
 import com.agentflow.mobile.data.repository.BotChatRepositoryImpl
@@ -61,6 +62,7 @@ import com.agentflow.mobile.domain.repository.DeskSnapshotRepository
 import com.agentflow.mobile.domain.repository.EstopRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostModeRepository
+import com.agentflow.mobile.domain.repository.PersonalAssistRepository
 import com.agentflow.mobile.domain.repository.QaRepository
 import com.agentflow.mobile.domain.repository.QaResumeStore
 import com.agentflow.mobile.domain.repository.RoomRepository
@@ -197,6 +199,10 @@ abstract class DataModule {
     @Binds
     @Singleton
     abstract fun bindBotOperationsRepository(impl: BotOperationsRepositoryImpl): BotOperationsRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindPersonalAssistRepository(impl: PersonalAssistRepositoryImpl): PersonalAssistRepository
 
     @Binds
     @Singleton

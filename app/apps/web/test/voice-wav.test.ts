@@ -71,6 +71,41 @@ describe("browser speech recognition availability", () => {
     resetBrowserSttAvailability();
   });
 
+  it("keeps reporting recognition errors and supports retry when storage is blocked", () => {
+    const callbacks: Array<() => void> = [];
+    w.webkitSpeechRecognition = class {
+      onerror: ((event: { error: string }) => void) | null = null;
+      onend: (() => void) | null = null;
+      start() {
+        callbacks.push(() => {
+          this.onerror?.({ error: "service-not-allowed" });
+          this.onend?.();
+        });
+      }
+      stop() {}
+    };
+    const blocked = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new DOMException("Storage is blocked", "SecurityError");
+    });
+    try {
+      const stt = createBrowserStt();
+      const onError = vi.fn();
+      const handlers = { onError, onText: vi.fn(), onEnd: vi.fn() };
+      expect(stt.supported).toBe(true);
+      stt.start(handlers);
+      callbacks[0]?.();
+      expect(handlers.onEnd).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledWith(BROWSER_STT_UNAVAILABLE);
+      expect(resetBrowserSttAvailability()).toBe(false);
+      stt.start(handlers);
+      expect(callbacks).toHaveLength(2);
+      expect(handlers.onText).not.toHaveBeenCalled();
+    } finally {
+      blocked.mockRestore();
+    }
+    expect(resetBrowserSttAvailability()).toBe(true);
+  });
+
   it("is detected by capability and remembers a missing speech service", () => {
     expect(browserSttAvailability()).toBe("unsupported");
     const started: Array<{ onerror: ((e: { error: string }) => void) | null }> = [];

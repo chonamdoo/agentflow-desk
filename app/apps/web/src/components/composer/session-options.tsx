@@ -93,11 +93,39 @@ export function SessionOptions({
         (updated) => ({ ok: true as const, updated }),
         (error: unknown) => ({ ok: false as const, error }),
       );
-      if (outcome.ok) applySession(queryClient, outcome.updated);
+      if (outcome.ok) {
+        if (outcome.updated.id === sessionId) {
+          applySession(queryClient, outcome.updated);
+          await confirmAccount(client, queryClient, sessionId);
+        } else {
+          queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
+            s
+              ? {
+                  ...s,
+                  sessions: s.sessions.some((entry) => entry.id === outcome.updated.id)
+                    ? s.sessions.map((entry) =>
+                        entry.id === outcome.updated.id ? outcome.updated : entry,
+                      )
+                    : [outcome.updated, ...s.sessions],
+                }
+              : s,
+          );
+          queryClient.setQueryData<Session | null>(
+            sessionRecordKey(outcome.updated.id),
+            outcome.updated,
+          );
+        }
+        return outcome.updated;
+      }
       await confirmAccount(client, queryClient, sessionId);
-      if (!outcome.ok) throw outcome.error;
+      throw outcome.error;
     },
-    onSuccess: (_, id) => {
+    onSuccess: (updated, id) => {
+      if (updated.id !== session.id) {
+        toast.success("새 계정으로 대화를 열었습니다. 기존 대화와 초안은 원래 계정에 보존됩니다.");
+        void navigate({ to: "/sessions/$sessionId", params: { sessionId: updated.id } });
+        return;
+      }
       const current =
         queryClient
           .getQueryData<Snapshot>(snapshotKey)

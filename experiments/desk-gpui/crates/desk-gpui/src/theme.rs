@@ -467,6 +467,55 @@ pub mod component_size {
     pub const LEADING_ICON_TILE_SIZE: f32 = super::space::S7U;
 }
 
+pub mod voice_toolbar {
+    use super::{ThemeMode, border, component_size, space};
+    pub const CONTROL: f32 = component_size::CONTROL_LG;
+    pub const TASK: f32 = 68.0;
+    pub const TASK_COMPACT: f32 = 60.0;
+    pub const ICON: f32 = component_size::ICON_LG + border::HAIRLINE;
+    pub const STOP: f32 = space::S2_5U + border::HAIRLINE;
+    pub const WAVE_HEIGHT: f32 = component_size::CONTROL_MD;
+    pub const SAMPLE_WIDTH: f32 = space::legacy::PX2_5;
+    pub const SAMPLE_GAP: f32 = space::legacy::PX3;
+    pub const SAMPLE_HEIGHT: f32 = space::legacy::PX3;
+    pub const SAMPLE_RANGE: f32 = component_size::ICON_LG - border::HAIRLINE;
+    pub const SAMPLE_OPACITY: f32 = 0.82;
+    pub const FADE: f32 = 0.06;
+    pub const NARROW: f32 = 500.0;
+    pub const TEXT_MIN: f32 = 65.0;
+    pub const LINE_HEIGHT: f32 = 25.0;
+    pub const FIELD_INSET: f32 = space::S4U;
+    pub const CHIP_LIMIT: f32 = 0.47;
+    pub const REMOVE_WIDTH: f32 = component_size::COMPOSER_COMPACT_BUTTON;
+
+    pub struct Colors {
+        pub foreground: u32,
+        pub secondary: u32,
+        pub panel: u32,
+        pub chip: u32,
+        pub line: u32,
+    }
+
+    pub fn colors(mode: ThemeMode) -> Colors {
+        match mode {
+            ThemeMode::Light => Colors {
+                foreground: 0x17243e,
+                secondary: 0x586880,
+                panel: 0xffffff,
+                line: 0xccd6e6,
+                chip: 0xedf1f7,
+            },
+            ThemeMode::Dark => Colors {
+                foreground: 0xf2f5fb,
+                secondary: 0xadbad1,
+                panel: 0x242b37,
+                line: 0x455167,
+                chip: 0x343b4a,
+            },
+        }
+    }
+}
+
 pub mod composer_layout {
     use super::{component_size, space};
     pub const MIN_HEIGHT: f32 = component_size::COMPOSER_MIN_HEIGHT;

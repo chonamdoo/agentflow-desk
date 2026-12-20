@@ -982,6 +982,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
                 dispatch(.sessionInterrupted(sessionId: sid))
             case .postStopSubagent(let sid, let itemId, let controlId):
                 dispatch(.subagentStopAccepted(sessionId: sid, itemId: itemId, controlId: controlId, status: .requested))
+            case .clearRealtimeConnectionId:
+                break
             }
         }
 

@@ -210,8 +210,9 @@ class WorkspaceRepository @Inject constructor(
             is WorkspaceEdit.Git -> if (change.disconnect) api.disconnectGit(binding, change.project).value().id else api.refreshGit(binding, change.project).value().id
             is WorkspaceEdit.Start -> {
                 val project = change.project
+                val expectedProvider = change.provider?.trim()?.takeIf { it.isNotEmpty() } ?: project.defaultProvider
                 val session = api.start(binding, newSessionBody(change)).value().session
-                if (session.projectId != project.projectId || session.provider != (project.defaultProvider ?: session.provider) ||
+                if (session.projectId != project.projectId || session.provider != (expectedProvider ?: session.provider) ||
                     session.model != (project.defaultModel ?: session.model) || session.effort != (project.defaultEffort ?: session.effort)
                 ) throw Rejected("새 대화 설정이 요청과 다릅니다. 목록에서 확인하세요.")
                 session.id
@@ -250,7 +251,9 @@ internal fun newSessionBody(change: WorkspaceEdit.Start) = buildJsonObject {
     put("projectId", change.project.projectId)
     put("role", "agent")
     put("title", change.title.trim())
-    change.project.defaultProvider?.let { put("provider", it) }
+    val resolvedProvider = change.provider?.trim()?.takeIf { it.isNotEmpty() } ?: change.project.defaultProvider
+    resolvedProvider?.let { put("provider", it) }
+    change.accountId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("accountId", it) }
     change.project.defaultModel?.let { put("model", it) }
     change.project.defaultEffort?.let { put("effort", it) }
 }

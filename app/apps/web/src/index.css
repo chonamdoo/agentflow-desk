@@ -5,6 +5,7 @@
 @import "@fontsource-variable/geist-mono";
 @import "./styles/generated-spacing.css";
 @import "./styles/generated-tokens.css";
+@import "./styles/voice-composer.css";
 
 @source "../node_modules/streamdown/dist/*.js";
 
@@ -3488,6 +3489,26 @@
   --mobile-nav-fg: var(--fg3);
   --mobile-nav-active-bg: var(--s2);
   --mobile-nav-active-fg: var(--fg);
+}
+
+.voice-composer {
+  --voice-fg: #17243e;
+  --voice-sub: #586880;
+  --voice-chip: #edf1f7;
+  --voice-panel: white;
+  --voice-line: #ccd6e6;
+  --voice-shadow: 0 4px 24px #15284b0a;
+  --t-voice-caption: 13px;
+  --r-voice-bar: 3px;
+  --op-voice-bar: 0.82;
+}
+
+.dark .voice-composer {
+  --voice-fg: #f2f5fb;
+  --voice-sub: #adbad1;
+  --voice-chip: #343b4a;
+  --voice-panel: #242b37;
+  --voice-line: #455167;
 }
 
 @layer components {

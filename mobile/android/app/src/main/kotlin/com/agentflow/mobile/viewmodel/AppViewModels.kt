@@ -11,7 +11,7 @@ import com.agentflow.mobile.core.model.AccountFailoverProjection
 import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
 import com.agentflow.mobile.core.model.AccountFailoverUiState
-import com.agentflow.mobile.core.model.ProviderFailoverPolicyData
+import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.domain.repository.AccountFailoverRepository
 import kotlinx.coroutines.flow.update
@@ -3222,15 +3222,11 @@ class SettingsViewModel @Inject constructor(
     val activeLimitNotice: StateFlow<DeskRealtimeEvent.ProviderLimitReached?> = mutableLimitNotice.asStateFlow()
 
     private var failoverSnapshot = AccountFailoverSnapshot()
-    private var failoverSnapshotLoaded = false
-    private var savingProviders = emptySet<AccountFailoverProvider>()
     private var providerErrors = emptyMap<AccountFailoverProvider, String?>()
     private var realtimeJob: Job? = null
     private var loadJob: Job? = null
     private var loadGeneration = 0L
     private var connectionEpoch = 0L
-    private var policyEpoch = 0L
-    private val providerPatchEpochs = mutableMapOf<AccountFailoverProvider, Long>()
 
     fun setNotifications(value: Boolean) { devicePrefs.setNotifications(value); if (!value) notifier.clear() }
     fun setReadAloud(value: Boolean) = devicePrefs.setReadAloud(value)
@@ -3262,8 +3258,8 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun resetAccountFailoverForConnectionChange() {
-        loadJob?.cancel(); loadGeneration += 1; connectionEpoch += 1; providerPatchEpochs.clear()
-        failoverSnapshot = AccountFailoverSnapshot(); failoverSnapshotLoaded = false; savingProviders = emptySet(); providerErrors = emptyMap()
+        loadJob?.cancel(); loadGeneration += 1; connectionEpoch += 1
+        failoverSnapshot = AccountFailoverSnapshot(); providerErrors = emptyMap()
         mutableFailoverToast.value = null; mutableLimitNotice.value = null; mutableAccountFailover.value = AccountFailoverUiState()
     }
 
@@ -3271,76 +3267,49 @@ class SettingsViewModel @Inject constructor(
     fun dismissLimitNotice() { mutableLimitNotice.value = null }
 
     fun loadAccountFailover() {
-        loadJob?.cancel(); val gen = ++loadGeneration; val conn = connectionEpoch; val startEpoch = policyEpoch
+        loadJob?.cancel(); val gen = ++loadGeneration; val conn = connectionEpoch
         mutableAccountFailover.update { it.copy(isLoading = true, errorMessage = null) }
         loadJob = viewModelScope.launch {
             accountFailoverRepository.load()
                 .onSuccess { loaded ->
                     if (gen != loadGeneration || conn != connectionEpoch) return@onSuccess
-                    val mergedPolicies = loaded.policies.toMutableMap()
-                    for (p in AccountFailoverProvider.entries) {
-                        if (p in savingProviders || (providerPatchEpochs[p] ?: 0L) > startEpoch) {
-                            failoverSnapshot.policies[p]?.let { mergedPolicies[p] = it } ?: mergedPolicies.remove(p)
-                        }
-                    }
-                    failoverSnapshot = loaded.copy(policies = mergedPolicies.toImmutableMap()); failoverSnapshotLoaded = true
-                    providerErrors = providerErrors.filterKeys { it in savingProviders }
+                    failoverSnapshot = loaded.copy(policies = persistentMapOf())
+                    providerErrors = emptyMap()
                     publishFailoverState(false, null)
                 }
                 .onFailure { if (gen == loadGeneration && conn == connectionEpoch) publishFailoverState(false, it.message ?: "프로바이더 계정 설정을 불러오지 못했습니다") }
         }
     }
 
-    fun setAutoSwitchOnLimit(provider: AccountFailoverProvider, enabled: Boolean) = patchProvider(provider, enabled, null)
-
-    fun moveBackupAccount(provider: AccountFailoverProvider, accountId: String, delta: Int) {
-        val ids = currentBackupIds(provider); val idx = ids.indexOf(accountId); val target = idx + delta
-        if (idx >= 0 && target in ids.indices) patchProvider(provider, null, ids.toMutableList().apply { removeAt(idx); add(target, accountId) })
-    }
-
-    fun addBackupAccount(provider: AccountFailoverProvider, accountId: String) {
-        val ids = currentBackupIds(provider); if (accountId !in ids) patchProvider(provider, null, ids + accountId)
-    }
-
-    fun removeBackupAccount(provider: AccountFailoverProvider, accountId: String) {
-        val ids = currentBackupIds(provider); if (accountId in ids) patchProvider(provider, null, ids.filterNot { it == accountId })
-    }
-
-    fun enableAutoSwitchFromLimitNotice(notice: DeskRealtimeEvent.ProviderLimitReached) {
-        mutableLimitNotice.value = null
-        val provider = AccountFailoverProvider.fromWire(notice.provider) ?: return
-        val rec = notice.recommendedBackupAccountId?.trim()?.takeIf { it.isNotEmpty() && failoverSnapshotLoaded && currentBackupIds(provider).isEmpty() }
-        patchProvider(provider, true, rec?.let(::listOf))
-    }
-
-    private fun currentBackupIds(provider: AccountFailoverProvider): List<String> =
-        failoverSnapshot.policies[provider]?.backupAccountIds
-            ?: mutableAccountFailover.value.slices.firstOrNull { it.provider == provider }?.backupAccounts?.map { it.id }.orEmpty()
-
-    private fun patchProvider(provider: AccountFailoverProvider, autoSwitchOnLimit: Boolean?, backupAccountIds: List<String>?) {
-        if (provider in savingProviders) return
-        val conn = connectionEpoch; providerPatchEpochs[provider] = ++policyEpoch
-        savingProviders = savingProviders + provider; providerErrors = providerErrors - provider; publishFailoverState(false, null)
-        viewModelScope.launch {
-            accountFailoverRepository.patchPolicy(provider, autoSwitchOnLimit, backupAccountIds)
-                .onSuccess { updated ->
-                    if (conn != connectionEpoch) return@onSuccess
-                    val merged = failoverSnapshot.policies.toMutableMap().apply { this[provider] = updated[provider] ?: ProviderFailoverPolicyData() }.toImmutableMap()
-                    failoverSnapshot = failoverSnapshot.copy(policies = merged)
-                    savingProviders = savingProviders - provider; providerErrors = providerErrors - provider; publishFailoverState(false, null)
-                }
-                .onFailure { err ->
-                    if (conn != connectionEpoch) return@onFailure
-                    val msg = err.message ?: "설정을 저장하지 못했습니다"
-                    savingProviders = savingProviders - provider; providerErrors = providerErrors + (provider to msg)
-                    publishFailoverState(false, null); effectChannel.trySend(msg)
-                }
+    fun selectConversationAccount(account: ProviderAccountItem) {
+        if (!failoverSnapshot.allowConversationAccountSwitch || !account.isVerified) return
+        val exists = failoverSnapshot.accounts.any { it.provider == account.provider && it.id == account.id && it.isVerified }
+        if (!exists) return
+        mutableAccountFailover.update { state ->
+            state.copy(
+                selectedNewChatAccounts = (state.selectedNewChatAccounts + (account.provider to account.id)).toImmutableMap(),
+            )
         }
     }
 
     private fun publishFailoverState(isLoading: Boolean, errorMessage: String?) {
-        val slices = AccountFailoverProjection.buildSlices(failoverSnapshot, savingProviders, providerErrors)
-        mutableAccountFailover.update { it.copy(isLoading = isLoading, errorMessage = errorMessage, slices = slices) }
+        val slices = AccountFailoverProjection.buildSlices(failoverSnapshot, emptySet(), providerErrors)
+        mutableAccountFailover.update { current ->
+            val filteredSelections = if (!failoverSnapshot.allowConversationAccountSwitch) {
+                persistentMapOf()
+            } else {
+                current.selectedNewChatAccounts.filter { (provider, accountId) ->
+                    failoverSnapshot.accounts.any { it.provider == provider && it.id == accountId && it.isVerified }
+                }.toImmutableMap()
+            }
+            current.copy(
+                isLoading = isLoading,
+                errorMessage = errorMessage,
+                slices = slices,
+                allowConversationAccountSwitch = failoverSnapshot.allowConversationAccountSwitch,
+                selectedNewChatAccounts = filteredSelections,
+            )
+        }
     }
 }
 

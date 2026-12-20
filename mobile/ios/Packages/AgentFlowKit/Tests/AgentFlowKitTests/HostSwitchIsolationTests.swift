@@ -413,8 +413,8 @@ final class HostSwitchIsolationTests: XCTestCase {
 
             if url.path == "/api/snapshot" {
                 let body = isHostA
-                    ? #"{"seq":1,"serverVersion":"1.0","settings":{"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":true,"backupAccountIds":["a-claude-backup"]},"codex":{"autoSwitchOnLimit":false,"backupAccountIds":[]},"agy":{"autoSwitchOnLimit":false,"backupAccountIds":[]}}}}}"#
-                    : #"{"seq":2,"serverVersion":"1.0","settings":{"providers":{"accountFailover":{"claude":{"autoSwitchOnLimit":false,"backupAccountIds":[]},"codex":{"autoSwitchOnLimit":true,"backupAccountIds":["b-codex-backup"]},"agy":{"autoSwitchOnLimit":true,"backupAccountIds":["b-agy-backup"]}}}}}"#
+                    ? #"{"seq":1,"serverVersion":"1.0","settings":{"mobile":{"allowConversationAccountSwitch":false}}}"#
+                    : #"{"seq":2,"serverVersion":"1.0","settings":{"mobile":{"allowConversationAccountSwitch":true}}}"#
                 return (try Self.makeHTTPResponse(url), Data(body.utf8))
             }
 
@@ -448,9 +448,8 @@ final class HostSwitchIsolationTests: XCTestCase {
         XCTAssertEqual(hostBSnapshot.accounts.first { $0.provider == .claude }?.label, "HostB Claude")
         XCTAssertEqual(hostBSnapshot.accounts.first { $0.provider == .codex }?.label, "HostB Codex")
         XCTAssertEqual(hostBSnapshot.accounts.first { $0.provider == .agy }?.label, "HostB Agy")
-        XCTAssertEqual(hostBSnapshot.policies[.claude]?.autoSwitchOnLimit, false)
-        XCTAssertEqual(hostBSnapshot.policies[.codex]?.autoSwitchOnLimit, true)
-        XCTAssertEqual(hostBSnapshot.policies[.agy]?.autoSwitchOnLimit, true)
+        XCTAssertTrue(hostBSnapshot.allowConversationAccountSwitch)
+        XCTAssertTrue(hostBSnapshot.policies.isEmpty)
 
         let recorded = HostSwitchURLProtocol.recorded()
         XCTAssertTrue(recorded.filter { $0.host == "host-a.tail.ts.net" }.allSatisfy { $0.authorization == "Bearer tok_host_a" })

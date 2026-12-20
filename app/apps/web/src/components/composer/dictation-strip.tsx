@@ -1,5 +1,5 @@
-import { Loader2 } from "lucide-react";
 import { useSyncExternalStore } from "react";
+import { useI18n } from "@/lib/i18n";
 import type { Dictation, LevelStore } from "./use-dictation";
 
 /** An RMS level as 0..1 for the meter: about -55 dBFS (a quiet room) to -10 dBFS (loud speech). */
@@ -8,73 +8,127 @@ export function meterLevel(rms: number): number {
   return Math.min(1, Math.max(0, (db + 55) / 45));
 }
 
-/** Relative heights of the meter's bars, highest in the middle. */
-const BARS = [0.55, 0.85, 1, 0.8, 0.6];
+const BARS = Array.from({ length: 170 }, (_, index) => {
+  const peak = Math.floor(20 * Math.abs(Math.sin(index * 0.45) * Math.cos(index * 0.17)));
+  const animationDelay = `-${(index * 37) % 1000}ms`;
+  return (
+    <span
+      key={animationDelay}
+      className="voice-wave-bar"
+      style={{ height: 3 + peak, animationDelay }}
+    />
+  );
+});
 
-/** A live level meter, or a pulsing dot when the engine doesn't report a level. */
 function LevelMeter({ store }: { store: LevelStore }) {
   const level = useSyncExternalStore(store.subscribe, store.get);
-  if (level === null) {
-    return (
-      <span aria-hidden className="relative mt-[7px] flex size-2 shrink-0">
-        <span className="absolute inset-0 animate-ping rounded-full bg-status-failed/50" />
-        <span className="relative size-2 rounded-full bg-status-failed" />
-      </span>
-    );
-  }
-  const m = meterLevel(level);
   return (
     <span
       aria-hidden
-      data-testid="dictation-level"
-      className="mt-[3px] flex h-4 shrink-0 items-center gap-[2px]"
+      data-testid={level === null ? undefined : "dictation-level"}
+      className="voice-wave"
+      data-activity={level === null ? "pending" : "meter"}
+      style={{
+        transform: level === null ? undefined : `scaleY(${Math.max(0.15, meterLevel(level))})`,
+      }}
     >
-      {BARS.map((weight) => (
-        <span
-          key={weight}
-          className="w-[3px] rounded-full bg-status-failed/80 transition-[height] duration-75"
-          style={{ height: `${20 + 80 * m * weight}%` }}
-        />
-      ))}
+      {BARS}
     </span>
   );
 }
 
-/**
- * What dictation is doing, inside the composer under the text (§11.3): a live level meter and
- * "Listening…" before any text arrives, text still in progress in muted italics (it becomes
- * normal text in the draft once settled), and "Transcribing…" while segments are on their way.
- */
-export function DictationStrip({ dictation }: { dictation: Dictation }) {
-  const { phase, draft, pending, heard, engine, level } = dictation;
+const control =
+  "inline-flex size-11 shrink-0 items-center justify-center rounded-full border border-border text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50";
+
+export function DictationToolbar({
+  dictation,
+  busy,
+  stopWork,
+  stopping,
+  send,
+}: {
+  dictation: Dictation;
+  busy?: boolean;
+  stopWork?: () => void;
+  stopping?: boolean;
+  send?: () => void;
+}) {
+  const { t } = useI18n();
+  const { phase, draft, pending, level } = dictation;
   if (phase === "idle") return null;
-  const status = draft
-    ? null
-    : phase === "finishing" || pending > 0
-      ? "Transcribing…"
-      : "Listening…";
+  const listening = phase === "listening";
   return (
     <div
-      data-testid="dictation-strip"
-      className="flex items-start gap-2 px-4 pb-1.5 text-[13px] leading-relaxed text-muted-foreground"
+      data-testid="dictation-toolbar"
+      className="voice-toolbar flex h-[var(--composer-control)] min-w-0 items-center gap-1.5"
     >
-      {phase === "listening" ? (
-        <LevelMeter store={level} />
+      <button
+        type="button"
+        className={control}
+        aria-label={t("composer.voice.cancel")}
+        onClick={dictation.cancel}
+      >
+        <svg aria-hidden="true" viewBox="0 0 24 24">
+          <path d="M6 6l12 12M6 18 18 6" />
+        </svg>
+      </button>
+      <span
+        role="status"
+        className={
+          listening ? "sr-only" : "min-w-0 flex-1 text-center text-sm text-muted-foreground"
+        }
+      >
+        {!listening || pending ? (
+          t("composer.voice.transcribing")
+        ) : draft ? (
+          <span data-testid="dictation-draft">{draft}</span>
+        ) : (
+          t("composer.voice.listening")
+        )}
+      </span>
+      {listening && (
+        <>
+          <LevelMeter store={level} />
+          <button
+            type="button"
+            aria-pressed="true"
+            className={control}
+            aria-label={t("composer.voice.stop")}
+            onClick={() => dictation.stop()}
+          >
+            <svg aria-hidden="true" viewBox="0 0 24 24" className="voice-stop-icon">
+              <rect x="3" y="3" width="18" height="18" rx="3" fill="currentColor" />
+            </svg>
+          </button>
+        </>
+      )}
+      {busy ? (
+        <button
+          key="stop-work"
+          data-voice-task=""
+          type="button"
+          disabled={!stopWork || stopping}
+          onClick={stopWork}
+          className="h-11 shrink-0 rounded-full border border-border px-3 text-sm hover:bg-muted disabled:opacity-50"
+        >
+          {t("composer.voice.stopWork")}
+        </button>
       ) : (
-        <Loader2 aria-hidden className="mt-[3px] size-3.5 shrink-0 animate-spin" />
-      )}
-      {draft && (
-        <span data-testid="dictation-draft" className="min-w-0 italic text-muted-foreground/75">
-          {draft}
-        </span>
-      )}
-      {status && (
-        <span role="status">
-          {status}
-          {status === "Listening…" && !heard && engine.live === "segments" && (
-            <span className="text-muted-foreground/60"> Text appears after each pause.</span>
-          )}
-        </span>
+        listening && (
+          <button
+            key="send-dictation"
+            data-voice-send=""
+            type="button"
+            disabled={!send}
+            aria-label={t("composer.voice.send")}
+            onClick={send}
+            className="inline-flex size-11 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground disabled:opacity-50"
+          >
+            <svg aria-hidden="true" viewBox="0 0 24 24">
+              <path d="M5 11l7-7 7 7M12 4v16" />
+            </svg>
+          </button>
+        )
       )}
     </div>
   );

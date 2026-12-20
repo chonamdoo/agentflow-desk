@@ -1520,6 +1520,7 @@ public struct RoomDetailView: View {
                     get: { store.state.composerText },
                     set: { store.send(.updateComposer($0)) }
                 ),
+                voiceContext: [roomId, store.state.roomId, sessionScope?.rawValue],
                 placeholder: Self.composerPlaceholder(
                     hasPendingAskOwner: hasPendingAskOwner,
                     isRunning: isRoomRunning,

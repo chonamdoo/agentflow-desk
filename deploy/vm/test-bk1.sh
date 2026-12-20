@@ -297,10 +297,16 @@ if [ -f "$DRILL_DOC" ] && \
    ! grep -q 'codeden host ' "$SCRIPT_DIR/restore-volume.sh" && \
    grep -q 'boot-hold' "$DRILL_DOC" && \
    grep -q 'ENOSPC' "$DRILL_DOC" && \
-   grep -q 'cmp' "$DRILL_DOC"; then
-  pass "RESTORE-DRILL.md covers full EV-3 restore, rollback, ENOSPC, and adopt procedure"
+   grep -q 'cmp' "$DRILL_DOC" && \
+   grep -q 'restore_paused' "$DRILL_DOC" && \
+   grep -q 'personal_web_sessions' "$DRILL_DOC" && \
+   grep -q 'personal_action_approvals' "$DRILL_DOC" && \
+   grep -q 'resume-after-restore' "$DRILL_DOC" && \
+   grep -q 'Static / offline contract checks' "$DRILL_DOC" && \
+   grep -q 'Live restore drill elapsed timings' "$DRILL_DOC"; then
+  pass "RESTORE-DRILL.md covers full EV-3 restore, rollback, ENOSPC, adopt, and PA19 post-restore safety procedure"
 else
-  fail "RESTORE-DRILL.md missing required EV-3 sections"
+  fail "RESTORE-DRILL.md missing required EV-3 or PA19 post-restore sections"
 fi
 
 echo "Summary: passed=$PASS_COUNT failed=$FAIL_COUNT"
