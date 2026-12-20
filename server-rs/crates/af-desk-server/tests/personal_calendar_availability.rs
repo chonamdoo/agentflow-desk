@@ -96,7 +96,8 @@ async fn calendar_requires_separate_consent_and_its_own_permission() {
 struct Provider {
     calls: std::sync::Mutex<Vec<(String, Value)>>,
     calendar: std::sync::Mutex<Value>,
-    revoked: std::sync::atomic::AtomicBool,
+    revocations: std::sync::Mutex<Vec<bool>>,
+    mail_calls: std::sync::Mutex<Vec<u16>>,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
@@ -126,7 +127,7 @@ async fn provider(s: &RunningServer) -> Arc<Provider> {
                                         fields.get("code").map(|v| v.as_ref()).unwrap_or("renew");
                                     let mut scopes = format!("openid {SCOPE}");
                                     match code {
-                                        "mail" => scopes =
+                                        "mail" | "other" => scopes =
                                             "openid https://www.googleapis.com/auth/gmail.readonly"
                                                 .into(),
                                         "broad" | "renew" => scopes
@@ -134,22 +135,43 @@ async fn provider(s: &RunningServer) -> Arc<Provider> {
                                         "narrow" => scopes = "openid".into(),
                                         _ => {}
                                     }
-                                    json!({"token_type":"Bearer","scope":scopes,"access_token":format!("MOCK_{code}"),"refresh_token":"MOCK_REFRESH","expires_in":if code=="short"{10}else{3600}})
+                                    json!({"token_type":"Bearer","scope":scopes,"access_token":format!("MOCK_{code}"),"refresh_token":format!("MOCK_REFRESH_{code}"),"expires_in":if code=="short"{10}else{3600}})
                                 }
-                                ("GET", "/v1/userinfo") => json!({"sub":"same-account"}),
+                                ("GET", "/v1/userinfo") => {
+                                    match parts.headers.get("Authorization").map(|h| h.as_bytes()) {
+                                        Some(b"Bearer MOCK_other") => {
+                                            json!({"sub":"other-account"})
+                                        }
+                                        _ => json!({"sub":"same-account"}),
+                                    }
+                                }
                                 ("POST", "/revoke") => {
-                                    fixture
-                                        .revoked
-                                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let target = url::form_urlencoded::parse(&raw)
+                                        .eq([("token".into(), "MOCK_REFRESH_cal".into())])
+                                        && parts.uri.query().is_none();
+                                    let mut revocations = fixture.revocations.lock().unwrap();
+                                    revocations.push(target);
+                                    if !target || revocations.len() != 1 {
+                                        status = 400;
+                                    }
                                     json!({})
                                 }
-                                ("GET", "/gmail/v1/users/me/messages")
-                                    if fixture
-                                        .revoked
-                                        .load(std::sync::atomic::Ordering::SeqCst) =>
-                                {
-                                    status = 401;
-                                    json!({})
+                                ("GET", "/gmail/v1/users/me/messages") => {
+                                    status = match parts
+                                        .headers
+                                        .get("Authorization")
+                                        .map(|h| h.as_bytes())
+                                    {
+                                        Some(b"Bearer MOCK_mail")
+                                            if *fixture.revocations.lock().unwrap() == [true] =>
+                                        {
+                                            401
+                                        }
+                                        Some(b"Bearer MOCK_other") => 200,
+                                        _ => 403,
+                                    };
+                                    fixture.mail_calls.lock().unwrap().push(status);
+                                    json!({"messages":[]})
                                 }
                                 (verb, path) => {
                                     let payload: Value =
@@ -602,15 +624,23 @@ async fn provider_revoke_can_require_reauthentication_for_related_mail() {
     let (s, p, id) = setup(&root).await;
     let mail = link(&s, "mail", "mail", false).await;
     let gmail = mail["connectionId"].as_str().unwrap();
-    assert_eq!(
-        send(&s, GRANT, grant(gmail, "mail.list", true)).await.0,
-        StatusCode::OK
-    );
+    let unrelated = link(&s, "another", "other", false).await;
+    let other = unrelated["connectionId"].as_str().unwrap();
+    for conn in [gmail, other] {
+        assert_eq!(
+            send(&s, GRANT, grant(conn, "mail.list", true)).await.0,
+            StatusCode::OK
+        );
+    }
     let (status, preview) =
         post(&s, "calendar", "revoke-preview", json!({"connectionId":id})).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(preview["affected"].as_array().unwrap().len(), 2);
-    assert!(!p.revoked.load(std::sync::atomic::Ordering::SeqCst));
+    let affected = preview["affected"].as_array().unwrap();
+    assert_eq!(affected.len(), 2);
+    for conn in [gmail, &id] {
+        assert!(affected.iter().any(|item| item["connectionId"] == conn));
+    }
+    assert!(p.revocations.lock().unwrap().is_empty());
     let (status, revoked) = post(
         &s,
         "calendar",
@@ -620,14 +650,35 @@ async fn provider_revoke_can_require_reauthentication_for_related_mail() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(revoked["remote"], "accepted");
-    assert!(p.revoked.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(*p.revocations.lock().unwrap(), [true]);
+    let db = s.state().db.clone().unwrap();
+    let owner = db.oauth_owner(false).unwrap();
+    assert!(db.oauth_link(&owner, "calendar", &id).is_err());
+    assert!(db.oauth_link(&owner, "mail", gmail).is_ok());
+    assert!(db.oauth_link(&owner, "another", other).is_ok());
+    let (code, denied) = send(&s, CHAT, question(&id)).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    assert_eq!(denied["error"]["code"], "personal_connection_not_found");
+    assert!(denied.get("result").is_none());
+    assert!(p.calls.lock().unwrap().is_empty());
+    assert!(p.mail_calls.lock().unwrap().is_empty());
     let mut read = question(gmail);
     read["personalRead"]["operation"] = json!("mail.list");
     read["personalRead"]["args"] = json!({"mailbox":"INBOX","start":"2025-01-01T00:00:00+09:00","end":"2025-01-02T00:00:00+09:00","timeZone":"Asia/Seoul","limit":3,"search":"today"});
-    let (code, answer) = send(&s, CHAT, read).await;
+    let (code, answer) = send(&s, CHAT, read.clone()).await;
     assert_eq!(code, StatusCode::CONFLICT);
     assert_eq!(answer["error"]["code"], "reauth_required");
     assert!(answer.get("result").is_none());
+    assert_eq!(*p.mail_calls.lock().unwrap(), [401]);
+    read["personalRead"]["connectorId"] = json!(other);
+    let (code, answer) = send(&s, CHAT, read).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(answer["result"]["status"], "ok");
+    assert_eq!(answer["result"]["items"], json!([]));
+    assert_eq!(*p.mail_calls.lock().unwrap(), [401, 200]);
+    assert_eq!(*p.revocations.lock().unwrap(), [true]);
+    assert!(p.calls.lock().unwrap().is_empty());
+    drop(db);
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }
