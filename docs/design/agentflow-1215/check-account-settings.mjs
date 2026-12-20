@@ -144,7 +144,13 @@ try {
         assert.match(await dialog.innerText(), /영향받는 프로젝트/);
         assert.match(await dialog.innerText(), /예약과 자동화/);
         assert.match(await dialog.innerText(), /승인 대기/);
+        const clearedProject = await view.locator("#acProject option:checked").innerText();
+        assert.ok((await dialog.innerText()).includes(clearedProject));
         await click("out:cx1");
+        await click("info:cx2");
+        await click("disconnect:cx2");
+        assert.equal((await dialog.innerText()).includes(clearedProject), false);
+        await click("close");
         assert.match(await action("info:cx1").innerText(), /로그아웃됨/);
         assert.match(await view.locator(".ac-context").innerText(), /계정 선택 필요/);
         assert.equal(await view.evaluate(() => {

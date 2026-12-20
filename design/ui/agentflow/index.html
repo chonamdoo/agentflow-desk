@@ -3356,8 +3356,8 @@ function mountAccountDesk(mobile,web){
  const dialog=()=>document.getElementById('acDialog')
  const version={Codex:['0.179.0','0.180.0'],Claude:['2.1.353','2.1.353'],AGY:['1.6.1','']}
  let mode='account',project=0,projects=[],notice='',pending='',provider='Codex',focusKey=''
- const prefix=()=> 'project:'+projects[project]
- const assigned=()=>Object.hasOwn(s.scopes,prefix())?s.scopes[prefix()]:(project?'cl1':'cx2')
+ const prefix=(index=project)=>'project:'+projects[index]
+ const assigned=(index=project)=>Object.hasOwn(s.scopes,prefix(index))?s.scopes[prefix(index)]:(index?'cl1':'cx2')
  const user=id=>q.get(id)
  const title=a=>safe(a.provider+' · '+a.alias)
  const ready=id=>eligible(user(id))
@@ -3380,7 +3380,7 @@ function mountAccountDesk(mobile,web){
  function impact(id,remove,confirm=false){
   const a=user(id)
   if(!a||mobile||a.status==='disconnected'||(!remove&&(!supported(a.provider)||a.billing!=='subscription'||a.status==='signedOut')))return close()
-  const affected=projects.filter((n,i)=>(s.scopes['project:'+n]??(i===0?'cx2':'cl1'))===id)
+  const affected=projects.filter((_,i)=>assigned(i)===id)
   const blocked=s.busy&&id===s.active
   const op=remove?'앱 연결 해제':'로그아웃'
   const info=remove?'앱에서 이 계정과 기본 지정을 지웁니다. 컴퓨터의 CLI 로그인은 유지됩니다.':'이 계정만 공식 CLI에서 로그아웃합니다. 다른 계정은 유지됩니다.'
@@ -3390,7 +3390,7 @@ function mountAccountDesk(mobile,web){
    return show(blocked?'작업을 마친 뒤 다시 시도하세요':remove?'이 앱에서 연결을 해제할까요?':'이 계정만 로그아웃할까요?',content,cancel()+action)
   }
   a.status=remove?'disconnected':'signedOut'
-  projects.forEach((n,i)=>{if((s.scopes['project:'+n]??(i===0?'cx2':'cl1'))===id)s.scopes['project:'+n]=null})
+  projects.forEach((_,i)=>{if(assigned(i)===id)s.scopes[prefix(i)]=null})
   for(const key of Object.keys(s.scopes))if(s.scopes[key]===id)s.scopes[key]=null
   close();publish();return refresh(q.name(id)+(remove?' 연결을 이 앱에서 해제했습니다.':' 계정만 로그아웃했습니다.'))
  }
