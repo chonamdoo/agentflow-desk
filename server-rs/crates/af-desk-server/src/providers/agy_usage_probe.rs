@@ -1232,6 +1232,7 @@ pub(crate) fn outcome_from_usage_report(report: &AgyUsageProbeReport) -> AgyUsag
 #[derive(Debug, Clone)]
 struct AgyProvenanceCacheEntry {
     next_fetch_allowed_at: Instant,
+    cli_version: Option<String>,
     report: AgyUsageProbeReport,
 }
 
@@ -1264,22 +1265,26 @@ impl AgyProvenanceUsageCache {
             .clone()
     }
 
-    pub fn read_within_floor(
+    pub(crate) fn read_within_floor_with_version(
         &self,
         key: &AgyUsageProvenanceCacheKey,
-    ) -> Option<AgyUsageProbeReport> {
+    ) -> Option<(Option<String>, AgyUsageProbeReport)> {
         let now_inst = Instant::now();
         let now_utc = Utc::now();
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(&latest) = guard.latest_generations.get(&key.account_id)
-            && key.auth_generation < latest
-        {
-            return None;
-        }
-        let entry = guard.entries.get(key)?;
+        let latest = guard.latest_generations.get(&key.account_id).copied();
+        let effective_key = match latest {
+            Some(latest_gen) if latest_gen > key.auth_generation => AgyUsageProvenanceCacheKey {
+                account_id: key.account_id.clone(),
+                auth_generation: latest_gen,
+                probe_key: key.probe_key.clone(),
+            },
+            _ => key.clone(),
+        };
+        let entry = guard.entries.get(&effective_key)?;
         if let (Some(resets_at), Some(fetched_at)) = (
             entry.report.resets_at.as_deref(),
             entry.report.fetched_at.as_deref(),
@@ -1294,12 +1299,13 @@ impl AgyProvenanceUsageCache {
         if now_inst >= entry.next_fetch_allowed_at {
             return None;
         }
-        Some(entry.report.clone())
+        Some((entry.cli_version.clone(), entry.report.clone()))
     }
 
-    pub fn store_if_current_generation(
+    pub(crate) fn store_if_current_generation_with_version(
         &self,
         key: AgyUsageProvenanceCacheKey,
+        cli_version: Option<String>,
         report: AgyUsageProbeReport,
         floor: Duration,
     ) -> bool {
@@ -1323,6 +1329,7 @@ impl AgyProvenanceUsageCache {
             key,
             AgyProvenanceCacheEntry {
                 next_fetch_allowed_at: Instant::now() + effective_wait,
+                cli_version,
                 report,
             },
         );
@@ -1360,27 +1367,6 @@ impl AgyProvenanceUsageCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         locks_guard.retain(|k, lock| k.account_id != account_id || Arc::strong_count(lock) > 1);
         next
-    }
-
-    pub fn advance_generation(&self, account_id: &str, new_generation: u64) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard
-            .latest_generations
-            .entry(account_id.to_string())
-            .or_insert(0);
-        if new_generation > *entry {
-            *entry = new_generation;
-        }
-        guard.entries.retain(|k, _| k.account_id != account_id);
-        drop(guard);
-        let mut locks_guard = self
-            .key_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        locks_guard.retain(|k, lock| k.account_id != account_id || Arc::strong_count(lock) > 1);
     }
 
     pub fn invalidate_account(&self, account_id: &str) {

@@ -472,11 +472,12 @@ exit 0\n",
         Some(AgyUsageUnavailableReason::IdentityUnverified)
     );
 
-    cache.advance_generation(AGY_HOST_SHARED_CACHE_KEY, 2);
+    let next_gen = cache.bump_generation(AGY_HOST_SHARED_CACHE_KEY);
+    assert_eq!(next_gen, 2);
     let host_gen2 = probe_agy_usage_with_provenance(
         &cache,
         &AgyUsageProvenanceRequest {
-            auth_generation: 2,
+            auth_generation: next_gen,
             ..host_req
         },
     )

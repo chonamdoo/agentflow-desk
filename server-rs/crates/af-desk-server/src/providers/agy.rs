@@ -784,16 +784,16 @@ async fn probe_agy_usage_with_provenance_and_version(
     let effective_floor =
         cache_policy.effective_min_interval(options.cache_ttl, options.allow_system_dirs);
 
-    if let Some(mut cached) = cache.read_within_floor(&cache_key) {
+    if let Some((cached_version, mut cached)) = cache.read_within_floor_with_version(&cache_key) {
         cached.account_id = account_id;
-        return (None, cached);
+        return (cached_version, cached);
     }
 
     let key_lock = cache.lock_for_key(&cache_key);
     let _guard = key_lock.lock().await;
-    if let Some(mut cached) = cache.read_within_floor(&cache_key) {
+    if let Some((cached_version, mut cached)) = cache.read_within_floor_with_version(&cache_key) {
         cached.account_id = account_id;
-        return (None, cached);
+        return (cached_version, cached);
     }
 
     let search_path = if options.allow_system_dirs {
@@ -826,7 +826,12 @@ async fn probe_agy_usage_with_provenance_and_version(
             AgyUsageUnavailableReason::NotSupported,
             None,
         );
-        cache.store_if_current_generation(cache_key, report.clone(), effective_floor);
+        cache.store_if_current_generation_with_version(
+            cache_key,
+            parsed_version.clone(),
+            report.clone(),
+            effective_floor,
+        );
         return (parsed_version, report);
     }
 
@@ -858,9 +863,19 @@ async fn probe_agy_usage_with_provenance_and_version(
             auth_generation: bumped_gen,
             probe_key,
         };
-        cache.store_if_current_generation(bumped_key, report.clone(), effective_floor);
+        cache.store_if_current_generation_with_version(
+            bumped_key,
+            parsed_version.clone(),
+            report.clone(),
+            effective_floor,
+        );
     } else {
-        cache.store_if_current_generation(cache_key, report.clone(), effective_floor);
+        cache.store_if_current_generation_with_version(
+            cache_key,
+            parsed_version.clone(),
+            report.clone(),
+            effective_floor,
+        );
     }
     (parsed_version, report)
 }
