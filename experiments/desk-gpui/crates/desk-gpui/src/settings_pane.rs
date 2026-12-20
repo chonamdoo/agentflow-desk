@@ -1532,15 +1532,25 @@ impl SettingsPane {
         }
     }
 
+    pub fn reset_capabilities_for_connection(&mut self, cx: &mut Context<Self>) {
+        let had_any = self.capabilities.is_some();
+        let had_block = self.personal.is_capability_blocked();
+        self.capabilities = None;
+        self.personal.clear_capability_block();
+        self.reset_personal_style();
+        self.image_test_busy = false;
+        if had_any || had_block {
+            cx.notify();
+        }
+    }
+
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
         if capabilities.is_none() {
             let had_any = self.capabilities.is_some();
-            let had_block = self.personal.is_capability_blocked();
             self.capabilities = None;
-            self.personal.clear_capability_block();
             self.reset_personal_style();
             self.image_test_busy = false;
-            if had_any || had_block {
+            if had_any {
                 cx.notify();
             }
             return;

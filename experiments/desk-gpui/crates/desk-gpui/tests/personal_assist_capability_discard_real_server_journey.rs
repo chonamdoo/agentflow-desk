@@ -464,10 +464,26 @@ pub fn run() {
                     p.active_field.is_none(),
                     "capability_changed must immediately blur personal fields"
                 );
+                p.set_capabilities(None, cx);
+                assert!(
+                    p.personal_capability_blocked(),
+                    "missing capabilities snapshot must preserve capability_blocked"
+                );
+                assert!(
+                    p.personal_capability_refetch_pending(),
+                    "missing capabilities snapshot must not abort active capability refetch"
+                );
                 p.set_capabilities(Some(available_reply_style_caps()), cx);
                 assert!(
                     p.personal_capability_blocked(),
                     "stale available capabilities must remain masked while blocked"
+                );
+                assert!(
+                    !desk_protocol::is_capability_available(
+                        p.capabilities.as_ref(),
+                        CapabilityId::PersonalAssistReplyStyle,
+                    ),
+                    "stale available capability must be masked even after set_capabilities(None)"
                 );
             })
             .expect("trigger personal_capability_changed");
@@ -515,7 +531,7 @@ pub fn run() {
             measure("post-refetch-disabled", cx);
 
             pane.update(cx, |p, cx| {
-                p.set_capabilities(None, cx);
+                p.reset_capabilities_for_connection(cx);
                 p.set_capabilities(Some(available_reply_style_caps()), cx);
                 p.personal_seed_open_state_for_test("503 예문", "503 요청", "503 초안");
                 p.personal_trigger_load_for_test(cx);
@@ -570,8 +586,20 @@ pub fn run() {
                 assert!(p.personal_capability_blocked());
                 assert!(!p.personal_has_live_state());
                 assert!(p.active_field.is_none());
+                p.set_capabilities(None, cx);
+                assert!(
+                    p.personal_capability_blocked(),
+                    "set_capabilities(None) on disconnected state must preserve capability_blocked"
+                );
                 p.set_capabilities(Some(available_reply_style_caps()), cx);
                 assert!(p.personal_capability_blocked());
+                assert!(
+                    !desk_protocol::is_capability_available(
+                        p.capabilities.as_ref(),
+                        CapabilityId::PersonalAssistReplyStyle,
+                    ),
+                    "stale available capability must stay masked after disconnect + None snapshot"
+                );
             })
             .expect("verify disconnect discard");
             measure("post-disconnect", cx);

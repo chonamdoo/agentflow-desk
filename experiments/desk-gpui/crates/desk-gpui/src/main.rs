@@ -7298,7 +7298,7 @@ impl DeskApp {
                 .store(u64::MAX, Ordering::Release);
             self.capabilities = None;
             self.settings_pane
-                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+                .update(cx, |pane, cx| pane.reset_capabilities_for_connection(cx));
             self.health_studio_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.connections_pane

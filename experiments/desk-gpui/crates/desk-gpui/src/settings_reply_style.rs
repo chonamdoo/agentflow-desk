@@ -1273,4 +1273,34 @@ mod tests {
         assert!(editor.style.is_none());
         assert!(!editor.can_apply());
     }
+
+    #[test]
+    fn reset_preserves_capability_block_and_refetch_while_connection_reset_clears_it() {
+        let mut editor = Editor {
+            entered: true,
+            ..Default::default()
+        };
+        let avail = available_caps();
+        let probe = editor.begin_capability_refetch();
+        editor.reset();
+        assert!(editor.is_capability_blocked());
+        assert!(Arc::ptr_eq(&editor.capability_generation, &probe));
+        let masked = editor.mask_blocked_capability(avail.clone());
+        assert!(!desk_protocol::is_capability_available(
+            Some(&masked),
+            CapabilityId::PersonalAssistReplyStyle
+        ));
+        assert!(editor.finish_capability_refetch(&probe, true, Some(&avail)));
+        assert!(!editor.is_capability_blocked());
+
+        let stale_probe = editor.begin_capability_refetch();
+        editor.clear_capability_block();
+        assert!(!editor.is_capability_blocked());
+        assert!(!editor.finish_capability_refetch(&stale_probe, true, Some(&avail)));
+        let unmasked = editor.mask_blocked_capability(avail);
+        assert!(desk_protocol::is_capability_available(
+            Some(&unmasked),
+            CapabilityId::PersonalAssistReplyStyle
+        ));
+    }
 }
