@@ -1111,19 +1111,39 @@ async fn read_only_local_drafts_cancel_and_prompt_injection_trigger_zero_sends()
         "POST",
         "/api/channels/tickets",
         Some(json!({
+            "recordId": "rec-bypass-1",
             "provider": "slack",
-            "connectorId": "slack-pa15-1",
-            "botId": env.bot_id,
-            "approvalId": "appr-bypass-1",
-            "action": "approve",
-            "payloadSha256": "0000000000000000000000000000000000000000000000000000000000000000",
-            "policyEpoch": 1
+            "channelId": "C_REPLY",
+            "project": "proj-pa15",
+            "run": "run-pa15",
+            "actionKey": "act-pa15",
+            "connectorId": "slack-pa15-1"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{ticket_err}");
     assert_eq!(
         ticket_err["error"]["code"],
+        "personal_action_approval_required"
+    );
+
+    let (st, implicit_ticket_err) = owner_req(
+        h.port(),
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": "rec-bypass-2",
+            "provider": "slack",
+            "channelId": "C_REPLY",
+            "project": "proj-pa15",
+            "run": "run-pa15",
+            "actionKey": "act-pa15-implicit"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{implicit_ticket_err}");
+    assert_eq!(
+        implicit_ticket_err["error"]["code"],
         "personal_action_approval_required"
     );
     assert_eq!(provider.total_writes(), 0);

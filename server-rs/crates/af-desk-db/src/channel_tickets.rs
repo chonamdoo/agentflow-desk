@@ -164,70 +164,65 @@ fn resolve_ticket_connector_on_tx(
     provider: &str,
     explicit_connector_id: Option<&str>,
 ) -> Result<Option<String>, DbError> {
-    if let Some(raw) = explicit_connector_id {
+    let resolved = if let Some(raw) = explicit_connector_id
+        && !raw.trim().is_empty()
+    {
         let cid = raw.trim();
-        if !cid.is_empty() {
-            let row: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT kind, state FROM external_connectors WHERE id = ?1 LIMIT 1",
-                    [cid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((kind, state)) = row else {
-                return Err(DbError::NotFound {
-                    code: "connector_not_found",
-                    message: format!("Connector '{cid}' not found"),
-                });
-            };
-            if !kind.eq_ignore_ascii_case(provider) {
-                return Err(DbError::Conflict {
-                    code: "ticket_connector_mismatch",
-                    message: "Requested connector does not match ticket provider".to_string(),
-                });
-            }
-            if state == "paused" {
-                return Err(DbError::Conflict {
-                    code: "connector_paused",
-                    message: "Connector is paused and cannot issue delivery tickets".to_string(),
-                });
-            }
-            if crate::personal_connections::is_personal_connector_on_conn(tx, cid)? {
-                return Err(DbError::Conflict {
-                    code: "personal_action_approval_required",
-                    message: "Personal connectors must use the unified /api/personal-connections/actions approval path".to_string(),
-                });
-            }
-            return Ok(Some(cid.to_string()));
-        }
-    }
-    let mut stmt = tx.prepare(
-        "SELECT id FROM external_connectors \
-         WHERE id = ?1 OR LOWER(kind) = LOWER(?1) \
-         ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END, id ASC",
-    )?;
-    let ids: Vec<String> = stmt
-        .query_map([provider], |r| r.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    if ids.is_empty() {
-        return Ok(None);
-    }
-    if ids[0].eq_ignore_ascii_case(provider) {
-        if crate::personal_connections::is_personal_connector_on_conn(tx, &ids[0])? {
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT kind, state FROM external_connectors WHERE id = ?1 LIMIT 1",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((kind, state)) = row else {
+            return Err(DbError::NotFound {
+                code: "connector_not_found",
+                message: format!("Connector '{cid}' not found"),
+            });
+        };
+        if !kind.eq_ignore_ascii_case(provider) {
             return Err(DbError::Conflict {
-                code: "personal_action_approval_required",
-                message: "Personal connectors must use the unified /api/personal-connections/actions approval path".to_string(),
+                code: "ticket_connector_mismatch",
+                message: "Requested connector does not match ticket provider".to_string(),
             });
         }
-        return Ok(Some(ids[0].clone()));
+        if state == "paused" {
+            return Err(DbError::Conflict {
+                code: "connector_paused",
+                message: "Connector is paused and cannot issue delivery tickets".to_string(),
+            });
+        }
+        Some(cid.to_string())
+    } else {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM external_connectors \
+             WHERE id = ?1 OR LOWER(kind) = LOWER(?1) \
+             ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END, id ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([provider], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty() {
+            None
+        } else if ids[0].eq_ignore_ascii_case(provider) || ids.len() == 1 {
+            Some(ids[0].clone())
+        } else {
+            return Err(DbError::Conflict {
+                code: "ambiguous_connector",
+                message: "Multiple connectors exist for provider; specify connectorId".to_string(),
+            });
+        }
+    };
+    if let Some(ref cid) = resolved
+        && crate::personal_connections::is_personal_connector_on_conn(tx, cid)?
+    {
+        return Err(DbError::Conflict {
+            code: "personal_action_approval_required",
+            message: "Personal connectors must use the unified /api/personal-connections/actions approval path".to_string(),
+        });
     }
-    if ids.len() == 1 {
-        return Ok(Some(ids[0].clone()));
-    }
-    Err(DbError::Conflict {
-        code: "ambiguous_connector",
-        message: "Multiple connectors exist for provider; specify connectorId".to_string(),
-    })
+    Ok(resolved)
 }
 
 fn parse_delivery_claim_state(raw: &str) -> String {

@@ -2207,6 +2207,12 @@ impl DeskDb {
                      WHERE action_id = ?1 AND state = 'proposed'",
                     params![rec.action_id, now],
                 )?;
+                super::reply_drafts::sync_draft_with_action_on_tx(
+                    tx,
+                    &rec.action_id,
+                    "expired",
+                    now,
+                )?;
                 append_audit_on_tx(
                     tx,
                     &AuditInsert {
@@ -2361,6 +2367,12 @@ impl DeskDb {
                          payload_json = NULL, updated_at = ?2 \
                      WHERE action_id = ?1 AND state = 'pending_approval'",
                     params![rec.action_id, now],
+                )?;
+                super::reply_drafts::sync_draft_with_action_on_tx(
+                    tx,
+                    &rec.action_id,
+                    "expired",
+                    now,
                 )?;
                 append_audit_on_tx(
                     tx,
@@ -2657,6 +2669,12 @@ impl DeskDb {
                          payload_json = NULL, updated_at = ?2 \
                      WHERE action_id = ?1 AND state = 'pending_approval'",
                     params![rec.action_id, now],
+                )?;
+                super::reply_drafts::sync_draft_with_action_on_tx(
+                    tx,
+                    &rec.action_id,
+                    "expired",
+                    now,
                 )?;
                 append_audit_on_tx(
                     tx,
