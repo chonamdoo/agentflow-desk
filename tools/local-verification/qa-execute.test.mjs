@@ -163,3 +163,12 @@ test('a supported file cannot borrow a missing probe from a different target',t=
   assert.equal(result.metrics.started,0)
   assert.deepEqual(probeFolders(evidence),[])
 })
+
+test('importing a probe uses the parser without starting another CLI',t=>{
+  const {cwd}=setup(t)
+  const file=join(cwd,'tools/local-verification/qa-execute.mjs')
+  const out=spawnSync(process.execPath,['--input-type=module','-e',
+    "const {pathToFileURL}=await import('node:url'); await import(pathToFileURL(process.argv[1]).href+'?again');",file],
+    {cwd,encoding:'utf8'})
+  assert.deepEqual([out.status,out.stdout,out.stderr],[0,'',''])
+})

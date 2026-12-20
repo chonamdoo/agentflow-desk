@@ -192,6 +192,8 @@ function adapterProbes(context) {
   const env={HOME:scratch,PATH:process.env.PATH,AF_VERIFY_PROJECT:'desk',AF_VERIFY_TASK:'probe'}
   const cwd=mkdtempSync(join(scratch,'adapter-'))
   git(cwd,'init','-q')
+  git(cwd,'-c','user.name=Test','-c','user.email=test@example.invalid','-c','core.hooksPath=/dev/null',
+    'commit','--allow-empty','-qm','fixture')
   return contractProbes(context,{file:completion,test:adapterTest,kind:'pr_validation',valid:'7',invalid:['0','7a','01',''],
     corrupt:text=>text.replace('fail "AF_VERIFY_PR must be a positive decimal"',':'),
     observe:(path,value)=>{
@@ -215,7 +217,7 @@ function commandProbes(context) {
     valid:'codex',invalid:['invalid','','Claude','--provider'],
     corrupt:text=>text.replace("includes(values.provider),'invalid_provider'","includes(values.provider) || true,'invalid_provider'"),
     observe:async (path,value)=>{
-      const {parseRequest:parse}=await load(path)
+      const parse=path===here ? parseRequest : (await load(path)).parseRequest
       try { return parse(args.with(slot,value)).provider===value }
       catch (error) { if (error.message==='invalid_provider') return false; throw error }
     }})
@@ -411,7 +413,7 @@ export async function executeQa(request, cwd) {
   return {...result,reasons:result.reasons.slice(0,10),reasonCount:result.reasons.length,evidence:{path,sha256:digest(body)}}
 }
 
-if (process.argv[1] && realpathSync(process.argv[1])===here) {
+if (import.meta.main) {
   try {
     const result = await executeQa(parseRequest(process.argv.slice(2)),process.cwd())
     console.log(JSON.stringify(result))
