@@ -410,6 +410,31 @@ final class SettingsObservationSlicingTests: XCTestCase {
     }
 
     @MainActor
+    func testBotSettingsFillTheAvailableColumnInBothThemes() throws {
+        let (connection, _, _) = try makeStores()
+        let controls = PreferenceControls(
+            page: .bots,
+            connection: connection,
+            failover: nil,
+            router: AppRouter(),
+            images: ImagePreferences(outcome: nil, retry: {}),
+            onSelectPage: nil
+        )
+        for scheme in [ColorScheme.light, ColorScheme.dark] {
+            let content = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                controls
+            }
+            .environment(\.colorScheme, scheme)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            let renderer = ImageRenderer(content: content)
+            for width in [320, 390] {
+                renderer.proposedSize = ProposedViewSize(width: CGFloat(width), height: nil)
+                XCTAssertEqual(try XCTUnwrap(renderer.cgImage).width, width)
+            }
+        }
+    }
+
+    @MainActor
     func testSettingsViewRendersInDarkAndLightModeAndSlicesAreEquatable() throws {
         #if os(macOS)
         let (connection, bots, accountFailover) = try makeStores()

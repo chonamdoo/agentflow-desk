@@ -329,8 +329,19 @@ struct PreferenceControls: View {
             Button("모바일 권한 확인") { router.push(.capabilities) }
             Button("프로젝트와 새 세션 기본값") { router.projectsPath.removeAll(); router.selectedTab = .projects }
         case .bots:
-            Button("봇 목록 열기") { router.botsPath.removeAll(); router.selectedTab = .bots }
-            Button("봇 카탈로그") { router.push(.botCatalog) }
+            DirectoryLink(title: "내 봇", detail: "봇 목록에서 대화를 엽니다.", button: "목록 열기") {
+                router.botsPath.removeAll()
+                router.selectedTab = .bots
+            }
+            Divider()
+            SectionHeading(text: "전체 봇")
+            DirectoryLink(title: "봇 템플릿", detail: "봇의 용도와 필요한 연결을 미리 봅니다.", button: "봇 고르기") {
+                router.push(.botCatalog)
+            }
+            Divider()
+            DirectoryLink(title: "자동화 관리", detail: "등록된 일정과 실행 여부를 확인합니다.", button: "일정 관리") {
+                router.push(.schedules)
+            }
         case .device:
             let installed = InstalledAppIdentity.current()
             Button {
