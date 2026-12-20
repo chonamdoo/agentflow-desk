@@ -209,6 +209,7 @@ pub(super) async fn execute(
     match response.status {
         200 => window.result(zone, &response.body),
         401 => Err(ReadError::Reauthenticate),
+        403 if personal_oauth::quota_limited(&response.body) => Err(ReadError::Unavailable),
         403 => Err(ReadError::Denied),
         _ => Err(ReadError::Unavailable),
     }

@@ -538,6 +538,24 @@ impl Grant {
     }
 }
 
+pub(crate) fn quota_limited(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).ok().is_some_and(|v| {
+        v["error"]["errors"].as_array().is_some_and(|e| {
+            e.iter().any(|item| {
+                matches!(
+                    item["reason"].as_str(),
+                    Some(
+                        "quotaExceeded"
+                            | "rateLimitExceeded"
+                            | "userRateLimitExceeded"
+                            | "dailyLimitExceeded"
+                    )
+                )
+            })
+        })
+    })
+}
+
 pub(crate) fn google_access(
     ctx: &Batch3Context<'_>,
     permit: &af_desk_db::personal_connections::ReadPermit,

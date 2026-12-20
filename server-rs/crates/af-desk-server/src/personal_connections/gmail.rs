@@ -274,25 +274,7 @@ impl Access<'_> {
         match response.status {
             200 => serde_json::from_slice(&response.body).map_err(|_| ReadError::Unavailable),
             401 => Err(ReadError::Reauthenticate),
-            403 if serde_json::from_slice::<Value>(&response.body)
-                .ok()
-                .is_some_and(|v| {
-                    v["error"]["errors"].as_array().is_some_and(|e| {
-                        e.iter().any(|item| {
-                            matches!(
-                                item["reason"].as_str(),
-                                Some(
-                                    "rateLimitExceeded"
-                                        | "userRateLimitExceeded"
-                                        | "dailyLimitExceeded"
-                                )
-                            )
-                        })
-                    })
-                }) =>
-            {
-                Err(ReadError::Unavailable)
-            }
+            403 if personal_oauth::quota_limited(&response.body) => Err(ReadError::Unavailable),
             403 => Err(ReadError::Denied),
             _ => Err(ReadError::Unavailable),
         }

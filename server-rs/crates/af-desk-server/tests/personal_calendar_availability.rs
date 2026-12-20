@@ -48,7 +48,7 @@ async fn consent(s: &RunningServer, cid: &str) -> Value {
         s,
         cid,
         "start",
-        json!({"personal":true,"kind":"google_calendar","clientId":"calendar-test"}),
+        json!({"personal":true,"kind":"google_calendar","clientId":"test-client"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", flow["error"]);
@@ -63,17 +63,19 @@ async fn consent(s: &RunningServer, cid: &str) -> Value {
 #[tokio::test]
 async fn calendar_requires_separate_consent_and_its_own_permission() {
     let root = temp_root("calendar-access");
-    let (s, _, _) = spawn_test_server(&root, Arc::new(InMemoryKeyStore::new())).await;
-    let flow = consent(&s, "cal").await;
-    assert!(flow["session"].is_string());
-    assert_ne!(
-        send(&s, GRANT, grant("unlinked", OP, true)).await.0,
+    let (s, p, id) = setup(&root).await;
+    let (status, invalid) = send(&s, GRANT, grant("unlinked", OP, true)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(invalid["error"]["code"], "personal_connection_not_found");
+    assert_eq!(
+        send(&s, GRANT, grant(&id, OP, false)).await.0,
         StatusCode::OK
     );
-    assert_eq!(
-        send(&s, CHAT, question("unlinked")).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    let (status, disabled) = send(&s, CHAT, question(&id)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(disabled["error"]["code"], "capability_unavailable");
+    assert_eq!(disabled["error"]["reason"], "disabled");
+    assert!(p.calls.lock().unwrap().is_empty());
     s.shutdown().await;
     fs::remove_dir_all(root).unwrap();
 }
@@ -146,7 +148,10 @@ async fn provider(s: &RunningServer) -> Arc<Provider> {
                                             fixture.entered.notify_one();
                                             fixture.resume.notified().await;
                                         }
-                                        if let Some(code) = answer.as_u64() {
+                                        if answer == "quota" {
+                                            status = 403;
+                                            json!({"error":{"errors":[{"reason":"quotaExceeded"}]}})
+                                        } else if let Some(code) = answer.as_u64() {
                                             status = code as u16;
                                             json!({"error":"PRIVATE_ERROR"})
                                         } else {
@@ -264,6 +269,16 @@ async fn calendar_and_gmail_cannot_use_each_others_grants_or_expand_scopes() {
     );
     let mail = link(&s, "mail", "mail", false).await;
     let gmail = mail["connectionId"].as_str().unwrap();
+    let (status, preview) =
+        post(&s, "calendar", "revoke-preview", json!({"connectionId":id})).await;
+    assert_eq!(status, StatusCode::OK);
+    let affected = preview["affected"].as_array().unwrap();
+    assert!(affected.iter().any(|item| item["connectionId"] == gmail));
+    assert!(affected.iter().any(|item| item["connectionId"] == id));
+    assert_eq!(
+        preview["otherProjectClientsMayRequireReauthentication"],
+        true
+    );
     assert_eq!(
         send(&s, GRANT, grant(gmail, OP, true)).await.0,
         StatusCode::FORBIDDEN
@@ -331,6 +346,8 @@ async fn missing_invalid_and_offline_are_distinct_from_a_fully_booked_day() {
     assert_eq!(day["result"]["items"], json!([]));
     for (data, code) in [
         (json!(401), "reauth_required"),
+        (json!(403), "personal_read_denied"),
+        (json!("quota"), "source_unavailable"),
         (json!(503), "source_unavailable"),
         (json!({"shared":{"busy":[]}}), "source_unavailable"),
     ] {
@@ -539,6 +556,13 @@ fn existing_mail_database_keeps_original_identity_after_calendar_upgrade() {
             .is_none()
     );
     assert!(db.oauth_link(&owner, "legacy", &id).is_ok());
+    db.with_conn(|conn|{
+        let broken:i64=conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get(0))?;
+        assert_eq!(broken,0);
+        let dangling:i64=conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE instr(sql,'personal_oauth_mail_legacy')>0 OR instr(sql,'sources_setup')>0",[],|r|r.get(0))?;
+        assert_eq!(dangling,0);
+        Ok(())
+    }).unwrap();
     drop(db);
     fs::remove_dir_all(root).unwrap();
 }
