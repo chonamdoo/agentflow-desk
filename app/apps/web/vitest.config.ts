@@ -3,6 +3,14 @@ import { defineProject } from "vitest/config";
 
 export default defineProject({
   resolve: { alias: { "@": resolve(import.meta.dirname, "src") } },
+  server: {
+    fs: {
+      allow: [
+        resolve(import.meta.dirname, "../.."),
+        resolve(import.meta.dirname, "../../../design/ui/agentflow/assets/profiles"),
+      ],
+    },
+  },
   test: {
     environment: "jsdom",
     include: ["test/**/*.test.{ts,tsx}"],

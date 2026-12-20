@@ -27,6 +27,12 @@ export default defineConfig({
     alias: { "@": resolve(import.meta.dirname, "src") },
   },
   server: {
+    fs: {
+      allow: [
+        resolve(import.meta.dirname, "../.."),
+        resolve(import.meta.dirname, "../../../design/ui/agentflow/assets/profiles"),
+      ],
+    },
     port: 5173,
     strictPort: true,
     proxy: {

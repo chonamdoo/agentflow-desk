@@ -6,6 +6,7 @@ import {
   type BringItOverSource,
 } from "@codeden/contracts";
 import { type FormEvent, useEffect, useState } from "react";
+import { botProfiles } from "@/lib/bot-profiles";
 import { BotCharacter } from "./bot-character";
 import { BotCreateSelectors } from "./bot-create-selectors";
 import { generateSlugSalt, resolveAutoSlug } from "./bot-create-slug";
@@ -115,8 +116,6 @@ const CREATE_WRITE_MODES: ReadonlyArray<{
   },
 ];
 
-const AVATAR_STYLE_SALTS = ["alpha", "orbit", "mint", "ember"] as const;
-
 export function BotCreateModal({
   open,
   busy = false,
@@ -142,7 +141,7 @@ export function BotCreateModal({
   const [writeMode, setWriteMode] = useState<"read_only" | "workspace_write">("read_only");
   const [execTier, setExecTier] = useState<1 | 2>(1);
   const [instructionsMd, setInstructionsMd] = useState(initialDraft?.instructionsMd ?? "");
-  const [avatarStyleSalt, setAvatarStyleSalt] = useState<string>(AVATAR_STYLE_SALTS[0]);
+  const [avatarSeed, setAvatarSeed] = useState("preset:1");
   const [nlSentence, setNlSentence] = useState("");
   const [nlHint, setNlHint] = useState<string | null>(null);
   const [nlSuggestedPermission, setNlSuggestedPermission] = useState<0 | 1 | 2 | 3 | null>(null);
@@ -207,7 +206,6 @@ export function BotCreateModal({
   if (!open) return null;
 
   const effectiveSlug = slugTouched ? slug : resolveAutoSlug(displayName, slugSalt);
-  const effectiveAvatarSeed = `${displayName || effectiveSlug || "new-bot"}:${avatarStyleSalt}`;
   const duplicateSlugError = Boolean(error && /already exists|bot_already_exists|409/i.test(error));
   const canSubmit =
     !busy &&
@@ -290,7 +288,7 @@ export function BotCreateModal({
       autonomyLevel: isImportedOrigin ? 0 : autonomyLevel,
       writeMode: isImportedOrigin ? "read_only" : writeMode,
       execTier,
-      avatarSeed: effectiveAvatarSeed,
+      avatarSeed,
       execHostId: selectedHostId,
       capabilities,
       ...(selectedAgentHarness ? { agentHarness: selectedAgentHarness } : {}),
@@ -318,9 +316,9 @@ export function BotCreateModal({
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
             <BotCharacter
-              seed={effectiveAvatarSeed}
+              seed={avatarSeed}
               state="IDLE"
-              size={30}
+              size={40}
               ground="var(--s1, var(--card))"
             />
             <h2 className="text-[15.5px] font-semibold tracking-tight">새 봇</h2>
@@ -417,33 +415,6 @@ export function BotCreateModal({
         </div>
 
         <form onSubmit={handleSubmit} className="flex flex-col gap-3 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-muted-foreground">아바타 스타일</span>
-            <div className="flex items-center gap-1.5">
-              {AVATAR_STYLE_SALTS.map((salt) => (
-                <button
-                  key={salt}
-                  type="button"
-                  aria-pressed={avatarStyleSalt === salt}
-                  aria-label={`아바타 ${salt}`}
-                  onClick={() => setAvatarStyleSalt(salt)}
-                  className={`rounded-[9px] border p-1 ${
-                    avatarStyleSalt === salt
-                      ? "border-[var(--brand-accent)] bg-[var(--s2,var(--secondary))]"
-                      : "border-[var(--line,var(--border))]"
-                  }`}
-                >
-                  <BotCharacter
-                    seed={`${displayName || effectiveSlug || "new-bot"}:${salt}`}
-                    state="IDLE"
-                    size={22}
-                    ground="var(--s2, var(--secondary))"
-                  />
-                </button>
-              ))}
-            </div>
-          </div>
-
           <label className="flex flex-col gap-1">
             <span className="font-semibold text-muted-foreground">이름</span>
             <input
@@ -455,6 +426,25 @@ export function BotCreateModal({
               className={AF_INPUT_CLASS}
             />
           </label>
+
+          <fieldset className="min-w-0">
+            <legend className="mb-2 font-semibold text-muted-foreground">기본 아바타</legend>
+            <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-8">
+              {botProfiles.map(({ name, seed }) => (
+                <button
+                  key={seed}
+                  type="button"
+                  aria-pressed={avatarSeed === seed}
+                  aria-label={`아바타 ${name}`}
+                  onClick={() => setAvatarSeed(seed)}
+                  className="flex min-w-0 flex-col items-center gap-1 rounded-[var(--r-md)] border border-transparent bg-[var(--s2)] py-2 text-[length:var(--t-3xs)] text-muted-foreground aria-pressed:border-[var(--brand-accent)] aria-pressed:bg-[var(--tile-bg)] aria-pressed:text-[var(--tile-fg)]"
+                >
+                  <BotCharacter seed={seed} state="IDLE" size={36} showPip={false} decorative />
+                  {name}
+                </button>
+              ))}
+            </div>
+          </fieldset>
 
           <label className="flex flex-col gap-1">
             <span className="font-semibold text-muted-foreground">무엇을 하는 봇인가요</span>

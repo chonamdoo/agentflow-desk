@@ -2013,7 +2013,7 @@ function ScopedBotsPage({
                       className={`flex min-h-[68px] items-center gap-[var(--s3u)] px-[var(--s3_5u)] py-[var(--s2_5u)] text-left transition-colors hover:bg-[var(--s2)] ${index > 0 ? "border-t border-[var(--line)]" : ""}`}
                     >
                       <BotCharacter
-                        seed={bot.botId}
+                        seed={bot.avatarSeed ?? bot.botId}
                         size={36}
                         state={deriveBotCharacterState(bot.status, bot.computerState)}
                       />

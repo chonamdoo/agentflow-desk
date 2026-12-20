@@ -616,10 +616,16 @@ export interface BotChatSpeaker {
   readonly avatarSeed: string | null;
 }
 
+interface BotSpeakerIdentity {
+  readonly botId: string;
+  readonly name: string;
+  readonly avatarSeed?: string | null;
+}
+
 export function resolveBotChatSpeaker(
   msg: Pick<BotChatMessageRow, "role" | "botId">,
-  activeBot: { readonly botId: string; readonly name: string },
-  bots: ReadonlyArray<{ readonly botId: string; readonly name: string }> = [],
+  activeBot: BotSpeakerIdentity,
+  bots: readonly BotSpeakerIdentity[] = [],
 ): BotChatSpeaker {
   if (msg.role === "user") {
     return { kind: "user", label: "나", ownerId: "user", isBot: false, avatarSeed: null };
@@ -639,7 +645,7 @@ export function resolveBotChatSpeaker(
     label,
     ownerId,
     isBot: true,
-    avatarSeed: `${ownerId}:${label}`,
+    avatarSeed: matched?.avatarSeed ?? `${ownerId}:${label}`,
   };
 }
 

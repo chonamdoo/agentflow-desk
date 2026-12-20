@@ -5,6 +5,7 @@ import {
   type BotSilhouette,
   BotCharacter as UiBotCharacter,
 } from "@/components/ui/bot-character";
+import { botProfile } from "@/lib/bot-profiles";
 
 export { BOT_SILHOUETTE_PATHS, BOT_SILHOUETTES, type BotCharacterState, type BotSilhouette };
 
@@ -118,6 +119,7 @@ export function BotCharacter({
 
   return (
     <UiBotCharacter
+      seed={seed}
       silhouette={resolvedSilhouette}
       hue={resolvedHue}
       state={state}
@@ -128,7 +130,7 @@ export function BotCharacter({
       className={className}
       data-testid={testId}
       data-bot-state={state}
-      data-bot-silhouette={resolvedSilhouette}
+      data-bot-silhouette={botProfile(seed) ? undefined : resolvedSilhouette}
     />
   );
 }
