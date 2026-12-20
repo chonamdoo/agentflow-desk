@@ -72,6 +72,10 @@ public actor RemoteProfileStore: ConnectionRepository {
         tokenStore.loadToken(forKey: "token.\(profileId)")
     }
 
+    public func bearerTokenResult(for profileId: String) -> KeychainLoadResult {
+        tokenStore.loadTokenResult(forKey: "token.\(profileId)")
+    }
+
     public func saveProfile(_ profile: RemoteHostProfile, bearerToken: String?) async throws {
         let oldProfile = profiles.first(where: { $0.id == profile.id })
         let oldToken = self.bearerToken(for: profile.id)

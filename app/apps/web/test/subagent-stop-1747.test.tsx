@@ -5,15 +5,19 @@ import {
   StopSubagentRequest,
   StopSubagentResponse,
   SubagentItem,
+  UiServerMessage,
 } from "@codeden/contracts";
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SubagentCard } from "@/components/thread/cards/subagent-card";
 import { ChildThreadPanel } from "@/components/workbench/child-thread-panel";
-import { ApiRequestError } from "@/lib/api/http";
+import { ApiRequestError, CONNECTION_ID_HEADER, normalizeConnectionId } from "@/lib/api/http";
+import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { mockExportSession } from "@/lib/api/mock/export-session";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { startRealtime } from "@/lib/realtime";
 import { coversTranscript } from "@/lib/transcript/merge";
 import { transcriptFromSnapshot } from "@/lib/transcript/reducer";
 import { resolveControllableSubagentId } from "@/lib/transcript/subagent-control";
@@ -447,4 +451,365 @@ describe("subagent individual stop (#1747)", () => {
       ).toBeUndefined();
     },
   );
+
+  it("parses hello frames with and without connectionId and validates ASCII header values", () => {
+    const withId = UiServerMessage.parse({
+      type: "hello",
+      protocolVersion: 1,
+      serverVersion: "0.2.0",
+      seq: 5,
+      connectionId: "wsc_0123456789abcdef0123456789abcdef",
+    });
+    expect(withId.type).toBe("hello");
+    expect(withId.type === "hello" ? withId.connectionId : null).toBe(
+      "wsc_0123456789abcdef0123456789abcdef",
+    );
+
+    const legacy = UiServerMessage.parse({
+      type: "hello",
+      protocolVersion: 1,
+      serverVersion: "0.1.0",
+      seq: 5,
+    });
+    expect(legacy.type).toBe("hello");
+    expect(legacy.type === "hello" ? legacy.connectionId : "bad").toBeUndefined();
+
+    expect(normalizeConnectionId("wsc_0123456789abcdef0123456789abcdef")).toBe(
+      "wsc_0123456789abcdef0123456789abcdef",
+    );
+    expect(normalizeConnectionId("")).toBeNull();
+    expect(normalizeConnectionId(" wsc_padded ")).toBeNull();
+    expect(normalizeConnectionId("wsc_bad\r\nid")).toBeNull();
+    expect(normalizeConnectionId("wsc_한글")).toBeNull();
+    expect(normalizeConnectionId(undefined)).toBeNull();
+  });
+
+  it("attaches X-AF-Connection-Id in memory only, clears on close/401/403/restart, and stays backwards-compatible", async () => {
+    class FakeWebSocket {
+      static readonly OPEN = 1;
+      static readonly CLOSED = 3;
+      static instances: FakeWebSocket[] = [];
+      readyState = FakeWebSocket.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: ((event: { code: number; reason: string }) => void) | null = null;
+      sent: string[] = [];
+
+      constructor(readonly url: string) {
+        FakeWebSocket.instances.push(this);
+      }
+
+      send(data: string): void {
+        this.sent.push(data);
+      }
+
+      close(): void {
+        this.readyState = FakeWebSocket.CLOSED;
+      }
+
+      emitHello(connectionId?: string): void {
+        this.onmessage?.({
+          data: JSON.stringify({
+            type: "hello",
+            protocolVersion: 1,
+            serverVersion: "0.2.0",
+            seq: 10,
+            ...(connectionId !== undefined ? { connectionId } : {}),
+          }),
+        });
+      }
+
+      emitResync(reason: "gap" | "server_restarted"): void {
+        this.onmessage?.({
+          data: JSON.stringify({ type: "resync", reason, seq: 11 }),
+        });
+      }
+
+      emitClose(code = 1006, reason = ""): void {
+        this.readyState = FakeWebSocket.CLOSED;
+        this.onclose?.({ code, reason });
+      }
+    }
+
+    const recorded: Array<{
+      url: string;
+      method: string;
+      headers: Record<string, string>;
+      body?: string;
+    }> = [];
+    let nextStatus = 200;
+    let nextPayload: unknown = {};
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      recorded.push({
+        url,
+        method,
+        headers: { ...headers },
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      const status = nextStatus;
+      const payload = nextPayload;
+      nextStatus = 200;
+      return new Response(JSON.stringify(payload), {
+        status,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    const originalWebSocket = globalThis.WebSocket;
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const client = createHttpClient("http://127.0.0.1:4318");
+      const unsub = client.subscribe(0, () => {});
+      const ws = FakeWebSocket.instances[0];
+      expect(ws).toBeDefined();
+
+      const snap = makeSnapshot(session, [makeSubagent({ controlId: "ctrl-live-1" })]);
+      nextPayload = snap;
+      await client.getSessionSnapshot(session.id);
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBeUndefined();
+
+      const connId1 = "wsc_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      ws?.emitHello(connId1);
+
+      expect(JSON.stringify(localStorage)).not.toContain(connId1);
+      expect(JSON.stringify(sessionStorage)).not.toContain(connId1);
+      expect(JSON.stringify(mockExportSession(snap).json)).not.toContain(connId1);
+
+      nextPayload = snap;
+      await client.getSessionSnapshot(session.id);
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBe(connId1);
+
+      nextPayload = {
+        session,
+        usage: null,
+        followups: null,
+        startMeta: null,
+        queuedMessages: 0,
+      };
+      await client.getSessionDetail(session.id);
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBe(connId1);
+
+      nextPayload = { status: "requested" };
+      await client.stopSubagent(session.id, { itemId: "sub-1", controlId: "ctrl-live-1" });
+      const stopCall = recorded.at(-1);
+      expect(stopCall?.headers[CONNECTION_ID_HEADER]).toBe(connId1);
+      expect(JSON.parse(stopCall?.body ?? "{}")).toEqual({
+        itemId: "sub-1",
+        controlId: "ctrl-live-1",
+      });
+
+      nextPayload = { ok: true, name: "agentflow", version: "0.2.0", uptimeSec: 1 };
+      await client.getHealth();
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBeUndefined();
+
+      useTranscriptsStore.getState().load(snap);
+      nextStatus = 403;
+      nextPayload = { error: { code: "ssrf_blocked", message: "blocked url" } };
+      await expect(client.getSessionSnapshot(session.id)).rejects.toMatchObject({ status: 403 });
+      expect(useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item).toHaveProperty(
+        "controlId",
+        "ctrl-live-1",
+      );
+      nextPayload = snap;
+      await client.getSessionSnapshot(session.id);
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBe(connId1);
+
+      nextStatus = 403;
+      nextPayload = { error: { code: "readonly_forbidden", message: "readonly" } };
+      await expect(
+        client.stopSubagent(session.id, { itemId: "sub-1", controlId: "ctrl-live-1" }),
+      ).rejects.toMatchObject({ status: 403 });
+      expect(
+        useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item,
+      ).not.toHaveProperty("controlId");
+      nextPayload = snap;
+      await client.getSessionSnapshot(session.id);
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBeUndefined();
+
+      const connId2 = "wsc_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+      ws?.emitHello(connId2);
+      useTranscriptsStore.getState().load(snap);
+      nextStatus = 401;
+      nextPayload = { error: { code: "unauthorized", message: "expired" } };
+      await expect(client.getSessionSnapshot(session.id)).rejects.toMatchObject({ status: 401 });
+      expect(
+        useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item,
+      ).not.toHaveProperty("controlId");
+      nextPayload = snap;
+      await client.getSessionSnapshot(session.id);
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBeUndefined();
+
+      const connId3 = "wsc_cccccccccccccccccccccccccccccccc";
+      ws?.emitHello(connId3);
+      ws?.emitResync("server_restarted");
+      nextPayload = snap;
+      await client.getSessionSnapshot(session.id);
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBe(connId3);
+
+      ws?.emitHello(undefined);
+      nextPayload = snap;
+      await client.getSessionSnapshot(session.id);
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBeUndefined();
+
+      ws?.emitHello(connId3);
+      ws?.emitClose();
+      nextPayload = snap;
+      await client.getSessionSnapshot(session.id);
+      expect(recorded.at(-1)?.headers[CONNECTION_ID_HEADER]).toBeUndefined();
+
+      unsub();
+    } finally {
+      vi.stubGlobal("WebSocket", originalWebSocket);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refetches active session snapshot on new hello.connectionId and clears on disconnect/host-change/scope-change", async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    let stateListener: ((s: "connecting" | "open" | "closed") => void) | undefined;
+    let msgListener: ((msg: UiServerMessage) => void) | undefined;
+    let activeConnectionId: string | null = null;
+
+    const baseMock = createMockClient();
+    const clearConnectionId = vi.fn(() => {
+      activeConnectionId = null;
+    });
+    const fetchHeaders: Array<string | null> = [];
+    const client = {
+      ...baseMock,
+      clearConnectionId,
+      getSessionSnapshot: vi.fn(async (_id: string) => {
+        fetchHeaders.push(activeConnectionId);
+        return makeSnapshot(
+          session,
+          [
+            makeSubagent({
+              controllable: activeConnectionId !== null ? true : undefined,
+              controlId: activeConnectionId ? `ctrl-for-${activeConnectionId}` : undefined,
+            }),
+          ],
+          10,
+        );
+      }),
+      subscribe: vi.fn((_fromSeq: number, listener: (msg: UiServerMessage) => void) => {
+        msgListener = listener;
+        return () => {
+          msgListener = undefined;
+        };
+      }),
+      onConnectionChange: vi.fn((listener: (s: "connecting" | "open" | "closed") => void) => {
+        stateListener = listener;
+        return () => {
+          stateListener = undefined;
+        };
+      }),
+    };
+
+    const queryKey = ["session", session.id, 20, null] as const;
+    const observer = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: () => client.getSessionSnapshot(session.id),
+      staleTime: Infinity,
+    });
+    const unsubscribeObserver = observer.subscribe(() => {});
+    await waitFor(() => {
+      expect(fetchHeaders).toEqual([null]);
+    });
+
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const stopRealtime = startRealtime(client, queryClient);
+
+    await waitFor(() => {
+      expect(msgListener).toBeDefined();
+    });
+
+    activeConnectionId = "wsc_11111111111111111111111111111111";
+    stateListener?.("open");
+    msgListener?.({
+      type: "hello",
+      protocolVersion: 1,
+      serverVersion: "0.2.0",
+      seq: 10,
+      connectionId: activeConnectionId,
+    });
+
+    await waitFor(() => {
+      expect(fetchHeaders).toEqual([null, "wsc_11111111111111111111111111111111"]);
+    });
+
+    clearConnectionId.mockClear();
+    useTranscriptsStore
+      .getState()
+      .load(makeSnapshot(session, [makeSubagent({ controlId: "ctrl-1" })], 10));
+    useConnectionStore.setState({ hostInstanceId: "host-a" });
+    const countBeforeHostChange = fetchHeaders.length;
+    useConnectionStore.setState({ hostInstanceId: "host-b" });
+    expect(clearConnectionId).not.toHaveBeenCalled();
+    expect(
+      useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item,
+    ).not.toHaveProperty("controlId");
+    await waitFor(() => {
+      expect(fetchHeaders.length).toBeGreaterThan(countBeforeHostChange);
+    });
+    expect(fetchHeaders.at(-1)).toBe("wsc_11111111111111111111111111111111");
+
+    clearConnectionId.mockClear();
+    useTranscriptsStore
+      .getState()
+      .load(makeSnapshot(session, [makeSubagent({ controlId: "ctrl-2" })], 10));
+    useConnectionStore.setState({ accountScope: "acct-a" });
+    useConnectionStore.setState({ accountScope: "acct-b" });
+    expect(clearConnectionId).toHaveBeenCalled();
+    expect(
+      useTranscriptsStore.getState().byId[session.id]?.items["sub-1"]?.item,
+    ).not.toHaveProperty("controlId");
+
+    clearConnectionId.mockClear();
+    invalidateSpy.mockClear();
+    stateListener?.("closed");
+    expect(clearConnectionId).toHaveBeenCalled();
+
+    activeConnectionId = "wsc_22222222222222222222222222222222";
+    stateListener?.("open");
+    msgListener?.({
+      type: "hello",
+      protocolVersion: 1,
+      serverVersion: "0.2.0",
+      seq: 10,
+      connectionId: activeConnectionId,
+    });
+    const sessionOnlyInvalidations = invalidateSpy.mock.calls.filter(
+      (call) =>
+        Array.isArray((call[0] as { queryKey?: unknown[] } | undefined)?.queryKey) &&
+        (call[0] as { queryKey: unknown[] }).queryKey[0] === "session",
+    );
+    expect(sessionOnlyInvalidations).toHaveLength(0);
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(fetchHeaders.at(-1)).toBe("wsc_22222222222222222222222222222222");
+    });
+
+    clearConnectionId.mockClear();
+    const countBeforeResync = fetchHeaders.length;
+    msgListener?.({
+      type: "resync",
+      reason: "server_restarted",
+      seq: 1,
+    });
+    expect(clearConnectionId).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(fetchHeaders.length).toBeGreaterThan(countBeforeResync);
+    });
+    expect(fetchHeaders.at(-1)).toBe("wsc_22222222222222222222222222222222");
+
+    stopRealtime();
+    unsubscribeObserver();
+  });
 });

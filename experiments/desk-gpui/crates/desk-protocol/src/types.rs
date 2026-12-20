@@ -452,6 +452,8 @@ pub struct Project {
     #[serde(default)]
     pub default_effort: Option<String>,
     #[serde(default)]
+    pub default_accounts: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub autonomy: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub autonomy_mode: String,

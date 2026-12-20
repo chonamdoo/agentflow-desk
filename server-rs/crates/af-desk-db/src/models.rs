@@ -80,6 +80,8 @@ pub struct ProjectRecord {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub default_effort: Option<String>,
+    #[serde(default)]
+    pub default_accounts: BTreeMap<String, String>,
     pub autonomy: Option<String>,
     pub autonomy_mode: String,
     pub vision_path: String,

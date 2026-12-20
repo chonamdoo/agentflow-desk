@@ -62,6 +62,7 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverUiState
+import com.agentflow.mobile.core.model.ProviderAccountItem
 import com.agentflow.mobile.core.model.BudgetLevel
 import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.ConnectorHealthSummary
@@ -123,10 +124,7 @@ fun SettingsScreen(
     bots: List<BotSummary> = emptyList(),
     accountFailoverState: () -> AccountFailoverUiState = { AccountFailoverUiState() },
     onLoadAccountFailover: () -> Unit = {},
-    onToggleAccountFailover: (AccountFailoverProvider, Boolean) -> Unit = { _, _ -> },
-    onMoveBackupAccount: (AccountFailoverProvider, String, Int) -> Unit = { _, _, _ -> },
-    onAddBackupAccount: (AccountFailoverProvider, String) -> Unit = { _, _ -> },
-    onRemoveBackupAccount: (AccountFailoverProvider, String) -> Unit = { _, _ -> },
+    onSelectConversationAccount: ((ProviderAccountItem) -> Unit)? = null,
     updatesState: UpdatesUiState? = null,
     onRefreshUpdates: (() -> Unit)? = null,
     onRequestProviderCliUpdate: ((CliProviderId) -> Unit)? = null,
@@ -331,7 +329,7 @@ fun SettingsScreen(
                         HorizontalDivider(color = tokens.line)
                         SettingsRow(
                             title = "연결 해제",
-                            subtitle = "이 기기와 데스크톱 연결을 끊습니다",
+                            subtitle = "이 모바일 기기의 연결만 끊습니다. 호스트 CLI 로그인과 계정은 유지됩니다.",
                             onClick = { confirmSignOut = true },
                         )
                     }
@@ -340,20 +338,24 @@ fun SettingsScreen(
         }
         if (host != null) item { DevicesSection(devices, nowMs, onLoadDevices, onRevokeCurrentDevice) }
         item {
+            SettingsRow(
+                title = "CLI 업데이트",
+                subtitle = "설정 → 모델 · 계정 → CLI 업데이트에서 도구별 버전을 확인합니다",
+                onClick = {
+                    modelsTab = "cli-updates"
+                    page = SettingsPage.MODELS
+                },
+                modifier = Modifier.testTag("settings-devices-open-cli-updates"),
+            )
+        }
+        item {
             UpdateStatusSection(
                 host = host,
                 fallbackServerVersion = serverVersion,
                 updatesState = effectiveUpdatesState,
                 onRefreshUpdates = effectiveOnRefreshUpdates,
                 onRequestProviderCliUpdate = effectiveOnRequestProviderCliUpdate,
-                onOpenCliUpdatesSettings = if (host != null) {
-                    {
-                        modelsTab = "cli-updates"
-                        page = SettingsPage.MODELS
-                    }
-                } else {
-                    null
-                },
+                onOpenCliUpdatesSettings = null,
             )
         }
         item { SettingsRow("기기 페어링", onClick = onOpenPairing) }
@@ -365,27 +367,21 @@ fun SettingsScreen(
         if (host != null && current == SettingsPage.MODELS) {
             item {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().testTag("settings-models-tabs"),
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
-                    SecondaryActionButton(
-                        label = if (modelsTab == "accounts") "연결 계정 (선택됨)" else "연결 계정",
+                    TextButton(
                         onClick = { modelsTab = "accounts" },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("models-tab-accounts"),
-                    )
-                    SecondaryActionButton(
-                        label = if (modelsTab == "cli-updates") "CLI 업데이트 (선택됨)" else "CLI 업데이트",
+                        modifier = Modifier.testTag("settings-models-tab-accounts"),
+                    ) { Text(if (modelsTab == "accounts") "✓ 연결 계정" else "연결 계정") }
+                    TextButton(
                         onClick = { modelsTab = "cli-updates" },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("models-tab-cli-updates"),
-                    )
+                        modifier = Modifier.testTag("settings-models-tab-cli-updates"),
+                    ) { Text(if (modelsTab == "cli-updates") "✓ CLI 업데이트" else "CLI 업데이트") }
                 }
             }
             if (modelsTab == "cli-updates") {
-                item {
+                item(key = "models-cli-updates-slot") {
                     ProviderCliUpdatesReadOnlySection(
                         host = host,
                         updatesState = effectiveUpdatesState,
@@ -393,34 +389,28 @@ fun SettingsScreen(
                     )
                 }
             } else {
-            item {
-                SectionLabel("역할별 기본 모델")
-                SettingsRow("총괄", subtitle = "홈에서 여러 프로젝트의 요청을 조율합니다.", locked = true)
-                SettingsRow("프로젝트 매니저", subtitle = "프로젝트별 새 세션 기본값", onClick = onProjects)
-                SettingsRow("이미지와 보조 모델", onClick = { images = true })
-            }
-            item {
-                SectionLabel("계정")
-                val actions = LocalMobileMenu.current
-                if (reachable && actions?.host == host) SubscriptionLinks(actions) {}
-                else SettingsRow("연결을 확인하세요", onClick = onOpenPairing)
-                if (writable) SettingsRow("계정 추가", onClick = { account = true })
-                if (accountCreated) Text("비활성 프로필을 추가했습니다. 데스크톱에서 로그인을 완료하세요.")
-            }
-            if (!writable) {
-                item { Text("읽기 전용") }
-                accountFailoverState().slices.forEach { slice ->
-                    item { SettingsRow(slice.provider.displayName, subtitle = if (slice.autoSwitchOnLimit) "자동 전환 켜짐" else "자동 전환 꺼짐") }
+                item {
+                    SectionLabel("역할별 기본 모델")
+                    SettingsRow("총괄", subtitle = "홈에서 여러 프로젝트의 요청을 조율합니다.", locked = true)
+                    SettingsRow("프로젝트 매니저", subtitle = "프로젝트별 새 세션 기본값", onClick = onProjects)
+                    SettingsRow("이미지와 보조 모델", onClick = { images = true })
                 }
-            } else item(key = "account-failover-panel", contentType = "account-failover-panel") {
-                AccountFailoverSectionPanel(
-                    stateProvider = accountFailoverState,
-                    onRetryLoad = onLoadAccountFailover,
-                    onToggleAutoSwitch = onToggleAccountFailover,
-                    onMoveBackup = onMoveBackupAccount,
-                    onAddBackup = onAddBackupAccount,
-                    onRemoveBackup = onRemoveBackupAccount,
-                )
+                item {
+                    SectionLabel("연결 계정")
+                    val actions = LocalMobileMenu.current
+                    if (reachable && actions?.host == host) SubscriptionLinks(actions) {}
+                    else SettingsRow("연결을 확인하세요", onClick = onOpenPairing)
+                }
+                item(key = "account-failover-panel", contentType = "account-failover-panel") {
+                    val allowSwitch = writable && accountFailoverState().allowConversationAccountSwitch
+                    AccountFailoverSectionPanel(
+                        stateProvider = accountFailoverState,
+                        onRetryLoad = onLoadAccountFailover,
+                        hostName = host.displayName,
+                        canSwitchConversationAccount = allowSwitch,
+                        onSelectConversationAccount = if (allowSwitch) onSelectConversationAccount else null,
+                    )
+                }
             }
             }
         }

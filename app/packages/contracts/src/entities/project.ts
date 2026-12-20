@@ -36,6 +36,7 @@ const projectBase = {
   defaultBranch: z.string().nullable(),
   /** Overrides the global default provider for new agent sessions. */
   defaultProvider: ProviderId.nullable(),
+  defaultAccounts: z.record(z.string(), z.string().nullable()).optional(),
   /**
    * The model new sessions in this project start on when they run on `defaultProvider` (a
    * provider's model id, custom ids included). Null: Settings > Providers > Agent sessions, else

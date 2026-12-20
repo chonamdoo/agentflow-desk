@@ -18,16 +18,9 @@ use crate::theme::{
     space, status_pill, type_scale,
 };
 use crate::ui_components::{
-    render_secondary_button, render_settings_section, render_settings_switch,
-    render_wrap_row_between_clamped, render_wrap_row_tight,
+    render_settings_section, render_settings_switch, render_wrap_row_between_clamped,
+    render_wrap_row_tight,
 };
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProviderSettingsTab {
-    #[default]
-    Accounts,
-    CliUpdates,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PostUpdateCheckItem {
@@ -346,60 +339,6 @@ pub fn deduplicate_cli_update_provider_ids(
     }
 
     rows
-}
-
-pub fn render_provider_settings_tab_bar(
-    active_tab: ProviderSettingsTab,
-    palette: &'static ThemePalette,
-    on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
-) -> Div {
-    let tab_btn = |id: &'static str, label: &'static str, tab: ProviderSettingsTab| {
-        let selected = active_tab == tab;
-        let cb = on_action.clone();
-        div()
-            .id(id)
-            .cursor_pointer()
-            .px(px(space::S1U))
-            .py(px(space::S2U))
-            .border_b_1()
-            .border_color(if selected {
-                palette.active_border()
-            } else {
-                rgba(palette.line)
-            })
-            .text_size(px(type_scale::BODY))
-            .font_weight(if selected {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
-            .text_color(if selected {
-                rgb(palette.text_primary)
-            } else {
-                rgb(palette.text_tertiary)
-            })
-            .on_click(move |_, _, _| cb(ProviderSettingsAction::SelectSubTab(tab)))
-            .child(label)
-    };
-
-    div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(space::S4U))
-        .border_b_1()
-        .border_color(rgba(palette.line))
-        .child(tab_btn(
-            "provider-settings-tab-accounts",
-            "연결 계정",
-            ProviderSettingsTab::Accounts,
-        ))
-        .child(tab_btn(
-            "provider-settings-tab-cli-updates",
-            "CLI 업데이트",
-            ProviderSettingsTab::CliUpdates,
-        ))
 }
 
 pub fn render_cli_updates_panel(
@@ -1043,68 +982,6 @@ pub fn render_provider_cli_update_row(
     }
 
     container
-}
-
-pub fn render_updates_network_cli_link_card(
-    palette: &'static ThemePalette,
-    on_open_cli_updates: impl Fn() + 'static,
-) -> Div {
-    div()
-        .w_full()
-        .flex_shrink_0()
-        .p(px(space::S4U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.surface_card))
-        .border_1()
-        .border_color(rgba(palette.border_subtle))
-        .shadow(palette.lift_1())
-        .child(
-            render_wrap_row_between_clamped()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S1U))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(space::S2U))
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::BODY))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(palette.text_primary))
-                                        .child("제공자 CLI 업데이트"),
-                                )
-                                .child(status_pill(
-                                    palette,
-                                    "●",
-                                    "앱 업데이트와 분리",
-                                    StatusTone::Idle,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(type_scale::XS2))
-                                .text_color(rgb(palette.text_tertiary))
-                                .child(
-                                    "설치된 제공자 CLI 버전 확인, 수동 갱신, 선택형 자동 업데이트 설정은 설정 → 모델·계정 → CLI 업데이트에서 관리합니다.",
-                                ),
-                        ),
-                )
-                .child(
-                    render_secondary_button(
-                        "settings-updates-open-cli-updates",
-                        "도구별 버전 보기",
-                        palette,
-                    )
-                    .on_click(move |_, _, _| on_open_cli_updates()),
-                ),
-        )
 }
 
 fn cli_small_btn(

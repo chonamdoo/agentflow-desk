@@ -327,7 +327,14 @@ final class SettingsObservationSlicingTests: XCTestCase {
         let afterUnrelated = counter.snapshot()
         XCTAssertEqual(afterUnrelated, afterConnectors)
 
-        accountFailover.send(.setAutoSwitch(provider: .codex, enabled: true))
+        accountFailover.send(.loaded(AccountFailoverSnapshot(
+            policies: [:],
+            accounts: [
+                ProviderAccountItem(id: "acc-c1", provider: .claude, label: "Claude 1", authMode: "subscription_cli", enabled: true, priority: 0),
+                ProviderAccountItem(id: "acc-x1", provider: .codex, label: "Codex 1", authMode: "subscription_cli", enabled: true, priority: 0, displayAlias: "노을"),
+            ],
+            allowConversationAccountSwitch: false
+        ), generation: accountFailover.state.loadGeneration, startEpoch: accountFailover.state.policyEpoch))
         pumpRunLoop(controller: controller, window: window)
         let afterFailover = counter.snapshot()
         XCTAssertGreaterThan(afterFailover["failover:provider:codex", default: 0], afterUnrelated["failover:provider:codex", default: 0])
@@ -587,7 +594,11 @@ final class SettingsObservationSlicingTests: XCTestCase {
             devices: [PairedDevice(id: "dev-stale", label: "Stale", lastSeenAt: nil, isCurrent: true, scope: "mobile:standard", biometricKeyRegistered: true)],
             push: ServerPushStatus(apns: false, fcm: false)
         )))
-        failoverA.send(.setAutoSwitch(provider: .claude, enabled: true))
+        failoverA.send(.loaded(AccountFailoverSnapshot(
+            policies: [:],
+            accounts: [ProviderAccountItem(id: "acc-c1", provider: .claude, label: "Claude", authMode: "subscription_cli", enabled: true, priority: 0, displayAlias: "아침")],
+            allowConversationAccountSwitch: false
+        ), generation: failoverA.state.loadGeneration, startEpoch: failoverA.state.policyEpoch))
         pumpRunLoop(controller: controller, window: window)
         XCTAssertEqual(counter.value(for: "device-list"), beforeNewStoreMutation["device-list"])
         XCTAssertEqual(counter.value(for: "failover:provider:claude"), beforeNewStoreMutation["failover:provider:claude"])
@@ -596,7 +607,14 @@ final class SettingsObservationSlicingTests: XCTestCase {
             devices: [PairedDevice(id: "dev-new", label: "New Store Device", lastSeenAt: nil, isCurrent: true, scope: "mobile:standard", biometricKeyRegistered: true)],
             push: ServerPushStatus(apns: false, fcm: false)
         )))
-        failoverB.send(.setAutoSwitch(provider: .codex, enabled: true))
+        failoverB.send(.loaded(AccountFailoverSnapshot(
+            policies: [:],
+            accounts: [
+                ProviderAccountItem(id: "acc-c1", provider: .claude, label: "Claude 1", authMode: "subscription_cli", enabled: true, priority: 0),
+                ProviderAccountItem(id: "acc-x1", provider: .codex, label: "Codex 1", authMode: "subscription_cli", enabled: true, priority: 0, displayAlias: "노을"),
+            ],
+            allowConversationAccountSwitch: false
+        ), generation: failoverB.state.loadGeneration, startEpoch: failoverB.state.policyEpoch))
         pumpRunLoop(controller: controller, window: window)
         XCTAssertGreaterThan(counter.value(for: "device-list"), beforeNewStoreMutation["device-list", default: 0])
         XCTAssertGreaterThan(counter.value(for: "failover:provider:codex"), beforeNewStoreMutation["failover:provider:codex", default: 0])

@@ -26,6 +26,7 @@ public extension DomainError {
 
 public enum DomainError: Error, LocalizedError, Sendable, Equatable {
     case noActiveProfile
+    case keychainLocked(Int32)
     case biometricRequired
     case biometricFailed(String)
     case actionForbiddenOnMobile(MobileCapabilityAction)
@@ -40,6 +41,8 @@ public enum DomainError: Error, LocalizedError, Sendable, Equatable {
         switch self {
         case .noActiveProfile:
             return "연결된 Desk 호스트가 없습니다."
+        case .keychainLocked:
+            return "기기 잠금 해제가 필요합니다. 잠금을 해제한 뒤 다시 시도하세요."
         case .biometricRequired:
             return "이 작업은 생체 인증이 필요합니다."
         case .biometricFailed(let reason):

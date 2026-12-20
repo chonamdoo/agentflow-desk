@@ -498,6 +498,8 @@ public enum StarterIssuesDraftPolicy {
         switch error {
         case .noActiveProfile:
             return .hostContextChanged
+        case .keychainLocked:
+            return .transportOrDecodeFailure(error.userFacingMessageKo)
         case .unauthorized:
             return .unauthorized
         case .serverRefused(let rawCode, let message):

@@ -482,7 +482,8 @@ fn verify_account_failover_real_server_e2e(
         let c1 = client
             .create_provider_account(&CreateProviderAccountRequest {
                 provider_kind: "claude".to_string(),
-                label: "Claude Main".to_string(),
+                label: Some("Claude Main".to_string()),
+                display_alias: None,
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: Some("isolated_dir".to_string()),
                 api_key: None,
@@ -495,7 +496,8 @@ fn verify_account_failover_real_server_e2e(
         let c2 = client
             .create_provider_account(&CreateProviderAccountRequest {
                 provider_kind: "claude".to_string(),
-                label: "Claude Backup".to_string(),
+                label: Some("Claude Backup".to_string()),
+                display_alias: None,
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: Some("isolated_dir".to_string()),
                 api_key: None,
@@ -508,7 +510,8 @@ fn verify_account_failover_real_server_e2e(
         let x1 = client
             .create_provider_account(&CreateProviderAccountRequest {
                 provider_kind: "codex".to_string(),
-                label: "Codex Main".to_string(),
+                label: Some("Codex Main".to_string()),
+                display_alias: None,
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: Some("isolated_dir".to_string()),
                 api_key: None,

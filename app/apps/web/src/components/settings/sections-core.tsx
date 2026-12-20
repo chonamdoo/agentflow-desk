@@ -24,10 +24,9 @@ import { cn } from "@/lib/utils";
 import { type ThemePreference, useThemeStore } from "@/stores/theme";
 import { AgentEnvironmentSettings } from "./agent-environment";
 import { CustomModelSettings } from "./custom-models";
-import { FailoverChainEditor } from "./failover-chain-editor";
 import { HttpEndpointHostsSettings, ProviderSecretKeysSettings } from "./http-endpoint-settings";
 import { ModelVisibilitySettings } from "./model-visibility";
-import { ProviderAccountsSettings } from "./provider-accounts";
+import { ProviderAccountsSettings, type ProviderSettingsTab } from "./provider-accounts";
 import { ProviderHistorySettings } from "./provider-history";
 import { ResponseStyleSettingsSection } from "./response-style";
 import { Segmented, SettingRow, SettingsSection, useSettings } from "./settings-ui";
@@ -319,17 +318,9 @@ const roleCopy = {
 export function ProviderSettings({
   initialTab = "accounts",
 }: {
-  initialTab?: "accounts" | "cli-updates";
+  initialTab?: ProviderSettingsTab;
 } = {}) {
   const ko = useI18n().lang === "ko";
-  const [tabOverride, setTabOverride] = useState<{
-    base: "accounts" | "cli-updates";
-    selected: "accounts" | "cli-updates";
-  } | null>(null);
-  const activeTab = tabOverride?.base === initialTab ? tabOverride.selected : initialTab;
-  const setActiveTab = (selected: "accounts" | "cli-updates") => {
-    setTabOverride({ base: initialTab, selected });
-  };
   const { settings, update } = useSettings();
   const providers = useSnapshotData((s) => s.runner.providers, []);
   const disabledSet = new Set(settings.providers.disabled);
@@ -397,159 +388,94 @@ export function ProviderSettings({
 
   return (
     <>
-      <div
-        role="tablist"
-        aria-label={ko ? "모델 및 계정 하위 탭" : "Model and account tabs"}
-        data-testid="provider-settings-tabs"
-        className="mb-[var(--s4u)] flex items-center gap-[var(--s4u)] border-b border-[var(--line)]"
+      <SettingsSection
+        rows
+        testId="settings-default-roles"
+        title={ko ? "역할별 기본 모델" : "Defaults per role"}
       >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "accounts"}
-          data-testid="provider-settings-tab-accounts"
-          onClick={() => setActiveTab("accounts")}
-          className={cn(
-            "min-h-[var(--sz-control-md)] border-b-2 px-0 py-[var(--s2u)] text-[length:var(--t-body)] transition-colors",
-            activeTab === "accounts"
-              ? "border-[var(--brand)] font-semibold text-[var(--tile-fg)]"
-              : "border-transparent font-medium text-[var(--fg3)] hover:text-foreground",
-          )}
-        >
-          {ko ? "연결 계정" : "Connected accounts"}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "cli-updates"}
-          data-testid="provider-settings-tab-cli-updates"
-          onClick={() => setActiveTab("cli-updates")}
-          className={cn(
-            "min-h-[var(--sz-control-md)] border-b-2 px-0 py-[var(--s2u)] text-[length:var(--t-body)] transition-colors",
-            activeTab === "cli-updates"
-              ? "border-[var(--brand)] font-semibold text-[var(--tile-fg)]"
-              : "border-transparent font-medium text-[var(--fg3)] hover:text-foreground",
-          )}
-        >
-          {ko ? "CLI 업데이트" : "CLI updates"}
-        </button>
-      </div>
-      {activeTab === "cli-updates" ? (
-        <ProviderCliUpdatePanel />
-      ) : (
-        <>
-          <SettingsSection
-            rows
-            testId="settings-default-roles"
-            title={ko ? "역할별 기본 모델" : "Defaults per role"}
-          >
-            {roles.filter((item) => item.role !== "agent").map(roleRow)}
-          </SettingsSection>
-          <ProviderAccountsSettings disabledProviders={disabledSet}>
-            <SettingsSection rows title={ko ? "설치된 프로바이더" : "Installed providers"}>
-              {providers.map((p) => {
-                const availability = providerAvailability(p.id, checks);
-                const disabled = disabledSet.has(p.id);
-                return (
-                  <SettingRow
-                    key={p.id}
-                    label={p.displayName}
-                    help={
-                      disabled
-                        ? ko
-                          ? "새 대화와 자동 전환에서 제외됩니다."
-                          : "Disabled for new sessions, auto-selection and fallbacks."
-                        : availability.ready
-                          ? ko
-                            ? `모델 ${p.models.length}개 · 사용 가능`
-                            : `${p.models.length} models · ${Object.entries(p.capabilities).filter(([, v]) => v).length} capabilities`
-                          : (availability.detail ?? undefined)
-                    }
+        {roles.filter((item) => item.role !== "agent").map(roleRow)}
+      </SettingsSection>
+      <ProviderAccountsSettings
+        disabledProviders={disabledSet}
+        initialTab={initialTab}
+        cliUpdatesSlot={<ProviderCliUpdatePanel />}
+      >
+        <SettingsSection rows title={ko ? "설치된 프로바이더" : "Installed providers"}>
+          {providers.map((p) => {
+            const availability = providerAvailability(p.id, checks);
+            const disabled = disabledSet.has(p.id);
+            return (
+              <SettingRow
+                key={p.id}
+                label={p.displayName}
+                help={
+                  disabled
+                    ? ko
+                      ? "새 대화에서 제외됩니다."
+                      : "Disabled for new sessions."
+                    : availability.ready
+                      ? ko
+                        ? `모델 ${p.models.length}개 · 사용 가능`
+                        : `${p.models.length} models · ${Object.entries(p.capabilities).filter(([, v]) => v).length} capabilities`
+                      : (availability.detail ?? undefined)
+                }
+              >
+                <div className="flex items-center gap-[var(--s2_5u)]">
+                  <span
+                    className="mk shrink-0"
+                    data-r={disabled ? "idle" : availability.ready ? "ok" : "warn"}
+                    aria-hidden="true"
                   >
-                    <div className="flex items-center gap-[var(--s2_5u)]">
-                      <span
-                        className="mk shrink-0"
-                        data-r={disabled ? "idle" : availability.ready ? "ok" : "warn"}
-                        aria-hidden="true"
-                      >
-                        {disabled ? (
-                          <CircleMinus className="size-[var(--s3_5u)]" />
-                        ) : availability.ready ? (
-                          <CheckCircle2 className="size-[var(--s3_5u)]" />
-                        ) : (
-                          <AlertTriangle className="size-[var(--s3_5u)]" />
-                        )}
-                      </span>
-                      <ProviderMark
-                        provider={p.id}
-                        className={cn(
-                          "size-[var(--sz-icon-lg)]",
-                          disabled && "opacity-[var(--op-muted)]",
-                        )}
-                      />
-                      {disabled ? (
-                        <span className="chip t-2xs">{ko ? "꺼짐" : "Disabled"}</span>
-                      ) : availability.ready ? (
-                        <span
-                          className="badge"
-                          style={{ "--tone": "var(--done)" } as CSSProperties}
-                        >
-                          {ko ? "사용 가능" : "Ready"}
-                        </span>
-                      ) : (
-                        <span
-                          className="badge"
-                          style={{ "--tone": "var(--needs)" } as CSSProperties}
-                        >
-                          {availability.reason}
-                        </span>
-                      )}
-                      <Switch
-                        checked={!disabled}
-                        onCheckedChange={(checked) => toggleProvider(p.id, checked)}
-                        aria-label={ko ? `${p.displayName} 사용` : `Enable ${p.displayName}`}
-                        data-testid={`provider-toggle-${p.id}`}
-                      />
-                    </div>
-                  </SettingRow>
-                );
-              })}
-            </SettingsSection>
-          </ProviderAccountsSettings>
-          <SettingsSection
-            rows
-            testId="settings-agent-default"
-            title={ko ? "코딩 대화" : "Coding sessions"}
-          >
-            {roles.filter((item) => item.role === "agent").map(roleRow)}
-          </SettingsSection>
-          <SettingsSection title={ko ? "자동 전환" : "Automatic switching"}>
-            <SettingRow
-              label={
-                ko
-                  ? "한도 도달 시 프로바이더 자동 전환"
-                  : "Switch provider automatically when a limit is hit"
-              }
-              help={
-                ko
-                  ? "한도에 도달하면 사용 가능한 프로바이더로 메시지를 다시 보냅니다. 한도가 초기화되면 원래 프로바이더로 돌아갑니다. 끄면 요청이 실패하고 재시도를 기다립니다."
-                  : "When the orchestrator's or a project manager's provider reaches its usage limit, AgentFlow moves them to another ready provider, sends your message again and says so in their chat and the inbox. They move back once the limit has reset. Off: the turn fails and waits for you."
-              }
-            >
-              <Switch
-                checked={settings.providers.autoSwitchOnLimit}
-                onCheckedChange={(v) => update({ providers: { autoSwitchOnLimit: v } })}
-              />
-            </SettingRow>
-          </SettingsSection>
-          <FailoverChainEditor />
-          <ModelVisibilitySettings />
-          <CustomModelSettings />
-          <HttpEndpointHostsSettings />
-          <ProviderSecretKeysSettings />
-          <ProviderHistorySettings />
-        </>
-      )}
+                    {disabled ? (
+                      <CircleMinus className="size-[var(--s3_5u)]" />
+                    ) : availability.ready ? (
+                      <CheckCircle2 className="size-[var(--s3_5u)]" />
+                    ) : (
+                      <AlertTriangle className="size-[var(--s3_5u)]" />
+                    )}
+                  </span>
+                  <ProviderMark
+                    provider={p.id}
+                    className={cn(
+                      "size-[var(--sz-icon-lg)]",
+                      disabled && "opacity-[var(--op-muted)]",
+                    )}
+                  />
+                  {disabled ? (
+                    <span className="chip t-2xs">{ko ? "꺼짐" : "Disabled"}</span>
+                  ) : availability.ready ? (
+                    <span className="badge" style={{ "--tone": "var(--done)" } as CSSProperties}>
+                      {ko ? "사용 가능" : "Ready"}
+                    </span>
+                  ) : (
+                    <span className="badge" style={{ "--tone": "var(--needs)" } as CSSProperties}>
+                      {availability.reason}
+                    </span>
+                  )}
+                  <Switch
+                    checked={!disabled}
+                    onCheckedChange={(checked) => toggleProvider(p.id, checked)}
+                    aria-label={ko ? `${p.displayName} 사용` : `Enable ${p.displayName}`}
+                    data-testid={`provider-toggle-${p.id}`}
+                  />
+                </div>
+              </SettingRow>
+            );
+          })}
+        </SettingsSection>
+      </ProviderAccountsSettings>
+      <SettingsSection
+        rows
+        testId="settings-agent-default"
+        title={ko ? "코딩 대화" : "Coding sessions"}
+      >
+        {roles.filter((item) => item.role === "agent").map(roleRow)}
+      </SettingsSection>
+      <ModelVisibilitySettings />
+      <CustomModelSettings />
+      <HttpEndpointHostsSettings />
+      <ProviderSecretKeysSettings />
+      <ProviderHistorySettings />
     </>
   );
 }

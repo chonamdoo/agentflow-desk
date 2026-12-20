@@ -309,13 +309,12 @@ const visionRoute = createRoute({
 const settingsSectionRoute = createRoute({
   getParentRoute: () => shell,
   path: "/settings/$section",
-  validateSearch: (s: Record<string, unknown>): { tab?: "accounts" | "cli-updates" } => ({
-    tab: s.tab === "accounts" || s.tab === "cli-updates" ? s.tab : undefined,
-  }),
+  validateSearch: (s: Record<string, unknown>): { tab?: "accounts" | "cli-updates" } =>
+    s.tab === "cli-updates" || s.tab === "accounts" ? { tab: s.tab } : {},
   component: withPage(SettingsPage, function Settings() {
     const { section } = settingsSectionRoute.useParams();
     const { tab } = settingsSectionRoute.useSearch();
-    return <SettingsPage section={section} tab={tab} />;
+    return <SettingsPage section={section} providerTab={tab} />;
   }),
 });
 

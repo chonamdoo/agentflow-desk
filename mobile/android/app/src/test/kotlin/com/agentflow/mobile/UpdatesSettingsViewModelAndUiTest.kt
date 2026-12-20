@@ -1588,11 +1588,11 @@ class UpdatesSettingsViewModelAndUiTest {
         list.performScrollToNode(hasText("기기 · 업데이트"))
         composeRule.onNodeWithText("기기 · 업데이트").performClick()
 
-        list.performScrollToNode(hasTestTag("devices-open-cli-updates-btn"))
-        composeRule.onNodeWithTag("devices-open-cli-updates-btn").performClick()
+        list.performScrollToNode(hasTestTag("settings-devices-open-cli-updates"))
+        composeRule.onNodeWithTag("settings-devices-open-cli-updates").performClick()
 
-        list.performScrollToNode(hasTestTag("models-tab-cli-updates"))
-        composeRule.onNodeWithTag("models-tab-cli-updates").assertIsDisplayed()
+        list.performScrollToNode(hasTestTag("settings-models-tab-cli-updates"))
+        composeRule.onNodeWithTag("settings-models-tab-cli-updates").assertIsDisplayed()
         list.performScrollToNode(hasTestTag("provider-cli-readonly-banner"))
         composeRule.onNodeWithTag("provider-cli-readonly-banner").assertIsDisplayed()
         list.performScrollToNode(hasTestTag("update-cli-card-codex"))

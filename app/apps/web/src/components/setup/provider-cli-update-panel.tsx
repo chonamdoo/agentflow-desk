@@ -1,5 +1,3 @@
-import { Link } from "@tanstack/react-router";
-import { ArrowUpCircle, ChevronRight } from "lucide-react";
 import { SettingsSection } from "@/components/settings/settings-ui";
 import {
   AUTO_UPDATE_CONSENT_RETRY_NOTE,
@@ -7,7 +5,6 @@ import {
   deduplicateCliUpdateProviders,
 } from "@/components/setup/provider-cli-update-model";
 import { ProviderCliUpdateRow } from "@/components/setup/provider-cli-update-row";
-import { Badge } from "@/components/ui/design-system";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useOptionalSnapshotData, useSetupStatus, useSnapshotData } from "@/lib/queries";
 
@@ -88,41 +85,6 @@ export function ProviderCliUpdatePanel() {
           )}
         </div>
       </SettingsSection>
-    </div>
-  );
-}
-
-export function CliUpdateSettingsCrossLink() {
-  return (
-    <div
-      data-testid="updates-cli-crosslink-card"
-      className="mt-[var(--s4u)] rounded-[var(--r-xl)] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] p-[var(--s4u)]"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-[var(--s3u)]">
-        <div className="min-w-0 flex-1 space-y-[var(--s1u)]">
-          <div className="flex flex-wrap items-center gap-[var(--s2u)]">
-            <ArrowUpCircle className="size-4 shrink-0 text-[var(--tile-fg)]" aria-hidden="true" />
-            <strong className="text-[length:var(--t-title)] font-semibold text-foreground">
-              제공자 CLI 업데이트
-            </strong>
-            <Badge tone="idle">앱 업데이트와 분리</Badge>
-          </div>
-          <p className="text-[length:var(--t-ui)] text-muted-foreground">
-            설치된 제공자 CLI 버전 확인, 수동 갱신, 선택형 자동 업데이트 설정은 설정 → 모델·계정 →
-            CLI 업데이트에서 관리합니다.
-          </p>
-        </div>
-        <Link
-          to="/settings/$section"
-          params={{ section: "providers" }}
-          search={{ tab: "cli-updates" }}
-          data-testid="updates-open-cli-updates-link"
-          className="inline-flex min-h-[var(--sz-control-md)] shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line-2,var(--border))] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-medium text-foreground transition-colors hover:bg-[var(--s3)]"
-        >
-          <span>도구별 버전 보기</span>
-          <ChevronRight className="size-4 shrink-0" aria-hidden="true" />
-        </Link>
-      </div>
     </div>
   );
 }

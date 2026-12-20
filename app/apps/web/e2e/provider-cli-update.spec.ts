@@ -110,11 +110,11 @@ test.describe("provider CLI manual update (§32)", () => {
 
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/settings/updates`);
-    await expect(page.getByTestId("updates-cli-crosslink-card")).toBeVisible({ timeout: 30_000 });
-    await page.getByTestId("updates-open-cli-updates-link").click();
+    await expect(page.getByTestId("updates-to-cli-updates-link")).toBeVisible({ timeout: 30_000 });
+    await page.getByTestId("updates-to-cli-updates-link").click();
 
     await expect(page).toHaveURL(/\/settings\/providers\?tab=cli-updates$/);
-    await expect(page.getByTestId("provider-settings-tab-cli-updates")).toHaveAttribute(
+    await expect(page.getByTestId("provider-tab-cli-updates")).toHaveAttribute(
       "aria-selected",
       "true",
     );

@@ -53,7 +53,7 @@ internal enum class SettingsPage(val area: SettingsArea, val title: String, val 
     GENERAL(SettingsArea.PERSONAL, "일반", "화면 테마, 표시 언어와 후속 제안"),
     ALERTS(SettingsArea.PERSONAL, "알림 · 음성", "승인 알림, 음성 읽기와 조용한 시간"),
     KEYS(SettingsArea.PERSONAL, "단축키", "외부 키보드로 화면 이동"),
-    MODELS(SettingsArea.WORKSPACE, "모델 · 계정", "프로바이더, 계정 추가와 자동 전환, 이미지와 보조 모델"),
+    MODELS(SettingsArea.WORKSPACE, "모델 · 계정", "프로바이더, 연결 계정과 CLI 업데이트, 이미지와 보조 모델"),
     ACCESS(SettingsArea.WORKSPACE, "권한 · 프로젝트", "권한 범위, 확인 기준과 프로젝트 환경"),
     BOTS(SettingsArea.WORKSPACE, "봇 관리", "봇 프로필, 색상, 스킬과 자동화"),
     CHANNELS(SettingsArea.WORKSPACE, "연결 · 채널", "외부 채널과 소셜 계정 상태"),

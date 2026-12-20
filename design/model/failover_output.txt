@@ -1,36 +1,28 @@
 == 모델: 복수 계정 페일오버 안 B 상태 기계 (F1~F8, #322 + ADR-0035 P3/P5) ==
-설계(모든 불변식 활성)                                상태      574  전이      1008  반례 0
+설계(모든 불변식 활성)                                상태      317  전이       594  반례 0
 -- 변이: 지정한 성질의 반례가 나와야 한다
-mut_r1_b1_drop_hist_proactive_to_pass1 사전전환->1단계 이력 유실 (#322 R1 B1) 상태      553  전이       975  반례: F1, F7
-    기대 성질 F1: 나옴
-mut_r1_b1_drop_hist_pass1_to_pass2 심화 1단계->2단계 이력 유실 (#322 R1 B1) 상태      604  전이      1052  반례: F1, F7
-    기대 성질 F1: 나옴
-mut_drop_hist_main_to_subagent 메인->하위 에이전트 이력 유실 상태      526  전이       948  반례: F1, F7
-    기대 성질 F1,F7: 나옴
-mut_drop_hist_fanout_to_synthesis 팬아웃->종합 단계 이력 유실 상태      646  전이      1008  반례: F1
-    기대 성질 F1: 나옴
-mut_ignore_opt_in_off autoSwitchOnLimit=false 관문 생략 상태      539  전이       949  반례: F2
+mut_legacy_opt_in_auto_switch 구형 autoSwitchOnLimit=true로 구독 자동 전환 허용 (#1982 위반) 상태      282  전이       535  반례: F2
     기대 성질 F2: 나옴
-mut_ignore_class_b_off AFDESK_B_OFF=1 차단 생략  상태      539  전이       949  반례: F2
+mut_ignore_opt_in_off autoSwitchOnLimit=false 관문 생략 상태      247  전이       476  반례: F2
     기대 성질 F2: 나옴
-mut_failover_on_auth_error 인증 오류에서 페일오버 허용   상태      722  전이      1200  반례: F2
+mut_ignore_class_b_off AFDESK_B_OFF=1 차단 생략  상태      247  전이       476  반례: F2
     기대 성질 F2: 나옴
-mut_claim_no_account_record claim_candidate 계정 이력 기록 누락 상태      542  전이       961  반례: F1, F7
-    기대 성질 F1: 나옴
-mut_ignore_failover_on_limit failover_on_limit=false 무시 상태      568  전이       975  반례: F2
+mut_failover_on_auth_error 인증 오류에서 페일오버 허용   상태      387  전이       702  반례: F2
     기대 성질 F2: 나옴
-mut_ignore_backup_allowlist backupAccountIds 허용 목록 검증 생략 상태      349  전이       647  반례: F3
-    기대 성질 F3: 나옴
-mut_proactive_premature_notice 사전 전환 실행 전 알림/tool_event 선발행 (#322 R1) 상태      574  전이      1017  반례: F4
-    기대 성질 F4: 나옴
-mut_reactive_premature_notice 반응 전환 실행 전 알림/tool_event 선발행 상태      574  전이      1063  반례: F4
-    기대 성질 F4: 나옴
-mut_allow_account_reuse 동일 턴 내 계정 재사용 허용     상태      478  전이       842  반례: F5
-    기대 성질 F5: 나옴
-mut_unbounded_retry_on_exhausted 백업 소진 뒤 무한 재시도 상태     1001  전이      1444  반례: F6
+mut_ignore_failover_on_limit failover_on_limit=false 무시 상태      276  전이       514  반례: F2
+    기대 성질 F2: 나옴
+mut_ignore_backup_allowlist backupAccountIds 허용 목록 검증 생략 상태      247  전이       488  반례: F2, F3
+    기대 성질 F2,F3: 나옴
+mut_proactive_premature_notice 사전 전환 실행 전 알림/tool_event 선발행 상태      282  전이       537  반례: F2, F4
+    기대 성질 F2,F4: 나옴
+mut_reactive_premature_notice 반응 전환 실행 전 알림/tool_event 선발행 상태      282  전이       545  반례: F2, F4
+    기대 성질 F2,F4: 나옴
+mut_allow_account_reuse 동일 턴 내 계정 재사용 허용     상태      247  전이       548  반례: F2, F3, F5
+    기대 성질 F2,F5: 나옴
+mut_unbounded_retry_on_exhausted 백업 소진 뒤 무한 재시도 상태      721  전이      1010  반례: F6
     기대 성질 F6: 나옴
-mut_subagent_ignores_policy 하위 에이전트가 부모 페일오버 정책 미상속 상태      586  전이      1020  반례: F7
-    기대 성질 F7: 나옴
-mut_allow_cross_provider_hop 교차 프로바이더 전환 허용 (ADR-0035 P3/P5 위반) 상태      469  전이       834  반례: F6, F8
+mut_subagent_ignores_policy 하위 에이전트가 부모 페일오버 정책 미상속 상태      294  전이       583  반례: F2, F3, F7
+    기대 성질 F2,F7: 나옴
+mut_allow_cross_provider_hop 교차 프로바이더 전환 허용 (ADR-0035 P3/P5 위반) 상태      177  전이       358  반례: F8
     기대 성질 F8: 나옴
 결과: 기대대로

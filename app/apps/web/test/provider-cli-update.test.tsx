@@ -575,9 +575,9 @@ describe("ProviderCliUpdatePanel and unified settings tabs", () => {
       </QueryClientProvider>,
     );
 
-    expect(
-      screen.getByTestId("provider-settings-tab-cli-updates").getAttribute("aria-selected"),
-    ).toBe("true");
+    expect(screen.getByTestId("provider-tab-cli-updates").getAttribute("aria-selected")).toBe(
+      "true",
+    );
     expect(screen.getByTestId("provider-cli-updates-panel")).toBeTruthy();
     expect((await screen.findByTestId("provider-cli-check-status-codex")).textContent).toContain(
       "0.180.0",

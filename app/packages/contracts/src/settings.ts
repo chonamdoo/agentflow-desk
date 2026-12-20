@@ -259,7 +259,7 @@ const SettingsObject = z.object({
        * ready provider by itself, and back once the limit has reset. Off: the turn fails as any
        * other. Agent sessions aren't moved; they wait for the reset (`sessions.autoRetry`).
        */
-      autoSwitchOnLimit: z.boolean().default(true),
+      autoSwitchOnLimit: z.boolean().default(false),
       failoverChain: z.array(ModelRef).max(8).default([]),
       autoFailoverScopes: z
         .object({
@@ -522,6 +522,11 @@ const SettingsObject = z.object({
     })
     .prefault({}),
   responseStyle: ResponseStyleSettings.prefault({}),
+  mobile: z
+    .object({
+      allowConversationAccountSwitch: z.boolean().default(false),
+    })
+    .prefault({}),
 });
 export const Settings = z.preprocess(normalizeSetupSettings, SettingsObject);
 export type Settings = z.infer<typeof SettingsObject>;

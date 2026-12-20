@@ -185,7 +185,7 @@ fn cli_update_tab(fx: &mut FixtureCx) -> GalleryView {
     let state = ProviderAccountsViewState {
         registry: sample_registry(),
         installed_providers: installed(),
-        active_tab: crate::provider_cli_update_view::ProviderSettingsTab::CliUpdates,
+        active_tab: crate::provider_accounts_view::ProviderSettingsTab::CliUpdates,
         cli_update_available: true,
         cli_auto_update_available: true,
         cli_updates,
@@ -361,6 +361,9 @@ fn acct(
             id: id.into(),
             provider_kind: kind.into(),
             label: label.into(),
+            default_display_number: None,
+            display_alias: None,
+            auth_generation: None,
             auth_mode: ProviderAccountAuthMode::SubscriptionCli,
             profile_isolation: ProfileIsolation::IsolatedDir,
             profile_dir: Some(format!("/tmp/synthetic/{id}")),
@@ -389,6 +392,14 @@ fn acct(
             last_checked_at: None,
             host_compatibility: HostCompatibility::LocalOnly,
             error_message: (auth_state == AccountAuthState::Error).then(|| "인증 만료".into()),
+            verification_state: None,
+            isolation_status: None,
+            identity_source: None,
+            identity_subject: None,
+            identity_org: None,
+            auth_generation: None,
+            failure_class: None,
+            usage: None,
         },
     }
 }

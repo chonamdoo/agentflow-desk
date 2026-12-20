@@ -1,22 +1,24 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.AccountFailoverProvider
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.dto.DeskSettingsDto
+import com.agentflow.mobile.core.network.dto.MobileSettingsDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountDetailDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountEnvelopeDto
-import com.agentflow.mobile.core.network.dto.ProviderAccountFailoverPolicyDto
+import com.agentflow.mobile.core.network.dto.ProviderAccountStatusDto
 import com.agentflow.mobile.core.network.dto.ProviderAccountsResponseDto
-import com.agentflow.mobile.core.network.dto.ProvidersSettingsDto
 import com.agentflow.mobile.core.network.dto.RateLimitWindowDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
 import com.agentflow.mobile.core.network.interceptor.HostBinding
-import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import com.agentflow.mobile.domain.repository.WorkspaceEdit
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.test.runTest
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
@@ -27,25 +29,73 @@ import retrofit2.Response
 
 class AccountFailoverRepositoryImplTest {
 
+    private fun host(id: String, pairedAt: Long = 1000L) = HostProfile(
+        id = id,
+        displayName = "Studio Mac",
+        baseUrl = "https://host-$id.ts.net",
+        transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+        scope = "mobile:standard",
+        isActive = true,
+        pairedAtEpochMs = pairedAt,
+    )
+
     @Test
-    fun loadsSnapshotAndAccountsAndPatchesSettingsThroughServerApi() = runTest {
-        val patches = mutableListOf<JsonObject>()
-        var rejectPatch: String? = null
-        val policies = linkedMapOf(
-            "claude" to ProviderAccountFailoverPolicyDto(false, listOf("acc-c1")),
-            "codex" to ProviderAccountFailoverPolicyDto(false, listOf("acc-x1", "acc-x2")),
-        )
+    fun loadParsesAliasesVerificationAndMobileSwitchFlagWhileBlockingAutoSwitchPatch() = runTest {
+        val hostRepo = FakeHostRepository()
+        hostRepo.activeProfile.value = host("h1")
+
         val api = object : StubApiService() {
             override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
-                Response.success(SnapshotResponseDto(settings = DeskSettingsDto(ProvidersSettingsDto(policies.toMap()))))
+                Response.success(
+                    SnapshotResponseDto(
+                        settings = DeskSettingsDto(
+                            mobile = MobileSettingsDto(allowConversationAccountSwitch = true),
+                        ),
+                    ),
+                )
 
             override suspend fun getProviderAccounts(): Response<ProviderAccountsResponseDto> =
                 Response.success(
                     ProviderAccountsResponseDto(
                         accounts = listOf(
-                            ProviderAccountEnvelopeDto("acc-c1", ProviderAccountDetailDto("acc-c1", "claude", "Claude 개인", "subscription_cli", true, 0)),
-                            ProviderAccountEnvelopeDto("acc-x1", ProviderAccountDetailDto("acc-x1", "codex", "Codex 주계정", "subscription_cli", true, 0)),
-                            ProviderAccountEnvelopeDto("acc-x2", ProviderAccountDetailDto("acc-x2", "codex", "Codex 백업", "subscription_cli", true, 1)),
+                            ProviderAccountEnvelopeDto(
+                                id = "cx1",
+                                account = ProviderAccountDetailDto(
+                                    id = "cx1",
+                                    providerKind = "codex",
+                                    label = "계정 1",
+                                    authMode = "subscription_cli",
+                                    enabled = true,
+                                    priority = 0,
+                                    defaultDisplayNumber = 1,
+                                ),
+                                status = ProviderAccountStatusDto(
+                                    accountId = "cx1",
+                                    authState = "ready",
+                                    verificationState = "verified",
+                                    isolationStatus = "isolated_verified",
+                                    lastCheckedAt = "2026-12-20T05:00:00Z",
+                                ),
+                            ),
+                            ProviderAccountEnvelopeDto(
+                                id = "cx2",
+                                account = ProviderAccountDetailDto(
+                                    id = "cx2",
+                                    providerKind = "codex",
+                                    label = "계정 2",
+                                    authMode = "subscription_cli",
+                                    enabled = true,
+                                    priority = 1,
+                                    defaultDisplayNumber = 2,
+                                    displayAlias = "노을",
+                                ),
+                                status = ProviderAccountStatusDto(
+                                    accountId = "cx2",
+                                    authState = "needs_login",
+                                    verificationState = "needs_login",
+                                    failureClass = "cli_auth_expired",
+                                ),
+                            ),
                         ),
                     ),
                 )
@@ -54,59 +104,65 @@ class AccountFailoverRepositoryImplTest {
                 Response.success(
                     RateLimitsDto(
                         windows = listOf(
-                            RateLimitWindowDto(provider = "codex", accountId = "acc-x1", windowId = "5h", status = "limited", usedPercent = 100.0),
-                            RateLimitWindowDto(provider = "codex", accountId = "acc-x2", windowId = "5h", status = "ok", usedPercent = 28.0),
-                            RateLimitWindowDto(provider = "claude", accountId = "acc-c1", windowId = "5h", status = "expired", usedPercent = 100.0, stale = false),
-                            RateLimitWindowDto(provider = "claude", accountId = "acc-c1", windowId = "7d", status = "limited", usedPercent = 100.0, stale = true),
+                            RateLimitWindowDto(provider = "codex", accountId = "cx1", windowId = "5h", status = "ok", usedPercent = 28.0),
                         ),
                     ),
                 )
+        }
 
-            override suspend fun patchSettings(body: JsonObject): Response<DeskSettingsDto> {
-                patches += body
-                rejectPatch?.let { msg ->
-                    rejectPatch = null
-                    return Response.error(
-                        400,
-                        """{"error":{"code":"invalid_settings_patch","message":"$msg"}}"""
-                            .toResponseBody("application/json".toMediaType()),
-                    )
-                }
-                val failoverMap = body["providers"]?.jsonObject?.get("accountFailover")?.jsonObject.orEmpty()
-                failoverMap.forEach { (prov, elem) ->
-                    val obj = elem.jsonObject
-                    val prev = policies[prov] ?: ProviderAccountFailoverPolicyDto()
-                    policies[prov] = ProviderAccountFailoverPolicyDto(
-                        autoSwitchOnLimit = obj["autoSwitchOnLimit"]?.jsonPrimitive?.booleanOrNull ?: prev.autoSwitchOnLimit,
-                        backupAccountIds = obj["backupAccountIds"]?.jsonArray?.map { it.jsonPrimitive.content } ?: prev.backupAccountIds,
-                    )
-                }
-                return Response.success(DeskSettingsDto(ProvidersSettingsDto(policies.toMap())))
+        val repo = AccountFailoverRepositoryImpl(hostRepo, api)
+        val snapshot = repo.load().getOrThrow()
+        assertTrue(snapshot.allowConversationAccountSwitch)
+        assertEquals(2, snapshot.accounts.size)
+        assertEquals("계정 1", snapshot.accounts[0].displayLabel)
+        assertEquals(72, snapshot.accounts[0].remainingPercent)
+        assertEquals("노을", snapshot.accounts[1].displayLabel)
+        assertEquals("cli_auth_expired", snapshot.accounts[1].failureClass)
+
+        val patchResult = repo.patchPolicy(AccountFailoverProvider.CODEX, true, listOf("cx2"))
+        assertTrue(patchResult.isFailure)
+    }
+
+    @Test
+    fun stale401FromPreviousHostDoesNotTriggerUnauthorizedOnCurrentHost() = runTest {
+        val hostRepo = FakeHostRepository()
+        hostRepo.activeProfile.value = host("host-A", 1000L)
+
+        val api = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> {
+                hostRepo.activeProfile.value = host("host-B", 2000L)
+                return Response.error(
+                    401,
+                    """{"error":{"code":"unauthorized"}}""".toResponseBody("application/json".toMediaType()),
+                )
             }
         }
 
-        val repo = AccountFailoverRepositoryImpl(FakeHostRepository(), api)
-        val loaded = repo.load().getOrThrow()
-        assertFalse(loaded.policies[AccountFailoverProvider.CODEX]?.autoSwitchOnLimit ?: true)
-        assertEquals(listOf("acc-x1", "acc-x2"), loaded.policies[AccountFailoverProvider.CODEX]?.backupAccountIds)
-        val x1 = loaded.accounts.first { it.id == "acc-x1" }
-        val x2 = loaded.accounts.first { it.id == "acc-x2" }
-        val c1 = loaded.accounts.first { it.id == "acc-c1" }
-        assertTrue(x1.isLimited)
-        assertEquals(72, x2.remainingPercent)
-        assertFalse(c1.isLimited)
-        assertEquals(null, c1.remainingPercent)
+        val repo = AccountFailoverRepositoryImpl(hostRepo, api)
+        val result = repo.load()
+        assertTrue(result.isFailure)
+        assertFalse(result.exceptionOrNull() is UnauthorizedSessionException)
+        assertTrue(result.exceptionOrNull() is CancellationException)
+    }
 
-        val toggled = repo.patchPolicy(AccountFailoverProvider.CODEX, autoSwitchOnLimit = true, backupAccountIds = null).getOrThrow()
-        assertTrue(toggled[AccountFailoverProvider.CODEX]?.autoSwitchOnLimit == true)
-        assertEquals(1, patches.size)
-
-        val reordered = repo.patchPolicy(AccountFailoverProvider.CODEX, autoSwitchOnLimit = null, backupAccountIds = listOf("acc-x2", "acc-x1")).getOrThrow()
-        assertEquals(listOf("acc-x2", "acc-x1"), reordered[AccountFailoverProvider.CODEX]?.backupAccountIds)
-
-        rejectPatch = "Unknown backup account"
-        val failed = repo.patchPolicy(AccountFailoverProvider.AGY, autoSwitchOnLimit = null, backupAccountIds = listOf("bad-id"))
-        assertTrue(failed.isFailure)
-        assertEquals("Unknown backup account", failed.exceptionOrNull()?.message)
+    @Test
+    fun newSessionBodyIncludesSelectedAccountIdAndProviderForMobileNewChat() {
+        val project = RegisteredProject(
+            projectId = "proj-1",
+            name = "Demo",
+            path = "/tmp/demo",
+            defaultProvider = "codex",
+        )
+        val body = newSessionBody(
+            WorkspaceEdit.Start(
+                project = project,
+                title = "계정 2 새 대화",
+                provider = "codex",
+                accountId = "cx2",
+            ),
+        )
+        assertEquals("proj-1", body["projectId"]?.jsonPrimitive?.content)
+        assertEquals("codex", body["provider"]?.jsonPrimitive?.content)
+        assertEquals("cx2", body["accountId"]?.jsonPrimitive?.content)
     }
 }
