@@ -186,8 +186,9 @@ test.describe("Settings canonical single-sidebar rail and workspace header (#104
     await expect(defaults.locator(picker).first()).toHaveCSS("border-top-width", "1px");
     const section = page.getByTestId("provider-accounts-section");
     const codexGroup = section.getByTestId("provider-account-group-codex");
-    await expect(codexGroup.getByText("Codex", { exact: true })).toBeVisible();
-    await expect(codexGroup.getByText("검증 계정", { exact: true })).toBeVisible();
+    await codexGroup.scrollIntoViewIfNeeded();
+    await expect(codexGroup.getByText("Codex", { exact: true })).toBeInViewport();
+    await expect(codexGroup.getByText("검증 계정", { exact: true })).toBeInViewport();
     const bundle = section.getByRole("button", { name: /서비스별 남은 한도/ });
     const summary = rail.getByRole("button", { name: /검증 계정/ });
     await expect(summary).toBeInViewport();

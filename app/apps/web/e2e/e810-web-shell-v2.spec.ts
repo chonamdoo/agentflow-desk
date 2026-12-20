@@ -316,23 +316,18 @@ touchTest(
         }),
       ).toBe(true);
     }
-    for (const [lines, minHeight, maxHeight] of [
-      [2, 65, 65],
-      [4, 96, 104],
-      [5, 120, 128],
-      [6, 130, 130],
+    for (const [lines, height] of [
+      [2, 65],
+      [4, 100],
+      [5, 125],
+      [6, 130],
     ] as const) {
       await input.fill(Array(lines).fill("초안").join("\n"));
       await expect
         .poll(() =>
           input.evaluate((el) => Math.round(Number.parseFloat(getComputedStyle(el).height))),
         )
-        .toBeGreaterThanOrEqual(minHeight);
-      await expect
-        .poll(() =>
-          input.evaluate((el) => Math.round(Number.parseFloat(getComputedStyle(el).height))),
-        )
-        .toBeLessThanOrEqual(maxHeight);
+        .toBe(height);
       expect(await input.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(lines > 5);
     }
     await expect(box.getByText("notes.txt", { exact: true })).toBeVisible();
