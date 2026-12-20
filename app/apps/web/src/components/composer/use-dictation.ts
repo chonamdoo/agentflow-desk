@@ -5,7 +5,7 @@ import { useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { isTyping, leavesTypingAlone, matchesCombo, shortcut, shortcutKey } from "@/lib/shortcuts";
 import { createCloudStt } from "@/lib/voice/cloud-stt";
-import { stt as browserStt, type SpeechToText } from "@/lib/voice/engines";
+import { createBrowserStt, type SpeechToText } from "@/lib/voice/engines";
 import { separator } from "@/lib/voice/segment-queue";
 import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 
@@ -38,11 +38,13 @@ function createLevelStore(): LevelStore {
 }
 
 type DictationRun = {
+  draftKey: string;
+  detached: boolean;
   text: string;
   original: string;
   failed: boolean;
   ready?: (text: string) => void;
-  end(): void;
+  end(unconfirmed?: string): void;
 };
 
 export interface Dictation {
@@ -71,7 +73,7 @@ function useDictationEngine(override?: SpeechToText): SpeechToText {
   const choice = settings.voice.dictation.engine;
   return useMemo(() => {
     if (override) return override;
-    if (choice === "browser") return browserStt;
+    if (choice === "browser") return createBrowserStt();
     return createCloudStt(client, choice);
   }, [override, choice, client]);
 }
@@ -144,14 +146,26 @@ export function useDictation({
       active.current
     )
       return;
+    const update = (final: string) => {
+      if (!final.trim()) return;
+      const text =
+        baseText + (!baseText || /\s$/.test(baseText) ? "" : separator(baseText, final)) + final;
+      if (onText(text, run.text)) run.text = text;
+      else run.failed = true;
+    };
     const run: DictationRun = {
+      draftKey,
+      detached: false,
       original: baseText,
       text: baseText,
       failed: false,
-      end() {
+      end(unconfirmed) {
+        if (active.current !== run && !run.detached) return;
+        if (unconfirmed) update(unconfirmed);
+        run.detached = false;
         if (active.current !== run) return;
         reset();
-        if (!run.failed && run.text !== run.original) run.ready?.(run.text);
+        if (!unconfirmed && !run.failed && run.text !== run.original) run.ready?.(run.text);
       },
     };
     active.current = run;
@@ -167,15 +181,9 @@ export function useDictation({
       engine.start({
         language,
         onText: ({ final, draft }) => {
-          if (active.current !== run) return;
-          setDraft(draft);
-          if (!final.trim()) return;
-          const text =
-            baseText +
-            (!baseText || /\s$/.test(baseText) ? "" : separator(baseText, final)) +
-            final;
-          if (onText(text, run.text)) run.text = text;
-          else run.failed = true;
+          if (active.current !== run && !run.detached) return;
+          if (!run.detached) setDraft(draft);
+          update(final);
         },
         onLevel: (value) => {
           if (active.current === run) level.set(value);
@@ -210,10 +218,9 @@ export function useDictation({
   const cancel = () => {
     const run = active.current;
     if (!run) return;
-    const listening = phaseRef.current === "listening";
     reset();
     if (run.original !== run.text) onText(run.original, run.text);
-    if (listening) release(engine);
+    release(engine);
   };
   const toggle = () => (phaseRef.current === "listening" ? stop() : start());
 
@@ -265,15 +272,21 @@ export function useDictation({
   }, [combo, pushToTalk, engine.supported, enabled]);
 
   useLayoutEffect(() => {
-    if (enabled && draftKey && epoch === getComposerDraftAuthEpoch()) {
-      return () => {
-        const listening = phaseRef.current === "listening";
-        if (!active.current) return;
-        handlers.current.reset();
-        if (listening) handlers.current.release(engine);
-      };
-    }
-  }, [engine, draftKey, epoch, enabled]);
+    if (!enabled || epoch !== getComposerDraftAuthEpoch()) return;
+    return () => {
+      if (!active.current) return;
+      handlers.current.reset();
+      handlers.current.release(engine);
+    };
+  }, [engine, epoch, enabled]);
+
+  useLayoutEffect(() => {
+    const run = active.current;
+    if (!run || run.draftKey === draftKey) return;
+    run.detached = phaseRef.current === "finishing" && !run.ready && !run.failed;
+    handlers.current.reset();
+    if (!run.detached) handlers.current.release(engine);
+  }, [draftKey, engine]);
 
   return {
     engine,

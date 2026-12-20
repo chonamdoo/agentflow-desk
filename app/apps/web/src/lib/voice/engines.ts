@@ -34,7 +34,7 @@ export interface SpeechToText {
     onLevel?: (level: number) => void;
     /** How many segments are being transcribed. */
     onPending?: (count: number) => void;
-    onEnd: () => void;
+    onEnd: (unconfirmed?: string) => void;
     onError: (message: string) => void;
   }): void;
   stop(): void;
@@ -159,18 +159,20 @@ export function createBrowserStt(): SpeechToText {
       };
       rec.onend = () => {
         if (rec === current) rec = null;
-        // Interim words the service never finalised are kept, not lost.
-        if (interim.trim()) onText({ final: (finalText + interim).trim(), draft: "" });
-        interim = "";
-        onEnd();
+        if (interim.trim()) onEnd((finalText + interim).trim());
+        else onEnd();
       };
       rec.start();
     },
     cancel() {
       const current = rec;
       rec = null;
-      if (current?.abort) current.abort();
-      else current?.stop();
+      if (!current) return;
+      current.onresult = null;
+      current.onend = null;
+      current.onerror = null;
+      if (current.abort) current.abort();
+      else current.stop();
     },
     stop() {
       rec?.stop();

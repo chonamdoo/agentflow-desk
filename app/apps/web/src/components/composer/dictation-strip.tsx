@@ -101,6 +101,7 @@ export function DictationToolbar({
       )}
       {busy ? (
         <button
+          key="stop-work"
           type="button"
           disabled={!stopWork || stopping}
           onClick={stopWork}
@@ -111,6 +112,7 @@ export function DictationToolbar({
       ) : (
         listening && (
           <button
+            key="send-dictation"
             type="button"
             disabled={!send}
             aria-label={t("composer.voice.send")}

@@ -17,7 +17,11 @@ export interface SegmentedSttDeps {
   supported: boolean;
   capture: StartCapture;
   /** Transcribe one segment (a WAV clip) and return its text. */
-  transcribe: (wav: Blob, language: string | null | undefined) => Promise<string>;
+  transcribe: (
+    wav: Blob,
+    language: string | null | undefined,
+    signal: AbortSignal,
+  ) => Promise<string>;
   /** Tuning for the pause detection (tests). */
   segmenter?: Omit<SegmenterOptions, "sampleRate">;
 }
@@ -34,6 +38,8 @@ export function createSegmentedStt(deps: SegmentedSttDeps): SpeechToText {
       session?.stop();
       let listening = true;
       let ended = false;
+      const controller = new AbortController();
+      const { signal } = controller;
       let segmenter: Segmenter | null = null;
       let sampleRate = 0;
       let capture: { stop(): void } | null = null;
@@ -41,13 +47,22 @@ export function createSegmentedStt(deps: SegmentedSttDeps): SpeechToText {
       const end = () => {
         if (ended) return;
         ended = true;
+        if (session === current) session = null;
         opts.onEnd();
       };
       const queue = createSegmentQueue<Blob>({
-        transcribe: (wav) => deps.transcribe(wav, opts.language),
-        onText: opts.onText,
-        onPending: opts.onPending,
+        transcribe: (wav) => {
+          signal.throwIfAborted();
+          return deps.transcribe(wav, opts.language, signal);
+        },
+        onText: (text) => {
+          if (!ended) opts.onText(text);
+        },
+        onPending: (count) => {
+          if (!ended) opts.onPending?.(count);
+        },
         onError: (error) => {
+          if (signal.aborted || ended) return;
           opts.onError(error);
           finish(false);
         },
@@ -61,10 +76,21 @@ export function createSegmentedStt(deps: SegmentedSttDeps): SpeechToText {
         capture = null;
         if (flush && segmenter) for (const segment of segmenter.flush()) send(segment);
         void queue.drain().then(() => {
+          if (ended) return;
           opts.onText({ final: queue.text, draft: "" });
           end();
         });
       };
+
+      const current = {
+        stop: () => finish(true),
+        cancel: () => {
+          controller.abort();
+          finish(false);
+          end();
+        },
+      };
+      session = current;
 
       deps
         .capture((samples, rate) => {
@@ -89,15 +115,12 @@ export function createSegmentedStt(deps: SegmentedSttDeps): SpeechToText {
             end();
           },
         );
-      session = { stop: () => finish(true), cancel: () => finish(false) };
     },
     cancel() {
       session?.cancel();
-      session = null;
     },
     stop() {
       session?.stop();
-      session = null;
     },
   };
 }

@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { type ComponentProps, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ComposerBox } from "@/components/composer/composer-box";
 import { ShortcutRecorder } from "@/components/settings/voice-controls";
@@ -184,6 +185,22 @@ describe("live dictation in the composer", () => {
   });
 });
 
+function Switchable(props: ComponentProps<typeof ComposerBox>) {
+  const [key, setKey] = useState(props.draftKey);
+  const [busy, setBusy] = useState(props.voiceBusy);
+  return (
+    <>
+      <button type="button" onClick={() => setBusy(false)}>
+        Finish work
+      </button>
+      <button type="button" onClick={() => setKey("other")}>
+        Change conversation
+      </button>
+      <ComposerBox {...props} draftKey={key} voiceBusy={busy} />
+    </>
+  );
+}
+
 describe("dictation toolbar", () => {
   const sendButton = () => screen.getByRole("button", { name: "Send draft with dictation" });
   const cancelButton = () => screen.getByRole("button", { name: "Cancel dictation" });
@@ -206,7 +223,7 @@ describe("dictation toolbar", () => {
       .getState()
       .addAttachments(KEY, [{ type: "file", id: "doc", name: "login.ts", path: "app/login.ts" }]);
     const view = renderWithClient(
-      <ComposerBox
+      <Switchable
         draftKey={KEY}
         placeholder="Message"
         onKeyDown={onKeyDown}
@@ -216,7 +233,7 @@ describe("dictation toolbar", () => {
         voiceStop={stopWork}
       >
         <span />
-      </ComposerBox>,
+      </Switchable>,
     );
     fireEvent.click(mic());
     const run = runs[0];
@@ -224,6 +241,51 @@ describe("dictation toolbar", () => {
     return { run, stop, cancel, send, stopWork, onKeyDown, view };
   }
 
+  it("never turns a held stop action into a send when work ends", () => {
+    const { run, stop, send } = begin(true);
+    act(() => run.onText({ final: "confirmed", draft: "" }));
+    const button = screen.getByRole("button", { name: "Stop task" });
+    fireEvent.pointerDown(button);
+    fireEvent.click(screen.getByText("Finish work"));
+    fireEvent.pointerUp(button);
+    fireEvent.click(button);
+    act(() => run.onEnd());
+    expect(stop).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+  it.each(["unchanged", "edited", "send"])(
+    "finishes only a stopped, unchanged original draft after switching (%s)",
+    (mode) => {
+      const { run, send } = begin();
+      fireEvent.click(mode === "send" ? sendButton() : mic());
+      fireEvent.click(screen.getByText("Change conversation"));
+      act(() => {
+        if (mode === "edited") useComposerStore.getState().setText(KEY, "other edit");
+        run.onText({ final: "last", draft: "" });
+        run.onEnd();
+        run.onText({ final: "too late", draft: "" });
+      });
+      expect(textbox().value).toBe("");
+      expect(getDraft(useComposerStore.getState(), KEY).text).toBe(
+        mode === "edited" ? "other edit" : mode === "send" ? "Fix" : "Fix last",
+      );
+      expect(send).not.toHaveBeenCalled();
+    },
+  );
+  it.each(["cancel", "escape", "unmount"])("aborts the pending conversion on %s", (mode) => {
+    const { run, send, cancel, view } = begin();
+    fireEvent.click(sendButton());
+    if (mode === "escape") fireEvent.keyDown(window, { key: "Escape" });
+    if (mode === "unmount") view.unmount();
+    if (mode === "cancel") fireEvent.click(cancelButton());
+    expect(cancel).toHaveBeenCalledTimes(1);
+    act(() => {
+      run.onText({ final: "too late", draft: "" });
+      run.onEnd();
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(getDraft(useComposerStore.getState(), KEY).text).toBe("Fix");
+  });
   it("restores only the recording and ignores old results after a restart", () => {
     const { run, cancel, send } = begin();
     act(() => run.onText({ final: "old", draft: "" }));
@@ -444,6 +506,36 @@ describe("browser speech recognition in the composer", () => {
   });
   afterEach(() => {
     delete w.SpeechRecognition;
+  });
+
+  it.each(["", "settled "])("retains unconfirmed speech after %s without sending it", (prefix) => {
+    const send = vi.fn();
+    renderWithClient(
+      <ComposerBox
+        draftKey={KEY}
+        placeholder="Message"
+        onKeyDown={() => {}}
+        voiceSend={send}
+        dictationEngine={createBrowserStt()}
+      >
+        <span />
+      </ComposerBox>,
+    );
+    fireEvent.click(mic());
+    const rec = FakeRecognition.last;
+    act(() =>
+      rec?.onresult?.({
+        resultIndex: 0,
+        results: [
+          { isFinal: true, 0: { transcript: prefix } },
+          { isFinal: false, 0: { transcript: "tentative" } },
+        ],
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Send draft with dictation" }));
+    act(() => rec?.onend?.());
+    expect(textbox().value).toBe(`Fix ${prefix}tentative`);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("keeps interim words the service never finalised when recognition ends", () => {
