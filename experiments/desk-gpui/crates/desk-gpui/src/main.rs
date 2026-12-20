@@ -44,6 +44,7 @@ pub(crate) mod media_preview;
 pub(crate) mod mobile_pairing_view;
 pub(crate) mod model_picker;
 pub(crate) mod new_session_modal;
+pub(crate) mod personal_connections_view;
 pub(crate) mod project_header_bar;
 #[cfg(feature = "test-support")]
 pub mod project_home_confirm;

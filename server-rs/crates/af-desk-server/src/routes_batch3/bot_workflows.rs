@@ -12,6 +12,8 @@ use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::json_response_opts;
 use crate::schedule::ParsedCron;
 
+pub(super) mod personal;
+
 fn decode_wf_id(raw: &str) -> Result<String, &'static str> {
     let dec =
         crate::auth::decode_uri_component_strict(raw.as_bytes()).map_err(|()| "Bad encoding")?;
@@ -262,6 +264,21 @@ pub async fn handle_bot_workflows_subroute(
                 },
             );
         });
+        let (bot, workflow) = (bid.clone(), wf_id.clone());
+        let def = match run_db(ctx.db, move |db| {
+            db.get_bot_workflow_definition(&bot, &workflow)
+        })
+        .await
+        {
+            Ok(def) => def,
+            Err(e) => return Some(db_error_response(e, &ctx.as_batch1())),
+        };
+        if def["definition"]["steps"]
+            .as_array()
+            .is_some_and(|steps| steps.iter().any(|s| s["kind"] == "connector_read"))
+        {
+            return Some(personal::execute(ctx, def, body).await);
+        }
         let r = run_db(ctx.db, move |db| {
             db.start_bot_workflow_run(&bid, &wf_id, &body)
         })

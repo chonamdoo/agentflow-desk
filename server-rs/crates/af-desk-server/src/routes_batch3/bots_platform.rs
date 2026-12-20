@@ -5877,6 +5877,12 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            if raw_body.get("personalRead").is_some() {
+                return Some(crate::personal_connections::chat::execute(ctx, bot_id).await);
+            }
+            if let Err(e) = crate::personal_connections::chat::interrupt(ctx).await {
+                return Some(db_error_response(e, &b1));
+            }
             let guard_ctx = ctx.as_material_guard();
             let body_project_id = raw_body
                 .get("projectId")

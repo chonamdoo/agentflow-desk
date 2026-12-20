@@ -9,8 +9,7 @@ pub(crate) const AGY_MODEL_DISCOVERY_PATH: &str =
     "server-rs/crates/af-desk-server/src/providers/agy_model_discovery.rs";
 pub(crate) const PROVIDERS_CLAUDE_PATH: &str =
     "server-rs/crates/af-desk-server/src/providers/claude.rs";
-pub(crate) const JOURNEY_FAKE_CLI_PATH: &str =
-    "server-rs/crates/af-journey-runner/src/fake_cli.rs";
+pub(crate) const JOURNEY_FAKE_CLI_PATH: &str = "server-rs/crates/af-journey-runner/src/fake_cli.rs";
 pub(crate) const AF_CLI_PATH: &str = "server-rs/crates/af-desk-server/src/features/af_cli/cli.rs";
 pub(crate) const ATTACH_PLAN_PATH: &str =
     "server-rs/crates/af-desk-server/src/features/af_cli/attach_plan.rs";
@@ -19,6 +18,14 @@ pub(crate) const VAULT_OS_KEYSTORE_PATH: &str = "server-rs/crates/af-vault/src/o
 pub(crate) const SMALLS_PATH: &str = "server-rs/crates/af-desk-server/src/routes_batch2/smalls.rs";
 pub(crate) const MOBILE_PARITY_PATH: &str =
     "server-rs/crates/af-desk-server/src/routes_batch3/mobile_parity.rs";
+pub(crate) const PERSONAL_CALENDAR_PATH: &str =
+    "server-rs/crates/af-desk-server/src/personal_connections/calendar.rs";
+pub(crate) const CALENDAR_SCOPE: &str = "https://www.googleapis.com/auth/calendar.freebusy";
+pub(crate) const CALENDAR_FREEBUSY: &str = "https://www.googleapis.com/calendar/v3/freeBusy";
+pub(crate) const PERSONAL_OAUTH_PATH: &str =
+    "server-rs/crates/af-desk-server/src/routes_batch3/personal_oauth.rs";
+pub(crate) const PERSONAL_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+pub(crate) const PERSONAL_REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 pub(crate) const CONNECTORS_RUNTIME_PATH: &str =
     "server-rs/crates/af-desk-server/src/routes_batch3/connectors_runtime.rs";
 pub(crate) const DIRECT_API_BINDING_PATH: &str =

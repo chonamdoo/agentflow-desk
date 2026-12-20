@@ -5789,6 +5789,7 @@ impl DeskDb {
         let cid = id.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                crate::personal_connections::verify_connector_owner(tx, &cid)?;
                 let _ = tx.execute(
                     "DELETE FROM bot_channel_bindings WHERE connector_id = ?1",
                     [&cid],

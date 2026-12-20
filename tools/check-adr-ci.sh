@@ -125,7 +125,7 @@ DESK_TOOLS_PKG="af-desk-tools"
 JOURNEY_RUNNER_PKG="af-journey-runner"
 PROTOCOL_PKG="af-protocol"
 POLICY_PKG="af-policy"
-DESK_PROTOCOL_E2E_TEST_TARGETS=(bots_write_scope_real_server_e2e setup_broken_real_server_e2e provider_cli_update_real_server_e2e c22_subagent_projection)
+DESK_PROTOCOL_E2E_TEST_TARGETS=(bots_write_scope_real_server_e2e setup_broken_real_server_e2e provider_cli_update_real_server_e2e c22_subagent_projection personal_management_real_server)
 MODEL_MANIFEST_REL="design/model/Cargo.toml"
 MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
 
@@ -196,6 +196,13 @@ SERVER_TEST_TARGETS=(
   "review_entitlement_race"
   "review_round_parallel_merge_gate"
   "lsp_manager_ls7_e2e"
+  "personal_connector_read"
+  "personal_oauth_lifecycle"
+  "personal_gmail_read"
+  "personal_workflow_read"
+  "personal_chat_read"
+  "personal_calendar_availability"
+  "personal_management"
   "personal_assist_e2e"
   "personal_assist_release_e2e"
   "bot_delete_resend_e2e"

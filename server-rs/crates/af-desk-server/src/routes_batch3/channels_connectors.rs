@@ -984,6 +984,13 @@ async fn handle_channels(
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
+            if !crate::personal_access::is_install_owner(&ctx.as_batch2()) {
+                return Some(ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "owner_required",
+                    "Local owner required",
+                ));
+            }
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
@@ -1067,6 +1074,7 @@ async fn handle_channels(
                 {
                     Ok(deleted) => {
                         if deleted {
+                            ctx.state.personal_reads.clear_connector(&target_id);
                             delete_connector_secrets(&vault, &target_id);
                         }
                         deleted
@@ -1095,6 +1103,7 @@ async fn handle_channels(
             return Some(match res {
                 Ok(deleted) => {
                     if deleted {
+                        ctx.state.personal_reads.clear_connector(&provider);
                         delete_connector_secrets(&vault, &provider);
                     }
                     json_response_opts(
@@ -1428,6 +1437,13 @@ async fn handle_connectors(
             ) {
                 return Some(ctx.err(st, code, &msg));
             }
+            if !crate::personal_access::is_install_owner(&ctx.as_batch2()) {
+                return Some(ctx.err(
+                    StatusCode::FORBIDDEN,
+                    "owner_required",
+                    "Local owner required",
+                ));
+            }
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
@@ -1442,6 +1458,7 @@ async fn handle_connectors(
             return Some(match res {
                 Ok(deleted) => {
                     if deleted {
+                        ctx.state.personal_reads.clear_connector(&cid);
                         delete_connector_secrets(&vault, &cid);
                     }
                     json_response_opts(
@@ -1461,6 +1478,21 @@ async fn handle_connectors(
                 }
                 Some("sync") => {
                     return Some(connectors_runtime::handle_connector_sync(&cid, ctx).await);
+                }
+                Some(
+                    action @ ("oauth/refresh"
+                    | "oauth/revoke-preview"
+                    | "oauth/revoke"
+                    | "oauth/cancel"),
+                ) => {
+                    return Some(super::personal_oauth::handle(ctx, &cid, action).await);
+                }
+                Some(action @ ("oauth/start" | "oauth/complete"))
+                    if serde_json::from_slice::<Value>(ctx.body).is_ok_and(|body| {
+                        body.get("personal").is_some() || body.get("session").is_some()
+                    }) =>
+                {
+                    return Some(super::personal_oauth::handle(ctx, &cid, action).await);
                 }
                 Some("oauth/start") => {
                     return Some(connectors_runtime::handle_connector_oauth_start(&cid, ctx).await);

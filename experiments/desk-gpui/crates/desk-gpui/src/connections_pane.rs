@@ -17,6 +17,7 @@ use gpui::{
 };
 
 use crate::channels_ops_view::{ChannelsOpsTab, ChannelsOpsView};
+use crate::personal_connections_view::PersonalConnectionsView;
 
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
@@ -72,6 +73,7 @@ pub struct ConnectionsPane {
     pub theme_mode: ThemeMode,
     pub active_tab: ConnectionsTab,
     pub ops_view: Entity<ChannelsOpsView>,
+    pub personal_view: Entity<PersonalConnectionsView>,
     pub connectors: Vec<ExternalConnectorStatus>,
     pub mcp_connectors: Vec<McpConnectorSummary>,
     pub gate: ConnectorGateState,
@@ -170,11 +172,13 @@ pub fn gate_block_reason(
 impl ConnectionsPane {
     pub fn new(cx: &mut Context<Self>, callbacks: ConnectionsPaneCallbacks) -> Self {
         let ops_view = cx.new(ChannelsOpsView::new);
+        let personal_view = cx.new(PersonalConnectionsView::new);
         Self {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             active_tab: ConnectionsTab::Connectors,
             ops_view,
+            personal_view,
             connectors: Vec::new(),
             mcp_connectors: Vec::new(),
             gate: ConnectorGateState::default(),
@@ -221,13 +225,19 @@ impl ConnectionsPane {
         cx: &mut Context<Self>,
     ) {
         self.ops_view.update(cx, |ops, cx| {
-            ops.set_backend_context(client_slot, runtime, cx);
+            ops.set_backend_context(client_slot.clone(), runtime.clone(), cx);
+        });
+        self.personal_view.update(cx, |personal, cx| {
+            personal.set_backend_context(client_slot, runtime, cx);
         });
     }
 
     pub fn reload_ops(&mut self, cx: &mut Context<Self>) {
         self.ops_view.update(cx, |ops, cx| {
             ops.reload_all(cx);
+        });
+        self.personal_view.update(cx, |personal, cx| {
+            personal.reload(cx);
         });
     }
 
@@ -238,6 +248,10 @@ impl ConnectionsPane {
         self.loading = false;
         self.busy = false;
         self.error_message = None;
+        let blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
+        self.personal_view.update(cx, |personal, cx| {
+            personal.set_gate_blocked(blocked, cx);
+        });
         cx.notify();
     }
 
@@ -249,6 +263,10 @@ impl ConnectionsPane {
     ) {
         self.host_mode = host_mode;
         self.estop_active = estop_active;
+        let blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
+        self.personal_view.update(cx, |personal, cx| {
+            personal.set_gate_blocked(blocked, cx);
+        });
         cx.notify();
     }
 
@@ -563,6 +581,13 @@ impl Render for ConnectionsPane {
                 cx.notify();
             });
         }
+        if self.personal_view.read(cx).theme_mode != self.theme_mode {
+            let mode = self.theme_mode;
+            self.personal_view.update(cx, |personal, cx| {
+                personal.theme_mode = mode;
+                cx.notify();
+            });
+        }
         let palette = ThemePalette::for_mode(self.theme_mode);
         let gate_blocked = is_connector_gate_blocked(&self.gate, self.host_mode, self.estop_active);
         let (action_bg, action_fg) = primary_action_style(palette, !gate_blocked && !self.busy);
@@ -814,6 +839,7 @@ impl Render for ConnectionsPane {
         }
 
         body_col = body_col
+            .child(self.personal_view.clone())
             .child(self.render_section(
                 "메신저 채널",
                 "외부 포트를 열지 않고 Socket Mode · Long-polling · Gateway WSS로 연결합니다.",

@@ -1057,6 +1057,7 @@ impl DeskDb {
                 let Some(kind) = stored_kind else {
                     return Ok(false);
                 };
+                crate::personal_connections::verify_connector_owner(tx, connector_id)?;
                 let resolved_provider = if kind.trim().is_empty() {
                     provider_hint.unwrap_or("")
                 } else {

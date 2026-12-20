@@ -13,6 +13,8 @@ pub mod connectors_runtime;
 pub mod derived_sessions;
 pub mod mobile_crypto;
 pub mod mobile_parity;
+pub(crate) mod personal_management;
+pub(crate) mod personal_oauth;
 pub mod qa_summary_turn;
 pub mod room_summary;
 pub mod sessions_inbox_orch;
@@ -83,6 +85,10 @@ pub type ActiveBotTurnMap = HashMap<String, Vec<(u64, tokio::sync::oneshot::Send
 
 #[derive(Default)]
 pub struct Batch3State {
+    pub(crate) personal_workflow_server:
+        Option<af_desk_db::bot_workflows::personal::WorkflowServer>,
+    pub(crate) personal_oauth: personal_oauth::State,
+    pub(crate) personal_reads: crate::personal_connections::ReadService,
     pub studios: Mutex<BTreeMap<String, Value>>,
     pub recipes: Mutex<BTreeMap<String, Value>>,
     pub qa_evidence: Mutex<BTreeMap<String, Value>>,
@@ -704,6 +710,7 @@ impl Batch3State {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn expire_oauth_sessions(&self) {
+        self.personal_oauth.expire();
         if let Ok(mut guard) = self.oauth_sessions.lock() {
             for session in guard.values_mut() {
                 session.expires_at_ms = 0;
@@ -1282,6 +1289,26 @@ pub async fn try_handle_batch3_with_headers(
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let trimmed = decoded_path.strip_prefix("/api")?;
+
+    if personal_management::matches(method, decoded_path) {
+        return Some(personal_management::handle(ctx, decoded_path).await);
+    }
+    if *method == Method::PUT && decoded_path == crate::personal_connections::chat::GRANT {
+        return Some(crate::personal_connections::chat::permission(ctx).await);
+    }
+    if *method == Method::PUT && decoded_path == crate::personal_connections::WORKFLOW_PERMISSION {
+        return Some(bot_workflows::personal::permission(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::READ {
+        return Some(ctx.err(
+            StatusCode::FORBIDDEN,
+            "personal_read_denied",
+            "Start an approved workflow.",
+        ));
+    }
+    if let Some(id) = crate::personal_connections::revoke_id(method, decoded_path) {
+        return Some(crate::personal_connections::revoke(id, ctx).await);
+    }
 
     if let Some(parent) = subagent_stop::parent_id(method, decoded_path) {
         return Some(subagent_stop::handle(parent, ctx).await);

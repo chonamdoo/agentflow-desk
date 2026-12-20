@@ -16,6 +16,19 @@ pub(super) const ROWS: &[Row] = &[
         state: available,
     },
     Row {
+        capability: Capability::PersonalConnectorRead,
+        routes: &[route(Verb::Post, "/api/personal-connections/read")],
+        state: |ctx| {
+            if ctx.personal_connector_read.is_some_and(|(db, server)| {
+                db.personal_connector_available(server).unwrap_or(false)
+            }) {
+                available(ctx)
+            } else {
+                disabled(ctx)
+            }
+        },
+    },
+    Row {
         capability: Capability::ConnectorsRuntime,
         routes: &[
             route(Verb::Post, "/api/connectors/*/test"),

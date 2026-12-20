@@ -666,7 +666,14 @@ impl ServerState {
             batch2_state.personal.initialize_on_boot(opened_db, dir);
         }
         let local_mcp_active = config.legacy_upstream.is_none() && db.is_some() && bound_port > 0;
+        let personal_workflow_server = match &db {
+            Some(db) if config.legacy_upstream.is_none() => {
+                Some(db.start_personal_workflow_server()?)
+            }
+            _ => None,
+        };
         let batch3_state = Arc::new(Batch3State {
+            personal_workflow_server,
             room_devices: Arc::downgrade(&batch2_state),
             report_mcp_host: local_mcp_active.then(|| {
                 Arc::new(crate::self_improvement::report_mcp::ReportMcpHost {
@@ -3336,6 +3343,14 @@ async fn handle_http_request(
         }
     };
 
+    if crate::personal_connections::reject_path(
+        &parts.method,
+        parts.uri.path(),
+        &auth_parts.decoded_path,
+    ) {
+        return Ok(empty_status_response(StatusCode::NOT_FOUND));
+    }
+
     if !auth_parts.proxy_only
         && let Some(db) = state.db.as_ref()
         && let Some(relative) = auth_parts.decoded_path.strip_prefix("/api")
@@ -3391,8 +3406,9 @@ async fn handle_http_request(
     let is_qa_artifact_put = !auth_parts.proxy_only
         && is_qa_artifact_upload_route(&parts.method, &auth_parts.resolved_path);
 
-    let ignore_get_head_body_limit =
-        matches!(parts.method, Method::GET | Method::HEAD) && !is_ws_upgrade;
+    let ignore_get_head_body_limit = matches!(parts.method, Method::GET | Method::HEAD)
+        && !is_ws_upgrade
+        && auth_parts.decoded_path != crate::personal_connections::MANAGEMENT;
     if !ignore_get_head_body_limit {
         let cl_over = parse_content_length_header(&parts.headers)
             .is_some_and(|cl| cl > max_body_bytes)
@@ -3835,6 +3851,12 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_live_browser(state.live_browser.as_deref())
         .with_lsp_runtime_disabled(
             state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
+        )
+        .with_personal_connector_read(
+            state
+                .db
+                .as_deref()
+                .zip(state.batch3_state.personal_workflow_server.as_ref()),
         )
         .with_personal_reply_style(state.personal_reply_style_state())
         .with_cli_auto_update(state.provider_update.cli_auto_update_capability_state())
