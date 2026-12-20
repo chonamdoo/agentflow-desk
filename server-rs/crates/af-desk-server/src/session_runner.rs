@@ -8838,6 +8838,29 @@ pub fn spawn_session_turn_with_provenance(
                 }
             };
 
+        let codex_auth_start_generation = if provider == SupportedProvider::Codex {
+            match crate::providers::codex_auth::preflight_codex_turn_account(
+                &data_dir,
+                resolved_account_id.as_deref(),
+            )
+            .await
+            {
+                Ok(preflight) => preflight.started_generation,
+                Err((code, msg)) => {
+                    let session_lock = state.session_lock(&session.id);
+                    let _session_guard = session_lock.lock().await;
+                    if finish_active_turn_handle(&state, &session.id, &turn_id, &mut cancel_rx) {
+                        return;
+                    }
+                    fail_turn_and_notify(&db, &realtime, &turn, code, &msg, None, None).await;
+                    drain_next_queued_turn(&db, &state, &realtime, &data_dir, &session.id).await;
+                    return;
+                }
+            }
+        } else {
+            1
+        };
+
         let (mut resume_decision, prev_last_context_tokens, pending_compaction) =
             match resolve_session_resume_decision(
                 &db,
@@ -10709,6 +10732,29 @@ pub fn spawn_session_turn_with_provenance(
                     .as_ref()
                     .and_then(|(_, _, r)| r.clone())
                     .or_else(|| error.resets_at.clone());
+                let (final_error_code, final_error_message) =
+                    if provider == SupportedProvider::Codex {
+                        let rec = crate::providers::codex_auth::reconcile_codex_turn_error(
+                            &data_dir,
+                            resolved_account_id.as_deref(),
+                            codex_auth_start_generation,
+                            error.code,
+                            &error.message,
+                        );
+                        if rec.persist_needs_login
+                            && let (Some(acct_id), Some(snap)) = (
+                                resolved_account_id.as_deref(),
+                                rec.updated_snapshot.as_ref(),
+                            )
+                        {
+                            crate::routes_batch2::providers_secrets::persist_probe_entry(
+                                &data_dir, acct_id, snap,
+                            );
+                        }
+                        (rec.code, rec.message)
+                    } else {
+                        (error.code, error.message.clone())
+                    };
                 if let Some((mut meta, msg_override, reset_override)) = limit_failover_terminal {
                     meta.model_requested = model_requested.clone();
                     meta.model_observed = observed_for_telemetry.clone();
@@ -10722,8 +10768,8 @@ pub fn spawn_session_turn_with_provenance(
                         &db,
                         &realtime,
                         &turn,
-                        error.code,
-                        msg_override.as_deref().unwrap_or(&error.message),
+                        final_error_code,
+                        msg_override.as_deref().unwrap_or(&final_error_message),
                         extra,
                     )
                     .await;
@@ -10732,8 +10778,8 @@ pub fn spawn_session_turn_with_provenance(
                         &db,
                         &realtime,
                         &turn,
-                        error.code,
-                        &error.message,
+                        final_error_code,
+                        &final_error_message,
                         error.resets_at.as_deref(),
                         files,
                     )
@@ -10744,7 +10790,7 @@ pub fn spawn_session_turn_with_provenance(
                     provider: provider.id(),
                     account_id: resolved_account_id.as_deref(),
                     status: "failed",
-                    error_code: Some(error.code),
+                    error_code: Some(final_error_code),
                     model_requested: model_requested.as_deref(),
                     model_executed: model_executed.as_deref(),
                     model_observed: observed_for_telemetry.as_deref(),

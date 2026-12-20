@@ -33,15 +33,12 @@ use crate::provider_secrets_store::{
     read_secrets_map_strict,
 };
 pub(crate) use crate::provider_secrets_store::{has_configured_secret, read_secrets_map};
-use crate::providers::drivers::{isolated_bin_dir_from_env, resolve_account_env_for_spec};
+use crate::providers::drivers::isolated_bin_dir_from_env;
 use crate::providers::{ProfileDirEnv, QuotaRefreshPolicy, SupportedProvider};
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
-use crate::setup_status::{
-    SetupProbeEnv, contains_ascii_ci, find_executable, format_run_detail, parse_codex_login,
-    run_account_cli_command,
-};
+use crate::setup_status::{SetupProbeEnv, find_executable};
 
 fn direct_api_account_rejection(
     kind: Option<&Value>,
@@ -425,7 +422,7 @@ pub async fn handle(
                                 };
                                 let quota_ok = matches!(outcome, Ok(Some(true)));
                                 let snap_cell: std::sync::Arc<
-                                    std::sync::Mutex<Option<AccountProbeSnapshot>>,
+                                    std::sync::Mutex<Option<(AccountProbeSnapshot, bool)>>,
                                 > = std::sync::Arc::new(std::sync::Mutex::new(None));
                                 let snap_cell_run = std::sync::Arc::clone(&snap_cell);
                                 let commit_out = ctx
@@ -435,34 +432,58 @@ pub async fn handle(
                                         key,
                                         provider.min_usage_fetch_interval_secs(),
                                         || async {
-                                            let mut snap = probe_subscription_cli_account(
-                                                provider,
-                                                acc,
-                                                ctx.data_dir,
-                                                env_ref,
-                                            )
-                                            .await;
-                                            if quota_ok && snap.quota_status.is_none() {
-                                                snap.quota_status = Some("ok".to_string());
-                                            }
-                                            snap.auth_generation = Some(acc_gen);
+                                            let (mut snap, should_persist) =
+                                                if provider == SupportedProvider::Codex {
+                                                    let quota_tag = quota_ok.then_some("ok");
+                                                    let probe_res =
+                                                        probe_codex_subscription_cli_account(
+                                                            acc,
+                                                            ctx.data_dir,
+                                                            env_ref,
+                                                            quota_tag,
+                                                            false,
+                                                        )
+                                                        .await;
+                                                    (probe_res.snapshot, probe_res.should_persist)
+                                                } else {
+                                                    let mut snap = probe_subscription_cli_account(
+                                                        provider,
+                                                        acc,
+                                                        ctx.data_dir,
+                                                        env_ref,
+                                                    )
+                                                    .await;
+                                                    if quota_ok && snap.quota_status.is_none() {
+                                                        snap.quota_status = Some("ok".to_string());
+                                                    }
+                                                    (snap, true)
+                                                };
+                                            snap.auth_generation = Some(
+                                                snap.auth_generation
+                                                    .unwrap_or(acc_gen)
+                                                    .max(acc_gen),
+                                            );
                                             let res =
                                                 snapshot_to_auth_check_result(&id, acc_gen, &snap);
                                             if let Ok(mut g) = snap_cell_run.lock() {
-                                                *g = Some(snap);
+                                                *g = Some((snap, should_persist));
                                             }
                                             res
                                         },
                                     )
                                     .await;
-                                persist_checked_probe_outcome(
-                                    ctx,
-                                    &id,
-                                    acc_gen,
-                                    commit_out,
-                                    snap_cell.lock().ok().and_then(|mut g| g.take()),
-                                )
-                                .await;
+                                let captured = snap_cell.lock().ok().and_then(|mut g| g.take());
+                                let should_persist = captured.as_ref().is_none_or(|(_, p)| *p);
+                                if should_persist {
+                                    persist_checked_probe_outcome(
+                                        ctx,
+                                        &id,
+                                        acc_gen,
+                                        commit_out,
+                                        captured.map(|(s, _)| s),
+                                    )
+                                    .await;
+                                }
                             }
                         }
                         batch_quota_probe_result(&id, outcome)
@@ -785,228 +806,7 @@ pub async fn handle(
                     });
                 }
                 (&Method::POST, Some("logout")) => {
-                    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-                        return Some(json_error_opts(
-                            StatusCode::FORBIDDEN,
-                            "owner_required",
-                            "Only the Desk owner can log out a provider account.",
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
-                    }
-                    let op_lock = ctx.state.account_op_lock(&id);
-                    let _op_guard = op_lock.lock().await;
-                    let lookup_id = id.clone();
-                    let existing =
-                        match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
-                            Ok(acc) => acc,
-                            Err(err) => return Some(db_error_response(err, &b1)),
-                        };
-                    let resolved = existing
-                        .get("providerKind")
-                        .and_then(Value::as_str)
-                        .and_then(|raw| SupportedProvider::from_id(raw).ok());
-                    let Some(provider) = resolved.filter(|p| p.supports_individual_logout()) else {
-                        let prov_str = existing
-                            .get("providerKind")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown")
-                            .to_string();
-                        let audit_id = id.clone();
-                        let audit_actor = ctx.actor.to_string();
-                        let _ = run_db(ctx.db, move |db| {
-                            let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
-                                actor_kind: &audit_actor,
-                                device_id: None,
-                                provider: &prov_str,
-                                account_id: Some(&audit_id),
-                                project_id: None,
-                                session_id: None,
-                                action: "account_logout",
-                                outcome: "denied",
-                                reason_code: Some("account_logout_unsupported"),
-                                auth_generation: existing
-                                    .get("authGeneration")
-                                    .and_then(Value::as_i64),
-                            });
-                            Ok(())
-                        })
-                        .await;
-                        return Some(json_error_opts(
-                            StatusCode::CONFLICT,
-                            "account_logout_unsupported",
-                            "Individual official CLI logout is not supported for this provider account",
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
-                    };
-                    let check_id = id.clone();
-                    let active_in_memory = ctx
-                        .state
-                        .active_account_turns
-                        .lock()
-                        .ok()
-                        .map(|guard| {
-                            guard
-                                .values()
-                                .flat_map(|sessions| sessions.values())
-                                .filter(|aid| aid.as_str() == check_id.as_str())
-                                .count() as u64
-                        })
-                        .unwrap_or(0);
-                    let impact = match run_db(ctx.db, move |db| {
-                        db.get_provider_account_impact(&check_id, true)
-                    })
-                    .await
-                    {
-                        Ok(v) => v,
-                        Err(err) => return Some(db_error_response(err, &b1)),
-                    };
-                    if impact.blocking_work.running_turns.max(active_in_memory) > 0 {
-                        return Some(json_response_opts(
-                            StatusCode::CONFLICT,
-                            &json!({
-                                "error": {
-                                    "code": "account_switch_blocked",
-                                    "message": "Cannot log out account while turns are running",
-                                    "blockReason": "turn_running",
-                                }
-                            }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
-                    }
-                    if impact.blocking_work.pending_approvals > 0 {
-                        return Some(json_response_opts(
-                            StatusCode::CONFLICT,
-                            &json!({
-                                "error": {
-                                    "code": "account_switch_blocked",
-                                    "message": "Cannot log out account while approvals are pending",
-                                    "blockReason": "approval_pending",
-                                }
-                            }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        ));
-                    }
-                    let claude_logout_gen = if provider == SupportedProvider::Claude {
-                        let probe_env = SetupProbeEnv::for_production(ctx.data_dir);
-                        match crate::providers::claude_auth::logout_claude_isolated_account(
-                            &existing,
-                            ctx.data_dir,
-                            &probe_env,
-                        )
-                        .await
-                        {
-                            Ok(logged_out) => Some(logged_out.auth_generation as i64),
-                            Err(crate::providers::claude_auth::ClaudeLogoutError::Unsupported(
-                                msg,
-                            )) => {
-                                return Some(json_error_opts(
-                                    StatusCode::CONFLICT,
-                                    "account_logout_unsupported",
-                                    &msg,
-                                    ctx.csp_host,
-                                    ctx.skip_csp,
-                                ));
-                            }
-                            Err(
-                                crate::providers::claude_auth::ClaudeLogoutError::NotInstalled(msg)
-                                | crate::providers::claude_auth::ClaudeLogoutError::Failed(msg),
-                            ) => {
-                                return Some(json_error_opts(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "account_logout_failed",
-                                    &msg,
-                                    ctx.csp_host,
-                                    ctx.skip_csp,
-                                ));
-                            }
-                        }
-                    } else {
-                        let profile_dir = match ensure_isolated_profile_dir(ctx.data_dir, &existing)
-                        {
-                            Ok(dir) => dir,
-                            Err(err) => return Some(profile_dir_error_response(err, ctx)),
-                        };
-                        let probe_env = SetupProbeEnv::for_production(ctx.data_dir);
-                        let logout_ctx = crate::providers::AccountLogoutContext {
-                            data_dir: ctx.data_dir,
-                            account_id: &id,
-                            account: &existing,
-                            profile_dir: profile_dir.as_deref(),
-                            probe_env: &probe_env,
-                        };
-                        match provider.logout_isolated_account(&logout_ctx).await {
-                            Ok(_) => None,
-                            Err(crate::providers::AccountLogoutError::Unsupported) => {
-                                return Some(json_error_opts(
-                                    StatusCode::CONFLICT,
-                                    "account_logout_unsupported",
-                                    "Individual official CLI logout is not supported for this provider account",
-                                    ctx.csp_host,
-                                    ctx.skip_csp,
-                                ));
-                            }
-                            Err(crate::providers::AccountLogoutError::Failed(msg)) => {
-                                return Some(json_error_opts(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "account_logout_failed",
-                                    &msg,
-                                    ctx.csp_host,
-                                    ctx.skip_csp,
-                                ));
-                            }
-                        }
-                    };
-                    let logout_id = id.clone();
-                    let prov_id = provider.id().to_string();
-                    let audit_actor = ctx.actor.to_string();
-                    let db_gen = match run_db(ctx.db, move |db| {
-                        let next_generation =
-                            db.bump_provider_account_auth_generation(&logout_id)?;
-                        let _ = db.clear_account_from_project_defaults(&logout_id)?;
-                        let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
-                            actor_kind: &audit_actor,
-                            device_id: None,
-                            provider: &prov_id,
-                            account_id: Some(&logout_id),
-                            project_id: None,
-                            session_id: None,
-                            action: "account_logout",
-                            outcome: "allowed",
-                            reason_code: None,
-                            auth_generation: Some(next_generation),
-                        });
-                        Ok(next_generation)
-                    })
-                    .await
-                    {
-                        Ok(g) => g,
-                        Err(err) => return Some(db_error_response(err, &b1)),
-                    };
-                    let next_gen = claude_logout_gen.map_or(db_gen, |cg| db_gen.max(cg));
-                    ctx.state.auth_checks.invalidate_account(&id, next_gen);
-                    ctx.state.usage_cache.invalidate_account(&id);
-                    let mut logged_out_snap = AccountProbeSnapshot::needs_login(
-                        None,
-                        None,
-                        "Account logged out".to_string(),
-                    );
-                    logged_out_snap.auth_generation = Some(next_gen);
-                    persist_probe_entry(ctx.data_dir, &id, &logged_out_snap);
-                    return Some(json_response_opts(
-                        StatusCode::OK,
-                        &json!({
-                            "ok": true,
-                            "accountId": id,
-                            "authGeneration": next_gen,
-                            "verificationState": "needs_login",
-                        }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ));
+                    return Some(handle_provider_account_logout(ctx, &b1, id).await);
                 }
                 (&Method::DELETE, None) => {
                     let serial = direct_api::acquire(ctx).await;
@@ -1145,6 +945,8 @@ pub async fn handle(
                                 .invalidate_account(&delete_id, next_gen);
                             ctx.state.usage_cache.invalidate_account(&delete_id);
                             remove_probe_entry(ctx.data_dir, &delete_id);
+                            crate::providers::codex_auth::global_codex_coordinator()
+                                .clear_account_state(ctx.data_dir, &delete_id);
                             json_response_opts(
                                 StatusCode::OK,
                                 &json!({ "ok": true }),
@@ -1158,6 +960,8 @@ pub async fn handle(
                                 .invalidate_account(&delete_id, next_gen);
                             ctx.state.usage_cache.invalidate_account(&delete_id);
                             remove_probe_entry(ctx.data_dir, &delete_id);
+                            crate::providers::codex_auth::global_codex_coordinator()
+                                .clear_account_state(ctx.data_dir, &delete_id);
                             json_response_opts(
                                 StatusCode::OK,
                                 &json!({ "ok": true }),
@@ -1173,7 +977,12 @@ pub async fn handle(
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
-                    let manual_refresh = has_explicit_manual_refresh(ctx.raw_query, &body);
+                    let refresh_token = body
+                        .get("refreshToken")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let manual_refresh =
+                        has_explicit_manual_refresh(ctx.raw_query, &body) || refresh_token;
                     if let Some(legacy_provider) = SupportedProvider::ALL
                         .into_iter()
                         .find(|p| p.descriptor().setup.matches_legacy_account_alias(&id))
@@ -1290,7 +1099,7 @@ pub async fn handle(
                                     crate::account_auth_runtime::DEFAULT_USAGE_MIN_INTERVAL_SECS,
                                 );
                             let probe_result_cell: std::sync::Arc<
-                                std::sync::Mutex<Option<(AccountProbeSnapshot, bool)>>,
+                                std::sync::Mutex<Option<(AccountProbeSnapshot, bool, bool)>>,
                             > = std::sync::Arc::new(std::sync::Mutex::new(None));
                             let probe_result_cell_run = std::sync::Arc::clone(&probe_result_cell);
                             let acc_for_probe = acc.clone();
@@ -1299,7 +1108,7 @@ pub async fn handle(
                                 .state
                                 .auth_checks
                                 .coalesce_check(check_key, provider_floor, || async {
-                                    let (mut snapshot, ok) = match resolved
+                                    let (mut snapshot, ok, should_persist) = match resolved
                                         .map(|p| (p, p.descriptor().quota_refresh))
                                     {
                                         Some((provider, QuotaRefreshPolicy::ManualOnly)) => {
@@ -1330,23 +1139,18 @@ pub async fn handle(
                                                 .await
                                             };
                                             let ok = snap.probe_ok();
-                                            (snap, ok)
+                                            (snap, ok, true)
                                         }
                                         Some((provider, QuotaRefreshPolicy::AutomaticProbe)) => {
-                                            let quota_fresh = refresh_account_quota(
-                                                provider,
-                                                &acc_for_probe,
-                                                ctx,
-                                                manual_refresh,
-                                            )
-                                            .await
-                                            .ok()
-                                            .flatten();
                                             if acc_for_probe.get("enabled").and_then(Value::as_bool)
                                                 != Some(true)
                                                 || !acc_for_probe["archivedAt"].is_null()
                                             {
-                                                (AccountProbeSnapshot::not_connected(None), false)
+                                                (
+                                                    AccountProbeSnapshot::not_connected(None),
+                                                    false,
+                                                    true,
+                                                )
                                             } else if acc_for_probe
                                                 .get("authMode")
                                                 .and_then(Value::as_str)
@@ -1358,53 +1162,117 @@ pub async fn handle(
                                                 )
                                                 .await;
                                                 let ok = snap.probe_ok();
-                                                (snap, ok)
-                                            } else if quota_fresh == Some(true) {
-                                                (AccountProbeSnapshot::ready(Some("ok")), true)
+                                                (snap, ok, true)
+                                            } else if provider == SupportedProvider::Codex {
+                                                let mut codex_out =
+                                                    probe_codex_subscription_cli_account(
+                                                        &acc_for_probe,
+                                                        ctx.data_dir,
+                                                        &probe_env,
+                                                        None,
+                                                        refresh_token,
+                                                    )
+                                                    .await;
+                                                let quota_fresh = if codex_out
+                                                    .snapshot
+                                                    .effective_verification_state()
+                                                    == "verified"
+                                                {
+                                                    let mut quota_acc = acc_for_probe.clone();
+                                                    if let Some(snap_gen) =
+                                                        codex_out.snapshot.auth_generation
+                                                        && let Some(obj) = quota_acc.as_object_mut()
+                                                    {
+                                                        obj.insert(
+                                                            "authGeneration".to_string(),
+                                                            Value::from(snap_gen.max(acc_gen)),
+                                                        );
+                                                    }
+                                                    let fresh = refresh_account_quota(
+                                                        provider,
+                                                        &quota_acc,
+                                                        ctx,
+                                                        manual_refresh,
+                                                    )
+                                                    .await
+                                                    .ok()
+                                                    .flatten();
+                                                    if fresh == Some(true)
+                                                        && codex_out.snapshot.auth_state == "ready"
+                                                    {
+                                                        codex_out.snapshot.quota_status =
+                                                            Some("ok".to_string());
+                                                    }
+                                                    fresh
+                                                } else {
+                                                    None
+                                                };
+                                                let ok = codex_out.snapshot.probe_ok()
+                                                    && quota_fresh != Some(false);
+                                                (codex_out.snapshot, ok, codex_out.should_persist)
                                             } else {
-                                                let snap = probe_subscription_cli_account(
+                                                let quota_fresh = refresh_account_quota(
+                                                    provider,
+                                                    &acc_for_probe,
+                                                    ctx,
+                                                    manual_refresh,
+                                                )
+                                                .await
+                                                .ok()
+                                                .flatten();
+                                                let mut snap = probe_subscription_cli_account(
                                                     provider,
                                                     &acc_for_probe,
                                                     ctx.data_dir,
                                                     &probe_env,
                                                 )
                                                 .await;
+                                                if quota_fresh == Some(true)
+                                                    && snap.auth_state == "ready"
+                                                {
+                                                    snap.quota_status = Some("ok".to_string());
+                                                }
                                                 let ok =
                                                     snap.probe_ok() && quota_fresh != Some(false);
-                                                (snap, ok)
+                                                (snap, ok, true)
                                             }
                                         }
                                         Some((_, QuotaRefreshPolicy::NotTracked)) | None => {
-                                            probe_non_quota_account(
+                                            let (snap, ok) = probe_non_quota_account(
                                                 &acc_for_probe,
                                                 ctx.data_dir,
                                                 &secrets_for_probe,
                                                 &probe_env,
                                             )
-                                            .await
+                                            .await;
+                                            (snap, ok, true)
                                         }
                                     };
-                                    snapshot.auth_generation = Some(acc_gen);
+                                    snapshot.auth_generation = Some(
+                                        snapshot.auth_generation.unwrap_or(acc_gen).max(acc_gen),
+                                    );
                                     let auth_check_result =
                                         snapshot_to_auth_check_result(&acc_id, acc_gen, &snapshot);
                                     if let Ok(mut guard) = probe_result_cell_run.lock() {
-                                        *guard = Some((snapshot, ok));
+                                        *guard = Some((snapshot, ok, should_persist));
                                     }
                                     auth_check_result
                                 })
                                 .await;
-                            let final_ok = persist_checked_probe_outcome(
-                                ctx,
-                                &acc_id,
-                                acc_gen,
-                                outcome,
-                                probe_result_cell
-                                    .lock()
-                                    .ok()
-                                    .and_then(|mut g| g.take())
-                                    .map(|(s, _)| s),
-                            )
-                            .await;
+                            let captured = probe_result_cell.lock().ok().and_then(|mut g| g.take());
+                            let final_ok = match captured {
+                                Some((_, ok, false)) => ok,
+                                other => {
+                                    persist_checked_probe_outcome(
+                                        ctx,
+                                        &acc_id,
+                                        acc_gen,
+                                        outcome,
+                                        other.map(|(s, _, _)| s),
+                                    )
+                                    .await
+                                }
+                            };
                             let status_ctx =
                                 load_account_status_context_with_secrets(ctx, secrets).await;
                             let mut wrapped = wrap_provider_account_with_status(acc, &status_ctx);
@@ -2857,12 +2725,23 @@ async fn build_account_status_context(
     }
 }
 
-fn persist_probe_entry(data_dir: &Path, account_id: &str, snapshot: &AccountProbeSnapshot) {
+pub(crate) fn persist_probe_entry(
+    data_dir: &Path,
+    account_id: &str,
+    snapshot: &AccountProbeSnapshot,
+) {
     let _guard = PROBE_CACHE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|err| err.into_inner());
     let mut map = read_probes_map(data_dir);
+    if let Some(existing) = map.get(account_id)
+        && let (Some(existing_gen), Some(incoming_gen)) =
+            (existing.auth_generation, snapshot.auth_generation)
+        && incoming_gen < existing_gen
+    {
+        return;
+    }
     map.insert(account_id.to_string(), snapshot.clone());
     if let Ok(encoded) = serde_json::to_vec_pretty(&map) {
         let _ = write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded);
@@ -2901,44 +2780,6 @@ fn remove_probe_entry(data_dir: &Path, account_id: &str) {
         let _ = write_private_json_file(data_dir, PROBE_CACHE_FILE_NAME, &encoded);
     }
     crate::providers::claude_auth::remove_claude_auth_record(data_dir, account_id);
-}
-
-fn indicates_needs_login(output: &str) -> bool {
-    contains_ascii_ci(output, "not logged in")
-        || contains_ascii_ci(output, "logged out")
-        || contains_ascii_ci(output, "login required")
-        || contains_ascii_ci(output, "please login")
-        || contains_ascii_ci(output, "unauthenticated")
-        || contains_ascii_ci(output, "auth expired")
-        || contains_ascii_ci(output, "token expired")
-}
-
-fn resolve_cli_probe_env(
-    provider: SupportedProvider,
-    account: &Value,
-    data_dir: &Path,
-) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
-    let isolated = account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
-    let profile_dir = if isolated {
-        let dir = ensure_isolated_profile_dir(data_dir, account)
-            .map_err(|err| match err {
-                ProfileDirError::Invalid(m) | ProfileDirError::Io(m) => m,
-            })?
-            .ok_or_else(|| "격리된 프로필 경로가 누락되었습니다".to_string())?;
-        Some(dir.display().to_string())
-    } else {
-        None
-    };
-    let extra_env = resolve_account_env_for_spec(
-        provider.descriptor().account_env,
-        data_dir,
-        profile_dir.as_deref(),
-    );
-    let env_remove = provider
-        .descriptor()
-        .account_env
-        .subscription_removals(isolated);
-    Ok((extra_env, env_remove))
 }
 
 async fn probe_subscription_cli_account(
@@ -2995,12 +2836,12 @@ async fn probe_subscription_cli_account(
         };
     }
     let desc = provider.descriptor();
-    let Some(bin) = find_executable(desc.binary_name, env) else {
+    if find_executable(desc.binary_name, env).is_none() {
         return AccountProbeSnapshot::not_connected(Some(format!(
             "{} CLI가 설치되지 않았습니다",
             desc.display_name
         )));
-    };
+    }
 
     match provider {
         SupportedProvider::Agy => {
@@ -3029,8 +2870,6 @@ async fn probe_subscription_cli_account(
             if !initialized {
                 return AccountProbeSnapshot {
                     auth_state: "needs_login".to_string(),
-                    account_email: None,
-                    login_expires_at: None,
                     last_checked_at: now_iso(),
                     error_message: Some(if isolated {
                         "이 계정의 격리 로그인 명령을 복사해 다시 로그인해 주세요".to_string()
@@ -3050,8 +2889,6 @@ async fn probe_subscription_cli_account(
             }
             AccountProbeSnapshot {
                 auth_state: "unknown".to_string(),
-                account_email: None,
-                login_expires_at: None,
                 last_checked_at: now_iso(),
                 error_message: Some("세션 시작 시 인증 확인 (자동 사용량 조회 미지원)".to_string()),
                 quota_status: Some("manual_only".to_string()),
@@ -3092,69 +2929,70 @@ async fn probe_subscription_cli_account(
             snap
         }
         SupportedProvider::Codex => {
-            let (extra_env, env_remove) = match resolve_cli_probe_env(provider, account, data_dir) {
-                Ok(pair) => pair,
-                Err(msg) => return AccountProbeSnapshot::error(redact_sensitive_text(&msg)),
-            };
-            let run = run_account_cli_command(
-                &bin,
-                &["login", "status"],
-                env,
-                &extra_env,
-                &env_remove,
-                desc.account_env.profile_dir.env_var_name(),
-            )
-            .await;
-            if run.timed_out {
-                let mut snap = AccountProbeSnapshot::error(
-                    "Codex 로그인 상태 확인 시간이 초과되었습니다".to_string(),
-                );
-                snap.failure_class = Some("auth_check_delayed".to_string());
-                return snap;
-            }
-            if run.spawn_error.is_some() {
-                return AccountProbeSnapshot::error(format_run_detail("codex login status", &run));
-            }
-            let combined = format!("{}\n{}", run.stdout, run.stderr);
-            let parsed = parse_codex_login(run.code, &combined);
-            if parsed.logged_in {
-                let mut snap = AccountProbeSnapshot::ready(None);
-                snap.identity_source = Some("official_cli".to_string());
-                return snap;
-            }
-            if let Some(classified) = crate::account_auth_runtime::classify_cli_failure(
-                None,
-                &[],
-                Some(&combined),
-                None,
-                false,
-            ) {
-                if classified.failure_class
-                    == crate::account_auth_runtime::AccountFailureClass::CliAuthExpired
-                {
-                    return AccountProbeSnapshot::needs_login(
-                        None,
-                        None,
-                        "Codex 로그인이 필요합니다".to_string(),
-                    );
-                }
-                let mut snap =
-                    AccountProbeSnapshot::error(format_run_detail("codex login status", &run));
-                snap.failure_class = Some(classified.failure_class.as_str().to_string());
-                return snap;
-            }
-            if indicates_needs_login(&combined)
-                || (run.code == Some(1) && combined.trim().is_empty())
-            {
-                return AccountProbeSnapshot::needs_login(
-                    None,
-                    None,
-                    "Codex 로그인이 필요합니다".to_string(),
-                );
-            }
-            AccountProbeSnapshot::error(format_run_detail("codex login status", &run))
+            probe_codex_subscription_cli_account(account, data_dir, env, None, false)
+                .await
+                .snapshot
         }
     }
+}
+
+async fn probe_codex_subscription_cli_account(
+    account: &Value,
+    data_dir: &Path,
+    env: &SetupProbeEnv,
+    quota_status: Option<&str>,
+    refresh_token: bool,
+) -> crate::providers::codex_auth::CodexRouteProbeOutcome {
+    let desc = SupportedProvider::Codex.descriptor();
+    let Some(bin) = find_executable(desc.binary_name, env) else {
+        return crate::providers::codex_auth::CodexRouteProbeOutcome {
+            snapshot: AccountProbeSnapshot::not_connected(Some(format!(
+                "{} CLI가 설치되지 않았습니다",
+                desc.display_name
+            ))),
+            should_persist: true,
+        };
+    };
+    let isolated = account.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+    let profile_dir = if isolated {
+        match ensure_isolated_profile_dir(data_dir, account) {
+            Ok(Some(dir)) => Some(dir),
+            Ok(None) => {
+                return crate::providers::codex_auth::CodexRouteProbeOutcome {
+                    snapshot: AccountProbeSnapshot::error(
+                        "격리된 프로필 경로가 누락되었습니다".to_string(),
+                    ),
+                    should_persist: true,
+                };
+            }
+            Err(ProfileDirError::Invalid(m) | ProfileDirError::Io(m)) => {
+                return crate::providers::codex_auth::CodexRouteProbeOutcome {
+                    snapshot: AccountProbeSnapshot::error(redact_sensitive_text(&m)),
+                    should_persist: true,
+                };
+            }
+        }
+    } else {
+        None
+    };
+    let prev_map = read_probes_map(data_dir);
+    let prev_snap = account
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(|id| prev_map.get(id));
+    crate::providers::codex_auth::probe_codex_account_for_route(
+        crate::providers::codex_auth::CodexRouteProbeInput {
+            bin: &bin,
+            data_dir,
+            account,
+            profile_dir: profile_dir.as_deref(),
+            probe_env: env,
+            previous_snapshot: prev_snap,
+            quota_status,
+            refresh_token,
+        },
+    )
+    .await
 }
 
 fn default_endpoint_for_provider(provider_kind: &str) -> Option<&'static str> {
@@ -3250,8 +3088,6 @@ pub(crate) async fn probe_http_endpoint_account(
     if auth_mode == "api_key" && key_owned.is_none() {
         return AccountProbeSnapshot {
             auth_state: "missing_key".to_string(),
-            account_email: None,
-            login_expires_at: None,
             last_checked_at: now_iso(),
             error_message: Some("API 키가 설정되지 않았습니다".to_string()),
             quota_status: None,
@@ -3461,8 +3297,6 @@ async fn probe_api_key_account(
     let Some(secret) = key_value else {
         return AccountProbeSnapshot {
             auth_state: "missing_key".to_string(),
-            account_email: None,
-            login_expires_at: None,
             last_checked_at: now_iso(),
             error_message: Some("API 키가 설정되지 않았습니다".to_string()),
             quota_status: None,
@@ -3525,8 +3359,6 @@ async fn probe_non_quota_account(
     }
     let snap = AccountProbeSnapshot {
         auth_state: "unknown".to_string(),
-        account_email: None,
-        login_expires_at: None,
         last_checked_at: now_iso(),
         error_message: Some("자동 상태 점검을 지원하지 않는 프로바이더입니다".to_string()),
         quota_status: None,
@@ -3667,11 +3499,13 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
         .get("providerKind")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let auth_generation = account
+    let db_auth_gen = account
         .get("authGeneration")
         .and_then(Value::as_i64)
-        .or_else(|| stored.and_then(|s| s.auth_generation))
         .unwrap_or(1);
+    let auth_generation = stored
+        .and_then(|s| s.auth_generation)
+        .map_or(db_auth_gen, |sg| db_auth_gen.max(sg));
     let verification_state = stored
         .map(AccountProbeSnapshot::effective_verification_state)
         .unwrap_or_else(|| {
@@ -4001,7 +3835,7 @@ async fn persist_checked_probe_outcome(
         crate::account_auth_runtime::AuthCommitOutcome::Committed(res) => {
             let backoff = ctx.state.auth_checks.backoff_state(account_id);
             let mut snap = local_snapshot.unwrap_or_else(|| auth_check_result_to_snapshot(&res));
-            snap.auth_generation = Some(acc_gen);
+            snap.auth_generation = Some(snap.auth_generation.unwrap_or(acc_gen).max(acc_gen));
             snap.recheck_attempt = backoff.as_ref().map(|b| b.attempt);
             snap.next_retry_at = backoff.and_then(|b| b.next_retry_at);
             if snap.effective_verification_state() == "verified" {
@@ -4026,10 +3860,16 @@ async fn persist_checked_probe_outcome(
             expected,
             observed,
         } => {
+            let effective_gen = local_snapshot
+                .as_ref()
+                .and_then(|s| s.auth_generation)
+                .into_iter()
+                .chain(prev.as_ref().and_then(|p| p.auth_generation))
+                .fold(acc_gen, i64::max);
             let mut mismatch_snap = AccountProbeSnapshot::error(format!(
                 "Account or organization mismatch (expected {expected}, observed {observed})"
             ));
-            mismatch_snap.auth_generation = Some(acc_gen);
+            mismatch_snap.auth_generation = Some(effective_gen);
             mismatch_snap.verification_state = Some("unverified".to_string());
             mismatch_snap.failure_class = Some("account_org_mismatch".to_string());
             mismatch_snap.bound_subject = prev_bound_sub;
@@ -4707,17 +4547,28 @@ fn build_login_command_payload(
             let env_key = desc.account_env.profile_dir.env_var_name();
             let mut env = BTreeMap::new();
             let mut env_keys = Vec::new();
-            let dir = if let Some(pdir) = validated_profile_dir {
+            let (dir, command) = if let Some(pdir) = validated_profile_dir {
                 let s = pdir.display().to_string();
                 env.insert(env_key.to_string(), s.clone());
                 env_keys.push(env_key.to_string());
-                s
+                let cmd = if desc.account_env.profile_dir == ProfileDirEnv::CodexHome {
+                    crate::providers::codex_auth::format_codex_isolated_login_command(
+                        pdir,
+                        desc.setup.login_command,
+                    )
+                } else {
+                    desc.setup.login_command.to_string()
+                };
+                (s, cmd)
             } else {
-                resolve_user_home_dir(data_dir).display().to_string()
+                (
+                    resolve_user_home_dir(data_dir).display().to_string(),
+                    desc.setup.login_command.to_string(),
+                )
             };
             Some(json!({
                 "accountId": account_id,
-                "command": desc.setup.login_command,
+                "command": command,
                 "argv": argv,
                 "envKeys": env_keys,
                 "env": env,
@@ -4726,6 +4577,374 @@ fn build_login_command_payload(
             }))
         }
     }
+}
+
+async fn handle_provider_account_logout(
+    ctx: &Batch2Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+    id: String,
+) -> Response<Full<Bytes>> {
+    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only the Desk owner can log out provider accounts.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let op_lock = ctx.state.account_op_lock(&id);
+    let _op_guard = op_lock.lock().await;
+    let lookup_id = id.clone();
+    let acc = match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
+        Ok(acc) => acc,
+        Err(err) => return db_error_response(err, b1),
+    };
+    let kind = acc
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let auth_mode = acc
+        .get("authMode")
+        .and_then(Value::as_str)
+        .unwrap_or("subscription_cli");
+    let resolved = SupportedProvider::from_id(kind).ok();
+    let Some(provider) =
+        resolved.filter(|p| auth_mode == "subscription_cli" && p.supports_individual_logout())
+    else {
+        let prov_str = if kind.is_empty() {
+            "unknown".to_string()
+        } else {
+            kind.to_string()
+        };
+        let audit_id = id.clone();
+        let audit_actor = ctx.actor.to_string();
+        let acc_gen = acc.get("authGeneration").and_then(Value::as_i64);
+        let _ = run_db(ctx.db, move |db| {
+            let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+                actor_kind: &audit_actor,
+                device_id: None,
+                provider: &prov_str,
+                account_id: Some(&audit_id),
+                project_id: None,
+                session_id: None,
+                action: "account_logout",
+                outcome: "denied",
+                reason_code: Some("account_logout_unsupported"),
+                auth_generation: acc_gen,
+            });
+            Ok(())
+        })
+        .await;
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "account_logout_unsupported",
+            "이 계정은 공식 프로필 단위 개별 로그아웃을 지원하지 않습니다",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+
+    let codex_exclusive_guard = if provider == SupportedProvider::Codex {
+        Some(
+            crate::providers::codex_auth::global_codex_coordinator()
+                .lock_account_for_logout(ctx.data_dir, &id)
+                .await,
+        )
+    } else {
+        None
+    };
+
+    let active_in_memory = ctx
+        .state
+        .active_account_turns
+        .lock()
+        .ok()
+        .map(|guard| {
+            guard
+                .values()
+                .flat_map(|sessions| sessions.values())
+                .filter(|aid| aid.as_str() == id.as_str())
+                .count() as u64
+        })
+        .unwrap_or(0);
+    let check_id = id.clone();
+    let check_provider = provider.id().to_string();
+    let now_ts = now_iso();
+    let blocking_reason = run_db(ctx.db, move |db| {
+        let impact = db.get_provider_account_impact(&check_id, true)?;
+        if impact.blocking_work.running_turns.max(active_in_memory) > 0 {
+            return Ok(Some("turn_running"));
+        }
+        if impact.blocking_work.pending_approvals > 0 {
+            return Ok(Some("approval_pending"));
+        }
+        let accounts = db.list_provider_accounts()?;
+        let fallback_default_is_target =
+            select_active_account_for_provider(&accounts, &check_provider, None)
+                .and_then(|a| a.get("id").and_then(Value::as_str).map(ToString::to_string))
+                .as_deref()
+                == Some(check_id.as_str());
+        let sessions = db.list_sessions(None, None, None, false)?;
+        let mut account_session_ids = Vec::new();
+        for s in &sessions {
+            let matches_account = s.account_id.as_deref() == Some(check_id.as_str())
+                || (s.account_id.is_none()
+                    && SupportedProvider::from_id(&s.provider)
+                        == SupportedProvider::from_id(&check_provider)
+                    && fallback_default_is_target);
+            if !matches_account {
+                continue;
+            }
+            if s.status.eq_ignore_ascii_case("running") || db.has_active_session_turn(&s.id)? {
+                return Ok(Some("turn_running"));
+            }
+            account_session_ids.push(s.id.clone());
+        }
+        let pending = db.list_session_tool_approvals(None, Some("pending"), &now_ts)?;
+        if pending
+            .iter()
+            .any(|row| account_session_ids.iter().any(|sid| sid == &row.session_id))
+        {
+            return Ok(Some("approval_pending"));
+        }
+        Ok(None)
+    })
+    .await;
+
+    match blocking_reason {
+        Ok(Some(reason)) => {
+            return json_response_opts(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": {
+                        "code": "account_switch_blocked",
+                        "message": "이 계정에 진행 중인 작업 또는 승인 대기가 있어 로그아웃을 보류했습니다",
+                        "blockReason": reason,
+                    }
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+        Ok(None) => {}
+        Err(err) => return db_error_response(err, b1),
+    }
+
+    let probe_env = SetupProbeEnv::for_production(ctx.data_dir);
+    let (provider_gen, mut logged_out_snapshot) = match provider {
+        SupportedProvider::Claude => {
+            match crate::providers::claude_auth::logout_claude_isolated_account(
+                &acc,
+                ctx.data_dir,
+                &probe_env,
+            )
+            .await
+            {
+                Ok(logged_out) => (
+                    Some(logged_out.auth_generation as i64),
+                    AccountProbeSnapshot::needs_login(
+                        None,
+                        None,
+                        "Claude Code 로그인이 필요합니다".to_string(),
+                    ),
+                ),
+                Err(crate::providers::claude_auth::ClaudeLogoutError::Unsupported(msg)) => {
+                    return json_error_opts(
+                        StatusCode::CONFLICT,
+                        "account_logout_unsupported",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+                Err(
+                    crate::providers::claude_auth::ClaudeLogoutError::NotInstalled(msg)
+                    | crate::providers::claude_auth::ClaudeLogoutError::Failed(msg),
+                ) => {
+                    return json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "account_logout_failed",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+            }
+        }
+        SupportedProvider::Codex => {
+            let isolated =
+                acc.get("profileIsolation").and_then(Value::as_str) == Some("isolated_dir");
+            let profile_dir = if isolated {
+                match ensure_isolated_profile_dir(ctx.data_dir, &acc) {
+                    Ok(dir) => dir,
+                    Err(err) => return profile_dir_error_response(err, ctx),
+                }
+            } else {
+                None
+            };
+            let Some(bin) = find_executable(
+                SupportedProvider::Codex.descriptor().binary_name,
+                &probe_env,
+            ) else {
+                return json_error_opts(
+                    StatusCode::CONFLICT,
+                    "account_logout_unsupported",
+                    "Codex CLI가 설치되지 않아 개별 로그아웃을 실행할 수 없습니다",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            };
+            let req = crate::providers::codex_auth::CodexProbeRequest {
+                bin: &bin,
+                data_dir: ctx.data_dir,
+                account_id: &id,
+                isolated,
+                profile_dir: profile_dir.as_deref(),
+                probe_env: &probe_env,
+                previous_bound: None,
+            };
+            let Some(exclusive_guard) = codex_exclusive_guard.as_ref() else {
+                return json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "account_logout_failed",
+                    "Missing exclusive Codex logout guard",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            };
+            match crate::providers::codex_auth::global_codex_coordinator()
+                .logout_account_with_lock(&req, exclusive_guard)
+                .await
+            {
+                Ok(result) => (
+                    Some(result.auth_generation),
+                    AccountProbeSnapshot {
+                        auth_state: "needs_login".to_string(),
+                        last_checked_at: now_iso(),
+                        error_message: Some(
+                            "Codex 로그아웃이 완료되었습니다. 다시 로그인하세요".to_string(),
+                        ),
+                        verification_state: Some(result.verification_state.as_str().to_string()),
+                        isolation_status: Some(
+                            crate::providers::codex_auth::CodexIsolationStatus::IsolatedVerified
+                                .as_str()
+                                .to_string(),
+                        ),
+                        identity_source: Some(
+                            crate::providers::codex_auth::CodexIdentitySource::None
+                                .as_str()
+                                .to_string(),
+                        ),
+                        auth_generation: Some(result.auth_generation),
+                        failure_class: Some(
+                            crate::providers::codex_auth::CodexAuthFailureClass::CliAuthExpired
+                                .as_str()
+                                .to_string(),
+                        ),
+                        ..AccountProbeSnapshot::default()
+                    },
+                ),
+                Err(crate::providers::codex_auth::CodexLogoutError::Unsupported(msg)) => {
+                    return json_error_opts(
+                        StatusCode::CONFLICT,
+                        "account_logout_unsupported",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+                Err(crate::providers::codex_auth::CodexLogoutError::Failed(msg)) => {
+                    return json_error_opts(
+                        StatusCode::BAD_GATEWAY,
+                        "account_logout_failed",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+            }
+        }
+        other => {
+            let profile_dir = match ensure_isolated_profile_dir(ctx.data_dir, &acc) {
+                Ok(dir) => dir,
+                Err(err) => return profile_dir_error_response(err, ctx),
+            };
+            let logout_ctx = crate::providers::AccountLogoutContext {
+                data_dir: ctx.data_dir,
+                account_id: &id,
+                account: &acc,
+                profile_dir: profile_dir.as_deref(),
+                probe_env: &probe_env,
+            };
+            match other.logout_isolated_account(&logout_ctx).await {
+                Ok(_) => (
+                    None,
+                    AccountProbeSnapshot::needs_login(None, None, "Account logged out".to_string()),
+                ),
+                Err(crate::providers::AccountLogoutError::Unsupported) => {
+                    return json_error_opts(
+                        StatusCode::CONFLICT,
+                        "account_logout_unsupported",
+                        "Individual official CLI logout is not supported for this provider account",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+                Err(crate::providers::AccountLogoutError::Failed(msg)) => {
+                    return json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "account_logout_failed",
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    );
+                }
+            }
+        }
+    };
+
+    let logout_id = id.clone();
+    let prov_id = provider.id().to_string();
+    let audit_actor = ctx.actor.to_string();
+    let db_gen = match run_db(ctx.db, move |db| {
+        let next_generation = db.bump_provider_account_auth_generation(&logout_id)?;
+        let _ = db.clear_account_from_project_defaults(&logout_id)?;
+        let _ = db.record_account_audit(af_desk_db::AccountAuditInput {
+            actor_kind: &audit_actor,
+            device_id: None,
+            provider: &prov_id,
+            account_id: Some(&logout_id),
+            project_id: None,
+            session_id: None,
+            action: "account_logout",
+            outcome: "allowed",
+            reason_code: None,
+            auth_generation: Some(next_generation),
+        });
+        Ok(next_generation)
+    })
+    .await
+    {
+        Ok(g) => g,
+        Err(err) => return db_error_response(err, b1),
+    };
+    let next_gen = provider_gen.map_or(db_gen, |pg| db_gen.max(pg));
+    ctx.state.auth_checks.invalidate_account(&id, next_gen);
+    ctx.state.usage_cache.invalidate_account(&id);
+    logged_out_snapshot.auth_generation = Some(next_gen);
+    persist_probe_entry(ctx.data_dir, &id, &logged_out_snapshot);
+    json_response_opts(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "accountId": id,
+            "authGeneration": next_gen,
+            "verificationState": logged_out_snapshot.effective_verification_state(),
+        }),
+        ctx.csp_host,
+        ctx.skip_csp,
+    )
 }
 
 fn is_valid_secret_key(key: &str) -> bool {

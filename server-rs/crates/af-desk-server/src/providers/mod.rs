@@ -8,6 +8,7 @@ pub mod claude;
 pub mod claude_auth;
 pub mod claude_isolation;
 pub mod codex;
+pub mod codex_auth;
 pub mod contract;
 pub mod drivers;
 pub mod live_progress;
@@ -72,7 +73,7 @@ macro_rules! supported_providers {
             }
 
             pub const fn supports_individual_logout(self) -> bool {
-                matches!(self, SupportedProvider::Claude)
+                matches!(self, SupportedProvider::Claude | SupportedProvider::Codex)
                     || self.multi_account_capabilities().individual_logout
             }
 

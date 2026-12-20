@@ -79,7 +79,7 @@ exit 0
 
       await api("POST", "/setup/complete", {});
       await api("PATCH", "/settings", {
-        appearance: { language: "ko" },
+        appearance: { language: "ko", theme: "dark" },
         providers: {
           allowlist: ALLOWED_MODELS.map((model) => ({
             provider: "codex",
@@ -96,6 +96,7 @@ exit 0
 
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(server.launchUrl, { waitUntil: "networkidle" });
+      await expect(page.locator("html")).toHaveClass(/\bdark\b/);
       if (theme === "light") {
         const lightBtn = (await openSidebarActions(page)).getByRole("button", {
           name: /라이트 테마|Light theme/i,
@@ -103,8 +104,6 @@ exit 0
         await expect(lightBtn).toBeVisible({ timeout: 10000 });
         await lightBtn.click();
         await expect(page.locator("html")).not.toHaveClass(/\bdark\b/);
-      } else {
-        await expect(page.locator("html")).toHaveClass(/\bdark\b/);
       }
 
       const measure = async () =>
@@ -143,10 +142,12 @@ exit 0
           );
           const frameStyle = frame ? getComputedStyle(frame) : null;
           const frameRect = frame ? frame.getBoundingClientRect() : null;
-          const fieldset = document.querySelector<HTMLElement>("fieldset");
+          const fieldset = document.querySelector<HTMLElement>(
+            "[data-testid='new-session'] fieldset:has(textarea)",
+          );
           const fieldsetStyle = fieldset ? getComputedStyle(fieldset) : null;
           const fieldsetRect = fieldset ? fieldset.getBoundingClientRect() : null;
-          const ta = document.querySelector<HTMLElement>("textarea");
+          const ta = fieldset?.querySelector<HTMLElement>("textarea");
           const taRect = ta ? ta.getBoundingClientRect() : null;
           const wrapper = fieldset?.parentElement?.parentElement ?? null;
           const wrapperStyle = wrapper ? getComputedStyle(wrapper) : null;
@@ -370,6 +371,7 @@ exit 0
             retryButton.click(),
           ]);
           expect(policyEvalResp.status()).toBeLessThan(400);
+          await expect(retryButton).toBeEnabled();
 
           const afterRetryMetrics = await measure();
           expect(afterRetryMetrics.overflowX).toBeLessThanOrEqual(0);

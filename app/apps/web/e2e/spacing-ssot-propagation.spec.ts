@@ -19,7 +19,9 @@ async function authenticate(page: Page) {
 async function finishAnimations(page: Page) {
   await page.evaluate(() => {
     for (const anim of document.getAnimations()) {
-      anim.finish();
+      if (anim.playbackRate > 0 && Number.isFinite(anim.effect?.getComputedTiming().endTime)) {
+        anim.finish();
+      }
     }
   });
 }
