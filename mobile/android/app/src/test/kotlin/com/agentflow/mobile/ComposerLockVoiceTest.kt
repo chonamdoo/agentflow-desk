@@ -2,17 +2,23 @@ package com.agentflow.mobile
 
 import android.app.Activity
 import android.content.Intent
+import android.os.Bundle
 import android.os.Looper
+import android.speech.SpeechRecognizer
 import androidx.compose.runtime.MutableLongState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.text.AnnotatedString
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.ui.components.AndroidSpeechBackend
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.VoiceInputController
@@ -42,6 +48,11 @@ class ComposerLockVoiceTest {
     private var backend = AndroidSpeechBackend.INTENT_ACTIVITY
     private var speechLaunches = 0
     private var permissionRequests = 0
+    private var draft by mutableStateOf("")
+    private var running by mutableStateOf(false)
+    private var taskStops = 0
+    private val sent = mutableListOf<String>()
+    private var deferEdit = false
     private val voice = controller()
 
     private fun controller(
@@ -49,8 +60,11 @@ class ComposerLockVoiceTest {
         locked: Boolean = false,
     ) = VoiceInputController(
         context = RuntimeEnvironment.getApplication(),
-        readCurrentText = { "" },
-        emitText = { emitted += it },
+        readCurrentText = { draft },
+        emitText = {
+            emitted += it
+            if (!deferEdit) draft = it
+        },
         launchPermissionRequest = { permissionRequests += 1 },
         launchSpeechIntent = { speechLaunches += 1 },
         savedPendingIntentToken = pending,
@@ -61,21 +75,130 @@ class ComposerLockVoiceTest {
         locked = locked,
     )
 
-    private fun show() {
+    private fun show(attachments: List<ChatAttachmentDraft> = emptyList()) {
         compose.setContent {
             AgentFlowTheme(darkTheme = false) {
                 UnifiedChatComposer(
-                    value = "",
+                    value = draft,
                     placeholder = "",
-                    canSend = false,
+                    canSend = draft.isNotBlank(),
                     isSending = false,
                     onEdit = { emitted += it },
-                    onSend = {},
+                    onSend = { sent += draft },
+                    attachments = attachments,
+                    isRunning = running,
+                    onStop = { taskStops += 1 },
                     enabled = enabled,
                     voiceController = voice,
                 )
             }
         }
+    }
+
+    @Test
+    fun toolbarCancelKeepsDraftAndAttachmentAndIgnoresLateResult() {
+        draft = "기존 초안"
+        show(listOf(ChatAttachmentDraft(id = "item", name = "spec.png", mimeType = "image/png", dataBase64 = "AA==", sizeBytes = 1L)))
+        compose.runOnIdle { voice.toggleListening() }
+        compose.onNodeWithTag("composer-primary-action").assertDoesNotExist()
+        compose.onNodeWithTag("composer-voice-send").performClick()
+        compose.onNodeWithTag("composer-voice-finishing").assertIsDisplayed()
+        compose.onNodeWithTag("composer-voice-cancel").performClick()
+        compose.runOnIdle { voice.onSpeechIntentSpoken(Activity.RESULT_OK, "늦은 결과") }
+        compose.onNodeWithText("spec.png").assertIsDisplayed()
+        compose.onNodeWithTag("composer-primary-action").assertIsDisplayed()
+        assertEquals("기존 초안", draft)
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun toolbarSendWaitsForFinalTextAndFiresOnlyOnce() {
+        show()
+        compose.runOnIdle { voice.toggleListening() }
+        compose.onNodeWithTag("composer-voice-send").performClick()
+        compose.onNodeWithTag("composer-voice-send").assertDoesNotExist()
+        compose.runOnIdle {
+            assertTrue(sent.isEmpty())
+            voice.finishDictation(send = false)
+            voice.onSpeechIntentSpoken(Activity.RESULT_OK, "최종 결과")
+            voice.onSpeechIntentSpoken(Activity.RESULT_OK, "중복 결과")
+        }
+        compose.waitForIdle()
+        assertEquals(listOf("최종 결과"), sent)
+        assertEquals(listOf("최종 결과"), emitted)
+    }
+
+    @Test
+    fun toolbarTaskStopDoesNotCancelVoiceAndRecordingStopDoesNotSend() {
+        draft = "초안"
+        running = true
+        show()
+        compose.runOnIdle { voice.toggleListening() }
+        compose.onNodeWithTag("composer-voice-send").assertDoesNotExist()
+        compose.onNodeWithTag("composer-voice-task-stop").performClick()
+        compose.onNodeWithTag("composer-voice-stop").performClick()
+        compose.onNodeWithTag("composer-voice-task-stop").assertIsDisplayed()
+        compose.runOnIdle {
+            voice.finishDictation(send = true)
+            voice.onSpeechIntentSpoken(Activity.RESULT_OK, "확정")
+        }
+        compose.waitForIdle()
+        assertEquals(1, taskStops)
+        assertEquals("초안 확정", draft)
+        assertTrue(sent.isEmpty())
+    }
+
+    @Test
+    fun delayedDraftEchoNeverSendsTheOldText() {
+        deferEdit = true
+        draft = "수정 전"
+        show()
+        compose.runOnIdle { voice.toggleListening() }
+        compose.onNodeWithTag("composer-voice-send").performClick()
+        compose.runOnIdle { voice.onSpeechIntentSpoken(Activity.RESULT_OK, "최종") }
+        compose.runOnIdle {
+            assertTrue(sent.isEmpty())
+            draft = emitted.single()
+        }
+        compose.waitForIdle()
+        assertEquals(listOf("수정 전 최종"), sent)
+    }
+
+    @Test
+    fun speechServiceDoesNotWritePartialTextAndWaitsForFinalResult() {
+        backend = AndroidSpeechBackend.NETWORK_SERVICE
+        draft = "최초"
+        show()
+        compose.runOnIdle { voice.toggleListening() }
+        shadowOf(Looper.getMainLooper()).idle()
+        val engine = shadowOf(ShadowSpeechRecognizer.getLatestSpeechRecognizer())
+        fun transcript(text: String) = Bundle().apply {
+            putStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION, arrayListOf(text))
+        }
+        compose.runOnIdle { engine.triggerOnPartialResults(transcript("부분")) }
+        assertEquals("최초", draft)
+        assertTrue(emitted.isEmpty())
+        compose.onNodeWithTag("composer-voice-send").performClick()
+        compose.onNodeWithTag("composer-voice-finishing").assertIsDisplayed()
+        compose.runOnIdle { engine.triggerOnResults(transcript("최종")) }
+        compose.waitForIdle()
+        assertEquals(listOf("최초 최종"), sent)
+        assertTrue(engine.isDestroyed)
+    }
+
+    @Test
+    fun timeoutAndEmptyResultNeverSendDraft() {
+        draft = "초안"
+        voice.toggleListening()
+        voice.finishDictation(send = true)
+        voice.expireFinish()
+        assertTrue(voice.state is VoiceInputState.Error)
+        voice.onSpeechIntentSpoken(Activity.RESULT_OK, "늦은 결과")
+        voice.toggleListening()
+        voice.finishDictation(send = true)
+        voice.onSpeechIntentSpoken(Activity.RESULT_OK, " ")
+        assertTrue(emitted.isEmpty())
+        assertNull(voice.pendingSend)
     }
 
     @Test

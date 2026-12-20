@@ -82,10 +82,11 @@ private final class StubVoiceAuthorizationProvider: VoiceAuthorizationProviding,
     }
 }
 
-private final class StubVoiceAudioPipeline: VoiceAudioPipelineProviding, @unchecked Sendable {
+private final class StubVoiceAudioPipeline: VoiceAudioPipelineProviding, VoiceAudioFinishing, @unchecked Sendable {
     struct State {
         var startCount: Int = 0
         var stopCount: Int = 0
+        var finishCount: Int = 0
         var activeToken: UInt64?
         var failure: Error?
         var onTranscript: (@Sendable (String, Bool, UInt64) -> Void)?
@@ -115,6 +116,14 @@ private final class StubVoiceAudioPipeline: VoiceAudioPipelineProviding, @unchec
         }
         if let error {
             throw error
+        }
+    }
+
+    var finishCount: Int { box.withLock { $0.finishCount } }
+
+    func finishAsync(expectedToken: UInt64) {
+        box.withLock { state in
+            if expectedToken == state.activeToken { state.finishCount += 1 }
         }
     }
 
@@ -234,6 +243,62 @@ private final class SuspendedStartVoiceAudioPipeline: VoiceAudioPipelineProvidin
 }
 
 final class ComposerVoiceTests: XCTestCase {
+    @MainActor
+    func testToolbarWaitsForFinalTextAndOnlySendsOnceOnExplicitSend() async {
+        for send in [false, true] {
+            let auth = StubVoiceAuthorizationProvider(speech: .granted, microphone: .granted)
+            let pipeline = StubVoiceAudioPipeline()
+            let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline)
+            var draft = "기존 초안"
+            controller.toggleListening(currentText: draft, includePartialResults: false) { draft = $0 }
+            for _ in 0..<30 where !controller.state.isListening { await Task.yield() }
+            pipeline.emitTranscript("중간", isFinal: false, sequence: 1)
+            for _ in 0..<20 where controller.state != .listening(partialText: "중간") { await Task.yield() }
+            XCTAssertEqual(controller.state, .listening(partialText: "중간"))
+            XCTAssertEqual(draft, "기존 초안")
+            controller.finishDictation(send: send)
+            controller.finishDictation(send: !send)
+            XCTAssertEqual(pipeline.finishCount, 1)
+            XCTAssertTrue(controller.isFinishing)
+            XCTAssertNil(controller.pendingSend)
+            pipeline.emitTranscript("최종", isFinal: true, sequence: 2)
+            for _ in 0..<30 where controller.isFinishing { await Task.yield() }
+            XCTAssertEqual(draft, "기존 초안 최종")
+            XCTAssertFalse(controller.isFinishing)
+            XCTAssertEqual(controller.consumeSend(currentText: draft), send)
+            XCTAssertFalse(controller.consumeSend(currentText: draft))
+        }
+    }
+
+    @MainActor
+    func testToolbarCancellationErrorEditAndEmptyResultNeverSubmitDraft() async {
+        for event in ["cancel", "error", "manual", "empty", "background"] {
+            let auth = StubVoiceAuthorizationProvider(speech: .granted, microphone: .granted)
+            let pipeline = StubVoiceAudioPipeline()
+            let controller = ComposerVoiceController(authorizationProvider: auth, pipeline: pipeline)
+            var draft = "초안"
+            controller.toggleListening(currentText: draft, includePartialResults: false) { draft = $0 }
+            for _ in 0..<30 where !controller.state.isListening { await Task.yield() }
+            controller.finishDictation(send: true)
+            XCTAssertTrue(controller.isFinishing)
+            switch event {
+            case "manual":
+                draft = "직접 수정"
+                controller.handleManualEdit(updatedText: draft)
+            case "error": pipeline.emitError(domain: "Voice", code: 42)
+            case "empty": pipeline.emitTranscript("  ", isFinal: true, sequence: 1)
+            case "background": controller.handleAudioSessionEvent(.didEnterBackground)
+            default: controller.stopListening()
+            }
+            for _ in 0..<30 where controller.isFinishing { await Task.yield() }
+            XCTAssertFalse(controller.isFinishing)
+            pipeline.emitTranscript("늦은 결과", isFinal: true, sequence: 2)
+            await Task.yield()
+            XCTAssertEqual(draft, event == "manual" ? "직접 수정" : "초안")
+            XCTAssertNil(controller.pendingSend)
+        }
+    }
+
     func testTranscriptMergerPreservesPrefixAndSeparatesCleanly() {
         XCTAssertEqual(VoiceTranscriptMerger.merge(prefix: "", spoken: "안녕"), "안녕")
         XCTAssertEqual(VoiceTranscriptMerger.merge(prefix: "   ", spoken: "  오늘 요약해 줘  "), "오늘 요약해 줘")

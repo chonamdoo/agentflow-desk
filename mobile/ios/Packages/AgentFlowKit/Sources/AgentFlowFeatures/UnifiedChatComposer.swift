@@ -406,9 +406,6 @@ struct UnifiedChatComposer: View {
             }
 
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                if voiceController.state.isListening {
-                    VoiceListeningStrip(onStop: { voiceController.stopListening() })
-                }
 
                 if let replyTargetConfig, !inRoom || (replyTargetConfig.visibilityMemberCount ?? 0) > 0 {
                     HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
@@ -510,29 +507,40 @@ struct UnifiedChatComposer: View {
                         .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
                 }
 
-                ComposerActionRow(
-                    showTools: hasTools,
-                    toolsID: attachments != nil ? "composer-plus" : "home-composer-plus",
-                    onTools: {
-                        isFocused.wrappedValue = false
-                        showingTools = true
-                    },
-                    model: modelConfig
-                ) {
-                    if inRoom, let replyTargetConfig {
-                        replyTargetMenu(replyTargetConfig, palette: palette)
-                    } else if modelConfig == nil, let model = projectModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
-                        Text(model)
-                            .font(AgentFlowFont.ui)
-                            .foregroundStyle(palette.fg)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .accessibilityLabel("프로젝트 기본 모델")
-                            .accessibilityValue(model)
-                            .accessibilityIdentifier("project-default-model")
+                if voiceController.state.isListening {
+                    ComposerVoiceToolbar(
+                        finishing: voiceController.isFinishing,
+                        running: isRunning || isStopping,
+                        stopping: isStopping,
+                        onCancel: { voiceController.stopListening() },
+                        onFinish: { send in voiceController.finishDictation(send: send && !isRunning && !isStopping) },
+                        onStop: onStop
+                    )
+                } else {
+                    ComposerActionRow(
+                        showTools: hasTools,
+                        toolsID: attachments != nil ? "composer-plus" : "home-composer-plus",
+                        onTools: {
+                            isFocused.wrappedValue = false
+                            showingTools = true
+                        },
+                        model: modelConfig
+                    ) {
+                        if inRoom, let replyTargetConfig {
+                            replyTargetMenu(replyTargetConfig, palette: palette)
+                        } else if modelConfig == nil, let model = projectModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+                            Text(model)
+                                .font(AgentFlowFont.ui)
+                                .foregroundStyle(palette.fg)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .accessibilityLabel("프로젝트 기본 모델")
+                                .accessibilityValue(model)
+                                .accessibilityIdentifier("project-default-model")
+                        }
+                    } primary: {
+                        primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
                     }
-                } primary: {
-                    primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u2 + AgentFlowBorder.hairline)
@@ -610,6 +618,17 @@ struct UnifiedChatComposer: View {
         }
         .composerToolPresentation(isPresented: $showingTools, onDismiss: performTool) {
             inputTools(palette: palette, inRoom: inRoom)
+        }
+        .onChange(of: voiceController.pendingSend) { _, pending in
+            guard pending != nil, voiceController.consumeSend(currentText: text),
+                  canSend, canEditDraft, !isRunning, !isStopping, scenePhase == .active else { return }
+            onSubmit()
+        }
+        .onChange(of: canEditDraft) { _, enabled in
+            if !enabled { voiceController.stopListening() }
+        }
+        .onChange(of: isRunning || isStopping) { _, busy in
+            if busy { voiceController.discardSend() }
         }
         .onChange(of: scenePhase) { _, newPhase in
             if VoiceLifecyclePolicy.shouldStop(for: newPhase, state: voiceController.state) {
@@ -833,7 +852,7 @@ struct UnifiedChatComposer: View {
             if case .file = pendingTool { showFileImporter = true }
         case .voice:
             guard canUseVoice else { return }
-            voiceController.toggleListening(currentText: text) { text = $0 }
+            voiceController.toggleListening(currentText: text, includePartialResults: false) { text = $0 }
         case .recall:
             guard !isInputDisabled else { return }
             onRecallQuote?()
@@ -1054,6 +1073,10 @@ struct UnifiedChatComposer: View {
     }
 
     private func submitWithVoiceStop() {
+        if voiceController.state.isActive {
+            if !isRunning && !isStopping { voiceController.finishDictation(send: true) }
+            return
+        }
         guard canSend else { return }
         voiceController.stopListening()
         onSubmit()

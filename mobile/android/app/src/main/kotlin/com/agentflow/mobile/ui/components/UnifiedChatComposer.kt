@@ -153,7 +153,10 @@ internal fun UnifiedChatComposer(
         onEdit = onEdit,
         enabled = enabled,
     )
-    SideEffect { activeVoice.setLocked(!enabled) }
+    SideEffect {
+        activeVoice.setLocked(!enabled || isSending)
+        if (isRunning || isStopping) activeVoice.discardSend()
+    }
     val cardShape = RoundedCornerShape(AgentFlowComponentSize.composerRadius)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -222,9 +225,32 @@ internal fun UnifiedChatComposer(
         animationSpec = AgentFlowMotion.springSpec(),
         label = "unified-send-scale",
     )
-    val handleSend = {
-        activeVoice.stopListening()
-        onSend()
+    LaunchedEffect(activeVoice, activeVoice.finishing) {
+        if (activeVoice.finishing) {
+            kotlinx.coroutines.delay(12_000)
+            activeVoice.expireFinish()
+        }
+    }
+    LaunchedEffect(activeVoice, activeVoice.pendingSend, value) {
+        val expected = activeVoice.pendingSend ?: return@LaunchedEffect
+        if (expected != value) {
+            kotlinx.coroutines.delay(2_000)
+            if (activeVoice.pendingSend == expected) activeVoice.discardSend()
+            return@LaunchedEffect
+        }
+        if (activeVoice.consumeSend(value) &&
+            enabled && canSend && !isRunning && !isStopping && !isSending && !isComposingNow
+        ) {
+            onSend()
+        }
+    }
+    val handleSend: () -> Unit = {
+        if (activeVoice.state.isListening) {
+            if (!isRunning && !isStopping) activeVoice.finishDictation(send = true)
+        } else {
+            activeVoice.stopListening()
+            onSend()
+        }
     }
     val handleStop: () -> Unit = {
         activeVoice.stopListening()
@@ -301,12 +327,6 @@ internal fun UnifiedChatComposer(
                     recallContextSlot()
                 }
             }
-            VoiceListeningStrip(
-                visible = activeVoice.state.isListening,
-                onStop = activeVoice::stopListening,
-                modifier = Modifier.padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1u),
-            )
-
             if (attachments.isNotEmpty()) {
                 Row(
                     modifier = Modifier
@@ -410,7 +430,18 @@ internal fun UnifiedChatComposer(
                         modifier = Modifier.fillMaxWidth().testTag("composer-context-row"),
                         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    ) toolbar@{
+                        if (activeVoice.state.isListening) {
+                            VoiceToolbar(
+                                finishing = activeVoice.finishing,
+                                running = isRunning || isStopping,
+                                stopping = isStopping,
+                                onCancel = activeVoice::stopListening,
+                                onFinish = activeVoice::finishDictation,
+                                onStop = onStop,
+                            )
+                            return@toolbar
+                        }
                         ComposerTools(
                             source = source,
                             sessionId = usageSessionId,
