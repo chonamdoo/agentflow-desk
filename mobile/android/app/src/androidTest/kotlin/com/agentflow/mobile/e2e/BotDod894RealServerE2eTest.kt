@@ -225,6 +225,8 @@ class BotDod894RealServerE2eTest {
             composeRule.onNodeWithTag("composer-voice-mic").performTouchInput { click() }
             composeRule.waitForIdle()
             composeRule.onAllNodesWithText("듣고 있어요…").assertCountEquals(0)
+            composeRule.onAllNodesWithTag("composer-voice-cancel").assertCountEquals(0)
+            composeRule.onAllNodesWithTag("composer-voice-send").assertCountEquals(0)
             composeRule.onAllNodesWithTag("composer-voice-banner").assertCountEquals(0)
             Espresso.pressBack()
             composeRule.waitForIdle()

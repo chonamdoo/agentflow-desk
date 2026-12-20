@@ -31,6 +31,14 @@ const ROOT: &str = "/api/personal-connections/";
 pub(crate) const WORKFLOW_PERMISSION: &str = "/api/personal-connections/workflow-permission";
 pub(crate) const READ: &str = "/api/personal-connections/read";
 pub(crate) const WEB_READ: &str = "/api/personal-connections/web";
+pub(crate) const HANDOFF_START: &str = "/api/personal-connections/handoff/start";
+pub(crate) const HANDOFF_CLAIM: &str = "/api/personal-connections/handoff/claim";
+pub(crate) const HANDOFF_INPUT: &str = "/api/personal-connections/handoff/input";
+pub(crate) const HANDOFF_COMPLETE: &str = "/api/personal-connections/handoff/complete";
+pub(crate) const HANDOFF_CANCEL: &str = "/api/personal-connections/handoff/cancel";
+pub(crate) const HANDOFF_READ: &str = "/api/personal-connections/handoff/read";
+pub(crate) const HANDOFF_END_TASK: &str = "/api/personal-connections/handoff/end-task";
+pub(crate) const HANDOFF_LOGOUT: &str = "/api/personal-connections/handoff/logout";
 const MAX_BODY: usize = 64 * 1024;
 
 pub(crate) const MANAGEMENT: &str = "/api/personal-connections/management";
@@ -51,14 +59,36 @@ pub(crate) fn revoke_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
     identifier(id).then_some(id)
 }
 
+pub(crate) fn handoff_session_id<'a>(method: &Method, path: &'a str) -> Option<&'a str> {
+    if *method != Method::GET {
+        return None;
+    }
+    let id = path.strip_prefix(ROOT)?.strip_prefix("handoff/sessions/")?;
+    identifier(id).then_some(id)
+}
+
 pub(crate) fn reject_path(method: &Method, raw: &str, path: &str) -> bool {
     (raw.starts_with(ROOT) || path.starts_with(ROOT))
         && (raw != path
-            || !((*method == Method::POST && matches!(path, READ | slack::LINK | WEB_READ))
+            || !((*method == Method::POST
+                && matches!(
+                    path,
+                    READ | slack::LINK
+                        | WEB_READ
+                        | HANDOFF_START
+                        | HANDOFF_CLAIM
+                        | HANDOFF_INPUT
+                        | HANDOFF_COMPLETE
+                        | HANDOFF_CANCEL
+                        | HANDOFF_READ
+                        | HANDOFF_END_TASK
+                        | HANDOFF_LOGOUT
+                ))
                 || (*method == Method::PUT && matches!(path, WORKFLOW_PERMISSION | chat::GRANT))
                 || device::matches(method, path)
                 || actions::matches_known_path(method, path)
                 || crate::routes_batch3::personal_management::matches(method, path)
+                || handoff_session_id(method, path).is_some()
                 || revoke_id(method, path).is_some()))
 }
 
@@ -80,6 +110,7 @@ pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<B
         );
     }
     let state = ctx.state.clone();
+    let id_for_web = id.to_owned();
     let id = id.to_owned();
     let vault = ctx.state.vault();
     let result = run_db(ctx.db, move |db| {
@@ -89,6 +120,11 @@ pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<B
                 code: "personal_connection_not_found",
                 message: "Connection not found".into(),
             })?;
+        if let Some(web_row) =
+            db.mark_personal_web_session_status(&owner, &id_for_web, "revoked")?
+        {
+            return Ok(RevokeOutcome::WebSession(Box::new(web_row)));
+        }
         let mut imap_source = db.personal_connection_imap_source(&owner, &id)?;
         if db.revoke_personal_connection(&owner, &id)? {
             state.personal_reads.clear_connection(&id);
@@ -122,11 +158,35 @@ pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<B
             }
             db.finish_personal_cleanup(&owner, &id)?;
         }
-        Ok(imap_source)
+        Ok(RevokeOutcome::Connector(imap_source))
     })
     .await;
     match result {
-        Ok(Some((_, imap_host))) => json_response_opts(
+        Ok(RevokeOutcome::WebSession(web_row)) => {
+            if let Some(manager) = ctx.state.live_browser() {
+                manager
+                    .invalidate_active_handoffs_for_account(
+                        &web_row.owner,
+                        &web_row.origin,
+                        &web_row.account_id,
+                    )
+                    .await;
+                manager.wipe_web_session_runtime(&web_row.session_id).await;
+            }
+            json_response_opts(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "revoked": true,
+                    "localSessionWiped": true,
+                    "profileDeleted": true,
+                    "remoteLogoutSupported": false,
+                    "remoteLoggedOut": false,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        Ok(RevokeOutcome::Connector(Some((_, imap_host)))) => json_response_opts(
             StatusCode::OK,
             &serde_json::json!({
                 "revoked": true,
@@ -136,7 +196,7 @@ pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<B
             ctx.csp_host,
             ctx.skip_csp,
         ),
-        Ok(None) => json_response_opts(
+        Ok(RevokeOutcome::Connector(None)) => json_response_opts(
             StatusCode::OK,
             &serde_json::json!({"revoked":true}),
             ctx.csp_host,
@@ -153,6 +213,11 @@ pub(crate) async fn revoke(id: &str, ctx: &Batch3Context<'_>) -> Response<Full<B
             "Retry connection cleanup",
         ),
     }
+}
+
+enum RevokeOutcome {
+    WebSession(Box<af_desk_db::personal_web_sessions::PersonalWebSessionRow>),
+    Connector(Option<(String, String)>),
 }
 
 #[derive(Deserialize)]

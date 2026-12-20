@@ -1341,6 +1341,37 @@ pub async fn try_handle_batch3_with_headers(
     if *method == Method::POST && decoded_path == crate::personal_connections::WEB_READ {
         return Some(crate::features::browser_live::public_read::handle_public_web_read(ctx).await);
     }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_START {
+        return Some(crate::features::browser_live::handoff::handle_handoff_start(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_CLAIM {
+        return Some(crate::features::browser_live::handoff::handle_handoff_claim(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_INPUT {
+        return Some(crate::features::browser_live::handoff::handle_handoff_input(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_COMPLETE {
+        return Some(crate::features::browser_live::handoff::handle_handoff_complete(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_CANCEL {
+        return Some(crate::features::browser_live::handoff::handle_handoff_cancel(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_READ {
+        return Some(crate::features::browser_live::handoff::handle_handoff_read(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_END_TASK {
+        return Some(crate::features::browser_live::handoff::handle_handoff_end_task(ctx).await);
+    }
+    if *method == Method::POST && decoded_path == crate::personal_connections::HANDOFF_LOGOUT {
+        return Some(crate::features::browser_live::handoff::handle_handoff_logout(ctx).await);
+    }
+    if let Some(session_id) = crate::personal_connections::handoff_session_id(method, decoded_path)
+    {
+        return Some(
+            crate::features::browser_live::handoff::handle_handoff_session_status(session_id, ctx)
+                .await,
+        );
+    }
     if let Some(resp) =
         crate::personal_connections::device::try_handle(method, decoded_path, ctx).await
     {

@@ -18,6 +18,10 @@ pub const MAX_EXTRACTED_ITEMS: usize = 100;
 pub const MAX_FIELD_VALUE_LEN: usize = 2048;
 pub const MAX_RATE_LIMIT_CALLS: u32 = 1000;
 pub const MAX_RATE_LIMIT_WINDOW_SECS: u64 = 86_400;
+pub const DEFAULT_SESSION_TTL_SECS: u64 = 3_600;
+pub const MAX_SESSION_TTL_SECS: u64 = 7 * 86_400;
+pub const DEFAULT_HANDOFF_TIMEOUT_SECS: u64 = 300;
+pub const MAX_HANDOFF_TIMEOUT_SECS: u64 = 900;
 
 const MUTATING_ACTIONS: [&str; 12] = [
     "browser_click",
@@ -93,6 +97,31 @@ pub struct ExtractedFieldSchema {
     pub max_items: usize,
 }
 
+fn default_session_ttl_secs() -> u64 {
+    DEFAULT_SESSION_TTL_SECS
+}
+
+fn default_handoff_timeout_secs() -> u64 {
+    DEFAULT_HANDOFF_TIMEOUT_SECS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebHandoffSitePolicy {
+    pub enabled: bool,
+    pub account_identity_selector: String,
+    #[serde(default)]
+    pub login_path_patterns: Vec<String>,
+    #[serde(default)]
+    pub allow_session_retention: bool,
+    #[serde(default = "default_session_ttl_secs")]
+    pub max_session_ttl_secs: u64,
+    #[serde(default = "default_handoff_timeout_secs")]
+    pub handoff_timeout_secs: u64,
+    #[serde(default)]
+    pub remote_logout_path: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublicSitePolicy {
@@ -104,6 +133,8 @@ pub struct PublicSitePolicy {
     pub rate_limit: SiteRateLimit,
     #[serde(default)]
     pub automation_allowed: bool,
+    #[serde(default)]
+    pub handoff: Option<WebHandoffSitePolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -355,7 +386,49 @@ pub fn validate_public_site_policy(
             });
         }
     }
+    if let Some(handoff) = &site.handoff {
+        validate_handoff_site_policy(handoff)?;
+    }
     Ok(canonical_origin)
+}
+
+pub fn validate_handoff_site_policy(
+    handoff: &WebHandoffSitePolicy,
+) -> Result<(), PublicReadPolicyError> {
+    if !is_valid_selector(&handoff.account_identity_selector) {
+        return Err(PublicReadPolicyError::InvalidSitePolicy {
+            reason: "invalid_handoff_account_selector",
+        });
+    }
+    if handoff.login_path_patterns.len() > MAX_PATH_PATTERNS
+        || !handoff
+            .login_path_patterns
+            .iter()
+            .all(|p| is_valid_path_pattern(p))
+    {
+        return Err(PublicReadPolicyError::InvalidSitePolicy {
+            reason: "invalid_handoff_login_path_patterns",
+        });
+    }
+    if handoff.max_session_ttl_secs == 0 || handoff.max_session_ttl_secs > MAX_SESSION_TTL_SECS {
+        return Err(PublicReadPolicyError::InvalidSitePolicy {
+            reason: "invalid_handoff_session_ttl",
+        });
+    }
+    if handoff.handoff_timeout_secs == 0 || handoff.handoff_timeout_secs > MAX_HANDOFF_TIMEOUT_SECS
+    {
+        return Err(PublicReadPolicyError::InvalidSitePolicy {
+            reason: "invalid_handoff_timeout",
+        });
+    }
+    if let Some(ref logout_path) = handoff.remote_logout_path
+        && !is_valid_path_pattern(logout_path)
+    {
+        return Err(PublicReadPolicyError::InvalidSitePolicy {
+            reason: "invalid_handoff_remote_logout_path",
+        });
+    }
+    Ok(())
 }
 
 pub fn resolve_requested_fields<'a>(

@@ -970,6 +970,7 @@ fn public_read_policy_unit_invariants() {
             window_secs: 60,
         },
         automation_allowed: true,
+        handoff: None,
     };
     assert!(validate_public_site_policy(&site, false).is_err());
     site.extracted_field_schema.empty_state_selector = Some(".empty".to_string());

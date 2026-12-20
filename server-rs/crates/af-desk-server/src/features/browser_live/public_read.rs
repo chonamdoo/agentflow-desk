@@ -395,6 +395,19 @@ async fn execute_public_read(
 ) -> LiveBrowserResult<Response<Full<Bytes>>> {
     let slot = exec.manager.bot_slot(exec.bot_id).await;
     let mut guard = slot.lock().await;
+    if exec
+        .manager
+        .record_blocked_non_owner_input_if_handoff(exec.bot_id)
+    {
+        return Ok(structured_error(
+            exec.ctx,
+            StatusCode::CONFLICT,
+            "handoff_active",
+            "handoff_active",
+            "Public browser read is blocked while owner direct login handoff is active",
+            json!({}),
+        ));
+    }
     let sess = exec.manager.ensure_bot_session(&mut guard).await?;
     if let Err(err) = guard_browser_interaction("RUNNING", sess.active_wall.as_ref()) {
         return Ok(structured_error(

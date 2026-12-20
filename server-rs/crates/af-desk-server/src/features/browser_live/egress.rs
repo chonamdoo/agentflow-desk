@@ -499,4 +499,29 @@ impl LiveChromeProcess {
         let _ = tokio::time::timeout(EXIT_TIMEOUT, self.child.kill()).await;
         let _ = self.profile.remove();
     }
+
+    pub(super) async fn stop_gracefully_and_snapshot<F, E>(mut self, snapshot: F) -> Result<(), E>
+    where
+        F: FnOnce(&Path) -> Result<(), E>,
+    {
+        if tokio::time::timeout(EXIT_TIMEOUT, self.child.wait())
+            .await
+            .is_err()
+        {
+            #[cfg(unix)]
+            if let Some(pid) = self.child.id() {
+                let mut kill = Command::new("/bin/kill");
+                kill.args(["-KILL", "--", &format!("-{pid}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true);
+                let _ = tokio::time::timeout(EXIT_TIMEOUT, kill.status()).await;
+            }
+            let _ = tokio::time::timeout(EXIT_TIMEOUT, self.child.kill()).await;
+        }
+        let result = snapshot(self.profile.path());
+        let _ = self.profile.remove();
+        result
+    }
 }

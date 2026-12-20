@@ -518,6 +518,7 @@ public struct ProjectSessionView: View {
                         get: { state.composerText },
                         set: { store.send(.updateComposer($0)) }
                     ),
+                    voiceContext: [sessionId, state.sessionId, projectId, hostId],
                     placeholder: "프로젝트 대화에 메시지 보내기",
                     compactPlaceholder: "메시지 입력",
                     isSending: state.isSending || isVerifyingQuotes,

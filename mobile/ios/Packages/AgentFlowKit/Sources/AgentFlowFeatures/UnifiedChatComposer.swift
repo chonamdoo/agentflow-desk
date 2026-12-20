@@ -10,6 +10,18 @@ import UIKit
 import AppKit
 #endif
 
+struct VoiceDestination: Equatable {
+    var hostID: String?
+    var baseURL: URL?
+    var pairedGeneration: UInt64?
+    var scope: MobileScope?
+    var directory: WorkspaceClient.ComposerDestination?
+    var sessionID: String?
+    var roomID: String?
+    var reply: RoomReplyTarget?
+    var context: [String?] = []
+}
+
 struct ComposerActionFramePreferenceKey: PreferenceKey {
     static let defaultValue: [String: CGRect] = [:]
 
@@ -104,6 +116,14 @@ enum ComposerLayoutMetrics {
     }
     static let modelLabelMinWidth = buttonTouchTarget * 6
     static let effortPickerMinWidth = buttonTouchTarget * 9
+    static let attachedInset = AgentFlowSpace.u2_5
+    static let attachedTextHeight = inputMinHeight * 3 + AgentFlowSpace.u1
+    static let attachmentGap = AgentFlowSpace.u1 - AgentFlowBorder.hairline
+    static func twoFileLimit(width: CGFloat) -> CGFloat {
+        let sharedWidth = width - attachmentGap * 2 - AgentFlowSpace.u2
+        return max(buttonTouchTarget * 2, sharedWidth / 2)
+    }
+    static let attachedRowHeight = buttonTouchTarget + AgentFlowSpace.u0_5
     static let buttonTextGap: CGFloat = 10
     static let chevronRightInset: CGFloat = AgentFlowSpace.u3
 }
@@ -124,9 +144,7 @@ private struct ComposerTypography: ViewModifier {
     let metrics: ComposerTextMetrics
 
     func body(content: Content) -> some View {
-        let field = content
-            .font(.system(size: metrics.size, weight: .regular))
-            .padding(.horizontal, AgentFlowSpace.u1)
+        let field = content.font(.system(size: metrics.size, weight: .regular))
         if #available(iOS 26, macOS 26, *) {
             field.lineHeight(.exact(points: metrics.lineHeight))
         } else {
@@ -226,6 +244,7 @@ struct UnifiedChatComposer: View {
     private var textMetrics: ComposerTextMetrics { ComposerTextMetrics(size: scaledInputSize) }
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @State private var attachmentWidth = ComposerLayoutMetrics.maxWidth
     @StateObject private var voiceController = ComposerVoiceController()
     private enum InputTool {
         case camera, photos, file, voice, recall, mention, skills
@@ -245,6 +264,7 @@ struct UnifiedChatComposer: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     #endif
     @Binding var text: String
+    let voiceContext: [String?]
     let placeholder: String
     let compactPlaceholder: String?
     private var prompt: String { dynamicTypeSize.isAccessibilitySize ? (compactPlaceholder ?? placeholder) : placeholder }
@@ -279,6 +299,7 @@ struct UnifiedChatComposer: View {
 
     init(
         text: Binding<String>,
+        voiceContext: [String?] = [],
         placeholder: String,
         compactPlaceholder: String? = nil,
         isSending: Bool,
@@ -311,6 +332,7 @@ struct UnifiedChatComposer: View {
         onSubmit: @escaping () -> Void
     ) {
         self._text = text
+        self.voiceContext = voiceContext
         self.placeholder = placeholder
         self.compactPlaceholder = compactPlaceholder
         self.isSending = isSending
@@ -345,6 +367,20 @@ struct UnifiedChatComposer: View {
 
     @Environment(\.composerUsageSource) private var usageSource
 
+    private var voiceDestination: VoiceDestination {
+        VoiceDestination(
+            hostID: usageSource?.profile.id,
+            baseURL: usageSource?.profile.baseURL,
+            pairedGeneration: usageSource?.generation,
+            scope: usageSource?.profile.scope,
+            directory: directoryTarget,
+            sessionID: usageID,
+            roomID: roomUsageID,
+            reply: replyTargetConfig?.selection,
+            context: voiceContext
+        )
+    }
+
     private var usageID: String? {
         ComposerUsageSource.sessionID(for: modelConfig?.target, roomID: roomUsageID)
     }
@@ -373,14 +409,23 @@ struct UnifiedChatComposer: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
-        let shape = RoundedRectangle(cornerRadius: ComposerLayoutMetrics.radius, style: .continuous)
-        let cardFill = palette.composerColors.surface
-        let chipFill = isDark ? palette.s3 : palette.s2
-        let shadowColor = AgentFlowElevation.lift2.shadowColor(isDark: isDark)
-        let shadowRadius = AgentFlowElevation.lift2.shadowRadius(isDark: isDark)
-        let shadowY = AgentFlowElevation.lift2.shadowY()
         let inRoom = replyTargetConfig != nil && modelConfig == nil
         let currentAttachments = attachments?.wrappedValue ?? []
+        let hasFiles = !inRoom && !currentAttachments.isEmpty
+        let dictating = voiceController.state.isListening || voiceController.pendingSend != nil
+        let colors = hasFiles ? ComposerVoicePalette(scheme: colorScheme) : nil
+        let radius = colors == nil ? ComposerLayoutMetrics.radius : AgentFlowLegacyRadius.v24
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let cardFill = colors?.panel ?? palette.composerColors.surface
+        let chipFill = colors?.chip ?? (isDark ? palette.s3 : palette.s2)
+        let shadowColor = colors?.shadow ?? AgentFlowElevation.lift2.shadowColor(isDark: isDark)
+        let shadowRadius = colors == nil ? AgentFlowElevation.lift2.shadowRadius(isDark: isDark) : AgentFlowSpace.u6
+        let shadowY = colors == nil ? AgentFlowElevation.lift2.shadowY() : AgentFlowSpace.u1
+        let attachmentGap = ComposerLayoutMetrics.attachmentGap
+        let chipLimit = hasFiles && currentAttachments.count == 2
+            ? ComposerLayoutMetrics.twoFileLimit(width: attachmentWidth) : nil
+        let contentInset = hasFiles ? ComposerLayoutMetrics.attachedInset : AgentFlowSpace.u2 + AgentFlowBorder.hairline
+        let rowHeight = hasFiles ? ComposerLayoutMetrics.attachedRowHeight : ComposerLayoutMetrics.buttonTouchTarget
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             VoiceStatusBanner(
                 state: voiceController.state,
@@ -405,10 +450,7 @@ struct UnifiedChatComposer: View {
                 ComposerCandidateList(title: candidateTitle, items: candidates)
             }
 
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                if voiceController.state.isListening {
-                    VoiceListeningStrip(onStop: { voiceController.stopListening() })
-                }
+            VStack(alignment: .leading, spacing: hasFiles ? contentInset : AgentFlowSpace.u1) {
 
                 if let replyTargetConfig, !inRoom || (replyTargetConfig.visibilityMemberCount ?? 0) > 0 {
                     HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
@@ -434,15 +476,17 @@ struct UnifiedChatComposer: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: AgentFlowSpace.u2) {
                             ForEach(attachmentsBinding.wrappedValue) { item in
-                                HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
+                                HStack(alignment: .center, spacing: inRoom ? AgentFlowSpace.u1 : attachmentGap) {
                                     if !inRoom {
                                         Image(systemName: item.isImage ? "photo" : "doc")
                                             .font(.system(size: AgentFlowTypeSize.xxxs, weight: .medium))
-                                            .foregroundStyle(palette.fg2)
+                                            .frame(width: AgentFlowTypeSize.xxs)
+                                            .foregroundStyle(colors?.fg ?? palette.fg2)
                                     }
                                     Text(item.name)
                                         .font(inRoom ? AgentFlowFont.xxs.weight(.medium) : AgentFlowFont.xxs)
-                                        .foregroundStyle(inRoom ? palette.accent : palette.fg)
+                                        .foregroundStyle(inRoom ? palette.accent : colors?.fg ?? palette.fg)
+                                        .tracking(inRoom ? 0 : -AgentFlowTypeSize.xxs * 0.03)
                                         .lineLimit(1)
                                         .frame(maxWidth: 150, alignment: .leading)
                                         .background(
@@ -459,7 +503,7 @@ struct UnifiedChatComposer: View {
                                     } label: {
                                         Image(systemName: "xmark")
                                             .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .bold))
-                                            .foregroundStyle(inRoom ? palette.accent : palette.fg3)
+                                            .foregroundStyle(inRoom ? palette.accent : colors?.sub ?? palette.fg3)
                                             .frame(
                                                 minWidth: ComposerLayoutMetrics.buttonTouchTarget,
                                                 minHeight: ComposerLayoutMetrics.buttonTouchTarget
@@ -478,16 +522,12 @@ struct UnifiedChatComposer: View {
                                     .accessibilityLabel("첨부 삭제")
                                     .accessibilityIdentifier("composer-attachment-remove-\(item.id)")
                                 }
-                                .padding(.leading, inRoom ? AgentFlowSpace.u1 : ComposerLayoutMetrics.buttonTextGap)
+                                .padding(.leading, inRoom ? AgentFlowSpace.u1 : AgentFlowSpace.u2)
                                 .padding(.trailing, 0)
-                                .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
+                                .frame(maxWidth: chipLimit, minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                                 .background(
-                                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
+                                    RoundedRectangle(cornerRadius: colors?.chipRadius ?? AgentFlowRadius.md, style: .continuous)
                                         .fill(inRoom ? cardFill.opacity(0.001) : chipFill)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                        .strokeBorder(inRoom ? Color.clear : palette.line, lineWidth: AgentFlowBorder.hairline)
                                 )
                                 .background(
                                     GeometryReader { proxy in
@@ -501,50 +541,68 @@ struct UnifiedChatComposer: View {
                                 .accessibilityIdentifier("composer-attachment-chip-\(item.id)")
                             }
                         }
-                        .padding(.horizontal, AgentFlowSpace.u1)
+                        .padding(.horizontal, inRoom ? AgentFlowSpace.u1 : attachmentGap)
                     }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { attachmentWidth = $0 }
+                    .padding(.top, hasFiles ? AgentFlowSpace.u0_5 : 0)
                 }
 
                 HStack(spacing: AgentFlowSpace.u1) {
-                    composerInputField(palette: palette)
+                    composerInputField(palette: palette, hasFiles: hasFiles, ink: colors?.fg ?? palette.fg)
+                        .padding(.horizontal, hasFiles ? AgentFlowSpace.u1_5 : 0)
                         .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget, alignment: .leading)
                 }
 
-                ComposerActionRow(
-                    showTools: hasTools,
-                    toolsID: attachments != nil ? "composer-plus" : "home-composer-plus",
-                    onTools: {
-                        isFocused.wrappedValue = false
-                        showingTools = true
-                    },
-                    model: modelConfig
-                ) {
-                    if inRoom, let replyTargetConfig {
-                        replyTargetMenu(replyTargetConfig, palette: palette)
-                    } else if modelConfig == nil, let model = projectModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
-                        Text(model)
-                            .font(AgentFlowFont.ui)
-                            .foregroundStyle(palette.fg)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .accessibilityLabel("프로젝트 기본 모델")
-                            .accessibilityValue(model)
-                            .accessibilityIdentifier("project-default-model")
+                if dictating {
+                    ComposerVoiceToolbar(
+                        finishing: voiceController.isFinishing || voiceController.pendingSend != nil,
+                        running: isRunning || isStopping,
+                        stopping: isStopping,
+                        onCancel: { voiceController.stopListening() },
+                        onFinish: { send in voiceController.finishDictation(send: send && !isRunning && !isStopping) },
+                        onStop: onStop
+                    )
+                    .frame(minHeight: rowHeight)
+                } else {
+                    ComposerActionRow(
+                        showTools: hasTools,
+                        toolsID: attachments != nil ? "composer-plus" : "home-composer-plus",
+                        onTools: {
+                            isFocused.wrappedValue = false
+                            showingTools = true
+                        },
+                        model: modelConfig
+                    ) {
+                        if inRoom, let replyTargetConfig {
+                            replyTargetMenu(replyTargetConfig, palette: palette)
+                        } else if modelConfig == nil, let model = projectModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+                            Text(model)
+                                .font(AgentFlowFont.ui)
+                                .foregroundStyle(palette.fg)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .accessibilityLabel("프로젝트 기본 모델")
+                                .accessibilityValue(model)
+                                .accessibilityIdentifier("project-default-model")
+                        }
+                    } primary: {
+                        primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
                     }
-                } primary: {
-                    primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
+                    .frame(minHeight: rowHeight)
                 }
             }
-            .padding(.horizontal, AgentFlowSpace.u2 + AgentFlowBorder.hairline)
-            .padding(.vertical, AgentFlowSpace.u2)
+            .padding(.horizontal, contentInset)
+            .padding(.vertical, hasFiles ? contentInset : AgentFlowSpace.u2)
             .frame(maxWidth: ComposerLayoutMetrics.maxWidth, minHeight: ComposerLayoutMetrics.minHeight)
             .background(
                 shape.fill(cardFill.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)))
             )
-            .overlay(TopHighlightOverlay(cornerRadius: ComposerLayoutMetrics.radius, color: palette.hl))
+            .overlay(TopHighlightOverlay(cornerRadius: radius, color: colors == nil ? palette.hl : .clear))
             .overlay(
                 shape.strokeBorder(
-                    palette.fieldBorder(focused: isFocused.wrappedValue),
+                    isFocused.wrappedValue
+                        ? palette.fieldBorder(focused: true)
+                        : colors?.line ?? palette.fieldBorder(focused: false),
                     lineWidth: isFocused.wrappedValue ? AgentFlowBorder.focus : AgentFlowBorder.hairline
                 )
             )
@@ -584,7 +642,7 @@ struct UnifiedChatComposer: View {
                 .accessibilityIdentifier(footerStyle.accessibilityIdentifier)
             }
         }
-        .padding(.horizontal, AgentFlowLayout.composerHorizontalInset)
+        .padding(.horizontal, hasFiles ? contentInset : AgentFlowLayout.composerHorizontalInset)
         .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowLayout.composerBottomInset)
         .onChange(of: directoryTarget) { _, _ in
@@ -610,6 +668,17 @@ struct UnifiedChatComposer: View {
         }
         .composerToolPresentation(isPresented: $showingTools, onDismiss: performTool) {
             inputTools(palette: palette, inRoom: inRoom)
+        }
+        .onChange(of: voiceDestination) { _, current in
+            voiceController.invalidateIfChanged(current)
+        }
+        .onChange(of: voiceController.pendingSend) { _, _ in submitFinalDictation() }
+        .onChange(of: text) { _, _ in submitFinalDictation() }
+        .onChange(of: canEditDraft) { _, enabled in
+            if !enabled { voiceController.stopListening() }
+        }
+        .onChange(of: isRunning || isStopping) { _, busy in
+            if busy { voiceController.discardSend() }
         }
         .onChange(of: scenePhase) { _, newPhase in
             if VoiceLifecyclePolicy.shouldStop(for: newPhase, state: voiceController.state) {
@@ -657,7 +726,7 @@ struct UnifiedChatComposer: View {
     }
 
     @ViewBuilder
-    private func composerTextField(palette: AgentFlowPalette) -> some View {
+    private func composerTextField(palette: AgentFlowPalette, ink: Color) -> some View {
         if #available(iOS 18.0, macOS 15.0, *) {
             SelectableComposerTextField(
                 textMetrics: textMetrics,
@@ -668,7 +737,7 @@ struct UnifiedChatComposer: View {
                 isInputDisabled: isInputDisabled,
                 cursorEndRequestToken: cursorEndRequestToken + suggestionCursorToken,
                 textFieldIdentifier: textFieldIdentifier,
-                foregroundColor: palette.fg,
+                foregroundColor: ink,
                 placeholderColor: palette.fg3,
                 onTextEdited: { updated in
                     voiceController.handleManualEdit(updatedText: updated)
@@ -690,7 +759,7 @@ struct UnifiedChatComposer: View {
                 }
                 .composerDisabled(isInputDisabled)
                 .modifier(ComposerTypography(metrics: textMetrics))
-                .foregroundStyle(palette.fg)
+                .foregroundStyle(ink)
                 .frame(
                     maxWidth: .infinity,
                     maxHeight: .infinity,
@@ -703,7 +772,7 @@ struct UnifiedChatComposer: View {
     }
 
     @ViewBuilder
-    private func composerInputField(palette: AgentFlowPalette) -> some View {
+    private func composerInputField(palette: AgentFlowPalette, hasFiles: Bool, ink: Color) -> some View {
         Text(text.isEmpty ? " " : text)
             .lineLimit(textMetrics.lineCount)
             .modifier(ComposerTypography(metrics: textMetrics))
@@ -714,12 +783,14 @@ struct UnifiedChatComposer: View {
                 alignment: .topLeading
             )
             .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: hasFiles ? ComposerLayoutMetrics.attachedTextHeight : nil, alignment: .topLeading)
             .opacity(0)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .overlay(alignment: .topLeading) {
-                composerTextField(palette: palette)
+                composerTextField(palette: palette, ink: ink)
             }
+            .padding(.horizontal, hasFiles ? 0 : AgentFlowSpace.u1)
             .background(
                 GeometryReader { proxy in
                     Color.clear.preference(
@@ -833,7 +904,7 @@ struct UnifiedChatComposer: View {
             if case .file = pendingTool { showFileImporter = true }
         case .voice:
             guard canUseVoice else { return }
-            voiceController.toggleListening(currentText: text) { text = $0 }
+            voiceController.startDictation(currentText: text, destination: voiceDestination) { text = $0 }
         case .recall:
             guard !isInputDisabled else { return }
             onRecallQuote?()
@@ -1053,7 +1124,18 @@ struct UnifiedChatComposer: View {
             && attachments.isEmpty
     }
 
+    private func submitFinalDictation() {
+        guard canSend, canEditDraft, !isRunning, !isStopping, scenePhase == .active,
+              voiceController.consumeSend(currentText: text, destination: voiceDestination) else { return }
+        onSubmit()
+    }
+
     private func submitWithVoiceStop() {
+        guard voiceController.pendingSend == nil else { return }
+        if voiceController.state.isListening {
+            if !isRunning && !isStopping { voiceController.finishDictation(send: true) }
+            return
+        }
         guard canSend else { return }
         voiceController.stopListening()
         onSubmit()
