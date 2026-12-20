@@ -379,7 +379,6 @@ impl RealtimeHandle {
 
     /// Stops the background `/ws` loop cleanly.
     pub async fn shutdown(mut self) {
-        self.client.clear_ws_connection_id();
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
@@ -390,11 +389,11 @@ impl RealtimeHandle {
 
 impl Drop for RealtimeHandle {
     fn drop(&mut self) {
-        self.client.clear_ws_connection_id();
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        self.client.clear_ws_connection_id();
     }
 }
 
@@ -640,6 +639,10 @@ impl RealtimeLoop {
     {
         match msg {
             WsServerMessage::Hello { connection_id, .. } => {
+                if *self.shutdown_rx.borrow() || self.client.gate().is_revoked() {
+                    self.client.clear_ws_connection_id();
+                    return Ok(());
+                }
                 let bound = self.client.set_ws_connection_id(connection_id.as_deref());
                 self.set_connection(ConnectionState::Open);
                 let from_seq = self.state_tx.borrow().last_seq;
@@ -777,7 +780,13 @@ impl RealtimeLoop {
             WsServerMessage::Error { error } => {
                 if matches!(
                     error.code.as_deref(),
-                    Some("unauthorized" | "forbidden" | "auth_revoked" | "session_revoked")
+                    Some(
+                        "unauthorized"
+                            | "forbidden"
+                            | "readonly_forbidden"
+                            | "forbidden_origin"
+                            | "token_revoked"
+                    )
                 ) {
                     self.client.clear_ws_connection_id();
                 }

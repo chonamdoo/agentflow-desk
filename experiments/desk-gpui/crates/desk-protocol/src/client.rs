@@ -439,6 +439,28 @@ pub struct DeskClient {
     ws_connection_id: WsConnectionIdSlot,
 }
 
+fn is_auth_loss_forbidden_message(message: &str) -> bool {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(message) {
+        let code = value
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                value
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::trim);
+        if matches!(
+            code,
+            Some("readonly_forbidden" | "forbidden_origin" | "token_revoked")
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 impl DeskClient {
     /// Creates a new client bound to a validated loopback [`DeskConfig`].
     pub fn new(config: DeskConfig) -> Result<Self, DeskError> {
@@ -478,13 +500,16 @@ impl DeskClient {
     fn clear_ws_connection_id_on_auth_loss<T>(
         &self,
         result: Result<T, DeskError>,
-        clear_on_forbidden: bool,
+        clear_on_any_forbidden: bool,
     ) -> Result<T, DeskError> {
         match &result {
             Err(DeskError::SessionRevoked | DeskError::HttpStatus { status: 401, .. }) => {
                 self.clear_ws_connection_id();
             }
-            Err(DeskError::HttpStatus { status: 403, .. }) if clear_on_forbidden => {
+            Err(DeskError::HttpStatus {
+                status: 403,
+                message,
+            }) if clear_on_any_forbidden || is_auth_loss_forbidden_message(message) => {
                 self.clear_ws_connection_id();
             }
             _ => {}
@@ -1034,7 +1059,7 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
 
         let res = decode_json_response(response).await;
-        self.clear_ws_connection_id_on_auth_loss(res, true)
+        self.clear_ws_connection_id_on_auth_loss(res, false)
     }
 
     /// Calls `GET /api/sessions/:id/export` to export the full thread as Markdown and JSON.
@@ -1185,7 +1210,7 @@ impl DeskClient {
             .map_err(|err| DeskError::Transport(err.to_string()))?;
         let status = response.status();
         let body: serde_json::Value =
-            self.clear_ws_connection_id_on_auth_loss(decode_json_response(response).await, true)?;
+            self.clear_ws_connection_id_on_auth_loss(decode_json_response(response).await, false)?;
         if status != reqwest::StatusCode::ACCEPTED
             || !matches!(
                 body.get("status").and_then(serde_json::Value::as_str),
@@ -4248,7 +4273,14 @@ mod tests {
                     "401 Unauthorized",
                     json!({"error": "unauthorized"}).to_string(),
                 ),
-                ("403 Forbidden", json!({"error": "forbidden"}).to_string()),
+                (
+                    "403 Forbidden",
+                    json!({"code": "session_archived"}).to_string(),
+                ),
+                (
+                    "403 Forbidden",
+                    json!({"code": "readonly_forbidden"}).to_string(),
+                ),
             ];
             let mut captured = Vec::new();
             for (status, body) in responses {
@@ -4310,6 +4342,12 @@ mod tests {
         assert_eq!(client.ws_connection_id(), None);
 
         assert!(client.set_ws_connection_id(Some(cid)));
+        assert!(matches!(
+            client.stop_subagent(&plan).await,
+            Err(DeskError::HttpStatus { status: 403, .. })
+        ));
+        assert_eq!(client.ws_connection_id().as_deref(), Some(cid));
+
         assert!(matches!(
             client.stop_subagent(&plan).await,
             Err(DeskError::HttpStatus { status: 403, .. })

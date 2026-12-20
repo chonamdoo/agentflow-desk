@@ -2833,27 +2833,7 @@ impl BackendController {
         }
         let tx = self.scoped_tx(connection);
         self.runtime.spawn(async move {
-            if !tx.current() {
-                return;
-            }
-            if let Err(err) = client.stop_subagent(&plan).await
-                && tx.current()
-            {
-                if matches!(
-                    err,
-                    DeskError::SessionRevoked
-                        | DeskError::HttpStatus {
-                            status: 401 | 403,
-                            ..
-                        }
-                ) {
-                    client.clear_ws_connection_id();
-                    let _ = tx
-                        .send(BackendMsg::RealtimeConnectionChanged(
-                            ConnectionState::Disconnected,
-                        ))
-                        .await;
-                }
+            if tx.current() && client.stop_subagent(&plan).await.is_err() {
                 let _ = tx.send(BackendMsg::SubagentStopFailed(plan)).await;
             }
         });
