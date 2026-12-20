@@ -99,6 +99,7 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   const add = frame.locator("button.message-attach");
   const submit = frame.locator("button[data-composer-submit]");
   await expect(frame).toHaveCSS("width", "810px");
+  await expect(frame).toHaveCSS("min-height", "108px");
   await expect(frame).toHaveCSS("height", "155px");
   await expect(frame).toHaveCSS("border-radius", "24px");
   for (const control of [add, submit]) {
