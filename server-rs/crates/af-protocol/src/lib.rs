@@ -65,8 +65,11 @@ pub use policy::{
     normalize_provider_key, provider_decision, resolve_model, stop_decision, stop_sweep,
 };
 pub use provider_cli_update::{
-    ProviderCliUpdateOutcome, ProviderCliUpdateRecord, ProviderCliUpdateState,
-    ProviderCliUpdateStatus,
+    ProviderCliAutoUpdateStatus, ProviderCliPostUpdateCheck, ProviderCliPostUpdateCheckStatus,
+    ProviderCliUpdateCheckStatus, ProviderCliUpdateDeferReason, ProviderCliUpdateFailureClass,
+    ProviderCliUpdateOutcome, ProviderCliUpdateOutcomeDetail, ProviderCliUpdateRecord,
+    ProviderCliUpdateState, ProviderCliUpdateStatus, ProviderCliUpdateSummaryDisplayState,
+    ProviderCliUpdateSummaryItem, ProviderCliUpdateTrigger,
 };
 pub use settings::{
     AF_ATTACH_DEFAULT_BACKOFF_MS, AF_ATTACH_DEFAULT_FAST_EXIT_THRESHOLD_MS,
