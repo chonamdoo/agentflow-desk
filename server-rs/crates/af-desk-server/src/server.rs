@@ -1517,6 +1517,34 @@ impl RunningServer {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_provider_update_registry(
+        &self,
+        ov: Option<crate::provider_update::TestRegistryOverride>,
+    ) {
+        self.state
+            .provider_update
+            .set_registry_override_for_test(ov);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_provider_update_lookup_cache_config(
+        &self,
+        config: crate::provider_update::LookupCacheConfig,
+    ) {
+        self.state
+            .provider_update
+            .set_lookup_cache_config_for_test(config);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_provider_update_lookup_clock(
+        &self,
+        clock: Arc<dyn crate::provider_update::LookupClock>,
+    ) {
+        self.state.provider_update.set_lookup_clock_for_test(clock);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_test_material_ref_guard_disabled(&self, disabled: bool) {
         self.state
             .batch2_state

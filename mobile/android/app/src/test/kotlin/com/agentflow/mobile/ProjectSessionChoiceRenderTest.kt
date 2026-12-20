@@ -60,12 +60,16 @@ class ProjectSessionChoiceRenderTest {
         "groundingSkipped":2
     }}}]"""
 
-    private fun assistantMessage(id: String = "i1", blocks: String = blocksJson): ProjectSessionMessage {
+    private fun assistantMessage(
+        id: String = "i1",
+        blocks: String = blocksJson,
+        text: String = "고르세요\n```a2ui\n{}\n```",
+    ): ProjectSessionMessage {
         val item = JsonObject(
             mapOf(
                 "id" to JsonPrimitive(id),
                 "kind" to JsonPrimitive("assistant_message"),
-                "text" to JsonPrimitive("고르세요\n```a2ui\n{}\n```"),
+                "text" to JsonPrimitive(text),
                 "genuiBlocks" to Json.parseToJsonElement(blocks),
             ),
         )
@@ -74,6 +78,21 @@ class ProjectSessionChoiceRenderTest {
     }
 
     private fun optionNode(name: String) = composeRule.onNode(hasText(name) and hasClickAction())
+
+    @Test
+    fun storedExpressReplyDoesNotRepeatSourceOrSubmitOnDisplay() {
+        val message = assistantMessage(text = "앞<a2ui>root = Card(Text(\"요약\"))</a2ui>뒤")
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).verticalScroll(rememberScrollState())) {
+                    SessionMessageRow(message, onChoiceSubmit = { error("unexpected submit") })
+                }
+            }
+        }
+        composeRule.onNodeWithText("앞뒤").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("<a2ui>", substring = true).assertCountEquals(0)
+        composeRule.onNodeWithText("선택").performScrollTo().assertIsNotEnabled()
+    }
 
     @Test
     fun latestAssistantCardShowsGroundingNoticesAndNeedsConfirmButtonBeforeSending() {

@@ -12,6 +12,27 @@ import org.junit.Test
 
 class InlineA2UiFencesTest {
 
+    @Test
+    fun storedTagsOnlyHideRenderedCards() {
+        val rejected = "<a2ui>root = Card(Modal(Text(\"blocked\")))</a2ui>"
+        val accepted = "<a2ui>root = Card(Text(\"안전한 요약\"))</a2ui>"
+        val text = "앞$rejected 중간${accepted}끝"
+        assertEquals("앞$rejected 중간끝", InlineA2UiFences.strip(text, listOf(1)))
+        assertEquals(text, InlineA2UiFences.strip(text, emptyList()))
+        val legacy = "\n~~~genui\n{}\n~~~"
+        val sample = "```example\n$accepted\n```\n"
+        val mixed = "${sample}시작${accepted}😀<a2ui-json>{}</a2ui-json>끝$legacy"
+        assertEquals("${sample}시작😀끝", InlineA2UiFences.strip(mixed, listOf(0, 1, 2)))
+        assertEquals("${sample}시작${accepted}😀끝$legacy", InlineA2UiFences.strip(mixed, listOf(2)))
+        val tooMany = accepted.repeat(9)
+        assertEquals(tooMany, InlineA2UiFences.strip(tooMany, listOf(0)))
+        val wrapped = "앞\r\n<a2ui>\r\n내용\r\n</a2ui>\r\n뒤"
+        assertEquals("앞\n\n뒤", InlineA2UiFences.strip(wrapped, listOf(0)))
+        assertEquals("앞", InlineA2UiFences.strip("앞$legacy$legacy", listOf(0, 1)))
+        val incomplete = "$accepted<a2ui>열림"
+        assertEquals(incomplete, InlineA2UiFences.strip(incomplete, listOf(0)))
+    }
+
     private fun fixtureCases() = run {
         var dir: File? = File(System.getProperty("user.dir")).canonicalFile
         while (dir != null) {
