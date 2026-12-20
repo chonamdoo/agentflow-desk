@@ -223,6 +223,26 @@ impl Drafting {
         self.draft.is_some()
     }
 
+    pub(super) fn has_live_state(&self) -> bool {
+        self.opened
+            || self.creating
+            || self.draft.is_some()
+            || self.source.is_some()
+            || self.held.is_some()
+            || self.request_key.is_some()
+            || self.notice.is_some()
+            || !self.request.text().is_empty()
+            || !self.body.text().is_empty()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn seed_open_for_test(&mut self, request: &str, body: &str) {
+        self.opened = true;
+        self.request = filled(request);
+        self.body = filled(body);
+        self.draft = Some(OpenDraft::new("test-req-1", body));
+    }
+
     pub(super) fn stop(&mut self) {
         self.run.store(true, Ordering::SeqCst);
         self.run = Arc::default();
@@ -1107,5 +1127,79 @@ mod tests {
         let next = drafting.key_for("감사 인사").unwrap();
         drafting.refuse(&PersonalDraftError::Refused("draft_failed".into()));
         assert_ne!(drafting.key_for("감사 인사").as_ref(), Some(&next));
+    }
+
+    #[test]
+    fn capability_change_immediately_cancels_in_flight_draft_and_rejects_late_styled_reply() {
+        let gate = desk_protocol::SessionGate::open();
+        let (mut editor, at) = pending_on(&gate);
+        editor.entered = true;
+        editor.input = filled("임시 예문");
+        editor.draft.request = filled("임시 요청");
+        let run = editor.draft.begin_run();
+
+        editor.invalidate_capability();
+        assert!(editor.is_capability_blocked());
+        assert!(run.load(Ordering::SeqCst));
+        assert!(!editor.draft.is_current(&run));
+        assert!(!editor.has_live_state());
+        assert!(editor.draft.draft.is_none());
+        assert!(editor.draft.body.text().is_empty());
+        assert!(editor.draft.request.text().is_empty());
+        assert!(editor.input.text().is_empty());
+        assert!(!editor.can_apply());
+        assert!(!editor.can_create());
+
+        let origin = (gate.clone(), gate.connection_cycle());
+        settle(&mut editor, Some(&gate), origin, &at, Ok(STYLED.into()));
+        assert!(!editor.has_live_state());
+        assert!(editor.draft.draft.is_none());
+        assert!(editor.draft.body.text().is_empty());
+
+        let mut caps = Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: Default::default(),
+        };
+        caps.items.insert(
+            CapabilityId::PersonalAssistReplyStyle.id().into(),
+            CapabilityState::Available,
+        );
+        let probe = editor.begin_capability_refetch();
+        assert!(editor.finish_capability_refetch(&probe, true, Some(&caps)));
+        assert!(!editor.is_capability_blocked());
+        assert!(editor.style.is_none());
+        assert!(!editor.can_apply());
+        assert!(!editor.can_create());
+    }
+
+    #[test]
+    fn http_503_access_lost_discards_open_draft_and_styled_state() {
+        let gate = desk_protocol::SessionGate::open();
+        let mut editor = Editor {
+            entered: true,
+            draft: applied(),
+            style: Some(style_for("a")),
+            owner: Some(style_for("a")),
+            connected: Some((gate.clone(), gate.connection_cycle())),
+            ..Default::default()
+        };
+        editor.input = filled("작성 중 예문");
+        let at = version(&editor.draft);
+        let origin = (gate.clone(), gate.connection_cycle());
+        settle(
+            &mut editor,
+            Some(&gate),
+            origin,
+            &at,
+            Err(PersonalDraftError::AccessLost),
+        );
+        assert!(editor.style.is_none());
+        assert!(editor.draft.draft.is_none());
+        assert!(editor.draft.body.text().is_empty());
+        assert!(editor.draft.request.text().is_empty());
+        assert!(editor.input.text().is_empty());
+        assert!(!editor.draft.opened);
+        assert!(!editor.failed);
+        assert!(editor.matches_gate(&gate));
     }
 }

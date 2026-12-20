@@ -20,6 +20,9 @@ pub(super) struct Editor {
     failed: bool,
     confirming_revoke: bool,
     connected: Option<(desk_protocol::SessionGate, u64)>,
+    capability_blocked: bool,
+    capability_generation: Arc<()>,
+    capability_task: Option<tokio::task::AbortHandle>,
 }
 
 enum Action {
@@ -37,7 +40,78 @@ impl Editor {
     fn available(&self, tab: SettingsTab, caps: Option<&Capabilities>) -> bool {
         self.entered
             && tab == SettingsTab::General
+            && !self.capability_blocked
             && desk_protocol::is_capability_available(caps, CapabilityId::PersonalAssistReplyStyle)
+    }
+
+    pub(super) fn is_capability_blocked(&self) -> bool {
+        self.capability_blocked
+    }
+
+    pub(super) fn mask_blocked_capability(&self, mut caps: Capabilities) -> Capabilities {
+        if self.capability_blocked {
+            caps.items
+                .remove(CapabilityId::PersonalAssistReplyStyle.id());
+        }
+        caps
+    }
+
+    pub(super) fn clear_capability_block(&mut self) {
+        if let Some(task) = self.capability_task.take() {
+            task.abort();
+        }
+        self.capability_generation = Arc::new(());
+        self.capability_blocked = false;
+    }
+
+    fn invalidate_capability(&mut self) {
+        if let Some(task) = self.capability_task.take() {
+            task.abort();
+        }
+        self.capability_generation = Arc::new(());
+        self.capability_blocked = true;
+        self.reset();
+    }
+
+    fn begin_capability_refetch(&mut self) -> Arc<()> {
+        if let Some(task) = self.capability_task.take() {
+            task.abort();
+        }
+        self.capability_generation = Arc::new(());
+        self.capability_blocked = true;
+        self.capability_generation.clone()
+    }
+
+    fn finish_capability_refetch(
+        &mut self,
+        probe: &Arc<()>,
+        gate_ok: bool,
+        caps: Option<&Capabilities>,
+    ) -> bool {
+        if !Arc::ptr_eq(&self.capability_generation, probe) {
+            return false;
+        }
+        self.capability_task = None;
+        if !gate_ok {
+            self.capability_blocked = true;
+            return false;
+        }
+        let available =
+            desk_protocol::is_capability_available(caps, CapabilityId::PersonalAssistReplyStyle);
+        self.capability_blocked = !available;
+        true
+    }
+
+    fn has_live_state(&self) -> bool {
+        self.connected.is_some()
+            || self.style.is_some()
+            || self.owner.is_some()
+            || self.busy
+            || self.pending_reload
+            || self.failed
+            || self.confirming_revoke
+            || !self.input.text().is_empty()
+            || self.draft.has_live_state()
     }
 
     pub(super) fn editable(&self) -> bool {
@@ -83,8 +157,15 @@ impl Editor {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        let entered = self.entered;
+        let capability_blocked = self.capability_blocked;
+        let capability_generation = self.capability_generation.clone();
+        let capability_task = self.capability_task.take();
         *self = Self {
-            entered: self.entered,
+            entered,
+            capability_blocked,
+            capability_generation,
+            capability_task,
             ..Default::default()
         };
     }
@@ -203,7 +284,7 @@ impl Editor {
 }
 
 impl SettingsPane {
-    fn personal_available(&self) -> bool {
+    pub(super) fn personal_available(&self) -> bool {
         self.personal
             .available(self.active_tab, self.capabilities.as_ref())
     }
@@ -211,6 +292,15 @@ impl SettingsPane {
     pub(super) fn reset_personal_style(&mut self) {
         self.blur_personal_fields();
         self.personal.reset();
+    }
+
+    fn discard_personal_for_capability_change(&mut self) {
+        self.blur_personal_fields();
+        self.personal.invalidate_capability();
+        if let Some(caps) = self.capabilities.as_mut() {
+            caps.items
+                .remove(CapabilityId::PersonalAssistReplyStyle.id());
+        }
     }
 
     fn blur_personal_fields(&mut self) {
@@ -227,15 +317,148 @@ impl SettingsPane {
     }
 
     pub fn personal_access_changed(&mut self, revoked: bool, cx: &mut Context<Self>) {
+        if revoked {
+            self.reset_personal_style();
+            cx.notify();
+            return;
+        }
         if !self.personal_available() {
             return;
         }
-        if revoked {
+        self.personal.request_reload();
+        cx.notify();
+    }
+
+    pub fn personal_capability_changed(&mut self, cx: &mut Context<Self>) {
+        self.discard_personal_for_capability_change();
+        cx.notify();
+        self.refetch_personal_capability(cx);
+    }
+
+    pub fn personal_connection_lost(&mut self, cx: &mut Context<Self>) {
+        self.discard_personal_for_capability_change();
+        cx.notify();
+    }
+
+    fn refetch_personal_capability(&mut self, cx: &mut Context<Self>) {
+        let Some((client, runtime)) = self
+            .backend_client_and_runtime()
+            .filter(|(c, _)| !c.is_session_revoked())
+        else {
+            return;
+        };
+        let gate = client.gate().clone();
+        let cycle = gate.connection_cycle();
+        let probe = self.personal.begin_capability_refetch();
+        let (tx, rx) = async_channel::bounded(1);
+        let worker = client;
+        let task = runtime.spawn(async move {
+            if cycle != worker.gate().connection_cycle() || worker.is_session_revoked() {
+                let _ = tx.send(None).await;
+                return;
+            }
+            let result = worker.get_snapshot().await.ok();
+            if cycle != worker.gate().connection_cycle() || worker.is_session_revoked() {
+                let _ = tx.send(None).await;
+                return;
+            }
+            let _ = tx.send(result.and_then(|snap| snap.capabilities)).await;
+        });
+        self.personal.capability_task = Some(task.abort_handle());
+        cx.spawn(async move |this, cx| {
+            let Ok(refetched) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                let active = view
+                    .backend_client_and_runtime()
+                    .filter(|(c, _)| !c.is_session_revoked())
+                    .map(|(c, _)| c.gate().clone());
+                let gate_ok = active.as_ref().is_some_and(|current| {
+                    !current.is_revoked()
+                        && current.same_connection(&gate)
+                        && current.connection_cycle() == cycle
+                });
+                if !view
+                    .personal
+                    .finish_capability_refetch(&probe, gate_ok, refetched.as_ref())
+                {
+                    return;
+                }
+                view.apply_refetched_personal_capability(refetched, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_refetched_personal_capability(
+        &mut self,
+        refetched: Option<Capabilities>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(caps) = refetched {
+            let id = CapabilityId::PersonalAssistReplyStyle.id();
+            if let Some(existing) = self.capabilities.as_mut() {
+                if caps.schema == desk_protocol::CAPABILITIES_SCHEMA {
+                    match caps.items.get(id).cloned() {
+                        Some(state) => {
+                            existing.items.insert(id.to_string(), state);
+                        }
+                        None => {
+                            existing.items.remove(id);
+                        }
+                    }
+                } else {
+                    existing.items.remove(id);
+                }
+            } else {
+                self.capabilities = Some(caps);
+            }
+        } else if let Some(existing) = self.capabilities.as_mut() {
+            existing
+                .items
+                .remove(CapabilityId::PersonalAssistReplyStyle.id());
+        }
+        if !self.personal_available() {
             self.reset_personal_style();
         } else {
-            self.personal.request_reload();
+            self.reconcile_personal_connection(cx);
         }
         cx.notify();
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn personal_capability_blocked(&self) -> bool {
+        self.personal.is_capability_blocked()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn personal_capability_refetch_pending(&self) -> bool {
+        self.personal.capability_task.is_some()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn personal_style_task_pending(&self) -> bool {
+        self.personal.busy
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn personal_has_live_state(&self) -> bool {
+        self.personal.has_live_state()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn personal_seed_open_state_for_test(&mut self, input: &str, request: &str, body: &str) {
+        self.personal.input = ComposerBuffer::default();
+        self.personal.input.replace_text_in_range(None, input);
+        self.personal.confirming_revoke = true;
+        self.personal.draft.seed_open_for_test(request, body);
+        self.active_field = Some(SettingsTextField::PersonalDraftBody);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn personal_trigger_load_for_test(&mut self, cx: &mut Context<Self>) {
+        self.run_personal_action(Action::Load, cx);
     }
 
     fn refresh_personal_style(&mut self, cx: &mut Context<Self>) {
@@ -254,7 +477,7 @@ impl SettingsPane {
             .filter(|(client, _)| !client.is_session_revoked());
         let changed = match &current {
             Some((client, _)) => !self.personal.matches_gate(client.gate()),
-            None => self.personal.connected.is_some(),
+            None => self.personal.has_live_state(),
         };
         if changed {
             self.refresh_personal_style(cx);
@@ -948,5 +1171,106 @@ mod tests {
         assert!(!editor.busy);
         assert!(!editor.failed);
         assert!(!editor.editable());
+    }
+
+    fn available_caps() -> Capabilities {
+        let mut caps = Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: Default::default(),
+        };
+        caps.items.insert(
+            CapabilityId::PersonalAssistReplyStyle.id().into(),
+            CapabilityState::Available,
+        );
+        caps
+    }
+
+    #[test]
+    fn capability_invalidation_discards_immediately_and_masks_stale_snapshots() {
+        let gate = desk_protocol::SessionGate::open();
+        let caps = available_caps();
+        let (mut editor, in_flight) = saving(&gate);
+        editor.entered = true;
+        editor.confirming_revoke = true;
+        assert!(editor.available(SettingsTab::General, Some(&caps)));
+
+        editor.invalidate_capability();
+        assert!(editor.is_capability_blocked());
+        assert!(!editor.available(SettingsTab::General, Some(&caps)));
+        assert!(!editor.has_live_state());
+        assert!(editor.input.text().is_empty());
+        assert!(editor.style.is_none());
+        assert!(editor.owner.is_none());
+        assert!(!editor.confirming_revoke);
+
+        let masked = editor.mask_blocked_capability(caps.clone());
+        assert!(!desk_protocol::is_capability_available(
+            Some(&masked),
+            CapabilityId::PersonalAssistReplyStyle
+        ));
+
+        assert!(
+            editor
+                .settle(&in_flight, Some(&gate), true, Ok(style_for("a")), true)
+                .is_none()
+        );
+        assert!(!editor.has_live_state());
+    }
+
+    #[test]
+    fn capability_refetch_stays_blocked_on_failure_unavailable_missing_or_stale_probe() {
+        let mut editor = Editor {
+            entered: true,
+            ..Default::default()
+        };
+        let avail = available_caps();
+
+        let probe_fail = editor.begin_capability_refetch();
+        assert!(editor.finish_capability_refetch(&probe_fail, true, None));
+        assert!(editor.is_capability_blocked());
+        assert!(!editor.available(SettingsTab::General, Some(&avail)));
+
+        let mut disabled = Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: Default::default(),
+        };
+        disabled.items.insert(
+            CapabilityId::PersonalAssistReplyStyle.id().into(),
+            CapabilityState::Unavailable {
+                reason: desk_protocol::CapabilityUnavailableReason::Disabled,
+            },
+        );
+        let probe_disabled = editor.begin_capability_refetch();
+        assert!(editor.finish_capability_refetch(&probe_disabled, true, Some(&disabled)));
+        assert!(editor.is_capability_blocked());
+
+        let missing = Capabilities {
+            schema: desk_protocol::CAPABILITIES_SCHEMA,
+            items: Default::default(),
+        };
+        let probe_missing = editor.begin_capability_refetch();
+        assert!(editor.finish_capability_refetch(&probe_missing, true, Some(&missing)));
+        assert!(editor.is_capability_blocked());
+
+        let mut wrong_schema = avail.clone();
+        wrong_schema.schema += 1;
+        let probe_schema = editor.begin_capability_refetch();
+        assert!(editor.finish_capability_refetch(&probe_schema, true, Some(&wrong_schema)));
+        assert!(editor.is_capability_blocked());
+
+        let stale = editor.begin_capability_refetch();
+        let current = editor.begin_capability_refetch();
+        assert!(!editor.finish_capability_refetch(&stale, true, Some(&avail)));
+        assert!(editor.is_capability_blocked());
+
+        assert!(!editor.finish_capability_refetch(&current, false, Some(&avail)));
+        assert!(editor.is_capability_blocked());
+
+        let valid = editor.begin_capability_refetch();
+        assert!(editor.finish_capability_refetch(&valid, true, Some(&avail)));
+        assert!(!editor.is_capability_blocked());
+        assert!(editor.available(SettingsTab::General, Some(&avail)));
+        assert!(editor.style.is_none());
+        assert!(!editor.can_apply());
     }
 }

@@ -1533,10 +1533,24 @@ impl SettingsPane {
     }
 
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
-        if self.capabilities != capabilities {
+        if capabilities.is_none() {
+            let had_any = self.capabilities.is_some();
+            let had_block = self.personal.is_capability_blocked();
+            self.capabilities = None;
+            self.personal.clear_capability_block();
+            self.reset_personal_style();
+            self.image_test_busy = false;
+            if had_any || had_block {
+                cx.notify();
+            }
+            return;
+        }
+        let next = capabilities.map(|caps| self.personal.mask_blocked_capability(caps));
+        if self.capabilities != next {
             let had_personal = self.is_capability_available(CapabilityId::PersonalAssistReplyStyle);
-            self.capabilities = capabilities;
+            self.capabilities = next;
             if had_personal != self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
+                || !self.is_capability_available(CapabilityId::PersonalAssistReplyStyle)
             {
                 self.reset_personal_style();
             }
@@ -3171,7 +3185,7 @@ impl SettingsPane {
             ));
         col = col.child(appearance);
         col = col.child(self.render_response_style_card(palette, is_focused, caret_visible, cx));
-        if self.is_capability_available(CapabilityId::PersonalAssistReplyStyle) {
+        if self.personal_available() {
             self.reconcile_personal_connection(cx);
             if let Some(personal) =
                 self.render_personal_style(palette, is_focused, caret_visible, cx)

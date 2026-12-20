@@ -221,6 +221,7 @@ pub enum RealtimeNotice {
     ProviderFailover(ProviderFailoverEvent),
     PersonalStyleChanged,
     PersonalAccessRevoked,
+    PersonalCapabilityChanged,
     ProvidersUpdated {
         provider: Option<String>,
         reason: Option<String>,
@@ -1185,6 +1186,7 @@ pub fn classify_realtime_event_notices(raw: &RawEventEnvelope) -> Vec<RealtimeNo
             .collect(),
         "personal_assist.style_changed" => vec![RealtimeNotice::PersonalStyleChanged],
         "personal_assist.access_revoked" => vec![RealtimeNotice::PersonalAccessRevoked],
+        "personal_assist.capability_changed" => vec![RealtimeNotice::PersonalCapabilityChanged],
         "providers.updated" => vec![RealtimeNotice::ProvidersUpdated {
             provider: extract_non_empty_str(payload, &["provider", "providerId"]),
             reason: extract_non_empty_str(payload, &["reason"]),
@@ -1483,14 +1485,27 @@ mod tests {
 
     #[test]
     fn classifies_private_personal_assist_notices() {
-        for (kind, revoked) in [
-            ("personal_assist.style_changed", false),
-            ("personal_assist.access_revoked", true),
+        for (kind, seq, expected) in [
+            (
+                "personal_assist.style_changed",
+                1,
+                RealtimeNotice::PersonalStyleChanged,
+            ),
+            (
+                "personal_assist.access_revoked",
+                1,
+                RealtimeNotice::PersonalAccessRevoked,
+            ),
+            (
+                "personal_assist.capability_changed",
+                0,
+                RealtimeNotice::PersonalCapabilityChanged,
+            ),
         ] {
             let frame = serde_json::json!({
                 "type": "events",
                 "events": [{
-                    "seq": 1,
+                    "seq": seq,
                     "type": kind,
                     "payload": {},
                     "sessionId": null,
@@ -1501,15 +1516,7 @@ mod tests {
                 panic!("expected an events frame");
             };
             let notices = classify_realtime_event_notices(&events[0]);
-            assert_eq!(notices.len(), 1);
-            assert_eq!(
-                matches!(notices[0], RealtimeNotice::PersonalAccessRevoked),
-                revoked
-            );
-            assert_eq!(
-                matches!(notices[0], RealtimeNotice::PersonalStyleChanged),
-                !revoked
-            );
+            assert_eq!(notices, vec![expected]);
         }
     }
 

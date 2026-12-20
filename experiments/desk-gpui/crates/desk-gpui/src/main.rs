@@ -7297,6 +7297,8 @@ impl DeskApp {
             self.settings_document_connection
                 .store(u64::MAX, Ordering::Release);
             self.capabilities = None;
+            self.settings_pane
+                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.health_studio_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.connections_pane
@@ -7576,6 +7578,8 @@ impl DeskApp {
                 self.surface_state.on_transport_closed(err);
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
+                self.settings_pane
+                    .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = false;
                     cx.notify();
@@ -7589,6 +7593,8 @@ impl DeskApp {
                 self.surface_state.on_transport_closed(reason.clone());
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
+                self.settings_pane
+                    .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                 let (dest, port) = match &self.connection_mode {
                     ConnectionMode::Remote {
                         destination,
@@ -7614,6 +7620,8 @@ impl DeskApp {
                 self.surface_state.on_transport_closed(reason.clone());
                 self.factory_stop
                     .update(cx, |control, cx| control.bind(None, cx));
+                self.settings_pane
+                    .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                 let remote_port =
                     (self.args.remote_attach_port != 0).then_some(self.args.remote_attach_port);
                 self.remote_attach_progress = Some(
@@ -7631,6 +7639,8 @@ impl DeskApp {
                     self.sync_factory_stop(cx);
                     self.factory_stop
                         .update(cx, |control, cx| control.refresh(cx));
+                    self.settings_pane
+                        .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                 }
                 self.surface_state.on_heartbeat_ok(current_hms());
                 self.qa_pane.update(cx, |pane, cx| {
@@ -7649,6 +7659,8 @@ impl DeskApp {
                 if !is_connected {
                     self.factory_stop
                         .update(cx, |control, cx| control.lost_transport(cx));
+                    self.settings_pane
+                        .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                 }
                 self.qa_pane.update(cx, |pane, cx| {
                     pane.connected = is_connected;
@@ -7677,6 +7689,8 @@ impl DeskApp {
                             self.backend.refresh_bot_scope(bot_id);
                         }
                         if was_disconnected {
+                            self.settings_pane
+                                .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                             if let Some(active_sid) = self.active_session_id.clone() {
                                 let pane_active = {
                                     let pane = self.thread_pane.read(cx);
@@ -7706,6 +7720,8 @@ impl DeskApp {
                         self.pending_target_suggestion = None;
                         self.factory_stop
                             .update(cx, |control, cx| control.lost_transport(cx));
+                        self.settings_pane
+                            .update(cx, |pane, cx| pane.personal_connection_lost(cx));
                         self.bots_pane
                             .update(cx, |pane, _| pane.reset_chat_streams());
                         self.mobile_pairing_view.update(cx, |view, cx| {
@@ -7993,6 +8009,8 @@ impl DeskApp {
                 });
             }
             BackendMsg::RealtimeResynced => {
+                self.settings_pane
+                    .update(cx, |pane, cx| pane.personal_capability_changed(cx));
                 if let Some(sid) = self.active_session_id.clone() {
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid.clone(), t_gen);
@@ -12310,6 +12328,15 @@ impl DeskApp {
                 self.settings_pane
                     .update(cx, |pane, cx| pane.personal_access_changed(revoked, cx));
             }
+            BackendMsg::PersonalCapabilityChanged { .. } => {
+                if let Some(caps) = self.capabilities.as_mut() {
+                    caps.items
+                        .remove(desk_protocol::CapabilityId::PersonalAssistReplyStyle.id());
+                }
+                self.settings_pane
+                    .update(cx, |pane, cx| pane.personal_capability_changed(cx));
+                self.backend.refresh_snapshot();
+            }
             BackendMsg::ProviderAccountCreated(_, res) => match res {
                 Ok(()) => {
                     self.show_add_account_modal = false;
@@ -13411,6 +13438,10 @@ impl DeskApp {
             .as_deref()
             .map(crate::banners::format_disconnect_reason_ko);
         let ws_open = matches!(state.connection, ConnectionState::Open);
+        if matches!(state.connection, ConnectionState::Disconnected) {
+            self.settings_pane
+                .update(cx, |pane, cx| pane.personal_connection_lost(cx));
+        }
         self.thread_pane
             .update(cx, |pane, _| pane.set_subagents_connected(ws_open));
 

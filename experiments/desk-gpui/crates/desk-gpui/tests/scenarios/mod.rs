@@ -64,6 +64,9 @@ pub mod mobile_pairing_layout;
 pub mod ops_workbench_layout;
 #[path = "../pane_layout_audit.rs"]
 pub mod pane_layout_audit;
+#[cfg(unix)]
+#[path = "../personal_assist_capability_discard_real_server_journey.rs"]
+pub mod personal_assist_capability_discard_real_server_journey;
 #[path = "../project_header_layout.rs"]
 pub mod project_header_layout;
 #[cfg(unix)]

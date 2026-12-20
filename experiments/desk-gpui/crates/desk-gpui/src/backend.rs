@@ -720,6 +720,9 @@ pub enum BackendMsg {
         connection: u64,
         revoked: bool,
     },
+    PersonalCapabilityChanged {
+        connection: u64,
+    },
     ProviderLimitReached(u64, ProviderLimitReachedNotice),
     ProviderAccountCreated(u64, Result<(), String>),
     ProviderAccountProbeStarted(u64, u64, String),
@@ -1003,6 +1006,9 @@ impl BackendMsg {
             | Self::PersonalAssistChanged {
                 connection: generation,
                 ..
+            }
+            | Self::PersonalCapabilityChanged {
+                connection: generation,
             }
             | Self::SessionTurnFailed {
                 connection: generation,
@@ -10653,6 +10659,9 @@ pub fn map_realtime_notice_to_backend_msg(
             connection,
             revoked: true,
         }),
+        RealtimeNotice::PersonalCapabilityChanged => {
+            Some(BackendMsg::PersonalCapabilityChanged { connection })
+        }
         RealtimeNotice::ProvidersUpdated { reason, .. } => {
             Some(BackendMsg::ProvidersUpdated { connection, reason })
         }
@@ -14601,6 +14610,19 @@ Idle: 2
             map_realtime_notice_to_backend_msg(prog_notice, 3),
             Some(BackendMsg::RoomProgressEvent(ev)) if ev.room_id == "r-1" && ev.bot_id == "bot-a"
         ));
+    }
+
+    #[test]
+    fn personal_capability_changed_notice_maps_and_respects_connection_epoch() {
+        let mapped =
+            map_realtime_notice_to_backend_msg(RealtimeNotice::PersonalCapabilityChanged, 7);
+        assert!(matches!(
+            mapped,
+            Some(BackendMsg::PersonalCapabilityChanged { connection: 7 })
+        ));
+        let msg = mapped.unwrap();
+        assert!(!msg.is_from_previous_quota_connection(7));
+        assert!(msg.is_from_previous_quota_connection(8));
     }
 
     #[test]
