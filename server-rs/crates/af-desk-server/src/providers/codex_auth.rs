@@ -321,10 +321,10 @@ impl CodexAccountProbeResult {
             verification_state: Some(self.verification_state.as_str().to_string()),
             isolation_status: Some(self.isolation_status.as_str().to_string()),
             identity_source: Some(self.identity_source.as_str().to_string()),
-            identity_subject: observed_subject.clone(),
-            identity_org: observed_org.clone(),
-            bound_subject: self.bound_subject.clone().or(observed_subject),
-            bound_org: self.bound_org.clone().or(observed_org),
+            identity_subject: observed_subject,
+            identity_org: observed_org,
+            bound_subject: self.bound_subject.clone(),
+            bound_org: self.bound_org.clone(),
             auth_generation: Some(self.auth_generation),
             failure_class: self.failure_class.map(|c| c.as_str().to_string()),
             recheck_attempt: None,
@@ -974,7 +974,8 @@ impl CodexAccountCoordinator {
         };
 
         let canary =
-            verify_canary_isolation(req.bin, req.data_dir, req.probe_env, observed_store).await;
+            verify_canary_isolation(req.bin, req.data_dir, req.probe_env, observed_store, true)
+                .await;
         match canary {
             CanaryIsolationVerdict::SharedStoreDetected => {
                 return Err(CodexLogoutError::Unsupported(
@@ -1889,6 +1890,7 @@ async fn verify_canary_isolation(
     data_dir: &Path,
     probe_env: &SetupProbeEnv,
     store_mode: CodexCredentialsStoreMode,
+    probe_app_server: bool,
 ) -> CanaryIsolationVerdict {
     let effective_store_mode = match store_mode {
         CodexCredentialsStoreMode::Unknown => CodexCredentialsStoreMode::Auto,
@@ -1928,7 +1930,7 @@ async fn verify_canary_isolation(
         return CanaryIsolationVerdict::SharedStoreDetected;
     }
 
-    if effective_store_mode.uses_os_store_candidate() {
+    if probe_app_server && effective_store_mode.uses_os_store_candidate() {
         match run_codex_app_server_probe(bin, probe_env, &canary_env, &canary_remove, false).await {
             AppServerProbeOutcome::Ok(probe) => {
                 let Some(reported) = probe.reported_codex_home.as_deref() else {
@@ -2278,6 +2280,7 @@ async fn execute_codex_probe(
                     req.data_dir,
                     req.probe_env,
                     CodexCredentialsStoreMode::Unknown,
+                    false,
                 )
                 .await
                 {
@@ -2325,7 +2328,26 @@ async fn execute_codex_probe(
                             stale_discarded: false,
                         };
                     }
-                    CanaryIsolationVerdict::CheckFailed(_) | CanaryIsolationVerdict::Isolated => {}
+                    CanaryIsolationVerdict::CheckFailed(msg) => {
+                        return CodexAccountProbeResult {
+                            auth_state: "error".to_string(),
+                            verification_state: CodexVerificationState::Unverified,
+                            isolation_status: CodexIsolationStatus::Unverified,
+                            identity_source: CodexIdentitySource::None,
+                            credentials_store: CodexCredentialsStoreMode::Unknown,
+                            identity: None,
+                            bound_subject,
+                            bound_org,
+                            failure_class: Some(CodexAuthFailureClass::AuthCheckDelayed),
+                            auth_generation,
+                            error_message: Some(redact_sensitive_text(&msg)),
+                            multi_account_supported: false,
+                            individual_logout_supported: false,
+                            status_checks_executed: checks_executed,
+                            stale_discarded: false,
+                        };
+                    }
+                    CanaryIsolationVerdict::Isolated => {}
                 }
             }
             return CodexAccountProbeResult {
@@ -2443,7 +2465,14 @@ async fn execute_codex_probe(
         }
 
         checks_executed += 1;
-        match verify_canary_isolation(req.bin, req.data_dir, req.probe_env, credentials_store).await
+        match verify_canary_isolation(
+            req.bin,
+            req.data_dir,
+            req.probe_env,
+            credentials_store,
+            true,
+        )
+        .await
         {
             CanaryIsolationVerdict::SharedStoreDetected => {
                 return CodexAccountProbeResult {
@@ -3624,5 +3653,136 @@ exit 1
         assert_eq!(res.credentials_store, CodexCredentialsStoreMode::Unknown);
         assert_eq!(res.isolation_status, CodexIsolationStatus::HostShared);
         assert_eq!(res.verification_state, CodexVerificationState::Unsupported);
+    }
+
+    #[test]
+    fn to_probe_snapshot_never_poisons_bound_identity_from_mismatch_or_unverified_probes() {
+        let wrong_account = CodexAccountIdentity {
+            account_type: "chatgpt".to_string(),
+            email: Some("b@example.com".to_string()),
+            user_id: Some("u-b".to_string()),
+            workspace_id: Some("org-b".to_string()),
+            workspace_name: None,
+            plan_type: Some("pro".to_string()),
+        };
+
+        let mismatch_result = CodexAccountProbeResult {
+            auth_state: "error".to_string(),
+            verification_state: CodexVerificationState::Unverified,
+            isolation_status: CodexIsolationStatus::IsolatedVerified,
+            identity_source: CodexIdentitySource::CliStatus,
+            credentials_store: CodexCredentialsStoreMode::File,
+            identity: Some(wrong_account.clone()),
+            bound_subject: Some("u-a".to_string()),
+            bound_org: None,
+            failure_class: Some(CodexAuthFailureClass::AccountOrgMismatch),
+            auth_generation: 2,
+            error_message: Some("mismatch".to_string()),
+            multi_account_supported: false,
+            individual_logout_supported: true,
+            status_checks_executed: 1,
+            stale_discarded: false,
+        };
+        let mismatch_snap = mismatch_result.to_probe_snapshot(None);
+        assert_eq!(mismatch_snap.bound_subject.as_deref(), Some("u-a"));
+        assert_eq!(
+            mismatch_snap.bound_org, None,
+            "mismatched observed org must not poison previously unbound org"
+        );
+        assert_eq!(mismatch_snap.identity_subject.as_deref(), Some("u-b"));
+        assert_eq!(mismatch_snap.identity_org.as_deref(), Some("org-b"));
+
+        let unsupported_first_probe = CodexAccountProbeResult {
+            auth_state: "error".to_string(),
+            verification_state: CodexVerificationState::Unsupported,
+            isolation_status: CodexIsolationStatus::HostShared,
+            identity_source: CodexIdentitySource::None,
+            credentials_store: CodexCredentialsStoreMode::Keyring,
+            identity: Some(wrong_account),
+            bound_subject: None,
+            bound_org: None,
+            failure_class: None,
+            auth_generation: 1,
+            error_message: Some("shared keychain".to_string()),
+            multi_account_supported: false,
+            individual_logout_supported: false,
+            status_checks_executed: 1,
+            stale_discarded: false,
+        };
+        let unsupported_snap = unsupported_first_probe.to_probe_snapshot(None);
+        assert_eq!(
+            unsupported_snap.bound_subject, None,
+            "unverified or unsupported first probe must not bind subject"
+        );
+        assert_eq!(
+            unsupported_snap.bound_org, None,
+            "unverified or unsupported first probe must not bind org"
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_app_server_fails_closed_when_canary_login_status_fails() {
+        let root = TestTempDir::new("unavailable-app-server-canary");
+        let data_dir = root.path().join("data");
+        let bin_dir = root.path().join("bin");
+        let home_dir = root.path().join("home");
+        let profile_a = data_dir.join("profiles/acc-a");
+        fs::create_dir_all(&profile_a).expect("mkdir a");
+        fs::create_dir_all(&home_dir).expect("mkdir home");
+        let bin = bin_dir.join("codex");
+        write_script(
+            &bin,
+            &format!(
+                r#"#!/bin/sh
+set -eu
+if [ "$1" = "login" ] && [ "$2" = "status" ]; then
+  if [ "$CODEX_HOME" = "{profile}" ]; then
+    echo "Logged in using ChatGPT"
+    exit 0
+  fi
+  if [ -f "{profile}/canary_timeout" ]; then
+    /bin/sleep 3
+  fi
+  echo "Not logged in"
+  exit 1
+fi
+exit 1
+"#,
+                profile = profile_a.display()
+            ),
+        );
+        let probe_env = SetupProbeEnv::for_isolated_path(bin_dir, home_dir, Duration::from_secs(1));
+        let coord = CodexAccountCoordinator::default();
+        let req = CodexProbeRequest {
+            bin: &bin,
+            data_dir: &data_dir,
+            account_id: "acc-a",
+            isolated: true,
+            profile_dir: Some(&profile_a),
+            probe_env: &probe_env,
+            previous_bound: None,
+        };
+
+        fs::write(profile_a.join("canary_timeout"), "1").expect("mark timeout");
+        let failed = coord.probe_account(&req).await;
+        assert_eq!(failed.auth_state, "error");
+        assert_eq!(
+            failed.verification_state,
+            CodexVerificationState::Unverified
+        );
+        assert_eq!(
+            failed.failure_class,
+            Some(CodexAuthFailureClass::AuthCheckDelayed)
+        );
+        assert!(!failed.multi_account_supported);
+
+        let _ = fs::remove_file(profile_a.join("canary_timeout"));
+        let legacy_ok = coord.probe_account(&req).await;
+        assert_eq!(legacy_ok.auth_state, "ready");
+        assert_eq!(
+            legacy_ok.verification_state,
+            CodexVerificationState::Unverified
+        );
+        assert!(!legacy_ok.multi_account_supported);
     }
 }
