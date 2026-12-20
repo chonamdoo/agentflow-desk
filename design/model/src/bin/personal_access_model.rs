@@ -4,6 +4,8 @@ mod calendar;
 mod chat;
 #[path = "personal_access_model/lifecycle.rs"]
 mod lifecycle;
+#[path = "personal_access_model/management.rs"]
+mod management;
 #[path = "personal_access_model/oauth.rs"]
 mod oauth;
 #[path = "personal_access_model/workflow.rs"]
@@ -220,6 +222,7 @@ fn verify() -> bool {
     ok &= workflow::verify();
     ok &= chat::verify();
     ok &= calendar::verify();
+    ok &= management::verify();
     ok &= check(Guard::All, None);
     for (guard, expected) in [
         (Guard::Save, "stale_save"),
