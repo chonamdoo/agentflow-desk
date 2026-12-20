@@ -5,12 +5,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use af_desk_db::validation::truncate_utf8_chars;
-use af_redact::{is_sensitive_json_key, redact_sensitive_text_untruncated, redacted_marker};
+use af_redact::{
+    is_sensitive_json_key, redact_sensitive_text_untruncated, redacted_marker, scan_secret_spans,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use crate::agy_account::{REVIEW_APP_DATA_DIR, REVIEW_HOME_DIR};
+use crate::agy_account::{
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV, AgyAccountIdentity, AgyAcpConnectionBinding,
+    AgyIdentityBlockReason, AgyIdentitySource, AgyProfileKind, REVIEW_APP_DATA_DIR,
+    REVIEW_HOME_DIR, compute_agy_profile_fingerprint, global_agy_acp_session_tracker,
+};
 use crate::agy_routing::{
     DecisionGate, ROUTING_SERVER_NAME, RoutingCall, RoutingMcpServer, RoutingToolset,
     is_any_routing_tool_call,
@@ -28,8 +34,8 @@ use crate::session_runner::{
     MAX_CLI_STDOUT_BYTES, MIN_PROGRESS_HEARTBEAT_INTERVAL, ParsedCliOutput, ProviderCliOutput,
     ToolProfile, TurnPermissionPolicy, UsageSnapshotSink, append_capped_chunk,
     finalize_capped_stream_bytes, format_auth_required_message, format_usage_limit_message,
-    pgid_reap_grace_duration, push_activity_event, summarize_tool_input, text_indicates_auth_error,
-    text_indicates_rate_limit, turn_timeout_duration,
+    pgid_reap_grace_duration, push_activity_event, summarize_tool_input, text_indicates_rate_limit,
+    turn_timeout_duration,
 };
 
 /// Arguments that start the agy agent as an ACP v1 stdio JSON-RPC server with one process per session.
@@ -70,6 +76,8 @@ const REVIEW_SETTINGS_JSON: &str = "{\"toolPermission\":\"request-review\"}";
 const GEMINI_DIR_FLAG: &str = "--gemini-dir";
 const APP_DATA_DIR_FLAG: &str = "--app-data-dir";
 const PLAN_MODE_ID: &str = "plan";
+const DEFAULT_MODE_ID: &str = "default";
+const ESCALATED_MODE_IDS: [&str; 2] = ["auto", "accept-edits"];
 const MODEL_CONFIG_ID: &str = "model";
 const MODE_CONFIG_ID: &str = "mode";
 const THOUGHT_LEVEL_CONFIG_ID: &str = "thought_level";
@@ -161,6 +169,12 @@ pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) clear_inherited_env: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyAcpIdentityGuard {
+    pub expected_identity: Option<AgyAccountIdentity>,
+    pub require_verified_on_reconnect: bool,
+}
+
 #[derive(Debug)]
 enum AcpFailure {
     Rpc {
@@ -170,6 +184,9 @@ enum AcpFailure {
     },
     SessionNotFound {
         detail: String,
+    },
+    IdentityUnverified {
+        reason: AgyIdentityBlockReason,
     },
     Exited,
     Protocol(String),
@@ -208,6 +225,7 @@ impl AcpFailure {
                     .join(" ")
             }
             Self::SessionNotFound { detail } => detail.clone(),
+            Self::IdentityUnverified { reason } => reason.user_message().to_string(),
             Self::Exited => {
                 let tail = tail_chars(stderr.trim(), MAX_ACP_ERROR_CHARS);
                 if tail.is_empty() {
@@ -340,19 +358,111 @@ fn tail_chars(text: &str, max_chars: usize) -> &str {
     &text[offset..]
 }
 
-fn text_indicates_acp_auth(lower: &str) -> bool {
-    text_indicates_auth_error(lower)
+fn text_indicates_acp_model_restriction(lower: &str) -> bool {
+    [
+        "unsupported model",
+        "model is not supported",
+        "model not supported",
+        "model not found",
+        "model_not_found",
+        "model not available",
+        "model unavailable",
+        "model access denied",
+        "model restricted",
+        "not enabled for your account",
+        "does not have access to model",
+        "unknown model",
+        "invalid model",
+        "플레이스홀더 모델",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+fn text_indicates_acp_explicit_auth(lower: &str) -> bool {
+    let words_match = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|word| {
+            matches!(
+                word,
+                "unauthenticated"
+                    | "unauthorized"
+                    | "credential"
+                    | "credentials"
+                    | "reauthenticate"
+            )
+        });
+    words_match
+        || [
+            "authentication required",
+            "authentication failed",
+            "failed to authenticate",
+            "auth required",
+            "auth failed",
+            "auth error",
+            "auth expired",
+            "oauth session expired",
+            "session expired",
+            "could not be refreshed",
+            "invalid_grant",
+            "re-authenticate",
+            "not logged in",
+            "not signed in",
+            "please log in",
+            "please sign in",
+            "login required",
+            "log in required",
+            "sign in required",
+            "sign-in required",
+            "invalid api key",
+            "invalid x-api-key",
+            "token expired",
+            "expired token",
+            "http 401",
+            "401 unauthorized",
+            "error: 401",
+            "error 401",
+            "no active login",
+            "credentials not found",
+        ]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+fn text_indicates_acp_permission_denied(lower: &str) -> bool {
+    let explicit_permission = [
+        "permission_denied",
+        "permission denied",
+        "insufficient permissions",
+        "workspace permission",
+        "tool permission",
+        "policy denied",
+        "sandbox denied",
+        "mode not supported",
+        "unsupported mode",
+        "unsupported permission mode",
+        "permission mode not supported",
+        "plan 모드를 에이전트가 지원하지 않습니다",
+        "plan 모드 전환이 확인되지 않았습니다",
+        "권한 모드를 더 강한 모드로 대체할 수 없습니다",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    if explicit_permission {
+        return true;
+    }
+    let has_forbidden_or_403 = lower.contains("403 forbidden")
+        || lower.contains("http 403")
+        || lower.contains("error: 403")
+        || lower.contains("error 403")
         || lower
             .split(|ch: char| !ch.is_ascii_alphanumeric())
-            .any(|word| {
-                word.starts_with("auth")
-                    || word.starts_with("unauthori")
-                    || word.starts_with("credential")
-                    || word == "forbidden"
-            })
-        || ["log in required", "sign in", "signin", "api key"]
-            .iter()
-            .any(|phrase| lower.contains(phrase))
+            .any(|word| word == "forbidden");
+    has_forbidden_or_403 && !text_indicates_acp_explicit_auth(lower)
+}
+
+fn text_indicates_acp_auth(lower: &str) -> bool {
+    text_indicates_acp_explicit_auth(lower)
 }
 
 fn text_indicates_context_full(lower: &str) -> bool {
@@ -421,6 +531,10 @@ pub fn extract_iso_reset_timestamp(text: &str) -> Option<String> {
     })
 }
 
+pub fn classify_acp_error_code(raw: &str) -> &'static str {
+    classify_acp_error_text(raw).code
+}
+
 pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
     let redacted = redact_sensitive_text_untruncated(raw.trim());
     let reason = truncate_utf8_chars(&redacted, MAX_ACP_ERROR_CHARS).to_string();
@@ -430,6 +544,12 @@ pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
         reason
     };
     let lower = reason.to_ascii_lowercase();
+    if text_indicates_acp_model_restriction(&lower) {
+        return CliTurnError::new("model_restricted", reason);
+    }
+    if text_indicates_acp_permission_denied(&lower) {
+        return CliTurnError::new("permission_denied", reason);
+    }
     if text_indicates_acp_auth(&lower) {
         return CliTurnError::new(
             "auth_required",
@@ -456,6 +576,59 @@ pub(crate) fn classify_acp_error_text(raw: &str) -> CliTurnError {
         return CliTurnError::new("cli_timeout", reason);
     }
     CliTurnError::new("cli_failed", reason)
+}
+
+fn sanitize_non_secret_identity_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains("[REDACTED") {
+        return None;
+    }
+    let scan = scan_secret_spans(trimmed);
+    if scan.fail_closed || !scan.spans.is_empty() {
+        return None;
+    }
+    if redact_sensitive_text_untruncated(trimmed) != trimmed {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn extract_acp_non_secret_identity(value: &Value) -> Option<AgyAccountIdentity> {
+    let containers = [
+        value.pointer("/_meta/antigravity/account"),
+        value.pointer("/_meta/antigravity/user"),
+        value.get("account"),
+    ];
+    for container in containers.into_iter().flatten() {
+        let Some(obj) = container.as_object() else {
+            continue;
+        };
+        let subject = ["subject", "accountId", "id", "email"]
+            .into_iter()
+            .filter(|key| !is_sensitive_json_key(key))
+            .find_map(|key| {
+                obj.get(key)
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_non_secret_identity_value)
+            });
+        let Some(subject) = subject else {
+            continue;
+        };
+        let organization = ["organization", "org", "organizationId", "tenant", "domain"]
+            .into_iter()
+            .filter(|key| !is_sensitive_json_key(key))
+            .find_map(|key| {
+                obj.get(key)
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_non_secret_identity_value)
+            });
+        return Some(AgyAccountIdentity {
+            subject,
+            organization,
+            source: AgyIdentitySource::AcpSession,
+        });
+    }
+    None
 }
 
 fn config_option_matches(option: &Value, config_id: &str) -> bool {
@@ -3142,7 +3315,7 @@ where
                     state.active_thought_levels = None;
                     let raw_detail = failure.describe("");
                     if plan.surface_session_not_found {
-                        if classify_acp_error_text(&raw_detail).code == "cli_failed" {
+                        if classify_acp_error_code(&raw_detail) == "cli_failed" {
                             let sanitized_detail = raw_detail.replace(resume_id, "[session]");
                             return Err(AcpFailure::SessionNotFound {
                                 detail: sanitized_detail,
@@ -3579,11 +3752,122 @@ fn acp_initialize_params() -> Value {
     })
 }
 
+fn is_escalated_acp_mode(mode: Option<&str>) -> bool {
+    mode.is_some_and(|m| {
+        ESCALATED_MODE_IDS
+            .iter()
+            .any(|escalated| escalated.eq_ignore_ascii_case(m.trim()))
+    })
+}
+
+async fn apply_non_escalated_permission_mode<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    opened: &OpenedSession,
+) -> Result<(), AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    if !matches!(
+        state.permission_policy,
+        TurnPermissionPolicy::Supervised | TurnPermissionPolicy::BotWorkspaceWrite
+    ) {
+        return Ok(());
+    }
+    if !is_escalated_acp_mode(state.active_mode.as_deref()) {
+        return Ok(());
+    }
+    let offers_default_option = config_option_values(&opened.setup, MODE_CONFIG_ID)
+        .is_some_and(|values| values.iter().any(|value| value == DEFAULT_MODE_ID));
+    if offers_default_option {
+        let resp = conn
+            .request(
+                "session/set_config_option",
+                json!({
+                    "sessionId": opened.session_id,
+                    "configId": MODE_CONFIG_ID,
+                    "value": DEFAULT_MODE_ID,
+                }),
+                state,
+            )
+            .await?;
+        state.sync_setup(&resp);
+        conn.drain_buffered_notifications(state).await?;
+        if !is_escalated_acp_mode(state.active_mode.as_deref()) {
+            return Ok(());
+        }
+    } else if available_mode_ids(&opened.setup)
+        .iter()
+        .any(|mode| mode == DEFAULT_MODE_ID)
+    {
+        let resp = conn
+            .request(
+                "session/set_mode",
+                json!({ "sessionId": opened.session_id, "modeId": DEFAULT_MODE_ID }),
+                state,
+            )
+            .await?;
+        state.sync_setup(&resp);
+        conn.drain_buffered_notifications(state).await?;
+        if !is_escalated_acp_mode(state.active_mode.as_deref()) {
+            return Ok(());
+        }
+    }
+    Err(AcpFailure::Protocol(format!(
+        "AGY 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: {})",
+        state.active_mode.as_deref().unwrap_or("미확인")
+    )))
+}
+
+fn verify_reconnect_identity(
+    init: &Value,
+    setup: &Value,
+    identity_guard: Option<&AgyAcpIdentityGuard>,
+) -> Result<(), AcpFailure> {
+    let Some(guard) = identity_guard.filter(|g| g.require_verified_on_reconnect) else {
+        return Ok(());
+    };
+    let observed =
+        extract_acp_non_secret_identity(setup).or_else(|| extract_acp_non_secret_identity(init));
+    match (&guard.expected_identity, &observed) {
+        (Some(expected), Some(actual))
+            if expected.subject == actual.subject
+                && expected.organization == actual.organization =>
+        {
+            Ok(())
+        }
+        (Some(_), Some(_)) => Err(AcpFailure::IdentityUnverified {
+            reason: AgyIdentityBlockReason::IdentityMismatchAfterReconnect,
+        }),
+        _ => Err(AcpFailure::IdentityUnverified {
+            reason: AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect,
+        }),
+    }
+}
+
+#[cfg(test)]
 async fn drive_turn<W, R, F>(
     conn: &mut AcpConnection<W, R>,
     state: &mut TurnState<F>,
     plan: &AcpTurnPlan,
     cwd: &str,
+) -> Result<String, AcpFailure>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(CliProgressSignal),
+{
+    drive_turn_with_identity_guard(conn, state, plan, cwd, None).await
+}
+
+async fn drive_turn_with_identity_guard<W, R, F>(
+    conn: &mut AcpConnection<W, R>,
+    state: &mut TurnState<F>,
+    plan: &AcpTurnPlan,
+    cwd: &str,
+    identity_guard: Option<&AgyAcpIdentityGuard>,
 ) -> Result<String, AcpFailure>
 where
     W: AsyncWrite + Unpin,
@@ -3613,7 +3897,9 @@ where
     apply_read_only_mode(conn, state, &opened).await?;
     conn.drain_buffered_notifications(state).await?;
     ensure_read_only_mode_confirmed(state)?;
+    apply_non_escalated_permission_mode(conn, state, &opened).await?;
     ensure_active_model_not_placeholder(state)?;
+    verify_reconnect_identity(&init, &opened.setup, identity_guard)?;
     state.usage.model = effective_model_for_state(plan, state, &opened.setup);
     state.capture_updates = true;
     let guarded_prompt = guard_non_user_slash_commands(&opened.prompt);
@@ -3733,6 +4019,52 @@ impl From<CliTurnError> for AgyPmSandboxTurnError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgyPmSandboxTurnOutput {
     pub text: String,
+}
+
+#[cfg(test)]
+async fn run_agy_acp_turn_with_identity_guard(
+    command: Command,
+    plan: &AcpTurnPlan,
+    cwd: &Path,
+    data_dir: Option<&Path>,
+    identity_guard: Option<&AgyAcpIdentityGuard>,
+) -> Result<AgyPmSandboxTurnOutput, AgyPmSandboxTurnError> {
+    let support = crate::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_desk(data_dir);
+    let host_ctx =
+        data_dir.map(
+            |dir| crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
+                data_dir: Some(dir.to_path_buf()),
+                lock_home: None,
+                token_file: None,
+                desk_port: None,
+                attach_port: None,
+            },
+        );
+    let output = run_agy_acp_turn_inner(
+        command,
+        AcpTurnRequest {
+            plan,
+            cwd,
+            heartbeat_interval: Duration::from_secs(5),
+            usage_sink: None,
+            file_sink: None,
+            evidence_sink: None,
+            launch_gate: None,
+            cancel_rx: None,
+            tool_approval: None,
+            sandbox_host: host_ctx.as_ref(),
+            clear_inherited_env: false,
+        },
+        None,
+        support,
+        identity_guard,
+        |_| {},
+    )
+    .await
+    .map_err(AgyPmSandboxTurnError::from)?;
+    Ok(AgyPmSandboxTurnOutput {
+        text: output.parsed.text,
+    })
 }
 
 pub async fn run_agy_pm_turn_with_sandbox_config(
@@ -4053,10 +4385,66 @@ fn filter_sandbox_lsp_bridge_mcp(
 }
 
 async fn run_agy_acp_turn_with_sandbox<F>(
+    command: Command,
+    request: AcpTurnRequest<'_, '_>,
+    explicit_sandbox_config: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxConfig>,
+    sandbox_support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
+    on_progress: F,
+) -> Result<ProviderCliOutput, CliTurnError>
+where
+    F: FnMut(CliProgressSignal),
+{
+    run_agy_acp_turn_inner(
+        command,
+        request,
+        explicit_sandbox_config,
+        sandbox_support,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+fn binding_from_acp_command(command: &Command, profile: Option<&Path>) -> AgyAcpConnectionBinding {
+    let env_value = |key: &str| {
+        command
+            .as_std()
+            .get_envs()
+            .find_map(|(k, v)| if k == key { v } else { None })
+            .and_then(|v| v.to_str())
+            .map(ToString::to_string)
+    };
+    let force_file = env_value(AGY_CLI_FORCE_FILE_TOKEN_STORAGE_ENV).as_deref() == Some("1");
+    let agy_home = profile
+        .map(|p| p.display().to_string())
+        .or_else(|| env_value("AGY_HOME"))
+        .or_else(|| env_value("HOME"))
+        .unwrap_or_default();
+    let profile_kind = if profile.is_some() || force_file {
+        AgyProfileKind::IsolatedAcpProfile
+    } else {
+        AgyProfileKind::HostSingleLogin
+    };
+    let account_id = profile
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "default:agy".to_string());
+    let profile_fingerprint = compute_agy_profile_fingerprint(profile_kind, &agy_home, force_file);
+    AgyAcpConnectionBinding {
+        account_id,
+        auth_generation: 0,
+        profile_fingerprint,
+        identity: None,
+    }
+}
+
+async fn run_agy_acp_turn_inner<F>(
     mut command: Command,
     mut request: AcpTurnRequest<'_, '_>,
     explicit_sandbox_config: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxConfig>,
     sandbox_support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
+    identity_guard: Option<&AgyAcpIdentityGuard>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -4073,6 +4461,7 @@ where
     };
     let profile = crate::agy_account::isolated_home(&command)
         .map_err(|err| CliTurnError::new(crate::providers::CAPABILITY_UNAVAILABLE_CODE, err))?;
+    let connection_binding = binding_from_acp_command(&command, profile.as_deref());
     if let Some(profile) = profile.as_deref() {
         let data_dir = request
             .sandbox_host
@@ -4284,13 +4673,36 @@ where
     state.external_mcp = request.plan.external_mcp.as_deref().cloned();
     let mut conn = AcpConnection::new(stdin, stdout, request.heartbeat_interval);
     let cwd = abs_cwd.display().to_string();
+    let tracker = global_agy_acp_session_tracker();
+    let mut effective_plan = request.plan.clone();
+    if let Some(resume_id) = effective_plan.resume_session_id.as_deref() {
+        let track_key = format!("{cwd}:{resume_id}");
+        if tracker.tracked_binding(&track_key).is_some() {
+            match tracker.resolve_turn_resume(&track_key, &connection_binding, false) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    effective_plan.resume_session_id = None;
+                }
+                Err(reason) => {
+                    tracker.invalidate_session(&track_key);
+                    conn.close_stdin();
+                    reap_child_process_group(child_pgid, reap_grace).await;
+                    pgid_guard.disarm();
+                    return Err(state.attach_usage(CliTurnError::new(
+                        reason.error_code(),
+                        reason.user_message(),
+                    )));
+                }
+            }
+        }
+    }
     let timeout = turn_timeout_duration();
     let cancel_rx = request.cancel_rx.take();
     let outcome = tokio::select! {
         biased;
         _ = wait_cancel(cancel_rx) => Err(TurnInterrupt::Cancelled),
         _ = tokio::time::sleep(timeout) => Err(TurnInterrupt::TimedOut),
-        driven = drive_turn(&mut conn, &mut state, request.plan, &cwd) => match driven {
+        driven = drive_turn_with_identity_guard(&mut conn, &mut state, &effective_plan, &cwd, identity_guard) => match driven {
             Ok(stop_reason) => Ok(stop_reason),
             Err(failure) => Err(TurnInterrupt::Failure(failure)),
         },
@@ -4324,6 +4736,10 @@ where
                 .as_mut()
                 .and_then(|routing| routing.decision.take());
             let mut output = state.finish(&stop_reason)?;
+            if let Some(sid) = output.parsed.resume_token.as_deref() {
+                let track_key = format!("{cwd}:{sid}");
+                tracker.record_connected(&track_key, connection_binding, Some(sid.to_string()));
+            }
             output.routing_call = routing_call.map(Box::new);
             Ok(output)
         }
@@ -4338,6 +4754,18 @@ where
             Err(state.attach_usage(CliTurnError::new(
                 "session_not_found",
                 provider_err.to_string(),
+            )))
+        }
+        Err(TurnInterrupt::Failure(AcpFailure::IdentityUnverified { reason })) => {
+            if let Some(sid) = state.session_id.as_deref() {
+                tracker.invalidate_session(&format!("{cwd}:{sid}"));
+            }
+            settle_child(&mut child, child_pgid, reap_grace).await;
+            pgid_guard.disarm();
+            let _ = collect_stderr(stderr_task).await;
+            Err(state.attach_usage(CliTurnError::new(
+                reason.error_code(),
+                reason.user_message(),
             )))
         }
         Err(TurnInterrupt::Failure(failure)) => {
@@ -4355,7 +4783,13 @@ where
                     )
                 })
                 .unwrap_or(raw_desc);
-            Err(state.attach_usage(classify_acp_error_text(&attributed)))
+            let classified = classify_acp_error_text(&attributed);
+            if classified.code == "auth_required"
+                && let Some(sid) = state.session_id.as_deref()
+            {
+                tracker.invalidate_session(&format!("{cwd}:{sid}"));
+            }
+            Err(state.attach_usage(classified))
         }
         Err(TurnInterrupt::Cancelled) => {
             reap_child_process_group(child_pgid, reap_grace).await;
@@ -10373,6 +10807,157 @@ done
             filter_sandbox_work_items_mcp(Some(&separate_attachment), Some(&denied_session)),
             Some(separate_attachment)
         );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn acp_reconnect_identity_guard_and_permission_mode_non_escalation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_root =
+            std::env::temp_dir().join(format!("af-agy-1987-unit-{}", uuid::Uuid::new_v4()));
+        let data_dir = temp_root.join("data");
+        let bin_dir = temp_root.join("bin");
+        let ws_dir = temp_root.join("ws");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&ws_dir).unwrap();
+
+        let prompt_log = temp_root.join("prompts.log");
+        let fake_acp = bin_dir.join("agy-unit-guard");
+        std::fs::write(
+            &fake_acp,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, os, sys
+mode = os.environ.get("TEST_IDENTITY_MODE", "none")
+perm_mode = os.environ.get("TEST_PERM_MODE", "default")
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True}}}}}}
+    elif method == "session/new":
+        meta = {{"antigravity": {{}}}}
+        if mode == "match":
+            meta["antigravity"]["account"] = {{"subject": "acct-alpha", "organization": "org-one"}}
+        elif mode == "mismatch":
+            meta["antigravity"]["account"] = {{"subject": "acct-beta", "organization": "org-two"}}
+        if perm_mode == "auto_only":
+            modes = {{"currentModeId":"auto","availableModes":[{{"id":"auto","name":"Auto"}}]}}
+        elif perm_mode == "auto_with_default":
+            modes = {{"currentModeId":"auto","availableModes":[{{"id":"default","name":"Default"}},{{"id":"auto","name":"Auto"}}]}}
+        else:
+            modes = {{"currentModeId":"default","availableModes":[{{"id":"default","name":"Default"}}]}}
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-unit","modes":modes,"_meta":meta}}}}
+    elif method == "session/set_mode":
+        target = msg.get("params", {{}}).get("modeId")
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"currentModeId":target}}}}
+    elif method == "session/prompt":
+        with open("{}", "a") as f:
+            f.write(mode + ":" + perm_mode + "\n")
+        notif = {{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-unit","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"unit-ok"}}}}}}}}
+        sys.stdout.write(json.dumps(notif) + "\n")
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}
+    else:
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+                prompt_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut supervised_plan = plan(ToolProfile::WriteWorker);
+        supervised_plan.permission_policy = TurnPermissionPolicy::Supervised;
+        let mut cmd_esc = Command::new(&fake_acp);
+        cmd_esc
+            .args(AGY_ACP_ARGS)
+            .env("TEST_PERM_MODE", "auto_only");
+        let err_esc = run_agy_acp_turn_with_identity_guard(
+            cmd_esc,
+            &supervised_plan,
+            &ws_dir,
+            Some(&data_dir),
+            None,
+        )
+        .await
+        .expect_err("must reject escalated auto mode when default unsupported");
+        assert_eq!(err_esc.code, "permission_denied");
+        assert!(!prompt_log.exists());
+
+        let mut cmd_downgrade = Command::new(&fake_acp);
+        cmd_downgrade
+            .args(AGY_ACP_ARGS)
+            .env("TEST_PERM_MODE", "auto_with_default");
+        let ok_down = run_agy_acp_turn_with_identity_guard(
+            cmd_downgrade,
+            &supervised_plan,
+            &ws_dir,
+            Some(&data_dir),
+            None,
+        )
+        .await
+        .expect("must downgrade to default mode");
+        assert_eq!(ok_down.text, "unit-ok");
+
+        let guard = AgyAcpIdentityGuard {
+            expected_identity: Some(AgyAccountIdentity {
+                subject: "acct-alpha".to_string(),
+                organization: Some("org-one".to_string()),
+                source: AgyIdentitySource::AcpSession,
+            }),
+            require_verified_on_reconnect: true,
+        };
+        let auto_plan = plan(ToolProfile::WriteWorker);
+        let mut cmd_unverified = Command::new(&fake_acp);
+        cmd_unverified
+            .args(AGY_ACP_ARGS)
+            .env("TEST_IDENTITY_MODE", "none");
+        let err_unv = run_agy_acp_turn_with_identity_guard(
+            cmd_unverified,
+            &auto_plan,
+            &ws_dir,
+            None,
+            Some(&guard),
+        )
+        .await
+        .expect_err("unverified reconnect must block");
+        assert_eq!(err_unv.code, "account_identity_unverified");
+
+        let mut cmd_mismatch = Command::new(&fake_acp);
+        cmd_mismatch
+            .args(AGY_ACP_ARGS)
+            .env("TEST_IDENTITY_MODE", "mismatch");
+        let err_mis = run_agy_acp_turn_with_identity_guard(
+            cmd_mismatch,
+            &auto_plan,
+            &ws_dir,
+            None,
+            Some(&guard),
+        )
+        .await
+        .expect_err("mismatched reconnect must block");
+        assert_eq!(err_mis.code, "account_identity_unverified");
+
+        let mut cmd_match = Command::new(&fake_acp);
+        cmd_match
+            .args(AGY_ACP_ARGS)
+            .env("TEST_IDENTITY_MODE", "match");
+        let ok_match = run_agy_acp_turn_with_identity_guard(
+            cmd_match,
+            &auto_plan,
+            &ws_dir,
+            None,
+            Some(&guard),
+        )
+        .await
+        .expect("matching account and org reconnect must succeed");
+        assert_eq!(ok_match.text, "unit-ok");
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

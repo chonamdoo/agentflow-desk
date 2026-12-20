@@ -1,0 +1,1051 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use af_desk_server::agy_account::{
+    AGY_HOST_LOGIN_GUIDANCE, AGY_MIN_USAGE_FETCH_INTERVAL_SECS, AGY_MULTI_ACCOUNT_CAPABILITIES,
+    AgyAccountIdentity, AgyAcpConnectionBinding, AgyAcpReconnectDecision, AgyAcpSessionTracker,
+    AgyIdentityBlockReason, AgyIdentitySource, AgyIsolationStatus, AgyProfileKind,
+    AgyReconnectReason, AgyUsageProvenance, AgyVerificationState,
+    agy_supports_concurrent_multi_account, agy_supports_individual_logout,
+    agy_supports_multi_account, assess_agy_account_profile, compute_agy_profile_fingerprint,
+    evaluate_acp_reconnect, isolated_acp_home, reject_agy_individual_logout,
+};
+use af_desk_server::agy_acp::{
+    AGY_ACP_ARGS, AcpTurnPlan, classify_acp_error_code, extract_acp_non_secret_identity,
+    run_agy_pm_turn_with_default_sandbox_and_host,
+};
+use af_desk_server::providers::agy::{AgyUsageProvenanceRequest, probe_agy_usage_with_provenance};
+use af_desk_server::providers::agy_sandbox_profile::{
+    AgyPmSandboxHostContext, AgyPmSandboxSupport,
+};
+use af_desk_server::providers::agy_usage_probe::{
+    AgyProvenanceCachePolicy, AgyProvenanceUsageCache, AgyUsageDataSource, AgyUsageFailureKind,
+    AgyUsageProbeOptions, AgyUsageProbeOutputInput, AgyUsageUnavailableReason, AgyUsageValidity,
+    parse_agy_usage_probe_report,
+};
+use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::process::Command as TokioCommand;
+
+const TOKEN: &str = "agy-1987-e2e-token-0123456789abcdef";
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn unique_temp_dir(label: &str) -> TempDirGuard {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "af-agy-1987-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    TempDirGuard(dir)
+}
+
+fn write_executable(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent");
+    }
+    fs::write(path, body).expect("write executable");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+fn minimal_acp_plan(
+    prompt: &str,
+    policy: TurnPermissionPolicy,
+    profile: ToolProfile,
+) -> AcpTurnPlan {
+    AcpTurnPlan {
+        prompt: prompt.to_string(),
+        fallback_prompt: None,
+        resume_session_id: None,
+        surface_session_not_found: false,
+        model: None,
+        effort: None,
+        tool_profile: profile,
+        permission_policy: policy,
+        web_url: false,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        lsp_bridge_mcp: None,
+        skill_mcp: None,
+        external_mcp: None,
+        attachments: Vec::new(),
+        extra_readable_dirs: Vec::new(),
+    }
+}
+
+fn resolve_server_binary() -> PathBuf {
+    if let Some(bin) = std::env::var_os("AF_DESK_SERVER_BIN").filter(|v| !v.is_empty()) {
+        return PathBuf::from(bin);
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(target_dir).join("debug/af-desk-server");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let fallback = manifest_dir.join("../../target/debug/af-desk-server");
+    if fallback.is_file() {
+        return fallback;
+    }
+    let cargo_bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("../../target"));
+    let status = StdCommand::new(cargo_bin)
+        .args(["build", "--locked", "--manifest-path"])
+        .arg(manifest_dir.join("../../Cargo.toml"))
+        .args(["-p", "af-desk-server", "--bin", "af-desk-server"])
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .status()
+        .expect("build af-desk-server");
+    assert!(status.success(), "cargo build af-desk-server failed");
+    target_dir.join("debug/af-desk-server")
+}
+
+fn spawn_isolated_server(
+    root: &Path,
+    data_dir: &Path,
+    bin_dir: &Path,
+    fake_home: &Path,
+) -> (u16, ChildGuard) {
+    let server_bin = resolve_server_binary();
+    let lock_home = root.join("lock");
+    fs::create_dir_all(&lock_home).expect("mkdir lock");
+    let migrations_dir = af_desk_db::test_support::migrations_dir();
+    let child = af_desk_server::git_env::command_std_without_git_env(server_bin)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--lock-home",
+            lock_home.to_str().expect("lock utf8"),
+            "--data-dir",
+            data_dir.to_str().expect("data utf8"),
+            "--migrations-dir",
+            migrations_dir.to_str().expect("migrations utf8"),
+        ])
+        .env("AFDESK_TOKEN", TOKEN)
+        .env("AFDESK_TEST", "1")
+        .env("AFDESK_ISOLATED_BIN_DIR", bin_dir)
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("HOME", fake_home)
+        .env("PATH", bin_dir)
+        .env_remove("AGY_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn af-desk-server");
+    let mut guard = ChildGuard(Some(child));
+    let stdout = guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .expect("stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ready line");
+    assert!(n > 0, "server exited before ready");
+    let ready: Value = serde_json::from_str(line.trim()).expect("ready json");
+    let url = ready["url"].as_str().expect("url");
+    let parsed = url::Url::parse(url).expect("parse url");
+    let port = parsed.port().expect("port");
+    (port, guard)
+}
+
+async fn http_req(
+    port: u16,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bytes = body
+        .map(|v| serde_json::to_vec(&v).expect("encode json"))
+        .unwrap_or_default();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {TOKEN}"));
+    if !bytes.is_empty() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(bytes)))
+        .expect("build req");
+    let resp = sender.send_request(req).await.expect("send req");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect")
+        .to_bytes();
+    let parsed = serde_json::from_slice::<Value>(&raw).unwrap_or(Value::Null);
+    (status, parsed)
+}
+
+#[test]
+fn fail_closed_agy_capabilities_and_profile_assessment_restrict_to_single_host_login() {
+    const {
+        assert!(AGY_MULTI_ACCOUNT_CAPABILITIES.official_login);
+        assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.identity_verification);
+        assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.isolated_multi_profile);
+        assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.individual_logout);
+        assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.concurrent_multi_account);
+        assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.per_account_usage_source);
+        assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.latest_version_check);
+        assert!(!AGY_MULTI_ACCOUNT_CAPABILITIES.opt_in_auto_update);
+        assert!(!agy_supports_multi_account());
+        assert!(!agy_supports_individual_logout());
+        assert!(!agy_supports_concurrent_multi_account());
+        assert!(AGY_MIN_USAGE_FETCH_INTERVAL_SECS == 300);
+    }
+
+    let (logout_code, _) = reject_agy_individual_logout();
+    assert_eq!(logout_code, "account_logout_unsupported");
+
+    let root = unique_temp_dir("caps");
+    let data_dir = root.0.join("data");
+    let home_dir = root.0.join("home");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let host_uninit = assess_agy_account_profile(&data_dir, &home_dir, None, None);
+    assert_eq!(host_uninit.account_id, "default:agy");
+    assert_eq!(host_uninit.profile_kind, AgyProfileKind::HostSingleLogin);
+    assert_eq!(host_uninit.isolation_status, AgyIsolationStatus::HostShared);
+    assert_eq!(
+        host_uninit.verification_state,
+        AgyVerificationState::NeedsLogin
+    );
+    assert_eq!(host_uninit.identity_source, AgyIdentitySource::None);
+    assert_eq!(
+        host_uninit.usage_provenance,
+        AgyUsageProvenance::HostSingleLogin
+    );
+    assert!(!host_uninit.supports_multi_account);
+    assert!(!host_uninit.supports_individual_logout);
+    assert_eq!(host_uninit.guidance_message, AGY_HOST_LOGIN_GUIDANCE);
+
+    let host_agy_dir = home_dir.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&host_agy_dir).unwrap();
+    fs::write(host_agy_dir.join("installation_id"), "host-instance").unwrap();
+    let host_init = assess_agy_account_profile(&data_dir, &home_dir, None, None);
+    assert_eq!(
+        host_init.verification_state,
+        AgyVerificationState::Unverified
+    );
+    assert_eq!(host_init.identity_source, AgyIdentitySource::None);
+
+    let iso_account = json!({
+        "id": "acc-agy-isolated",
+        "providerKind": "agy",
+        "authMode": "subscription_cli",
+        "profileIsolation": "isolated_dir",
+        "profileDir": "profiles/acc-agy-isolated"
+    });
+    let iso_profile = data_dir.join("profiles/acc-agy-isolated");
+    let iso_state = isolated_acp_home(&iso_profile).unwrap().join("review");
+    fs::create_dir_all(&iso_profile).unwrap();
+    fs::create_dir_all(&iso_state).unwrap();
+    fs::write(iso_state.join("installation_id"), "iso-instance").unwrap();
+
+    let iso = assess_agy_account_profile(&data_dir, &home_dir, None, Some(&iso_account));
+    assert_eq!(iso.profile_kind, AgyProfileKind::IsolatedAcpProfile);
+    assert_eq!(iso.isolation_status, AgyIsolationStatus::Unsupported);
+    assert_eq!(iso.verification_state, AgyVerificationState::Unsupported);
+    assert_eq!(iso.identity_source, AgyIdentitySource::None);
+    assert_eq!(
+        iso.usage_provenance,
+        AgyUsageProvenance::UnavailableUnverifiedIdentity
+    );
+    assert!(!iso.supports_multi_account);
+    assert!(!iso.supports_individual_logout);
+    assert!(!iso.supports_concurrent_multi_account);
+    assert_eq!(iso.guidance_message, AGY_HOST_LOGIN_GUIDANCE);
+
+    let api_key_account = json!({
+        "id": "acc-agy-api",
+        "providerKind": "agy",
+        "authMode": "api_key"
+    });
+    let api = assess_agy_account_profile(&data_dir, &home_dir, None, Some(&api_key_account));
+    assert_eq!(api.profile_kind, AgyProfileKind::ApiKey);
+    assert_eq!(api.usage_provenance, AgyUsageProvenance::UnavailableApiKey);
+}
+
+#[tokio::test]
+async fn usage_provenance_enforces_300s_floor_coalescing_retry_after_and_blocks_isolated_cloning() {
+    let root = unique_temp_dir("usage-prov");
+    let data_dir = root.0.join("data");
+    let home_dir = root.0.join("home");
+    let bin_dir = root.0.join("bin");
+    fs::create_dir_all(data_dir.join("profiles/acc-iso-a")).unwrap();
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+
+    let hit_log = root.0.join("usage.hits");
+    write_executable(
+        &bin_dir.join("agy"),
+        &format!(
+            "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then\n\
+  echo 'agy 1.6.1'\n\
+  exit 0\n\
+fi\n\
+/bin/sleep 0.15\n\
+printf '%s\\n' \"$*\" >> '{}'\n\
+echo '{{\"status\":\"success\",\"command\":{{\"name\":\"usage\",\"data\":{{\"groups\":[{{\"name\":\"g\",\"buckets\":[{{\"id\":\"5h\",\"window\":\"5h\",\"remaining_fraction\":0.75,\"resetsAt\":\"2099-01-01T00:00:00Z\"}}]}}]}}}}}}'\n\
+exit 0\n",
+            hit_log.display()
+        ),
+    );
+
+    let cache = AgyProvenanceUsageCache::default();
+    let bin_path = bin_dir.display().to_string();
+    let opts =
+        AgyUsageProbeOptions::for_test(true, Duration::from_secs(3), Duration::from_secs(300));
+    let policy = AgyProvenanceCachePolicy::production();
+
+    let iso_account = json!({
+        "id": "acc-iso-a",
+        "providerKind": "agy",
+        "authMode": "subscription_cli",
+        "profileIsolation": "isolated_dir",
+        "profileDir": "profiles/acc-iso-a"
+    });
+    let iso_report = probe_agy_usage_with_provenance(
+        &cache,
+        &AgyUsageProvenanceRequest {
+            data_dir: &data_dir,
+            home: &home_dir,
+            env_path: Some(&bin_path),
+            account: Some(&iso_account),
+            auth_generation: 1,
+            options: opts,
+            cache_policy: policy,
+        },
+    )
+    .await;
+    assert_eq!(iso_report.data_source, AgyUsageDataSource::Unavailable);
+    assert_eq!(iso_report.validity, AgyUsageValidity::Unavailable);
+    assert_eq!(
+        iso_report.unavailable_reason,
+        Some(AgyUsageUnavailableReason::IdentityUnverified)
+    );
+    assert!(!iso_report.account_confirmed);
+    assert!(!iso_report.identity_verified);
+    assert!(iso_report.windows.is_empty());
+    assert!(!iso_report.triggers_login_command);
+    assert!(iso_report.preserves_prior_records);
+    assert!(!hit_log.exists());
+
+    let host_req = AgyUsageProvenanceRequest {
+        data_dir: &data_dir,
+        home: &home_dir,
+        env_path: Some(&bin_path),
+        account: None,
+        auth_generation: 1,
+        options: opts,
+        cache_policy: policy,
+    };
+    let (h1, h2, h3, h4) = tokio::join!(
+        probe_agy_usage_with_provenance(&cache, &host_req),
+        probe_agy_usage_with_provenance(&cache, &host_req),
+        probe_agy_usage_with_provenance(&cache, &host_req),
+        probe_agy_usage_with_provenance(&cache, &host_req),
+    );
+    assert_eq!(h1.data_source, AgyUsageDataSource::OfficialCli);
+    assert_eq!(h1.validity, AgyUsageValidity::Fresh);
+    assert!(h1.account_confirmed);
+    assert!(!h1.identity_verified);
+    assert_eq!(h1.windows.len(), 1);
+    assert!((h1.windows[0].used_percent.unwrap() - 25.0).abs() < 1e-6);
+    assert_eq!(h2.windows, h1.windows);
+    assert_eq!(h3.windows, h1.windows);
+    assert_eq!(h4.windows, h1.windows);
+    assert!(h1.fetched_at.is_some());
+    assert!(h1.next_fetch_allowed_at.is_some());
+    assert_eq!(fs::read_to_string(&hit_log).unwrap().lines().count(), 1);
+
+    let repeated = probe_agy_usage_with_provenance(&cache, &host_req).await;
+    assert_eq!(repeated.windows, h1.windows);
+    assert_eq!(fs::read_to_string(&hit_log).unwrap().lines().count(), 1);
+
+    let iso_after_host = probe_agy_usage_with_provenance(
+        &cache,
+        &AgyUsageProvenanceRequest {
+            data_dir: &data_dir,
+            home: &home_dir,
+            env_path: Some(&bin_path),
+            account: Some(&iso_account),
+            auth_generation: 1,
+            options: opts,
+            cache_policy: policy,
+        },
+    )
+    .await;
+    assert_eq!(iso_after_host.data_source, AgyUsageDataSource::Unavailable);
+    assert!(iso_after_host.windows.is_empty());
+    assert_eq!(
+        iso_after_host.unavailable_reason,
+        Some(AgyUsageUnavailableReason::IdentityUnverified)
+    );
+
+    cache.advance_generation("default:agy", 2);
+    let host_gen2 = probe_agy_usage_with_provenance(
+        &cache,
+        &AgyUsageProvenanceRequest {
+            auth_generation: 2,
+            ..host_req
+        },
+    )
+    .await;
+    assert_eq!(host_gen2.auth_generation, 2);
+    assert_eq!(fs::read_to_string(&hit_log).unwrap().lines().count(), 2);
+
+    let empty_confirmed = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+        account_id: "default:agy",
+        auth_generation: 2,
+        exit_code: Some(0),
+        timed_out: false,
+        spawn_error: None,
+        stdout: r#"{"status":"success","command":{"name":"usage","data":{"groups":[]}}}"#,
+        stderr: "",
+        min_interval: Duration::from_secs(300),
+    });
+    assert!(empty_confirmed.account_confirmed);
+    assert_eq!(empty_confirmed.data_source, AgyUsageDataSource::OfficialCli);
+    assert_eq!(empty_confirmed.validity, AgyUsageValidity::Unavailable);
+    assert_eq!(
+        empty_confirmed.unavailable_reason,
+        Some(AgyUsageUnavailableReason::NotSupported)
+    );
+    assert!(empty_confirmed.windows.is_empty());
+
+    let denied = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+        account_id: "default:agy",
+        auth_generation: 2,
+        exit_code: Some(1),
+        timed_out: false,
+        spawn_error: None,
+        stdout: "",
+        stderr: "403 Forbidden: PERMISSION_DENIED usage query denied by organization policy",
+        min_interval: Duration::from_secs(300),
+    });
+    assert_eq!(
+        denied.failure_kind,
+        Some(AgyUsageFailureKind::UsageQueryDenied)
+    );
+    assert_eq!(
+        denied.unavailable_reason,
+        Some(AgyUsageUnavailableReason::FetchFailed)
+    );
+    assert!(!denied.triggers_login_command);
+    assert!(denied.preserves_prior_records);
+
+    let restricted = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+        account_id: "default:agy",
+        auth_generation: 2,
+        exit_code: Some(1),
+        timed_out: false,
+        spawn_error: None,
+        stdout: "",
+        stderr: "unsupported model for quota probe",
+        min_interval: Duration::from_secs(300),
+    });
+    assert_eq!(
+        restricted.failure_kind,
+        Some(AgyUsageFailureKind::ModelOrModeRestricted)
+    );
+    assert_eq!(
+        restricted.unavailable_reason,
+        Some(AgyUsageUnavailableReason::NotSupported)
+    );
+    assert!(!restricted.triggers_login_command);
+
+    let rate_limited = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+        account_id: "default:agy",
+        auth_generation: 2,
+        exit_code: Some(1),
+        timed_out: false,
+        spawn_error: None,
+        stdout: "",
+        stderr: "HTTP 429 Too Many Requests\nRetry-After: 420",
+        min_interval: Duration::from_secs(300),
+    });
+    assert_eq!(
+        rate_limited.failure_kind,
+        Some(AgyUsageFailureKind::RateLimited {
+            retry_after_secs: Some(420),
+        })
+    );
+    assert_eq!(
+        rate_limited.unavailable_reason,
+        Some(AgyUsageUnavailableReason::RateLimited)
+    );
+    assert_eq!(rate_limited.retry_after_secs, Some(420));
+    assert!(!rate_limited.triggers_login_command);
+
+    let expired = parse_agy_usage_probe_report(&AgyUsageProbeOutputInput {
+        account_id: "default:agy",
+        auth_generation: 2,
+        exit_code: Some(1),
+        timed_out: false,
+        spawn_error: None,
+        stdout: "",
+        stderr: "Error: Please sign in to view account usage.",
+        min_interval: Duration::from_secs(300),
+    });
+    assert_eq!(expired.failure_kind, Some(AgyUsageFailureKind::AuthExpired));
+    assert_eq!(
+        expired.unavailable_reason,
+        Some(AgyUsageUnavailableReason::AuthFailed)
+    );
+    assert!(!expired.triggers_login_command);
+    assert!(expired.preserves_prior_records);
+}
+
+#[test]
+fn acp_error_classification_separates_auth_expiry_model_restriction_and_permission_denial() {
+    for raw in [
+        "Authentication required",
+        "HTTP 401 Unauthorized",
+        "OAuth session expired",
+        "invalid_grant: token expired",
+        "Error: not logged in",
+    ] {
+        let code = classify_acp_error_code(raw);
+        assert_eq!(code, "auth_required", "expected auth_required for {raw}");
+    }
+
+    for raw in [
+        "unsupported model: gemini-restricted",
+        "model not available for this account",
+        "model_not_found: unknown model id",
+        "AGY 세션이 플레이스홀더 모델(MODEL_PLACEHOLDER_1)에 연결되어 작업을 계속할 수 없습니다.",
+    ] {
+        let code = classify_acp_error_code(raw);
+        assert_eq!(
+            code, "model_restricted",
+            "expected model_restricted for {raw}"
+        );
+    }
+
+    for raw in [
+        "403 Forbidden: workspace write blocked",
+        "PERMISSION_DENIED: tool execution denied by policy",
+        "permission mode not supported",
+        "AGY 읽기 전용 격리를 위한 plan 모드를 에이전트가 지원하지 않습니다",
+        "AGY 권한 모드를 더 강한 모드로 대체할 수 없습니다 (현재 모드: auto)",
+    ] {
+        let code = classify_acp_error_code(raw);
+        assert_eq!(
+            code, "permission_denied",
+            "expected permission_denied for {raw}"
+        );
+    }
+
+    let author_code = classify_acp_error_code("author metadata missing in response");
+    assert_eq!(author_code, "cli_failed");
+
+    let quota_code =
+        classify_acp_error_code("RESOURCE_EXHAUSTED quota exceeded until 2099-01-01T00:00:00Z");
+    assert_eq!(quota_code, "usage_limit_reached");
+}
+
+#[tokio::test]
+async fn acp_never_upgrades_unsupported_permission_mode_to_stronger_mode() {
+    let root = unique_temp_dir("perm-mode");
+    let data_dir = root.0.join("data");
+    let bin_dir = root.0.join("bin");
+    let ws_dir = root.0.join("ws");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let prompt_log = root.0.join("prompts.log");
+    let fake_no_default = bin_dir.join("agy-no-default");
+    write_executable(
+        &fake_no_default,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True}}}}}}
+    elif method == "session/new":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-1","modes":{{"currentModeId":"auto","availableModes":[{{"id":"auto","name":"Auto"}},{{"id":"accept-edits","name":"Accept edits"}}]}}}}}}
+    elif method == "session/prompt":
+        with open("{}", "a") as f:
+            f.write("PROMPT_SENT\n")
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}
+    else:
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            prompt_log.display()
+        ),
+    );
+
+    let host_ctx = AgyPmSandboxHostContext {
+        data_dir: Some(data_dir.clone()),
+        ..Default::default()
+    };
+    let mut cmd = TokioCommand::new(&fake_no_default);
+    cmd.args(AGY_ACP_ARGS);
+    let plan = minimal_acp_plan(
+        "do not run in auto",
+        TurnPermissionPolicy::Supervised,
+        ToolProfile::WriteWorker,
+    );
+    let err = run_agy_pm_turn_with_default_sandbox_and_host(
+        cmd,
+        &plan,
+        &ws_dir,
+        Some(&host_ctx),
+        false,
+        AgyPmSandboxSupport::Supported,
+    )
+    .await
+    .expect_err("must reject escalated auto mode when default mode unsupported");
+    assert_eq!(err.code, "permission_denied");
+    assert!(!prompt_log.exists());
+
+    let mode_log = root.0.join("modes.log");
+    let fake_with_default = bin_dir.join("agy-with-default");
+    write_executable(
+        &fake_with_default,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True}}}}}}
+    elif method == "session/new":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-2","modes":{{"currentModeId":"auto","availableModes":[{{"id":"default","name":"Default"}},{{"id":"auto","name":"Auto"}}]}}}}}}
+    elif method == "session/set_mode":
+        mode_id = msg.get("params", {{}}).get("modeId")
+        with open("{}", "a") as f:
+            f.write(str(mode_id) + "\n")
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"currentModeId":mode_id}}}}
+    elif method == "session/prompt":
+        notif = {{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-2","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"safe-default-ok"}}}}}}}}
+        sys.stdout.write(json.dumps(notif) + "\n")
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}
+    else:
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            mode_log.display()
+        ),
+    );
+
+    let mut cmd_ok = TokioCommand::new(&fake_with_default);
+    cmd_ok.args(AGY_ACP_ARGS);
+    let out = run_agy_pm_turn_with_default_sandbox_and_host(
+        cmd_ok,
+        &plan,
+        &ws_dir,
+        Some(&host_ctx),
+        false,
+        AgyPmSandboxSupport::Supported,
+    )
+    .await
+    .expect("must downgrade escalated mode to default");
+    assert_eq!(out.text, "safe-default-ok");
+    assert_eq!(fs::read_to_string(&mode_log).unwrap().trim(), "default");
+}
+
+#[tokio::test]
+async fn acp_prevents_reusing_old_connection_after_switch_and_verifies_identity_on_reconnect() {
+    let id_a = AgyAccountIdentity {
+        subject: "acct-alpha".to_string(),
+        organization: Some("org-one".to_string()),
+        source: AgyIdentitySource::AcpSession,
+    };
+    let id_b = AgyAccountIdentity {
+        subject: "acct-beta".to_string(),
+        organization: Some("org-two".to_string()),
+        source: AgyIdentitySource::AcpSession,
+    };
+    let fp_a = compute_agy_profile_fingerprint(AgyProfileKind::HostSingleLogin, "/tmp/a", false);
+    let fp_b = compute_agy_profile_fingerprint(AgyProfileKind::HostSingleLogin, "/tmp/b", false);
+
+    let bind_a_g1 = AgyAcpConnectionBinding {
+        account_id: "acc-a".to_string(),
+        auth_generation: 1,
+        profile_fingerprint: fp_a.clone(),
+        identity: Some(id_a.clone()),
+    };
+    let bind_a_g2 = AgyAcpConnectionBinding {
+        account_id: "acc-a".to_string(),
+        auth_generation: 2,
+        profile_fingerprint: fp_a.clone(),
+        identity: Some(id_a.clone()),
+    };
+    let bind_b_g1 = AgyAcpConnectionBinding {
+        account_id: "acc-b".to_string(),
+        auth_generation: 1,
+        profile_fingerprint: fp_b.clone(),
+        identity: Some(id_b.clone()),
+    };
+    let bind_b_shared_identity = AgyAcpConnectionBinding {
+        account_id: "acc-b".to_string(),
+        auth_generation: 1,
+        profile_fingerprint: fp_b,
+        identity: Some(id_a.clone()),
+    };
+
+    assert_eq!(
+        evaluate_acp_reconnect(Some(&bind_a_g1), &bind_b_g1, false),
+        AgyAcpReconnectDecision::ReconnectFresh {
+            reason: AgyReconnectReason::AccountSwitched,
+        }
+    );
+    assert_eq!(
+        evaluate_acp_reconnect(Some(&bind_a_g1), &bind_a_g2, false),
+        AgyAcpReconnectDecision::ReconnectFresh {
+            reason: AgyReconnectReason::AuthGenerationChanged,
+        }
+    );
+    assert_eq!(
+        evaluate_acp_reconnect(Some(&bind_a_g1), &bind_b_shared_identity, false),
+        AgyAcpReconnectDecision::BlockUnverifiedIdentity {
+            reason: AgyIdentityBlockReason::IdentityMismatchAfterReconnect,
+        }
+    );
+
+    let tracker = AgyAcpSessionTracker::default();
+    assert!(tracker.record_connected("desk-s1", bind_a_g1.clone(), Some("acp-old-1".to_string())));
+    assert_eq!(
+        tracker.resolve_turn_resume("desk-s1", &bind_a_g1, false),
+        Ok(Some("acp-old-1".to_string()))
+    );
+    assert_eq!(
+        tracker.resolve_turn_resume("desk-s1", &bind_a_g2, false),
+        Ok(None)
+    );
+    assert!(!tracker.record_connected("desk-s1", bind_a_g1.clone(), Some("stale-1".to_string())));
+    assert_eq!(
+        tracker.tracked_binding("desk-s1").unwrap().auth_generation,
+        2
+    );
+
+    let unverified_after_dc = AgyAcpConnectionBinding {
+        identity: None,
+        ..bind_a_g2.clone()
+    };
+    assert_eq!(
+        tracker.resolve_turn_resume("desk-s1", &unverified_after_dc, true),
+        Err(AgyIdentityBlockReason::IdentityUnverifiedAfterDisconnect)
+    );
+
+    assert_eq!(
+        extract_acp_non_secret_identity(&json!({
+            "_meta": { "antigravity": { "tier": { "id": "free" } } }
+        })),
+        None
+    );
+    assert_eq!(
+        extract_acp_non_secret_identity(&json!({
+            "_meta": {
+                "antigravity": {
+                    "account": {
+                        "subject": "acct-alpha",
+                        "organization": "org-one"
+                    }
+                }
+            }
+        })),
+        Some(id_a.clone())
+    );
+
+    let root = unique_temp_dir("reconnect-id");
+    let bin_dir = root.0.join("bin");
+    let ws_dir = root.0.join("ws");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let resume_log = root.0.join("resume-methods.log");
+    let fake_acp = bin_dir.join("agy-switch-guard");
+    write_executable(
+        &fake_acp,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":True,"sessionCapabilities":{{"resume":{{}}}}}}}}}}
+    elif method == "session/resume":
+        with open("{}", "a") as f:
+            f.write("RESUME\n")
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":msg.get("params",{{}}).get("sessionId","s-1")}}}}
+    elif method == "session/new":
+        with open("{}", "a") as f:
+            f.write("NEW\n")
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"sessionId":"s-switch-1"}}}}
+    elif method == "session/prompt":
+        notif = {{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"s-switch-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"turn-ok"}}}}}}}}
+        sys.stdout.write(json.dumps(notif) + "\n")
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{"stopReason":"end_turn"}}}}
+    else:
+        resp = {{"jsonrpc":"2.0","id":mid,"result":{{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+            resume_log.display(),
+            resume_log.display()
+        ),
+    );
+
+    let first_plan = minimal_acp_plan(
+        "first account turn",
+        TurnPermissionPolicy::WorkspaceAutoEdit,
+        ToolProfile::WriteWorker,
+    );
+    let mut cmd_first = TokioCommand::new(&fake_acp);
+    cmd_first
+        .args(AGY_ACP_ARGS)
+        .env("AGY_HOME", root.0.join("home-a"));
+    let first_out = run_agy_pm_turn_with_default_sandbox_and_host(
+        cmd_first,
+        &first_plan,
+        &ws_dir,
+        None,
+        false,
+        AgyPmSandboxSupport::Supported,
+    )
+    .await
+    .expect("first turn succeeds");
+    assert_eq!(first_out.text, "turn-ok");
+
+    let mut switched_plan = minimal_acp_plan(
+        "switched profile turn",
+        TurnPermissionPolicy::WorkspaceAutoEdit,
+        ToolProfile::WriteWorker,
+    );
+    switched_plan.resume_session_id = Some("s-switch-1".to_string());
+    let mut cmd_switched = TokioCommand::new(&fake_acp);
+    cmd_switched
+        .args(AGY_ACP_ARGS)
+        .env("AGY_HOME", root.0.join("home-b"));
+    let switched_out = run_agy_pm_turn_with_default_sandbox_and_host(
+        cmd_switched,
+        &switched_plan,
+        &ws_dir,
+        None,
+        false,
+        AgyPmSandboxSupport::Supported,
+    )
+    .await
+    .expect("switched profile turn opens fresh session");
+    assert_eq!(switched_out.text, "turn-ok");
+    let methods: Vec<String> = fs::read_to_string(&resume_log)
+        .unwrap()
+        .lines()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(methods, vec!["NEW".to_string(), "NEW".to_string()]);
+}
+
+#[tokio::test]
+async fn real_server_agy_accounts_preserve_isolation_across_restart_and_disconnect() {
+    let root = unique_temp_dir("real-server");
+    let data_dir = root.0.join("data");
+    let bin_dir = root.0.join("bin");
+    let fake_home = root.0.join("home");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&fake_home).unwrap();
+
+    let spawn_marker = root.0.join("agy-spawn.marker");
+    write_executable(
+        &bin_dir.join("agy"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            spawn_marker.display()
+        ),
+    );
+
+    let (port, mut server) = spawn_isolated_server(&root.0, &data_dir, &bin_dir, &fake_home);
+
+    for (id, label, dir) in [
+        ("acc-agy-a", "계정 1", "profiles/acc-agy-a"),
+        ("acc-agy-b", "계정 2", "profiles/acc-agy-b"),
+    ] {
+        let (st, _) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": id,
+                "providerKind": "agy",
+                "label": label,
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": dir,
+                "enabled": true
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
+    let (st_cmd_a, cmd_a) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/acc-agy-a/login-command",
+        None,
+    )
+    .await;
+    assert_eq!(st_cmd_a, StatusCode::OK);
+    let (st_cmd_b, cmd_b) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/acc-agy-b/login-command",
+        None,
+    )
+    .await;
+    assert_eq!(st_cmd_b, StatusCode::OK);
+    assert_ne!(cmd_a["profileDir"], cmd_b["profileDir"]);
+    assert_ne!(cmd_a["command"], cmd_b["command"]);
+    assert!(
+        cmd_a["command"]
+            .as_str()
+            .unwrap()
+            .contains("agy acp --login")
+    );
+    assert!(!cmd_a["command"].as_str().unwrap().contains("acc-agy-b"));
+    assert!(!cmd_b["command"].as_str().unwrap().contains("acc-agy-a"));
+
+    let state_a = isolated_acp_home(&data_dir.join("profiles/acc-agy-a"))
+        .unwrap()
+        .join("review");
+    fs::create_dir_all(&state_a).unwrap();
+    fs::write(state_a.join("installation_id"), "inst-a").unwrap();
+
+    let (st_pa, probe_a) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/acc-agy-a/probe?refresh=manual",
+        Some(json!({ "refresh": "manual" })),
+    )
+    .await;
+    assert_eq!(st_pa, StatusCode::OK);
+    assert_eq!(probe_a["status"]["authState"], "unknown");
+    assert_eq!(probe_a["status"]["quotaSnapshot"]["status"], "manual_only");
+
+    let (st_pb, probe_b) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts/acc-agy-b/probe?refresh=manual",
+        Some(json!({ "refresh": "manual" })),
+    )
+    .await;
+    assert_eq!(st_pb, StatusCode::OK);
+    assert_eq!(probe_b["status"]["authState"], "needs_login");
+    assert_eq!(probe_b["status"]["quotaSnapshot"]["status"], "manual_only");
+    assert!(!spawn_marker.exists());
+
+    server.shutdown();
+    let (port2, mut server2) = spawn_isolated_server(&root.0, &data_dir, &bin_dir, &fake_home);
+
+    let (st_list, list) = http_req(port2, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let accts = list["accounts"].as_array().expect("accounts");
+    assert_eq!(
+        accts.iter().find(|a| a["id"] == "acc-agy-a").unwrap()["status"]["authState"],
+        "unknown"
+    );
+    assert_eq!(
+        accts.iter().find(|a| a["id"] == "acc-agy-b").unwrap()["status"]["authState"],
+        "needs_login"
+    );
+
+    let (st_del_b, _) = http_req(
+        port2,
+        Method::DELETE,
+        "/api/provider-accounts/acc-agy-b",
+        None,
+    )
+    .await;
+    assert_eq!(st_del_b, StatusCode::OK);
+
+    let (st_list_after, list_after) =
+        http_req(port2, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st_list_after, StatusCode::OK);
+    let remaining = list_after["accounts"].as_array().expect("remaining");
+    assert!(remaining.iter().any(|a| a["id"] == "acc-agy-a"));
+    assert!(!remaining.iter().any(|a| a["id"] == "acc-agy-b"));
+    assert!(state_a.join("installation_id").is_file());
+
+    server2.shutdown();
+}
