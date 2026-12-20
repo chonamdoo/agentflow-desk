@@ -15,6 +15,7 @@ pub struct DeskAssets;
 pub enum IconName {
     Home,
     Folder,
+    File,
     Settings,
     ArrowUp,
     Mic,
@@ -57,9 +58,10 @@ pub enum IconName {
 }
 
 impl IconName {
-    pub const ALL: [IconName; 41] = [
+    pub const ALL: [IconName; 42] = [
         IconName::Home,
         IconName::Folder,
+        IconName::File,
         IconName::Settings,
         IconName::ArrowUp,
         IconName::Mic,
@@ -115,6 +117,7 @@ impl IconName {
         match self {
             IconName::Home => "icons/home.svg",
             IconName::Folder => "icons/folder.svg",
+            IconName::File => "icons/file.svg",
             IconName::Settings => "icons/settings.svg",
             IconName::ArrowUp => "icons/arrow-up.svg",
             IconName::Mic => "icons/mic.svg",
@@ -161,6 +164,7 @@ impl IconName {
         match self {
             IconName::Home => include_bytes!("../../../assets/icons/home.svg"),
             IconName::Folder => include_bytes!("../../../assets/icons/folder.svg"),
+            IconName::File => include_bytes!("../../../assets/icons/file.svg"),
             IconName::Settings => include_bytes!("../../../assets/icons/settings.svg"),
             IconName::ArrowUp => include_bytes!("../../../assets/icons/arrow-up.svg"),
             IconName::Mic => include_bytes!("../../../assets/icons/mic.svg"),

@@ -46,7 +46,7 @@ use crate::composer::{
     build_composer_text_runs, clamp_composer_scroll, cleanup_clipboard_temp_attachment,
     clipboard_item_images, compute_wrapped_caret, estimate_wrapped_rows, hit_test_wrapped_lines,
     paint_wrapped_selection, remove_composer_attachment, render_attach_button,
-    render_attachment_chips, render_composer_card, visual_vertical_move_utf8,
+    render_composer_card, render_thread_attachments, visual_vertical_move_utf8,
 };
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler,
@@ -101,11 +101,11 @@ use slash_commands::{
 };
 
 pub use crate::theme::thread_layout::READING_MAX_WIDTH_PX as THREAD_READING_MAX_WIDTH_PX;
-const THREAD_COMPOSER_FONT_SIZE_PX: f32 = type_scale::BODY;
-const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = type_scale::LH_BODY;
+const THREAD_COMPOSER_FONT_SIZE_PX: f32 = type_scale::MESSAGE;
+const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = crate::theme::voice_toolbar::LINE_HEIGHT;
 const THREAD_COMPOSER_PAD_X_PX: f32 = 0.0;
-const THREAD_COMPOSER_PAD_Y_PX: f32 = space::S1_5U;
-const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = crate::theme::composer_layout::TEXT_MIN;
+const THREAD_COMPOSER_PAD_Y_PX: f32 = 0.0;
+const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = crate::theme::voice_toolbar::TEXT_MIN;
 
 actions!(
     desk_thread,
@@ -6011,7 +6011,10 @@ impl gpui::Element for ComposerInputHook {
             if old.full != next.full || old.inline_tools != next.inline_tools {
                 pane.composer_tools_open = false;
             }
-            if old != next || (pane.context_panel_expanded && pane.composer_bounds != Some(bounds))
+            if old != next
+                || dictation::narrow_toolbar(pane.composer_bounds)
+                    != dictation::narrow_toolbar(Some(bounds))
+                || (pane.context_panel_expanded && pane.composer_bounds != Some(bounds))
             {
                 cx.notify();
             }
@@ -7847,7 +7850,14 @@ impl Render for ThreadPane {
         let layout = dictation::thread_layout(self.composer_bounds);
         let pane_for_attach = cx.entity().clone();
         let pane_for_remove = cx.entity().clone();
+        let narrow = dictation::narrow_toolbar(self.composer_bounds);
+        let colors = crate::theme::voice_toolbar::colors(palette.mode);
         let mut composer_card = render_composer_card(palette, composer_focused)
+            .bg(rgb(colors.panel))
+            .rounded(px(space::S6U))
+            .when(!composer_focused, |card| {
+                card.border_color(rgb(colors.line))
+            })
             .id("thread-composer-card")
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.border_color(drop_border).bg(drop_bg)
@@ -7886,11 +7896,10 @@ impl Render for ThreadPane {
             composer_card = composer_card.child(mcp_tray);
         }
 
-        if let Some(chips) = render_attachment_chips(
-            "thread-attach",
+        if let Some(chips) = render_thread_attachments(
             &self.pending_attachments,
             palette,
-            false,
+            narrow,
             move |path, _, cx| {
                 pane_for_remove.update(cx, |this, cx| {
                     this.remove_attachment(&path, cx);
@@ -7972,20 +7981,23 @@ impl Render for ThreadPane {
                 });
             composer_card = composer_card.child(notices);
         }
+        root = root.when(turn_active && has_draft, |section| {
+            section.child(
+                div()
+                    .px(px(space::S3_5U))
+                    .pt(px(space::S2U))
+                    .text_size(px(type_scale::legacy::T12))
+                    .text_color(rgb(palette.fg3))
+                    .child("응답이 끝나면 보낼 수 있습니다."),
+            )
+        });
         let composer_card = composer_card
-            .when(turn_active && has_draft, |card| {
-                card.child(
-                    div()
-                        .px(px(space::S3_5U))
-                        .pt(px(space::S2U))
-                        .text_size(px(type_scale::legacy::T12))
-                        .text_color(rgb(palette.fg3))
-                        .child("응답이 끝나면 보낼 수 있습니다."),
-                )
-            })
             .child(
                 layout
                     .field()
+                    .px(px(crate::theme::voice_toolbar::FIELD_INSET))
+                    .pt(px(if narrow { space::S2_5U } else { space::S3U }))
+                    .pb(px(space::S2_5U))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock()
@@ -8027,8 +8039,16 @@ impl Render for ThreadPane {
             .child(if let Some(session) = &self.dictation {
                 self.dictation_toolbar(session, layout, palette, cx)
             } else {
+                let extra = (crate::theme::voice_toolbar::CONTROL - layout.button()) / 2.0;
+                let pad = if narrow {
+                    space::legacy::PX9
+                } else {
+                    space::S2_5U
+                };
                 layout
                     .toolbar()
+                    .pt(px(crate::theme::border::HAIRLINE + extra))
+                    .pb(px(crate::theme::border::HAIRLINE + pad + extra))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::composer::ComposerLayout;
+use crate::theme::{border, voice_toolbar as voice};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 
@@ -249,6 +250,40 @@ pub(super) fn thread_layout(bounds: Option<Bounds<Pixels>>) -> ComposerLayout {
     }))
 }
 
+pub(super) fn narrow_toolbar(bounds: Option<Bounds<Pixels>>) -> bool {
+    bounds.is_some_and(|bounds| {
+        let insets = voice::FIELD_INSET + border::HAIRLINE;
+        f32::from(bounds.size.width) + insets * 2.0 <= voice::NARROW
+    })
+}
+
+fn waveform(levels: [f32; 128], color: Hsla) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let pitch = voice::SAMPLE_WIDTH + voice::SAMPLE_GAP;
+            let radius = voice::SAMPLE_WIDTH / 2.0;
+            let count = ((width + voice::SAMPLE_GAP) / pitch).floor() as usize;
+            for (i, level) in levels.iter().rev().take(count).enumerate() {
+                let x = width - radius - pitch * i as f32;
+                let height = voice::SAMPLE_HEIGHT + voice::SAMPLE_RANGE * level;
+                let edge = x.min(width - x);
+                let fade = (edge / (width * voice::FADE)).clamp(0., 1.);
+                let center = gpui::point(bounds.origin.x + px(x), bounds.center().y);
+                window.paint_quad(
+                    gpui::fill(
+                        Bounds::centered_at(center, size(px(voice::SAMPLE_WIDTH), px(height))),
+                        color.opacity(voice::SAMPLE_OPACITY * fade),
+                    )
+                    .corner_radii(px(radius)),
+                );
+            }
+        },
+    )
+    .size_full()
+}
+
 impl ThreadPane {
     pub(crate) fn sync_dictation_scope(&mut self, app: &crate::DeskApp) {
         if self
@@ -362,6 +397,7 @@ impl ThreadPane {
     }
 
     fn voice_button(
+        &self,
         action: Action,
         layout: ComposerLayout,
         palette: &'static ThemePalette,
@@ -392,36 +428,52 @@ impl ThreadPane {
                     this.dictate(action, cx)
                 }
             }));
-        let fg = Hsla::from(rgb(palette.fg));
-        match action {
-            Action::Start => button.child(icon_svg(IconName::Mic, component_size::ICON_LG, fg)),
-            Action::Cancel => button
+        let colors = voice::colors(palette.mode);
+        let fg = Hsla::from(rgb(colors.foreground));
+        let button = button.when(!matches!(action, Action::Start), |button| {
+            button
+                .size(px(voice::CONTROL))
                 .border_1()
-                .border_color(rgba(palette.line))
-                .child(icon_svg(IconName::Close, component_size::ICON_LG, fg)),
-            Action::Draft => button.border_1().border_color(rgba(palette.line)).child(
+                .border_color(rgb(colors.line))
+                .focus(move |style| style.border_color(rgb(palette.ring)))
+        });
+        match action {
+            Action::Start => button.child(icon_svg(
+                IconName::Mic,
+                component_size::ICON_LG,
+                rgb(palette.fg).into(),
+            )),
+            Action::Cancel => button.child(icon_svg(IconName::Close, voice::ICON, fg)),
+            Action::Draft => button.child(
                 div()
-                    .size(px(space::S2_5U))
+                    .size(px(voice::STOP))
                     .rounded(px(radius::legacy::R2))
                     .bg(fg),
             ),
-            Action::Send => {
-                let (bg, fg) = primary_action_style(palette, true);
-                button.bg(bg).child(icon_svg(
-                    IconName::ArrowUp,
-                    component_size::ICON_LG,
-                    Hsla::from(fg),
-                ))
+            Action::Send => button.border_color(fg).bg(fg).child(icon_svg(
+                IconName::ArrowUp,
+                voice::ICON,
+                rgb(colors.panel).into(),
+            )),
+            Action::Interrupt => {
+                let narrow = narrow_toolbar(self.composer_bounds);
+                button
+                    .w(px(if narrow {
+                        voice::TASK_COMPACT
+                    } else {
+                        voice::TASK
+                    }))
+                    .ml(px(space::legacy::PX3))
+                    .text_size(px(if narrow {
+                        type_scale::legacy::T12
+                    } else {
+                        type_scale::legacy::T13
+                    }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fg)
+                    .whitespace_nowrap()
+                    .child("작업 중지")
             }
-            Action::Interrupt => button
-                .w_auto()
-                .px(px(space::S2U))
-                .border_1()
-                .border_color(rgba(palette.line))
-                .text_size(px(type_scale::XS2))
-                .text_color(fg)
-                .whitespace_nowrap()
-                .child("작업 중지"),
         }
     }
 
@@ -431,7 +483,7 @@ impl ThreadPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        Self::voice_button(Action::Start, layout, palette, cx)
+        self.voice_button(Action::Start, layout, palette, cx)
     }
 
     pub(super) fn dictation_toolbar(
@@ -442,45 +494,48 @@ impl ThreadPane {
         cx: &mut Context<Self>,
     ) -> Div {
         let recording = matches!(session.phase, Phase::Recording);
+        let narrow = narrow_toolbar(self.composer_bounds);
+        let inset = if narrow {
+            space::legacy::PX9
+        } else {
+            space::S2_5U
+        };
+        let secondary = Hsla::from(rgb(voice::colors(palette.mode).secondary));
         let center = div()
             .flex_1()
-            .min_w(px(0.))
+            .min_w_0()
             .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(type_scale::XS2))
-            .text_color(rgb(palette.text_secondary));
+            .text_size(px(type_scale::BODY))
+            .line_height(px(type_scale::legacy::LH_21))
+            .text_color(secondary);
         let center = match session.phase {
             Phase::Starting => center.child("마이크 준비 중…"),
             Phase::Finishing(_) => center.child("글자로 바꾸는 중…"),
-            Phase::Recording => {
-                center
-                    .gap(px(space::S1U))
-                    .justify_end()
-                    .children(session.levels.iter().map(|level| {
-                        div()
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(palette.text_secondary))
-                            .w(px(space::S0_5U))
-                            .h(px(space::S0_5U + component_size::ICON_LG * level))
-                    }))
-            }
+            Phase::Recording => center
+                .mx(px(space::S3U))
+                .h(px(voice::WAVE_HEIGHT))
+                .child(waveform(session.levels, secondary)),
         };
         layout
             .toolbar()
-            .child(Self::voice_button(Action::Cancel, layout, palette, cx))
+            .gap(px(if narrow { space::S1U } else { space::S1_5U }))
+            .px(px(inset))
+            .pt(px(border::HAIRLINE))
+            .pb(px(inset + border::HAIRLINE))
+            .child(self.voice_button(Action::Cancel, layout, palette, cx))
             .child(center)
             .when(recording, |bar| {
-                bar.child(Self::voice_button(Action::Draft, layout, palette, cx))
+                bar.child(self.voice_button(Action::Draft, layout, palette, cx))
             })
             .when(self.can_stop_composer_turn(), |bar| {
-                bar.child(Self::voice_button(Action::Interrupt, layout, palette, cx))
+                bar.child(self.voice_button(Action::Interrupt, layout, palette, cx))
             })
             .when(
                 recording && !self.is_turn_active() && self.can_send(),
-                |bar| bar.child(Self::voice_button(Action::Send, layout, palette, cx)),
+                |bar| bar.child(self.voice_button(Action::Send, layout, palette, cx)),
             )
     }
 }
@@ -517,6 +572,19 @@ mod tests {
             !cfg!(target_os = "macos")
         );
         assert!(thread_layout(Some(input(width + layout::SEND + space::S2U))).full);
+    }
+
+    #[test]
+    fn toolbar_breakpoint_counts_field_padding_and_card_border() {
+        let bounds = |width| {
+            Some(Bounds::new(
+                gpui::point(px(0.), px(0.)),
+                size(px(width), px(0.)),
+            ))
+        };
+        assert!(narrow_toolbar(bounds(466.)));
+        assert!(!narrow_toolbar(bounds(467.)));
+        assert!(!narrow_toolbar(None));
     }
 
     #[test]
