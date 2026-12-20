@@ -1,4 +1,5 @@
 import AgentFlowDomain
+@testable import AgentFlowFeatures
 import Foundation
 import XCTest
 
@@ -11,6 +12,20 @@ final class ScheduleCalendarWindowTests: XCTestCase {
 
     private func date(_ year: Int, _ month: Int, _ day: Int, _ hour: Int = 0, _ minute: Int = 0) -> Date {
         seoul.date(from: DateComponents(year: year, month: month, day: day, hour: hour, minute: minute))!
+    }
+
+    func testTimeHelpDistinguishesDeviceQueryAndEachReservationZone() {
+        let snapshot = ScheduleCalendarSnapshot(timezone: "UTC+09:00", routines: [
+            BotRoutineSummary(routineId: "a", botName: "팀", title: "주간 요약", timezone: "America/New_York"),
+            BotRoutineSummary(routineId: "b", botName: "팀", title: "공지", timezone: "UTC"),
+            BotRoutineSummary(routineId: "c", title: "마감", timezone: nil)
+        ])
+        let text = snapshot.timeBasisDescription(calendar: seoul)
+        XCTAssertTrue(text.contains("Asia/Seoul"))
+        XCTAssertTrue(text.contains("UTC+09:00"))
+        XCTAssertTrue(text.contains("팀 · 주간 요약 — America/New_York"))
+        XCTAssertTrue(text.contains("팀 · 공지 — UTC"))
+        XCTAssertTrue(text.contains("마감 — 시간대 미확인"))
     }
 
     func testSwitchingRangesPreservesDeviceDayAcrossTimeZonesAndClockChanges() throws {

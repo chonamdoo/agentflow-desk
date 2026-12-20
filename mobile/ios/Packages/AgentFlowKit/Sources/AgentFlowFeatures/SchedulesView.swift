@@ -18,6 +18,7 @@ public struct SchedulesView: View {
     private let hostMode: HostMode?
     private let onOpenBot: (BotSummary) -> Void
 
+    @State private var showsTimeBasis = false
     @State private var snapshot = ScheduleCalendarSnapshot()
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -90,6 +91,9 @@ public struct SchedulesView: View {
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                     Spacer(minLength: 0)
+                    if snapshot.calendarOccurrences == nil, !snapshot.routines.isEmpty {
+                        ScheduleTimeHelpButton(isExpanded: $showsTimeBasis)
+                    }
                     if canManage, !bots.isEmpty {
                         Button("+ 추가") { showCreateSheet = true }
                             .font(AgentFlowFont.xxs.weight(.semibold))
@@ -117,11 +121,12 @@ public struct SchedulesView: View {
                     quickAddCard(palette: palette)
                 }
 
-                if let occurrences = snapshot.calendarOccurrences {
+                if snapshot.calendarOccurrences != nil {
                     ScheduleCalendarSection(
+                        showsTimeBasis: $showsTimeBasis,
+                        snapshot: snapshot,
                         window: calendarWindow,
                         calendar: .current,
-                        occurrences: occurrences,
                         isLoading: isLoading,
                         today: Date(),
                         onChangeWindow: { calendarWindow = $0 },
@@ -132,6 +137,12 @@ public struct SchedulesView: View {
                             }
                         }
                     )
+                } else if showsTimeBasis, !snapshot.routines.isEmpty {
+                    Text(snapshot.timeBasisDescription(calendar: .current))
+                        .font(AgentFlowFont.xxs)
+                        .foregroundStyle(palette.fg2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("schedule-calendar-time-description")
                 }
 
                 let rows = snapshot.upcomingRows

@@ -2,15 +2,46 @@ import AgentFlowDesignSystem
 import AgentFlowDomain
 import SwiftUI
 
+extension ScheduleCalendarSnapshot {
+    func timeBasisDescription(calendar: Calendar) -> String {
+        let basis = "달력은 기기 시간대(\(calendar.timeZone.identifier))로 표시합니다. 서버의 일정 조회 기준은 \(timezone)입니다."
+        let reservations = routines.map { routine in
+            let zone = routine.timezone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let label = zone.isEmpty ? "시간대 미확인" : zone
+            let name = [routine.botName, routine.displayTitleKo].filter { !$0.isEmpty }.joined(separator: " · ")
+            return "\(name) — \(label)"
+        }
+        if reservations.isEmpty { return basis }
+        return ([basis, "예약 시간대가 다르면 표시 날짜나 시각이 달라질 수 있습니다."] + reservations).joined(separator: "\n")
+    }
+}
+
+struct ScheduleTimeHelpButton: View {
+    @Binding var isExpanded: Bool
+
+    var body: some View {
+        AgentFlowCircleIconButton(
+            systemName: "info.circle",
+            accessibilityLabel: isExpanded ? "시간대 안내 닫기" : "시간대 안내",
+            accessibilityIdentifier: "schedule-calendar-time-help"
+        ) {
+            isExpanded.toggle()
+        }
+        .accessibilityHint(isExpanded ? "" : "달력에 표시되는 시각과 예약 시간대의 기준을 확인합니다.")
+        .help("표시 시각과 예약 시간대 확인")
+    }
+}
+
 struct ScheduleCalendarSection: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var showsTimeBasis = false
+    @Binding var showsTimeBasis: Bool
+    let snapshot: ScheduleCalendarSnapshot
 
     let window: ScheduleCalendarWindow
     let calendar: Calendar
-    let occurrences: [ScheduleCalendarOccurrence]
+    private var occurrences: [ScheduleCalendarOccurrence] { snapshot.occurrences }
     let isLoading: Bool
     let today: Date
     let onChangeWindow: (ScheduleCalendarWindow) -> Void
@@ -23,7 +54,7 @@ struct ScheduleCalendarSection: View {
             navigationRow(palette: palette)
             rangeRow
             if showsTimeBasis {
-                Text(timeBasis)
+                Text(snapshot.timeBasisDescription(calendar: calendar))
                     .font(AgentFlowFont.xxs)
                     .foregroundStyle(palette.fg2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -69,10 +100,6 @@ struct ScheduleCalendarSection: View {
         }
     }
 
-    private var timeBasis: String {
-        "달력의 날짜와 실행 시각은 이 기기의 시간대(\(calendar.timeZone.identifier))로 표시합니다. 예약한 시간대가 다르면 날짜나 시각이 달라질 수 있습니다."
-    }
-
     private var rangeRow: some View {
         HStack(spacing: AgentFlowSpace.u1_5) {
             AgentFlowSegmentedTabs(
@@ -82,15 +109,7 @@ struct ScheduleCalendarSection: View {
                 identifier: { "schedule-calendar-range-\($0.rawValue)" },
                 select: { onChangeWindow(window.switching(to: $0, calendar: calendar)) }
             )
-            AgentFlowCircleIconButton(
-                systemName: "info.circle",
-                accessibilityLabel: showsTimeBasis ? "시간대 안내 닫기" : "시간대 안내",
-                accessibilityIdentifier: "schedule-calendar-time-help"
-            ) {
-                showsTimeBasis.toggle()
-            }
-            .accessibilityHint(showsTimeBasis ? "" : timeBasis)
-            .help(timeBasis)
+            ScheduleTimeHelpButton(isExpanded: $showsTimeBasis)
         }
     }
 
