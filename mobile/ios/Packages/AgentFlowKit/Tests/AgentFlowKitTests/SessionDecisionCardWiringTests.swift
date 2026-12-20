@@ -37,6 +37,15 @@ final class SessionDecisionCardWiringTests: XCTestCase {
         XCTAssertNil(card.selectableOption(id: "unknown"))
     }
 
+    func testReplayedFormRetainsSubmittedState() throws {
+        let nodes = try XCTUnwrap(expressForm.components(separatedBy: #""components":"#).last?.components(separatedBy: "}}]").first)
+        let source = #"[{"fenceIndex":0,"block":{"messages":[{"createSurface":{"surfaceId":"s","components":\#(nodes)}}]}}]"#
+        let card = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: source, agentName: "봇").first)
+        XCTAssertTrue(card.isReplayed)
+        XCTAssertTrue(card.block.isSubmitted)
+        XCTAssertFalse(card.canSubmitForm)
+    }
+
     func testFormSuppliesOnePlainMessageAndRejectsUnrecognizedOrStaleActions() throws {
         let card = try XCTUnwrap(GenUiActivityMapper.blocks(fromCoreGenuiBlocksJson: expressForm, agentName: "봇").first)
         XCTAssertNil(card.formMessage(values: [:]))

@@ -120,7 +120,7 @@ object A2UiSurfaceReader {
             A2UiReadResult.Invalid, A2UiReadResult.Deleted -> null
             is A2UiReadResult.Ready -> read.takeIf { submissionId != null }
         } ?: return A2UiSurfaceCheck(unreadable, replayed = false)
-        val validated = A2UiSurfaceValidator.validate(ready.surface, session)
+        val validated = A2UiSurfaceValidator.validate(ready.surface, session && !ready.replayed)
         if (validated !is A2UiValidationResult.Valid) return A2UiSurfaceCheck(validated, ready.replayed)
         val declared = ready.surface.kindHint
         val result = when {

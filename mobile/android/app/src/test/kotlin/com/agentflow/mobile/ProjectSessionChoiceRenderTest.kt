@@ -121,6 +121,14 @@ class ProjectSessionChoiceRenderTest {
     }
 
     @Test
+    fun replayedFormDoesNotGainASessionControl() {
+        val nodes = expressForm.substringAfter(""""components":""").substringBeforeLast("}}]")
+        val blocks = """[{"fenceIndex":0,"block":{"messages":[{"createSurface":{"surfaceId":"s","components":$nodes}}]}}]"""
+        val item = assistantMessage(blocks = blocks).genuiBlocks.single() as GenUiGateResult.Allowed
+        assertTrue(!item.payload.sessionInput)
+    }
+
+    @Test
     fun unrecognizedOrAmbiguousControlsCannotSupplyASessionAction() {
         val cases = listOf(
             expressChoice.replace("bluegreen", "canary"),

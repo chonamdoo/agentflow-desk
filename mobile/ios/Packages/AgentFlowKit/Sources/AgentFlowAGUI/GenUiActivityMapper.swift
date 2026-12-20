@@ -83,7 +83,7 @@ public enum GenUiActivityMapper {
         let read = A2UiSurfaceReader.read(content, blockId: blockId)
         if case .absent = read { return nil }
         guard case .ready(let surface, let replayed) = read, let submissionId,
-              let result = validate(surface, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted, session: session)
+              let result = validate(surface, submissionId: submissionId, agentName: agentName, isSubmitted: isSubmitted, session: session && !replayed)
         else {
             let unreadable = A2UiValidationResult.rejected(
                 code: "invalid_surface", message: "Unreadable A2UI surface", fallbackText: "유효하지 않은 A2UI 블록입니다."
