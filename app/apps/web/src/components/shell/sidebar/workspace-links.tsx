@@ -39,9 +39,7 @@ export function SidebarBrand({ children }: { children?: ReactNode }) {
 export function SidebarFilter({
   filter,
   setFilter,
-  label,
 }: {
-  label?: string;
   filter: string;
   setFilter: (value: string) => void;
 }) {
@@ -63,7 +61,7 @@ export function SidebarFilter({
         type="search"
         data-testid="sidebar-filter-input"
         className="min-w-0 flex-1 self-stretch bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] outline-none"
-        aria-label={label ?? t("nav.filterProjects")}
+        aria-label={t("nav.filterProjects")}
         placeholder={t("nav.filterProjects")}
         value={filter}
         onChange={(event) => setFilter(event.target.value)}
@@ -78,17 +76,15 @@ export function SidebarFilter({
 
 function WorkspaceIcon({
   icon: Icon,
-  settings,
   "data-testid": testId,
 }: {
   icon: LucideIcon;
-  settings: boolean;
   "data-testid"?: string;
 }) {
   return (
     <Icon
       className="size-[var(--sz-icon-md)] shrink-0 text-muted-foreground"
-      data-testid={settings ? undefined : testId}
+      data-testid={testId}
     />
   );
 }
@@ -96,47 +92,41 @@ function WorkspaceIcon({
 export function WorkspaceLinks({
   totalConfirmCount = 0,
   filter = "",
-  settings = false,
 }: {
   totalConfirmCount?: number;
   filter?: string;
-  settings?: boolean;
 }) {
   const { t, lang } = useI18n();
   const work = lang === "ko" ? "작업 흐름" : "Workflows";
   const entries = [
     {
       to: "/",
-      icon: <WorkspaceIcon icon={Home} settings={settings} data-testid="sidebar-home" />,
+      icon: <WorkspaceIcon icon={Home} data-testid="sidebar-home" />,
       label: t("nav.home"),
     },
     {
       to: "/inbox",
-      icon: <WorkspaceIcon icon={CheckCircle2} settings={settings} data-testid="sidebar-inbox" />,
+      icon: <WorkspaceIcon icon={CheckCircle2} data-testid="sidebar-inbox" />,
       label: t("nav.inbox"),
     },
     {
       to: "/channels",
-      icon: <WorkspaceIcon icon={Link2} settings={settings} />,
+      icon: <WorkspaceIcon icon={Link2} />,
       label: t("nav.channels"),
     },
     {
       to: "/settings",
-      icon: (
-        <WorkspaceIcon icon={MessagesSquare} settings={settings} data-testid="sidebar-workflows" />
-      ),
+      icon: <WorkspaceIcon icon={MessagesSquare} data-testid="sidebar-workflows" />,
       label: work,
     },
     {
       to: "/schedules",
-      icon: <WorkspaceIcon icon={Calendar} settings={settings} data-testid="sidebar-schedules" />,
+      icon: <WorkspaceIcon icon={Calendar} data-testid="sidebar-schedules" />,
       label: t("nav.schedules"),
     },
     {
       to: "/health-studio",
-      icon: (
-        <WorkspaceIcon icon={Sparkles} settings={settings} data-testid="sidebar-health-studio" />
-      ),
+      icon: <WorkspaceIcon icon={Sparkles} data-testid="sidebar-health-studio" />,
       label: t("nav.healthStudio"),
     },
   ] as const;
@@ -153,7 +143,6 @@ export function WorkspaceLinks({
                 to: "/settings/$section",
                 params: { section: "general" },
                 hash: "af-workflow",
-                replace: settings,
               }
             : { to }
         }

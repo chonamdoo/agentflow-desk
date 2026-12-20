@@ -37,8 +37,7 @@
 
     .button-field,
     .set-list .set-rows > button,
-    .set-exit,
-    .set-footer .set-row {
+    .set-exit {
       min-height: var(--sz-control-lg);
     }
   }

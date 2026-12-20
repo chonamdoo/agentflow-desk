@@ -9,10 +9,8 @@ import {
   ChartColumnBig,
   ChevronRight,
   Cpu,
-  Ellipsis,
   GitBranch,
   GitPullRequest,
-  History,
   Home,
   ImageIcon,
   Info,
@@ -21,7 +19,6 @@ import {
   MessageSquare,
   RefreshCw,
   Search,
-  Settings,
   Settings2,
   ShieldAlert,
   ShieldCheck,
@@ -51,13 +48,6 @@ import { SkillEvaluationSettings } from "@/components/settings/skill-evaluation"
 import { UpdateCheck } from "@/components/settings/update-check";
 import { WebUpdateSection } from "@/components/settings/web-update-card";
 import { Logo } from "@/components/shell/logo";
-import { MobileNavButton } from "@/components/shell/mobile-nav";
-import { SubscriptionStrip } from "@/components/shell/sidebar/subscription-strip";
-import {
-  SidebarBrand,
-  SidebarFilter,
-  WorkspaceLinks,
-} from "@/components/shell/sidebar/workspace-links";
 import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -69,7 +59,6 @@ import { useVisibleSelection } from "@/lib/use-visible-selection";
 import { cn } from "@/lib/utils";
 import { useWindowWidth } from "@/lib/viewport";
 import { resolveSidebarWidth } from "@/stores/layout";
-import { useUiStore } from "@/stores/ui";
 
 function CodingWorkflowSettingsCard() {
   const projects = useSnapshotData((s) => s.projects, []);
@@ -474,67 +463,6 @@ function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label:
   }
 }
 
-function SettingsWorkspaceNav() {
-  const [filter, setFilter] = useState("");
-  const { t } = useI18n();
-  return (
-    <>
-      <SidebarBrand />
-      <SidebarFilter filter={filter} setFilter={setFilter} label={t("nav.filterLinks")} />
-      <nav className="set-links" aria-label={t("nav.navigation")}>
-        <WorkspaceLinks filter={filter} settings />
-      </nav>
-    </>
-  );
-}
-
-function SettingsFooter() {
-  const { t } = useI18n();
-  const openPalette = useUiStore((s) => s.setPaletteOpen);
-  return (
-    <div className="set-footer">
-      <div className="flex items-center gap-[var(--s1u)] px-[var(--s3u)] py-[var(--s1u)]">
-        <Link
-          to="/settings/$section"
-          params={{ section: "general" }}
-          replace
-          aria-current="location"
-          className="set-row min-w-0 flex-1 bg-[var(--tile-bg)]! text-[var(--tile-fg)]!"
-        >
-          <Settings className="size-[var(--sz-icon-md)] shrink-0" />
-          <span className="min-w-0 truncate">{t("settings.title")}</span>
-        </Link>
-        <Button
-          asChild
-          variant="ghost"
-          size="icon"
-          className="pointer-coarse:size-[var(--sz-control-lg)]"
-        >
-          <Link
-            to="/reports"
-            title={t("subscriptions.reports")}
-            aria-label={t("subscriptions.reports")}
-          >
-            <History />
-          </Link>
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className="pointer-coarse:size-[var(--sz-control-lg)]"
-          aria-label={t("nav.searchOrRun")}
-          title={t("nav.searchOrRun")}
-          onClick={(event) => openPalette(true, event.currentTarget)}
-        >
-          <Ellipsis />
-        </Button>
-      </div>
-      <SubscriptionStrip />
-    </div>
-  );
-}
-
 export function SettingsPage({
   section,
   providerTab,
@@ -611,9 +539,6 @@ export function SettingsPage({
         data-testid="settings-rail"
       >
         <div ref={viewportRef} className="set-rail-content scroll-thin">
-          <div className="contents compact-navigation:hidden">
-            <SettingsWorkspaceNav />
-          </div>
           <Button
             type="button"
             variant="unstyled"
@@ -634,7 +559,6 @@ export function SettingsPage({
           >
             <div className="set-index-head">
               <h2 className="set-index-title">{t("settings.title")}</h2>
-              <MobileNavButton className="hidden compact-navigation:inline-flex" />
             </div>
             <label className="set-search">
               <Search className="size-[var(--sz-icon-md)] shrink-0" aria-hidden="true" />
@@ -715,7 +639,6 @@ export function SettingsPage({
             )}
           </div>
         </div>
-        <SettingsFooter />
       </aside>
 
       <div className="set-workspace">
