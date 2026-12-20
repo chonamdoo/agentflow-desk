@@ -1,6 +1,9 @@
 import type { UiLanguage } from "@codeden/contracts";
 
 export interface CatalogCopy {
+  readonly slackChannelTitle: string;
+  readonly channelManagementHint: string;
+  readonly openChannelManagement: string;
   readonly tabLabel: string;
   readonly ingressLoadError: string;
   readonly webhookTitle: string;
@@ -67,6 +70,9 @@ export interface CatalogCopy {
 }
 
 const KO_CATALOG_COPY: CatalogCopy = {
+  slackChannelTitle: "Slack 채널",
+  channelManagementHint: "연결·채널에서 연결 상태와 설정을 확인하세요.",
+  openChannelManagement: "연결 관리 열기",
   tabLabel: "커넥터·MCP",
   ingressLoadError: "수신 채널 상태를 불러오지 못했습니다.",
   webhookTitle: "서명된 Webhook 수신",
@@ -139,6 +145,9 @@ const KO_CATALOG_COPY: CatalogCopy = {
 };
 
 const EN_CATALOG_COPY: CatalogCopy = {
+  slackChannelTitle: "Slack channel",
+  channelManagementHint: "Check connection status and settings in Channels.",
+  openChannelManagement: "Manage channels",
   tabLabel: "Connectors & MCP",
   ingressLoadError: "Failed to load channel ingress status.",
   webhookTitle: "Signed Webhook Ingress",

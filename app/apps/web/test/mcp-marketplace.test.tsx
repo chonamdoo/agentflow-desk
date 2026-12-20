@@ -148,10 +148,24 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
 
   it("finds channel management only for matching messenger searches", async () => {
     const { client } = setupMockClient();
+    const response = await client.mcpMarketplace.catalog();
+    vi.mocked(client.mcpMarketplace.catalog).mockResolvedValue({
+      ...response,
+      entries: [
+        ...response.entries,
+        {
+          ...GITHUB_ENTRY,
+          id: "slack",
+          name: "slack",
+          titleKo: "Slack",
+          category: "collab_messenger",
+        },
+      ],
+    });
     const open = vi.fn();
     renderWithClient(<McpMarketplaceView onManageChannels={open} />, client);
     const input = await screen.findByTestId("mcp-marketplace-search");
-    const action = () => screen.queryByRole("button", { name: "연결 관리 열기" });
+    const action = () => screen.queryByRole("button", { name: /Manage channels|연결 관리 열기/ });
     await screen.findByTestId("mcp-card-github");
     for (const query of ["", "   ", "Other"]) {
       fireEvent.change(input, { target: { value: query } });
@@ -160,12 +174,13 @@ describe("McpMarketplaceView & McpInstallDrawer", () => {
     for (const query of ["  sLaCk ", "슬랙", "슬랙".normalize("NFD")]) {
       fireEvent.change(input, { target: { value: query } });
       expect(action()).toBeTruthy();
+      expect(screen.getByTestId("mcp-card-slack")).toBeTruthy();
       expect(screen.queryByTestId("mcp-marketplace-empty")).toBeNull();
     }
     fireEvent.click(screen.getByTestId("mcp-cat-data_db"));
     expect(action()).toBeNull();
     fireEvent.click(screen.getByTestId("mcp-cat-collab_messenger"));
-    fireEvent.click(screen.getByRole("button", { name: "연결 관리 열기" }));
+    fireEvent.click(screen.getByRole("button", { name: /Manage channels|연결 관리 열기/ }));
     expect(open).toHaveBeenCalledOnce();
   });
 
