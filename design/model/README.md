@@ -268,6 +268,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin resume_reseed_model
 | 모델 | 다루는 것 | 상태 | 전이 | 성질 | 변이 |
 |---|---|---|---|---|---|
 | 1 | `consume_bot_conversation_resume_token` 선행 삭제, 완료 시에만 토큰 회전, `resume_epoch` 펜스, `TurnOrderRegistry` 직렬화, 바인딩 해시 검증, 무부작용 단일 재시도, `estop` 차단 | 6,032 | 24,094 | V1 V2 V3 V4 V5 V6 V7 (반례 0, 순환 0) | 8 / 8 |
+| 2 | 무상태 `visual_decision` 턴(`resume_token=None`, `resume_rotation=None`)과 일반 직접 턴 교차, `through_seq` 바인딩 해시 재시드, `TurnOrderRegistry` 직렬화, `estop` 차단 | 81 | 117 | V1 V2 V4 V5 V7 (반례 0, 순환 0) | 5 / 5 |
 
 ## 실시간 스트림 팬아웃 모델 (`src/bin/stream_fanout_model.rs`)
 

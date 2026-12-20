@@ -37,3 +37,9 @@ cargo run --locked --release --manifest-path design/model/Cargo.toml --bin room_
 - `server-rs/crates/af-desk-server/src/routes_batch3/bots_platform.rs`의 `room_sender`, `is_owner_room_message`, `RoomSender::normalize`, `room_delivery_action`에서 인증 주체 결합, 본문 정규화, 보류·재개 검사를 대조했다.
 - `server-rs/crates/af-desk-db/src/room_sender.rs`의 `VerifiedPost::may_start`, `record_hold`, `DeskDb::held_action`과 `rooms.rs`의 `send_verified_room_request`, `canonical_sender_role`, `canonical_sender_bot_id`를 대조했다.
 - `server-rs/crates/af-desk-db/src/room_summary.rs`의 `eligible_head`·`QueueAuthorityScope`와 `server-rs/crates/af-desk-server/src/room_runner.rs`의 `execute_room_chain`에서 대기열 권한 재검사 경계를 대조했다.
+
+## 모델 밖 경계
+
+- 서버 `RoomSender::normalize`는 모델의 역할·봇 별칭 축 외에도 `authorRef` 불일치와 `originClass: "system"`을 `corrected=true`로 판정해 같은 보류·명시 재개 경로로 보낸다.
+- 서버 `record_hold`는 `clientMessageId`가 없거나 대상을 해석하지 못하거나 대상 봇이 비활성이거나 `messageId`가 없으면 보류 기록을 남기지 않고 종료한다(실행 0건, §39.6 실패-닫힘). 모델은 보정된 소유자 일반 글에 유효한 요청 키와 활성 대상이 있다고 가정한다.
+- 표시 문자열과 연쇄 오염·권한 상한(`origin_class_taint`, `taint=1`, `authority_ceiling<=1`)은 별도로 모사하지 않고 서버 시험에서 검증한다.

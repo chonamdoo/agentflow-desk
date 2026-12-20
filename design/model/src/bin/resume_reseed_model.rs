@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 
-use af_design_model::{explore, found, report, Outcome, Step, StepKind};
+use af_design_model::{Outcome, Step, StepKind, explore, found, report};
 
 const PH_IDLE: i32 = 0;
 const PH_QUEUED: i32 = 1;
@@ -117,11 +117,7 @@ impl Default for Cfg {
 }
 
 fn phase_idx(turn: usize) -> usize {
-    if turn == 0 {
-        I_PHASE_0
-    } else {
-        I_PHASE_1
-    }
+    if turn == 0 { I_PHASE_0 } else { I_PHASE_1 }
 }
 
 fn lease_tok_idx(turn: usize) -> usize {
@@ -149,11 +145,7 @@ fn turn_bind_idx(turn: usize) -> usize {
 }
 
 fn attempt_idx(turn: usize) -> usize {
-    if turn == 0 {
-        I_ATTEMPT_0
-    } else {
-        I_ATTEMPT_1
-    }
+    if turn == 0 { I_ATTEMPT_0 } else { I_ATTEMPT_1 }
 }
 
 fn had_effect_idx(turn: usize) -> usize {

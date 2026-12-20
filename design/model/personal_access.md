@@ -8,7 +8,7 @@
 - `af-desk-db/src/connectors.rs`의 `claim_outbound_send_approval`은 E-Stop, 연결·봇·바인딩·정책 버전과 내용을 트랜잭션에서 대조해 승인을 1회 소비한다.
 - `af-desk-server/src/features/browser_live/{mod.rs,handoff.rs,handoff_state.rs}`의 `bot_slot`·`try_acquire_handoff_locks`·`invalidate_active_handoffs_for_account`와 `personal_connections/*`·`personal_oauth.rs`·`routes_batch3/personal_management.rs`가 권한 철회·계정 전환·웹 로그인 인계 경계를 구현한다.
 
-경로는 모두 `server-rs/crates/` 아래다. 이 모델은 개인 계정 조회·액션·OAuth·워크플로·대화·캘린더·관리 화면에 [계약 §26.10](../SPEC/CONTRACTS.md)이 요구하는 안전 조건을 검증한다.
+경로는 모두 `server-rs/crates/` 아래다. 이 유한 모델은 [계약 §26.10](../SPEC/CONTRACTS.md)이 요구하는 추상 안전 조건(권한 철회·승인 소비·웹 인계 제어·OAuth·워크플로·대화·캘린더·관리 상태 전이)만 검증한다. 아직 연결하지 않은 기능의 동작, 각 화면 구현이나 실제 사고를 입증하지 않는다.
 
 ## 탐색 범위
 
