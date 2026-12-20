@@ -25,6 +25,7 @@ public enum AppRoute: Hashable, Sendable {
     case settings
     case workflowSettings
     case connectionSettings
+    case deviceSettings
     case personalDevice
     case appUpdates
     case usage
@@ -34,9 +35,18 @@ public enum AppRoute: Hashable, Sendable {
     case resultCodes
     case designReference(DesignReference)
 
+    var initialPreference: DeskPreference? {
+        switch self {
+        case .workflowSettings: .flow
+        case .connectionSettings: .connectors
+        case .deviceSettings: .device
+        default: nil
+        }
+    }
+
     fileprivate var isSettings: Bool {
         switch self {
-        case .settings, .workflowSettings, .connectionSettings: true
+        case .settings, .workflowSettings, .connectionSettings, .deviceSettings: true
         default: false
         }
     }

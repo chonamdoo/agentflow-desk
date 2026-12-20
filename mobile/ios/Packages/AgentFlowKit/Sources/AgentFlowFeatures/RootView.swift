@@ -229,6 +229,7 @@ public struct RootView: View {
                             onOpenNotifications: { router.push(.notifications) },
                             onOpenHalt: { router.push(.halt) },
                             onOpenSettings: { router.push(.settings) },
+                            onOpenDeviceSettings: { router.push(.deviceSettings) },
                             onNewSession: { project in
                                 router.push(.newProjectSession(projectId: project.id, projectName: project.name))
                             },
@@ -856,7 +857,7 @@ public struct RootView: View {
                 router.confirmationsPath = []
             }
             .onAppear { stores.notifications.send(.load) }
-        case .settings, .workflowSettings, .connectionSettings:
+        case .settings, .workflowSettings, .connectionSettings, .deviceSettings:
             let settings = SettingsView(
                 connection: stores.connection,
                 bots: stores.bots,
@@ -874,7 +875,7 @@ public struct RootView: View {
             SettingsHub(
                 settings: settings,
                 router: router,
-                initialPage: route == .workflowSettings ? .flow : route == .connectionSettings ? .connectors : nil
+                initialPage: route.initialPreference
             )
                 .onAppear { stores.bots.send(.loadConnectors) }
         case .personalDevice:

@@ -51,6 +51,14 @@ final class WorkspaceNavigationTests: XCTestCase {
         ProjectSummary(id: "p\(index)", name: name ?? "workspace-\(index)", path: "/project/\(index)", activeSessions: 0, needsYouCount: 0, cardState: .idle)
     }
 
+    func testDeviceMenuRoutesKeepDistinctDestinations() {
+        XCTAssertEqual(AppRoute.deviceSettings.initialPreference, .device)
+        XCTAssertEqual(AppRoute.connectionSettings.initialPreference, .connectors)
+        XCTAssertEqual(AppRoute.workflowSettings.initialPreference, .flow)
+        XCTAssertNil(AppRoute.settings.initialPreference)
+        XCTAssertNil(AppRoute.appUpdates.initialPreference)
+    }
+
     @MainActor
     func testRepeatedSettingsFromAccountAlertsCloseBackToThePresentingRoute() {
         let router = AppRouter()
@@ -67,7 +75,7 @@ final class WorkspaceNavigationTests: XCTestCase {
     @MainActor
     func testClosingSettingsRestoresOnlyItsPresentingTabAndPath() {
         for tab in AppTab.allCases {
-            for route in [AppRoute.settings, .connectionSettings, .workflowSettings] {
+            for route in [AppRoute.settings, .connectionSettings, .workflowSettings, .deviceSettings] {
                 let router = AppRouter()
                 router.selectedTab = tab
                 router.push(.notifications)
