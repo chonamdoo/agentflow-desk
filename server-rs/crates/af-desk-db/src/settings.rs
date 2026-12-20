@@ -4290,7 +4290,7 @@ mod tests {
             .expect("valid model downgrade patch");
         assert_eq!(
             model_patched["providers"]["accountFailover"]["claude"]["autoDowngradeModelOnLimit"],
-            true
+            false
         );
         let model_cfg = read_account_failover_settings(&model_patched);
         assert!(!model_cfg.claude.auto_downgrade_model_on_limit);
