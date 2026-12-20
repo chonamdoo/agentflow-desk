@@ -5,12 +5,59 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{Div, ImageFormat, ParentElement, Styled, div, prelude::*, px, rgb, rgba};
 
-use crate::icons::bot_character_avatar;
+use crate::theme::ThemeMode;
 use crate::theme::ThemePalette;
 
 const MAX_CUSTOM_AVATAR_BYTES: usize = 5 * 1024 * 1024;
 const IMG_SEED_PREFIX: &str = "img:";
 const PRESET_SEED_PREFIX: &str = "preset:";
+
+pub(crate) const PRESET_COUNT: usize = 16;
+pub(crate) static PRESET_NAMES: std::sync::LazyLock<[String; PRESET_COUNT]> =
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!(
+            "../../../../../design/ui/agentflow/assets/profiles/names.json"
+        ))
+        .expect("profile names")
+    });
+
+type AvatarAsset = (&'static str, &'static [u8]);
+
+macro_rules! profile {
+    ($index:literal, $suffix:literal) => {
+        (
+            concat!("profiles/preset-", stringify!($index), $suffix, ".svg"),
+            include_bytes!(concat!(
+                "../../../../../design/ui/agentflow/assets/profiles/preset-",
+                stringify!($index),
+                $suffix,
+                ".svg"
+            )),
+        )
+    };
+    ($index:literal) => {
+        [profile!($index, ""), profile!($index, "-dark")]
+    };
+}
+
+pub(crate) static PRESET_ASSETS: [[AvatarAsset; 2]; PRESET_COUNT] = [
+    profile!(0),
+    profile!(1),
+    profile!(2),
+    profile!(3),
+    profile!(4),
+    profile!(5),
+    profile!(6),
+    profile!(7),
+    profile!(8),
+    profile!(9),
+    profile!(10),
+    profile!(11),
+    profile!(12),
+    profile!(13),
+    profile!(14),
+    profile!(15),
+];
 
 #[derive(Clone)]
 pub enum ResolvedBotAvatar {
@@ -167,7 +214,7 @@ fn resolve_bot_avatar_in_dir(
         if let Some(raw_idx) = seed.strip_prefix(PRESET_SEED_PREFIX)
             && let Ok(idx) = raw_idx.trim().parse::<usize>()
         {
-            return ResolvedBotAvatar::Preset(idx % len);
+            return ResolvedBotAvatar::Preset(if idx < PRESET_COUNT { idx } else { idx % len });
         }
     }
     ResolvedBotAvatar::Preset(fallback_preset_index(fallback_key, len))
@@ -181,13 +228,15 @@ pub fn render_resolved_bot_avatar(
     ground_hex: u32,
 ) -> Div {
     match avatar {
-        ResolvedBotAvatar::Preset(idx) => bot_character_avatar(
-            *idx,
-            palette.agent_color(*idx),
-            status_pip_hex,
-            size_px,
-            ground_hex,
-        ),
+        ResolvedBotAvatar::Preset(idx) => {
+            let theme = usize::from(palette.mode == ThemeMode::Dark);
+            let (path, _) = PRESET_ASSETS[*idx % PRESET_COUNT][theme];
+            let image = gpui::img(gpui::ImageSource::Resource(gpui::Resource::Embedded(
+                path.into(),
+            )))
+            .size(px(size_px));
+            with_status_pip(image, status_pip_hex, size_px, ground_hex)
+        }
         ResolvedBotAvatar::Custom(img_arc) => {
             render_custom_avatar_image(img_arc, palette, status_pip_hex, size_px, ground_hex)
         }
@@ -201,25 +250,36 @@ pub fn render_custom_avatar_image(
     size_px: f32,
     ground_hex: u32,
 ) -> Div {
-    let mut wrap = div().relative().size(px(size_px)).flex_shrink_0().child(
-        div()
-            .size(px(size_px))
-            .rounded_full()
-            .bg(rgb(palette.s2))
-            .border_1()
-            .border_color(rgba(palette.line2))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                gpui::img(img_arc.clone())
-                    .size(px(size_px))
-                    .rounded_full()
-                    .object_fit(gpui::ObjectFit::Cover),
-            ),
-    );
+    let image = div()
+        .size(px(size_px))
+        .rounded_full()
+        .bg(rgb(palette.s2))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            gpui::img(img_arc.clone())
+                .size(px(size_px))
+                .rounded_full()
+                .object_fit(gpui::ObjectFit::Cover),
+        );
+    with_status_pip(image, status_pip_hex, size_px, ground_hex)
+}
 
+fn with_status_pip(
+    image: impl IntoElement,
+    status_pip_hex: Option<u32>,
+    size_px: f32,
+    ground_hex: u32,
+) -> Div {
+    let mut wrap = div()
+        .relative()
+        .size(px(size_px))
+        .flex_shrink_0()
+        .child(image);
     if let Some(pip_hex) = status_pip_hex {
         let pip_size = (size_px * 0.34).clamp(6.5, 12.0);
         let notch_size = pip_size + (size_px * 0.12).clamp(2.5, 4.0);
@@ -394,10 +454,15 @@ mod tests {
             ResolvedBotAvatar::Preset(idx) => assert_eq!(idx, 4),
             ResolvedBotAvatar::Custom(_) => panic!("expected preset"),
         }
-        match resolve_bot_avatar_in_dir(Some("preset:9"), "bot-1role", 7, dir) {
-            ResolvedBotAvatar::Preset(idx) => assert_eq!(idx, 2),
-            ResolvedBotAvatar::Custom(_) => panic!("expected preset wrap"),
+        for i in 0..16 {
+            assert!(
+                matches!(resolve_bot_avatar_in_dir(Some(&format!("preset:{i}")), "bot-1role", 7, dir), ResolvedBotAvatar::Preset(idx) if idx == i)
+            );
         }
+        assert!(matches!(
+            resolve_bot_avatar_in_dir(Some("preset:16"), "bot-1role", 7, dir),
+            ResolvedBotAvatar::Preset(2)
+        ));
         let f1 = match resolve_bot_avatar_in_dir(None, "bot-alpha", 7, dir) {
             ResolvedBotAvatar::Preset(idx) => idx,
             ResolvedBotAvatar::Custom(_) => panic!("expected preset"),

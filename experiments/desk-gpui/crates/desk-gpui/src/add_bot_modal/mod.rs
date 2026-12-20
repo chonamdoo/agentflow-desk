@@ -25,8 +25,8 @@ use gpui::{
 };
 
 use crate::bot_avatars::{
-    ResolvedBotAvatar, import_custom_avatar_file, render_custom_avatar_image,
-    render_resolved_bot_avatar, resolve_bot_avatar,
+    PRESET_COUNT, PRESET_NAMES, ResolvedBotAvatar, import_custom_avatar_file,
+    render_custom_avatar_image, render_resolved_bot_avatar, resolve_bot_avatar,
 };
 use crate::bot_import_views::{
     AddBotImportHandlers, AddBotTab, GalleryImportState, ImportInputMode, render_gallery_tab,
@@ -37,7 +37,7 @@ use crate::composer::{
     build_composer_text_runs, clamp_composer_scroll, clamp_multiline_canvas_text,
     clamp_single_line_canvas_text, compute_wrapped_caret, paint_wrapped_selection,
 };
-use crate::icons::{IconName, bot_character_avatar, icon_svg};
+use crate::icons::{IconName, icon_svg};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 use crate::selectable_text::selection_highlight_color;
 use crate::theme::{
@@ -237,7 +237,7 @@ impl RoomPresetBotTemplate {
             role: self.role.to_string(),
             instructions_md: self.instructions.to_string(),
             execution_mode: self.execution_mode.to_string(),
-            avatar_seed: format!("preset:{}", avatar_index % 7),
+            avatar_seed: format!("preset:{}", avatar_index % PRESET_COUNT),
         })
     }
 }
@@ -1402,10 +1402,20 @@ impl AddBotModalState {
         })
     }
 
+    fn select_avatar_preset(&mut self, idx: usize) {
+        if self.submitting || idx >= PRESET_COUNT {
+            return;
+        }
+        self.selected_avatar_preset = idx;
+        self.custom_avatar_seed = None;
+        self.custom_avatar_preview = None;
+        self.error_message = None;
+    }
+
     pub fn effective_avatar_seed(&self) -> String {
         self.custom_avatar_seed
             .clone()
-            .unwrap_or_else(|| format!("preset:{}", self.selected_avatar_preset % 7))
+            .unwrap_or_else(|| format!("preset:{}", self.selected_avatar_preset % PRESET_COUNT))
     }
 
     pub fn sync_accounts(&mut self, accounts: Vec<ProviderAccountWithStatus>) {
@@ -5325,9 +5335,9 @@ impl AddBotModal {
                                 .flex()
                                 .items_center()
                                 .gap(px(space::S2_5U))
-                                .child(bot_character_avatar(
-                                    avatar_idx,
-                                    palette.agent_color(avatar_idx),
+                                .child(render_resolved_bot_avatar(
+                                    &ResolvedBotAvatar::Preset(avatar_idx % PRESET_COUNT),
+                                    palette,
                                     None,
                                     40.0,
                                     palette.s1,
@@ -5485,6 +5495,7 @@ impl AddBotModal {
     fn render_create_form(
         &self,
         caret_visible: bool,
+        viewport_width: f32,
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -5794,7 +5805,7 @@ impl AddBotModal {
             render_custom_avatar_image(img_arc, palette, None, 52.0, palette.s1)
         } else {
             render_resolved_bot_avatar(
-                &ResolvedBotAvatar::Preset(self.state.selected_avatar_preset % 7),
+                &ResolvedBotAvatar::Preset(self.state.selected_avatar_preset % PRESET_COUNT),
                 palette,
                 None,
                 52.0,
@@ -5803,21 +5814,40 @@ impl AddBotModal {
         };
 
         let mut avatar_selector_row = div()
-            .flex()
-            .flex_wrap()
+            .grid()
+            .grid_cols(if viewport_width >= dim::legacy::D560 {
+                8
+            } else {
+                4
+            })
             .w_full()
             .flex_shrink_0()
-            .items_center()
-            .gap(px(space::S2U));
-        for idx in 0..7usize {
+            .gap(px(space::S1_5U));
+        for (idx, name) in PRESET_NAMES.iter().enumerate() {
             let active = self.state.custom_avatar_seed.is_none()
-                && (self.state.selected_avatar_preset % 7) == idx;
+                && (self.state.selected_avatar_preset % PRESET_COUNT) == idx;
             avatar_selector_row = avatar_selector_row.child(
                 div()
                     .id(("add-bot-avatar-preset", idx))
-                    .size(px(component_size::CONTROL_MD))
-                    .flex_shrink_0()
-                    .rounded_full()
+                    .tab_index(0)
+                    .focusable()
+                    .focus(|style| style.border_color(palette.active_border()))
+                    .tooltip(crate::ui_components::build_room_hint_tooltip(
+                        name.as_str(),
+                        palette,
+                    ))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.state.select_avatar_preset(idx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .h(px(space::legacy::PX64 + space::S3U))
+                    .min_w_0()
+                    .rounded(px(radius::MD))
+                    .flex_col()
+                    .gap(px(space::S1U))
                     .bg(if active {
                         rgb(palette.s2)
                     } else {
@@ -5835,70 +5865,72 @@ impl AddBotModal {
                     .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.selected_avatar_preset = idx;
-                        this.state.custom_avatar_seed = None;
-                        this.state.custom_avatar_preview = None;
-                        this.state.error_message = None;
+                        this.state.select_avatar_preset(idx);
                         cx.notify();
                     }))
                     .child(render_resolved_bot_avatar(
                         &ResolvedBotAvatar::Preset(idx),
                         palette,
                         None,
-                        24.0,
+                        space::S8U,
                         palette.s1,
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(type_scale::legacy::T10_5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if active { palette.fg } else { palette.fg2 }))
+                            .child(name.as_str()),
+                    ),
             );
         }
         let custom_avatar_active = self.state.custom_avatar_seed.is_some();
-        avatar_selector_row = avatar_selector_row.child(
-            div()
-                .id("add-bot-upload-avatar")
-                .h(px(component_size::CONTROL_MD))
-                .flex_shrink_0()
-                .px(px(space::S3U))
-                .rounded_full()
-                .bg(if custom_avatar_active {
-                    rgb(palette.s2)
+        let upload_avatar = div()
+            .id("add-bot-upload-avatar")
+            .h(px(component_size::CONTROL_MD))
+            .flex_shrink_0()
+            .px(px(space::S3U))
+            .rounded_full()
+            .bg(if custom_avatar_active {
+                rgb(palette.s2)
+            } else {
+                rgb(palette.sunk)
+            })
+            .hover(|s| s.bg(rgb(palette.s2)))
+            .border_1()
+            .border_color(if custom_avatar_active {
+                palette.active_border()
+            } else {
+                rgba(palette.line)
+            })
+            .flex()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .text_size(px(type_scale::legacy::T12))
+            .font_weight(if custom_avatar_active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if custom_avatar_active {
+                rgb(palette.fg)
+            } else {
+                rgb(palette.fg2)
+            })
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.open_avatar_image_picker(cx);
+            }))
+            .child(icon_svg(
+                IconName::Pencil,
+                12.0,
+                Hsla::from(rgb(if custom_avatar_active {
+                    palette.fg
                 } else {
-                    rgb(palette.sunk)
-                })
-                .hover(|s| s.bg(rgb(palette.s2)))
-                .border_1()
-                .border_color(if custom_avatar_active {
-                    palette.active_border()
-                } else {
-                    rgba(palette.line)
-                })
-                .flex()
-                .items_center()
-                .gap(px(space::S1_5U))
-                .text_size(px(type_scale::legacy::T12))
-                .font_weight(if custom_avatar_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(if custom_avatar_active {
-                    rgb(palette.fg)
-                } else {
-                    rgb(palette.fg2)
-                })
-                .cursor_pointer()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_avatar_image_picker(cx);
-                }))
-                .child(icon_svg(
-                    IconName::Pencil,
-                    12.0,
-                    Hsla::from(rgb(if custom_avatar_active {
-                        palette.fg
-                    } else {
-                        palette.fg3
-                    })),
-                ))
-                .child("+ 이미지 추가"),
-        );
+                    palette.fg3
+                })),
+            ))
+            .child("+ 이미지 추가");
 
         let mut quick_presets = div()
             .w_full()
@@ -6003,9 +6035,10 @@ impl AddBotModal {
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg2))
-                            .child("캐릭터"),
+                            .child("기본 아바타"),
                     )
-                    .child(avatar_selector_row),
+                    .child(avatar_selector_row)
+                    .child(div().flex().child(upload_avatar)),
             )
             .child(
                 div()
@@ -8256,7 +8289,12 @@ impl Render for AddBotModal {
             AddBotModalMode::Picker => {
                 self.render_picker_view(caret_visible, palette, window.viewport_size().height, cx)
             }
-            AddBotModalMode::CreateForm => self.render_create_form(caret_visible, palette, cx),
+            AddBotModalMode::CreateForm => self.render_create_form(
+                caret_visible,
+                window.viewport_size().width.into(),
+                palette,
+                cx,
+            ),
             AddBotModalMode::EditInstructions => {
                 self.render_edit_instructions(caret_visible, palette, cx)
             }
@@ -8587,8 +8625,18 @@ mod tests {
         let preset_req = state.build_request().expect("valid preset avatar");
         assert_eq!(preset_req.avatar_seed.as_deref(), Some("preset:4"));
 
-        state.selected_avatar_preset = 10;
-        assert_eq!(state.effective_avatar_seed(), "preset:3");
+        for i in 0..16 {
+            state.custom_avatar_seed = Some("img:0123456789ab.png".into());
+            state.select_avatar_preset(i);
+            assert_eq!(
+                state.build_request().unwrap().avatar_seed,
+                Some(format!("preset:{i}"))
+            );
+        }
+        state.submitting = true;
+        state.select_avatar_preset(0);
+        assert_eq!(state.effective_avatar_seed(), "preset:15");
+        state.submitting = false;
 
         state.custom_avatar_seed = Some("img:0123456789ab.png".to_string());
         assert_eq!(state.effective_avatar_seed(), "img:0123456789ab.png");
