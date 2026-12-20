@@ -1965,16 +1965,6 @@ public final class AppStores {
                         dispatch(.loadFailed(Self.errorMessage(error), generation: generation))
                     }
                 }
-            case .patchPolicy(let provider, let autoSwitchOnLimit, let backupAccountIds, let generation, let fromLimitNotice):
-                Task {
-                    do {
-                        let policies = try await accountFailoverRepo.patchPolicy(provider: provider, autoSwitchOnLimit: autoSwitchOnLimit, backupAccountIds: backupAccountIds)
-                        dispatch(.patchSucceeded(provider: provider, policies: policies, generation: generation))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.patchFailed(provider: provider, message: Self.errorMessage(error), generation: generation, fromLimitNotice: fromLimitNotice))
-                    }
-                }
             }
         }
     }

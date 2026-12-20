@@ -1945,6 +1945,8 @@ pub struct ThreadPane {
     on_stop_session: StopSessionHandler,
     on_open_new_session: ThreadContextActionHandler,
     on_toggle_diff: ThreadContextActionHandler,
+    active_account_label: Option<String>,
+    can_switch_account_new_session: bool,
     model_picker: ThreadModelPickerController,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(crate) home_mode_active: Arc<AtomicBool>,
@@ -2143,6 +2145,8 @@ impl ThreadPane {
             on_stop_session,
             on_open_new_session: Arc::new(|| {}),
             on_toggle_diff: Arc::new(|| {}),
+            active_account_label: None,
+            can_switch_account_new_session: false,
             model_picker: ThreadModelPickerController::default(),
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             home_mode_active: Arc::default(),
@@ -3607,6 +3611,21 @@ impl ThreadPane {
     ) {
         if self.model_picker.auth_needed_providers != providers {
             self.model_picker.auth_needed_providers = providers;
+            cx.notify();
+        }
+    }
+
+    pub fn set_active_account_indicator(
+        &mut self,
+        account_label: Option<String>,
+        can_switch_new_session: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_account_label != account_label
+            || self.can_switch_account_new_session != can_switch_new_session
+        {
+            self.active_account_label = account_label;
+            self.can_switch_account_new_session = can_switch_new_session;
             cx.notify();
         }
     }
@@ -8065,6 +8084,35 @@ impl Render for ThreadPane {
                                                 },
                                             ),
                                     )
+                                    .when_some(self.active_account_label.clone(), |bar, acct_label| {
+                                        let can_switch = self.can_switch_account_new_session;
+                                        let on_new = self.on_open_new_session.clone();
+                                        let badge_text = if can_switch {
+                                            format!("계정: {acct_label} · 전환")
+                                        } else {
+                                            format!("계정: {acct_label}")
+                                        };
+                                        bar.child(
+                                            div()
+                                                .id("thread-active-account-badge")
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .px(px(space::S2U))
+                                                .py(px(space::S0_5U))
+                                                .rounded(px(radius::SM))
+                                                .bg(rgb(palette.s2))
+                                                .border_1()
+                                                .border_color(rgba(palette.line))
+                                                .text_size(px(type_scale::XS2))
+                                                .text_color(rgb(palette.text_secondary))
+                                                .when(can_switch, |btn| {
+                                                    btn.cursor_pointer().on_click(move |_, _, _| {
+                                                        on_new();
+                                                    })
+                                                })
+                                                .child(badge_text),
+                                        )
+                                    })
                                 },
                             )
                             .children(usage)

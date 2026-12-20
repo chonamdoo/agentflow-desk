@@ -28,7 +28,9 @@ use crate::model_picker::{
     normalize_selection, render_model_picker_anchored_overlay,
     render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
 };
-use crate::provider_accounts_view::is_provider_in_disabled_list;
+use crate::provider_accounts_view::{
+    effective_account_display_name, is_provider_in_disabled_list,
+};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors,
     primary_action_style, radius, space, status_badge, type_scale,
@@ -1638,15 +1640,17 @@ impl NewSessionState {
     }
 
     pub fn selected_account_label(&self) -> String {
+        let matching = self.accounts_for_selected_provider();
         self.selected_account_id
             .as_deref()
             .and_then(|aid| {
-                self.accounts
+                matching
                     .iter()
+                    .copied()
                     .find(|a| a.account.id == aid)
-                    .map(|a| a.account.label.clone())
+                    .map(|a| effective_account_display_name(a, &matching))
             })
-            .unwrap_or_else(|| "자동(우선순위)".to_string())
+            .unwrap_or_else(|| "프로젝트 기본 계정".to_string())
     }
 
     pub fn selected_project(&self) -> Option<&ProjectOption> {
@@ -4054,6 +4058,9 @@ mod tests {
                 id: "acc-claude-1".to_string(),
                 provider_kind: "claude".to_string(),
                 label: "Primary".to_string(),
+                default_display_number: None,
+                display_alias: None,
+                auth_generation: None,
                 auth_mode: ProviderAccountAuthMode::SubscriptionCli,
                 profile_isolation: ProfileIsolation::HostDefault,
                 profile_dir: None,
@@ -4070,6 +4077,14 @@ mod tests {
             status: ProviderAccountStatus {
                 account_id: "acc-claude-1".to_string(),
                 auth_state: AccountAuthState::Ready,
+                verification_state: None,
+                isolation_status: None,
+                identity_source: None,
+                identity_subject: None,
+                identity_org: None,
+                auth_generation: None,
+                failure_class: None,
+                usage: None,
                 account_email: None,
                 login_expires_at: None,
                 quota_snapshot: AccountQuotaSnapshot {

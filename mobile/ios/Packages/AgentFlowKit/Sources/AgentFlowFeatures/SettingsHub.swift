@@ -258,7 +258,7 @@ struct PreferenceControls: View {
     var title: String { page.title(utilityModelAvailable: images.utilityModelAvailable) }
     @AppStorage("desk.appearance") private var appearance = "system"
     @AppStorage("home.showSuggestions") private var suggestions = true
-    @State private var adding = false
+    @AppStorage("desk.accountsSubTab") private var accountsSubTab = "accounts"
 
     private func roleName(_ option: WorkspaceClient.ModelSettings.UtilityOptions?) -> String {
         let parts = [option?.provider, option?.model].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -280,39 +280,42 @@ struct PreferenceControls: View {
                 Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
             }.padding().agentFlowCard()
         case .accounts:
-            SectionHeading(text: "역할별 기본 모델")
-            if let roles = images.settings?.roles {
-                KeyValueCard(rows: [
-                    ("총괄", roleName(roles.orchestrator)),
-                    ("프로젝트 매니저", roleName(roles.pm))
-                ])
-                Text("기본 모델은 데스크톱에서 변경할 수 있습니다.").font(.footnote)
-            } else if let failure = images.failure {
-                EmptyStateCard(title: "기본 모델을 불러올 수 없습니다", detail: failure, actionTitle: "다시 시도", action: images.retry)
-            } else if images.settings == nil {
-                ProgressView("기본 모델 읽는 중")
+            Picker("모델 및 계정 탭", selection: $accountsSubTab) {
+                Text("연결 계정").tag("accounts")
+                Text("CLI 업데이트").tag("cli-updates")
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("ios-models-subtab-picker")
+            if accountsSubTab == "cli-updates" {
+                InlineNotice(
+                    tone: .idle,
+                    icon: "info.circle",
+                    title: "CLI 업데이트 (조회 전용)",
+                    detail: "설치와 자동 업데이트는 연결된 컴퓨터에서 관리합니다. 모바일에서는 요약 상태만 확인합니다."
+                )
             } else {
-                Text("역할별 모델 정보가 없습니다.")
-            }
-            if let failover {
-                SectionHeading(text: "계정")
-                if failover.state.hasLoadedSnapshot && failover.state.snapshot.accounts.isEmpty {
-                    Text("등록된 계정이 없습니다.")
+                SectionHeading(text: "역할별 기본 모델")
+                if let roles = images.settings?.roles {
+                    KeyValueCard(rows: [
+                        ("총괄", roleName(roles.orchestrator)),
+                        ("프로젝트 매니저", roleName(roles.pm))
+                    ])
+                    Text("기본 모델은 연결된 컴퓨터에서 변경할 수 있습니다.").font(.footnote)
+                } else if let failure = images.failure {
+                    EmptyStateCard(title: "기본 모델을 불러올 수 없습니다", detail: failure, actionTitle: "다시 시도", action: images.retry)
+                } else if images.settings == nil {
+                    ProgressView("기본 모델 읽는 중")
+                } else {
+                    Text("역할별 모델 정보가 없습니다.")
                 }
-                ForEach(failover.state.snapshot.accounts) { account in
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                        Text(account.displayLabel).font(.headline)
-                        Text([account.provider.displayName, account.isSubscriptionCli ? "구독" : nil, account.enabled ? "사용 중" : "꺼짐"]
-                            .compactMap { $0 }.joined(separator: " · "))
-                            .font(.footnote)
-                    }
-                    .accessibilityElement(children: .combine)
+                if let failover {
+                    AccountFailoverSettingsContainer(
+                        store: failover,
+                        hostName: connection.state.activeProfile?.label,
+                        canEditWorkspace: connection.state.canEditWorkspace
+                    )
                 }
-                Button { adding = true } label: { Label("계정 추가", systemImage: "plus").frame(minHeight: 44) }
-                    .disabled(!connection.state.canEditWorkspace)
-                    .sheet(isPresented: $adding) { AddAccountSheet(connection: connection, store: failover) }
             }
-            if !connection.state.canEditWorkspace { Text("계정 추가에는 쓰기 권한이 있는 연결이 필요합니다.") }
         case .notifications:
             Button("알림 내역") { router.push(.notifications) }
             Text("음성 입력은 대화 입력창의 마이크에서 시작합니다. 마이크와 음성 인식 권한은 기기 설정에서 바꿀 수 있습니다.").font(.footnote)
@@ -329,6 +332,18 @@ struct PreferenceControls: View {
         case .device:
             let installed = InstalledAppIdentity.current()
             Button {
+                accountsSubTab = "cli-updates"
+                onSelectPage?(.accounts)
+            } label: {
+                NavRowLabel(
+                    title: "CLI 업데이트",
+                    subtitle: "설정 → 모델 · 계정 → CLI 업데이트에서 도구별 버전을 확인합니다"
+                )
+                .agentFlowCard()
+            }
+            .buttonStyle(TactileCardButtonStyle())
+            .accessibilityIdentifier("settings-device-open-cli-updates")
+            Button {
                 router.push(.appUpdates)
             } label: {
                 NavRowLabel(
@@ -342,45 +357,6 @@ struct PreferenceControls: View {
             Text("앱 업데이트는 이 기기에 설치한 배포 경로(\(installed.channel.displayName))에서 확인하세요.").font(.footnote)
         case .flow, .diagnostics, .usage, .connectors, .about, .codeReview, .approvedMemory:
             EmptyView()
-        }
-    }
-}
-
-private struct AddAccountSheet: View {
-    let connection: ConnectionStore
-    let store: AccountFailoverStore
-    @Environment(\.dismiss) private var dismiss
-    @State private var action = WorkspaceAction()
-    @State private var label = ""
-    @State private var provider = AccountFailoverProvider.codex
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Picker("제공자", selection: $provider) {
-                    ForEach(AccountFailoverProvider.allCases) { Text($0.displayName).tag($0) }
-                }
-                TextField("계정 표시 이름", text: $label)
-                Text("비활성 구독 계정을 만듭니다. 연결된 Desk에서 로그인하고 활성화하세요. 비밀번호나 키를 입력하지 마세요.")
-                if let failure = action.failure { RefusalNoticeBanner(title: "계정을 확인하지 못했습니다", detail: failure) }
-            }
-            .disabled(action.busy)
-            .navigationTitle("계정 추가")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() }.disabled(action.busy) }
-                ToolbarItem(placement: .confirmationAction) {
-                    let name = label.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Button("추가") {
-                        let choice = provider
-                        action.run(connection) { try await $0.addAccount(choice, label: name) } success: {
-                            store.send(.load)
-                            dismiss()
-                        }
-                    }.disabled(name.isEmpty || !connection.state.canEditWorkspace || action.busy)
-                }
-            }
-            .interactiveDismissDisabled(action.busy)
-            .onChange(of: connection.state.activeProfile?.id) { _, _ in dismiss() }
         }
     }
 }

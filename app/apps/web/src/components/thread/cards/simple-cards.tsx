@@ -1,5 +1,11 @@
-import { type ItemOf, LoginToolId, type SetupStatus, splitSender } from "@codeden/contracts";
-import { useMutation } from "@tanstack/react-query";
+import {
+  type ItemOf,
+  LoginToolId,
+  type ProviderAccountsListResponse,
+  type SetupStatus,
+  splitSender,
+} from "@codeden/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,6 +21,7 @@ import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
+import { effectiveAccountDisplayName, providerAccountsKey } from "@/lib/api/provider-accounts-api";
 import { copyWithFeedback } from "@/lib/copy";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -142,6 +149,7 @@ type ErrorCardProps = {
 
 function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
   const client = useClient();
+  const queryClient = useQueryClient();
   const { t, lang } = useI18n();
   const session = useSession(sessionId);
   const tool = LoginToolId.safeParse(session?.provider);
@@ -255,10 +263,23 @@ function AuthenticationCard({ sessionId, item, retryTurnId }: ErrorCardProps) {
     sending.current = true;
     retry.mutate();
   };
-  const provider =
+  const baseProvider =
     session?.provider === "claude"
       ? "Claude"
       : (check?.label ?? session?.provider ?? t("authRetry.provider"));
+  const cachedAccounts =
+    queryClient.getQueryData<ProviderAccountsListResponse>(providerAccountsKey)?.accounts;
+  const matchedAccount =
+    accountId != null ? cachedAccounts?.find((entry) => entry.account.id === accountId) : undefined;
+  const accountDisplayName = matchedAccount
+    ? effectiveAccountDisplayName(
+        matchedAccount,
+        (cachedAccounts ?? []).filter(
+          (entry) => entry.account.providerKind === matchedAccount.account.providerKind,
+        ),
+      )
+    : null;
+  const provider = accountDisplayName ? `${baseProvider} · ${accountDisplayName}` : baseProvider;
   const scopedLogin = active && accountId != null && !verified;
   return (
     <div role="status" className="auth-recovery">

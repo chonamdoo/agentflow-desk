@@ -10,6 +10,7 @@ export interface ApiRequestErrorDetails {
   readonly diagnostic?: AfStartRefusalDiagnostic;
   readonly currentSha256?: string | null;
   readonly deferReason?: string;
+  readonly blockReason?: string;
   readonly botId?: string;
   readonly conflictBody?: unknown;
   readonly capability?: string;
@@ -36,6 +37,7 @@ export class ApiRequestError extends Error {
   readonly diagnostic?: AfStartRefusalDiagnostic;
   readonly currentSha256?: string | null;
   readonly deferReason?: string;
+  readonly blockReason?: string;
   readonly botId?: string;
   readonly conflictBody?: unknown;
   readonly capability?: string;
@@ -60,6 +62,9 @@ export class ApiRequestError extends Error {
       }
       if (details.deferReason !== undefined) {
         this.deferReason = details.deferReason;
+      }
+      if (details.blockReason !== undefined) {
+        this.blockReason = details.blockReason;
       }
       if (details.botId !== undefined) {
         this.botId = details.botId;
@@ -205,7 +210,15 @@ export function createFetcher(
         fetcherOpts.onAuthLoss?.(401);
       }
       const payload = (await res.json().catch(() => null)) as {
-        error?: string | { code?: string; message?: string; deferReason?: string; botId?: string };
+        error?:
+          | string
+          | {
+              code?: string;
+              message?: string;
+              deferReason?: string;
+              blockReason?: string;
+              botId?: string;
+            };
         feature?: string;
         code?: number;
         stdout?: string;
@@ -230,6 +243,12 @@ export function createFetcher(
         payload?.error !== null &&
         typeof payload.error.deferReason === "string"
           ? payload.error.deferReason
+          : undefined;
+      const blockReason =
+        typeof payload?.error === "object" &&
+        payload?.error !== null &&
+        typeof payload.error.blockReason === "string"
+          ? payload.error.blockReason
           : undefined;
       const botId =
         typeof payload?.error === "object" &&
@@ -272,18 +291,21 @@ export function createFetcher(
             ...(diagnostic !== undefined ? { diagnostic } : {}),
             ...(currentSha256 !== undefined ? { currentSha256 } : {}),
             ...(deferReason !== undefined ? { deferReason } : {}),
+            ...(blockReason !== undefined ? { blockReason } : {}),
             ...(botId !== undefined ? { botId } : {}),
             ...(conflictBody !== undefined ? { conflictBody } : {}),
           }
         : diagnostic !== undefined ||
             currentSha256 !== undefined ||
             deferReason !== undefined ||
+            blockReason !== undefined ||
             botId !== undefined ||
             conflictBody !== undefined
           ? {
               ...(diagnostic !== undefined ? { diagnostic } : {}),
               ...(currentSha256 !== undefined ? { currentSha256 } : {}),
               ...(deferReason !== undefined ? { deferReason } : {}),
+              ...(blockReason !== undefined ? { blockReason } : {}),
               ...(botId !== undefined ? { botId } : {}),
               ...(conflictBody !== undefined ? { conflictBody } : {}),
             }

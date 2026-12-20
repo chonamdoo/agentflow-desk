@@ -156,6 +156,7 @@ pub struct SettingsPaneCallbacks {
     pub on_set_code_review_floor:
         Arc<dyn Fn(Option<Capabilities>, UpdateAfReviewFloorRequest, u64) + Send + Sync>,
     pub on_open_provider_accounts: Arc<dyn Fn() + Send + Sync>,
+    pub on_open_cli_updates: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Default for SettingsPaneCallbacks {
@@ -191,6 +192,7 @@ impl Default for SettingsPaneCallbacks {
             on_save_code_review_policy: Arc::new(|_, _, _| {}),
             on_set_code_review_floor: Arc::new(|_, _, _| {}),
             on_open_provider_accounts: Arc::new(|| {}),
+            on_open_cli_updates: Arc::new(|| {}),
         }
     }
 }
@@ -3771,36 +3773,37 @@ impl SettingsPane {
 
         let mut roles_card = self.render_role_rows(
             palette,
-            "코딩 세션과 자동 전환",
+            "코딩 세션",
             [("agent", "코딩 에이전트", "새 코딩 세션의 기본값")],
             false,
             cx,
         );
-        let mut failover_toggles = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U));
-        for (provider_id, on_label, off_label) in ACCOUNT_FAILOVER_PROVIDERS {
-            let enabled = self.account_failover.is_enabled(provider_id);
-            failover_toggles = failover_toggles.child(Self::render_toggle_button(
-                format!("settings-account-failover-{provider_id}"),
-                enabled,
-                on_label,
-                off_label,
-                palette,
-                move |this, _, cx| this.toggle_account_failover(provider_id, cx),
-                cx,
-            ));
-        }
+        let mobile_switch_on = self.settings.mobile.allow_conversation_account_switch;
         roles_card = roles_card.child(Self::render_setting_row(
             palette,
-            "구독 계정 한도 도달 시 자동 전환",
+            "모바일 계정 전환 허용",
             Some(
-                "기본값 꺼짐 · 한도 오류 시 등록된 백업 계정 순서로 자동 전환합니다. 프로바이더별로 켜거나 끌 수 있습니다."
+                "페어링된 모바일(mobile:standard)이 허용된 프로젝트에서 새 대화 계정을 수동으로 고를 수 있게 합니다. 읽기 전용 기기(mobile:readonly)는 켜져 있어도 항상 차단됩니다."
                     .to_string(),
             ),
-            self.probe_children("account-failover-toggles", failover_toggles),
+            Self::render_toggle_button(
+                "settings-mobile-account-switch",
+                mobile_switch_on,
+                "켜짐",
+                "꺼짐",
+                palette,
+                move |this, _, cx| {
+                    let next = !this.settings.mobile.allow_conversation_account_switch;
+                    this.settings.mobile.allow_conversation_account_switch = next;
+                    this.dispatch_settings_patch(json!({
+                        "mobile": {
+                            "allowConversationAccountSwitch": next
+                        }
+                    }));
+                    cx.notify();
+                },
+                cx,
+            ),
         ));
         col = col.child(roles_card);
 
@@ -5390,6 +5393,30 @@ impl SettingsPane {
             ));
         col = col.child(app_update_section);
 
+        let cli_updates_entry = Self::render_section_card(
+            palette,
+            "CLI 업데이트",
+            Some("공식 CLI 버전과 자동 업데이트 설정은 모델 · 계정 화면에서 통합 관리합니다."),
+        )
+        .child(Self::render_setting_row(
+            palette,
+            "도구별 CLI 업데이트",
+            Some("설정 → 모델 · 계정 → CLI 업데이트 화면으로 바로 이동합니다.".to_string()),
+            Self::render_action_button(
+                "settings-updates-open-cli-updates",
+                "도구별 버전 보기",
+                false,
+                palette,
+                |this, _, cx| {
+                    this.active_tab = SettingsTab::Models;
+                    (this.callbacks.on_open_cli_updates)();
+                    cx.notify();
+                },
+                cx,
+            ),
+        ));
+        col = col.child(cli_updates_entry);
+
         let current_ver = self
             .updates
             .as_ref()
@@ -6607,6 +6634,7 @@ pub fn measure_settings_pane_layout_in_window(
         default_provider: Some("claude".to_string()),
         default_model: Some("opus".to_string()),
         default_effort: Some("medium".to_string()),
+        default_accounts: Default::default(),
         autonomy: Some("auto".to_string()),
         autonomy_mode: "assisted".to_string(),
         factory_limits: None,
@@ -7151,33 +7179,14 @@ pub fn measure_settings_pane_layout_in_window(
                         }
                     }
                     if tab == SettingsTab::Models {
-                        let toggle_bounds: Vec<Bounds<Pixels>> = probed
+                        let failover_toggle_count = probed
                             .iter()
                             .filter(|(tag, _)| tag.starts_with("account-failover-toggles["))
-                            .map(|(_, b)| *b)
-                            .collect();
-                        if toggle_bounds.len() != ACCOUNT_FAILOVER_PROVIDERS.len() {
+                            .count();
+                        if failover_toggle_count != 0 {
                             return Err(format!(
-                                "expected {} account-failover-toggles, got {} on Models at {win_w}x{win_h} ({mode:?})",
-                                ACCOUNT_FAILOVER_PROVIDERS.len(),
-                                toggle_bounds.len()
+                                "expected 0 legacy account-failover-toggles on Models, got {failover_toggle_count} at {win_w}x{win_h} ({mode:?})"
                             ));
-                        }
-                        for (i, tb) in toggle_bounds.iter().enumerate() {
-                            let tw = f32::from(tb.size.width);
-                            let th = f32::from(tb.size.height);
-                            if tw < 64.0 || !(16.0..=38.0).contains(&th) {
-                                return Err(format!(
-                                    "account-failover-toggle #{i} wrapped or crushed ({tw:.1}x{th:.1}) on Models at {win_w}x{win_h} ({mode:?})"
-                                ));
-                            }
-                            for (j, other) in toggle_bounds.iter().enumerate().take(i) {
-                                if bounds_overlap(tb, other) {
-                                    return Err(format!(
-                                        "account-failover-toggles #{j} and #{i} overlap on Models at {win_w}x{win_h} ({mode:?})"
-                                    ));
-                                }
-                            }
                         }
                     }
                     if tab == SettingsTab::Environment {
@@ -7454,6 +7463,7 @@ mod tests {
             default_provider: None,
             default_model: None,
             default_effort: None,
+            default_accounts: Default::default(),
             autonomy: None,
             autonomy_mode: "assisted".to_string(),
             factory_limits: None,
