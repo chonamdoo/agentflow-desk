@@ -317,7 +317,7 @@ export function ComposerBox({
     </div>
   );
   return (
-    <div className="message-dock">
+    <div className="message-dock voice-composer">
       <div className="relative">
         {!activeVoice && menu}
         {pinnedBanner ? (
@@ -345,6 +345,7 @@ export function ComposerBox({
           )}
         >
           <AttachmentStrip
+            namedChips
             items={draft.attachments}
             onRemove={(id) => removeAttachment(draftKey, id)}
           />

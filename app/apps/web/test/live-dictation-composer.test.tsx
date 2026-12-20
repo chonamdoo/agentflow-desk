@@ -242,6 +242,35 @@ describe("dictation toolbar", () => {
     return { run, runs, stop, cancel, send, stopWork, onKeyDown, view };
   }
 
+  it("keeps named image previews and file removal available through dictation", () => {
+    const image = {
+      type: "image" as const,
+      id: "preview",
+      name: "screen-diff.png",
+      mediaType: "image/png" as const,
+      data: "iVBORw==",
+      previewUrl: "data:image/png;base64,iVBORw==",
+    };
+    useComposerStore.getState().addAttachments(KEY, [image]);
+    const { send } = begin();
+    const preview = screen.getByAltText(image.name);
+    const details = preview.closest("details");
+    expect(details?.open).toBe(false);
+    fireEvent.click(screen.getByText(image.name));
+    expect(details?.open).toBe(true);
+    expect(preview.getAttribute("src")).toBe(image.previewUrl);
+    fireEvent.click(cancelButton());
+    expect(screen.getByText("login.ts")).toBeTruthy();
+    expect(getDraft(useComposerStore.getState(), KEY).attachments[0]).toEqual(image);
+    fireEvent.click(screen.getByRole("button", { name: "Remove screen-diff.png" }));
+    expect(screen.queryByAltText(image.name)).toBeNull();
+    expect(getDraft(useComposerStore.getState(), KEY).attachments.map((a) => a.name)).toEqual([
+      "login.ts",
+    ]);
+    expect(textbox().value).toBe("Fix");
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("never turns a held stop action into a send when work ends", () => {
     const { run, stop, send } = begin(true);
     act(() => run.onText({ final: "confirmed", draft: "" }));

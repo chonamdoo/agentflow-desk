@@ -1,4 +1,3 @@
-import { ArrowUp, Square, X } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import { useI18n } from "@/lib/i18n";
 import type { Dictation, LevelStore } from "./use-dictation";
@@ -9,31 +8,31 @@ export function meterLevel(rms: number): number {
   return Math.min(1, Math.max(0, (db + 55) / 45));
 }
 
-const BARS = Array.from({ length: 170 }, (_, i) => ({
-  id: i,
-  peak: 20 * Math.abs(Math.sin(i * 0.45) * Math.cos(i * 0.17)),
-}));
+const BARS = Array.from({ length: 170 }, (_, index) => {
+  const peak = Math.floor(20 * Math.abs(Math.sin(index * 0.45) * Math.cos(index * 0.17)));
+  const animationDelay = `-${(index * 37) % 1000}ms`;
+  return (
+    <span
+      key={animationDelay}
+      className="voice-wave-bar"
+      style={{ height: 3 + peak, animationDelay }}
+    />
+  );
+});
 
-function LevelMeter({ store, interim }: { store: LevelStore; interim: boolean }) {
+function LevelMeter({ store }: { store: LevelStore }) {
   const level = useSyncExternalStore(store.subscribe, store.get);
   return (
     <span
       aria-hidden
       data-testid={level === null ? undefined : "dictation-level"}
-      className="mx-2 flex min-w-0 flex-1 items-center gap-[calc(var(--s1_5u)/2)] overflow-hidden text-muted-foreground"
+      className="voice-wave"
+      data-activity={level === null ? "pending" : "meter"}
       style={{
-        maskImage:
-          "linear-gradient(to right, transparent, currentColor 10%, currentColor 90%, transparent)",
         transform: level === null ? undefined : `scaleY(${Math.max(0.15, meterLevel(level))})`,
       }}
     >
-      {BARS.map(({ id, peak }) => (
-        <span
-          key={id}
-          className="w-0.5 shrink-0 rounded-full bg-current"
-          style={{ height: level === null && !interim ? 3 : 3 + peak }}
-        />
-      ))}
+      {BARS}
     </span>
   );
 }
@@ -61,7 +60,7 @@ export function DictationToolbar({
   return (
     <div
       data-testid="dictation-toolbar"
-      className="flex h-[var(--composer-control)] min-w-0 items-center gap-1.5"
+      className="voice-toolbar flex h-[var(--composer-control)] min-w-0 items-center gap-1.5"
     >
       <button
         type="button"
@@ -69,7 +68,9 @@ export function DictationToolbar({
         aria-label={t("composer.voice.cancel")}
         onClick={dictation.cancel}
       >
-        <X aria-hidden size={20} />
+        <svg aria-hidden="true" viewBox="0 0 24 24">
+          <path d="M6 6l12 12M6 18 18 6" />
+        </svg>
       </button>
       <span
         role="status"
@@ -87,7 +88,7 @@ export function DictationToolbar({
       </span>
       {listening && (
         <>
-          <LevelMeter store={level} interim={Boolean(draft)} />
+          <LevelMeter store={level} />
           <button
             type="button"
             aria-pressed="true"
@@ -95,13 +96,16 @@ export function DictationToolbar({
             aria-label={t("composer.voice.stop")}
             onClick={() => dictation.stop()}
           >
-            <Square aria-hidden size={13} fill="currentColor" />
+            <svg aria-hidden="true" viewBox="0 0 24 24" className="voice-stop-icon">
+              <rect x="3" y="3" width="18" height="18" rx="3" fill="currentColor" />
+            </svg>
           </button>
         </>
       )}
       {busy ? (
         <button
           key="stop-work"
+          data-voice-task=""
           type="button"
           disabled={!stopWork || stopping}
           onClick={stopWork}
@@ -113,13 +117,16 @@ export function DictationToolbar({
         listening && (
           <button
             key="send-dictation"
+            data-voice-send=""
             type="button"
             disabled={!send}
             aria-label={t("composer.voice.send")}
             onClick={send}
             className="inline-flex size-11 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
-            <ArrowUp aria-hidden size={20} />
+            <svg aria-hidden="true" viewBox="0 0 24 24">
+              <path d="M5 11l7-7 7 7M12 4v16" />
+            </svg>
           </button>
         )
       )}
