@@ -52,7 +52,6 @@ import {
   getPersonalAssistAuthorityState,
   isPersonalAssistEpochCurrent,
   registerPersonalAssistCapabilityRefetcher,
-  reportPersonalAssistAccessLost,
   settlePersonalAssistCapabilityRefetch,
   withoutPersonalReplyStyleCapability,
 } from "./personal-assist-authority";
@@ -340,7 +339,9 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       return;
     }
     if (prev.accountScope !== next.accountScope) {
-      reportPersonalAssistAccessLost();
+      const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
+      refreshPersonalAssistCapability(refetchEpoch);
+      return;
     }
     if (prev.disconnected && !next.disconnected && next.auth === "ok" && !restartInProgress) {
       const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
@@ -545,6 +546,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         );
       }
       restartInProgress = false;
+      if (getPersonalAssistAuthorityState().gate === "revalidating") {
+        const latestEpoch = beginPersonalAssistCapabilityRevalidation();
+        refreshPersonalAssistCapability(latestEpoch);
+      }
       void verifyDrafts();
       retryDelay = 500;
       conn().setSeq(next.seq);

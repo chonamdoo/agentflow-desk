@@ -15,7 +15,9 @@ import {
 import { serverOrigin } from "@/lib/api";
 import { isClientDisconnected } from "@/lib/offline-guard";
 import {
+  confirmPersonalAssistContextVerified,
   getPersonalAssistAuthorityState,
+  onPersonalAssistAccessLost,
   reportPersonalAssistAccessLost,
   reportPersonalAssistUnavailable,
   subscribePersonalAssistAuthority,
@@ -66,6 +68,7 @@ export async function openPersonalContext(signal: AbortSignal) {
     disposed = true;
     signal.removeEventListener("abort", abortSession);
     unsubscribeAuthority();
+    unsubscribeAccessLost();
     unsubscribeConnection();
     if (typeof window !== "undefined") window.removeEventListener("offline", checkAndAbort);
     if (!sessionController.signal.aborted) sessionController.abort();
@@ -80,6 +83,7 @@ export async function openPersonalContext(signal: AbortSignal) {
   }
 
   const unsubscribeAuthority = subscribePersonalAssistAuthority(checkAndAbort);
+  const unsubscribeAccessLost = onPersonalAssistAccessLost(abortSession);
   const unsubscribeConnection = useConnectionStore.subscribe(checkAndAbort);
   if (typeof window !== "undefined") window.addEventListener("offline", checkAndAbort);
   if (signal.aborted || !isSessionValid()) {
@@ -141,6 +145,7 @@ export async function openPersonalContext(signal: AbortSignal) {
   async function identity() {
     const result = PersonalAssistContext.safeParse(await request("context"));
     if (!result.success) throw new StyleSessionEnded();
+    confirmPersonalAssistContextVerified();
     return result.data;
   }
   let context: PersonalAssistContext;

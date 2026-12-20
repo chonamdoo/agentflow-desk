@@ -19,22 +19,14 @@ const INITIAL_STATE: PersonalAssistAuthorityState = {
 };
 
 let state: PersonalAssistAuthorityState = INITIAL_STATE;
+let awaitingContextVerification = false;
 const listeners = new Set<AuthorityListener>();
 const discardListeners = new Set<DiscardListener>();
+const accessLostListeners = new Set<DiscardListener>();
 let activeRefetcher: CapabilityRefetcher | null = null;
 
-function notifyListeners() {
-  for (const listener of [...listeners]) {
-    try {
-      listener();
-    } catch (error) {
-      reportError(error);
-    }
-  }
-}
-
-function notifyPersonalAssistDiscard() {
-  for (const listener of [...discardListeners]) {
+function notifySet(set: Set<() => void>) {
+  for (const listener of [...set]) {
     try {
       listener();
     } catch (error) {
@@ -61,33 +53,44 @@ export function onPersonalAssistDiscard(listener: DiscardListener): () => void {
   };
 }
 
+export function onPersonalAssistAccessLost(listener: DiscardListener): () => void {
+  accessLostListeners.add(listener);
+  return () => {
+    accessLostListeners.delete(listener);
+  };
+}
+
 export function registerPersonalAssistCapabilityRefetcher(
   refetcher: CapabilityRefetcher,
 ): () => void {
   activeRefetcher = refetcher;
+  awaitingContextVerification = false;
   state = { epoch: state.epoch + 1, gate: "open", pendingRefetchEpoch: null };
-  notifyListeners();
+  notifySet(listeners);
   return () => {
     if (activeRefetcher !== refetcher) return;
     activeRefetcher = null;
+    awaitingContextVerification = false;
     state = { epoch: state.epoch + 1, gate: "open", pendingRefetchEpoch: null };
-    notifyListeners();
+    notifySet(listeners);
   };
 }
 
 export function beginPersonalAssistCapabilityRevalidation(): number {
   const epoch = state.epoch + 1;
+  awaitingContextVerification = false;
   state = { epoch, gate: "revalidating", pendingRefetchEpoch: epoch };
-  notifyPersonalAssistDiscard();
-  notifyListeners();
+  notifySet(discardListeners);
+  notifySet(listeners);
   return epoch;
 }
 
 export function blockPersonalAssistCapability(): number {
   const epoch = state.epoch + 1;
+  awaitingContextVerification = false;
   state = { epoch, gate: "blocked", pendingRefetchEpoch: null };
-  notifyPersonalAssistDiscard();
-  notifyListeners();
+  notifySet(discardListeners);
+  notifySet(listeners);
   return epoch;
 }
 
@@ -96,22 +99,28 @@ export function settlePersonalAssistCapabilityRefetch(
   available: boolean,
 ): void {
   if (state.epoch !== refetchEpoch) return;
+  awaitingContextVerification = available;
   state = {
     epoch: state.epoch,
     gate: available ? "open" : "blocked",
     pendingRefetchEpoch: null,
   };
-  notifyListeners();
+  notifySet(listeners);
 }
 
 export function failPersonalAssistCapabilityRefetch(refetchEpoch: number): void {
   if (state.epoch !== refetchEpoch) return;
+  awaitingContextVerification = false;
   state = {
     epoch: state.epoch,
     gate: "blocked",
     pendingRefetchEpoch: null,
   };
-  notifyListeners();
+  notifySet(listeners);
+}
+
+export function confirmPersonalAssistContextVerified(): void {
+  awaitingContextVerification = false;
 }
 
 export function isPersonalAssistEpochCurrent(epoch: number): boolean {
@@ -120,15 +129,25 @@ export function isPersonalAssistEpochCurrent(epoch: number): boolean {
 
 export function reportPersonalAssistUnavailable(): void {
   if (activeRefetcher) {
+    if (awaitingContextVerification) {
+      blockPersonalAssistCapability();
+      return;
+    }
     const refetchEpoch = beginPersonalAssistCapabilityRevalidation();
     activeRefetcher(refetchEpoch);
     return;
   }
-  notifyPersonalAssistDiscard();
+  notifySet(discardListeners);
 }
 
 export function reportPersonalAssistAccessLost(): void {
-  notifyPersonalAssistDiscard();
+  if (activeRefetcher) {
+    blockPersonalAssistCapability();
+    notifySet(accessLostListeners);
+    return;
+  }
+  notifySet(discardListeners);
+  notifySet(accessLostListeners);
 }
 
 export function withoutPersonalReplyStyleCapability(snap: Snapshot): Snapshot {
@@ -147,6 +166,7 @@ export function withoutPersonalReplyStyleCapability(snap: Snapshot): Snapshot {
 
 export function resetPersonalAssistAuthority(): void {
   activeRefetcher = null;
+  awaitingContextVerification = false;
   state = INITIAL_STATE;
-  notifyListeners();
+  notifySet(listeners);
 }

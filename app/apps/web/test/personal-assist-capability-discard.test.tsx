@@ -101,14 +101,17 @@ async function setupRealtimeUi({
     context: (): Response | Promise<Response> => Response.json(owner),
     style: (): Response | Promise<Response> =>
       Response.json({ accountId: owner.accountId, styleActive: true, examples: [example] }),
+    addExample: (): Response | Promise<Response> => Response.json({ example }, { status: 201 }),
     createDraft,
     applyStyle,
   };
 
-  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
     const path = String(url);
     if (path.endsWith("/personal-assist/context")) return handlers.context();
     if (path.includes("/personal-assist/style?")) return handlers.style();
+    if (path.endsWith("/personal-assist/style/examples") && init?.method === "POST")
+      return handlers.addExample();
     if (path.endsWith("/personal-assist/drafts")) return handlers.createDraft();
     if (path.endsWith(`/personal-assist/drafts/${requestId}/apply-style`))
       return handlers.applyStyle();
@@ -542,4 +545,176 @@ it("delivers verbatim personal_assist WS events through RealtimeSocket without a
   } finally {
     unsubscribe();
   }
+});
+
+it.each([401, 403])(
+  "discards saved examples, unsaved input, and aborts sibling example requests on HTTP %i from draft apply without looping",
+  async (status) => {
+    const pendingAdd = Promise.withResolvers<Response>();
+    const ctx = await setupRealtimeUi({
+      applyStyle: () => Response.json({ error: { code: "owner_required" } }, { status }),
+    });
+    ctx.handlers.addExample = () => pendingAdd.promise;
+
+    const styleField = await screen.findByRole("textbox", {
+      name: "Write a sample reply without private information",
+    });
+    fireEvent.change(styleField, { target: { value: "unsaved example input" } });
+    fireEvent.click(await screen.findByRole("button", { name: "Start a reply draft" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Describe the reply you need" }), {
+      target: { value: draftInput },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create draft" }));
+    await screen.findByRole("textbox", { name: "Personal reply draft" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Save example" }));
+    await waitFor(() =>
+      expect(ctx.fetchSpy.mock.calls.some(([url]) => String(url).endsWith("/style/examples"))).toBe(
+        true,
+      ),
+    );
+    const siblingAddCall = ctx.fetchSpy.mock.calls.find(([url]) =>
+      String(url).endsWith("/style/examples"),
+    );
+
+    ctx.handlers.context = () => Response.json({}, { status });
+    const contextCallsBefore = ctx.fetchSpy.mock.calls.filter(([url]) =>
+      String(url).endsWith("/personal-assist/context"),
+    ).length;
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply once" }));
+
+    await waitFor(() => expectNoPersonalUi());
+    expect(siblingAddCall?.[1]?.signal?.aborted).toBe(true);
+
+    await act(async () => {
+      pendingAdd.resolve(Response.json({ example }, { status: 201 }));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+    expectNoPersonalUi();
+    const contextCallsAfter = ctx.fetchSpy.mock.calls.filter(([url]) =>
+      String(url).endsWith("/personal-assist/context"),
+    ).length;
+    expect(contextCallsAfter - contextCallsBefore).toBeLessThanOrEqual(1);
+  },
+);
+
+it("bounds snapshot and context requests without looping when snapshot stays available while context returns HTTP 503", async () => {
+  const ctx = await setupRealtimeUi({ initialAvailable: true });
+  await screen.findByRole("textbox", {
+    name: "Write a sample reply without private information",
+  });
+
+  ctx.handlers.context = () =>
+    Response.json(
+      {
+        error: {
+          code: "capability_unavailable",
+          capability: "personal_assist.reply_style",
+          reason: "disabled",
+        },
+      },
+      { status: 503 },
+    );
+
+  const snapshotsBefore = ctx.getSnapshotSpy.mock.calls.length;
+  const contextsBefore = ctx.fetchSpy.mock.calls.filter(([url]) =>
+    String(url).endsWith("/personal-assist/context"),
+  ).length;
+
+  act(() => {
+    ctx.push(noticeFrame("personal_assist.capability_changed"));
+  });
+
+  await waitFor(() =>
+    expect(
+      ctx.fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/personal-assist/context"))
+        .length,
+    ).toBe(contextsBefore + 1),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+
+  expectNoPersonalUi();
+  expect(ctx.getSnapshotSpy.mock.calls.length).toBe(snapshotsBefore + 1);
+  expect(
+    ctx.fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/personal-assist/context"))
+      .length,
+  ).toBe(contextsBefore + 1);
+
+  ctx.handlers.context = () => Response.json(owner);
+  act(() => {
+    ctx.push(noticeFrame("personal_assist.capability_changed"));
+  });
+  await screen.findByRole("textbox", {
+    name: "Write a sample reply without private information",
+  });
+});
+
+it("bounds snapshot and context requests without looping on initial load when snapshot is available and context returns HTTP 503", async () => {
+  const ctx = await setupRealtimeUi({ initialAvailable: true });
+  ctx.handlers.context = () =>
+    Response.json(
+      {
+        error: {
+          code: "capability_unavailable",
+          capability: "personal_assist.reply_style",
+          reason: "disabled",
+        },
+      },
+      { status: 503 },
+    );
+
+  await waitFor(() =>
+    expect(
+      ctx.fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/personal-assist/context"))
+        .length,
+    ).toBeGreaterThanOrEqual(1),
+  );
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  });
+
+  expectNoPersonalUi();
+  expect(ctx.getSnapshotSpy.mock.calls.length).toBeLessThanOrEqual(2);
+  expect(
+    ctx.fetchSpy.mock.calls.filter(([url]) => String(url).endsWith("/personal-assist/context"))
+      .length,
+  ).toBeLessThanOrEqual(2);
+});
+
+it("triggers a final revalidation when personal_assist.capability_changed overlaps server_restarted", async () => {
+  const ctx = await openActiveDraftWithPendingApply();
+  const restartSnapshot = Promise.withResolvers<Snapshot>();
+  const postRestartSnapshot = Promise.withResolvers<Snapshot>();
+  let snapshotCalls = 0;
+  ctx.setSnapshotImpl(() => {
+    snapshotCalls += 1;
+    return snapshotCalls === 1 ? restartSnapshot.promise : postRestartSnapshot.promise;
+  });
+
+  act(() => {
+    ctx.push({ type: "resync", reason: "server_restarted", seq: 1 });
+  });
+  await waitFor(() => expect(snapshotCalls).toBe(1));
+  expectNoPersonalUi();
+
+  act(() => {
+    ctx.push(noticeFrame("personal_assist.capability_changed"));
+  });
+  expect(snapshotCalls).toBe(1);
+
+  await act(async () => {
+    restartSnapshot.resolve(withReplyStyleCapability(ctx.baseSnapshot, true));
+  });
+  await waitFor(() => expect(snapshotCalls).toBe(2));
+  expectNoPersonalUi();
+
+  await act(async () => {
+    postRestartSnapshot.resolve(withReplyStyleCapability(ctx.baseSnapshot, true));
+  });
+  await screen.findByRole("textbox", {
+    name: "Write a sample reply without private information",
+  });
 });

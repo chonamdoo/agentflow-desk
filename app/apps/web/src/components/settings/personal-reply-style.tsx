@@ -16,6 +16,7 @@ import {
   StyleSessionEnded,
 } from "@/lib/api/personal-reply-style";
 import { useI18n } from "@/lib/i18n";
+import { onPersonalAssistAccessLost } from "@/lib/personal-assist-authority";
 import { usePersonalAssistScope, usePersonalView } from "./personal-assist-scope";
 import { PersonalDraftEntry } from "./personal-draft-entry";
 import { SettingRow } from "./settings-ui";
@@ -98,6 +99,17 @@ function PersonalStyleEditor({
   useLayoutEffect(() => {
     const controller = new AbortController();
     lifetime.current = controller.signal;
+    const unsubscribeAccessLost = onPersonalAssistAccessLost(() => {
+      session.current = null;
+      controller.abort();
+      setStyle(null);
+      setDraft("");
+      setConfirm(false);
+      setRejected(false);
+      setFailure(null);
+      setPending(false);
+      setOwner(null);
+    });
     void openPersonalStyle(controller.signal)
       .then((current) => {
         if (!controller.signal.aborted) {
@@ -115,6 +127,7 @@ function PersonalStyleEditor({
         setPending(false);
       });
     return () => {
+      unsubscribeAccessLost();
       session.current = null;
       controller.abort();
     };
