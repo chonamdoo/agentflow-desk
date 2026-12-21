@@ -3928,8 +3928,10 @@
     min-width: var(--composer-control);
   }
 
-  .message-tools .message-options:not(.message-role-options) button[data-composer-picker="model"] {
-    flex-basis: min(100%, calc(3 * var(--composer-control)));
+  @container writing (width > 556px) {
+    .message-tools .message-options:not(.message-role-options) button[data-composer-picker="model"] {
+      flex-basis: min(100%, calc(3 * var(--composer-control)));
+    }
   }
 
   .message-role-options {
@@ -4014,7 +4016,12 @@
       gap: var(--s1u);
     }
 
-    .message-responsive .message-options:not(.message-role-options),
+    .message-responsive:not([data-expanded="true"]) .message-options:not(.message-role-options) {
+      flex-wrap: nowrap;
+      justify-content: flex-end;
+    }
+
+    .message-responsive[data-expanded="true"] .message-options:not(.message-role-options),
     .message-responsive .message-send {
       display: contents;
     }
@@ -4082,6 +4089,7 @@
   @container role-model (width < 155px) {
     .message-tools button[data-composer-picker="model"],
     .message-tools .message-options button[data-composer-picker="model"] {
+      flex: none;
       padding: 0;
       width: var(--composer-control);
       justify-content: center;
@@ -4092,6 +4100,36 @@
     }
 
     .message-tools button[data-composer-picker="model"] .model-compact-icon {
+      display: block;
+      width: var(--sz-icon-lg);
+      height: var(--sz-icon-lg);
+    }
+  }
+
+  @container writing (width < 320px) {
+    .message-responsive > button[data-composer-picker="model"],
+    .message-responsive[data-expanded="true"]
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="model"] {
+      flex: none;
+      padding: 0;
+      width: var(--composer-control);
+      justify-content: center;
+    }
+
+    .message-responsive > button[data-composer-picker="model"] > :not(.model-compact-icon),
+    .message-responsive[data-expanded="true"]
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="model"]
+      > :not(.model-compact-icon) {
+      display: none;
+    }
+
+    .message-responsive > button[data-composer-picker="model"] .model-compact-icon,
+    .message-responsive[data-expanded="true"]
+      .message-options:not(.message-role-options)
+      button[data-composer-picker="model"]
+      .model-compact-icon {
       display: block;
       width: var(--sz-icon-lg);
       height: var(--sz-icon-lg);
