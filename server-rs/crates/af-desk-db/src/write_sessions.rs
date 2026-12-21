@@ -1079,20 +1079,42 @@ fn ensure_session_mutable(
     Ok(session)
 }
 
-fn load_queued_messages_on_conn(
+const TURN_QUEUE_PREFIX: &str = "turn-";
+
+pub fn queued_owner_turn_id(id: &str) -> Option<&str> {
+    id.strip_prefix(TURN_QUEUE_PREFIX)
+}
+
+fn queued_owner_message_id(turn_id: &str) -> String {
+    format!("{TURN_QUEUE_PREFIX}{turn_id}")
+}
+
+pub(crate) fn load_queued_messages_on_conn(
     conn: &Connection,
     session_id: &str,
 ) -> Result<Vec<QueuedMessageRecord>, DbError> {
     let mut stmt = conn.prepare(
-        "SELECT id, session_id, input, sender, created_at FROM queued_messages \
-         WHERE session_id = ?1 ORDER BY created_at ASC",
+        "SELECT id, session_id, input, sender, created_at, 1 AS source, rowid AS ordinal
+         FROM queued_messages WHERE session_id = ?1
+         UNION ALL
+         SELECT t.id, t.session_id, json_extract(i.data, '$.input'), 'user', t.started_at, 0, t.rowid
+         FROM turns t JOIN items i ON i.rowid = (
+             SELECT u.rowid FROM items u WHERE u.session_id = t.session_id AND u.turn_id = t.id
+             AND u.kind = 'user_message' ORDER BY u.position, u.rowid LIMIT 1)
+         WHERE t.session_id = ?1 AND t.status = 'queued' AND t.kind = 'messages'
+         AND json_extract(i.data, '$.input.origin') = 'owner'
+         ORDER BY created_at, source, ordinal",
     )?;
     let rows = stmt
         .query_map([session_id], |r| {
             let raw_input: String = r.get(2)?;
             let input = serde_json::from_str(&raw_input).unwrap_or(Value::String(raw_input));
             Ok(QueuedMessageRecord {
-                id: r.get(0)?,
+                id: if r.get::<_, i64>(5)? == 0 {
+                    queued_owner_message_id(&r.get::<_, String>(0)?)
+                } else {
+                    r.get(0)?
+                },
                 session_id: r.get(1)?,
                 input,
                 sender: r.get(3)?,
@@ -1101,6 +1123,139 @@ fn load_queued_messages_on_conn(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn record_delivered_input(
+    tx: &Connection,
+    sid: &str,
+    thread_id: &str,
+    turn_id: &str,
+    item: &Value,
+) -> Result<(), DbError> {
+    append_event_on_conn(
+        tx,
+        Some(sid),
+        "agent.item.completed",
+        &json!({
+            "type": "item.completed",
+            "sessionId": sid,
+            "threadId": thread_id,
+            "turnId": turn_id,
+            "item": item,
+        }),
+    )?;
+    Ok(())
+}
+
+fn record_turn_dequeue(
+    tx: &Connection,
+    sid: &str,
+    turn_id: &str,
+    reason: &str,
+) -> Result<(), DbError> {
+    append_event_on_conn(
+        tx,
+        Some(sid),
+        "message.dequeued",
+        &json!({"sessionId": sid, "messageId": queued_owner_message_id(turn_id), "reason": reason}),
+    )?;
+    Ok(())
+}
+
+fn record_dropped_turns(tx: &Connection, sid: &str, now: &str) -> Result<(), DbError> {
+    for message in load_queued_messages_on_conn(tx, sid)? {
+        if let Some(turn_id) = queued_owner_turn_id(&message.id) {
+            tx.execute(
+                "UPDATE items SET status = 'cancelled', updated_at = ?3,
+                 data = json_set(data, '$.status', 'cancelled')
+                 WHERE session_id = ?1 AND turn_id = ?2 AND kind = 'user_message'
+                 AND json_extract(data, '$.input.origin') = 'owner'
+                 AND EXISTS (SELECT 1 FROM turns WHERE session_id = ?1 AND id = ?2
+                              AND status = 'queued' AND kind = 'messages')",
+                params![sid, turn_id, now],
+            )?;
+            record_turn_dequeue(tx, sid, turn_id, "dropped")?;
+        }
+    }
+    Ok(())
+}
+
+impl DeskDb {
+    pub fn change_queued_owner_turn(
+        &self,
+        sid: &str,
+        turn_id: &str,
+        replacement: Option<&str>,
+    ) -> Result<Vec<QueuedMessageRecord>, DbError> {
+        self.with_write_tx(|tx| {
+            let session = ensure_session_mutable(tx, sid)?;
+            if session.archived_at.is_some() || session.status == "archived" {
+                return Err(DbError::Conflict {
+                    code: "session_archived",
+                    message: format!("Session {sid} is archived"),
+                });
+            }
+            let row: Option<(String, String, String)> = tx.query_row(
+                "SELECT t.status, i.id, i.data FROM turns t JOIN items i
+                 ON i.session_id = t.session_id AND i.turn_id = t.id
+                 WHERE t.session_id = ?1 AND t.id = ?2 AND t.kind = 'messages'
+                 AND i.kind = 'user_message' ORDER BY i.position, i.rowid LIMIT 1",
+                params![sid, turn_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional()?;
+            let missing = || DbError::NotFound {
+                code: "queue_item_not_found",
+                message: "Queued message not found".to_string(),
+            };
+            let (status, item_id, data) = row.ok_or_else(missing)?;
+            let mut item: Value = serde_json::from_str(&data)?;
+            if item.pointer("/input/origin").and_then(Value::as_str) != Some("owner") {
+                return Err(missing());
+            }
+            if status != "queued" {
+                return Err(DbError::Conflict {
+                    code: "already_sent",
+                    message: "Message is no longer queued".to_string(),
+                });
+            }
+            let now = now_iso();
+            if let Some(text) = replacement {
+                let has_attachments = item.pointer("/input/attachments").and_then(Value::as_array)
+                    .is_some_and(|files| !files.is_empty());
+                if (text.trim().is_empty() && !has_attachments) || text.encode_utf16().count() > 200_000 {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_message",
+                        message: "Provide valid queued message text".to_string(),
+                    });
+                }
+                item["input"]["text"] = json!(text);
+                append_event_on_conn(tx, Some(sid), "message.edited",
+                    &json!({"sessionId":sid,"messageId":queued_owner_message_id(turn_id),"text":text,"at":now}))?;
+            } else {
+                tx.execute(
+                    "UPDATE turns SET status = 'interrupted', completed_at = ?3
+                     WHERE session_id = ?1 AND id = ?2 AND status = 'queued'",
+                    params![sid, turn_id, now],
+                )?;
+                tx.execute(
+                    "UPDATE sessions SET status = 'idle', updated_at = ?2 WHERE id = ?1
+                     AND status = 'queued' AND NOT EXISTS (SELECT 1 FROM turns
+                     WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued'))",
+                    params![sid, now],
+                )?;
+                item["input"] = json!({"text":"","attachments":[],"origin":"owner"});
+                item["status"] = json!("cancelled");
+                record_turn_dequeue(tx, sid, turn_id, "deleted")?;
+            }
+            tx.execute(
+                "UPDATE items SET data = ?4, updated_at = ?5, status = json_extract(?4, '$.status')
+                 WHERE session_id = ?1 AND turn_id = ?2 AND id = ?3",
+                params![sid, turn_id, item_id, serde_json::to_string(&item)?, now],
+            )?;
+            sync_item_search_by_id_on_conn(tx, sid, &item_id)?;
+            load_queued_messages_on_conn(tx, sid)
+        })
+    }
 }
 
 const SESSION_OPEN_INBOX_EXISTS_SQL: &str = "\
@@ -3015,6 +3170,7 @@ impl DeskDb {
                 )?;
 
                 if matches!(act.as_str(), "interrupt" | "stop") {
+                    record_dropped_turns(tx, &sid, &now)?;
                     let interrupt_reason = (origin == TurnOrigin::Host)
                         .then(|| {
                             body.get("reason")
@@ -3120,6 +3276,7 @@ impl DeskDb {
                 }
 
                 if act == "compact" {
+                    record_dropped_turns(tx, &sid, &now)?;
                     let last_open_turn: Option<(String, String)> = tx
                         .query_row(
                             "SELECT id, thread_id FROM turns \
@@ -3292,6 +3449,7 @@ impl DeskDb {
 
                 if !should_queue {
                     let interrupt_sql = if interrupt_queued {
+                        record_dropped_turns(tx, &sid, &now)?;
                         "UPDATE turns SET status = 'interrupted', completed_at = COALESCE(completed_at, ?2) \
                          WHERE session_id = ?1 AND status IN ('running', 'starting', 'queued')"
                     } else {
@@ -3426,19 +3584,15 @@ impl DeskDb {
                             "turn": turn_json
                         }),
                     )?;
+                } else if origin == TurnOrigin::Owner {
+                    append_event_on_conn(tx, Some(&sid), "message.queued", &json!({
+                        "message": {"id": queued_owner_message_id(&turn_id),
+                        "sessionId":sid,"input":item_json["input"],"from":"user","createdAt":now}
+                    }))?;
                 }
-                append_event_on_conn(
-                    tx,
-                    Some(&sid),
-                    "agent.item.completed",
-                    &json!({
-                        "type": "item.completed",
-                        "sessionId": sid,
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "item": item_json
-                    }),
-                )?;
+                if !should_queue || origin != TurnOrigin::Owner {
+                    record_delivered_input(tx, &sid, &thread_id, &turn_id, &item_json)?;
+                }
                 let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
@@ -3686,6 +3840,20 @@ impl DeskDb {
                         }
                     }),
                 )?;
+                if let Some(raw) = tx
+                    .query_row(
+                        "SELECT data FROM items WHERE session_id = ?1 AND turn_id = ?2
+                     AND kind = 'user_message' AND json_extract(data, '$.input.origin') = 'owner'
+                     ORDER BY position, rowid LIMIT 1",
+                        params![sid, trid],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    let item: Value = serde_json::from_str(&raw)?;
+                    record_turn_dequeue(tx, &sid, &trid, "sent")?;
+                    record_delivered_input(tx, &sid, &tid, &trid, &item)?;
+                }
                 let updated_val = serialize_session_record_value(&updated)?;
                 append_event_on_conn(
                     tx,
@@ -4785,6 +4953,12 @@ impl DeskDb {
         session_id: &str,
         message_id: &str,
     ) -> Result<QueuedMessageRecord, DbError> {
+        if queued_owner_turn_id(message_id).is_some() {
+            return Err(DbError::Conflict {
+                code: "unsupported",
+                message: "A scheduled turn cannot be sent as a second message".to_string(),
+            });
+        }
         let sid = session_id.to_string();
         let mid = message_id.to_string();
         self.with_conn(|conn| {
@@ -4835,6 +5009,12 @@ impl DeskDb {
         message_id: &str,
         send_now: bool,
     ) -> Result<(Option<QueuedMessageRecord>, Vec<QueuedMessageRecord>), DbError> {
+        if queued_owner_turn_id(message_id).is_some() {
+            return Err(DbError::Conflict {
+                code: "unsupported",
+                message: "A scheduled turn cannot be sent as a second message".to_string(),
+            });
+        }
         let sid = session_id.to_string();
         let mid = message_id.to_string();
         self.with_conn(|conn| {
@@ -5779,6 +5959,176 @@ mod tests {
         assert_eq!(WhenBusyMode::from_wire_str("Queue"), None);
         assert_eq!(WhenBusyMode::from_wire_str(""), None);
         assert_eq!(WhenBusyMode::from_wire_str("unknown"), None);
+    }
+
+    #[test]
+    fn queued_owner_turn_drops_cancel_only_undelivered_inputs() {
+        for action in ["interrupt", "stop", "compact", "messages"] {
+            let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+            let (session, _) = db
+                .create_session(
+                    &json!({"provider":"claude", "cwd":"/tmp"}),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .unwrap();
+            let sid = &session.id;
+            let send = |text: &str, origin| {
+                db.append_session_turn_message(sid, "messages", &json!({"text":text}), origin)
+                    .unwrap()
+            };
+            let started = send("delivered", TurnOrigin::Owner);
+            let pending = send("dropped", TurnOrigin::Owner);
+            let host = send("host", TurnOrigin::Host);
+            assert_eq!(started["status"], "running");
+            assert_eq!(pending["status"], "queued");
+            assert_eq!(host["status"], "queued");
+            let body = if action == "messages" {
+                json!({"text":"replacement", "whenBusy":"interrupt"})
+            } else {
+                json!({})
+            };
+            db.append_session_turn_message(sid, action, &body, TurnOrigin::Owner)
+                .unwrap();
+            let snapshot = db.session_snapshot(sid, None).unwrap();
+            for (turn, status, text) in [
+                (&started, "completed", "delivered"),
+                (&pending, "cancelled", "dropped"),
+                (&host, "completed", "host"),
+            ] {
+                let id = turn["turnId"].as_str().unwrap();
+                assert!(
+                    snapshot
+                        .turns
+                        .iter()
+                        .any(|t| t.id == id && t.status == "interrupted")
+                );
+                let item = &snapshot
+                    .items
+                    .iter()
+                    .find(|i| i.turn_id == id)
+                    .unwrap()
+                    .item;
+                assert_eq!(item["status"], status, "{action} {text}");
+                assert_eq!(item["input"]["text"], text);
+            }
+            let events = db.list_events_after(0, 100).unwrap();
+            let dropped: Vec<_> = events
+                .iter()
+                .filter(|e| e.event_type == "message.dequeued")
+                .collect();
+            assert_eq!(dropped.len(), 1);
+            assert_eq!(dropped[0].payload["reason"], "dropped");
+            assert_eq!(
+                dropped[0].payload["messageId"],
+                super::queued_owner_message_id(pending["turnId"].as_str().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn queued_owner_turn_edits_preserve_identity_attachments_and_host_order() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let create = || {
+            db.create_session(
+                &json!({"provider":"claude","cwd":"/tmp"}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap()
+            .0
+        };
+        let sid = create().id;
+        let other = create().id;
+        let append = |payload: serde_json::Value, origin| {
+            db.append_session_turn_message(&sid, "messages", &payload, origin)
+                .unwrap()
+        };
+        let running = append(json!({"text":"first"}), TurnOrigin::Owner);
+        let file = json!({"id":"queued-artifact","name":"photo.png"});
+        let payload = json!({"input":{"text":"second","attachments":[file]},"clientMessageId":"owner-second"});
+        let held = append(payload.clone(), TurnOrigin::Owner);
+        assert_eq!(append(payload, TurnOrigin::Owner)["duplicate"], true);
+        let third = append(json!({"text":"host-only"}), TurnOrigin::Host);
+        let fourth = append(
+            json!({"text":"fourth", "clientMessageId":"owner-fourth"}),
+            TurnOrigin::Owner,
+        );
+        let tid = held["turnId"].as_str().unwrap();
+        let queued = db.list_queued_messages(&sid).unwrap();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(super::queued_owner_turn_id(&queued[0].id), Some(tid));
+        assert_eq!(queued[1].input["text"], "fourth");
+        assert!(db.change_queued_owner_turn(&other, tid, None).is_err());
+        assert!(
+            db.change_queued_owner_turn(&sid, third["turnId"].as_str().unwrap(), Some("forged"))
+                .is_err()
+        );
+        assert!(db.peek_queued_message(&sid, &queued[0].id).is_err());
+        assert!(
+            db.delete_or_send_queued_message(&sid, &queued[0].id, true)
+                .is_err()
+        );
+        db.change_queued_owner_turn(&sid, tid, Some("edited"))
+            .unwrap();
+        let dropped = fourth["turnId"].as_str().unwrap();
+        db.change_queued_owner_turn(&sid, dropped, None).unwrap();
+        assert!(
+            db.change_queued_owner_turn(&sid, dropped, Some("restore"))
+                .is_err()
+        );
+        assert!(
+            db.append_session_turn_message(
+                &sid,
+                "messages",
+                &json!({"text":"fourth","clientMessageId":"owner-fourth"}),
+                TurnOrigin::Owner
+            )
+            .is_err()
+        );
+        let (thread, next, prompt, attachments) = db
+            .next_queued_session_turn_with_attachments(&sid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next, tid);
+        assert_eq!(prompt, "edited");
+        assert_eq!(attachments, vec![file]);
+        db.complete_session_turn(
+            &sid,
+            &thread,
+            running["turnId"].as_str().unwrap(),
+            "ok",
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(db.start_queued_session_turn(&sid, &thread, tid).unwrap());
+        assert!(
+            db.change_queued_owner_turn(&sid, tid, Some("late"))
+                .is_err()
+        );
+        assert!(db.change_queued_owner_turn(&sid, tid, None).is_err());
+        assert!(db.list_queued_messages(&sid).unwrap().is_empty());
+        assert_eq!(
+            db.next_queued_session_turn(&sid).unwrap().unwrap().2,
+            "host-only"
+        );
+        let events = db.list_events_after(0, 100).unwrap();
+        let delivered: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type == "agent.item.completed")
+            .filter(|e| e.payload["turnId"] == tid || e.payload["turnId"] == dropped)
+            .collect();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].payload["item"]["input"]["text"], "edited");
+        assert_eq!(delivered[0].payload["item"]["id"], held["itemId"]);
+        let changes: Vec<_> = events
+            .iter()
+            .filter(|e| e.event_type.starts_with("message."))
+            .collect();
+        assert_eq!(changes.len(), 5);
+        assert_eq!(changes[0].payload["message"]["id"], queued[0].id);
+        assert_eq!(changes[2].payload["text"], "edited");
+        assert_eq!(changes[3].payload["reason"], "deleted");
+        assert_eq!(changes[4].payload["reason"], "sent");
     }
 
     #[test]

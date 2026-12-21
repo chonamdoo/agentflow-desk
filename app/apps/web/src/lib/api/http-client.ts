@@ -150,6 +150,31 @@ export interface HttpClientOptions {
   onUnauthorized?: (code: string) => void;
 }
 
+type QueueWirePage = {
+  turns: { id: string; status: string }[];
+  items: { turnId: string; item: { kind: string; status: string; input?: { origin?: unknown } } }[];
+};
+
+function parseTranscriptSnapshot(value: unknown): SessionSnapshot {
+  const snapshot = SessionSnapshot.parse(value);
+  const raw = value as QueueWirePage & { focused?: QueueWirePage };
+  function separateQueue(page: Pick<SessionSnapshot, "items" | "turns">, wire: QueueWirePage) {
+    const pending = new Set(wire.turns.filter((t) => t.status === "queued").map((t) => t.id));
+    const hidden = new Set<string>();
+    for (const { turnId, item } of wire.items) {
+      if (item.kind !== "user_message" || item.input?.origin !== "owner") continue;
+      if (pending.has(turnId) || item.status === "cancelled") hidden.add(turnId);
+    }
+    if (hidden.size > 0) {
+      page.turns = page.turns.filter((turn) => !hidden.has(turn.id));
+      page.items = page.items.filter((entry) => !hidden.has(entry.turnId));
+    }
+  }
+  separateQueue(snapshot, raw);
+  if (snapshot.focused && raw.focused) separateQueue(snapshot.focused, raw.focused);
+  return snapshot;
+}
+
 function readStartReceipt(result: AfOperationResult) {
   if (result.requested !== undefined || result.origin !== undefined || result.run !== undefined) {
     return AfStartReceipt.safeParse(result);
@@ -231,7 +256,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       if (query.before) params.set("before", query.before);
       if (query.item) params.set("item", query.item);
       const qs = params.size ? `?${params}` : "";
-      return get(`/sessions/${enc(id)}/snapshot${qs}`, (v) => SessionSnapshot.parse(v));
+      return get(`/sessions/${enc(id)}/snapshot${qs}`, parseTranscriptSnapshot);
     },
     subscribe: (fromSeq, onMessage) => liveSocket.subscribe(fromSeq, onMessage),
     onConnectionChange: (listener) => liveSocket.onState(listener),

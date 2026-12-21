@@ -701,26 +701,7 @@ impl DeskDb {
         &self,
         session_id: &str,
     ) -> Result<Vec<QueuedMessageRecord>, DbError> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, session_id, input, sender, created_at FROM queued_messages
-                 WHERE session_id = ?1 ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map([session_id], |r| {
-                Ok(QueuedMessageRecord {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    input: parse_json_req(r.get(2)?, json!({})),
-                    sender: r.get(3)?,
-                    created_at: r.get(4)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.with_conn(|conn| crate::write_sessions::load_queued_messages_on_conn(conn, session_id))
     }
 
     pub fn list_threads(&self, session_id: &str) -> Result<Vec<ThreadRecord>, DbError> {
