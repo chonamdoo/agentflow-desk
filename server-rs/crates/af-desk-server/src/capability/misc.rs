@@ -184,6 +184,11 @@ pub(super) const ROWS: &[Row] = &[
         state: available,
     },
     Row {
+        capability: Capability::AgentConfigHooksSkillsWrite,
+        routes: &[],
+        state: disabled,
+    },
+    Row {
         capability: Capability::McpMarketplacePreview,
         routes: &[
             route(Verb::Post, "/api/mcp-marketplace/preview"),

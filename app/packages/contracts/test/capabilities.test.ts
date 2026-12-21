@@ -33,6 +33,8 @@ describe("capability contract", () => {
       items: {
         "github.pr_merge": { state: "unavailable", reason: "not_built" },
         "bots.computer_control": { state: "available" },
+        "agent_config.diff": { state: "available" },
+        "agent_config.hooks_skills_write": { state: "unavailable", reason: "disabled" },
       },
     };
     const parsed = Snapshot.parse(JSON.parse(JSON.stringify({ ...baseSnapshot, capabilities })));
@@ -47,6 +49,13 @@ describe("capability contract", () => {
     expect(capabilityState(parsed.capabilities, "providers.agy_read_only")).toEqual({
       state: "unavailable",
       reason: "not_built",
+    });
+    expect(capabilityState(parsed.capabilities, "agent_config.diff")).toEqual({
+      state: "available",
+    });
+    expect(capabilityState(parsed.capabilities, "agent_config.hooks_skills_write")).toEqual({
+      state: "unavailable",
+      reason: "disabled",
     });
   });
 
@@ -74,6 +83,7 @@ describe("capability contract", () => {
       "providers.anthropic_messages",
       "providers.openai_responses",
       "providers.google_generate_content",
+      "agent_config.hooks_skills_write",
     ] as const) {
       expect(capabilityState(known, id)).toEqual(closed);
       expect(capabilityState(undefined, id)).toEqual(closed);

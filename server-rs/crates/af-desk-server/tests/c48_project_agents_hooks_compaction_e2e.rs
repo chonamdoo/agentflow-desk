@@ -671,24 +671,33 @@ async fn two_same_name_projects_isolate_instructions_agents_hooks_and_placeholde
         );
         assert!(!hooks_b.to_string().contains("alpha-proj-first"));
 
+        let (st, skills_a) = http_req(
+            srv.port,
+            Method::GET,
+            &format!("/api/agent-config/skills?projectId={pid_a}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{skills_a}");
+        assert!(skills_a["skills"].is_array(), "{skills_a}");
+
         let before_settings = fs::read_to_string(proj_a.join(".claude/settings.json")).unwrap();
-        let (st_mut, mut_body) = http_req(
-            srv.port,
-            Method::POST,
+        for path in [
             "/api/agent-config/hooks",
-            Some(json!({ "action": "delete", "projectId": pid_a })),
-        )
-        .await;
-        assert_eq!(st_mut, StatusCode::NOT_IMPLEMENTED, "{mut_body}");
-        assert_eq!(mut_body["error"]["code"], "read_only_config");
-        let (st_diff, diff_body) = http_req(
-            srv.port,
-            Method::POST,
             "/api/agent-config/hooks/diff",
-            Some(json!({ "action": "delete", "projectId": pid_a })),
-        )
-        .await;
-        assert_eq!(st_diff, StatusCode::NOT_IMPLEMENTED, "{diff_body}");
+            "/api/agent-config/skills",
+            "/api/agent-config/skills/diff",
+        ] {
+            let (st_mut, mut_body) = http_req(
+                srv.port,
+                Method::POST,
+                path,
+                Some(json!({ "action": "delete", "projectId": pid_a })),
+            )
+            .await;
+            assert_eq!(st_mut, StatusCode::NOT_IMPLEMENTED, "{path}: {mut_body}");
+            assert_eq!(mut_body["error"]["code"], "read_only_config", "{path}");
+        }
         assert_eq!(
             fs::read_to_string(proj_a.join(".claude/settings.json")).unwrap(),
             before_settings,
