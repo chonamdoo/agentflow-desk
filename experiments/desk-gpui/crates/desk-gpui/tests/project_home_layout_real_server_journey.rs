@@ -490,7 +490,11 @@ async fn capture_product(
 }
 
 #[cfg(feature = "gallery-observe")]
-fn assert_review_outcomes_frame(cx: &mut gpui::AsyncApp, window: AnyWindowHandle, heading: &str) {
+fn assert_review_outcomes_frame(
+    cx: &mut gpui::AsyncApp,
+    window: AnyWindowHandle,
+    heading: &str,
+) -> Vec<gpui::observe::ObservedNode> {
     let nodes = window
         .update(cx, |_, w, cx| {
             w.observe_begin();
@@ -537,6 +541,93 @@ fn assert_review_outcomes_frame(cx: &mut gpui::AsyncApp, window: AnyWindowHandle
         ids.iter().all(|id| allowed.iter().any(|a| a == id)),
         "unexpected review actions with {heading}: {ids:?}"
     );
+    nodes
+}
+
+#[cfg(feature = "gallery-observe")]
+fn click_review_daily_tab(
+    cx: &mut gpui::AsyncApp,
+    window: AnyWindowHandle,
+    nodes: &[gpui::observe::ObservedNode],
+) {
+    use gpui::{
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    };
+    let label = "일일 집계";
+    let viewport = window
+        .update(cx, |_, w, _| w.viewport_size())
+        .expect("read daily tab viewport");
+    let tab = nodes
+        .iter()
+        .enumerate()
+        .find(|&(index, node)| {
+            node.id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("evaluation-tab-"))
+                && nodes
+                    .iter()
+                    .skip(index + 1)
+                    .take_while(|child| child.depth > node.depth)
+                    .any(|child| {
+                        child
+                            .text
+                            .as_ref()
+                            .is_some_and(|text| text.text.chars().eq(label.chars()))
+                    })
+        })
+        .map(|(_, node)| node)
+        .unwrap_or_else(|| panic!("missing {label} tab"));
+    let id = tab.id.as_deref().expect("daily tab id");
+    assert_eq!(id, "evaluation-tab-4", "{label} tab id");
+    let bounds = tab.bounds;
+    assert!(
+        bounds.size.width > px(0.)
+            && bounds.size.height > px(0.)
+            && bounds.left() >= tab.clip.left()
+            && bounds.right() <= tab.clip.right()
+            && bounds.top() >= tab.clip.top()
+            && bounds.bottom() <= tab.clip.bottom()
+            && bounds.left() >= px(0.)
+            && bounds.top() >= px(0.)
+            && bounds.right() <= viewport.width
+            && bounds.bottom() <= viewport.height,
+        "{label} tab hidden: {bounds:?} in {:?} at {viewport:?}",
+        tab.clip,
+    );
+    let position = bounds.center();
+    window
+        .update(cx, |_, win, cx| {
+            let modifiers = Modifiers::default();
+            win.observe_dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position,
+                    pressed_button: None,
+                    modifiers,
+                }),
+                cx,
+            );
+            win.observe_dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            win.observe_dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count: 1,
+                }),
+                cx,
+            );
+        })
+        .expect("dispatch daily tab click through window handlers");
+    println!("REVIEW_TAB_CLICKED id={id} label={label}");
 }
 
 async fn assert_empty_project_layout(
@@ -1126,6 +1217,9 @@ async fn assert_settings_layout(
     })
     .expect("return to compact project");
     println!("SETTINGS_SPLIT_AND_INDEX search=true back=true");
+    let original = window
+        .update(cx, |_, w, _| w.viewport_size())
+        .expect("read viewport before review outcomes");
     let wide = size(px(1280.), px(800.));
     window
         .update(cx, |_, w, _| w.resize(wide))
@@ -1173,7 +1267,10 @@ async fn assert_settings_layout(
     })
     .expect("check review outcomes notice");
     #[cfg(feature = "gallery-observe")]
-    assert_review_outcomes_frame(cx, window, "연결된 평가 결과 없음");
+    let missing = assert_review_outcomes_frame(cx, window, "연결된 평가 결과 없음");
+    #[cfg(feature = "gallery-observe")]
+    click_review_daily_tab(cx, window, &missing);
+    #[cfg(not(feature = "gallery-observe"))]
     app.update(cx, |app, cx| app.open_review_outcomes_daily(cx))
         .expect("open daily review collection");
     settle_and_draw(cx, window).await;
@@ -1189,6 +1286,16 @@ async fn assert_settings_layout(
     wait_for_ui(cx, app, "leave review outcomes", |cx| {
         app.read_with(cx, |app, _| app.center_mode == CenterMode::Project)
             .expect("check review outcomes exit")
+    })
+    .await;
+    settle_and_draw(cx, window).await;
+    window
+        .update(cx, |_, w, _| w.resize(original))
+        .expect("restore viewport after review outcomes");
+    wait_for_ui(cx, app, "restore viewport after review outcomes", |cx| {
+        window
+            .update(cx, |_, w, _| w.viewport_size() == original)
+            .expect("read restored viewport")
     })
     .await;
     settle_and_draw(cx, window).await;

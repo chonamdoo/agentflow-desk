@@ -782,6 +782,7 @@ impl DeskApp {
         self.review_outcomes.page == Page::Daily
     }
 
+    #[cfg(not(feature = "gallery-observe"))]
     pub(super) fn open_review_outcomes_daily(&mut self, cx: &mut Context<Self>) {
         self.show_evaluation_page(Page::Daily, cx);
     }
