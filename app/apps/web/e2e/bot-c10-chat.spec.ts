@@ -93,9 +93,12 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     const pageErrors: string[] = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
 
+    await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/bots/${botId}`);
     await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+    await expect(page.getByTestId("bot-pack-gallery")).toBeVisible();
+    await expect(page.locator('[data-testid^="scenario-pack-card-"]').first()).toBeVisible();
 
     await page.getByTestId("toggle-inspector-btn").click();
     const personaPanel = page.getByTestId("bot-c10-persona-panel");
@@ -128,7 +131,9 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     await input.fill("TURN_ONE_C10 첫 질문");
     await page.getByTestId("bot-run-submit-btn").click();
 
-    await expect(page.getByTestId("bot-chat-progress")).toBeVisible({ timeout: 10_000 });
+    const firstProgress = page.getByTestId("bot-chat-progress");
+    await expect(firstProgress).toBeVisible({ timeout: 10_000 });
+    await expect(firstProgress).toBeInViewport({ ratio: 0.5 });
     await page.getByTestId("bot-c10-global-settings-link").click();
     await expect(page).toHaveURL(/\/settings/);
     await expect(page.getByTestId("settings-shell")).toBeVisible();
@@ -137,6 +142,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     await expect(page).toHaveURL(new RegExp(`/bots/${botId}`));
     const returnedProgress = page.getByTestId("bot-chat-progress");
     await expect(returnedProgress).toBeVisible({ timeout: 10_000 });
+    await expect(returnedProgress).toBeInViewport({ ratio: 0.5 });
     await expect(page.getByTestId("bot-chat-working")).toHaveCount(0);
     await expect(returnedProgress).toHaveAttribute("data-progress-phase", /.+/);
     await expect(returnedProgress).toContainText(/응답 생성|진행 중|작업 폴더/);
@@ -159,6 +165,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     await expect(firstAssistant).toHaveAttribute("data-message-phase", "done");
     await expect(firstAssistant).toHaveAttribute("data-coding-run-complete", "false");
     await expect(firstAssistant.locator('[data-testid^="bot-chat-msg-time-"]')).not.toBeEmpty();
+    await expect(firstAssistant).toBeInViewport({ ratio: 0.5 });
 
     const firstPromptLines = readFileSync(promptLogPath, "utf8").trim().split("\n");
     expect(firstPromptLines.at(-1)).toContain("C10 릴리스 검증관");
@@ -257,6 +264,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     );
     await expect(doneMessages.last()).toHaveAttribute("data-message-owner", botId);
     await expect(doneMessages.last()).toContainText("응답 확인 [TONE_ONLY]");
+    await expect(doneMessages.last()).toBeInViewport({ ratio: 0.5 });
     expect(pageErrors).toEqual([]);
   } finally {
     await server.stop();
@@ -349,9 +357,12 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
       }
     });
 
+    await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(server.launchUrl);
     await page.goto(`${server.url}/bots/${botId}`);
     await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+    await expect(page.getByTestId("bot-pack-gallery")).toBeVisible();
+    await expect(page.locator('[data-testid^="scenario-pack-card-"]').first()).toBeVisible();
 
     const input = page.getByTestId("bot-run-prompt-input");
     const submit = page.getByTestId("bot-run-submit-btn");

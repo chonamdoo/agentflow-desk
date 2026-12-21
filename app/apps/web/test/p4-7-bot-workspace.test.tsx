@@ -613,7 +613,7 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     expect(screen.getByTestId("bot-run-submit-btn")).toBeTruthy();
   });
 
-  it("forces bots chat scroll container to bottom on message submit even after scrolling up", async () => {
+  it("scrolls to the conversation end rather than the trailing gallery on message submit even after scrolling up", async () => {
     const onRunBot = vi.fn(async () => true);
     render(
       <div style={{ overflowY: "auto", height: 300 }} data-testid="bots-scroll-parent">
@@ -626,13 +626,21 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
           onDispatchTicket={() => {}}
           onRunBot={onRunBot}
         />
+        <section data-testid="bot-pack-gallery" style={{ height: 600 }}>
+          추천 봇 목록
+        </section>
       </div>,
       { wrapper: clientWrapper },
     );
 
-    const scrollParent = screen.getByTestId("bots-scroll-parent") as HTMLDivElement;
-    const scrollToMock = vi.fn();
-    scrollParent.scrollTo = scrollToMock;
+    const scrollParent = screen.getByTestId("bots-scroll-parent");
+    const runsList = screen.getByTestId("bot-runs-list");
+    const botForm = screen.getByTestId("bot-run-form");
+    const gallery = screen.getByTestId("bot-pack-gallery");
+    const scrollToMock = vi.fn((options: ScrollToOptions) => {
+      scrollParent.scrollTop = options.top ?? 0;
+    });
+    Object.defineProperty(scrollParent, "scrollTo", { value: scrollToMock, configurable: true });
     Object.defineProperty(scrollParent, "scrollHeight", { value: 1500, configurable: true });
     Object.defineProperty(scrollParent, "clientHeight", { value: 300, configurable: true });
     Object.defineProperty(scrollParent, "scrollTop", {
@@ -640,6 +648,12 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
       writable: true,
       configurable: true,
     });
+
+    const makeRect = (top: number, height: number) => new DOMRect(0, top, 800, height);
+    scrollParent.getBoundingClientRect = () => makeRect(100, 300);
+    runsList.getBoundingClientRect = () => makeRect(250 - scrollParent.scrollTop, 580);
+    botForm.getBoundingClientRect = () => makeRect(842 - scrollParent.scrollTop, 108);
+    gallery.getBoundingClientRect = () => makeRect(966 - scrollParent.scrollTop, 600);
 
     fireEvent.scroll(scrollParent);
     const input = screen.getByTestId("bot-run-prompt-input");
@@ -649,6 +663,8 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     await waitFor(() => {
       expect(onRunBot).toHaveBeenCalledWith("bot-chief", "최신 상태 알려줘");
     });
-    expect(scrollToMock).toHaveBeenCalledWith({ top: 1500, behavior: "auto" });
+    expect(scrollToMock).toHaveBeenCalledWith({ top: 550, behavior: "auto" });
+    expect(scrollToMock).not.toHaveBeenCalledWith({ top: 1500, behavior: "auto" });
+    expect(scrollParent.scrollTop).toBe(550);
   });
 });
