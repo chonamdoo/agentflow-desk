@@ -413,6 +413,18 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin project_materi
 
 - **모델이 말하지 않는 것과 담당 검증:** HTTP JSON 필드 직렬화·와이어 키 대소문자, OS 심볼릭 링크/대소문자 무시 파일시스템 정규화 시스템 콜, 실제 SHA-256 바이트 해싱, SQLite 마이그레이션 DDL 및 서버 재기동 후 디스크 영속, 4개 클라이언트 초안·첨부 보존 UI 상호작용은 `SPEC/CONTRACTS.md` §46.4의 서버 통합 시험과 4플랫폼 실서버 E2E가 검증한다.
 
+## 일반 세션 워크트리 생성 출처·자동 정리·수동 삭제 모델 (`worktree_retirement_model`, #2324)
+
+`CONTRACTS.md` §49의 생성 출처(`desk_created` | `external` | `unknown`), 초기 생성 지문(`CREATED_FP`), 확보 후 경로 교체 재검사, TTL 필터·페이지 진행·실행 거절 행의 순회 내 재선택 방지, 소유자 수동 삭제(보관·결속·확인·안전 검사·브랜치 보존), 보존·거절 시 `worktree_removed_at` 미기록을 세 개 하위 탐색(`provenance`, `retirement`, `ttl_order`)으로 검증한다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin worktree_retirement_model
+cargo run --release --manifest-path design/model/Cargo.toml --bin worktree_retirement_model -- --trace
+```
+
+- **검증 결과 (`worktree_retirement_output.txt`)**: `provenance` 27상태·43전이, `retirement` 23,425상태·60,916전이, `ttl_order` 101상태·126전이, 반례 0, 도달 가능성 4/4(`clean_auto`, `clean_ttl`, `ext_preserve`, `manual_ok`), 변이 검출 36/36, 성질 19/19(`P1`–`P2`, `A1`–`A2`, `F1`, `T1`–`T2`, `M1`, `S1`–`S6`, `R1`–`R2`, `L1`–`L3`).
+- **원자성 가정 및 모델 범위 밖**: `delete_verified` 단일 전이는 이동 격리 후 재검증(`MovedWorktree::finish`) 절차를 전제한다. `server_create_start`의 `CREATED_FP = FS` 동시 설정은 생성 직후 `.git` gitdir 대조와 서버 내부 생성 핸들로 초기 지문을 원자적으로 캡처한다는 가정을 전제한다. `ttl_order`의 `advance_keyset_page_past_open_pr`와 `defer_refused_prefix_via_backoff` 전이는 열린 PR과 실행 거절 행을 현재 순회의 미처리 집합에서 제외해 뒤의 적격 후보에 도달하는 규칙을 추상화한다. `CONTRACTS.md` §49.3은 `worktree_retire_state = 'pending'`인 유한한 점검 집합과 `ORDER BY updated_at, id` 페이지 조회로 이 규칙을 구현한다. SQLite 인덱스 선택, 점검 결과의 영속화, 혼합 선행 행, 데몬 재시작과 순회 중 새로 적격이 된 행의 처리는 #2325 DB 시험과 #2326 서버 통합 시험에서 검증한다. 개별 파일 단위 unlink 경합, `af` 결속 세션 `409 af_worktree_forbidden`, 요청 JSON 위조 필드 파싱, 외부 열린 파일 핸들·하위 저장소/서브모듈 시스템 콜 검사는 #2325 DB · #2326 서버 통합 시험과 #2327 실서버 E2E가 검증한다.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
 `design/model/coverage.tsv`가 등록된 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
@@ -444,6 +456,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `room_delivery_model` | `a209a7c74` | #1744 [원문과 수신자별 답장](room_delivery.md). `migration.sql`·`room_reply.rs`·`room_summary.rs`·`rooms.rs`·`room_runner.rs`·`bots_platform.rs`를 `coverage.tsv`에 등록했다. 서버 `progress`는 미연결 요청 잔존 시 `None`으로 숨겨 모델보다 보수적으로 실패-닫힘을 적용한다. |
 | `room_sender_model` | `a209a7c74` | #1743 [방 발신자](room_sender.md). §39.6 확정 구현(`room_sender.rs`·`room_summary.rs`·`bots_platform.rs`)에 맞춰 `Normalize` 보정 소유자 보류(`held=96`)·명시 재개(`owner_branches=72`, 변이 21/21)를 모델에 반영했다. |
 | `personal_access_model` | `a209a7c74` | #1999·#2006·#2009·#2010·#2011 `bot_workflows/personal.rs`·`connectors.rs`·`personal_connections/*`·`personal_oauth.rs`·`browser_live/{mod.rs,handoff.rs,handoff_state.rs}`·`routes_batch3/personal_management.rs`를 `coverage.tsv`에 등록하고 대조했다. |
+| `worktree_retirement_model` | `1ac441649` | #2324 (#2323) 구현 전 기준점(#2325·#2326 병합 후 일치 검증 SHA와 신규 심볼로 `sync_commit`을 갱신). `worktree_retirement_output.txt`: `provenance` 27상태·43전이, `retirement` 23,425상태·60,916전이, `ttl_order` 101상태·126전이, 반례 0, 도달 가능성 4/4, 변이 36/36, 성질 19/19. |
 
 ## Rust 모델(pstack) 작성·유지 절차
 

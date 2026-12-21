@@ -1,0 +1,47 @@
+== 워크트리 생성 출처·자동 정리·수동 삭제 모델 (B2, #2324) ==
+설계(모든 가드 켬) [provenance]                     상태       27  전이        43  반례 0
+    성질별 반례 수: P1=0 P2=0 R2=0  순환=0
+설계(모든 가드 켬) [retirement]                     상태    23425  전이     60916  반례 0
+    성질별 반례 수: P1=0 A1=0 A2=0 F1=0 T1=0 M1=0 S1=0 S2=0 S3=0 S4=0 S5=0 S6=0 R1=0 R2=0 L1=0 L2=0 L3=0  순환=0
+설계(모든 가드 켬) [ttl_order]                      상태      101  전이       126  반례 0
+    성질별 반례 수: T2=0  순환=0
+    도달 가능성: clean_auto=true clean_ttl=true ext_preserve=true manual_ok=true
+trust_registration 외부 등록을 생성 증거로 오인                    상태  27001  전이   71253  반례: A1, L1, P1
+register_post_swap_fp 생성 중 교체된 폴더 지문을 등록               상태  23552  전이   61085  반례: P1
+fork_inherit_origin 포크가 부모 생성 출처를 상속                   상태  23554  전이   61085  반례: P2
+reregister_promote_origin 재등록이 생성 출처를 승격               상태  23551  전이   61085  반례: P2
+migrate_promote_origin 기존 행 이관이 desk_created 로 승격      상태  23550  전이   61076  반례: P2
+drop_identity 등록/확보/현재 지문 검사 제거                        상태  26779  전이   70301  반례: F1, L1
+drop_post_claim_identity 확보 후 경로 교체 재검사 제거             상태  23543  전이   61085  반례: F1, L1
+auto_drop_origin 자동 삭제에서 출처 검사 제거                      상태  23743  전이   63005  반례: A1, A2, L1
+auto_drop_archive 자동 삭제에서 보관 조건 제거                     상태  23549  전이   61085  반례: A1, L1
+auto_drop_dirty 자동 삭제에서 수정/미추적 파일 검사 제거                상태  23549  전이   61085  반례: L1, S3
+preserve_report_kept 외부 보존 결과를 skipped_external 로 반환하지 않음 상태  22977  전이   61085  반례: A2, L1
+ttl_drop_origin TTL 후보에서 출처 검사 제거                      상태  28927  전이   84128  반례: A1, A2, L1
+ttl_drop_archive TTL 후보에서 보관 조건 제거                     상태  23551  전이   61087  반례: A1, L1
+ttl_drop_pr TTL 후보/삭제 재검사에서 열린 PR 제외 제거                상태  23551  전이   61087  반례: L1, T1
+ttl_drop_stale TTL 후보/삭제 재검사에서 기한 조건 제거                상태  23551  전이   61087  반례: L1, T1
+ttl_limit_first 자격 필터 전에 LIMIT 200 적용                  상태  23571  전이   61091  반례: T2
+ttl_no_pagination 열린 PR 200건 이상에서 다음 페이지 미탐색           상태  23549  전이   61081  반례: T2
+ttl_no_defer_refused 실행 거절 행을 뒤로 미루지 않음                상태  23559  전이   61087  반례: T2
+manual_drop_active 수동 삭제에서 활성 세션 검사 제거                 상태  23547  전이   61085  반례: L1, S1
+manual_drop_terminal 수동 삭제에서 열린 터미널 검사 제거              상태  23547  전이   61085  반례: L1, S2
+manual_drop_dirty 수동 삭제에서 수정/미추적 파일 검사 제거              상태  23547  전이   61085  반례: L1, S3
+manual_drop_ignored 수동 삭제에서 ignored 파일 검사 제거           상태  23547  전이   61085  반례: L1, S4
+manual_drop_lock 수동 삭제에서 Git 잠금 검사 제거                  상태  23547  전이   61085  반례: L1, S5
+drop_approved 비승인 저장소 검사 제거                            상태  25851  전이   67613  반례: L1, S6
+manual_drop_binding 수동 삭제 확인값/결속 검사 제거                 상태  24699  전이   63965  반례: L1, M1
+manual_drop_owner 수동 삭제 소유자 검사 제거                      상태  24699  전이   63965  반례: L1, M1
+manual_drop_confirm 수동 삭제 명시 확인 검사 제거                  상태  24699  전이   63965  반례: L1, M1
+manual_drop_archive 수동 삭제 보관 조건 검사 제거                  상태  23547  전이   61085  반례: L1, M1
+delete_branch 외부 워크트리 수동 삭제 시 브랜치 삭제                   상태  23552  전이   61085  반례: L1, R2
+drop_history 삭제 시 세션 기록 손상                             상태  23548  전이   61085  반례: L1, R2
+stamp_preserved 보존 결과에 worktree_removed_at 기록          상태  22977  전이   61085  반례: L1, R1
+stamp_refused 부재/교체 거절 결과에 worktree_removed_at 기록      상태  15617  전이   61085  반례: L1, R1
+stall_in_claimed 권한 확보 상태에서 진행 정지                      상태  22017  전이   59549  반례: L1
+skip_eligible_delete 적격 요청을 삭제하지 않고 거부                 상태  23548  전이   61085  반례: L1, L2
+claim_overstrict_auto 적격 자동 요청을 claim 전에 거부            상태  23169  전이   60125  반례: L1, L2
+loop_in_claimed 부적격 요청이 확보와 선택을 순환                     상태  30091  전이  145309  반례: 순환(L3)
+변이 검출: 36 / 36
+변이로 반례가 확인된 성질: 19 / 19
+결과: 기대대로

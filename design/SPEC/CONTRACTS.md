@@ -682,7 +682,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 ### 7.4 세션 입출력
 
-메시지, steer, interrupt, 도구 승인 질문의 응답, 메시지 큐는 CodeDen 그대로다. af를 부르지 않는다.
+메시지, steer, interrupt, 도구 승인 질문의 응답, 메시지 큐는 CodeDen 그대로다. af를 부르지 않는다. 일반 Desk 세션의 워크트리 등록·보관·기간 정리·수동 삭제는 §49를 따른다.
 
 - **프로젝트 주석 금지 정책 diff 결과 (`commentPolicy`).** `POST /api/sessions/:id/diff` 응답의 선택적 읽기 전용 필드다. 해당 프로젝트의 `noCommentPolicy`가 `true`일 때만 `af-adr-lint` 주석 검사기로 diff 추가 줄(Rust, TS/JS, Kotlin, Swift, Python)을 검사해 `{"checked":true,"violations":[{"file","line","kind","rule","message"}],"totalCount":N,"truncated":bool,"partialContext":bool}` 형식으로 싣는다. `noCommentPolicy`가 `false`이거나 부재하면 검사하지 않고 키를 생략한다. `truncated`는 `violations` 목록이 상한(200건)으로 잘렸거나, 입력 diff가 상한으로 잘려 검사하지 못한 추가 줄이 있거나, 워크트리 전체 본문 읽기 상한(2 MiB/파일·누적 16 MiB·256파일)을 초과한 경우 `true`다. `partialContext`는 전체 파일 본문 대신 diff 변경 구간(`synthesize_content`)만으로 검사한 지원 언어 파일이 1개 이상 있을 때(과거 기록 diff, 본문 읽기 상한 초과, 심볼릭 링크·비정규 파일·디스크 부재·본문 불일치 폴백) `true`다. 표시 전용이며 `af`를 부르지 않고 `run.done`을 막지 않는다.
 
@@ -720,6 +720,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 - **개인 OAuth 복귀(#2031).** 로컬 설치 소유자가 개인 연결 로그인을 시작한 동안에만 별도 `127.0.0.1:0` 수신기를 연다. 서버가 정한 포트와 경로에 도착한 GET에서 정확한 Host, 단 하나의 상태값과 코드, 유효 기한을 확인한다. Host와 상태값을 모두 확인한 오류·취소, 기한 만료, 첫 유효 응답 뒤에만 닫는다. 잘못된 오류·취소는 거절하고 계속 기다린다. 쿠키, 설치 토큰, API, 정적 파일은 제공하지 않는다. 코드를 화면·로그·URL 재전송에 남기지 않는다. 기존 Desk 리스너와 원격 세션에는 인증 예외를 추가하지 않는다. 복귀 수신만으로 계정을 연결하지 않는다.
 - **개인 계정(#1999).** §26.10의 기기 조회는 연결된 소유자와 `mobile:standard`의 명시적 동의 범위로 제한한다. 이 절의 기존 거절 경로와 설치 토큰 경계를 유지한다. 모바일과 원격 브라우저에는 인증 화면의 제어권을 넘기지 않는다.
+- **일반 세션 워크트리 수동 삭제(#2324).** `GET /api/sessions/:id/worktree-removal`과 `POST /api/sessions/:id/worktree-removal`은 소유자(`desktop_owner` 또는 `ssh_attach`, §49.5)만 호출할 수 있다. 모바일·봇·세션 주체는 `403 owner_required`로 거절한다.
 
 - **웹 UI 기동별 `<secret>.localhost:<port>` 호스트 격리 (`local`).** TCP 리스너는 `127.0.0.1:<port>` 바인딩을 유지하되, 서버는 기동마다 CSPRNG로 추측 불가능한 `<secret>.localhost` 서브도메인(`AuthConfig::ui_host`, 준비 JSON의 `uiHost`/`uiUrl`)을 생성하고 와일드카드 `*.localhost`가 아닌 해당 기동의 `<secret>.localhost:<port>`만 `Host`·`Origin` 허용 목록에 추가한다. 호스트 전용 `codeden_token_<port>` 쿠키(`Path=/; HttpOnly; SameSite=Strict`, `Domain=` 미지정)는 요청 `Host`가 활성 `<secret>.localhost:<port>`일 때만 발급·수락한다. 브라우저가 `127.0.0.1:<port>`·`localhost:<port>`·`[::1]:<port>`로 유효한 `/?token=<설치 토큰>`에 진입하면 쿠키를 발급하지 않고 `http://<secret>.localhost:<port>/...`로 `302 Found` 리다이렉트하며, `127.0.0.1`·`localhost`·`[::1]`에서 제시된 `codeden_token_<port>` 쿠키는 무시·거절(`401`)해 같은 호스트의 다른 로컬 포트(`127.0.0.1:<other_port>`)로 쿠키가 새지 않게 막는다. UI·로컬 HTTP 응답에는 `Referrer-Policy: no-referrer`를 붙여 교차 출처 링크로 `<secret>`이 `Referer`에 새지 않게 한다. `Authorization: Bearer` 클라이언트(GPUI·모바일·CLI·MCP)와 `ssh-attach`(`codeden_attach_<port>`)는 그대로 유지된다.
 
@@ -796,7 +797,7 @@ card_state(req, run):
 - 투영 DB(`<home>/projection.db`)는 `af status --board`의 스냅숏으로만 채운다. 지워도 된다.
 - 서버 DB(`<home>/agentflow.db`; 레거시 계약 명칭 `desk.db` 및 레거시 파일명 `codeden.db` 읽기·백업 복원 폴백 보존, `§20.2`)의 표와 열 이름에 `abort`, `cancel`, `pause`, `hold`, `card_state`, `approval_answer`, `desired`가 들어가면 스키마 검사가 실패한다(기존 열과 비코딩 P4 봇 도메인 전용 열은 허용 목록에 사유와 함께 등재한다. 어떤 경우에도 `af` 코딩 상태를 저장하지 않는다).
 - 방의 수신자별 답장 증거는 §20.2와 §39.7의 서버 DB에만 기록한다. 투영 DB를 다시 구축해도 집계는 변하지 않는다.
-- 스키마는 §20. 비코딩 Desk 봇 플랫폼 테이블의 Drizzle 통합 및 백업·복원 계약은 §26.4다.
+- 스키마는 §20. 비코딩 Desk 봇 플랫폼 테이블의 Drizzle 통합 및 백업·복원 계약은 §26.4다. 일반 Desk 세션의 워크트리 생성 출처 저장 위치와 삭제 권한은 §20.2와 §49를 따른다.
 
 ## 10. watch의 줄
 
@@ -1242,6 +1243,7 @@ CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
 - **정리와 복원.** §26.4의 방 보존 경계를 따른다. 방 삭제 시 수신자별 연결, 원문별 확정 여부와 최초 수신자 수, 미연결 요청 기록, 연쇄별 무효화 표시를 같은 트랜잭션에서 모두 삭제한다. 원문이나 증거로 채택한 답장을 삭제하면 해당 연결을 지우면서 같은 트랜잭션에서 연쇄 전체를 영구 무효화한다. 미답장과 구별하는 이 표시를 보존한다. 재조회·재시작·백업 복원 시에도 집계를 생략하고 후속 답장으로 빈자리를 채우지 않는다. 복원 시 방·연쇄·원문·수신자·답장 일치와 대상 수를 확인하지 못한 집계는 제공하지 않는다. 구형 메시지에 추측한 연결을 추가하지 않는다.
 - **공장 장부 경계 (§7.7, H2).** `<home>/agentflow.db`의 `factory_items`, `factory_loops`, `factory_item_events`, `factory_review_gate_reports`(마이그레이션 `20261205120000_factory_loop_rs`)는 코딩 run 상태·승인 답·완료의 사본이 아니라 공장의 이슈 접수·게이트 검사·감사 장부다. run에 달린 판단은 pass마다 `af status --board`에서 다시 읽고 DB 값으로 `af` 호출을 정당화하지 않으며, 공장 표를 전부 지워도 `origin`(`issue:<번호>`)과 board 매칭으로 중복 없이 이어 간다.
 - **프로젝트 주석 금지 정책 설정 (`projects.no_comment_policy`).** `<home>/agentflow.db`의 `projects` 테이블에 `no_comment_policy INTEGER DEFAULT 0 NOT NULL`을 둔다(JSON `noCommentPolicy?: bool`, 기본·부재·`null` 읽기 시 `false`). `POST /api/projects`와 `PATCH /api/projects/:id`는 비불리언 값을 `400 invalid_no_comment_policy`로 거절한다. 켜진 프로젝트의 코딩·PM 세션과 `af` 붙이기 워커에는 실행 지침 조립 시점에 메모리에서만 주석 금지 규칙 블록을 덧붙이며, 사용자 저장소 파일은 수정하지 않고 코딩 상태 변경은 `af` 동사만 수행한다.
+- **일반 Desk 세션 워크트리 생성 출처 (`sessions.worktree_origin`).** 일반 Desk 세션의 `sessions.worktree_origin TEXT NOT NULL DEFAULT 'unknown'`은 §49의 생성 출처다(`desk_created` | `external` | `unknown`). 같은 세션의 `session_worktree_identity:<sessionId>`와 함께 검증한다. 이 열은 Desk의 파일 삭제 권한에만 사용한다.
 
 ### 20.3 서버 메모리의 계산 INBOX (A/B)
 
@@ -3084,7 +3086,119 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ---
 
+## 49. 일반 Desk 세션의 워크트리 생성 출처와 삭제 권한 (#2323, #2324)
+
+### 49.1 적용 범위
+
+이 절은 일반 Desk 세션에 적용한다. `af`에 결속된 세션의 워크트리는 기존 `af gc` 계약을 따른다. Desk의 보관·기간 정리·수동 삭제는 해당 워크트리를 삭제하지 않는다.
+
+### 49.2 생성 출처
+
+`worktreePath` 등록은 해당 경로의 사용 요청이다. 등록만으로 자동 삭제 권한을 부여하지 않는다.
+
+서버 DB의 `sessions.worktree_origin`은 다음 세 값만 허용한다.
+
+| 값 | 기록 조건 | 자동 삭제 |
+|---|---|---|
+| `desk_created` | 서버가 새 연결 워크트리를 생성하고 생성 직후의 등록 지문을 같은 세션에 결속했다 | 조건부 허용 |
+| `external` | 외부 경로를 등록하거나 기존 워크트리를 공유했다 | 금지 |
+| `unknown` | 기존 행을 이관했거나 생성 출처를 증명할 수 없다 | 금지 |
+
+기존 행은 모두 `unknown`으로 이관한다. 경로 접두사, 브랜치 이름, 세션 역할, 기존 등록 지문으로 생성 출처를 추정하지 않는다.
+
+서버 내부 생성 경로만 `desk_created`를 지정할 수 있다. 요청 본문의 `owned`, `managed`, `origin`, `worktreeOrigin`, `worktree_origin`과 중첩 필드는 삭제 권한에 영향을 주지 않는다.
+
+세션 행과 `desk_flags`의 `session_worktree_identity:<sessionId>` 등록은 같은 쓰기 트랜잭션에서 처리한다. 등록 경로와 지문을 확인하지 못하면 `desk_created`를 기록하지 않는다.
+
+일반 포크와 재등록은 `desk_created`를 부여하거나 상속하지 않는다. 새 연결 워크트리를 실제로 생성한 파생 세션은 독립적인 생성 증명을 사용한다.
+
+### 49.3 자동 정리
+
+세션 보관과 기간 정리는 같은 삭제 검사를 사용한다.
+
+자동 삭제는 보관된 세션 중 `worktree_origin = 'desk_created'`이고 제거 시각이 없으며 등록 지문과 현재 지문이 일치할 때만 허용한다. 삭제 권한을 확보할 때와 실제 제거 직전에 조건을 다시 확인한다.
+
+기간 정리는 설정이 켜져 있을 때만 실행한다. 보관된 일반 세션 중 `worktree_origin = 'desk_created'`이고 `worktree_removed_at IS NULL`이며 비활성 기한이 지난 행을 SQL에서 먼저 선별한다. 프로젝트와 워크트리 경로가 없거나 `af`에 결속된 행, 활성 세션과 실행 중인 턴이 있는 행은 제외한다. 열린 PR이 있는 행은 자동 삭제 대상으로 선택하지 않는다.
+
+`sessions.worktree_retire_state`는 `idle`, `pending`, `missing`, `replaced` 중 하나이며 기본값은 `idle`이다. 이 값은 기간 정리의 진행과 제외 사유만 나타낸다. 삭제 권한을 부여하지 않으며 `worktree_removed_at`을 대체하지 않는다.
+
+기간 정리는 한 번에 하나의 순회만 실행한다. 순회를 시작할 때 쓰기 트랜잭션에서 기존 `pending` 행을 먼저 확인한다. 기존 `pending` 행이 있으면 해당 순회를 이어간다. 없으면 위 SQL 조건을 만족하는 모든 `idle` 행을 같은 트랜잭션에서 `pending`으로 바꾼다. 진행 중인 순회에는 새 행을 추가하지 않는다.
+
+점검 페이지는 `worktree_origin = 'desk_created' AND archived_at IS NOT NULL AND worktree_removed_at IS NULL AND worktree_retire_state = 'pending'` 조건에 `ORDER BY updated_at ASC, id ASC LIMIT 200`을 적용한다. 부분 인덱스는 `sessions(worktree_retire_state, updated_at, id) WHERE worktree_origin = 'desk_created' AND archived_at IS NOT NULL AND worktree_removed_at IS NULL`을 사용한다. `LIMIT 200`은 페이지 크기이며 전체 순회의 점검 상한이 아니다.
+
+열린 PR, 수정 파일, 열린 터미널, 잠금, 일시적 검사 실패 등으로 삭제를 보류한 행은 `idle`로 바꿔 현재 순회에서 제외한다. 등록 폴더의 부재가 확인되면 `missing`, 등록 지문과 다른 폴더로 교체된 사실이 확인되면 `replaced`로 기록한다. 부재와 교체를 확인할 수 없는 검사 실패는 종결 상태로 기록하지 않는다. 점검 상태 변경만으로 `updated_at`과 `worktree_removed_at`을 변경하지 않는다.
+
+각 점검 결과를 DB에 기록한 뒤 남은 `pending` 행을 계속 조회한다. 순회 도중 대상 범위를 벗어난 행은 현재 순회에서 제외한다. 미처리 `pending` 행이 남아 있으면 순회를 완료로 판정하지 않는다. 실행 중단이나 데몬 재시작 후에도 기존 순회를 먼저 이어간다. 현재 순회가 끝난 뒤 새로 적격이 된 행과 재점검할 `idle` 행을 다음 순회에 포함한다.
+
+삭제 권한을 확보할 때와 실제 제거 직전에 생성 출처, 보관 상태, 제거 시각, 비활성 기한, 열린 PR 여부, 등록 지문과 §49.4의 안전 조건을 다시 확인한다. 실제 제거가 성공한 행에만 §49.6에 따라 제거 시각을 기록한다.
+
+외부 또는 출처 불명 워크트리를 보관하면 세션 보관은 성공한다. 워크트리 결과는 `skipped_external`이며 보존 사유를 반환한다. 기간 정리는 해당 행을 건너뛴다.
+
+### 49.4 공통 안전 검사
+
+다음 조건을 하나라도 확인하지 못하면 삭제를 거절하고 폴더를 보존한다.
+
+1. 세션과 프로젝트가 일치하고 승인한 저장소에 연결된 워크트리다.
+2. 메인 저장소가 아니며 등록 경로와 현재 디렉터리의 지문이 일치한다.
+3. 해당 경로와 하위 경로를 사용하는 활성 세션이나 실행 중인 턴이 없다.
+4. 대상 세션, 공유 세션, 해당 경로의 열린 터미널이 없다.
+5. 수정 파일, 미추적 파일, Git이 무시하는 파일이 없다.
+6. Git 잠금, 다른 정리 작업, 외부 열린 파일 핸들이 없다.
+7. 기존 연결 등록, 하위 저장소와 서브모듈 검사를 통과한다.
+
+경로 교체, 지문 누락, 접근 실패와 검사 실패는 삭제를 허용하는 근거가 될 수 없다. 최종 디렉터리 삭제는 이동 격리 후 재검증(`MovedWorktree::finish`) 절차를 사용해 디렉터리 정체성이 삭제 직전까지 유지되게 한다. 개별 파일 단위 unlink 경합은 이 절의 디렉터리 정체성 검증 범위 밖의 잔여 위험으로 분리해 추적한다.
+
+### 49.5 소유자의 수동 삭제
+
+인증된 소유자(`desktop_owner` 또는 `ssh_attach`)는 보관된 일반 세션의 워크트리를 별도 동작으로 삭제할 수 있다. 모바일·봇·세션 주체는 거절한다.
+
+- `GET /api/sessions/:id/worktree-removal`: 인증된 소유자에게 삭제 대상과 확인값(`sessionId`, `projectId`, `worktreePath`, `origin`: `"desk_created" | "external" | "unknown"`, `expectedFingerprint`)을 `200`으로 반환한다. 조회는 세션, 등록 지문, 기간 정리 상태와 제거 시각을 변경하지 않는다. `expectedFingerprint`는 `[sessionId, projectId, normalizedWorktreePath, registeredFingerprint]`(`normalizedWorktreePath`는 `normalize_worktree_path_key` 정규화 결과)의 UTF-8 JSON 직렬화 SHA-256 소문자 64자리 값이며, 전체 등록 지문 대신 대상 결속에만 사용한다. `GET`이 반환할 수 있는 오류는 `401`, `403 owner_required`, `404 session_not_found`, `404 worktree_missing`, `409 af_worktree_forbidden`, `409 session_not_archived`, `409 worktree_removed`, `409 worktree_identity_unavailable`, `503 worktree_inspection_failed`이다. 삭제 대상이 없으면 확인값을 반환하지 않는다.
+- `POST /api/sessions/:id/worktree-removal`: `{ sessionId, projectId, worktreePath, expectedFingerprint, confirm: true }`를 엄격히 검증하며(`force`, `owned`, `managed`, `origin` 등 추가 필드 거절), 저장된 대상과 확인값을 다시 비교하고 §49.4의 모든 검사를 적용한다. 성공 응답은 `200` `{ session, worktree: { status: "removed", reason: null, message } }`이며, `session.worktreeRemovedAt`은 실제 제거 시각을 담는다.
+
+삭제 요청은 활성 세션을 중지하거나 열린 터미널을 종료하지 않는다. 기존 보관 요청의 `force`는 수동 삭제 권한을 부여하지 않는다. 성공하면 해당 연결 워크트리 폴더와 그 연결 등록만 제거하며, 브랜치·세션·턴·메시지·체크포인트·실행 기록을 삭제하지 않는다.
+
+| HTTP | `error.code` | 조건 |
+|---:|---|---|
+| 400 | `invalid_worktree_removal` | 잘못된 JSON·확인 누락·추가 필드 |
+| 401 | 기존 인증 오류 | 인증되지 않은 호출 |
+| 403 | `owner_required` | 소유자가 아님 |
+| 404 | `session_not_found` | 세션 없음 |
+| 404 | `worktree_missing` | 등록된 실제 폴더 없음 |
+| 409 | `af_worktree_forbidden` | `af` 결속 세션 |
+| 409 | `session_not_archived` | 보관되지 않은 세션 |
+| 409 | `worktree_removed` | 이미 제거 완료 |
+| 409 | `worktree_binding_mismatch` | 세션·프로젝트·경로 결속 불일치 |
+| 409 | `worktree_identity_unavailable` | 등록 지문 없음 |
+| 409 | `worktree_identity_mismatch` | 경로 교체 또는 확인값 불일치 |
+| 409 | `worktree_active_session` | 활성 세션·턴·공유 경로 |
+| 409 | `worktree_open_terminal` | 열린 터미널 |
+| 409 | `worktree_dirty_files` | 수정·미추적 파일 |
+| 409 | `worktree_ignored_files` | ignored 파일 |
+| 409 | `worktree_git_locked` | Git 잠금 |
+| 409 | `worktree_retiring` | 다른 정리 작업 |
+| 409 | `worktree_open_handles` | 외부 열린 핸들 |
+| 409 | `worktree_unapproved_repository` | 다른 저장소·메인 저장소 |
+| 409 | `worktree_unsafe` | 하위 저장소·서브모듈 등 |
+| 503 | `worktree_inspection_failed` | 필요한 검사를 완료할 수 없음 |
+| 500 | `worktree_removal_failed` | 실제 제거 또는 완료 기록 실패 |
+
+### 49.6 결과와 제거 시각
+
+`worktree_removed_at`은 확인한 워크트리를 실제로 제거한 작업이 성공한 경우에만 새로 기록한다.
+
+외부 보존, 출처 불명, 지문 불일치, 경로 부재, 경로 교체, 잠금과 검사 실패에는 제거 시각을 기록하지 않는다. 보관 해제(`POST /api/sessions/:id/unarchive`)는 `worktree_removed_at IS NULL`인 행에서 등록 지문이 교체된 경우에만 `409 worktree_identity_mismatch`로 거절하며 남의 폴더에 세션을 다시 붙이지 않는다. 워크트리 폴더가 없는 행(자동 제거된 `worktree_removed_at IS NOT NULL` 행과 외부에서 사라진 `worktree_removed_at IS NULL` 행 모두)은 보관 해제를 허용하고, 미제거 부재 행의 별도 표지는 유지하며 `worktree_removed_at`을 새로 기록하지 않는다. 수동 삭제(`GET`/`POST /api/sessions/:id/worktree-removal`)에서 `worktree_removed_at IS NOT NULL`이면 실제 폴더의 존재 여부와 관계없이 `409 worktree_removed`를 반환한다. `worktree_removed_at IS NULL`이고 등록된 실제 폴더의 부재가 확인되면 `404 worktree_missing`을 반환한다. 접근 실패 등으로 폴더의 존재 여부를 확인할 수 없으면 `503 worktree_inspection_failed`를 반환한다. 부재와 검사 실패에는 `worktree_removed_at`을 기록하지 않는다. 등록 폴더의 부재와 교체가 확인되면 각각 `worktree_retire_state = 'missing'`, `worktree_retire_state = 'replaced'`로 기록해 기간 정리 대상에서 제외한다. 보관 해제만으로 이 표지를 초기화하지 않는다. 등록 대상의 정체성을 다시 검증한 별도 처리에서만 제외 상태를 해제할 수 있다. 이 표지는 삭제 권한을 부여하거나 `worktree_removed_at`을 대체하지 않는다. 검증된 `desk_created` 워크트리의 자동 제거가 성공해도 같은 경로를 공유하는 `external`/`unknown` peer 세션에는 `worktree_removed_at`을 연쇄 기록하지 않는다.
+
+보관 응답의 `worktree.status`는 `removed`, `kept_changes`, `skipped_external`, `none`, `failed` 중 하나다. `worktree.reason`은 구조화된 사유(`external_origin`, `unknown_origin`, `unapproved_repository`, `identity_unavailable`, `identity_mismatch`, `active_session`, `open_terminal`, `dirty_files`, `ignored_files`, `git_locked`, `cleanup_busy`, `open_handles`, `unsafe_worktree`, `missing`, `inspection_failed`, `session_unarchived`, `path_changed`, `already_removed`)다. 화면은 오류 문구를 분석해 동작을 결정하지 않는다.
+
+삭제가 거절되면 원인을 표시한다. 사용자가 원인을 해소하고 대상을 다시 확인한 뒤에만 수동 삭제를 재시도할 수 있다.
+
+---
+
 ## 변경 기록
+
+### 2026-12-22 · #2324 (#2323) 워크트리 생성 출처와 삭제 권한
+
+외부 경로 등록이 자동 삭제 권한으로 해석되는 문제를 막았다. §49에서 생성 출처(`desk_created` | `external` | `unknown`)와 등록 지문을 분리했다. 기존 행과 외부 폴더를 보존하고 소유자의 별도 수동 삭제 절차를 정했다. 적용 대상은 #2325 DB, #2326 서버, #2327 공용 계약과 웹이다.
 
 ### 2026-12-20 · #2070 AGY 관리 워커 승인 조건(§3.4, ADR-0002 C-2)
 
