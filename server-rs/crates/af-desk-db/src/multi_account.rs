@@ -364,6 +364,50 @@ fn bound_bots_for_account_on_conn(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderAccountAuthState {
+    Active,
+    Missing,
+    ProviderMismatch,
+    GenerationMismatch,
+    Archived,
+}
+
+pub(crate) fn check_provider_account_auth_generation_on_conn(
+    conn: &Connection,
+    provider: &str,
+    account_id: &str,
+    expected_auth_generation: i64,
+) -> Result<ProviderAccountAuthState, DbError> {
+    let row: Option<(String, i64, Option<String>)> = conn
+        .query_row(
+            "SELECT provider_kind, auth_generation, archived_at
+             FROM provider_accounts
+             WHERE id = ?1
+             LIMIT 1",
+            [account_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((stored_kind, stored_gen, archived_at)) = row else {
+        return Ok(ProviderAccountAuthState::Missing);
+    };
+    let expected_lower = provider.trim().to_ascii_lowercase();
+    let stored_lower = stored_kind.trim().to_ascii_lowercase();
+    let expected_kind = normalize_provider_id(&expected_lower);
+    let stored_kind = normalize_provider_id(&stored_lower);
+    if expected_kind != stored_kind {
+        return Ok(ProviderAccountAuthState::ProviderMismatch);
+    }
+    if archived_at.is_some() {
+        return Ok(ProviderAccountAuthState::Archived);
+    }
+    if stored_gen.max(1) != expected_auth_generation {
+        return Ok(ProviderAccountAuthState::GenerationMismatch);
+    }
+    Ok(ProviderAccountAuthState::Active)
+}
+
 impl DeskDb {
     pub fn bump_provider_account_auth_generation(&self, id: &str) -> Result<i64, DbError> {
         let aid = id.to_string();

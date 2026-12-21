@@ -221,5 +221,6 @@ pub use write_sessions::{
     resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
 pub use write_usage::{
-    RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution, UsageInitiatorKind,
+    RateLimitWriteScope, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution,
+    UsageInitiatorKind,
 };
