@@ -29,6 +29,8 @@
 - [수신자별 답장 모델](room_delivery.md)은 #1744의 역순·부분 답장과 중복·연쇄 종료를 검사한다.
 - [방 발신자 모델](room_sender.md)은 #1743의 발신자 표시, 소유자 자동 실행 분기, 승인 권한을 분리한다.
 - [개인 계정 모델](personal_access.md)은 #1999의 철회 후 응답, 승인 중복 사용과 웹 로그인 인계를 검사한다.
+- `src/bin/workflow_predicate_model.rs`: 봇 워크플로 조건식 8종(`equals`·`not_equals`·`gt`·`gte`·`lt`·`lte`·`exists`·`non_empty`)의 작성·조회·실행 진리표와 역변이 10종(`M1`·`M2`·`M3`·`M4a`·`M4b`·`M5`·`M6a`·`M6b`·`M7`·`M8`) 모델(#2332, M15)이다.
+- `workflow_predicate_output.txt`: `workflow_predicate_model`의 출력이다.
 - `coverage.tsv`: 등록된 모델의 `sync_commit`, 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트 기록을 담는 기계 판독 커버리지 사이드카다.
 - `src/bin/check_model_drift.rs`: 외부 크레이트 0개의 순수 Rust 드리프트 점검기다(`coverage.tsv` 검증 및 `git diff --name-only <sync_commit>..HEAD` 기반 `"verification drift vs. code change"` 검출).
 
@@ -54,6 +56,7 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin project_materi
 cargo run --locked --release --manifest-path design/model/Cargo.toml --bin room_delivery_model | diff -u - design/model/room_delivery_output.txt
 cargo run --release --manifest-path design/model/Cargo.toml --bin room_sender_model | diff -u - design/model/room_sender_output.txt
 cargo run --release --manifest-path design/model/Cargo.toml --bin personal_access_model | diff -u - design/model/personal_access_output.txt
+cargo run --release --manifest-path design/model/Cargo.toml --bin workflow_predicate_model | diff -u - design/model/workflow_predicate_output.txt && echo SAME
 cargo run --manifest-path design/model/Cargo.toml --bin check_model_drift
 ```
 
@@ -439,6 +442,18 @@ cargo run --release --manifest-path design/model/Cargo.toml --bin worktree_retir
 - **검증 결과 (`worktree_retirement_output.txt`)**: `provenance` 27상태·43전이, `retirement` 23,425상태·60,916전이, `ttl_order` 101상태·126전이, 반례 0, 도달 가능성 4/4(`clean_auto`, `clean_ttl`, `ext_preserve`, `manual_ok`), 변이 검출 36/36, 성질 19/19(`P1`–`P2`, `A1`–`A2`, `F1`, `T1`–`T2`, `M1`, `S1`–`S6`, `R1`–`R2`, `L1`–`L3`).
 - **원자성 가정 및 모델 범위 밖**: `delete_verified` 단일 전이는 이동 격리 후 재검증(`MovedWorktree::finish`) 절차를 전제한다. `server_create_start`의 `CREATED_FP = FS` 동시 설정은 생성 직후 `.git` gitdir 대조와 서버 내부 생성 핸들로 초기 지문을 원자적으로 캡처한다는 가정을 전제한다. `ttl_order`의 `advance_keyset_page_past_open_pr`와 `defer_refused_prefix_via_backoff` 전이는 열린 PR과 실행 거절 행을 현재 순회의 미처리 집합에서 제외해 뒤의 적격 후보에 도달하는 규칙을 추상화한다. `CONTRACTS.md` §49.3은 `worktree_retire_state = 'pending'`인 유한한 점검 집합과 `ORDER BY updated_at, id` 페이지 조회로 이 규칙을 구현한다. SQLite 인덱스 선택, 점검 결과의 영속화, 혼합 선행 행, 데몬 재시작과 순회 중 새로 적격이 된 행의 처리는 #2325 DB 시험과 #2326 서버 통합 시험에서 검증한다. 개별 파일 단위 unlink 경합, `af` 결속 세션 `409 af_worktree_forbidden`, 요청 JSON 위조 필드 파싱, 외부 열린 파일 핸들·하위 저장소/서브모듈 시스템 콜 검사는 #2325 DB · #2326 서버 통합 시험과 #2327 실서버 E2E가 검증한다.
 
+## 워크플로 조건식 진리표·역변이 모델 (`workflow_predicate_model`, #2332, M15)
+
+`workflow_predicate_model`은 봇 워크플로의 조건식 8종을 검증한다. 작성, 수정, 미리보기, 실행 시작, 인계 재개에서 같은 정의 검증 규칙을 적용한다. 누락된 키와 명시한 `null`을 구분한다. 실행 입력 오류가 검사 통과나 분기 이동을 만들지 않는지 확인한다. 정의 검증 1,280개와 실행 평가 728개를 탐색하고 역변이 10개를 검출한다.
+
+```sh
+cargo run --release --manifest-path design/model/Cargo.toml --bin workflow_predicate_model
+cargo run --release --manifest-path design/model/Cargo.toml --bin workflow_predicate_model -- --trace
+```
+
+- **검증 결과 (`workflow_predicate_output.txt`)**: 작성 기본 행렬 128개(유효 18, 거절 110, 불일치 0), 작성·조회 조합 1,280개(`create`/`patch` 512: 유효 72·거절 440, `dry_run`/`start`/`resume` 768: 유효 108·거절 660, 합계 유효 180·거절 1,100, 불일치 0 — 탐색 종결 상태 수와 일치), 실행 조합 728개(입력 오류 128, 기대 결과 불일치 0 — 탐색 종결 상태 수와 일치), 구조 오류 거절 10/10·정상 구조 허용 3/3. 정상 설계 반례 0(`design_authoring_entry` 3,985상태·3,984전이, `design_runtime` 2,185상태·2,184전이, `design_direct_eval` 25상태·24전이, `design_runtime_numstr` 25상태·24전이), 역변이 10/10 검출(`M1`, `M2`, `M3` 3진입점, `M4a` 및 직접 평가, `M4b`, `M5`, `M6a`, `M6b` 작성·실행, `M7`, `M8`), 성질 `P1`–`P10` 독립 고정 진리표 검사(전 성질 검출 확인).
+- **구현 동기화 상태**: `coverage.tsv`의 `sync_commit` `bf56d0b5d`는 #2333–#2335 B안 구현 전 기준점이다. #2333(`af-desk-db`)·#2334(`af-desk-server`)·#2335(`app/packages/contracts`·`app/apps/web`) 병합 후 일치 검증 커밋 SHA로 `sync_commit`을 갱신한다.
+
 ## 전체 모델 커버리지 기록 (`coverage.tsv`) 및 드리프트 점검 (`check_model_drift`)
 
 `design/model/coverage.tsv`가 등록된 모델 바이너리(`design/model/src/bin/*_model.rs`)에 대한 `sync_commit`, 로컬 커버 대상 파일·함수, 외부 저장소(`external_repo:`) 경계, 인지된 드리프트(있을 경우)를 단일 진실 원천으로 기록한다.
@@ -471,6 +486,7 @@ cargo test --manifest-path design/model/Cargo.toml --bin check_model_drift
 | `room_sender_model` | `a209a7c74` | #1743 [방 발신자](room_sender.md). §39.6 확정 구현(`room_sender.rs`·`room_summary.rs`·`bots_platform.rs`)에 맞춰 `Normalize` 보정 소유자 보류(`held=96`)·명시 재개(`owner_branches=72`, 변이 21/21)를 모델에 반영했다. |
 | `personal_access_model` | `a209a7c74` | #1999·#2006·#2009·#2010·#2011 `bot_workflows/personal.rs`·`connectors.rs`·`personal_connections/*`·`personal_oauth.rs`·`browser_live/{mod.rs,handoff.rs,handoff_state.rs}`·`routes_batch3/personal_management.rs`를 `coverage.tsv`에 등록하고 대조했다. |
 | `worktree_retirement_model` | `1ac441649` | #2324 (#2323) 구현 전 기준점(#2325·#2326 병합 후 일치 검증 SHA와 신규 심볼로 `sync_commit`을 갱신). `worktree_retirement_output.txt`: `provenance` 27상태·43전이, `retirement` 23,425상태·60,916전이, `ttl_order` 101상태·126전이, 반례 0, 도달 가능성 4/4, 변이 36/36, 성질 19/19. |
+| `workflow_predicate_model` | `bf56d0b5d` | #2332 (#2323, M15) B안 구현 전 기준점(#2333–#2335 병합 후 일치 검증 SHA로 `sync_commit`을 갱신). `workflow_predicate_output.txt`: 작성·조회 1,280개(유효 180·거절 1,100·불일치 0), 실행 728개(입력 오류 128·불일치 0), 구조 거절 10/10·허용 3/3, 정상 설계 반례 0, 역변이 10/10 검출(`P1`–`P10`). |
 
 ## Rust 모델(pstack) 작성·유지 절차
 

@@ -839,6 +839,8 @@ card_state(req, run):
 
 §33.1의 개별 자식 멈춤은 Desk HTTP 응답만 추가한다. 기존 실행 명령과 종료 코드는 유지한다.
 
+§26.1의 봇 워크플로 조건식 오류는 Desk DB/HTTP 실행 기록에만 적용한다. 정의 검증 실패는 HTTP `400 invalid_workflow_definition`으로 거절하고 실행이나 인계 소비를 진행하지 않는다. 실행 중 `check`의 거짓 결과는 `E_WORKFLOW_CHECK_FAILED`다. 실행 중 조건식 입력 오류(`PredicateError`)는 `E_WORKFLOW_PREDICATE_INVALID`, `E_WORKFLOW_PREDICATE_STATE_MISSING`, `E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER`로 구분해 해당 단계와 실행을 `failed`/`FAILED`로 기록한다. 기존 CLI 종료 코드는 유지한다.
+
 ---
 
 ## 12. 기한
@@ -1409,6 +1411,43 @@ gates:
   - **대화 vs 산출물(`DC1`):** 평문 응답은 `<home>/agentflow.db`의 지속 대화 메시지로 종결하며 `bot_run`, 산출물 행, `deliverable.sealed`를 생성하지 않는다(`required = 0` 가짜 보고서도 금지). 기존 세션 기록은 참조로 재사용하고 코딩 상태·승인 답·완료의 사본을 두지 않는다.
   - **L0 행동 단위 게이팅(`DC2`):** L0는 모델 호출 전체를 차단하지 않는다. 활성 봇의 일반 대화와 허용된 읽기는 가능하며, 호스트는 제안된 도구 호출마다 닫힌 `ActionClass`와 현재 정책을 적용한다. 팩 설치 불변식(`L0`, 미바인딩, 활성 기능 0, 루틴 일시정지, `scriptsInert: true`, 내장 검증 스킬 한정 자동 핀, 스타터 자동 제출 금지)은 보존한다.
   - **다중 프로젝트 봇·스킬(`DC3`):** 봇과 기본 스킬 핀은 여러 프로젝트에서 재사용하고 요청 대상은 호출별로 해석한다(`bots`와 `bot_skills`에 `project_id`를 추가하지 않는다). 호스트는 인증된 대화에 최소 등록 카탈로그를 제공하고 별도의 열람권 범위에서 상태·파일을 읽어 주며, 카탈로그는 설치 capability, 파일 열람권, 위임권을 부여하지 않는다.
+
+#### 봇 워크플로 조건식의 검증과 실행 (#2332, M15)
+
+`check`와 `decide_rule`은 같은 조건식 규칙을 사용한다.
+조건식은 `stateKey`, `op`, 연산자가 허용하는 `expected`만 받는다.
+`stateKey`는 공백을 제외한 길이가 1~128자인 문자열이다.
+알 수 없는 키와 연산자를 거절한다. `expected`의 누락과 명시한 JSON `null`을 구분한다.
+
+| 연산자 | 정의의 `expected` | 실제 상태 키 누락 | 실제값 `null` | 그 밖의 실제값 |
+|---|---|---|---|---|
+| `equals` | 필수, JSON `null` 허용 | 입력 오류 | 기대값이 `null`이면 참, 아니면 거짓 | JSON 값이 같으면 참 |
+| `not_equals` | 필수, JSON `null` 허용 | 입력 오류 | 기대값이 `null`이면 거짓, 아니면 참 | JSON 값이 다르면 참 |
+| `gt` | 유한 JSON 숫자 필수 | 입력 오류 | 입력 오류 | 숫자끼리 `>` |
+| `gte` | 유한 JSON 숫자 필수 | 입력 오류 | 입력 오류 | 숫자끼리 `>=` |
+| `lt` | 유한 JSON 숫자 필수 | 입력 오류 | 입력 오류 | 숫자끼리 `<` |
+| `lte` | 유한 JSON 숫자 필수 | 입력 오류 | 입력 오류 | 숫자끼리 `<=` |
+| `exists` | 금지 | 거짓 | 거짓 | 참 |
+| `non_empty` | 금지 | 거짓 | 거짓 | 공백 제거 후 비어 있지 않은 문자열 또는 원소가 있는 배열·객체만 참 |
+
+숫자 비교에 문자열·불리언·배열·객체가 들어오면 입력 오류로 처리한다.
+문자열을 숫자로 바꾸지 않는다.
+동등 비교에서 양쪽 모두 유한 JSON 숫자면 기존 `bot_workflows.rs` 규칙에 따라 숫자 값 동등성(`f64::EPSILON` 오차 이내)으로 비교한다(예: `1`과 `1.0`은 같음).
+동등 비교에서는 `false`, `0`, `""`, `[]`, `{}`를 각각 독립적인 JSON 값으로 비교한다.
+
+생성·수정은 최종 정의 전체를 검증한다.
+미리보기·실행 시작·인계 재개도 저장한 정의 전체를 같은 규칙으로 검증한다.
+기존 정의의 누락값을 `null`로 채우지 않는다.
+정의가 잘못되면 `400 invalid_workflow_definition`으로 거절한다.
+거절한 요청은 실행을 만들거나 인계를 소비하거나 후속 작업을 수행하지 않는다.
+
+실행 중 조건식 평가 결과는 `Result<bool, PredicateError>`로 구분한다.
+`PredicateError` 오류 코드는 `E_WORKFLOW_PREDICATE_INVALID`(잘못된 정의가 평가에 도달), `E_WORKFLOW_PREDICATE_STATE_MISSING`(동등·숫자 비교에서 필수 `stateKey` 누락), `E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER`(숫자 비교의 실제값이 유한 JSON 숫자가 아님)다.
+`check`는 참일 때만 통과한다. 거짓이면 `E_WORKFLOW_CHECK_FAILED`로 실패한다.
+`decide_rule`은 참이면 `thenNextIndex`, 거짓이면 `elseNextIndex`로 이동한다.
+입력 오류가 발생하면 해당 단계는 `failed`, 실행은 `FAILED`로 기록한다.
+오류가 발생한 단계의 출력 상태, 완료 수와 현재 인덱스는 변경하지 않는다.
+입력 오류로 다음 단계나 어느 분기로도 이동하지 않는다.
 
 ### 26.2 Outer-Loop 코딩 위임과 승인 CAS (`M-01`, `M-02`, `M-03`, `M-04`, `M-06`, `M-08`)
 
@@ -3203,6 +3242,13 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-22 · #2332 봇 워크플로 조건식의 누락값과 입력 오류 구분
+
+§11과 §26.1에 조건식 8종의 작성·실행 규칙, `PredicateError` 오류 코드 3종(`E_WORKFLOW_PREDICATE_INVALID`, `E_WORKFLOW_PREDICATE_STATE_MISSING`, `E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER`), 숫자 동등성(`f64::EPSILON`, `1`과 `1.0` 동일)을 추가했다.
+`not_equals`가 누락된 기대값이나 상태 키를 참으로 처리하는 문제를 막는다.
+기존 정의도 미리보기·시작·재개 전에 다시 검증한다.
+영향 범위는 #2333, #2334, #2335다.
 
 ### 2026-12-22 · #2328 (#2323) 일반 워크플로 `delegate_af` 대기 및 완료 검증
 

@@ -1,0 +1,46 @@
+워크플로 조건식 진리표·역변이 모델 (#2332, M15)
+
+[정상 설계]
+design_authoring_entry                       상태     3985  전이      3984  반례 0
+design_runtime                               상태     2185  전이      2184  반례 0
+design_direct_eval                           상태       25  전이        24  반례 0
+design_runtime_numstr                        상태       25  전이        24  반례 0
+
+[행렬·구조 검증]
+작성 기본 행렬: 128 (유효 18, 거절 110, 불일치 0)
+작성·조회 조합: 1280 (create/patch 512: 유효 72·거절 440, dry_run/start/resume 768: 유효 108·거절 660, 합계 유효 180·거절 1100, 불일치 0)
+실행 조합: 728 (입력 오류 128, 기대 결과 불일치 0)
+구조 오류 거절 검사: 10/10, 정상 구조 허용 검사: 3/3
+
+[역변이 10/10]
+M1 eq_drop_expected_required                 상태     4001  전이      4030  반례: P1, P10, P4, P8, P9
+    성질별 반례 수: P1=1 P2=0 P3=0 P4=1 P5=0 P6=0 P7=0 P8=1 P9=1 P10=1  순환=0
+M2 drop_key_allowlist                        상태     4129  전이      4488  반례: P1, P2, P4
+    성질별 반례 수: P1=1 P2=1 P3=0 P4=1 P5=0 P6=0 P7=0 P8=0 P9=0 P10=0  순환=0
+M3[dry_run]                                  상태      769  전이       780  반례: P3, P4
+    성질별 반례 수: P1=0 P2=0 P3=1 P4=1 P5=0 P6=0 P7=0 P8=0 P9=0 P10=0  순환=0
+M3[start]                                    상태      849  전이       872  반례: P10, P3, P4, P8, P9
+    성질별 반례 수: P1=0 P2=0 P3=1 P4=1 P5=0 P6=0 P7=0 P8=1 P9=1 P10=1  순환=0
+M3[resume]                                   상태      849  전이       872  반례: P10, P3, P4, P8, P9
+    성질별 반례 수: P1=0 P2=0 P3=1 P4=1 P5=0 P6=0 P7=0 P8=1 P9=1 P10=1  순환=0
+M4a not_equals_missing_expected_true         상태     3993  전이      4014  반례: P1, P10, P4, P8, P9
+    성질별 반례 수: P1=1 P2=0 P3=0 P4=1 P5=0 P6=0 P7=0 P8=1 P9=1 P10=1  순환=0
+M4a[direct] not_equals_missing_exp           상태       25  전이        32  반례: P10, P4, P8, P9
+    성질별 반례 수: P1=0 P2=0 P3=0 P4=1 P5=0 P6=0 P7=0 P8=1 P9=1 P10=1  순환=0
+M4b not_equals_missing_actual_true           상태     2185  전이      2264  반례: P10, P5, P8, P9
+    성질별 반례 수: P1=0 P2=0 P3=0 P4=0 P5=1 P6=0 P7=0 P8=1 P9=1 P10=1  순환=0
+M5 error_as_false                            상태     2185  전이      2632  반례: P10, P5, P6, P8, P9
+    성질별 반례 수: P1=0 P2=0 P3=0 P4=0 P5=1 P6=1 P7=0 P8=1 P9=1 P10=1  순환=0
+M6a numeric_null_as_zero                     상태     2185  전이      2214  반례: P10, P6, P8, P9
+    성질별 반례 수: P1=0 P2=0 P3=0 P4=0 P5=0 P6=1 P7=0 P8=1 P9=1 P10=1  순환=0
+M6b numeric_allow_string_expected            상태     4017  전이      4116  반례: P1, P10, P4, P6, P8, P9
+    성질별 반례 수: P1=1 P2=0 P3=0 P4=1 P5=0 P6=1 P7=0 P8=1 P9=1 P10=1  순환=0
+M6b[runtime] numeric_allow_string_actual     상태       25  전이        54  반례: P10, P6, P8, P9
+    성질별 반례 수: P1=0 P2=0 P3=0 P4=0 P5=0 P6=1 P7=0 P8=1 P9=1 P10=1  순환=0
+M7 unary_allow_expected                      상태     4081  전이      4320  반례: P1, P10, P4, P8, P9
+    성질별 반례 수: P1=1 P2=0 P3=0 P4=1 P5=0 P6=0 P7=0 P8=1 P9=1 P10=1  순환=0
+M8 unary_missing_key_error                   상태     2185  전이      2188  반례: P7
+    성질별 반례 수: P1=0 P2=0 P3=0 P4=0 P5=0 P6=0 P7=1 P8=0 P9=0 P10=0  순환=0
+
+역변이 검출: 10/10
+결과: 기대대로
