@@ -1097,13 +1097,24 @@ describe("WF-3 Web Workflow & Schedule UI", () => {
       target: { value: "2" },
     });
 
+    fireEvent.change(screen.getByTestId("workflow-add-step-kind"), {
+      target: { value: "ask_owner" },
+    });
+    fireEvent.click(screen.getByTestId("workflow-add-step-btn"));
+    expect((within(movedGate).getByTestId("workflow-then-next") as HTMLSelectElement).value).toBe(
+      "3",
+    );
+    expect((within(movedGate).getByTestId("workflow-else-next") as HTMLSelectElement).value).toBe(
+      "3",
+    );
+
     fireEvent.click(screen.getByTestId("workflow-save-btn"));
     await waitFor(() => expect(savedBodies).toHaveLength(1));
     const savedSteps = savedBodies[0]?.steps as Array<{
       thenNextIndex?: number;
       elseNextIndex?: number;
     }>;
-    expect(savedSteps[1]?.thenNextIndex).toBe(2);
-    expect(savedSteps[1]?.elseNextIndex).toBe(2);
+    expect(savedSteps[1]?.thenNextIndex).toBe(3);
+    expect(savedSteps[1]?.elseNextIndex).toBe(3);
   });
 });

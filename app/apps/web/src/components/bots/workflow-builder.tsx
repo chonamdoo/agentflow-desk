@@ -1501,10 +1501,12 @@ function SingleBotWorkflowBuilder({
                 type="button"
                 data-testid="workflow-add-step-btn"
                 onClick={() =>
-                  setStepsDraft((prev) => [
-                    ...prev,
-                    createDefaultStepDraft(activeStepKind, prev.length),
-                  ])
+                  setStepsDraft((prev) =>
+                    reconcileDecideRuleTargets(prev, [
+                      ...prev,
+                      createDefaultStepDraft(activeStepKind, prev.length),
+                    ]),
+                  )
                 }
                 className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
               >

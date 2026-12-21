@@ -30,7 +30,16 @@ const flow = (botId: string, name: string) => ({
   version: 1,
   trigger: { type: "manual" },
   skillIds: [],
-  definition: { steps: [{ kind: "check", stepName: "c", outputKey: "c" }] },
+  definition: {
+    steps: [
+      {
+        kind: "check",
+        stepName: "c",
+        predicate: { stateKey: "ready", op: "equals", expected: true },
+        outputKey: "c",
+      },
+    ],
+  },
 });
 
 const waitingRun = {
