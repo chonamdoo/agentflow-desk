@@ -12783,10 +12783,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenSetupView => {
-                self.center_mode = CenterMode::Setup;
-                self.setup_state.loading = true;
-                self.setup_state.error_message = None;
-                self.setup_state.notice_message = None;
+                open_setup_view(&mut self.setup_state, &mut self.center_mode);
                 self.backend.fetch_setup_status(generation, true);
                 self.sync_sidebar_selection(cx);
                 cx.notify();
@@ -12802,10 +12799,7 @@ impl DeskApp {
                     let setup_unready = provider_id.trim().is_empty()
                         || self.setup_unready_for_provider(&provider_id);
                     if setup_unready {
-                        self.center_mode = CenterMode::Setup;
-                        self.setup_state.loading = true;
-                        self.setup_state.error_message = None;
-                        self.setup_state.notice_message = None;
+                        open_setup_view(&mut self.setup_state, &mut self.center_mode);
                         self.backend.fetch_setup_status(generation, true);
                         self.sync_sidebar_selection(cx);
                     } else {
@@ -15309,8 +15303,7 @@ impl DeskApp {
             }
             CenterMode::Setup => {
                 let generation = self.quota_connection_generation.load(Ordering::Acquire);
-                self.setup_state.loading = true;
-                self.setup_state.error_message = None;
+                begin_setup_refresh(&mut self.setup_state);
                 self.backend.fetch_setup_status(generation, true);
             }
             CenterMode::WorkspaceEmpty => {}
@@ -22875,21 +22868,47 @@ fn plan_provider_login_terminal_action(
     }
 }
 
-fn is_recovery_banner_message(message: Option<&str>) -> bool {
-    use setup_recovery::{RECOVERED, REJECTED};
-
-    matches!(message, Some(RECOVERED | REJECTED))
-}
-
 fn begin_setup_refresh(state: &mut SetupViewState) {
     state.loading = true;
+    let status_completed = state
+        .status
+        .as_ref()
+        .is_some_and(desk_protocol::SetupStatusResponse::is_completed);
+    let complete = state.settings_setup_completed || status_completed;
     let preserve_recovery = state.recovery.is_some()
-        && !state.settings_setup_completed
-        && is_recovery_banner_message(state.error_message.as_deref());
+        && !complete
+        && setup_recovery::is_banner_message(state.error_message.as_deref());
     if !preserve_recovery {
         state.error_message = None;
     }
     state.notice_message = None;
+}
+
+fn open_setup_view(state: &mut SetupViewState, center_mode: &mut CenterMode) {
+    *center_mode = CenterMode::Setup;
+    begin_setup_refresh(state);
+}
+
+fn evaluate_startup_setup_entry(
+    state: &mut SetupViewState,
+    status: &desk_protocol::SetupStatusResponse,
+    registry: &desk_protocol::ProviderRegistry,
+    recovery_outcome: setup_recovery::ReconcileOutcome,
+    user_navigated_away: bool,
+) -> bool {
+    let already_evaluated = state.auto_entry_evaluated;
+    state.auto_entry_evaluated = true;
+    let recover_entry = !already_evaluated
+        && !user_navigated_away
+        && recovery_outcome == setup_recovery::ReconcileOutcome::Rejected;
+    recover_entry
+        || should_auto_enter_setup(
+            status,
+            registry,
+            state.settings_setup_completed,
+            already_evaluated,
+            user_navigated_away,
+        )
 }
 
 fn reconcile_setup_entry(
@@ -22899,48 +22918,14 @@ fn reconcile_setup_entry(
     store: Option<setup_recovery::Store>,
     user_navigated_away: bool,
 ) -> bool {
-    use setup_recovery::{RECOVERED, REJECTED, ReconcileOutcome};
-
     let complete = state.settings_setup_completed || status.is_completed();
-    let same_scope = state.recovery.is_some() && state.recovery == store;
-    state.recovery = store;
-    let outcome = match &state.recovery {
-        Some(store) => store.reconcile_outcome(complete),
-        None => ReconcileOutcome::NoRejection,
-    };
-    let recover_now = outcome == ReconcileOutcome::Rejected
-        && !state.auto_entry_evaluated
-        && !user_navigated_away;
-    match outcome {
-        ReconcileOutcome::Rejected => {
-            if !(same_scope && state.error_message.as_deref() == Some(REJECTED)) {
-                state.error_message = Some(RECOVERED.to_owned());
-            }
-        }
-        ReconcileOutcome::LockContention => {
-            let preserve_recovery = !complete
-                && same_scope
-                && is_recovery_banner_message(state.error_message.as_deref());
-            if !preserve_recovery {
-                state.error_message = None;
-            }
-        }
-        ReconcileOutcome::NoRejection | ReconcileOutcome::Error => {
-            state.error_message = None;
-        }
-    }
-    let enter = recover_now
-        || should_auto_enter_setup(
-            status,
-            registry,
-            state.settings_setup_completed,
-            state.auto_entry_evaluated,
-            user_navigated_away,
-        );
-    if outcome != ReconcileOutcome::LockContention || enter {
-        state.auto_entry_evaluated = true;
-    }
-    enter
+    let outcome = setup_recovery::refresh_banner(
+        &mut state.recovery,
+        &mut state.error_message,
+        store,
+        complete,
+    );
+    evaluate_startup_setup_entry(state, status, registry, outcome, user_navigated_away)
 }
 
 fn begin_setup_completion(state: &mut SetupViewState) {
