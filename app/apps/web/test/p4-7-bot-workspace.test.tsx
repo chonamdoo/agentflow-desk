@@ -567,14 +567,16 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     expect(stopBtn.getAttribute("aria-label")).toBe("답변 멈추기");
     expect(within(botForm).queryByTestId("bot-run-submit-btn")).toBeNull();
     fireEvent.click(stopBtn);
+    expect(onToggleBotState).toHaveBeenCalledTimes(1);
     expect(onToggleBotState).toHaveBeenCalledWith("bot-chief", "paused");
 
-    const promptInput = screen.getByTestId("bot-run-prompt-input");
+    const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    expect(promptInput.disabled).toBe(true);
     fireEvent.change(promptInput, { target: { value: "후속 질문" } });
-    expect(within(botForm).queryByTestId("bot-run-stop-btn")).toBeNull();
-    expect(within(botForm).getByTestId("bot-run-submit-btn")).toBeTruthy();
+    expect(promptInput.value).toBe("");
+    expect(within(botForm).getByTestId("bot-run-stop-btn")).toBeTruthy();
+    expect(within(botForm).queryByTestId("bot-run-submit-btn")).toBeNull();
 
-    fireEvent.change(promptInput, { target: { value: "" } });
     rerender(
       <BotWorkspace
         bots={[SAMPLE_BOTS[1] as BotRosterItem]}
@@ -595,6 +597,17 @@ describe("P4-7 BotWorkspace & BotCardView", () => {
     const streamingCard = screen.getByTestId("bot-chat-streaming-card");
     expect(within(streamingCard).queryByRole("button", { name: /멈추기|Stop/i })).toBeNull();
     expect(within(botForm).getByTestId("bot-run-stop-btn")).toBeTruthy();
+    expect(promptInput.disabled).toBe(false);
+
+    fireEvent.change(promptInput, { target: { value: "후속 질문" } });
+    expect(promptInput.value).toBe("후속 질문");
+    expect(within(botForm).queryByTestId("bot-run-stop-btn")).toBeNull();
+    expect(within(botForm).getByTestId("bot-run-submit-btn")).toBeTruthy();
+
+    fireEvent.change(promptInput, { target: { value: "" } });
+    expect(promptInput.value).toBe("");
+    expect(within(botForm).getByTestId("bot-run-stop-btn")).toBeTruthy();
+    expect(within(botForm).queryByTestId("bot-run-submit-btn")).toBeNull();
 
     rerender(
       <BotWorkspace
