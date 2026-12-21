@@ -335,6 +335,7 @@ class ProjectSessionViewModel internal constructor(
     )
     private var nextSendId: Long = 0L
     private var activeSendId: Long? = null
+    private var interruptGeneration: Long = 0L
     private var loadGeneration: Long = 0L
     private var lastProgressTurnId: String? = null
     private val terminalTurnIds = ArrayDeque<String>()
@@ -701,7 +702,6 @@ class ProjectSessionViewModel internal constructor(
                                 mutableState.value = mutableState.value.copy(
                                     liveProgressLabel = null,
                                     turnStartedAtEpochMs = null,
-                                    isInterrupting = false,
                                 )
                             }
                             loadInternal(
@@ -719,7 +719,6 @@ class ProjectSessionViewModel internal constructor(
                                 mutableState.value = mutableState.value.copy(
                                     liveProgressLabel = null,
                                     turnStartedAtEpochMs = null,
-                                    isInterrupting = false,
                                 )
                             }
                             loadInternal(
@@ -1475,38 +1474,49 @@ class ProjectSessionViewModel internal constructor(
         }
     }
 
-    fun interruptTurn() {
+    fun interruptTurn(expectedSessionId: String = mutableState.value.sessionId) {
         val current = mutableState.value
         val sid = current.sessionId
-        if (sid.isBlank() || current.isInterrupting) return
+        if (sid.isBlank() || sid != expectedSessionId || visibleSessionId != sid ||
+            current.isInterrupting || current.isSending || current.session?.isArchived == true ||
+            (current.session?.isActiveTurn != true && current.liveProgressLabel.isNullOrBlank())
+        ) return
+        val generation = ++interruptGeneration
+        val progressId = lastProgressTurnId
         mutableState.value = current.copy(isInterrupting = true, errorMessage = null)
         viewModelScope.launch {
-            repository.interruptSession(sid)
-                .onSuccess {
-                    if (mutableState.value.sessionId != sid) return@onSuccess
-                    lastProgressTurnId?.let(::recordTerminalTurn)
-                    lastProgressTurnId = null
-                    expectActivePollsRemaining = 0
-                    mutableState.value = mutableState.value.copy(
-                        isInterrupting = false,
-                        liveProgressLabel = null,
-                        turnStartedAtEpochMs = null,
-                        errorMessage = null,
-                    )
-                    if (visibleSessionId == sid) {
-                        loadInternal(sid, forcePoll = false, suppressFailureUi = mutableState.value.messages.isNotEmpty())
-                    }
+            val result = repository.interruptSession(sid)
+            val latest = mutableState.value
+            if (latest.sessionId != sid || generation != interruptGeneration || !latest.isInterrupting) return@launch
+            val error = result.exceptionOrNull()
+            if (error is CancellationException) throw error
+            val status = result.getOrNull()
+            val inactive = status == "idle" || status == "interrupted" || status == "stopped"
+            val sameTurn = progressId == lastProgressTurnId && current.turnStartedAtEpochMs == latest.turnStartedAtEpochMs
+            val failure = error?.message ?: if (error != null) "실행을 중단하지 못했습니다" else null
+            mutableState.value = if (inactive && sameTurn) {
+                progressId?.let(::recordTerminalTurn)
+                lastProgressTurnId = null
+                expectActivePollsRemaining = 0
+                latest.copy(
+                    isInterrupting = false,
+                    liveProgressLabel = null,
+                    turnStartedAtEpochMs = null,
+                    errorMessage = null,
+                )
+            } else {
+                latest.copy(isInterrupting = false, errorMessage = failure)
+            }
+            if (visibleSessionId == sid) {
+                val notice = when {
+                    failure != null -> failure
+                    !inactive || !sameTurn -> "중단 결과를 확인하고 있습니다."
+                    status == "idle" -> "서버에서 이 대화의 대기 상태를 확인했습니다. 파일 변경 여부는 확인되지 않았습니다."
+                    else -> "서버에서 이 대화의 작업 중단을 확인했습니다. 파일 변경 여부는 확인되지 않았습니다."
                 }
-                .onFailure { error ->
-                    if (error is CancellationException) throw error
-                    if (mutableState.value.sessionId != sid) return@onFailure
-                    val msg = error.message ?: "실행을 중단하지 못했습니다"
-                    mutableState.value = mutableState.value.copy(
-                        isInterrupting = false,
-                        errorMessage = msg,
-                    )
-                    effectChannel.trySend(msg)
-                }
+                effectChannel.trySend(notice)
+                loadInternal(sid, forcePoll = false, suppressFailureUi = latest.messages.isNotEmpty())
+            }
         }
     }
 
@@ -3049,7 +3059,6 @@ class ProjectSessionViewModel internal constructor(
             session = mergedSession,
             messages = detail.messages,
             isLoading = false,
-            isInterrupting = if (turnActive) current.isInterrupting else false,
             liveProgressLabel = if (turnActive) current.liveProgressLabel else null,
             turnStartedAtEpochMs = resolvedTurnStart,
             errorMessage = null,

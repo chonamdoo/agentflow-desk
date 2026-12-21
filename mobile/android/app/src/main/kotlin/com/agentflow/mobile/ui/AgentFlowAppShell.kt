@@ -810,7 +810,7 @@ fun AgentFlowAppShell(
                         onAttachmentError = projectSessionViewModel::reportAttachmentError,
                         onSendMessage = projectSessionViewModel::sendMessage,
                         onChoiceSelected = projectSessionViewModel::submitChoice,
-                        onInterrupt = projectSessionViewModel::interruptTurn,
+                        onInterrupt = { projectSessionViewModel.interruptTurn(key.sessionId) },
                         onLoadModels = projectSessionViewModel::loadModels,
                         onSelectModel = projectSessionViewModel::selectModel,
                         onRetry = {

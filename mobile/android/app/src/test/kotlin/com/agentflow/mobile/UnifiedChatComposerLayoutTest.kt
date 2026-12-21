@@ -446,7 +446,7 @@ class UnifiedChatComposerLayoutTest {
     @Test
     fun projectSessionActiveTurnHasSingleStopButtonStrictlyInComposerAt360dp() {
         composeRule.mainClock.autoAdvance = false
-        val state = ProjectSessionUiState(
+        var state by mutableStateOf(ProjectSessionUiState(
             projectName = "AgentFlow",
             sessionId = "sess-1",
             session = ProjectSessionSummary(
@@ -456,9 +456,11 @@ class UnifiedChatComposerLayoutTest {
                 status = "running",
             ),
             liveProgressLabel = "작업 중",
-        )
+        ))
         var darkTheme by mutableStateOf(true)
         var interruptClicks = 0
+        var sends = 0
+        var offline by mutableStateOf(false)
         composeRule.setContent {
             AgentFlowTheme(darkTheme = darkTheme) {
                 Box(modifier = Modifier.width(360.dp).height(760.dp)) {
@@ -468,7 +470,8 @@ class UnifiedChatComposerLayoutTest {
                         estopActive = false,
                         hostMode = HostMode.NORMAL,
                         onEditInput = {},
-                        onSendMessage = {},
+                        isOffline = offline,
+                        onSendMessage = { sends += 1 },
                         onInterrupt = { interruptClicks += 1 },
                         onLoadModels = { Result.success(emptyList()) },
                         onSelectModel = {},
@@ -493,9 +496,35 @@ class UnifiedChatComposerLayoutTest {
             assertTrue((bounds.right - bounds.left).value >= 36f)
             assertTrue((bounds.bottom - bounds.top).value >= 36f)
             assertTrue("stop button must sit inside bottom composer (top=${bounds.top.value})", bounds.top.value > 500f)
+            val before = interruptClicks
             stopNode.performClick()
             pumpFrames()
+            composeRule.onNodeWithText("이 대화의 작업을 모두 중단할까요?").assertIsDisplayed()
+            composeRule.onNodeWithText("대기 중인 요청과 하위 작업", substring = true).assertIsDisplayed()
+            composeRule.onNodeWithText("취소").performClick()
+            pumpFrames()
+            assertEquals(before, interruptClicks)
+            assertEquals(0, sends)
+            stopNode.performClick()
+            pumpFrames()
+            composeRule.onNodeWithText("이 대화 작업 중단").performClick()
+            pumpFrames()
+            assertEquals(before + 1, interruptClicks)
         }
+        composeRule.onNodeWithContentDescription("멈추기").performClick()
+        pumpFrames()
+        state = state.copy(sessionId = "sess-2", session = state.session?.copy(sessionId = "sess-2"))
+        pumpFrames()
+        composeRule.onNodeWithText("이 대화 작업 중단").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("멈추기").performClick()
+        pumpFrames()
+        offline = true
+        pumpFrames()
+        composeRule.onNodeWithText("이 대화 작업 중단").assertDoesNotExist()
+        offline = false
+        pumpFrames()
+        composeRule.onNodeWithText("이 대화 작업 중단").assertDoesNotExist()
+        assertEquals(0, sends)
         assertEquals(2, interruptClicks)
     }
 

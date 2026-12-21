@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -125,7 +127,7 @@ fun ProjectSessionScreen(
     onAttachmentError: (String) -> Unit = {},
     onSendMessage: () -> Unit,
     onChoiceSelected: (String) -> Unit = {},
-    onInterrupt: () -> Unit = {},
+    onInterrupt: (() -> Unit)? = null,
     onLoadModels: suspend (String) -> Result<List<ChatModelOption>>,
     onSelectModel: (ChatModelOption?) -> Unit,
     onRetry: () -> Unit,
@@ -153,6 +155,41 @@ fun ProjectSessionScreen(
     val canSendRole = lockReason == null
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
+    val canInterrupt = canSendRole && isTurnActive && !state.isInterrupting &&
+        state.sessionId.isNotBlank() && session?.isArchived != true && onInterrupt != null
+    var confirmingInterrupt by remember(state.sessionId, state.turnStartedAtEpochMs, canInterrupt) {
+        mutableStateOf(false)
+    }
+    if (canInterrupt && confirmingInterrupt) {
+        AlertDialog(
+            onDismissRequest = { confirmingInterrupt = false },
+            title = { Text("이 대화의 작업을 모두 중단할까요?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                    Text(
+                        text = session?.title?.takeIf { it.isNotBlank() } ?: state.sessionId,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    )
+                    Text("이 대화에서 실행 중이거나 대기 중인 요청과 하위 작업을 모두 멈춥니다. 이미 바뀐 파일은 되돌리지 않습니다.")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (confirmingInterrupt) {
+                        confirmingInterrupt = false
+                        onInterrupt?.invoke()
+                    }
+                }) {
+                    Text("이 대화 작업 중단", color = tokens.failed)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmingInterrupt = false }) { Text("취소") }
+            },
+        )
+    }
     val composerFocusRequester = remember(state.sessionId) { FocusRequester() }
     var lastFocusedRevision by rememberSaveable(state.sessionId) {
         mutableIntStateOf(state.starter.cursorToEndRevision)
@@ -343,7 +380,7 @@ fun ProjectSessionScreen(
                     }
                     val elapsedSeconds = ((nowMs - turnStartMs) / 1_000L).coerceAtLeast(0L)
                     val baseLabel = if (state.isInterrupting) {
-                        "중단 중…"
+                        "이 대화의 작업 중단 요청 중…"
                     } else {
                         state.liveProgressLabel?.takeIf { it.isNotBlank() } ?: "응답을 생성하고 있습니다…"
                     }
@@ -454,7 +491,7 @@ fun ProjectSessionScreen(
                 onSend = onSendMessage,
                 isRunning = isTurnActive,
                 isStopping = state.isInterrupting,
-                onStop = if (canSendRole && !state.isInterrupting) onInterrupt else null,
+                onStop = if (canInterrupt) ({ confirmingInterrupt = true }) else null,
                 onOpenPlus = { showAttachmentSheet = true },
                 modelTargetId = state.sessionId,
                 voiceContext = listOf(session?.projectId, scope),
