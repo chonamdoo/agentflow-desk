@@ -501,23 +501,71 @@ async fn capture_stage_frame(
     let Some(folder) = std::env::var_os("AF_GPUI_CAPTURE_DIR").map(PathBuf::from) else {
         return;
     };
-    let _ = std::fs::create_dir_all(&folder);
-    let _ = window.update(cx, |_, win, cx| {
-        win.observe_begin();
-        win.draw(cx).clear();
-        let _ = win.observe_take();
-        if let Ok((w, h, mut bytes)) = win.observe_render_image() {
-            for p in bytes.chunks_exact_mut(4) {
-                p.swap(0, 2);
+    std::fs::create_dir_all(&folder).unwrap_or_else(|err| {
+        panic!(
+            "capture_stage_frame({stage}): failed to create capture directory {}: {err}",
+            folder.display()
+        )
+    });
+    let (w, h, mut bytes, node_count) = window
+        .update(cx, |_, win, cx| {
+            win.draw(cx).clear();
+            win.observe_begin();
+            win.draw(cx).clear();
+            let nodes = win.observe_take();
+            let (w, h, bytes) = win.observe_render_image().unwrap_or_else(|| {
+                panic!(
+                    "capture_stage_frame({stage}): observe_render_image returned None (Metal render failed)"
+                )
+            });
+            (w, h, bytes, nodes.len())
+        })
+        .unwrap_or_else(|err| {
+            panic!("capture_stage_frame({stage}): window update failed: {err}")
+        });
+    assert!(
+        node_count > 0,
+        "capture_stage_frame({stage}): observed 0 layout nodes before capture"
+    );
+    assert!(
+        w > 0 && h > 0,
+        "capture_stage_frame({stage}): invalid captured dimensions {w}x{h}"
+    );
+    let expected_bytes = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .unwrap_or_else(|| {
+            panic!("capture_stage_frame({stage}): pixel buffer size overflow for {w}x{h}")
+        });
+    assert_eq!(
+        bytes.len(),
+        expected_bytes,
+        "capture_stage_frame({stage}): expected {expected_bytes} BGRA bytes for {w}x{h}, got {}",
+        bytes.len()
+    );
+    let mut first_rgb: Option<[u8; 3]> = None;
+    let mut has_distinct_rgb = false;
+    for pixel in bytes.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        if !has_distinct_rgb && pixel[3] != 0 {
+            let rgb = [pixel[0], pixel[1], pixel[2]];
+            match first_rgb {
+                None => first_rgb = Some(rgb),
+                Some(first) if first != rgb => has_distinct_rgb = true,
+                Some(_) => {}
             }
-            let _ = image::save_buffer(
-                folder.join(format!("{stage}.png")),
-                &bytes,
-                w,
-                h,
-                image::ColorType::Rgba8,
-            );
         }
+    }
+    assert!(
+        has_distinct_rgb,
+        "capture_stage_frame({stage}): captured {w}x{h} frame has fewer than two distinct nontransparent RGB pixels"
+    );
+    let out_path = folder.join(format!("{stage}.png"));
+    image::save_buffer(&out_path, &bytes, w, h, image::ColorType::Rgba8).unwrap_or_else(|err| {
+        panic!(
+            "capture_stage_frame({stage}): failed to save {} ({w}x{h}): {err}",
+            out_path.display()
+        )
     });
 }
 
