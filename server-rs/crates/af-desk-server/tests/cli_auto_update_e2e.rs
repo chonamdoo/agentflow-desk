@@ -339,7 +339,9 @@ impl AutoUpdateFx {
         for provider in SupportedProvider::ALL {
             mgr.set_opt_in_auto_update_override_for_test(
                 provider,
-                Some(self.supported_auto_update_providers.contains(&provider)),
+                self.supported_auto_update_providers
+                    .contains(&provider)
+                    .then_some(true),
             );
         }
         self.srv = Some(srv);
@@ -1898,7 +1900,7 @@ async fn real_official_lookup_pipeline_drives_24h_soak_auto_update_and_mobile_su
 
     fx.server()
         .provider_update_manager()
-        .set_opt_in_auto_update_override_for_test(SupportedProvider::Codex, Some(false));
+        .set_opt_in_auto_update_override_for_test(SupportedProvider::Codex, None);
 
     fx.server()
         .provider_update_manager()
