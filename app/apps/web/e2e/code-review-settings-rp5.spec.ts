@@ -59,53 +59,72 @@ function writeFakeProviderClis(binDir: string): { claudePath: string; codexPath:
     { mode: 0o755 },
   );
 
-  const codexDiscoveryResponse = JSON.stringify({
-    id: 2,
-    result: {
-      data: [
-        {
-          model: "gpt-5.4",
-          displayName: "GPT-5.4",
-          isDefault: true,
-          defaultReasoningEffort: "high",
-          supportedReasoningEfforts: [
-            { reasoningEffort: "low" },
-            { reasoningEffort: "medium" },
-            { reasoningEffort: "high" },
-          ],
-        },
+  const codexModels = [
+    {
+      model: "gpt-5.4",
+      displayName: "GPT-5.4",
+      isDefault: true,
+      defaultReasoningEffort: "high",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "low" },
+        { reasoningEffort: "medium" },
+        { reasoningEffort: "high" },
       ],
     },
-  });
-  const codexPath = join(binDir, "codex");
+  ];
+  const codexScriptPath = join(binDir, "codex.mjs");
   writeFileSync(
-    codexPath,
+    codexScriptPath,
     [
-      "#!/bin/sh",
-      'if [ "$1" = "--version" ]; then',
-      "  echo 'codex-cli 0.160.0'",
-      "  exit 0",
-      "fi",
-      'if [ "$1" = "login" ] && [ "$2" = "status" ]; then',
-      "  echo 'Logged in using ChatGPT'",
-      "  exit 0",
-      "fi",
-      'if [ "$1" = "app-server" ]; then',
-      "  while IFS= read -r line; do",
-      '    case "$line" in',
-      `      *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;`,
-      `      *'"method":"account/read"'*) echo '{"id":42,"result":{"account":{"type":"chatgpt","planType":"plus"}}}' ;;`,
-      `      *'"method":"model/list"'*) printf '%s\\n' '${codexDiscoveryResponse}'; exit 0 ;;`,
-      `      *) echo '{"id":3,"result":{}}' ;;`,
-      "    esac",
-      "  done",
-      "  exit 0",
-      "fi",
-      "exit 0",
+      'import { createInterface } from "node:readline";',
+      "const args = process.argv.slice(2);",
+      'if (args[0] === "--version") {',
+      '  console.log("codex-cli 0.160.0");',
+      "  process.exit(0);",
+      "}",
+      'if (args[0] === "login" && args[1] === "status") {',
+      '  console.log("Logged in using ChatGPT");',
+      "  process.exit(0);",
+      "}",
+      'if (args[0] !== "app-server") {',
+      "  process.exit(0);",
+      "}",
+      `const models = ${JSON.stringify(codexModels)};`,
+      "const out = (value) => console.log(JSON.stringify(value));",
+      "for await (const rawLine of createInterface({ input: process.stdin })) {",
+      "  const line = rawLine.trim();",
+      "  if (!line) continue;",
+      "  let msg;",
+      "  try {",
+      "    msg = JSON.parse(line);",
+      "  } catch {",
+      "    continue;",
+      "  }",
+      '  if (!msg || typeof msg !== "object" || Array.isArray(msg)) continue;',
+      '  const method = typeof msg.method === "string" ? msg.method : "";',
+      "  const id = msg.id;",
+      '  const hasId = (typeof id === "number" && Number.isFinite(id)) || typeof id === "string";',
+      '  if (!hasId || method === "initialized" || method.startsWith("notifications/")) continue;',
+      '  if (method === "initialize") {',
+      "    out({ id, result: {} });",
+      '  } else if (method === "account/read") {',
+      '    out({ id, result: { account: { type: "chatgpt", planType: "plus" } } });',
+      '  } else if (method === "model/list") {',
+      "    out({ id, result: { data: models } });",
+      "    break;",
+      "  } else if (method) {",
+      "    out({ id, result: {} });",
+      "  }",
+      "}",
       "",
     ].join("\n"),
-    { mode: 0o755 },
+    "utf8",
   );
+  const codexPath = join(binDir, "codex");
+  const codexCmd = [process.execPath, codexScriptPath]
+    .map((arg) => `'${arg.replaceAll("'", "'\\''")}'`)
+    .join(" ");
+  writeFileSync(codexPath, `#!/bin/sh\nexec ${codexCmd} "$@"\n`, { mode: 0o755 });
 
   return { claudePath, codexPath };
 }
