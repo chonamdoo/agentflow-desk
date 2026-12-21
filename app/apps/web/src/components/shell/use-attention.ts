@@ -1,10 +1,14 @@
 import type { Snapshot } from "@codeden/contracts";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { type CodeDenClient, useClient } from "@/lib/api";
+import {
+  fetchPendingToolApprovals,
+  pendingToolApprovalsKey,
+} from "@/components/thread/session-tool-approvals";
+import { type CodeDenClient, isMockMode, useClient } from "@/lib/api";
 import { createAttention } from "@/lib/attention/attention";
-import { attentionTarget } from "@/lib/attention/blocking";
+import { attentionTarget, nativeNotificationContent } from "@/lib/attention/blocking";
 import { chime } from "@/lib/attention/chime";
 import { createFaviconBadge } from "@/lib/attention/favicon";
 import {
@@ -15,6 +19,7 @@ import { createTitleFlasher } from "@/lib/attention/title";
 import { platform } from "@/lib/platform";
 import { snapshotKey, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
+import { useConnectionStore } from "@/stores/connection";
 import { dismissAttentionToast, showAttentionToast } from "./attention-toast";
 
 /** Whether the CodeDen tab is focused and visible, kept current. */
@@ -55,6 +60,19 @@ export function useAttention(): void {
   navigateRef.current = navigate;
   const { data } = useSnapshot();
   const focused = useWindowFocused();
+  const auth = useConnectionStore((s) => s.auth);
+  const accountScope = useConnectionStore((s) => s.accountScope);
+  const socket = useConnectionStore((s) => s.socket);
+  const connectionPeriod = useConnectionStore((s) => s.connectionPeriod);
+  const disconnected = useConnectionStore((s) => s.disconnected);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const approvalsQuery = useQuery({
+    queryKey: pendingToolApprovalsKey(),
+    queryFn: fetchPendingToolApprovals,
+    enabled: !isMockMode && auth !== "unauthorized",
+    retry: false,
+    refetchOnWindowFocus: true,
+  });
 
   const favicon = useMemo(() => createFaviconBadge(), []);
   const title = useMemo(() => createTitleFlasher(), []);
@@ -71,21 +89,91 @@ export function useAttention(): void {
           }),
         dismissToast: dismissAttentionToast,
         setFavicon: (active) => favicon.set(active),
+        setBadge: (count) => platform.setBadge(count),
         setTitle: (state) => title.update(state),
+        notify: (item) => {
+          const content = nativeNotificationContent(item);
+          platform.notify(content.title, {
+            body: content.body,
+            tag: item.id,
+            onClick: () => void navigateRef.current(attentionTarget(item)),
+          });
+        },
         canOfferNotifications: () => canOfferNotifications(platform.notificationPermission()),
       }),
     [client, favicon, title],
   );
 
+  const prevAccountScopeRef = useRef<string | null>(accountScope);
+  const prevAuthRef = useRef<string | null>(null);
+  const prevConnectionRef = useRef({
+    connectionPeriod,
+    disconnected,
+    hostInstanceId,
+    socket,
+  });
+
   useEffect(() => chime.installUnlock(), []);
 
   useEffect(() => {
-    if (data) attention.sync(data, focused);
-  }, [attention, data, focused]);
+    const accountChanged =
+      prevAccountScopeRef.current !== null && prevAccountScopeRef.current !== accountScope;
+    prevAccountScopeRef.current = accountScope;
+    const becameUnauthorized = prevAuthRef.current !== "unauthorized" && auth === "unauthorized";
+    prevAuthRef.current = auth;
+
+    const prev = prevConnectionRef.current;
+    const reconnectedSocket =
+      socket === "open" &&
+      (prev.socket !== "open" ? connectionPeriod > 0 : connectionPeriod > prev.connectionPeriod);
+    const recoveredDisconnect = prev.disconnected && !disconnected;
+    const hostChanged =
+      prev.hostInstanceId !== null &&
+      hostInstanceId !== null &&
+      prev.hostInstanceId !== hostInstanceId;
+    prevConnectionRef.current = { connectionPeriod, disconnected, hostInstanceId, socket };
+
+    if (auth === "unauthorized" || accountChanged) {
+      if (accountChanged || becameUnauthorized) {
+        attention.reset();
+        queryClient.removeQueries({ queryKey: pendingToolApprovalsKey() });
+      }
+      return;
+    }
+
+    if (reconnectedSocket || recoveredDisconnect || hostChanged) {
+      attention.reconcilePending();
+      if (!isMockMode) {
+        void queryClient.invalidateQueries({ queryKey: pendingToolApprovalsKey() });
+      }
+    }
+
+    if (!data) return;
+    attention.sync(data, focused, {
+      pendingToolApprovals: isMockMode ? undefined : approvalsQuery.data,
+      pendingToolApprovalsLoaded: isMockMode ? false : approvalsQuery.isSuccess,
+      pendingToolApprovalsUpdatedAt: isMockMode ? undefined : approvalsQuery.dataUpdatedAt,
+    });
+  }, [
+    accountScope,
+    approvalsQuery.data,
+    approvalsQuery.dataUpdatedAt,
+    approvalsQuery.isSuccess,
+    attention,
+    auth,
+    connectionPeriod,
+    data,
+    disconnected,
+    focused,
+    hostInstanceId,
+    queryClient,
+    socket,
+  ]);
 
   useEffect(
     () =>
       onLiveEvent((env) => {
+        if (useConnectionStore.getState().auth === "unauthorized") return;
         const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
         if (snap) attention.onEvent(env, snap);
       }),
@@ -94,9 +182,10 @@ export function useAttention(): void {
 
   useEffect(
     () => () => {
+      attention.reset();
       title.stop();
       favicon.set(false);
     },
-    [title, favicon],
+    [attention, title, favicon],
   );
 }
