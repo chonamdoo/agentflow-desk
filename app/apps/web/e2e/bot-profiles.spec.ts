@@ -64,6 +64,23 @@ test("all 16 bot presets persist across real server reads, theme changes and com
           expect(r.x).toBeGreaterThanOrEqual(0);
           expect(r.x + r.w).toBeLessThanOrEqual(width);
         }
+        const nlInput = modal.getByLabel("한 문장 설명");
+        const nlButton = modal.getByTestId("bot-nl-draft-btn");
+        await expect(nlInput).toBeVisible();
+        await expect(nlButton).toBeVisible();
+        const [inBox, btnBox, rowBox] = await Promise.all([
+          nlInput.boundingBox(),
+          nlButton.boundingBox(),
+          nlButton.locator("..").boundingBox(),
+        ]);
+        expect(inBox && btnBox && rowBox).toBeTruthy();
+        if (inBox && btnBox && rowBox) {
+          expect(inBox.width).toBeGreaterThanOrEqual(40);
+          expect(inBox.height).toBeGreaterThan(0);
+          expect(btnBox.x).toBeGreaterThanOrEqual(inBox.x + inBox.width);
+          expect(btnBox.x).toBeGreaterThanOrEqual(rowBox.x - 1);
+          expect(btnBox.x + btnBox.width).toBeLessThanOrEqual(rowBox.x + rowBox.width + 1);
+        }
         await options.nth(start + 7).click();
         await modal.getByRole("group", { name: "기본 아바타" }).screenshot({
           path: info.outputPath(`profiles-${width}-${theme}.png`),
