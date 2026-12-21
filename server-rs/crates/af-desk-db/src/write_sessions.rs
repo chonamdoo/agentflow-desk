@@ -839,12 +839,16 @@ pub type SessionTurnNarrowContext<'a, 'b, 'c, 'd> = (
     Option<SessionTurnPublishHook<'d>>,
 );
 
+struct InitialTurnConflict<'a> {
+    force: Option<&'a conflicts::Force>,
+    owner: Option<&'a str>,
+}
+
 type SessionTurnInnerContext<'a, 'b, 'c, 'd> = (
     Option<&'a crate::pm_swarm::RoleTurnGuard>,
     Option<&'b PriorFlagNarrow<'c>>,
     Option<SessionTurnPublishHook<'d>>,
-    Option<&'a conflicts::Force>,
-    Option<&'a str>,
+    Option<InitialTurnConflict<'a>>,
 );
 
 fn narrow_prior_flag_on_tx(tx: &Connection, prior: &PriorFlagNarrow<'_>) -> Result<(), DbError> {
@@ -2952,7 +2956,7 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, None, None, None, None),
+            (role_guard, None, None, None),
             origin,
         )
     }
@@ -2970,7 +2974,12 @@ impl DeskDb {
             "messages",
             body,
             (None, &TurnEffortPatch::Unchanged),
-            (role_guard, None, None, force, owner),
+            (
+                role_guard,
+                None,
+                None,
+                Some(InitialTurnConflict { force, owner }),
+            ),
             TurnOrigin::Owner,
         )
     }
@@ -2989,7 +2998,7 @@ impl DeskDb {
             action,
             body,
             models,
-            (role_guard, Some(prior), publish, None, None),
+            (role_guard, Some(prior), publish, None),
             origin,
         )
     }
@@ -3000,7 +3009,7 @@ impl DeskDb {
         action: &str,
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior, publish, force, owner): SessionTurnInnerContext<'_, '_, '_, '_>,
+        (role_guard, prior, publish, initial_conflict): SessionTurnInnerContext<'_, '_, '_, '_>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         Self::validate_session_turn_action(action)?;
@@ -3261,6 +3270,10 @@ impl DeskDb {
                     return Ok(dup_resp);
                 }
 
+                if let Some(initial) = &initial_conflict {
+                    conflicts::check_initial_turn(tx, &sid, initial.owner, initial.force)?;
+                }
+
                 let (should_queue, interrupt_queued) = match act.as_str() {
                     "messages" => {
                         let when_busy_raw = payload
@@ -3462,12 +3475,24 @@ impl DeskDb {
                     }),
                 )?;
                 let updated_val = serialize_session_record_value(&updated)?;
-                let seq = append_event_on_conn(
+                let mut seq = append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
                     &json!({ "session": updated_val }),
                 )?;
+                if let Some(initial) = &initial_conflict {
+                    if let Some(force) = initial.force {
+                        seq = conflicts::finish_force(tx, force, &sid)?.unwrap_or(seq);
+                    } else {
+                        conflicts::dismiss_replaced(
+                            tx,
+                            updated.project_id.as_deref(),
+                            initial.owner,
+                            &payload,
+                        )?;
+                    }
+                }
                 let mut response = json!({
                     "ok": true,
                     "seq": seq,
@@ -3484,11 +3509,6 @@ impl DeskDb {
                     && !applied_quotes.is_empty()
                 {
                     response["appliedQuotes"] = Value::Array(applied_quotes.clone());
-                }
-                if let Some(force) = force {
-                    conflicts::finish_force(tx, force, &sid)?;
-                } else {
-                    conflicts::dismiss_replaced(tx, updated.project_id.as_deref(), owner, &payload)?;
                 }
                 if let Some(publish) = publish {
                     publish()?;

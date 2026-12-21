@@ -4730,11 +4730,7 @@ async fn handle_conflicts(
         for row in &mut list {
             conflicts::public_record(&registry, row);
         }
-        Ok(if project.is_some() {
-            Value::Array(list)
-        } else {
-            json!({"conflicts":list})
-        })
+        Ok(json!({ "conflicts": list }))
     })
     .await;
     Some(match result {

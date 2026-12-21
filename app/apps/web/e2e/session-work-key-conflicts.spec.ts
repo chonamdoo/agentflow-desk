@@ -133,12 +133,12 @@ test("a held work key blocks a duplicate, skips inline and forces once from inbo
     await inline.getByRole("button", { name: /Skip/ }).click();
     await expect(page.getByText("Skipped", { exact: true })).toBeVisible();
     await expect(page).toHaveURL(new RegExp(`/projects/${projectId}$`));
-    const list = async () => {
-      const response = await api(`/conflicts?projectId=${encodeURIComponent(projectId)}`);
+    const list = async (query = `projectId=${encodeURIComponent(projectId)}`) => {
+      const response = await api(query ? `/conflicts?${query}` : "/conflicts");
       expect(response.status()).toBe(200);
       return response.json();
     };
-    expect(await list()).toEqual([]);
+    expect(await list()).toEqual({ conflicts: [] });
     const previous = await api("/sessions", { ...start, input: { text: "Original request" } });
     expect(previous.status()).toBe(409);
     const replacesConflict = (await previous.json()).conflictId;
@@ -150,10 +150,8 @@ test("a held work key blocks a duplicate, skips inline and forces once from inbo
     expect(blocked.status).toBe("conflict");
     expect(blocked.conflictId).toBeTruthy();
     expect(blocked.conflictId).not.toBe(replacesConflict);
-    const history = await api(
-      `/conflicts?projectId=${encodeURIComponent(projectId)}&status=dismissed`,
-    );
-    expect(await history.json()).toMatchObject([{ id: replacesConflict, status: "dismissed" }]);
+    const history = await list(`projectId=${encodeURIComponent(projectId)}&status=dismissed`);
+    expect(history).toMatchObject({ conflicts: [{ id: replacesConflict, status: "dismissed" }] });
     expect(blocked.existing.map((s: { id: string }) => s.id)).toEqual([sessionId]);
     expect((await responses[1].json()).conflictId).toBe(blocked.conflictId);
     const resolve = `/conflicts/${blocked.conflictId}/resolve`;
@@ -171,7 +169,10 @@ test("a held work key blocks a duplicate, skips inline and forces once from inbo
     ]) {
       expect((await api(resolve, { ...force, start: altered })).status()).toBe(409);
     }
-    expect(await list()).toMatchObject([{ id: blocked.conflictId, status: "open" }]);
+    const open = { conflicts: [{ id: blocked.conflictId, status: "open" }] };
+    expect(await list()).toMatchObject(open);
+    expect(await list("")).toMatchObject(open);
+    expect(await list("projectId=other")).toEqual({ conflicts: [] });
     expect(launches()).toBe(0);
     await page.goto(`${server.url}/inbox`);
     const card = page.getByTestId("conflict-card").filter({ hasText: workKey });
@@ -187,7 +188,7 @@ test("a held work key blocks a duplicate, skips inline and forces once from inbo
     expect(result.result.status).toBe("started");
     expect(result.result.sessionId).not.toBe(sessionId);
     await expect(page).toHaveURL(new RegExp(`/sessions/${result.result.sessionId}$`));
-    expect(await list()).toEqual([]);
+    expect(await list()).toEqual({ conflicts: [] });
     expect((await (await api(resolve, force)).json()).result).toEqual(result.result);
     const forcedId: string = result.result.sessionId;
     const statuses = async (sid: string) => {
@@ -222,7 +223,7 @@ test("a held work key blocks a duplicate, skips inline and forces once from inbo
     await server.restart();
     expect((await (await api(resolve, force)).json()).result).toEqual(result.result);
     expect((await api(resolve, { resolution: "skip" })).status()).toBe(409);
-    expect(await list()).toEqual([]);
+    expect(await list()).toEqual({ conflicts: [] });
     expect(await statuses(forcedId)).toEqual(["completed"]);
     expect(launches()).toBe(1);
     expect(markers()).toEqual(["hold", "decision:allow", "duplicate"]);
