@@ -1028,4 +1028,34 @@ export const koPages: Record<keyof typeof enPages, string> = {
   "worktree.removal.failed":
     "워크트리 폴더를 삭제하지 못했습니다. 상태를 확인한 뒤 다시 시도하세요.",
   "worktree.removal.sessionNotFound": "세션을 찾을 수 없습니다.",
+  "bots.workflows.predicate.stateKey": "상태 키",
+  "bots.workflows.predicate.op": "연산자",
+  "bots.workflows.predicate.valueType": "값 타입",
+  "bots.workflows.predicate.expectedValue": "비교 값",
+  "bots.workflows.predicate.type.missing": "값 타입 선택...",
+  "bots.workflows.predicate.type.string": "문자열",
+  "bots.workflows.predicate.type.number": "숫자",
+  "bots.workflows.predicate.type.boolean": "불리언",
+  "bots.workflows.predicate.type.null": "명시적 null",
+  "bots.workflows.predicate.type.json": "JSON (배열/객체)",
+  "bots.workflows.predicate.nullHint": "명시적 JSON null 값으로 저장됩니다",
+  "bots.workflows.predicate.thenNext": "참이면 이동",
+  "bots.workflows.predicate.elseNext": "거짓이면 이동",
+  "bots.workflows.predicate.endWorkflow": "워크플로우 종료",
+  "bots.workflows.predicate.error.stateKeyRequired": "상태 키를 공백 제외 1~128자로 입력해 주세요.",
+  "bots.workflows.predicate.error.expectedRequired": "비교할 값을 선택해 주세요.",
+  "bots.workflows.predicate.error.expectedForbidden": "이 연산자는 비교할 값을 받지 않습니다.",
+  "bots.workflows.predicate.error.numberInvalid": "올바른 숫자를 입력해 주세요.",
+  "bots.workflows.predicate.error.numberNotFinite": "유한한 숫자를 입력해 주세요.",
+  "bots.workflows.predicate.error.jsonInvalid": "올바른 JSON 배열이나 객체를 입력해 주세요.",
+  "bots.workflows.predicate.error.legacyInvalid":
+    "저장된 조건식이 올바르지 않습니다. 값을 직접 수정한 뒤 저장해 주세요.",
+  "bots.workflows.predicate.error.branchInvalid": "분기 대상은 현재 단계보다 뒤의 단계여야 합니다.",
+  "bots.workflows.error.E_WORKFLOW_PREDICATE_INVALID":
+    "조건식 정의가 올바르지 않아 평가를 중단했습니다.",
+  "bots.workflows.error.E_WORKFLOW_PREDICATE_STATE_MISSING":
+    "조건식 평가에 필요한 상태 키가 없습니다.",
+  "bots.workflows.error.E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER":
+    "숫자 비교 조건식의 상태 값이 유한한 숫자가 아닙니다.",
+  "bots.workflows.error.E_WORKFLOW_CHECK_FAILED": "사전 확인 조건을 통과하지 못했습니다.",
 };

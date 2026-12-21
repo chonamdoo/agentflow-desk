@@ -7,10 +7,15 @@ import {
   P45_CANONICAL_ACTION_CLASSES,
   P45_WORKFLOW_LIMITS,
   P45ActionClassSchema,
+  type PredicateOperator,
   RawTeachEventSchema,
   STATIC_CATALOG_META_TOOLS,
   WatchSpecSchema,
+  WORKFLOW_PREDICATE_ERROR_CODES,
   WorkflowDefinitionSchema,
+  WorkflowPredicateErrorCodeSchema,
+  WorkflowPredicateSchema,
+  WorkflowStepSpecSchema,
 } from "../src/p45-workflows.js";
 
 describe("p45-1b contracts", () => {
@@ -152,5 +157,205 @@ describe("p45-1b contracts", () => {
         policyEpoch: 2,
       }).success,
     ).toBe(true);
+  });
+
+  it("enforces the exact 128-case WorkflowPredicateSchema authoring matrix (18 valid, 110 rejected)", () => {
+    const ops: readonly PredicateOperator[] = [
+      "equals",
+      "not_equals",
+      "gt",
+      "gte",
+      "lt",
+      "lte",
+      "exists",
+      "non_empty",
+    ];
+    const expectedVariants: ReadonlyArray<{
+      readonly label: string;
+      readonly present: boolean;
+      readonly value?: unknown;
+    }> = [
+      { label: "absent", present: false },
+      { label: "null", present: true, value: null },
+      { label: "number", present: true, value: 0 },
+      { label: "non_finite", present: true, value: Number.NaN },
+      { label: "string", present: true, value: "x" },
+      { label: "bool", present: true, value: false },
+      { label: "array", present: true, value: [] },
+      { label: "object", present: true, value: {} },
+    ];
+
+    let total = 0;
+    let validCount = 0;
+    let rejectedCount = 0;
+
+    for (const op of ops) {
+      for (const variant of expectedVariants) {
+        for (const withTypoKey of [false, true]) {
+          total += 1;
+          const payload: Record<string, unknown> = { stateKey: "k", op };
+          if (variant.present) {
+            payload.expected = variant.value;
+          }
+          if (withTypoKey) {
+            payload.expecetd = 1;
+          }
+
+          const shouldPass =
+            !withTypoKey &&
+            (op === "equals" || op === "not_equals"
+              ? variant.present && variant.label !== "non_finite"
+              : op === "gt" || op === "gte" || op === "lt" || op === "lte"
+                ? variant.label === "number"
+                : !variant.present);
+
+          const res = WorkflowPredicateSchema.safeParse(payload);
+          expect(res.success).toBe(shouldPass);
+          if (res.success) {
+            validCount += 1;
+          } else {
+            rejectedCount += 1;
+          }
+        }
+      }
+    }
+
+    expect(total).toBe(128);
+    expect(validCount).toBe(18);
+    expect(rejectedCount).toBe(110);
+  });
+
+  it("preserves explicit null and rejects missing, undefined, typo, non-finite, and invalid stateKey predicates", () => {
+    for (const op of ["equals", "not_equals"] as const) {
+      const parsed = WorkflowPredicateSchema.parse({
+        stateKey: "k",
+        op,
+        expected: null,
+      });
+      expect(Object.hasOwn(parsed, "expected")).toBe(true);
+      expect(parsed).toEqual({ stateKey: "k", op, expected: null });
+
+      expect(WorkflowPredicateSchema.safeParse({ stateKey: "k", op }).success).toBe(false);
+      expect(
+        WorkflowPredicateSchema.safeParse({ stateKey: "k", op, expected: undefined }).success,
+      ).toBe(false);
+      expect(
+        WorkflowPredicateSchema.safeParse({
+          stateKey: "k",
+          op,
+          expected: null,
+          expecetd: null,
+        }).success,
+      ).toBe(false);
+      expect(
+        WorkflowPredicateSchema.safeParse({
+          stateKey: "k",
+          op,
+          expecetd: null,
+        }).success,
+      ).toBe(false);
+    }
+
+    for (const op of ["gt", "gte", "lt", "lte"] as const) {
+      expect(WorkflowPredicateSchema.safeParse({ stateKey: "k", op, expected: -1.5 }).success).toBe(
+        true,
+      );
+      for (const bad of [
+        null,
+        undefined,
+        "0",
+        false,
+        [],
+        {},
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        Number.NEGATIVE_INFINITY,
+      ]) {
+        expect(
+          WorkflowPredicateSchema.safeParse({ stateKey: "k", op, expected: bad }).success,
+        ).toBe(false);
+      }
+      expect(WorkflowPredicateSchema.safeParse({ stateKey: "k", op }).success).toBe(false);
+    }
+
+    for (const op of ["exists", "non_empty"] as const) {
+      const parsed = WorkflowPredicateSchema.parse({ stateKey: "k", op });
+      expect(Object.hasOwn(parsed, "expected")).toBe(false);
+      for (const forbidden of [null, undefined, false, 0, "", [], {}]) {
+        expect(
+          WorkflowPredicateSchema.safeParse({ stateKey: "k", op, expected: forbidden }).success,
+        ).toBe(false);
+      }
+    }
+
+    for (const badKey of ["", "   ", "a".repeat(129)]) {
+      expect(
+        WorkflowPredicateSchema.safeParse({
+          stateKey: badKey,
+          op: "exists",
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      WorkflowPredicateSchema.safeParse({
+        stateKey: "a".repeat(128),
+        op: "exists",
+      }).success,
+    ).toBe(true);
+  });
+
+  it("round-trips JSON values, propagates predicate checks through step/definition schemas, and exports error codes", () => {
+    for (const value of [null, false, 0, "", [], {}, [1, "a"], { nested: null }] as const) {
+      const parsed = WorkflowPredicateSchema.parse({
+        stateKey: "v",
+        op: "equals",
+        expected: value,
+      });
+      const roundTripped = WorkflowPredicateSchema.parse(JSON.parse(JSON.stringify(parsed)));
+      expect(Object.hasOwn(roundTripped, "expected")).toBe(true);
+      expect(roundTripped).toEqual(parsed);
+    }
+
+    expect(
+      WorkflowStepSpecSchema.safeParse({
+        kind: "check",
+        stepName: "bad_check",
+        predicate: { stateKey: "k", op: "not_equals" },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      WorkflowStepSpecSchema.safeParse({
+        kind: "decide_rule",
+        stepName: "bad_decide",
+        predicate: { stateKey: "k", op: "gte", expected: "0" },
+        thenNextIndex: 1,
+        elseNextIndex: 1,
+      }).success,
+    ).toBe(false);
+
+    expect(
+      WorkflowDefinitionSchema.safeParse({
+        workflowId: "wf_bad_pred",
+        version: 1,
+        botId: "bot_1",
+        steps: [
+          {
+            kind: "check",
+            stepName: "c1",
+            predicate: { stateKey: "k", op: "exists", expected: null },
+          },
+        ],
+      }).success,
+    ).toBe(false);
+
+    expect(WORKFLOW_PREDICATE_ERROR_CODES).toEqual([
+      "E_WORKFLOW_PREDICATE_INVALID",
+      "E_WORKFLOW_PREDICATE_STATE_MISSING",
+      "E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER",
+    ]);
+    for (const code of WORKFLOW_PREDICATE_ERROR_CODES) {
+      expect(WorkflowPredicateErrorCodeSchema.parse(code)).toBe(code);
+    }
   });
 });

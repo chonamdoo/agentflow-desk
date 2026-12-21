@@ -1032,4 +1032,36 @@ export const enPages = {
   "worktree.removal.invalidRequest": "The worktree removal confirmation request is invalid.",
   "worktree.removal.failed": "Could not remove the worktree folder. Check its state and try again.",
   "worktree.removal.sessionNotFound": "Session not found.",
+  "bots.workflows.predicate.stateKey": "State key",
+  "bots.workflows.predicate.op": "Operator",
+  "bots.workflows.predicate.valueType": "Value type",
+  "bots.workflows.predicate.expectedValue": "Expected value",
+  "bots.workflows.predicate.type.missing": "Select value type...",
+  "bots.workflows.predicate.type.string": "String",
+  "bots.workflows.predicate.type.number": "Number",
+  "bots.workflows.predicate.type.boolean": "Boolean",
+  "bots.workflows.predicate.type.null": "Explicit null",
+  "bots.workflows.predicate.type.json": "JSON (array/object)",
+  "bots.workflows.predicate.nullHint": "Stored as explicit JSON null",
+  "bots.workflows.predicate.thenNext": "If true, go to",
+  "bots.workflows.predicate.elseNext": "If false, go to",
+  "bots.workflows.predicate.endWorkflow": "End workflow",
+  "bots.workflows.predicate.error.stateKeyRequired":
+    "Enter a state key with 1 to 128 non-whitespace characters.",
+  "bots.workflows.predicate.error.expectedRequired": "Select an expected value.",
+  "bots.workflows.predicate.error.expectedForbidden":
+    "This operator does not accept an expected value.",
+  "bots.workflows.predicate.error.numberInvalid": "Enter a valid number.",
+  "bots.workflows.predicate.error.numberNotFinite": "Enter a finite number.",
+  "bots.workflows.predicate.error.jsonInvalid": "Enter a valid JSON array or object.",
+  "bots.workflows.predicate.error.legacyInvalid":
+    "Stored predicate is invalid. Update the expected value explicitly before saving.",
+  "bots.workflows.predicate.error.branchInvalid":
+    "Branch targets must point forward within workflow bounds.",
+  "bots.workflows.error.E_WORKFLOW_PREDICATE_INVALID": "Workflow predicate definition is invalid.",
+  "bots.workflows.error.E_WORKFLOW_PREDICATE_STATE_MISSING":
+    "Required workflow state key is missing.",
+  "bots.workflows.error.E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER":
+    "Workflow state value must be a finite number.",
+  "bots.workflows.error.E_WORKFLOW_CHECK_FAILED": "Pre-check condition did not pass.",
 } as const;

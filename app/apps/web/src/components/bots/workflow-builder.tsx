@@ -1,5 +1,11 @@
+import {
+  PredicateOperatorSchema,
+  type WorkflowPredicate,
+  WorkflowPredicateSchema,
+} from "@codeden/contracts/bots";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { type MessageKey, useI18n } from "@/lib/i18n";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
 import {
@@ -22,9 +28,11 @@ import {
   listBotWorkflowRuns,
   patchBotWorkflowDefinition,
   runBotWorkflowDefinition,
+  type StoredWorkflowStepWeb,
   type WorkflowDefinitionRecordWeb,
   type WorkflowHandoffWeb,
   type WorkflowRunRecordWeb,
+  type WorkflowStepExecutionOutputWeb,
   type WorkflowStepExecutionWeb,
   type WorkflowStepWeb,
   type WorkflowTriggerWeb,
@@ -59,6 +67,234 @@ const HANDOFF_STEP_KINDS: ReadonlySet<WorkflowStepWeb["kind"]> = new Set([
   "review",
   "delegate_af",
 ]);
+
+type PredicateOp = WorkflowPredicate["op"];
+
+type PredicateValueType = "string" | "number" | "boolean" | "null" | "json";
+
+type PredicateValueDraft =
+  | { readonly type: "missing" }
+  | { readonly type: "forbidden" }
+  | { readonly type: "string"; readonly text: string }
+  | { readonly type: "number"; readonly text: string }
+  | { readonly type: "boolean"; readonly value: boolean }
+  | { readonly type: "null" }
+  | { readonly type: "json"; readonly text: string };
+
+interface PredicateDraft {
+  readonly stateKey: string;
+  readonly op: PredicateOp;
+  readonly expected: PredicateValueDraft;
+}
+
+interface WorkflowStepDraft {
+  readonly id: string;
+  readonly step: StoredWorkflowStepWeb;
+  readonly predicateDraft?: PredicateDraft;
+  readonly predicateError?: string;
+}
+
+const PREDICATE_OPERATORS: readonly PredicateOp[] = [
+  "equals",
+  "not_equals",
+  "gt",
+  "gte",
+  "lt",
+  "lte",
+  "exists",
+  "non_empty",
+];
+
+const PREDICATE_ERROR_I18N_KEYS: Readonly<Record<string, MessageKey>> = {
+  E_WORKFLOW_PREDICATE_INVALID: "bots.workflows.error.E_WORKFLOW_PREDICATE_INVALID",
+  E_WORKFLOW_PREDICATE_STATE_MISSING: "bots.workflows.error.E_WORKFLOW_PREDICATE_STATE_MISSING",
+  E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER:
+    "bots.workflows.error.E_WORKFLOW_PREDICATE_STATE_NOT_NUMBER",
+  E_WORKFLOW_CHECK_FAILED: "bots.workflows.error.E_WORKFLOW_CHECK_FAILED",
+};
+
+let draftSequence = 0;
+
+function nextDraftId(): string {
+  draftSequence += 1;
+  return `wf_step_draft_${draftSequence}`;
+}
+
+function isEqualityOp(op: PredicateOp): boolean {
+  return op === "equals" || op === "not_equals";
+}
+
+function isNumericOp(op: PredicateOp): boolean {
+  return op === "gt" || op === "gte" || op === "lt" || op === "lte";
+}
+
+function isUnaryOp(op: PredicateOp): boolean {
+  return op === "exists" || op === "non_empty";
+}
+
+function toPredicateDraft(predicate: WorkflowPredicate): PredicateDraft {
+  const { stateKey, op } = predicate;
+  if (op === "exists" || op === "non_empty") {
+    return { stateKey, op, expected: { type: "forbidden" } };
+  }
+  const value = predicate.expected;
+  if (value === null) {
+    return { stateKey, op, expected: { type: "null" } };
+  }
+  if (typeof value === "boolean") {
+    return { stateKey, op, expected: { type: "boolean", value } };
+  }
+  if (typeof value === "number") {
+    return { stateKey, op, expected: { type: "number", text: String(value) } };
+  }
+  if (typeof value === "string") {
+    return { stateKey, op, expected: { type: "string", text: value } };
+  }
+  return { stateKey, op, expected: { type: "json", text: JSON.stringify(value) } };
+}
+
+function toStoredStepDraft(
+  step: StoredWorkflowStepWeb,
+  legacyErrorMessage: string,
+): WorkflowStepDraft {
+  if (step.kind !== "check" && step.kind !== "decide_rule") {
+    return { id: nextDraftId(), step };
+  }
+  const parsed = WorkflowPredicateSchema.safeParse(step.predicate);
+  if (parsed.success) {
+    return {
+      id: nextDraftId(),
+      step,
+      predicateDraft: toPredicateDraft(parsed.data),
+    };
+  }
+  const raw =
+    step.predicate && typeof step.predicate === "object" && !Array.isArray(step.predicate)
+      ? (step.predicate as Record<string, unknown>)
+      : {};
+  const stateKey = typeof raw.stateKey === "string" ? raw.stateKey : "";
+  const parsedOp = PredicateOperatorSchema.safeParse(raw.op);
+  const op: PredicateOp = parsedOp.success ? parsedOp.data : "equals";
+  const expected: PredicateValueDraft = isUnaryOp(op)
+    ? { type: "forbidden" }
+    : isNumericOp(op)
+      ? { type: "number", text: "" }
+      : { type: "missing" };
+  return {
+    id: nextDraftId(),
+    step,
+    predicateDraft: { stateKey, op, expected },
+    predicateError: legacyErrorMessage,
+  };
+}
+
+function changePredicateOp(draft: PredicateDraft, nextOp: PredicateOp): PredicateDraft {
+  if (isUnaryOp(nextOp)) {
+    return { ...draft, op: nextOp, expected: { type: "forbidden" } };
+  }
+  if (isNumericOp(nextOp)) {
+    return {
+      ...draft,
+      op: nextOp,
+      expected: draft.expected.type === "number" ? draft.expected : { type: "number", text: "" },
+    };
+  }
+  if (isUnaryOp(draft.op)) {
+    return { ...draft, op: nextOp, expected: { type: "missing" } };
+  }
+  return { ...draft, op: nextOp };
+}
+
+function changePredicateValueType(nextType: PredicateValueType | "missing"): PredicateValueDraft {
+  switch (nextType) {
+    case "string":
+      return { type: "string", text: "" };
+    case "number":
+      return { type: "number", text: "" };
+    case "boolean":
+      return { type: "boolean", value: true };
+    case "null":
+      return { type: "null" };
+    case "json":
+      return { type: "json", text: "{}" };
+    case "missing":
+      return { type: "missing" };
+  }
+}
+
+function parsePredicateValue(draft: PredicateValueDraft, t: (key: MessageKey) => string): unknown {
+  switch (draft.type) {
+    case "string":
+      return draft.text;
+    case "boolean":
+      return draft.value;
+    case "null":
+      return null;
+    case "number": {
+      const text = draft.text.trim();
+      if (!/^-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?$/.test(text)) {
+        throw new Error(t("bots.workflows.predicate.error.numberInvalid"));
+      }
+      const value = Number(text);
+      if (!Number.isFinite(value)) {
+        throw new Error(t("bots.workflows.predicate.error.numberNotFinite"));
+      }
+      return value;
+    }
+    case "json": {
+      let value: unknown;
+      try {
+        value = JSON.parse(draft.text);
+      } catch {
+        throw new Error(t("bots.workflows.predicate.error.jsonInvalid"));
+      }
+      if (value === null || typeof value !== "object") {
+        throw new Error(t("bots.workflows.predicate.error.jsonInvalid"));
+      }
+      return value;
+    }
+    case "missing":
+      throw new Error(t("bots.workflows.predicate.error.expectedRequired"));
+    case "forbidden":
+      throw new Error(t("bots.workflows.predicate.error.expectedForbidden"));
+  }
+}
+
+function buildPredicate(draft: PredicateDraft, t: (key: MessageKey) => string): WorkflowPredicate {
+  const keyLength = Array.from(draft.stateKey.trim()).length;
+  if (keyLength < 1 || keyLength > 128) {
+    throw new Error(t("bots.workflows.predicate.error.stateKeyRequired"));
+  }
+  const base = {
+    stateKey: draft.stateKey,
+    op: draft.op,
+  };
+  if (isUnaryOp(draft.op)) {
+    return WorkflowPredicateSchema.parse(base);
+  }
+  return WorkflowPredicateSchema.parse({
+    ...base,
+    expected: parsePredicateValue(draft.expected, t),
+  });
+}
+
+function readStepExecutionOutput(
+  step: WorkflowStepExecutionWeb,
+): WorkflowStepExecutionOutputWeb | null {
+  if (step.output && typeof step.output === "object" && !Array.isArray(step.output)) {
+    return step.output;
+  }
+  if (!step.outputJson) return null;
+  try {
+    const parsed: unknown = JSON.parse(step.outputJson);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as WorkflowStepExecutionOutputWeb;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 function createDefaultStep(kind: WorkflowStepWeb["kind"], index: number): WorkflowStepWeb {
   const stepName = `${kind}_${index + 1}`;
@@ -101,8 +337,8 @@ function createDefaultStep(kind: WorkflowStepWeb["kind"], index: number): Workfl
         kind: "decide_rule",
         stepName,
         predicate: { stateKey: "ready", op: "equals", expected: true },
-        thenNextIndex: index + 2,
-        elseNextIndex: index + 2,
+        thenNextIndex: index + 1,
+        elseNextIndex: index + 1,
       };
     case "code":
       return {
@@ -272,6 +508,18 @@ function formatWorkflowError(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : fallback;
 }
 
+function createDefaultStepDraft(kind: WorkflowStepWeb["kind"], index: number): WorkflowStepDraft {
+  const step = createDefaultStep(kind, index);
+  if (step.kind === "check" || step.kind === "decide_rule") {
+    return {
+      id: nextDraftId(),
+      step,
+      predicateDraft: toPredicateDraft(step.predicate),
+    };
+  }
+  return { id: nextDraftId(), step };
+}
+
 const openPanels = new Set<{ readonly botId: string; readonly reload: () => Promise<void> }>();
 
 const reloadOpenPanels = (botId: string) =>
@@ -288,6 +536,7 @@ function SingleBotWorkflowBuilder({
   availableSkills = [],
   onDefinitionsChanged,
 }: WorkflowBuilderProps) {
+  const { t } = useI18n();
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const handoffStepsAvailable = isCapabilityAvailable(capabilities, "bots.workflow_handoff_steps");
   const triggersSkillsAvailable = isCapabilityAvailable(
@@ -306,9 +555,9 @@ function SingleBotWorkflowBuilder({
   const [triggerType, setTriggerType] = useState<WorkflowTriggerWeb["type"]>("manual");
   const [triggerCron, setTriggerCron] = useState("0 9 * * 1-5");
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
-  const [stepsDraft, setStepsDraft] = useState<WorkflowStepWeb[]>([
-    createDefaultStep("check", 0),
-    createDefaultStep("ask_owner", 1),
+  const [stepsDraft, setStepsDraft] = useState<WorkflowStepDraft[]>(() => [
+    createDefaultStepDraft("check", 0),
+    createDefaultStepDraft("ask_owner", 1),
   ]);
   const [newStepKind, setNewStepKind] = useState<WorkflowStepWeb["kind"]>(
     handoffStepsAvailable ? "ai" : "check",
@@ -382,11 +631,12 @@ function SingleBotWorkflowBuilder({
     setTriggerType("manual");
     setTriggerCron("0 9 * * 1-5");
     setSelectedSkills([]);
-    setStepsDraft([createDefaultStep("check", 0), createDefaultStep("ask_owner", 1)]);
+    setStepsDraft([createDefaultStepDraft("check", 0), createDefaultStepDraft("ask_owner", 1)]);
     setErrorMsg(null);
   };
 
   const openEditor = (def: WorkflowDefinitionRecordWeb) => {
+    const legacyMsg = t("bots.workflows.predicate.error.legacyInvalid");
     setCreating(false);
     setEditingId(def.workflowId);
     setNameDraft(def.name);
@@ -394,7 +644,7 @@ function SingleBotWorkflowBuilder({
     setTriggerType(def.trigger.type);
     setTriggerCron(def.trigger.cron ?? "0 9 * * 1-5");
     setSelectedSkills([...def.skillIds]);
-    setStepsDraft([...def.definition.steps]);
+    setStepsDraft(def.definition.steps.map((step) => toStoredStepDraft(step, legacyMsg)));
     setErrorMsg(null);
   };
 
@@ -416,6 +666,67 @@ function SingleBotWorkflowBuilder({
       setErrorMsg("최소 1개 이상의 단계를 추가해 주세요.");
       return;
     }
+    const builtSteps: WorkflowStepWeb[] = [];
+    const nextDrafts: WorkflowStepDraft[] = [];
+    let firstError: string | null = null;
+    for (let idx = 0; idx < stepsDraft.length; idx += 1) {
+      const draft = stepsDraft[idx];
+      if (!draft) continue;
+      if (draft.step.kind === "check" || draft.step.kind === "decide_rule") {
+        try {
+          if (!draft.predicateDraft) {
+            throw new Error(t("bots.workflows.predicate.error.expectedRequired"));
+          }
+          const predicate = buildPredicate(draft.predicateDraft, t);
+          if (draft.step.kind === "decide_rule") {
+            const thenNextIndex = Number(draft.step.thenNextIndex);
+            const elseNextIndex = Number(draft.step.elseNextIndex);
+            if (
+              !Number.isInteger(thenNextIndex) ||
+              !Number.isInteger(elseNextIndex) ||
+              thenNextIndex <= idx ||
+              thenNextIndex > stepsDraft.length ||
+              elseNextIndex <= idx ||
+              elseNextIndex > stepsDraft.length
+            ) {
+              throw new Error(t("bots.workflows.predicate.error.branchInvalid"));
+            }
+            builtSteps.push({
+              kind: "decide_rule",
+              stepName: draft.step.stepName,
+              predicate,
+              thenNextIndex,
+              elseNextIndex,
+            });
+          } else {
+            const outputKey =
+              typeof draft.step.outputKey === "string" && draft.step.outputKey.length > 0
+                ? draft.step.outputKey
+                : undefined;
+            builtSteps.push({
+              kind: "check",
+              stepName: draft.step.stepName,
+              predicate,
+              ...(outputKey !== undefined ? { outputKey } : {}),
+            });
+          }
+          nextDrafts.push({ ...draft, predicateError: undefined });
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : t("bots.workflows.predicate.error.legacyInvalid");
+          if (!firstError) firstError = message;
+          nextDrafts.push({ ...draft, predicateError: message });
+        }
+      } else {
+        builtSteps.push(draft.step as WorkflowStepWeb);
+        nextDrafts.push({ ...draft, predicateError: undefined });
+      }
+    }
+    setStepsDraft(nextDrafts);
+    if (firstError) {
+      setErrorMsg(firstError);
+      return;
+    }
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -425,7 +736,7 @@ function SingleBotWorkflowBuilder({
           description: descDraft.trim(),
           trigger: buildTrigger(),
           skillIds: selectedSkills,
-          steps: stepsDraft,
+          steps: builtSteps,
         });
       } else {
         await createBotWorkflowDefinition(botId, {
@@ -434,7 +745,7 @@ function SingleBotWorkflowBuilder({
           enabled: false,
           trigger: buildTrigger(),
           skillIds: selectedSkills,
-          steps: stepsDraft,
+          steps: builtSteps,
         });
       }
       setCreating(false);
@@ -558,9 +869,33 @@ function SingleBotWorkflowBuilder({
     });
   };
 
-  const updateStepField = (index: number, key: string, value: string) => {
+  const updateStepField = (index: number, key: string, value: string | number) => {
     setStepsDraft((prev) =>
-      prev.map((step, i) => (i === index ? { ...step, [key]: value } : step)),
+      prev.map((draft, i) =>
+        i === index
+          ? {
+              ...draft,
+              step: { ...draft.step, [key]: value },
+              predicateError: undefined,
+            }
+          : draft,
+      ),
+    );
+  };
+
+  const updatePredicateDraft = (
+    index: number,
+    updater: (draft: PredicateDraft) => PredicateDraft,
+  ) => {
+    setStepsDraft((prev) =>
+      prev.map((entry, i) => {
+        if (i !== index || !entry.predicateDraft) return entry;
+        return {
+          ...entry,
+          predicateDraft: updater(entry.predicateDraft),
+          predicateError: undefined,
+        };
+      }),
     );
   };
 
@@ -709,106 +1044,320 @@ function SingleBotWorkflowBuilder({
             <span className="font-semibold text-muted-foreground">
               단계 목록 ({stepsDraft.length})
             </span>
-            {(() => {
-              const seenNames = new Map<string, number>();
-              return stepsDraft.map((step, idx) => {
-                const count = (seenNames.get(step.stepName) ?? 0) + 1;
-                seenNames.set(step.stepName, count);
-                const stepKey = count === 1 ? step.stepName : `${step.stepName}#${count}`;
-                const needsApproval =
-                  step.kind === "ask_owner" ||
-                  step.kind === "review" ||
-                  step.kind === "delegate_af";
-                return (
-                  <div
-                    key={stepKey}
-                    data-testid={`workflow-step-${idx}`}
-                    className="flex flex-col gap-1.5 rounded-[9px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-mono text-[10.5px] text-muted-foreground">
-                          #{idx + 1}
-                        </span>
-                        <span className="font-semibold text-foreground">{step.kind}</span>
-                        {needsApproval ? (
-                          <ToneBadge tone="needs" glyph="alert">
-                            {step.kind === "delegate_af" ? "코딩 위임 승인" : "승인/거절"}
-                          </ToneBadge>
-                        ) : null}
-                      </div>
-                      <div className="flex gap-1">
-                        <button
-                          type="button"
-                          onClick={() => moveStep(idx, -1)}
-                          disabled={idx === 0}
-                          className={`${AF_BTN_SECONDARY} px-1.5 py-0.5 text-[10px]`}
-                        >
-                          위
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => moveStep(idx, 1)}
-                          disabled={idx === stepsDraft.length - 1}
-                          className={`${AF_BTN_SECONDARY} px-1.5 py-0.5 text-[10px]`}
-                        >
-                          아래
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setStepsDraft((prev) => prev.filter((_, i) => i !== idx))}
-                          className={`${AF_BTN_DANGER} px-1.5 py-0.5 text-[10px]`}
-                        >
-                          제거
-                        </button>
-                      </div>
+            {stepsDraft.map((draft, idx) => {
+              const { step, predicateDraft, predicateError } = draft;
+              const needsApproval =
+                step.kind === "ask_owner" || step.kind === "review" || step.kind === "delegate_af";
+              const branchTargets = [
+                ...stepsDraft
+                  .map((targetDraft, targetIdx) => ({
+                    index: targetIdx,
+                    label: `#${targetIdx + 1} ${targetDraft.step.stepName}`,
+                  }))
+                  .filter((target) => target.index > idx),
+                {
+                  index: stepsDraft.length,
+                  label: t("bots.workflows.predicate.endWorkflow"),
+                },
+              ];
+              return (
+                <div
+                  key={draft.id}
+                  data-testid={`workflow-step-${idx}`}
+                  className="flex flex-col gap-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] p-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[length:var(--t-3xs)] text-muted-foreground">
+                        #{idx + 1}
+                      </span>
+                      <span className="font-semibold text-foreground">{step.kind}</span>
+                      {needsApproval ? (
+                        <ToneBadge tone="needs" glyph="alert">
+                          {step.kind === "delegate_af" ? "코딩 위임 승인" : "승인/거절"}
+                        </ToneBadge>
+                      ) : null}
                     </div>
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() => moveStep(idx, -1)}
+                        disabled={idx === 0}
+                        className={`${AF_BTN_SECONDARY} px-1.5 py-0.5 text-[length:var(--t-3xs)]`}
+                      >
+                        위
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => moveStep(idx, 1)}
+                        disabled={idx === stepsDraft.length - 1}
+                        className={`${AF_BTN_SECONDARY} px-1.5 py-0.5 text-[length:var(--t-3xs)]`}
+                      >
+                        아래
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setStepsDraft((prev) => prev.filter((_, i) => i !== idx))}
+                        className={`${AF_BTN_DANGER} px-1.5 py-0.5 text-[length:var(--t-3xs)]`}
+                      >
+                        제거
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="text"
+                    value={step.stepName}
+                    onChange={(e) => updateStepField(idx, "stepName", e.target.value)}
+                    placeholder="단계 식별자"
+                    className={`${AF_INPUT_CLASS} font-mono`}
+                  />
+                  {predicateDraft ? (
+                    <div className="flex flex-col gap-1.5 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-2">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <label className="flex flex-col gap-0.5">
+                          <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
+                            {t("bots.workflows.predicate.stateKey")}
+                          </span>
+                          <input
+                            type="text"
+                            data-testid="workflow-predicate-state-key"
+                            value={predicateDraft.stateKey}
+                            onChange={(e) =>
+                              updatePredicateDraft(idx, (prev) => ({
+                                ...prev,
+                                stateKey: e.target.value,
+                              }))
+                            }
+                            className={`${AF_INPUT_CLASS} font-mono`}
+                          />
+                        </label>
+                        <label className="flex flex-col gap-0.5">
+                          <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
+                            {t("bots.workflows.predicate.op")}
+                          </span>
+                          <select
+                            data-testid="workflow-predicate-op"
+                            value={predicateDraft.op}
+                            onChange={(e) =>
+                              updatePredicateDraft(idx, (prev) =>
+                                changePredicateOp(prev, e.target.value as PredicateOp),
+                              )
+                            }
+                            className={`${AF_INPUT_CLASS} font-mono`}
+                          >
+                            {PREDICATE_OPERATORS.map((op) => (
+                              <option key={op} value={op}>
+                                {op}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                      {!isUnaryOp(predicateDraft.op) ? (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <label className="flex flex-col gap-0.5">
+                            <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
+                              {t("bots.workflows.predicate.valueType")}
+                            </span>
+                            <select
+                              data-testid="workflow-predicate-type"
+                              disabled={isNumericOp(predicateDraft.op)}
+                              value={
+                                isNumericOp(predicateDraft.op)
+                                  ? "number"
+                                  : predicateDraft.expected.type === "forbidden"
+                                    ? "missing"
+                                    : predicateDraft.expected.type
+                              }
+                              onChange={(e) =>
+                                updatePredicateDraft(idx, (prev) => ({
+                                  ...prev,
+                                  expected: changePredicateValueType(
+                                    e.target.value as PredicateValueType | "missing",
+                                  ),
+                                }))
+                              }
+                              className={AF_INPUT_CLASS}
+                            >
+                              {isEqualityOp(predicateDraft.op) &&
+                              predicateDraft.expected.type === "missing" ? (
+                                <option value="missing">
+                                  {t("bots.workflows.predicate.type.missing")}
+                                </option>
+                              ) : null}
+                              {isEqualityOp(predicateDraft.op) ? (
+                                <>
+                                  <option value="string">
+                                    {t("bots.workflows.predicate.type.string")}
+                                  </option>
+                                  <option value="number">
+                                    {t("bots.workflows.predicate.type.number")}
+                                  </option>
+                                  <option value="boolean">
+                                    {t("bots.workflows.predicate.type.boolean")}
+                                  </option>
+                                  <option value="null">
+                                    {t("bots.workflows.predicate.type.null")}
+                                  </option>
+                                  <option value="json">
+                                    {t("bots.workflows.predicate.type.json")}
+                                  </option>
+                                </>
+                              ) : (
+                                <option value="number">
+                                  {t("bots.workflows.predicate.type.number")}
+                                </option>
+                              )}
+                            </select>
+                          </label>
+                          <div className="flex flex-col gap-0.5">
+                            <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
+                              {t("bots.workflows.predicate.expectedValue")}
+                            </span>
+                            {predicateDraft.expected.type === "boolean" ? (
+                              <select
+                                aria-label={t("bots.workflows.predicate.expectedValue")}
+                                data-testid="workflow-predicate-boolean"
+                                value={predicateDraft.expected.value ? "true" : "false"}
+                                onChange={(e) =>
+                                  updatePredicateDraft(idx, (prev) => ({
+                                    ...prev,
+                                    expected: {
+                                      type: "boolean",
+                                      value: e.target.value === "true",
+                                    },
+                                  }))
+                                }
+                                className={`${AF_INPUT_CLASS} font-mono`}
+                              >
+                                <option value="true">true</option>
+                                <option value="false">false</option>
+                              </select>
+                            ) : predicateDraft.expected.type === "null" ? (
+                              <div className="flex items-center rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-2 py-1 font-mono text-[length:var(--t-3xs)] text-muted-foreground">
+                                {t("bots.workflows.predicate.nullHint")}
+                              </div>
+                            ) : predicateDraft.expected.type === "string" ||
+                              predicateDraft.expected.type === "number" ||
+                              predicateDraft.expected.type === "json" ? (
+                              <input
+                                type="text"
+                                aria-label={t("bots.workflows.predicate.expectedValue")}
+                                data-testid="workflow-predicate-value"
+                                value={predicateDraft.expected.text}
+                                onChange={(e) => {
+                                  const nextText = e.target.value;
+                                  const expectedType = predicateDraft.expected.type;
+                                  if (
+                                    expectedType !== "string" &&
+                                    expectedType !== "number" &&
+                                    expectedType !== "json"
+                                  ) {
+                                    return;
+                                  }
+                                  updatePredicateDraft(idx, (prev) => ({
+                                    ...prev,
+                                    expected: { type: expectedType, text: nextText },
+                                  }));
+                                }}
+                                className={`${AF_INPUT_CLASS} font-mono`}
+                              />
+                            ) : null}
+                          </div>
+                        </div>
+                      ) : null}
+                      {step.kind === "decide_rule" ? (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <label className="flex flex-col gap-0.5">
+                            <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
+                              {t("bots.workflows.predicate.thenNext")}
+                            </span>
+                            <select
+                              data-testid="workflow-then-next"
+                              value={String(step.thenNextIndex ?? idx + 1)}
+                              onChange={(e) =>
+                                updateStepField(idx, "thenNextIndex", Number(e.target.value))
+                              }
+                              className={AF_INPUT_CLASS}
+                            >
+                              {branchTargets.map((target) => (
+                                <option key={target.index} value={String(target.index)}>
+                                  {target.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                          <label className="flex flex-col gap-0.5">
+                            <span className="text-[length:var(--t-3xs)] font-semibold text-muted-foreground">
+                              {t("bots.workflows.predicate.elseNext")}
+                            </span>
+                            <select
+                              data-testid="workflow-else-next"
+                              value={String(step.elseNextIndex ?? idx + 1)}
+                              onChange={(e) =>
+                                updateStepField(idx, "elseNextIndex", Number(e.target.value))
+                              }
+                              className={AF_INPUT_CLASS}
+                            >
+                              {branchTargets.map((target) => (
+                                <option key={target.index} value={String(target.index)}>
+                                  {target.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+                      ) : null}
+                      {predicateError ? (
+                        <div
+                          data-testid="workflow-predicate-error"
+                          role="alert"
+                          style={toneSurfaceStyle("failed")}
+                          className="rounded-[var(--r-md)] px-2 py-1 text-[length:var(--t-3xs)] text-[var(--failed,var(--status-failed))]"
+                        >
+                          {predicateError}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+                  {step.kind === "ask_owner" ? (
                     <input
                       type="text"
-                      value={step.stepName}
-                      onChange={(e) => updateStepField(idx, "stepName", e.target.value)}
-                      placeholder="단계 식별자"
-                      className={`${AF_INPUT_CLASS} font-mono`}
+                      value={String(step.question ?? "")}
+                      onChange={(e) => updateStepField(idx, "question", e.target.value)}
+                      placeholder="사용자에게 물어볼 질문"
+                      className={AF_INPUT_CLASS}
                     />
-                    {step.kind === "ask_owner" ? (
+                  ) : step.kind === "ai" || step.kind === "review" ? (
+                    <input
+                      type="text"
+                      value={String(step.goalPrompt ?? "")}
+                      onChange={(e) => updateStepField(idx, "goalPrompt", e.target.value)}
+                      placeholder="단계 지침"
+                      className={AF_INPUT_CLASS}
+                    />
+                  ) : step.kind === "delegate_af" ? (
+                    <div className="flex flex-col gap-1">
                       <input
                         type="text"
-                        value={String(step.question ?? "")}
-                        onChange={(e) => updateStepField(idx, "question", e.target.value)}
-                        placeholder="사용자에게 물어볼 질문"
+                        value={String(step.taskSummary ?? "")}
+                        onChange={(e) => updateStepField(idx, "taskSummary", e.target.value)}
+                        placeholder="코딩 작업 요약"
                         className={AF_INPUT_CLASS}
                       />
-                    ) : step.kind === "ai" || step.kind === "review" ? (
-                      <input
-                        type="text"
-                        value={String(step.goalPrompt ?? "")}
-                        onChange={(e) => updateStepField(idx, "goalPrompt", e.target.value)}
-                        placeholder="단계 지침"
-                        className={AF_INPUT_CLASS}
-                      />
-                    ) : step.kind === "delegate_af" ? (
-                      <div className="flex flex-col gap-1">
-                        <input
-                          type="text"
-                          value={String(step.taskSummary ?? "")}
-                          onChange={(e) => updateStepField(idx, "taskSummary", e.target.value)}
-                          placeholder="코딩 작업 요약"
-                          className={AF_INPUT_CLASS}
-                        />
-                        {!handoffStepsAvailable ? (
-                          <span
-                            data-testid="workflow-delegate-disabled-note"
-                            className="text-[length:var(--t-2xs)] text-[var(--needs,var(--status-waiting))]"
-                          >
-                            {DELEGATE_UNAVAILABLE_MESSAGE}
-                          </span>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              });
-            })()}
+                      {!handoffStepsAvailable ? (
+                        <span
+                          data-testid="workflow-delegate-disabled-note"
+                          className="text-[length:var(--t-2xs)] text-[var(--needs,var(--status-waiting))]"
+                        >
+                          {DELEGATE_UNAVAILABLE_MESSAGE}
+                        </span>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
 
             <div className="flex items-center gap-1.5">
               <select
@@ -827,7 +1376,10 @@ function SingleBotWorkflowBuilder({
                 type="button"
                 data-testid="workflow-add-step-btn"
                 onClick={() =>
-                  setStepsDraft((prev) => [...prev, createDefaultStep(activeStepKind, prev.length)])
+                  setStepsDraft((prev) => [
+                    ...prev,
+                    createDefaultStepDraft(activeStepKind, prev.length),
+                  ])
                 }
                 className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px]`}
               >
@@ -1001,22 +1553,56 @@ function SingleBotWorkflowBuilder({
           </div>
           {inspectedSteps.map((s) => {
             const stepBadge = resolveStepStatusBadge(s);
+            const output = readStepExecutionOutput(s);
+            const errorCode =
+              s.status === "failed" && typeof output?.errorCode === "string"
+                ? output.errorCode
+                : null;
+            const i18nErrorKey = errorCode ? PREDICATE_ERROR_I18N_KEYS[errorCode] : undefined;
+            const failureMessage = i18nErrorKey
+              ? t(i18nErrorKey)
+              : typeof output?.message === "string"
+                ? output.message
+                : null;
+            const failureMeta =
+              typeof output?.stateKey === "string" && typeof output?.op === "string"
+                ? `${output.stateKey} ${output.op}`
+                : null;
             return (
               <div
                 key={`${s.stepIndex}-${s.attempt}`}
                 data-testid={`workflow-inspected-step-${s.stepIndex}-${s.attempt}`}
-                className="flex items-center justify-between gap-2 border-t border-[var(--line,var(--border))] pt-1"
+                className="flex flex-col gap-1 border-t border-[var(--line,var(--border))] pt-1"
               >
-                <span className="font-mono">
-                  #{s.stepIndex + 1} {s.kind}
-                </span>
-                <ToneBadge
-                  tone={stepBadge.tone}
-                  testId={`workflow-step-badge-${s.stepIndex}-${s.attempt}`}
-                  dataAttr={{ "data-tone": stepBadge.tone }}
-                >
-                  {stepBadge.label}
-                </ToneBadge>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono">
+                    #{s.stepIndex + 1} {s.kind}
+                  </span>
+                  <ToneBadge
+                    tone={stepBadge.tone}
+                    testId={`workflow-step-badge-${s.stepIndex}-${s.attempt}`}
+                    dataAttr={{ "data-tone": stepBadge.tone }}
+                  >
+                    {stepBadge.label}
+                  </ToneBadge>
+                </div>
+                {errorCode ? (
+                  <div
+                    data-testid="workflow-step-failure"
+                    style={toneSurfaceStyle("failed")}
+                    className="flex flex-col gap-0.5 rounded-[var(--r-md)] px-2 py-1 text-[length:var(--t-3xs)] text-[var(--failed,var(--status-failed))]"
+                  >
+                    <span className="font-mono font-semibold">{errorCode}</span>
+                    {failureMessage && failureMessage !== errorCode ? (
+                      <span>{failureMessage}</span>
+                    ) : null}
+                    {failureMeta ? (
+                      <span className="font-mono text-[length:var(--t-3xs)] opacity-80">
+                        {failureMeta}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             );
           })}
